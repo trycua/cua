@@ -46,6 +46,8 @@
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -54,6 +56,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::Gdi::{GetWindowDC, ReleaseDC};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2u32);
 
 mod frame_geometry {
@@ -158,6 +161,7 @@ mod frame_geometry {
 
 use crate::capture_scale::{checked_bgra_byte_len, scale_logical_dims};
 use crate::capture_source::CaptureSource;
+use crate::print_window_hint::{BlackPrintWindows, WindowIdentity};
 use frame_geometry::FrameGeometry;
 
 /// After GetDIBits we have BGRA bytes from PrintWindow. If essentially every
@@ -981,14 +985,11 @@ impl Drop for WindowCaptureDc {
 /// `DPI_AWARENESS_SYSTEM_AWARE` with `window_dpi != monitor_dpi`) when called from
 /// a Per-Monitor aware thread.
 unsafe fn print_window_logical_size(hwnd: HWND, w: i32, h: i32) -> Option<(i32, i32)> {
-    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::UI::HiDpi::{
-        GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow,
-        GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
-        DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
-        MDT_EFFECTIVE_DPI,
+        GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetThreadDpiAwarenessContext,
+        GetWindowDpiAwarenessContext, DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE,
+        DPI_AWARENESS_UNAWARE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
 
     if GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
         != DPI_AWARENESS_PER_MONITOR_AWARE
@@ -1001,17 +1002,8 @@ unsafe fn print_window_logical_size(hwnd: HWND, w: i32, h: i32) -> Option<(i32, 
     ) {
         return None;
     }
-    let root = GetAncestor(hwnd, GA_ROOT);
-    let monitor = MonitorFromWindow(
-        if root.is_invalid() { hwnd } else { root },
-        MONITOR_DEFAULTTONEAREST,
-    );
-    if monitor.is_invalid() {
-        return None;
-    }
-    let (mut mon_x, mut mon_y) = (0u32, 0u32);
-    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mon_x, &mut mon_y).ok()?;
-    scale_logical_dims(w, h, GetDpiForWindow(hwnd), (mon_x, mon_y))
+    let monitor = crate::win32::window_monitor_dpi(hwnd)?;
+    scale_logical_dims(w, h, GetDpiForWindow(hwnd), monitor)
 }
 
 /// Rescale a DPI-virtualized `PrintWindow` BGRA buffer to physical `GetWindowRect`
@@ -1079,6 +1071,89 @@ unsafe fn window_is_shown(window: HWND) -> bool {
         )
         .is_ok()
         && cloaked == 0
+}
+
+static BLACK_PRINT_WINDOWS: Mutex<BlackPrintWindows> = Mutex::new(BlackPrintWindows::new());
+
+fn black_print_windows() -> MutexGuard<'static, BlackPrintWindows> {
+    BLACK_PRINT_WINDOWS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn window_identity(hwnd: HWND) -> Option<WindowIdentity> {
+    let mut pid = 0;
+    // SAFETY: `pid` outlives the call, which accepts a stale window handle.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    Some(WindowIdentity {
+        hwnd: hwnd.0 as u64,
+        pid,
+        process_started: crate::win32::apps::process_started(pid)?,
+    })
+}
+
+/// A window's pixels read from the compositor rather than its GDI surface.
+struct CompositedFrame {
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+    source: CaptureSource,
+    geometry: FrameGeometry,
+}
+
+impl CompositedFrame {
+    /// Whether these are the window's own, visible pixels: a black or covered
+    /// frame says nothing about what `PrintWindow` misses.
+    fn shows_target(&self) -> bool {
+        !self.source.occluded() && !is_mostly_black_bgra(&self.bgra)
+    }
+
+    fn into_captured(self) -> Result<(CapturedImage, CaptureSource, Option<FrameGeometry>)> {
+        Ok((
+            bgra_to_captured(self.bgra, self.width, self.height)?,
+            self.source,
+            Some(self.geometry),
+        ))
+    }
+}
+
+/// Read a window that `PrintWindow` renders black, as it does for
+/// DirectComposition-backed surfaces. Recovery order:
+///   1. WGC (occlusion-immune; works for UWP).
+///   2. Screen-region BitBlt (works when target is on-screen and
+///      not covered).
+///
+/// The WGC-first ordering covers backgrounded UWP targets the
+/// screen-region path mishandles (returns covering window's pixels).
+unsafe fn composited_window_frame(hwnd: HWND) -> Result<CompositedFrame> {
+    let hwnd_raw = hwnd.0 as u64;
+    match screenshot_window_via_wgc_checked(hwnd_raw) {
+        Ok((bgra, width, height, geometry)) => {
+            return Ok(CompositedFrame {
+                bgra,
+                width,
+                height,
+                source: CaptureSource::Window,
+                geometry,
+            });
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "cua-driver",
+                "screenshot: PrintWindow returned black AND WGC failed for hwnd 0x{hwnd_raw:x}: {e}; \
+                 trying screen-region BitBlt next."
+            );
+        }
+    }
+    let occluded = target_is_obscured(hwnd);
+    let (bgra, width, height, geometry) = screenshot_via_screen_region(hwnd)?;
+    Ok(CompositedFrame {
+        bgra,
+        width: width as u32,
+        height: height as u32,
+        source: CaptureSource::Screen { occluded },
+        geometry,
+    })
 }
 
 unsafe fn screenshot_window_image_with_occlusion_unsafe(
@@ -1200,6 +1275,14 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     let geometry =
         FrameGeometry::from_bounds((win_rect.left, win_rect.top, win_rect.right, win_rect.bottom))
             .ok_or_else(|| anyhow::anyhow!("Window has invalid bounds"))?;
+    let window_size = (geometry.width, geometry.height);
+    let window = window_identity(hwnd);
+    if window.is_some_and(|w| black_print_windows().contains(w, window_size, Instant::now())) {
+        match composited_window_frame(hwnd) {
+            Ok(frame) if frame.shows_target() => return frame.into_captured(),
+            _ => black_print_windows().forget(hwnd_raw),
+        }
+    }
     let physical_byte_len =
         checked_bgra_byte_len(geometry.width, geometry.height).ok_or_else(|| {
             anyhow::anyhow!(
@@ -1289,46 +1372,18 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
         rescale_and_crop_print_window_bgra(pixels, w, h, geometry, cropped_geometry)?;
 
     // CUA-542: detect the all-black bitmap PrintWindow returns for
-    // DirectComposition-backed UWP / WinUI3 surfaces. Recovery order:
-    //   1. WGC (occlusion-immune; works for UWP).
-    //   2. Screen-region BitBlt (works when target is on-screen and
-    //      not covered).
-    // The WGC-first ordering covers backgrounded UWP targets the
-    // screen-region path mishandles (returns covering window's pixels).
-    let mostly_black = is_mostly_black_bgra(&pixels);
-    if mostly_black {
-        match screenshot_window_via_wgc_checked(hwnd_raw) {
-            Ok((alt_pixels, w, h, geometry)) => {
-                return Ok((
-                    bgra_to_captured(alt_pixels, w, h)?,
-                    CaptureSource::Window,
-                    Some(geometry),
-                ));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "cua-driver",
-                    "screenshot: PrintWindow returned black AND WGC failed for hwnd 0x{hwnd_raw:x}: {e}; \
-                     trying screen-region BitBlt next."
-                );
-            }
+    // DirectComposition-backed UWP / WinUI3 surfaces.
+    if is_mostly_black_bgra(&pixels) {
+        let frame = composited_window_frame(hwnd).map_err(|e| {
+            anyhow::anyhow!(
+                "PrintWindow returned a mostly-black bitmap and no usable \
+                 WGC frame was available; screen-region fallback failed: {e}"
+            )
+        })?;
+        if let Some(window) = window.filter(|_| frame.shows_target()) {
+            black_print_windows().insert(window, window_size, Instant::now());
         }
-        let occluded = target_is_obscured(hwnd);
-        match screenshot_via_screen_region(hwnd) {
-            Ok((alt_pixels, alt_w, alt_h, geometry)) => {
-                return Ok((
-                    bgra_to_captured(alt_pixels, alt_w as u32, alt_h as u32)?,
-                    CaptureSource::Screen { occluded },
-                    Some(geometry),
-                ));
-            }
-            Err(e) => {
-                bail!(
-                    "PrintWindow returned a mostly-black bitmap and no usable \
-                       WGC frame was available; screen-region fallback failed: {e}"
-                );
-            }
-        }
+        return frame.into_captured();
     }
 
     // Swap BGRA → RGBA in place and keep raw pixels so `get_window_state`
@@ -1339,7 +1394,7 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     Ok((
         bgra_to_captured(pixels, w as u32, h as u32)?,
         CaptureSource::Window,
-        (!mostly_black).then_some(cropped_geometry),
+        Some(cropped_geometry),
     ))
 }
 

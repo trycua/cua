@@ -7,17 +7,14 @@
 //! the worker cannot be cancelled: it keeps running on the blocking pool.
 //! Two mechanisms limit what it does afterwards.
 //!
-//! Send admission: an input route that reads the [`Action`] bound to its
-//! thread hands no further event to the compositor once the call is over.
-//! Releasing a held button or key is cleanup and still goes out. A route
-//! that does not read the action is not stopped: a `wtype` child already
-//! running keeps sending until it exits.
+//! Every send takes the worker's `Request` explicitly. An abandoned call
+//! can release held buttons and keys but cannot queue another press. A
+//! child process already handed a command may run until it exits.
 //!
 //! Successor isolation: the action keeps the call's desktop lease until its
 //! last holder drops, so whatever still goes out, cleanup or such a child,
 //! ends before the next desktop action starts.
 
-use std::cell::RefCell;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -135,92 +132,99 @@ impl Drop for AbandonOnDrop {
     }
 }
 
-thread_local! {
-    static CURRENT: RefCell<Option<Arc<Action>>> = const { RefCell::new(None) };
+/// Input borrowed for one synchronous operation. Standalone callers have
+/// no blocking worker. They still honor the core dispatch's stop and focus
+/// checks. Only a worker or an outstanding release owns an action.
+#[derive(Clone, Copy, Default)]
+pub struct Request<'a> {
+    pub(crate) action: Option<&'a Arc<Action>>,
+    pub(crate) target: Option<cua_driver_core::desktop_state::Window>,
+    pub(crate) gate: Option<&'a dyn crate::wayland::gate::InputGate>,
+    pub(crate) transaction: Option<&'a cua_driver_core::tool::DesktopLease>,
 }
 
-/// The action bound to this thread, if its worker was started for one.
-pub fn current() -> Option<Arc<Action>> {
-    CURRENT.with(|current| current.borrow().clone())
-}
-
-/// Restores the previous binding when dropped.
-pub struct Bound(Option<Arc<Action>>);
-
-impl Drop for Bound {
-    fn drop(&mut self) {
-        let previous = self.0.take();
-        CURRENT.with(|current| *current.borrow_mut() = previous);
-    }
-}
-
-/// Bind `action` to this thread for the input routes it runs.
-pub fn bind(action: Arc<Action>) -> Bound {
-    Bound(CURRENT.with(|current| current.replace(Some(action))))
-}
-
-/// Admit `send` under the action bound to this thread; with none, run it.
-pub fn admit<T>(send: impl FnOnce() -> T) -> Result<T> {
-    match current() {
-        Some(action) => action.admit(send),
-        None => {
-            Dispatch::current().admit()?;
-            Ok(send())
+impl<'a> Request<'a> {
+    pub(crate) fn new(action: &'a Arc<Action>) -> Self {
+        Self {
+            action: Some(action),
+            ..Self::default()
         }
     }
-}
 
-/// Changing focus is subject to cancellation too, but does not count as
-/// native input or require the as-yet-unconfirmed target proof.
-pub(super) fn activate<T>(send: impl FnOnce() -> T) -> Result<T> {
-    match current() {
-        Some(action) => action.queue(send),
-        None => {
-            Dispatch::current().check()?;
-            Ok(send())
+    pub(crate) fn admit<T>(self, send: impl FnOnce() -> T) -> Result<T> {
+        if let Some(action) = self.action {
+            return action.admit(send);
         }
+        Dispatch::current().admit()?;
+        Ok(send())
+    }
+
+    pub(crate) fn send<T, E: Into<anyhow::Error>>(
+        self,
+        send: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T> {
+        self.admit(send)?.map_err(Into::into)
+    }
+
+    /// Activation precedes target confirmation but is still cancellable.
+    pub(super) fn activate<T>(self, send: impl FnOnce() -> T) -> Result<T> {
+        if let Some(action) = self.action {
+            return action.queue(send);
+        }
+        Dispatch::current().check()?;
+        Ok(send())
+    }
+
+    pub(crate) fn fence(self, socket: impl AsFd) -> std::io::Result<()> {
+        self.action.map_or(Ok(()), |action| action.fence(socket))
+    }
+
+    pub(crate) fn deadline(self, cap: Duration) -> Instant {
+        let end = cua_driver_core::desktop_state::foreground::operation_deadline(cap);
+        self.action.map_or(end, |action| end.min(action.deadline))
+    }
+
+    pub(crate) fn pause(self, cap: Duration) {
+        std::thread::sleep(self.deadline(cap).saturating_duration_since(Instant::now()));
+    }
+
+    pub(super) fn abandoned(self) -> Option<Arc<Action>> {
+        self.action.filter(|action| action.is_abandoned()).cloned()
     }
 }
 
-/// Fence `socket` under the action bound to this thread; with none, do nothing.
-pub fn fence(socket: impl AsFd) -> std::io::Result<()> {
-    current().map_or(Ok(()), |action| action.fence(socket))
-}
-
-/// `spawn_blocking` with a hard deadline. A wedged X server (or a client
-/// holding a server grab) must surface as a structured `foreground_timeout`
-/// error instead of a tool call that never returns. The blocking task is not
-/// cancellable; it is left to finish (or leak) on the blocking pool, with its
-/// [`Action`] abandoned so its input routes send nothing more. The action
-/// keeps the call's desktop lease, so the next desktop action waits until
-/// the worker has stopped. Started from a thread already bound to an action, the worker
-/// runs under that action, within what is left of its deadline, and its
-/// timeout abandons that action too.
+/// Abandon outstanding sends when the caller times out or drops the future.
+/// A nested worker borrows its parent's remaining time and desktop lease.
 pub async fn spawn_blocking_bounded<T: Send + 'static>(
     label: &'static str,
     budget: Duration,
-    f: impl FnOnce() -> Result<T> + Send + 'static,
+    f: impl FnOnce(Request<'_>) -> Result<T> + Send + 'static,
 ) -> std::result::Result<Result<T>, tokio::task::JoinError> {
-    let outer = current();
-    let action = outer.clone().unwrap_or_else(|| Action::new(budget));
-    let budget = budget.min(action.deadline.saturating_duration_since(Instant::now()));
-    let _abandon = outer.is_none().then(|| action.abandon_on_drop());
-    let worker = {
-        let action = action.clone();
-        move || {
-            let _bound = bind(action.clone());
-            action.watch.run(f)
-        }
-    };
-    match tokio::time::timeout(budget, tokio::task::spawn_blocking(worker)).await {
-        Ok(joined) => joined,
-        Err(_elapsed) => {
-            action.abandon();
-            Ok(Err(anyhow::anyhow!(
-                "{}: {label} did not complete within {budget:?}; the X server or the target \
+    let action = Action::new(budget);
+    let _abandon = action.abandon_on_drop();
+    action.run_bounded(label, budget, f).await
+}
+
+impl Action {
+    pub(crate) async fn run_bounded<T: Send + 'static>(
+        self: &Arc<Self>,
+        label: &'static str,
+        budget: Duration,
+        f: impl FnOnce(Request<'_>) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<Result<T>, tokio::task::JoinError> {
+        let budget = budget.min(self.deadline.saturating_duration_since(Instant::now()));
+        let action = self.clone();
+        let worker = move || action.watch.run(|| f(Request::new(&action)));
+        match tokio::time::timeout(budget, tokio::task::spawn_blocking(worker)).await {
+            Ok(joined) => joined,
+            Err(_elapsed) => {
+                self.abandon();
+                Ok(Err(anyhow::anyhow!(
+                    "{}: {label} did not complete within {budget:?}; the X server or the target \
                  application may be wedged. Take a screenshot before retrying",
-                super::foreground::CODE_TIMEOUT
-            )))
+                    super::foreground::CODE_TIMEOUT
+                )))
+            }
         }
     }
 }
@@ -234,7 +238,7 @@ mod tests {
         use cua_driver_core::pacing::{scope, StepPacing, BATCH_REPORT_WINDOW};
         use cua_driver_core::window_observation::with_observer;
         let worker = || async {
-            spawn_blocking_bounded("observe", Duration::from_secs(3), || {
+            spawn_blocking_bounded("observe", Duration::from_secs(3), |_| {
                 let timeout = Duration::from_millis(800);
                 Ok(Dispatch::current().report_budget(timeout, timeout))
             })
@@ -369,10 +373,12 @@ mod tests {
         assert_eq!(peer.read(&mut [0; 4]).unwrap(), 0);
     }
 
-    fn sending_worker(sent: Arc<std::sync::atomic::AtomicUsize>) -> impl FnOnce() -> Result<()> {
-        move || {
+    fn sending_worker(
+        sent: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl FnOnce(Request<'_>) -> Result<()> {
+        move |req| {
             for _ in 0..50 {
-                admit(|| sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst))?;
+                req.admit(|| sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst))?;
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(())
@@ -416,25 +422,22 @@ mod tests {
     #[test]
     fn a_nested_worker_keeps_the_outer_deadline_and_its_timeout_ends_the_outer_call() {
         let outer = Action::new(Duration::from_millis(100));
-        let _bound = bind(outer.clone());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         let started = Instant::now();
         let inner = runtime
-            .block_on(spawn_blocking_bounded(
-                "inner",
-                Duration::from_secs(60),
-                || {
-                    std::thread::sleep(Duration::from_millis(400));
-                    Ok(())
-                },
-            ))
+            .block_on(outer.run_bounded("inner", Duration::from_secs(60), |_| {
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(())
+            }))
             .unwrap();
         assert!(inner.is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
-        admit(|| panic!("the outer call sent after its inner worker timed out")).unwrap_err();
+        outer
+            .admit(|| panic!("the outer call sent after its inner worker timed out"))
+            .unwrap_err();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -451,9 +454,9 @@ mod tests {
                 .scope(spawn_blocking_bounded(
                     "call 1",
                     Duration::from_millis(50),
-                    move || {
+                    move |req| {
                         std::thread::sleep(Duration::from_millis(100));
-                        let action = current().unwrap();
+                        let action = req.action.unwrap().clone();
                         *cleanup.lock().unwrap() = Some(std::thread::spawn(move || {
                             let _desktop = action;
                             std::thread::sleep(Duration::from_millis(300));
@@ -483,20 +486,17 @@ mod tests {
     #[test]
     fn a_nested_worker_shares_the_outer_action() {
         let outer = Action::new(Duration::from_secs(60));
-        let _bound = bind(outer.clone());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         let inner = runtime
-            .block_on(spawn_blocking_bounded(
-                "inner",
-                Duration::from_secs(60),
-                || Ok(current().unwrap()),
-            ))
+            .block_on(outer.run_bounded("inner", Duration::from_secs(60), |req| {
+                Ok(req.action.unwrap().clone())
+            }))
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&inner, &outer));
-        assert_eq!(admit(|| 1).unwrap(), 1);
+        assert_eq!(outer.admit(|| 1).unwrap(), 1);
     }
 }

@@ -5,7 +5,7 @@
 //!
 //! The GNOME Shell helper paints the agent cursor inside the compositor, so
 //! it cannot run [`crate::paint_cursor`]. It still gets the same motion: a
-//! [`PoseModel`] keeps one [`RenderStateCore`] per session, advanced by the
+//! [`PoseStream`] advances the surface's existing [`RenderMap`] by the
 //! wall clock, and every planned move becomes a [`PoseTrack`] of hotspot
 //! position, float and rotation sampled from that core. The helper only plays
 //! the samples back, then carries the float on at rest from the clock at the
@@ -17,10 +17,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use crate::{
-    CursorConfig, CursorKey, KeyedOverlayCommand, OverlayCommand, OverlayMsg, RenderMap,
-    RenderStateCore,
-};
+use crate::{KeyedOverlayCommand, OverlayCommand, OverlayMsg, RenderMap, RenderStateCore};
 
 /// Sample spacing of a [`PoseTrack`]. The helper interpolates between them.
 pub const POSE_STEP_SECS: f64 = 1.0 / 60.0;
@@ -299,58 +296,51 @@ impl RenderStateCore {
     }
 }
 
-/// Per-session cursor state for a self-animating surface, advanced by the
-/// wall clock instead of a render loop.
-pub struct PoseModel {
-    map: RenderMap<RenderStateCore>,
+/// Timing and last hotspot of a surface that animates its own cursor.
+/// All session state belongs to the renderer's shared map.
+#[derive(Default)]
+pub struct PoseStream {
     last_tick: Option<Instant>,
     /// Hotspot the surface last showed, so a session drawing on it for the
     /// first time starts from there instead of jumping.
     surface_hotspot: Option<(f64, f64)>,
 }
 
-impl PoseModel {
-    pub fn new(template: CursorConfig) -> Self {
-        Self {
-            map: RenderMap::new(template, ()),
-            last_tick: None,
-            surface_hotspot: None,
-        }
-    }
-
-    fn advance(&mut self, now: Instant) {
+impl PoseStream {
+    fn advance<P>(&mut self, map: &mut RenderMap<RenderStateCore, P>, now: Instant) {
         if let Some(last) = self.last_tick {
             let dt = now.saturating_duration_since(last).as_secs_f64();
             if dt > 0.0 {
-                self.map.tick_all(dt);
+                map.tick_all(dt);
             }
         }
         self.last_tick = Some(now);
     }
 
-    /// `key`'s cursor, created when absent. `None` for an ended session.
-    pub fn cursor_mut(&mut self, key: &str) -> Option<&mut RenderStateCore> {
-        self.map.cursor_mut(key)
-    }
-
     /// Apply one overlay message at `now`. `draws` says whether it reaches
     /// the surface. Returns the poses to play for a move or snap that does.
-    pub fn apply(&mut self, msg: &OverlayMsg, draws: bool, now: Instant) -> Option<PoseTrack> {
-        self.advance(now);
+    pub fn apply<P>(
+        &mut self,
+        map: &mut RenderMap<RenderStateCore, P>,
+        msg: &OverlayMsg,
+        draws: bool,
+        now: Instant,
+    ) -> Option<PoseTrack> {
+        self.advance(map, now);
         let OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }) = msg else {
             if let OverlayMsg::Remove(key) = msg {
                 if draws {
                     self.surface_hotspot = None;
                 }
-                self.map.remove(key.clone());
+                map.remove(key.clone());
             } else if let OverlayMsg::Revive(key) = msg {
-                self.map.revive(key.clone());
+                map.revive(key.clone());
             }
             return None;
         };
         if let OverlayCommand::MoveTo { x, y, .. } = cmd {
             let from = self.surface_hotspot.filter(|_| draws);
-            if let Some(core) = self.map.cursor_mut(key).filter(|core| !core.placed) {
+            if let Some(core) = map.cursor_mut(key).filter(|core| !core.placed) {
                 core.pos = match from {
                     Some((hx, hy)) => crate::anchor_for_pointer(hx, hy, core.heading),
                     None => crate::seed_position(*x, *y, None),
@@ -358,11 +348,11 @@ impl PoseModel {
                 core.placed = true;
             }
         }
-        self.map.apply_command(key.clone(), cmd.clone());
+        map.apply_command(key.clone(), cmd.clone());
         if !draws {
             return None;
         }
-        let core = self.map.cursors.get(key)?;
+        let core = map.cursors.get(key)?;
         let track = match cmd {
             OverlayCommand::MoveTo { .. } => core.pose_track(POSE_STEP_SECS),
             OverlayCommand::SnapTo { .. } => {
@@ -393,16 +383,6 @@ impl PoseModel {
         }
         track
     }
-
-    /// The look `key`'s cursor paints with now.
-    pub fn look(&mut self, key: &str) -> Option<PoseLook> {
-        self.map.cursor_mut(key).map(|core| core.pose_look())
-    }
-
-    /// Moves planned so far for `key`; a later move replaces an earlier one.
-    pub fn move_seq(&self, key: &CursorKey) -> Option<u64> {
-        self.map.cursors.get(key).map(|core| core.move_seq)
-    }
 }
 
 #[cfg(test)]
@@ -412,6 +392,7 @@ mod tests {
     use crate::cursor_pose::{
         FLOAT_LIFT_PT, FLOAT_SWAY_PT, FLOAT_TILT_RADIANS, LEAN_MAX_DRAG_RADIANS, LEAN_MAX_RADIANS,
     };
+    use crate::CursorConfig;
     use crate::CursorOptions;
     use std::time::Duration;
 
@@ -431,8 +412,8 @@ mod tests {
         }
     }
 
-    fn model_with(key: &str, options: CursorOptions) -> PoseModel {
-        let mut model = PoseModel::new(CursorConfig::default());
+    fn model_with(key: &str, options: CursorOptions) -> RenderMap<RenderStateCore> {
+        let mut model = RenderMap::<RenderStateCore>::new(CursorConfig::default(), ());
         model.cursor_mut(key).unwrap().options_override = Some(options);
         model
     }
@@ -450,9 +431,15 @@ mod tests {
         *track.samples.iter().find(|s| s.t == at).unwrap()
     }
 
-    fn placed_model(key: &str, options: CursorOptions, now: Instant) -> PoseModel {
+    fn placed_model(
+        key: &str,
+        options: CursorOptions,
+        now: Instant,
+    ) -> (PoseStream, RenderMap<RenderStateCore>) {
+        let mut stream = PoseStream::default();
         let mut model = model_with(key, options);
-        model.apply(
+        stream.apply(
+            &mut model,
             &cmd(
                 key,
                 OverlayCommand::SnapTo {
@@ -464,16 +451,16 @@ mod tests {
             true,
             now,
         );
-        model
+        (stream, model)
     }
 
     #[test]
     fn a_move_floats_while_travelling_and_arrives_settled_and_upright() {
         for mode in [RotateMode::Off, RotateMode::Lean, RotateMode::Heading] {
             let now = Instant::now();
-            let mut model = placed_model("s", opts(mode), now);
-            let track = model
-                .apply(&cmd("s", move_to(800.0, 500.0)), true, now)
+            let (mut stream, mut model) = placed_model("s", opts(mode), now);
+            let track = stream
+                .apply(&mut model, &cmd("s", move_to(800.0, 500.0)), true, now)
                 .expect("a move plays");
             let first = track.samples[0];
             let last = *track.samples.last().unwrap();
@@ -515,10 +502,15 @@ mod tests {
     #[test]
     fn a_drag_leans_at_most_15_degrees_and_drops_settled() {
         let now = Instant::now();
-        let mut model = placed_model("s", opts(RotateMode::Lean), now);
-        model.apply(&cmd("s", OverlayCommand::SetPressed(true)), true, now);
-        let track = model
-            .apply(&cmd("s", move_to(700.0, 160.0)), true, now)
+        let (mut stream, mut model) = placed_model("s", opts(RotateMode::Lean), now);
+        stream.apply(
+            &mut model,
+            &cmd("s", OverlayCommand::SetPressed(true)),
+            true,
+            now,
+        );
+        let track = stream
+            .apply(&mut model, &cmd("s", move_to(700.0, 160.0)), true, now)
             .unwrap();
         let peak = track
             .samples
@@ -543,9 +535,9 @@ mod tests {
     #[test]
     fn short_hops_stay_upright_and_snaps_keep_the_resting_loop() {
         let now = Instant::now();
-        let mut model = placed_model("s", opts(RotateMode::Heading), now);
-        let hop = model
-            .apply(&cmd("s", move_to(120.0, 110.0)), true, now)
+        let (mut stream, mut model) = placed_model("s", opts(RotateMode::Heading), now);
+        let hop = stream
+            .apply(&mut model, &cmd("s", move_to(120.0, 110.0)), true, now)
             .unwrap();
         // Only the float tilt, which eases out; no heading turn.
         assert!(hop
@@ -553,8 +545,9 @@ mod tests {
             .iter()
             .all(|s| s.rotation.abs() <= FLOAT_TILT_RADIANS + 1e-9));
         assert_eq!(arrival_sample(&hop).rotation, 0.0);
-        let snap = model
+        let snap = stream
             .apply(
+                &mut model,
                 &cmd(
                     "s",
                     OverlayCommand::SnapTo {
@@ -578,13 +571,13 @@ mod tests {
     #[test]
     fn the_float_phase_runs_on_across_moves() {
         let now = Instant::now();
-        let mut model = placed_model("s", opts(RotateMode::Heading), now);
-        let first = model
-            .apply(&cmd("s", move_to(700.0, 400.0)), true, now)
+        let (mut stream, mut model) = placed_model("s", opts(RotateMode::Heading), now);
+        let first = stream
+            .apply(&mut model, &cmd("s", move_to(700.0, 400.0)), true, now)
             .unwrap();
         let later = now + Duration::from_secs_f64(first.samples.last().unwrap().t + 0.7);
-        let second = model
-            .apply(&cmd("s", move_to(200.0, 500.0)), true, later)
+        let second = stream
+            .apply(&mut model, &cmd("s", move_to(200.0, 500.0)), true, later)
             .unwrap();
         // The second track starts on the clock the first one left off at,
         // 0.7 s on, rather than from phase 0.
@@ -597,11 +590,11 @@ mod tests {
     #[test]
     fn the_float_carries_over_from_rest_without_a_jump() {
         let now = Instant::now();
-        let mut model = placed_model("s", opts(RotateMode::Off), now);
+        let (mut stream, mut model) = placed_model("s", opts(RotateMode::Off), now);
         // Two seconds into the loop the resting cursor is at its peak lift.
         let later = now + Duration::from_secs(2);
-        let track = model
-            .apply(&cmd("s", move_to(900.0, 600.0)), true, later)
+        let track = stream
+            .apply(&mut model, &cmd("s", move_to(900.0, 600.0)), true, later)
             .unwrap();
         let first = track.samples[0];
         assert!(
@@ -627,26 +620,26 @@ mod tests {
             float: false,
             ..opts(RotateMode::Lean)
         };
-        let mut model = placed_model("s", options, now);
-        let track = model
-            .apply(&cmd("s", move_to(900.0, 600.0)), true, now)
+        let (mut stream, mut model) = placed_model("s", options, now);
+        let track = stream
+            .apply(&mut model, &cmd("s", move_to(900.0, 600.0)), true, now)
             .unwrap();
         assert!(track
             .samples
             .iter()
             .all(|s| s.float_dy == 0.0 && s.float_dx == 0.0));
-        assert_eq!(model.look("s").unwrap().float, None);
+        assert_eq!(model.cursor_mut("s").unwrap().pose_look().float, None);
 
-        let mut model = placed_model("r", opts(RotateMode::Heading), now);
+        let (mut stream, mut model) = placed_model("r", opts(RotateMode::Heading), now);
         model.cursor_mut("r").unwrap().visual.reduced_motion = crate::ReducedMotion::On;
-        let track = model
-            .apply(&cmd("r", move_to(900.0, 600.0)), true, now)
+        let track = stream
+            .apply(&mut model, &cmd("r", move_to(900.0, 600.0)), true, now)
             .unwrap();
         assert!(track
             .samples
             .iter()
             .all(|s| s.float_dy == 0.0 && s.float_dx == 0.0 && s.rotation == 0.0));
-        let look = model.look("r").unwrap();
+        let look = model.cursor_mut("r").unwrap().pose_look();
         assert_eq!(look.float, None);
         assert!(look.halo.is_some(), "reduced motion keeps the halo");
     }
@@ -654,47 +647,50 @@ mod tests {
     #[test]
     fn the_look_follows_cursor_halo_and_the_session_colour() {
         let mut model = model_with("a", opts(RotateMode::Off));
-        let look = model.look("a").unwrap();
+        let look = model.cursor_mut("a").unwrap().pose_look();
         assert_eq!(look.float, Some(FloatLook::DEFAULT));
         let halo = look.halo.unwrap();
         assert_eq!(halo.rgb, crate::cursor_pose::halo_rgb(None, "a"));
         assert_eq!(halo.peak_alpha, crate::cursor_pose::HALO_PEAK_ALPHA);
         assert_eq!(halo.radius_pt, crate::cursor_pose::HALO_RADIUS_PT);
         model.cursor_mut("b").unwrap().options_override = Some(opts(RotateMode::Off));
-        assert_ne!(model.look("b").unwrap().halo.unwrap().rgb, halo.rgb);
+        assert_ne!(
+            model.cursor_mut("b").unwrap().pose_look().halo.unwrap().rgb,
+            halo.rgb
+        );
 
         model.cursor_mut("a").unwrap().options_override = Some(CursorOptions {
             halo: false,
             ..opts(RotateMode::Off)
         });
-        assert_eq!(model.look("a").unwrap().halo, None);
+        assert_eq!(model.cursor_mut("a").unwrap().pose_look().halo, None);
         model.cursor_mut("b").unwrap().effects_capable = false;
-        assert_eq!(model.look("b").unwrap().halo, None);
+        assert_eq!(model.cursor_mut("b").unwrap().pose_look().halo, None);
     }
 
     #[test]
     fn a_new_session_starts_from_where_the_surface_shows_the_cursor() {
         let now = Instant::now();
-        let mut model = placed_model("a", opts(RotateMode::Off), now);
-        model.apply(&cmd("a", move_to(500.0, 400.0)), true, now);
+        let (mut stream, mut model) = placed_model("a", opts(RotateMode::Off), now);
+        stream.apply(&mut model, &cmd("a", move_to(500.0, 400.0)), true, now);
         model.cursor_mut("b").unwrap().options_override = Some(opts(RotateMode::Off));
-        let track = model
-            .apply(&cmd("b", move_to(900.0, 700.0)), true, now)
+        let track = stream
+            .apply(&mut model, &cmd("b", move_to(900.0, 700.0)), true, now)
             .unwrap();
         let start = track.samples[0];
         assert!((start.x - 500.0).abs() < 1.0 && (start.y - 400.0).abs() < 1.0);
         // A session that does not reach the surface sends nothing.
-        assert!(model
-            .apply(&cmd("c", move_to(10.0, 10.0)), false, now)
+        assert!(stream
+            .apply(&mut model, &cmd("c", move_to(10.0, 10.0)), false, now)
             .is_none());
     }
 
     #[test]
     fn the_json_carries_every_sample_and_the_look() {
         let now = Instant::now();
-        let mut model = placed_model("s", opts(RotateMode::Lean), now);
-        let track = model
-            .apply(&cmd("s", move_to(640.0, 480.0)), true, now)
+        let (mut stream, mut model) = placed_model("s", opts(RotateMode::Lean), now);
+        let track = stream
+            .apply(&mut model, &cmd("s", move_to(640.0, 480.0)), true, now)
             .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&track.to_json()).unwrap();
         let samples = parsed["samples"].as_array().unwrap();
@@ -708,7 +704,7 @@ mod tests {
         assert!(track.release_secs() > 0.0);
 
         let look: serde_json::Value =
-            serde_json::from_str(&model.look("s").unwrap().to_json()).unwrap();
+            serde_json::from_str(&model.cursor_mut("s").unwrap().pose_look().to_json()).unwrap();
         assert!(look["halo"]["rgb"].as_str().unwrap().starts_with('#'));
         assert_eq!(look["halo"]["stops"].as_array().unwrap().len(), 3);
         assert_eq!(look["float"]["secs"].as_f64().unwrap(), 4.0);
@@ -718,10 +714,10 @@ mod tests {
     #[test]
     fn an_ended_session_plays_nothing() {
         let now = Instant::now();
-        let mut model = placed_model("s", opts(RotateMode::Off), now);
-        model.apply(&OverlayMsg::Remove("s".into()), true, now);
-        assert!(model
-            .apply(&cmd("s", move_to(300.0, 300.0)), true, now)
+        let (mut stream, mut model) = placed_model("s", opts(RotateMode::Off), now);
+        stream.apply(&mut model, &OverlayMsg::Remove("s".into()), true, now);
+        assert!(stream
+            .apply(&mut model, &cmd("s", move_to(300.0, 300.0)), true, now)
             .is_none());
     }
 }

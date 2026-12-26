@@ -60,12 +60,6 @@ pub mod proc_fs;
 pub mod browser_platform;
 
 #[cfg(target_os = "linux")]
-mod browser_setup_ui;
-
-#[cfg(target_os = "linux")]
-mod browser_consent_ui;
-
-#[cfg(target_os = "linux")]
 pub mod installed_apps;
 
 #[cfg(target_os = "linux")]
@@ -84,11 +78,10 @@ pub mod atspi;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod atspi_state;
 
-// Pure Linux cold-start walk-timeout selection, Chromium/Electron identity
-// matching, and process-lifetime tracking; un-gated so unit tests run on every
+// Chromium/Electron identity matching; un-gated so its unit tests run on every
 // host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod walk_timeout;
+pub(crate) mod chromium;
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -115,11 +108,6 @@ pub mod wayland;
 // their unit tests run on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod wayland_display;
-
-// Pure generic-Wayland foreign-toplevel browser cardinality rules; un-gated so
-// their unit tests run on every host.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod wayland_browser_cardinality;
 
 // Pure generic-Wayland foreign-toplevel PID correlation, systemd user unit
 // parsing, XDG desktop-entry Exec parsing, and capture ownership verification;
@@ -326,8 +314,6 @@ pub fn register_tools_with_cursor_and_provider(
 ) -> ToolRegistry {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
-    #[cfg(target_os = "linux")]
-    wayland::overlay::set_config(cfg.clone());
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);

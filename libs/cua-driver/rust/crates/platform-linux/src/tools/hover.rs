@@ -3,8 +3,7 @@
 
 //! The buttonless branch of `click`. An overlay move never presses a button.
 
-use super::click::ClickTool;
-use crate::routes::LinuxPointer as _;
+use super::backend::Native;
 use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
     protocol::ToolResult,
@@ -12,56 +11,49 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 
 use super::impl_::{
-    foreground_budget, input_error_result, isolated_hyprland_background, named_session_cursor_key,
-    resolve_cursor_key, reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded,
-    spawn_isolated_hyprland,
+    foreground_budget, input_error_result, resolve_cursor_key, reveal_pointer_action_for,
+    screenshot_scale, spawn_blocking_bounded,
 };
+use super::seat_input;
+use crate::wayland::agent_seat::{self, Action, DeliveryRoute::Background};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CursorControlScope {
-    Agent,
-    Desktop,
-}
-
-fn cursor_control_scope(args: &Value) -> CursorControlScope {
-    match args.get("scope").and_then(Value::as_str) {
-        Some("desktop") => CursorControlScope::Desktop,
-        _ => CursorControlScope::Agent,
-    }
-}
-
-impl ClickTool {
-    pub(super) async fn hover(&self, args: Value) -> ToolResult {
-        let (x, y) = match cua_driver_core::tool_args::hover_point(&args) {
-            Ok(point) => point,
-            Err(error) => return error,
-        };
-        use cua_driver_core::tool_args::ArgsExt;
-        if cursor_control_scope(&args) == CursorControlScope::Desktop {
+impl Native {
+    pub(super) async fn move_pointer(
+        &self,
+        hover: cua_driver_core::os_backend::Hover,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Hover {
+            call,
+            point: (x, y),
+            desktop,
+            dwell_ms,
+            window,
+        } = hover;
+        if desktop {
             let xi = x.round() as i32;
             let yi = y.round() as i32;
             let wayland = crate::wayland::is_wayland();
             // X11 with dwell_ms: move the user's real pointer, wait, and return
             // what the hover caused (the only way to see a GTK3 tooltip).
             if !wayland {
-                if let Some(dwell) = args.get("dwell_ms").and_then(Value::as_u64) {
-                    return self.desktop_hover_x11(&args, (xi, yi), dwell).await;
+                if let Some(dwell) = dwell_ms {
+                    return self.desktop_hover_x11(&call, (xi, yi), dwell).await;
                 }
             }
-            let result = spawn_blocking_bounded("hover", foreground_budget(0), move || {
+            let result = spawn_blocking_bounded("hover", foreground_budget(0), move |req| {
                 // Only the Wayland routes read the input space.
                 let space = if wayland {
                     crate::wayland::DesktopInputSpace::current()?
                 } else {
                     crate::wayland::DesktopInputSpace::default()
                 };
-                crate::routes::routes().move_cursor_desktop(&space, (xi, yi))
+                crate::desktop::desktop().move_cursor_desktop(req, &space, (xi, yi))
             })
             .await;
             return match result {
                 Ok(Ok(transport)) => {
                     ToolResult::text(format!("Moved the real desktop pointer to ({xi}, {yi})."))
-                        .with_action_record(ActionExecutionRecord::cursor_move(transport, &args))
+                        .with_action_record(ActionExecutionRecord::cursor_move(transport, &call))
                 }
                 Ok(Err(error)) if crate::input::foreground::error_code(&error).is_some() => {
                     input_error_result(error)
@@ -70,13 +62,12 @@ impl ClickTool {
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
-        if let (Some(pid), Some(xid)) = (args.opt_u64("pid"), args.opt_u64("window_id")) {
-            let Ok(pid) = u32::try_from(pid) else {
-                return ToolResult::error("hover: pid out of range");
-            };
-            return self.move_over_window(&args, pid, xid).await;
+        if let Some(window) = window {
+            return self
+                .move_over_window(&call, window.pid, window.id, (x, y), dwell_ms)
+                .await;
         }
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         crate::overlay::send_command_for(cursor_id.clone(), cursor_overlay::OverlayCommand::Unpin);
         // End pointing upper-left (45°) — matches Swift's
         // `AgentCursor.animateAndWait(endAngleDegrees: 45)` convention so the
@@ -89,24 +80,26 @@ impl ClickTool {
         ))
         .with_action_record(ActionExecutionRecord::cursor_move(
             ActionTransport::AgentCursorOverlay,
-            &args,
+            &call,
         ))
     }
 }
 
-impl ClickTool {
+impl Native {
     /// `target: {kind: "window", pid, window_id}`: x/y are window screenshot
     /// pixels, as for `click`. Moves the agent cursor over that point and, on
     /// Hyprland, hovers the app there through the lane's agent seat (`HOVER`),
     /// which never touches the user's pointer, focus or stacking.
-    async fn move_over_window(&self, args: &Value, pid: u32, xid: u64) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let (mut x, mut y) = match (args.require_f64("x"), args.require_f64("y")) {
-            (Ok(x), Ok(y)) => (x, y),
-            (Err(error), _) | (_, Err(error)) => return error,
-        };
+    async fn move_over_window(
+        &self,
+        call: &cua_driver_core::call::Call,
+        pid: u32,
+        xid: u64,
+        (mut x, mut y): (f64, f64),
+        dwell_ms: Option<u64>,
+    ) -> ToolResult {
         let (shot_x, shot_y) = (x, y);
-        match screenshot_scale(&self.state, args, pid, Some(xid)) {
+        match screenshot_scale(&self.state, call, pid, Some(xid)) {
             Ok(scale) => {
                 x *= scale;
                 y *= scale;
@@ -130,7 +123,7 @@ impl ClickTool {
                 .ok()
                 .and_then(Result::ok)
         };
-        let cursor_id = resolve_cursor_key(args);
+        let cursor_id = resolve_cursor_key(call);
         crate::overlay::send_command_for(
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(xid),
@@ -141,24 +134,24 @@ impl ClickTool {
         let moved = format!(
             "Agent cursor '{cursor_id}' moved over window {xid} at ({shot_x:.0}, {shot_y:.0})"
         );
-        let delivery = crate::input::delivery::DeliveryMode::from_args(args);
+        let delivery = call.delivery;
         if !crate::wayland::is_wayland() {
             if let Some((sx, sy)) = screen {
                 return self
-                    .hover_x11(args, pid, xid, (shot_x, shot_y), (sx, sy), &moved)
+                    .hover_x11(call, pid, xid, (shot_x, shot_y), (sx, sy), dwell_ms, &moved)
                     .await;
             }
         }
-        if !isolated_hyprland_background(delivery) {
-            return window_hover_result(&moved, args, HoverOutcome::Unavailable);
+        if seat_input::route(delivery) != Some(Background) {
+            return window_hover_result(&moved, call, HoverOutcome::Unavailable);
         }
-        let owner = named_session_cursor_key(args);
-        let action = crate::wayland::hyprland_input::Action::Hover { x, y };
-        let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
-            crate::wayland::hyprland_input::execute(owner, pid, xid, action, cancellation)
+        let owner = call.named_cursor().map(str::to_owned);
+        let hover = Action::Hover { x, y };
+        let (_cancellation, dispatch) = match seat_input::spawn(call, Background, move |cancel| {
+            agent_seat::execute(owner, (pid, xid), hover.into(), Background, None, cancel)
         }) {
             Ok(dispatch) => dispatch,
-            Err(_) => return window_hover_result(&moved, args, HoverOutcome::Unavailable),
+            Err(_) => return window_hover_result(&moved, call, HoverOutcome::Unavailable),
         };
         let outcome = match dispatch.await {
             Ok(Ok(reply)) if reply["ok"] == true => HoverOutcome::Delivered,
@@ -166,12 +159,17 @@ impl ClickTool {
             Ok(Err(error)) => HoverOutcome::Unknown(error.to_string()),
             Err(error) => HoverOutcome::Unknown(error.to_string()),
         };
-        window_hover_result(&moved, args, outcome)
+        window_hover_result(&moved, call, outcome)
     }
 
     /// `scope: "desktop"` with `dwell_ms` on X11: a real-pointer hover with the
     /// same atomic observation as the background hover.
-    async fn desktop_hover_x11(&self, args: &Value, at: (i32, i32), dwell_ms: u64) -> ToolResult {
+    async fn desktop_hover_x11(
+        &self,
+        call: &cua_driver_core::call::Call,
+        at: (i32, i32),
+        dwell_ms: u64,
+    ) -> ToolResult {
         let hover = crate::input::VirtualPointerHover {
             target_window: 0,
             x: at.0,
@@ -179,8 +177,8 @@ impl ClickTool {
             dwell_ms: crate::input::clamp_hover_dwell(Some(dwell_ms)),
         };
         let budget = foreground_budget(0) + std::time::Duration::from_millis(hover.dwell_ms);
-        let observed = spawn_blocking_bounded("hover", budget, move || {
-            crate::input::send_real_pointer_hover(&hover)
+        let observed = spawn_blocking_bounded("hover", budget, move |req| {
+            crate::input::send_real_pointer_hover(req, &hover)
         })
         .await;
         match observed {
@@ -188,7 +186,7 @@ impl ClickTool {
                 let moved = format!("Moved the real desktop pointer to ({}, {})", at.0, at.1);
                 x11_hover_result(
                     &moved,
-                    args,
+                    call,
                     (f64::from(at.0), f64::from(at.1)),
                     (f64::from(at.0), f64::from(at.1)),
                     &obs,
@@ -205,25 +203,31 @@ impl ClickTool {
     #[allow(clippy::too_many_arguments)]
     async fn hover_x11(
         &self,
-        args: &Value,
+        call: &cua_driver_core::call::Call,
         pid: u32,
         xid: u64,
         shot: (f64, f64),
         screen: (f64, f64),
+        dwell_ms: Option<u64>,
         moved: &str,
     ) -> ToolResult {
         let hover = crate::input::VirtualPointerHover {
             target_window: xid,
             x: screen.0.round() as i32,
             y: screen.1.round() as i32,
-            dwell_ms: crate::input::clamp_hover_dwell(args.get("dwell_ms").and_then(Value::as_u64)),
+            dwell_ms: crate::input::clamp_hover_dwell(dwell_ms),
         };
-        let cursor_id = resolve_cursor_key(args);
+        let cursor_id = resolve_cursor_key(call);
         let dwell = hover.dwell_ms;
         let observed = spawn_blocking_bounded(
             "hover",
             foreground_budget(0) + std::time::Duration::from_millis(dwell),
-            move || crate::input::send_virtual_pointer_hover(&cursor_id, &hover),
+            move |req| {
+                crate::input::focus_guard::guarded(req, Some(pid), || {
+                    crate::input::send_virtual_pointer_hover(req, &cursor_id, &hover)
+                })
+                .map(|(observation, _)| observation)
+            },
         )
         .await;
         let obs = match observed {
@@ -239,7 +243,7 @@ impl ClickTool {
                 .await
                 .unwrap_or_default()
         };
-        x11_hover_result(moved, args, shot, screen, &obs, &texts)
+        x11_hover_result(moved, call, shot, screen, &obs, &texts)
     }
 }
 
@@ -258,7 +262,11 @@ enum HoverOutcome {
 /// What to tell the agent after a window-target move. An app that saw no
 /// hover must be named as such: the 6 Nov Omarchy run showed agents trusting
 /// an overlay-only move and clicking without the hover the task needed.
-fn window_hover_result(moved: &str, args: &Value, outcome: HoverOutcome) -> ToolResult {
+fn window_hover_result(
+    moved: &str,
+    call: &cua_driver_core::call::Call,
+    outcome: HoverOutcome,
+) -> ToolResult {
     let delivered = match &outcome {
         HoverOutcome::Delivered => Some(true),
         HoverOutcome::Unavailable => Some(false),
@@ -297,7 +305,7 @@ fn window_hover_result(moved: &str, args: &Value, outcome: HoverOutcome) -> Tool
     };
     ToolResult::text(text)
         .with_structured(structured)
-        .with_action_record(ActionExecutionRecord::cursor_move(transport, args))
+        .with_action_record(ActionExecutionRecord::cursor_move(transport, call))
 }
 
 /// Refusals of the X11 hover keep the click route's codes: an occluded or
@@ -317,7 +325,7 @@ fn hover_error_result(error: anyhow::Error, moved: &str) -> ToolResult {
 /// later call has to assume where a pointer was left.
 fn x11_hover_result(
     moved: &str,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     shot: (f64, f64),
     screen: (f64, f64),
     obs: &crate::input::HoverObservation,
@@ -419,7 +427,7 @@ fn x11_hover_result(
             ));
         }
     }
-    result.with_action_record(ActionExecutionRecord::cursor_move(transport, args))
+    result.with_action_record(ActionExecutionRecord::cursor_move(transport, call))
 }
 
 /// What a window-target move that delivered no hover means for the agent.
@@ -432,7 +440,6 @@ const NO_HOVER_NOTE: &str = " The app saw no hover: only the drawn agent cursor 
 mod x11_hover_result_tests {
     use super::x11_hover_result;
     use crate::input::{HoverObservation, HoverPopup, PopupWindow};
-    use serde_json::json;
 
     fn observation(foreground: bool) -> HoverObservation {
         HoverObservation {
@@ -465,10 +472,9 @@ mod x11_hover_result_tests {
 
     #[test]
     fn background_hover_reports_tooltip_text_and_never_the_users_pointer() {
-        let args = json!({"pid": 1, "window_id": 9, "x": 10, "y": 20});
         let result = x11_hover_result(
             "moved",
-            &args,
+            &Default::default(),
             (10.0, 20.0),
             (110.0, 220.0),
             &observation(false),
@@ -488,10 +494,9 @@ mod x11_hover_result_tests {
 
     #[test]
     fn foreground_hover_says_it_moved_the_real_pointer() {
-        let args = json!({"pid": 1, "window_id": 9, "x": 10, "y": 20});
         let result = x11_hover_result(
             "moved",
-            &args,
+            &Default::default(),
             (10.0, 20.0),
             (110.0, 220.0),
             &observation(true),
@@ -507,14 +512,15 @@ mod x11_hover_result_tests {
 mod window_hover_result_tests {
     use super::{window_hover_result, HoverOutcome};
     use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport};
-    use serde_json::json;
 
     fn text(outcome: HoverOutcome, transport: ActionTransport) -> String {
-        let args = json!({"pid": 1, "window_id": 9, "x": 10, "y": 20});
-        let result = window_hover_result("moved", &args, outcome);
+        let result = window_hover_result("moved", &Default::default(), outcome);
         assert_eq!(
             result.action_record,
-            Some(ActionExecutionRecord::cursor_move(transport, &args))
+            Some(ActionExecutionRecord::cursor_move(
+                transport,
+                &Default::default()
+            ))
         );
         serde_json::to_string(&result.content).unwrap()
     }
@@ -551,22 +557,7 @@ mod window_hover_result_tests {
 #[cfg(test)]
 mod session_cursor_target_tests {
     use super::super::impl_::ToolState;
-    use super::{cursor_control_scope, reveal_pointer_action_for, CursorControlScope};
-    use serde_json::json;
-
-    #[test]
-    fn real_pointer_control_requires_explicit_desktop_scope() {
-        assert_eq!(cursor_control_scope(&json!({})), CursorControlScope::Agent);
-        assert_eq!(
-            cursor_control_scope(&json!({"scope": "window"})),
-            CursorControlScope::Agent
-        );
-        assert_eq!(
-            cursor_control_scope(&json!({"scope": "desktop"})),
-            CursorControlScope::Desktop
-        );
-    }
-
+    use super::reveal_pointer_action_for;
     #[tokio::test]
     async fn pointer_position_survives_an_unavailable_overlay() {
         let state = ToolState::new();

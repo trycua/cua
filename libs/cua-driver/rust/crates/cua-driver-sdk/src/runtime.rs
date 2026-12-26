@@ -13,9 +13,8 @@ use cua_driver_core::{
     protocol::ToolResult as CoreToolResult,
     recording::StopBy,
     session_authorization::{
-        AuthenticatedActionConnection, DelegatedSessionRequest, EffectiveAuthorizationContext,
-        SessionAuthorizationError, SessionAuthorizationRegistry, SessionModeCeiling,
-        TrustedHostLease,
+        DelegatedSessionRequest, EffectiveAuthorizationContext, SessionAuthorizationError,
+        SessionAuthorizationRegistry, SessionModeCeiling,
     },
     session_manifest::SessionManifest,
     tool::ToolRegistry,
@@ -108,14 +107,14 @@ impl RuntimeOptions {
 
 pub(crate) struct RuntimeSession {
     runtime: Arc<DriverRuntime>,
-    authorization_registry: Arc<SessionAuthorizationRegistry>,
-    host: TrustedHostLease,
-    connection: AuthenticatedActionConnection,
     context: Arc<EffectiveAuthorizationContext>,
-    public_session: String,
 }
 
 impl RuntimeSession {
+    fn revoke(&self) {
+        self.runtime.authorization_registry.revoke(&self.context);
+    }
+
     pub(crate) async fn invoke(&self, name: &str, mut args: Value) -> Option<CoreToolResult> {
         if let Some(refusal) = self.runtime.permissions_pending_refusal() {
             return Some(refusal);
@@ -129,17 +128,14 @@ impl RuntimeSession {
         if arguments
             .get("session")
             .and_then(Value::as_str)
-            .is_some_and(|session| session != self.public_session)
+            .is_some_and(|session| Some(session) != self.context.public_session())
         {
             return Some(permission_denied_result(
                 "public session substitution does not match the bound authorization context"
                     .to_owned(),
             ));
         }
-        arguments.insert(
-            "session".to_owned(),
-            Value::String(self.public_session.clone()),
-        );
+        arguments.insert("session".to_owned(), self.context.public_session().into());
         let result = self
             .runtime
             .invoke_with_context(name, args, self.context.clone())
@@ -149,8 +145,7 @@ impl RuntimeSession {
                 .as_ref()
                 .is_some_and(|result| result.is_error != Some(true))
         {
-            self.authorization_registry
-                .revoke_connection(&self.connection);
+            self.revoke();
         }
         result
     }
@@ -158,9 +153,7 @@ impl RuntimeSession {
 
 impl Drop for RuntimeSession {
     fn drop(&mut self) {
-        self.authorization_registry
-            .revoke_connection(&self.connection);
-        self.authorization_registry.revoke_host(&self.host);
+        self.revoke();
     }
 }
 
@@ -341,8 +334,11 @@ impl DriverRuntime {
         }
     }
 
-    pub(crate) fn tools_list(&self) -> Option<Value> {
-        self.is_running().then(|| self.registry.tools_list())
+    pub(crate) fn tools_list(&self) -> Result<Option<Value>, String> {
+        if !self.is_running() {
+            return Ok(None);
+        }
+        block_on_tools_list_live(&self.registry).map(Some)
     }
 
     pub(crate) fn is_known_tool(&self, name: &str) -> bool {
@@ -363,6 +359,22 @@ impl DriverRuntime {
             cua_driver_core::tool::TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
         self.invoke_with_context_and_evidence(
             name,
+            args,
+            self.compatibility_context.clone(),
+            evidence,
+        )
+        .await
+    }
+
+    pub(crate) async fn invoke_browser_view_from_trusted_adapter(
+        &self,
+        mut args: Value,
+    ) -> Option<CoreToolResult> {
+        let evidence =
+            cua_driver_core::tool::TrustedInvocationEvidence::extract_from_adapter_args(&mut args)
+                .with_internal_browser_view();
+        self.invoke_with_context_and_evidence(
+            "browser_cdp",
             args,
             self.compatibility_context.clone(),
             evidence,
@@ -444,7 +456,7 @@ impl DriverRuntime {
                 unix_ms: now_unix_ms(),
                 tool_name: name.to_owned(),
                 adapter_ids: adapters.clone(),
-                risk_class: risk.class.as_str().to_owned(),
+                risk_class: risk.as_str().to_owned(),
                 public_session: public_session.clone(),
                 refusal_code,
             });
@@ -496,23 +508,9 @@ impl DriverRuntime {
         if !self.is_running() {
             return Err(SessionAuthorizationError::RuntimeUnavailable);
         }
-        let public_session = request.public_session.clone();
-        let transport_session = request.transport_session.clone();
-        let (host, connection) = self.authorization_registry.trusted_in_process_binding();
-        self.authorization_registry
-            .bind_delegated_session(&host, &connection, request)?;
-        let context = self.authorization_registry.resolve_delegated(
-            &connection,
-            &public_session,
-            &transport_session,
-        )?;
         Ok(Arc::new(RuntimeSession {
             runtime: self.clone(),
-            authorization_registry: self.authorization_registry.clone(),
-            host,
-            connection,
-            context,
-            public_session,
+            context: self.authorization_registry.delegate(request)?,
         }))
     }
 }
@@ -678,6 +676,34 @@ fn run_lifecycle_maintenance_pass(
     }
 }
 
+fn block_on_tools_list_live(registry: &Arc<ToolRegistry>) -> Result<Value, String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| {
+                handle.block_on(registry.tools_list_live())
+            }))
+        }
+        Ok(_) => std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new()
+                .name("cua-driver-tools-list".into())
+                .spawn_scoped(scope, || run_tools_list_on_new_runtime(registry))
+                .map_err(|error| format!("spawn tools_list helper thread: {error}"))?;
+            thread
+                .join()
+                .map_err(|_| "tools_list helper thread panicked".to_owned())?
+        }),
+        Err(_) => run_tools_list_on_new_runtime(registry),
+    }
+}
+
+fn run_tools_list_on_new_runtime(registry: &ToolRegistry) -> Result<Value, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("create tools_list runtime: {error}"))?;
+    Ok(runtime.block_on(registry.tools_list_live()))
+}
+
 /// Build the canonical SDK tool inventory without acquiring runtime ownership.
 ///
 /// This metadata-only path cannot dispatch actions and therefore remains
@@ -753,7 +779,7 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
                 .map_err(|error| error.to_string())
         },
     );
-    registry.retain_session_end_hook(recording_session_end);
+    registry.retain_hook(recording_session_end);
     registry
 }
 
@@ -1044,15 +1070,143 @@ mod tests {
             Some(&serde_json::json!("permissions_pending"))
         );
         assert!(runtime.is_running(), "awaiting is not closed");
-        assert!(runtime.tools_list().is_some(), "inventory stays reachable");
+        assert!(
+            runtime.tools_list().unwrap().is_some(),
+            "inventory stays reachable"
+        );
 
         runtime.shutdown().await;
         runtime.set_awaiting_permissions(false);
         assert!(!runtime.is_running());
+        assert!(runtime.tools_list().unwrap().is_none());
         assert!(runtime
             .invoke("get_config", serde_json::json!({}))
             .await
             .is_none());
+    }
+
+    #[test]
+    fn tools_list_runs_cleanly_outside_and_inside_tokio_runtimes() {
+        let _runtime_test = TEST_RUNTIME_LOCK.blocking_lock();
+        let runtime = std::thread::spawn(|| DriverRuntime::create(standard_options()).unwrap())
+            .join()
+            .unwrap();
+        assert!(runtime.tools_list().unwrap().is_some());
+
+        let current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        current.block_on(async {
+            assert!(runtime.tools_list().unwrap().is_some());
+            let cloned = runtime.clone();
+            assert!(tokio::task::spawn_blocking(move || cloned.tools_list())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some());
+        });
+
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        multi.block_on(async {
+            assert!(runtime.tools_list().unwrap().is_some());
+            let cloned = runtime.clone();
+            assert!(tokio::task::spawn_blocking(move || cloned.tools_list())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some());
+            runtime.shutdown().await;
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn embedded_list_tools_json_does_not_block_async_worker() {
+        use cua_driver_core::perception_client::{
+            PerceptionClient, PerceptionClientHandle, PerceptionClientResolver, ResolutionDeferred,
+        };
+        use std::sync::mpsc;
+
+        struct Gate {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        static GATE: Mutex<Option<Arc<Gate>>> = Mutex::new(None);
+
+        struct BlockingResolver;
+
+        impl PerceptionClientResolver for BlockingResolver {
+            fn fingerprint(&self) -> String {
+                "blocking".to_owned()
+            }
+
+            fn resolve(&self) -> Result<PerceptionClient, ResolutionDeferred> {
+                if let Some(gate) = GATE.lock().unwrap().clone() {
+                    let _ = gate.entered.send(());
+                    let _ = gate
+                        .release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                }
+                Ok(PerceptionClient::unavailable())
+            }
+        }
+
+        fn register_blocking_perception(registry: &mut ToolRegistry) {
+            registry
+                .register_perception_tool(PerceptionClientHandle::live(Arc::new(BlockingResolver)));
+        }
+
+        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *GATE.lock().unwrap() = Some(Arc::new(Gate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        }));
+
+        let driver = crate::CuaDriver::create_for_host(crate::DriverHostOptions {
+            cursor: cursor_overlay::CursorConfig {
+                enabled: false,
+                ..cursor_overlay::CursorConfig::default()
+            },
+            host_owns_permission_ux: false,
+            host_bundle_id: None,
+            prepare_desktop_environment: false,
+            register_host_tools: Some(register_blocking_perception),
+            authorization_host: None,
+            activity_observer: None,
+        });
+        let list_driver = driver.clone();
+        let listing = tokio::spawn(async move { list_driver.list_tools_json().await });
+
+        // Wait on the single current-thread worker until the resolver blocks on
+        // a background thread; if list_tools_json blocked this worker, the task
+        // below would never make progress and we would deadlock/time out.
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("blocking perception resolver started");
+
+        let heartbeat = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            42
+        });
+        assert_eq!(heartbeat.await.unwrap(), 42);
+        assert!(!listing.is_finished());
+
+        release_tx.send(()).unwrap();
+        let listed = listing.await.unwrap().expect("list_tools_json succeeds");
+        assert!(listed.contains("Not available now:"));
+
+        *GATE.lock().unwrap() = None;
+        driver.shutdown().await.unwrap();
     }
 
     #[tokio::test]

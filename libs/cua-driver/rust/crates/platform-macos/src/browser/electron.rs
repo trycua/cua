@@ -3,48 +3,45 @@
 
 //! Electron identity and main-process input for background drag and hover.
 
-use super::platform::loopback_ports_for_pid;
-use cua_driver_core::browser::{cdp_ws::CdpConnection, node_inspector_ws_url};
+use super::MacOsBrowserPlatform;
+use cua_driver_core::browser::{node_inspector_ws_url, BrowserPlatform, CdpConnection};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Returns true if the process at `pid` is an Electron app.
+/// Whether `pid` is an Electron app, by its own bundle or the installed
+/// bundle of the same name. Listing every running app costs tens of
+/// milliseconds, so only an app that is probably Electron is looked up there.
 pub fn is_electron(pid: i32) -> bool {
-    // The executable check below is cheap and decides most apps, so it
-    // runs first; the answer is the same either way round.
-    if exe_has_electron_framework(pid) {
-        return true;
-    }
+    let executable = crate::apps::process_command(pid);
+    let contents = executable
+        .as_deref()
+        .and_then(|path| Path::new(path).parent()?.parent());
+    contents.is_some_and(links_electron)
+        || (crate::apps::bundle_name_for_pid(pid).is_some_and(|name| installed_electron(&name))
+            && crate::apps::list_running_apps()
+                .iter()
+                .any(|app| app.pid == pid && installed_electron(&app.name)))
+}
 
-    // Look up the bundle path from list_running_apps. Listing every
-    // running app costs tens of milliseconds, so first ask whether this
-    // pid's listed name, if it is listed at all, could lead to an Electron
-    // bundle; nearly every non-Electron app is decided here.
-    let could_be_electron = crate::apps::bundle_name_for_pid(pid)
-        .and_then(|name| find_bundle_path_for_app(&name))
-        .is_some_and(|bp| {
-            std::path::Path::new(&format!(
-                "{bp}/Contents/Frameworks/Electron Framework.framework"
-            ))
-            .exists()
-        });
-    if !could_be_electron {
-        return false;
-    }
-    let apps = crate::apps::list_running_apps();
-    let app = apps.iter().find(|a| a.pid == pid);
+/// Whether the bundle with this `Contents` directory links Electron.
+fn links_electron(contents: &Path) -> bool {
+    contents
+        .join("Frameworks/Electron Framework.framework")
+        .exists()
+}
 
-    if let Some(app) = app {
-        // Try to infer bundle path from app name.
-        let bundle_path = find_bundle_path_for_app(&app.name);
-        if let Some(bp) = bundle_path {
-            let electron_fw = format!("{bp}/Contents/Frameworks/Electron Framework.framework");
-            if std::path::Path::new(&electron_fw).exists() {
-                return true;
-            }
-        }
-    }
-
-    false
+fn installed_electron(name: &str) -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    [
+        "/Applications",
+        "/Applications/Utilities",
+        "/System/Applications",
+        &format!("{home}/Applications"),
+    ]
+    .iter()
+    .map(|dir| PathBuf::from(format!("{dir}/{name}.app")))
+    .find(|bundle| bundle.exists())
+    .is_some_and(|bundle| links_electron(&bundle.join("Contents")))
 }
 
 /// Send a native input script to the application's Node inspector once.
@@ -70,12 +67,8 @@ pub(crate) async fn execute_main(javascript: &str, pid: i32) -> anyhow::Result<S
 }
 
 async fn inspector(pid: i32) -> anyhow::Result<String> {
-    let ports = || async {
-        loopback_ports_for_pid(i64::from(pid))
-            .await
-            .map_err(|_| anyhow::anyhow!("cannot read Electron listeners"))
-    };
-    let before = ports().await?;
+    let ports = || MacOsBrowserPlatform.listening_ports(i64::from(pid));
+    let before = ports().await;
     for &port in &before {
         if let Some(url) = node_inspector_ws_url(port).await {
             return Ok(url);
@@ -84,7 +77,7 @@ async fn inspector(pid: i32) -> anyhow::Result<String> {
     request_inspector(pid)?;
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        for port in ports().await? {
+        for port in ports().await {
             if !before.contains(&port) {
                 if let Some(url) = node_inspector_ws_url(port).await {
                     return Ok(url);
@@ -139,45 +132,6 @@ fn catches_signal(pid: i32, signal: libc::c_int) -> bool {
         .try_into()
         .map_or(0, u32::from_ne_bytes);
     caught & (1 << (signal - 1)) != 0
-}
-
-/// Whether the executable itself sits in a bundle that links Electron.
-fn exe_has_electron_framework(pid: i32) -> bool {
-    let Some(exe) = crate::apps::process_command(pid) else {
-        return false;
-    };
-    // e.g. /Applications/Slack.app/Contents/MacOS/Slack → look for Frameworks sibling
-    std::path::Path::new(&exe)
-        .parent()
-        .and_then(std::path::Path::parent)
-        .is_some_and(|contents| {
-            contents
-                .join("Frameworks/Electron Framework.framework")
-                .exists()
-        })
-}
-
-/// Find the .app bundle path for an app by name (searches common locations).
-fn find_bundle_path_for_app(name: &str) -> Option<String> {
-    let dirs = [
-        "/Applications",
-        "/Applications/Utilities",
-        "/System/Applications",
-    ];
-    let home = std::env::var("HOME").unwrap_or_default();
-    let user_apps = format!("{home}/Applications");
-
-    let mut all_dirs: Vec<&str> = dirs.to_vec();
-    let user_str: &str = &user_apps;
-    all_dirs.push(user_str);
-
-    for dir in all_dirs {
-        let candidate = format!("{dir}/{name}.app");
-        if std::path::Path::new(&candidate).exists() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

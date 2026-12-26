@@ -29,9 +29,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetWindow, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, GW_OWNER,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetGUIThreadInfo, GetWindow,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GW_OWNER,
 };
 
 #[derive(Debug, Clone)]
@@ -211,6 +211,28 @@ fn exact_window_from_probe(
     probe(hwnd).filter(|window| window.pid == pid && window.hwnd == hwnd)
 }
 
+/// The effective DPI of the monitor showing `hwnd`'s top-level window.
+pub(crate) fn window_monitor_dpi(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    let (mut x, mut y) = (0, 0);
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let window = if root.is_invalid() { hwnd } else { root };
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()?;
+    }
+    Some((x, y))
+}
+
+pub(crate) fn window_display_scale(hwnd: u64) -> Option<f64> {
+    window_monitor_dpi(HWND(hwnd as *mut _)).map(|(x, _)| f64::from(x) / 96.0)
+}
+
 /// Return the native owner of one exact HWND without enumerating Win32 or UIA.
 pub(crate) fn window_owner_pid(hwnd: u64) -> Option<u32> {
     let hwnd = HWND(hwnd as *mut _);
@@ -233,10 +255,12 @@ struct PostActionForegroundRelation {
     ownership_reaches_target: bool,
     actual_is_prior_owner: bool,
     click_dismissed_unowned_target: bool,
+    opened_by_click: bool,
 }
 
 fn post_action_foreground_allowed(relation: PostActionForegroundRelation) -> bool {
     relation.click_dismissed_unowned_target
+        || (relation.opened_by_click && relation.actual_live && relation.same_pid)
         || (relation.actual_live
             && relation.actual_visible
             && relation.same_pid
@@ -299,7 +323,7 @@ pub(crate) fn in_enabled_owned_dialog(pid: u32, owner: u64, control: u64) -> boo
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ForegroundTarget {
     hwnd: u64,
-    pid: u32,
+    pub(crate) pid: u32,
     owner: Option<u64>,
 }
 
@@ -330,15 +354,65 @@ pub(crate) fn foreground_matches_target_or_owned_window(
     target: ForegroundTarget,
     actual: u64,
 ) -> bool {
-    foreground_matches(target, actual, false)
+    foreground_matches(target, actual, None)
 }
 
 /// [`foreground_matches_target_or_owned_window`] after a click, which may also
 /// dismiss the owned modal by hiding it. A click that destroys or hides an
 /// unowned target leaves no owner for the foreground to return to, so Windows
 /// may activate any window; the dismissal is the click's observed effect.
-pub(crate) fn foreground_after_click_matches(target: ForegroundTarget, actual: u64) -> bool {
-    foreground_matches(target, actual, true)
+///
+/// So is a window of the same process that was not visible before the click,
+/// owned or not: a chat's image viewer, an independent form, or the hidden
+/// window behind a tray menu (#10297). `visible_before` is what
+/// [`visible_windows`] returned right before the click.
+pub(crate) fn foreground_after_click_matches(
+    target: ForegroundTarget,
+    visible_before: &[u64],
+    actual: u64,
+) -> bool {
+    foreground_matches(target, actual, Some(visible_before))
+}
+
+/// The visible top-level windows of `pid`, titled or not.
+pub(crate) fn visible_windows(pid: u32) -> Vec<u64> {
+    struct Search {
+        pid: u32,
+        found: Vec<u64>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
+        let search = &mut *(search.0 as *mut Search);
+        if IsWindowVisible(hwnd).as_bool() {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == search.pid {
+                search.found.push(hwnd.0 as u64);
+            }
+        }
+        TRUE
+    }
+    let mut search = Search {
+        pid,
+        found: Vec::new(),
+    };
+    // SAFETY: `search` outlives the synchronous enumeration that writes to it.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+    search.found
+}
+
+/// Whether the thread of `hwnd` is showing a menu.
+fn shows_menu(hwnd: HWND) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a writable struct of the declared size.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        thread != 0
+            && GetGUIThreadInfo(thread, &mut info).is_ok()
+            && (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
+    }
 }
 
 /// The window that owns `hwnd` (`GW_OWNER`), which is a dialog's main window.
@@ -365,7 +439,12 @@ pub(crate) fn window_closed_or_hidden(hwnd: u64) -> bool {
     !unsafe { IsWindow(Some(native)) }.as_bool() || !unsafe { IsWindowVisible(native) }.as_bool()
 }
 
-fn foreground_matches(target: ForegroundTarget, actual: u64, after_click: bool) -> bool {
+fn foreground_matches(
+    target: ForegroundTarget,
+    actual: u64,
+    visible_before_click: Option<&[u64]>,
+) -> bool {
+    let after_click = visible_before_click.is_some();
     let current_target_pid = window_owner_pid(target.hwnd);
     let actual_pid = window_owner_pid(actual);
     let actual_hwnd = HWND(actual as *mut _);
@@ -394,6 +473,10 @@ fn foreground_matches(target: ForegroundTarget, actual: u64, after_click: bool) 
         ownership_reaches_target,
         actual_is_prior_owner: target.owner == Some(actual),
         click_dismissed_unowned_target: after_click && target_dismissed && target.owner.is_none(),
+        opened_by_click: visible_before_click.is_some_and(|before| {
+            // A tray menu is shown by a window that itself stays hidden.
+            !before.contains(&actual) && (actual_visible || shows_menu(actual_hwnd))
+        }),
     })
 }
 
@@ -788,13 +871,23 @@ pub fn resolve_uwp_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
 /// window the frame class and reparenting that app's window under it.
 pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
     let host = super::apps::process_executable_path(host_pid)?;
-    let trusted = crate::browser_platform::system_directory_path()
-        .ok()?
-        .join("ApplicationFrameHost.exe");
+    let trusted = system_directory()?.join("ApplicationFrameHost.exe");
     if !host.eq_ignore_ascii_case(&trusted.to_string_lossy()) {
         return None;
     }
     resolve_uwp_app_pid(host_pid, frame_hwnd)
+}
+
+fn system_directory() -> Option<std::path::PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer outlives the call, which reports the size it needs.
+    let length = unsafe {
+        windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buffer))
+    };
+    let path = buffer
+        .get(..length as usize)
+        .filter(|path| !path.is_empty())?;
+    Some(String::from_utf16_lossy(path).into())
 }
 
 fn trusted_windows_directory() -> Option<String> {
@@ -1042,7 +1135,26 @@ mod exact_window_tests {
             ownership_reaches_target,
             actual_is_prior_owner: false,
             click_dismissed_unowned_target: false,
+            opened_by_click: false,
         }
+    }
+
+    /// #10297: `new Form().Show()`, a chat's image viewer or a tray menu.
+    #[test]
+    fn an_unowned_window_the_click_opened_in_the_same_process_is_allowed() {
+        let mut opened = relation(false, true, false);
+        assert!(!post_action_foreground_allowed(opened));
+        opened.opened_by_click = true;
+        assert!(post_action_foreground_allowed(opened));
+        // The window behind a tray menu is hidden.
+        opened.actual_visible = false;
+        assert!(post_action_foreground_allowed(opened));
+        // Another process came to the front by itself.
+        opened.same_pid = false;
+        assert!(!post_action_foreground_allowed(opened));
+        opened.same_pid = true;
+        opened.actual_live = false;
+        assert!(!post_action_foreground_allowed(opened));
     }
 
     #[test]

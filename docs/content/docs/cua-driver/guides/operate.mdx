@@ -211,7 +211,9 @@ cua-driver update --apply
 ```
 
 `check-update` only checks (`--json` for scripts, `--no-cache` to skip the
-1-hour cache). The `check_for_update` MCP tool runs the same check.
+1-hour cache). The `check_for_update` MCP tool runs the same check. If the
+lookup fails, `error` gives the reason, and `latest_version` keeps the last
+cached answer when there is one.
 `update --apply` runs the canonical installer. On macOS it reloads the active
 LaunchAgent above with its saved arguments and environment. An unloaded job
 stays unloaded. For other setups, restart the daemon with your usual start

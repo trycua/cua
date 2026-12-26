@@ -391,6 +391,28 @@ mod tests {
     }
 
     #[test]
+    fn packed_browser_guide_slices_cleanly_at_cli_marker() {
+        let packed = resource_text("BROWSER.md", true).expect("packed BROWSER.md");
+        assert!(packed.contains("Page.navigate"));
+        assert!(packed.contains("V8"));
+        for forbidden in [
+            "browser_",
+            "get_browser_state",
+            "sleep_ms",
+            "QuickJS",
+            "\"script\"",
+        ] {
+            assert!(
+                !packed.contains(forbidden),
+                "packed BROWSER.md leaked {forbidden:?}"
+            );
+        }
+        let full = resource_text("BROWSER.md", false).expect("full BROWSER.md");
+        assert!(full.contains("browser_cdp"));
+        assert!(full.contains("browser_prepare"));
+    }
+
+    #[test]
     fn only_supported_methods_and_capabilities_are_exposed() {
         assert_eq!(
             capabilities(),

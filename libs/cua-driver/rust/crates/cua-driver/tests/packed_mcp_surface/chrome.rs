@@ -106,7 +106,10 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     loop {
         let list = client.call("apps", json!({}));
         if text(&list).contains("Browser MCP test") && text(&list).contains(&pid.to_string()) {
-            assert!(text(&list).contains(r#""cdp":"available""#), "{list}");
+            assert!(
+                text(&list).contains(r#""cdp":"endpoint_required""#),
+                "{list}"
+            );
             break;
         }
         assert!(Instant::now() < deadline, "Chrome window missing: {list}");
@@ -157,7 +160,6 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     let mut other = Client::start(&["--direct", "--foreground"]).unwrap();
     let list = other.call("apps", json!({}));
     assert!(text(&list).contains(r#""cdp":"grant_required""#), "{list}");
-    assert!(!text(&list).contains(r#""cdp":"available""#), "{list}");
     for args in [json!({}), json!({"pid":pid})] {
         let denied = other.call("browser", args);
         assert_eq!(denied["result"]["isError"], true, "{denied}");

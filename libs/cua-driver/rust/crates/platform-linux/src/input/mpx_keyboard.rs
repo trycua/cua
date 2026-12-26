@@ -37,47 +37,6 @@ const MAX_EVDEV_KEY: u16 = 0xff;
 const DELIVERY_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1500);
 const UNCONFIRMED_STEPS: usize = 8;
 
-/// A session's plugged-in uinput keyboard and the id the X server gave its
-/// slave device. A session has a keyboard exactly while it is in
-/// [`uinput_keyboards`]: [`plugged_keyboard`] adds it once it is warm,
-/// [`unplug_keyboard`] drops it (used when a call ends with unread keys so the
-/// kernel discards whatever the server has not read), and [`park_keyboard`]
-/// moves a clean idle keyboard into the process-local pool in pooling mode so
-/// later sessions reuse it without a hotplug cycle. See
-/// `models/virtual_keyboard.tla`.
-pub(super) struct Keyboard {
-    device: Mutex<VirtualDevice>,
-    slave_id: i32,
-    device_name: String,
-}
-
-static UINPUT_KEYBOARDS: OnceLock<Mutex<HashMap<String, Arc<Keyboard>>>> = OnceLock::new();
-static POOLED_UINPUT_KEYBOARDS: OnceLock<Mutex<SlavePool<Arc<Keyboard>>>> = OnceLock::new();
-
-fn uinput_keyboards() -> &'static Mutex<HashMap<String, Arc<Keyboard>>> {
-    UINPUT_KEYBOARDS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn pooled_uinput_keyboards() -> &'static Mutex<SlavePool<Arc<Keyboard>>> {
-    POOLED_UINPUT_KEYBOARDS.get_or_init(|| Mutex::new(SlavePool::new()))
-}
-
-pub(super) fn take_keyboard(cursor_id: &str) -> Option<Arc<Keyboard>> {
-    uinput_keyboards().lock().unwrap().remove(cursor_id)
-}
-
-pub(super) fn unplug_keyboard(cursor_id: &str) {
-    let _ = take_keyboard(cursor_id);
-}
-
-pub(super) fn park_keyboard(keyboard: Arc<Keyboard>) {
-    pooled_uinput_keyboards().lock().unwrap().push(ParkedSlave {
-        slave_id: keyboard.slave_id,
-        device_name: keyboard.device_name.clone(),
-        device: keyboard,
-    });
-}
-
 fn slave_keyboard_name(master_name: &str) -> String {
     format!("{master_name}{UINPUT_KEYBOARD_SUFFIX}")
 }
@@ -246,7 +205,7 @@ pub struct KeyboardDeliveryReport {
     pub skipped_characters: Vec<char>,
     /// What the background focus guard observed and restored around the
     /// delivery (attached by the tool layer; `None` when it did not run).
-    pub focus_guard: Option<super::focus_guard::FocusGuardReport>,
+    pub focus_guard: Option<super::FocusGuardReport>,
     /// Stuck input the virtual master still held from an earlier aborted
     /// action and that was released before this delivery (`button1`,
     /// `modifiers(...)`); see `release_stuck_virtual_input`.
@@ -341,87 +300,109 @@ fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
     })
 }
 
-/// The session's plugged-in keyboard, reusing a live parked keyboard from the
-/// process-local pool in pooling mode or plugging a fresh one in when none is
-/// available; creates or claims the master pair through `ensure_master_pointer`
-/// when needed.
-fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)> {
-    let ids = ensure_master_pointer(cursor_id)?;
-    if let Some(keyboard) = uinput_keyboards().lock().unwrap().get(cursor_id).cloned() {
-        return Ok((ids, keyboard));
+struct Session {
+    pool: MpxGuard,
+    id: String,
+}
+
+impl Session {
+    /// A popup must reuse its existing owner's pair without extending its life.
+    fn open(session: Option<&str>, target_window: u64) -> Result<Self> {
+        if let Some(id) = session {
+            return Ok(Self {
+                pool: mpx_op_guard(id),
+                id: id.to_owned(),
+            });
+        }
+        let pool = mpx();
+        Ok(Self {
+            id: pool.popup_owner(target_window)?,
+            pool,
+        })
     }
 
-    let display = open_display()?;
-    let result = (|| -> Result<(MasterPointerIds, Arc<Keyboard>)> {
-        let devices = xi2_query_devices_info(display)?;
-        if !devices.iter().any(|device| {
-            device.device_id == ids.keyboard_id && device.use_ == x11::xinput2::XIMasterKeyboard
-        }) {
-            bail!("master keyboard {} vanished", ids.keyboard_id);
+    fn master(
+        &mut self,
+        req: Request<'_>,
+        display: *mut x11::xlib::Display,
+    ) -> Result<&mut Master> {
+        let id = &self.id;
+        let pool = &mut *self.pool;
+        let ids = pool.ensure_master(req, display, id, crate::desktop::kde_x11())?;
+        if pool.masters[id].keyboard.is_none() {
+            let keyboard = plugged_keyboard(req, display, id, ids, pool)?;
+            pool.masters.get_mut(id).expect("ensured master").keyboard = Some(keyboard);
         }
-        let reused = if MasterMode::current().takes_from_pool() {
-            pooled_uinput_keyboards().lock().unwrap().take_matching(
-                &devices,
-                x11::xinput2::XISlaveKeyboard,
-                ids.keyboard_id,
-            )
-        } else {
-            None
-        };
-        if let Some((parked, attachment)) = reused {
-            let keyboard = parked.device;
-            if x11_mpx_pool::needs_reattach(attachment, ids.keyboard_id) {
-                attach_slave_to_master(display, keyboard.slave_id, ids.keyboard_id)?;
-                disable_key_repeat(display, keyboard.slave_id)?;
-                warm_up_keyboard(display, cursor_id, keyboard.clone())?;
-            }
-            uinput_keyboards()
-                .lock()
-                .unwrap()
-                .insert(cursor_id.to_owned(), keyboard.clone());
-            return Ok((ids, keyboard));
-        }
+        Ok(pool.masters.get_mut(id).expect("ensured master"))
+    }
+}
 
-        // Derive the slave name from this process's own owner/nonce rather than
-        // the pooled master's name so two processes sharing a pooled master
-        // pair never collide on an already-parked uinput keyboard.
-        let base = master_pointer_name(cursor_id);
-        let device_name = normalize_uinput_device_name(&slave_keyboard_name(&base));
-        // A keyboard unplugged by an earlier call can still be listed under
-        // this name; never attach it in place of the new one.
-        let deadline = crate::interaction::operation_deadline(Duration::from_secs(5));
-        while xi2_query_devices(display)?
-            .iter()
-            .any(|(_, _, name)| *name == device_name)
-        {
-            if std::time::Instant::now() >= deadline {
-                bail!("the unplugged '{device_name}' is still listed");
-            }
-            crate::interaction::pause(Duration::from_millis(20));
+/// Attach a healthy parked keyboard or warm up a new one. The caller owns
+/// the display and the MPX pool until the last raw key event is drained.
+fn plugged_keyboard(
+    req: Request<'_>,
+    display: *mut x11::xlib::Display,
+    cursor_id: &str,
+    ids: MasterPointerIds,
+    pool: &mut Mpx,
+) -> Result<Slave> {
+    let devices = xi2_query_devices_info(display)?;
+    if !devices.iter().any(|device| {
+        device.device_id == ids.keyboard_id && device.use_ == x11::xinput2::XIMasterKeyboard
+    }) {
+        bail!("master keyboard {} vanished", ids.keyboard_id);
+    }
+    let reused = if pool.mode.takes_from_pool() {
+        pool.keyboards
+            .take_matching(&devices, x11::xinput2::XISlaveKeyboard, ids.keyboard_id)
+    } else {
+        None
+    };
+    if let Some((keyboard, attachment)) = reused {
+        if !x11_mpx_pool::needs_reattach(attachment, ids.keyboard_id) {
+            return Ok(keyboard);
         }
-        let device = Mutex::new(create_uinput_keyboard(&device_name)?);
-        let slave_id = wait_for_slave_id(
-            display,
-            &device_name,
-            x11::xinput2::XISlaveKeyboard,
-            Duration::from_secs(5),
-        )?;
-        attach_slave_to_master(display, slave_id, ids.keyboard_id)?;
-        disable_key_repeat(display, slave_id)?;
-        let keyboard = Arc::new(Keyboard {
+        attach_slave_to_master(display, keyboard.slave_id, ids.keyboard_id)?;
+        disable_key_repeat(display, keyboard.slave_id)?;
+        return warm_up_keyboard(req, display, keyboard);
+    }
+
+    // Derive the slave name from this process's own owner/nonce rather than
+    // the pooled master's name so two processes sharing a pooled master
+    // pair never collide on an already-parked uinput keyboard.
+    let base = pool.master_pointer_name(cursor_id);
+    let device_name = normalize_uinput_device_name(&slave_keyboard_name(&base));
+    // A keyboard unplugged by an earlier call can still be listed under
+    // this name; never attach it in place of the new one.
+    let deadline = req.deadline(Duration::from_secs(5));
+    while xi2_query_devices(display)?
+        .iter()
+        .any(|(_, _, name)| *name == device_name)
+    {
+        if std::time::Instant::now() >= deadline {
+            bail!("the unplugged '{device_name}' is still listed");
+        }
+        req.pause(Duration::from_millis(20));
+    }
+    let device = create_uinput_keyboard(&device_name)?;
+    let slave_id = wait_for_slave_id(
+        req,
+        display,
+        &device_name,
+        x11::xinput2::XISlaveKeyboard,
+        Duration::from_secs(5),
+    )?;
+    attach_slave_to_master(display, slave_id, ids.keyboard_id)?;
+    disable_key_repeat(display, slave_id)?;
+    warm_up_keyboard(
+        req,
+        display,
+        Slave {
             device,
             slave_id,
             device_name,
-        });
-        warm_up_keyboard(display, cursor_id, keyboard.clone())?;
-        uinput_keyboards()
-            .lock()
-            .unwrap()
-            .insert(cursor_id.to_owned(), keyboard.clone());
-        Ok((ids, keyboard))
-    })();
-    unsafe { x11::xlib::XCloseDisplay(display) };
-    result
+        },
+    )
 }
 
 /// Turn off the server's key repeat (XKB `RepeatKeys`) for the keyboard.
@@ -470,11 +451,12 @@ const WARM_UP_EVDEV_CODE: u16 = WARM_UP_X_KEYCODE as u16 - X_KEYCODE_OFFSET;
 /// wait until the server reports it back, so the real text starts on a warm
 /// device with nothing unread.
 fn warm_up_keyboard(
+    req: Request<'_>,
     display: *mut x11::xlib::Display,
-    cursor_id: &str,
-    keyboard: Arc<Keyboard>,
-) -> Result<()> {
-    let mut probe = Delivery::begin(display, cursor_id, keyboard)?;
+    keyboard: Slave,
+) -> Result<Slave> {
+    let mut slot = Some(keyboard);
+    let mut probe = Delivery::begin(req, display, &mut slot)?;
     for press in [true, false] {
         probe.write(KeyStep {
             evdev_code: WARM_UP_EVDEV_CODE,
@@ -490,7 +472,8 @@ fn warm_up_keyboard(
     }
     // Give clients a beat to process the hierarchy/keymap change.
     sleep(Duration::from_millis(120));
-    Ok(())
+    drop(probe);
+    slot.context("keyboard disconnected during warm-up")
 }
 
 /// Shift keycode from the server's modifier map (modifier index 0).
@@ -592,10 +575,11 @@ fn next_raw_key(
 /// unplugs the keyboard. So a keyboard that stays plugged in has no key down
 /// and nothing unread, and the next call's count starts from zero.
 struct Delivery<'a> {
+    req: Request<'a>,
     display: *mut x11::xlib::Display,
     xi_opcode: std::os::raw::c_int,
-    cursor_id: &'a str,
-    keyboard: Arc<Keyboard>,
+    keyboard: &'a mut Option<Slave>,
+    slave_id: i32,
     written: usize,
     read: usize,
     down: Vec<u16>,
@@ -603,17 +587,19 @@ struct Delivery<'a> {
 
 impl<'a> Delivery<'a> {
     fn begin(
+        req: Request<'a>,
         display: *mut x11::xlib::Display,
-        cursor_id: &'a str,
-        keyboard: Arc<Keyboard>,
+        keyboard: &'a mut Option<Slave>,
     ) -> Result<Self> {
         let xi_opcode = xinput_opcode(display)
             .ok_or_else(|| anyhow!("virtual keyboard delivery requires XInput2"))?;
-        select_raw_key_events(display, keyboard.slave_id)?;
+        let slave_id = keyboard.as_ref().context("missing keyboard")?.slave_id;
+        select_raw_key_events(display, slave_id)?;
         Ok(Self {
             display,
+            req,
             xi_opcode,
-            cursor_id,
+            slave_id,
             keyboard,
             written: 0,
             read: 0,
@@ -627,10 +613,14 @@ impl<'a> Delivery<'a> {
             step.evdev_code,
             i32::from(step.press),
         )];
-        let mut device = self.keyboard.device.lock().unwrap();
+        let device = &mut self
+            .keyboard
+            .as_mut()
+            .expect("plugged in until drop")
+            .device;
         // A call that ran out of time presses nothing more, but always releases.
         let emitted = if step.press {
-            super::action::admit(|| device.emit(&event))?
+            self.req.admit(|| device.emit(&event))?
         } else {
             device.emit(&event)
         };
@@ -649,12 +639,7 @@ impl<'a> Delivery<'a> {
     fn read_all(&mut self) -> bool {
         while self.read < self.written {
             let deadline = std::time::Instant::now() + DELIVERY_CONFIRM_TIMEOUT;
-            if !next_raw_key(
-                self.display,
-                self.xi_opcode,
-                self.keyboard.slave_id,
-                deadline,
-            ) {
+            if !next_raw_key(self.display, self.xi_opcode, self.slave_id, deadline) {
                 return false;
             }
             self.read += 1;
@@ -674,7 +659,7 @@ impl Drop for Delivery<'_> {
             });
         }
         if self.read < self.written {
-            unplug_keyboard(self.cursor_id);
+            self.keyboard.take();
         }
     }
 }
@@ -689,8 +674,8 @@ struct Keymap {
 }
 
 impl Keymap {
-    fn load() -> Result<Self> {
-        let (conn, _) = connect_x11_for_input()?;
+    fn load(req: Request<'_>) -> Result<Self> {
+        let (conn, _) = connect_x11_for_input(req)?;
         let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
         let shift = shift_keycode(&conn);
         Ok(Self {
@@ -698,18 +683,6 @@ impl Keymap {
             mapping,
             shift,
         })
-    }
-}
-
-/// Take the MPX operation lock for a call on `session`, or, with no session,
-/// for the live session whose click opened the `target_window` popup.
-fn session_guard(
-    session: Option<&str>,
-    target_window: u64,
-) -> Result<(std::sync::MutexGuard<'static, ()>, String)> {
-    match session {
-        Some(cursor_id) => Ok((mpx_op_guard(cursor_id), cursor_id.to_owned())),
-        None => popup_owner_guard(target_window),
     }
 }
 
@@ -747,7 +720,7 @@ impl StepPacing {
 /// keeps any spare-keycode remaps alive until the server has processed the
 /// events and the target has been synced / waited out the idle window.
 fn deliver(
-    cursor_id: &str,
+    mut session: Session,
     target_window: u64,
     steps: &[KeyStep],
     boundaries: &[usize],
@@ -757,22 +730,24 @@ fn deliver(
 ) -> Result<KeyboardDeliveryReport> {
     // The kernel drops a press of a held key and a release of a free one, so
     // the server would never report them and the confirm count would stall.
+    let req = client.req;
     let steps = &state_changes(steps);
-    let display = open_display()?;
-    let result = (|| -> Result<KeyboardDeliveryReport> {
+    let result = with_display(|display| {
         supports_parallel_pointer_injection(display)?;
-        let mut major = 2;
-        let mut minor = 3;
-        let rc = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
-        if rc != 0 {
-            bail!("XIQueryVersion failed with status {rc}");
-        }
-        let (ids, keyboard) = plugged_keyboard(cursor_id)?;
-
+        require_xi2(display)?;
+        let cursor_id = session.id.clone();
+        let master = session.master(req, display)?;
+        let ids = master.ids;
         let window = target_window as x11::xlib::Window;
         let core_before = core_focus(display);
-        let released_stuck = release_stuck_virtual_input(cursor_id, display, ids, &keyboard.device);
-        let mut delivery = Delivery::begin(display, cursor_id, keyboard)?;
+        let released_stuck = release_stuck_virtual_input(
+            &cursor_id,
+            display,
+            ids,
+            master.pointer.as_mut(),
+            &mut master.keyboard.as_mut().expect("keyboard attached").device,
+        );
+        let mut delivery = Delivery::begin(req, display, &mut master.keyboard)?;
         // A BadWindow/BadMatch from XISetFocus (target unmapped meanwhile) must
         // surface as an error, not take the daemon down through Xlib's default
         // handler.
@@ -842,7 +817,7 @@ fn deliver(
                 );
             }
             if !step.press && boundaries.binary_search(&sent).is_ok() {
-                pause_unless_zero(crate::x11_text_plan::boundary_pause(pause));
+                pause_unless_zero(req, crate::x11_text_plan::boundary_pause(pause));
             }
         }
         let delivery_confirmed = delivery.read_all();
@@ -871,15 +846,10 @@ fn deliver(
             path: MPX_UINPUT_PATH,
             grab_popup: None,
         })
-    })();
+    });
     // The delivery has ended, and unplugged a keyboard with unread keys, so
     // the server reads none of them under the restored keymap.
     drop(client);
-    // The master pair is retained for reuse. Per-call teardown would hot-plug
-    // a uinput keyboard and churn the XInput hierarchy on every keystroke
-    // batch — enough to crash LibreOffice VCL. The pair is released (pooled, or
-    // removed under the opt-in) on end_session / idle / startup recovery instead.
-    unsafe { x11::xlib::XCloseDisplay(display) };
     result
 }
 
@@ -936,43 +906,57 @@ fn confirm_points(steps: &[KeyStep]) -> Vec<usize> {
 /// Type `text` into `target_window` without touching the core focus or the
 /// user's pointer. See the module docs for the mechanism.
 pub fn send_virtual_keyboard_text(
+    req: Request<'_>,
     cursor_id: &str,
     target_window: u64,
     text: &str,
 ) -> Result<KeyboardDeliveryReport> {
-    send_virtual_keyboard_text_paced(cursor_id, target_window, text, super::TypePacing::default())
+    send_virtual_keyboard_text_paced(
+        req,
+        cursor_id,
+        target_window,
+        text,
+        super::TypePacing::default(),
+    )
 }
 
 /// [`send_virtual_keyboard_text`] with the `delay_ms` contract in `pacing`.
 pub fn send_virtual_keyboard_text_paced(
+    req: Request<'_>,
     cursor_id: &str,
     target_window: u64,
     text: &str,
     pacing: super::TypePacing,
 ) -> Result<KeyboardDeliveryReport> {
-    keyboard_text(Some(cursor_id), target_window, text, pacing)
+    keyboard_text(req, Some(cursor_id), target_window, text, pacing)
 }
 
-pub fn send_popup_keyboard_text(popup: u64, text: &str) -> Result<KeyboardDeliveryReport> {
-    send_popup_keyboard_text_paced(popup, text, super::TypePacing::default())
+pub fn send_popup_keyboard_text(
+    req: Request<'_>,
+    popup: u64,
+    text: &str,
+) -> Result<KeyboardDeliveryReport> {
+    send_popup_keyboard_text_paced(req, popup, text, super::TypePacing::default())
 }
 
 pub fn send_popup_keyboard_text_paced(
+    req: Request<'_>,
     popup: u64,
     text: &str,
     pacing: super::TypePacing,
 ) -> Result<KeyboardDeliveryReport> {
-    keyboard_text(None, popup, text, pacing)
+    keyboard_text(req, None, popup, text, pacing)
 }
 
 fn keyboard_text(
+    req: Request<'_>,
     session: Option<&str>,
     target_window: u64,
     text: &str,
     pacing: super::TypePacing,
 ) -> Result<KeyboardDeliveryReport> {
-    let (_op, cursor_id) = session_guard(session, target_window)?;
-    let keymap = Keymap::load()?;
+    let session = Session::open(session, target_window)?;
+    let keymap = Keymap::load(req)?;
     // Characters absent from columns 0 and 1 (a sparse layout, an AltGr-only
     // glyph, or a non-Latin glyph) are hosted on spare keycodes, with a guard
     // that restores the map after delivery. plan_single_batch allocates
@@ -983,14 +967,14 @@ fn keyboard_text(
         keymap.mapping.keysyms_per_keycode,
         &keymap.mapping.keysyms,
     )?;
-    let mut client = TextClient::new(&keymap.conn, Some(target_window as Window));
+    let mut client = TextClient::new(req, &keymap.conn, Some(target_window as Window));
     client.bind_batch(keymap.mapping.keysyms_per_keycode, &batch.bindings)?;
     if !batch.bindings.is_empty() {
         client.wait_after_bind();
     }
     let (steps, boundaries) = plan_batch_steps(&batch.keys, keymap.shift);
     deliver(
-        &cursor_id,
+        session,
         target_window,
         &steps,
         &boundaries,
@@ -1003,36 +987,39 @@ fn keyboard_text(
 /// Press `key` with `modifiers` held, into `target_window`, without touching
 /// the core focus or the user's pointer.
 pub fn send_virtual_keyboard_key(
+    req: Request<'_>,
     cursor_id: &str,
     target_window: u64,
     key: &str,
     modifiers: &[&str],
 ) -> Result<KeyboardDeliveryReport> {
-    keyboard_key(Some(cursor_id), target_window, key, modifiers)
+    keyboard_key(req, Some(cursor_id), target_window, key, modifiers)
 }
 
 pub fn send_popup_keyboard_key(
+    req: Request<'_>,
     popup: u64,
     key: &str,
     modifiers: &[&str],
 ) -> Result<KeyboardDeliveryReport> {
-    keyboard_key(None, popup, key, modifiers)
+    keyboard_key(req, None, popup, key, modifiers)
 }
 
 fn keyboard_key(
+    req: Request<'_>,
     session: Option<&str>,
     target_window: u64,
     key: &str,
     modifiers: &[&str],
 ) -> Result<KeyboardDeliveryReport> {
-    let (_op, cursor_id) = session_guard(session, target_window)?;
-    let mut keymap = Keymap::load()?;
+    let session = Session::open(session, target_window)?;
+    let mut keymap = Keymap::load(req)?;
     let mut guards = Vec::new();
     let mut modifier_keycodes = Vec::with_capacity(modifiers.len());
     for modifier in modifiers {
         let keysym = key_name_to_keysym(modifier)?;
         let (keycode, guard) =
-            keycode_for_keysym(&keymap.conn, &mut keymap.mapping, keysym, modifier)?;
+            keycode_for_keysym(req, &keymap.conn, &mut keymap.mapping, keysym, modifier)?;
         guards.extend(guard);
         modifier_keycodes.push(keycode);
     }
@@ -1041,19 +1028,19 @@ fn keyboard_key(
         Some(found) => found,
         None => {
             let (keycode, guard) =
-                keycode_for_keysym(&keymap.conn, &mut keymap.mapping, keysym, key)?;
+                keycode_for_keysym(req, &keymap.conn, &mut keymap.mapping, keysym, key)?;
             guards.extend(guard);
             (keycode, false)
         }
     };
     let steps = plan_chord(&modifier_keycodes, keycode, needs_shift, keymap.shift);
-    let mut client = TextClient::new(&keymap.conn, Some(target_window as Window));
+    let mut client = TextClient::new(req, &keymap.conn, Some(target_window as Window));
     client.adopt_guards(guards);
     if !client.borrowed.is_empty() {
         client.wait_after_bind();
     }
     deliver(
-        &cursor_id,
+        session,
         target_window,
         &steps,
         &[],
@@ -1069,9 +1056,11 @@ mod tests {
 
     #[test]
     fn keys_for_an_unowned_popup_report_the_owner_gone_before_any_keymap_work() {
-        let text = send_popup_keyboard_text(90_777, "\u{1F600}x").unwrap_err();
+        let text = send_popup_keyboard_text(Request::default(), 90_777, "\u{1F600}x").unwrap_err();
         assert!(text.is::<PopupOwnerGone>());
-        let key = send_popup_keyboard_key(90_777, "NoSuchKey", &["NoSuchModifier"]).unwrap_err();
+        let key =
+            send_popup_keyboard_key(Request::default(), 90_777, "NoSuchKey", &["NoSuchModifier"])
+                .unwrap_err();
         assert!(key.is::<PopupOwnerGone>());
     }
 
@@ -1411,12 +1400,13 @@ mod tests {
 
     #[test]
     fn slave_keyboard_names_from_master_pointer_name_are_unique_and_bounded() {
-        let first = normalize_uinput_device_name(&slave_keyboard_name(&master_pointer_name(
-            &"k".repeat(200),
-        )));
-        let second = normalize_uinput_device_name(&slave_keyboard_name(&master_pointer_name(
-            &"k".repeat(200),
-        )));
+        let mut pool = Mpx::default();
+        let first = normalize_uinput_device_name(&slave_keyboard_name(
+            &pool.master_pointer_name(&"k".repeat(200)),
+        ));
+        let second = normalize_uinput_device_name(&slave_keyboard_name(
+            &pool.master_pointer_name(&"k".repeat(200)),
+        ));
         assert_ne!(first, second);
         assert!(first.len() <= EVDEV_UINPUT_NAME_MAX_BYTES, "{first}");
         assert!(first.ends_with(UINPUT_KEYBOARD_SUFFIX), "{first}");

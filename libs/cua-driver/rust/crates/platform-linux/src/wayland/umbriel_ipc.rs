@@ -10,20 +10,28 @@
 //! Each request opens a connection to `UMBRIEL_SOCKET`, attests that its peer
 //! PID matches `WAYLAND_DISPLAY`, and finishes by its deadline.
 
+use super::capture::{exact_toplevel, screencopy_output};
+use super::compositor::{
+    tree_transaction, Body, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
+};
+use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
+use super::identity::windows as ids;
+use super::windows::{apply_pid_filter, window_info};
+use crate::input::Request;
+use crate::routes::{Backend, Outcome};
+use cua_driver_core::desktop_state::foreground::operation_deadline;
+use cua_driver_core::image_utils::CapturedImage;
 use std::collections::HashMap;
-use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::compositor_peer::{peer_pid, wayland_socket_with_timeout};
+use crate::wayland_display::IpcCompositor::Umbriel;
 
 const QUERY_CAP: Duration = Duration::from_secs(1);
 const FOCUS_CAP: Duration = Duration::from_secs(2);
@@ -32,30 +40,7 @@ const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// stays safely below JS `Number.MAX_SAFE_INTEGER` (2^53 - 1).
 const WINDOW_ID_HEX_DIGITS: usize = 13;
 
-/// Compositor PID first attested for `UMBRIEL_SOCKET` in this process. Once
-/// recognised, a changed peer or dropped socket refuses rather than falling
-/// back to generic foreign-toplevel discovery.
-static RECOGNIZED: OnceLock<libc::pid_t> = OnceLock::new();
-/// Set when `UMBRIEL_SOCKET` is lastingly unrelated to this Wayland session so
-/// non-Umbriel desktops do not re-probe on every call.
-static UNRELATED: OnceLock<()> = OnceLock::new();
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Window {
-    pub id: u64,
-    pub raw_id: String,
-    pub pid: u32,
-    pub title: String,
-    pub app_id: String,
-    pub output: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub focused: bool,
-    pub visible: bool,
-    pub fullscreen: bool,
-}
+use super::window_tree::{Surface, Window};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 struct OutputPos {
@@ -130,22 +115,6 @@ struct RawWindow {
     scratchpad: String,
 }
 
-fn remaining(deadline: Instant) -> Result<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        bail!("Umbriel IPC timed out");
-    }
-    Ok(left)
-}
-
-fn socket_path() -> Result<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("UMBRIEL_SOCKET").context("missing UMBRIEL_SOCKET")?);
-    if !path.is_absolute() {
-        bail!("UMBRIEL_SOCKET must be an absolute path");
-    }
-    Ok(path)
-}
-
 pub(crate) fn parse_window_id(raw_id: &str) -> Option<u64> {
     let prefix = raw_id.get(..WINDOW_ID_HEX_DIGITS)?;
     let parsed = u64::from_str_radix(prefix, 16).ok()?;
@@ -186,49 +155,23 @@ fn unwrap_envelope(bytes: &[u8]) -> Result<Value> {
 /// Send one JSON-line request over a newly attested `UMBRIEL_SOCKET` connection
 /// and return the unwrapped `ok` JSON value by `deadline`.
 fn request_on_stream(stream: &mut UnixStream, payload: &[u8], deadline: Instant) -> Result<Value> {
-    stream.set_write_timeout(Some(remaining(deadline)?))?;
+    stream.set_write_timeout(Some(Umbriel.remaining(deadline)?))?;
     stream.write_all(payload)?;
     if !payload.ends_with(b"\n") {
         stream.write_all(b"\n")?;
     }
-    stream.set_read_timeout(Some(remaining(deadline)?))?;
+    stream.set_read_timeout(Some(Umbriel.remaining(deadline)?))?;
     let reply = read_line_capped(stream)?;
     unwrap_envelope(&reply)
 }
 
-fn attest_peer(
-    pinned: Option<libc::pid_t>,
-    ipc_pid: libc::pid_t,
-    wayland_pid: libc::pid_t,
-) -> Result<libc::pid_t> {
-    if ipc_pid != wayland_pid {
-        bail!("UMBRIEL_SOCKET is served by pid {ipc_pid} but WAYLAND_DISPLAY by pid {wayland_pid}");
-    }
-    if let Some(expected) = pinned {
-        if expected != ipc_pid {
-            bail!(
-                "Umbriel was recognised as pid {expected}, but the compositor is now pid {ipc_pid}"
-            );
-        }
-    }
-    Ok(ipc_pid)
-}
-
-fn connect_attested(deadline: Instant) -> Result<(UnixStream, libc::pid_t)> {
-    let path = socket_path()?;
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.connect_timeout(&socket2::SockAddr::unix(&path)?, remaining(deadline)?)?;
-    let stream: UnixStream = socket.into();
-    let wayland = wayland_socket_with_timeout(remaining(deadline)?)?;
-    let ipc_pid = peer_pid(stream.as_raw_fd())?;
-    let wl_pid = peer_pid(wayland.as_raw_fd())?;
-    let pid = attest_peer(RECOGNIZED.get().copied(), ipc_pid, wl_pid)?;
-    let _ = RECOGNIZED.set(pid);
-    Ok((stream, pid))
+fn connect(deadline: Instant) -> Result<UnixStream> {
+    let path = PathBuf::from(std::env::var_os("UMBRIEL_SOCKET").context("missing UMBRIEL_SOCKET")?);
+    Umbriel.connect(&path, deadline)
 }
 
 fn request(payload: &[u8], deadline: Instant) -> Result<Value> {
-    let (mut stream, _) = connect_attested(deadline)?;
+    let mut stream = Umbriel.checked(connect(deadline), false, deadline)?;
     request_on_stream(&mut stream, payload, deadline)
 }
 
@@ -295,11 +238,10 @@ fn parse_windows_with_outputs(
             && in_output;
         out.push(Window {
             id,
-            raw_id: raw.id,
+            surface: Surface::Umbriel { identifier: raw.id },
             pid,
             title: raw.title,
             app_id: raw.app_id,
-            output: raw.output,
             x: raw.x,
             y: raw.y,
             width: raw.w.max(0) as u32,
@@ -317,14 +259,8 @@ fn query_outputs(deadline: Instant) -> Result<Vec<RawOutput>> {
     serde_json::from_value(outputs_val).context("invalid Umbriel outputs payload")
 }
 
-fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<super::hyprland::DesktopFrame> {
+fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<DesktopFrame> {
     let mut outputs = Vec::new();
-    let mut scale: f64 = 0.0;
-    let mut min_x = i64::MAX;
-    let mut min_y = i64::MAX;
-    let mut max_x = i64::MIN;
-    let mut max_y = i64::MIN;
-
     for raw in raw_outputs {
         if !raw.enabled || !raw.powered {
             continue;
@@ -343,16 +279,8 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<super::hyprla
         } else {
             1.0
         };
-        scale = scale.max(out_scale);
-        let x1 = i64::from(raw.position.x);
-        let y1 = i64::from(raw.position.y);
-        let x2 = x1 + i64::from(width);
-        let y2 = y1 + i64::from(height);
-        min_x = min_x.min(x1);
-        min_y = min_y.min(y1);
-        max_x = max_x.max(x2);
-        max_y = max_y.max(y2);
-        outputs.push(super::hyprland::FrameOutput {
+        outputs.push(FrameOutput {
+            scale: out_scale,
             name: raw.name.clone(),
             x: raw.position.x,
             y: raw.position.y,
@@ -364,56 +292,20 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<super::hyprla
     if outputs.is_empty() {
         bail!("Umbriel has no enabled powered output");
     }
-    let frame_x = i32::try_from(min_x).context("Umbriel output origin x out of range")?;
-    let frame_y = i32::try_from(min_y).context("Umbriel output origin y out of range")?;
-    let width = u32::try_from(max_x - min_x).context("Umbriel desktop width out of range")?;
-    let height = u32::try_from(max_y - min_y).context("Umbriel desktop height out of range")?;
-    if width == 0 || height == 0 || width > 32_768 || height > 32_768 {
-        bail!(
-            "Umbriel outputs span {width}x{height} logical pixels, too large for one desktop frame"
-        );
-    }
-
-    Ok(super::hyprland::DesktopFrame {
-        x: frame_x,
-        y: frame_y,
-        width,
-        height,
-        scale: if scale > 0.0 { scale } else { 1.0 },
-        outputs,
-    })
+    Backend::Umbriel.desktop_frame(outputs)
 }
 
-/// The desktop frame and virtual-pointer space from one Umbriel outputs query.
-pub fn desktop_snapshot() -> Result<super::hyprland::DesktopSnapshot> {
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
+pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
+    let deadline = operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
-    let pointer = Some((frame.x, frame.y, frame.width, frame.height));
-    Ok(super::hyprland::DesktopSnapshot { frame, pointer })
-}
-
-/// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`:
-/// `(origin_x, origin_y, width, height)` spanning every enabled powered output.
-pub fn pointer_space() -> Result<(i32, i32, u32, u32)> {
-    let frame = desktop_snapshot()?.frame;
-    Ok((frame.x, frame.y, frame.width, frame.height))
-}
-
-/// Compose every Umbriel output's screencopy into the logical bounding-box desktop frame.
-pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<Vec<u8>> {
-    let canvas = super::hyprland::compose_frame(frame, |output| {
-        let png = super::umbriel_capture_output_png(&output.name)?;
-        Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8())
-    })?;
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, image::ImageFormat::Png)?;
-    Ok(encoded.into_inner())
+    let pointer = Some(frame.bounds());
+    Ok(DesktopSnapshot { frame, pointer })
 }
 
 /// The desktop frame plus the monitor list `get_desktop_state` reports.
-pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, Value)> {
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
+pub fn screen_report() -> Result<(DesktopFrame, Value)> {
+    let deadline = operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
     let monitors: Vec<Value> = raw_outputs
@@ -425,25 +317,19 @@ pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, Value)> {
             } else {
                 frame.scale
             };
+            let mut report = serde_json::json!({
+                "name": o.name,
+                "width": o.logical_size.width,
+                "height": o.logical_size.height,
+                "scale": scale,
+                "powered": o.powered,
+            });
             if o.powered {
-                serde_json::json!({
-                    "name": o.name,
-                    "width": o.logical_size.width,
-                    "height": o.logical_size.height,
-                    "scale": scale,
-                    "powered": true,
-                    "frame_x": o.position.x - frame.x,
-                    "frame_y": o.position.y - frame.y,
-                })
-            } else {
-                serde_json::json!({
-                    "name": o.name,
-                    "width": o.logical_size.width,
-                    "height": o.logical_size.height,
-                    "scale": scale,
-                    "powered": false,
-                })
+                let (x, y) = frame.from_layout(o.position.x, o.position.y);
+                report["frame_x"] = x.into();
+                report["frame_y"] = y.into();
             }
+            report
         })
         .collect();
     Ok((frame, Value::Array(monitors)))
@@ -461,42 +347,19 @@ fn query_windows(deadline: Instant) -> Result<Vec<Window>> {
 /// socket failure refuses instead of silently falling back to a different
 /// window-id namespace.
 pub fn is_session() -> bool {
-    if RECOGNIZED.get().is_some() {
-        return true;
-    }
-    if UNRELATED.get().is_some() {
-        return false;
+    if let Some(known) = Umbriel.known() {
+        return known;
     }
     if std::env::var_os("UMBRIEL_SOCKET").is_none_or(|s| s.is_empty()) {
         return false;
     }
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
-    match connect_attested(deadline) {
-        Ok((_, pid)) => {
-            tracing::info!(pid, "Umbriel session recognised");
-            true
-        }
-        Err(err) => {
-            let lasting = err.downcast_ref::<io::Error>().is_some_and(|e| {
-                matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                )
-            }) || err.to_string().contains("different compositor")
-                || err.to_string().contains("served by pid");
-            if lasting {
-                let _ = UNRELATED.set(());
-                false
-            } else {
-                true
-            }
-        }
-    }
+    let deadline = operation_deadline(QUERY_CAP);
+    Umbriel.detect(connect(deadline), false, deadline)
 }
 
 /// Query attested Umbriel windows using the default query deadline.
 pub fn list_windows_result() -> Result<Vec<Window>> {
-    query_windows(crate::interaction::operation_deadline(QUERY_CAP))
+    query_windows(operation_deadline(QUERY_CAP))
 }
 
 pub fn list_windows() -> Option<Vec<Window>> {
@@ -504,50 +367,6 @@ pub fn list_windows() -> Option<Vec<Window>> {
         return None;
     }
     list_windows_result().ok()
-}
-
-pub fn window_for_id(id: u64) -> Option<Window> {
-    list_windows()?.into_iter().find(|window| window.id == id)
-}
-
-pub fn raw_id_for(id: u64) -> Option<String> {
-    window_for_id(id).map(|window| window.raw_id)
-}
-
-pub fn window_for_pid(pid: u32) -> Option<Window> {
-    list_windows()?
-        .into_iter()
-        .filter(|window| window.pid == pid && window.width > 0 && window.height > 0)
-        .max_by_key(|window| {
-            (
-                window.focused,
-                window.visible,
-                u64::from(window.width) * u64::from(window.height),
-            )
-        })
-}
-
-pub fn window_for_title(title: &str) -> Option<Window> {
-    list_windows()?
-        .into_iter()
-        .filter(|window| {
-            window.width > 0
-                && window.height > 0
-                && (window.title == title
-                    || (!window.title.is_empty() && title.starts_with(&window.title))
-                    || (!title.is_empty() && window.title.starts_with(title)))
-        })
-        .max_by_key(|window| (window.focused, window.visible))
-}
-
-pub fn window_for_app_id(app_id: &str) -> Option<Window> {
-    if app_id.is_empty() {
-        return None;
-    }
-    list_windows()?
-        .into_iter()
-        .filter(|window| window.width > 0 && window.height > 0 && window.app_id == app_id)
-        .max_by_key(|window| (window.focused, window.visible))
 }
 
 /// The globally active Umbriel window's `(pid, id)` by `deadline`.
@@ -560,62 +379,170 @@ pub fn focused(deadline: Instant) -> Result<Option<(u32, u64)>> {
 
 /// Focus exact Umbriel window `id` of `pid` and read the focus back by `deadline`.
 pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
+    activate_by(id, Some(pid), deadline)
+}
+
+/// Activate an Umbriel window by exact `window_id` (optionally verifying `target_pid`).
+pub fn activate(window_id: u64, target_pid: Option<u32>) -> Result<()> {
+    activate_by(window_id, target_pid, operation_deadline(FOCUS_CAP))
+}
+
+fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
     let window = query_windows(deadline)?
         .into_iter()
         .find(|w| w.id == id)
         .with_context(|| format!("Umbriel window {id} not found"))?;
+    let pid = pid.unwrap_or(window.pid);
     if window.pid != pid {
         bail!(
             "Umbriel window {id} is owned by pid {}, not pid {pid}",
             window.pid
         );
     }
+    let Surface::Umbriel { identifier } = window.surface else {
+        bail!("not an Umbriel window");
+    };
     let payload = serde_json::json!({
         "cmd": "action",
         "action": "window-focus",
-        "window": window.raw_id,
+        "window": identifier,
     })
     .to_string();
     request(payload.as_bytes(), deadline)
         .with_context(|| format!("Umbriel refused to focus exact window {id}"))?;
-    let confirmed = crate::interaction::confirm(deadline, |deadline| {
-        let observed = match focused(deadline) {
-            Ok(focused) => crate::interaction::facts::Fact::Known(focused),
-            Err(error) => crate::interaction::facts::Fact::Unknown(error.to_string()),
-        };
-        Ok::<_, ()>(crate::interaction::policy::focused(&(pid, id), &observed))
-    })
-    .unwrap_or(false);
-    if !confirmed {
+    if !cua_driver_core::desktop_state::foreground::confirm_focus(deadline, (pid, id), focused) {
         bail!("Umbriel did not confirm focus on exact window {id}");
     }
     Ok(())
 }
 
-/// Activate an Umbriel window by exact `window_id` (optionally verifying `target_pid`).
-pub fn activate(window_id: u64, target_pid: Option<u32>) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(FOCUS_CAP);
-    let window = query_windows(deadline)?
-        .into_iter()
-        .find(|w| w.id == window_id)
-        .with_context(|| format!("Umbriel window {window_id} not found"))?;
-    if let Some(pid) = target_pid {
-        if window.pid != pid {
-            bail!(
-                "Umbriel window {window_id} is owned by pid {}, not pid {pid}",
-                window.pid
+/// Umbriel as a [`WaylandCompositor`]: exact ids, layout and focus over IPC,
+/// with pixels and pointer events through the wlroots protocols.
+pub(super) struct Adapter;
+
+impl WaylandCompositor for Adapter {
+    fn detect(&self) -> bool {
+        is_session()
+    }
+
+    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        list_windows_result()
+            .context("Umbriel window enumeration unavailable")
+            .map(|windows| {
+                let windows = windows
+                    .into_iter()
+                    .map(|w| {
+                        let bounds = (w.x, w.y, w.width, w.height);
+                        window_info(w.id, Some(w.pid), w.app_id, w.title, w.visible, bounds)
+                    })
+                    .collect();
+                (apply_pid_filter(windows, pid), None)
+            })
+            .into()
+    }
+
+    fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        Outcome::Done(super::window_tree::by_id(id).map(|window| window.pid))
+    }
+
+    fn focused_pid(&self) -> Outcome<Option<u32>> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        let focused = focused(operation_deadline(FOCUSED_PID_CAP));
+        Outcome::Done(focused.ok().flatten().map(|(pid, _)| pid))
+    }
+
+    fn window_in_use(&self, pid: u32) -> Outcome<Option<u64>> {
+        let windows = list_windows().unwrap_or_default();
+        Outcome::Done(super::window_tree::by_pid(&windows, pid).map(|window| window.id))
+    }
+
+    fn activate(&self, _req: Request<'_>, id: u64, pid: Option<u32>) -> Outcome<()> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        activate(id, pid).into()
+    }
+
+    fn with_focus(
+        &self,
+        req: Request<'_>,
+        target: cua_driver_core::desktop_state::Window,
+        body: &mut Body<'_>,
+    ) -> Outcome<Focused> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        let windows = list_windows().unwrap_or_default();
+        tree_transaction(req, target, &windows, focused, focus, body)
+    }
+
+    /// Copy the toplevel through its ext-foreign-toplevel-list identifier,
+    /// for the live, verified owner of the window only.
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        let window = list_windows().and_then(|ws| ws.into_iter().find(|w| w.id == id));
+        if let Some(pid) = pid {
+            let recorded_instance = ids()
+                .owner(id)
+                .filter(|&(p, _)| p == pid)
+                .map(|(_, start)| start);
+            let ownership = crate::foreign_toplevel_pid::umbriel_window_pid_ownership(
+                pid,
+                window.as_ref().map(|w| w.pid),
+                recorded_instance,
+                crate::proc_fs::process_instance_id,
+                crate::proc_fs::is_process_live,
             );
+            if let Err(error) =
+                crate::foreign_toplevel_pid::verify_capture_ownership(pid, id, ownership)
+            {
+                return exact_toplevel(id, Err(error));
+            }
+        }
+        match window.map(|window| window.surface) {
+            Some(Surface::Umbriel { identifier }) => {
+                exact_toplevel(id, super::ext_screencopy::screenshot_toplevel(&identifier))
+            }
+            _ => Outcome::NotApplicable,
         }
     }
-    focus(window.pid, window_id, deadline)
-}
 
-pub fn window_origin_for_pid(pid: u32) -> Option<(i32, i32)> {
-    window_for_pid(pid).map(|window| (window.x, window.y))
-}
+    fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {
+        screencopy_output(Some(name))
+            .and_then(|(frame, _)| crate::capture::pixels(CapturedImage::Rgba(frame)))
+            .into()
+    }
 
-pub fn window_origin_for_title(title: &str) -> Option<(i32, i32)> {
-    window_for_title(title).map(|window| (window.x, window.y))
+    fn desktop_snapshot(&self) -> Result<DesktopSnapshot> {
+        desktop_snapshot()
+    }
+
+    /// Composed even for one output: the generic copy picks its own output.
+    fn capture_layout(&self) -> Result<(DesktopFrame, bool)> {
+        Ok((desktop_snapshot()?.frame, true))
+    }
+
+    fn screen_report(&self) -> Result<(DesktopFrame, Value)> {
+        screen_report()
+    }
+
+    fn raises_for_pointer(&self) -> bool {
+        true
+    }
+
+    fn raise_for_pointer(&self, id: u64) -> Result<()> {
+        activate(id, None)
+    }
 }
 
 #[cfg(test)]
@@ -796,21 +723,10 @@ mod tests {
         ]))
         .unwrap();
         let frame = desktop_frame_from_outputs(&raw).unwrap();
-        assert_eq!(
-            (frame.x, frame.y, frame.width, frame.height),
-            (0, 0, 5120, 1440)
-        );
+        assert_eq!(frame.bounds(), (0, 0, 5120, 1440));
         assert_eq!(frame.scale, 1.5);
         assert_eq!(frame.outputs.len(), 2);
         assert!(desktop_frame_from_outputs(&[]).is_err());
-    }
-
-    #[test]
-    fn attest_peer_pins_recognised_pid_and_rejects_mismatch() {
-        assert_eq!(attest_peer(None, 42, 42).unwrap(), 42);
-        assert_eq!(attest_peer(Some(42), 42, 42).unwrap(), 42);
-        assert!(attest_peer(None, 42, 99).is_err());
-        assert!(attest_peer(Some(42), 99, 99).is_err());
     }
 
     #[test]

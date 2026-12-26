@@ -93,12 +93,26 @@ runs:
         network=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
         install=(sudo apt-get install -y --no-install-recommends "${opts[@]}")
         # Keep the mirror deadline away from dpkg. The second invocation uses
-        # only local archives, even when a download took nearly five minutes.
+        # only local archives for remote packages, even when a download took
+        # nearly five minutes. Local .deb paths omit --no-download so apt-get
+        # still runs its file:/copy: acquire pass and resolves an absolute
+        # StoreFilename while reusing cached remote dependencies in $DIR.
         fetch_and_unpack() {
+          local arg local_deb=false
+          for arg in "$@"; do
+            if [[ "$arg" == */*.deb || ( "$arg" == *.deb && -f "$arg" ) ]]; then
+              local_deb=true
+              break
+            fi
+          done
           phase=download
           timeout 300 "${install[@]}" --download-only "${network[@]}" "$@" || return 1
           phase=unpack
-          timeout 900 "${install[@]}" --no-download "$@"
+          if [[ "$local_deb" == true ]]; then
+            timeout 900 "${install[@]}" "$@"
+          else
+            timeout 900 "${install[@]}" --no-download "$@"
+          fi
         }
         install_packages() {
           local repair=false

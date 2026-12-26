@@ -134,10 +134,12 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
                 "image",
                 "max_width",
                 "pid",
+                "profile",
                 "quality",
                 "query",
                 "steps",
-                "tab"
+                "tab",
+                "window_id"
             ]
         );
         assert_eq!(props["max_width"]["maximum"], 1920);
@@ -153,7 +155,10 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         for valid in [
             json!({}),
             json!({"pid":7,"steps":[{"eval":"document.title"}]}),
-            json!({"app":"Google Chrome","query":"Save"}),
+            json!({"pid":7,"window_id":42,"profile":"existing"}),
+            json!({"app":"Google Chrome","window_id":42,"query":"Save"}),
+            json!({"profile":"isolated","steps":[{"navigate":"https://example.org/"}]}),
+            json!({"profile":"isolated:work_1-test","steps":[{"click":{"selector":"#save"}},{"click":{"x":10,"y":20}},{"type":{"text":"hi","selector":"#in","replace":true}},{"scroll":{"direction":"down","amount":300,"x":100,"y":100}}]}),
             json!({"steps":[{"cdp":"Page.reload"},{"tab":"t2"},{"eval":"document.title"}]}),
             json!({"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}}],"tab":"t2","query":"Contact|Team"}),
             json!({"image":true,"format":"jpeg","quality":60,"max_width":600}),
@@ -166,6 +171,14 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             json!({"pid":1.5}),
             json!({"pid":"7"}),
             json!({"pid":4294967296_u64}),
+            json!({"window_id":0}),
+            json!({"window_id":"42"}),
+            json!({"profile":""}),
+            json!({"profile":"default"}),
+            json!({"profile":"isolated:"}),
+            json!({"profile":"isolated:../escape"}),
+            json!({"profile":"isolated:bad/name"}),
+            json!({"profile": format!("isolated:{}", "a".repeat(65))}),
             json!({"app":""}),
             json!({"app":7}),
             json!({"action":"get_browser_state","arguments":{}}),
@@ -177,6 +190,13 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             json!({"steps":[{"sleep_ms":100}]}),
             json!({"steps":[{"cdp":"Page.reload","params":42}]}),
             json!({"steps":[{"eval":"x", "tab":"t2"}]}),
+            json!({"steps":[{"navigate":""}]}),
+            json!({"steps":[{"click":{"selector":""}}]}),
+            json!({"steps":[{"click":{"x":-1,"y":0}}]}),
+            json!({"steps":[{"click":{"selector":"#a","x":1,"y":2}}]}),
+            json!({"steps":[{"type":{}}]}),
+            json!({"steps":[{"scroll":{"direction":"sideways"}}]}),
+            json!({"steps":[{"scroll":{"direction":"down","amount":0}}]}),
             json!({"steps":[{"eval":"1"}],"session":"other"}),
             json!({"tab":""}),
             json!({"query":"x".repeat(257)}),
@@ -535,6 +555,123 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
         .expect("stop daemon");
     assert!(stop.status.success(), "{stop:?}");
     let _ = daemon.wait();
+}
+
+#[test]
+fn packed_browser_denies_isolated_profiles_outside_capability_manifest() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let driver = env!("CARGO_BIN_EXE_cua-driver");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    for (label, browser_yaml, denied_profiles) in [
+        (
+            "existing-only",
+            "    existing_profiles: [{pid: 42, window_id: 7}]",
+            vec!["isolated", "isolated:work"],
+        ),
+        (
+            "existing-kind-only",
+            "    profiles:\n      - kind: existing_profile",
+            vec!["isolated", "isolated:work"],
+        ),
+        (
+            "isolated-new-only",
+            "    profiles:\n      - kind: isolated_new",
+            vec!["isolated:work"],
+        ),
+        (
+            "isolated-named-only",
+            "    profiles:\n      - kind: isolated_named",
+            vec!["isolated"],
+        ),
+    ] {
+        let manifest_path = tmp.path().join(format!("{label}.yaml"));
+        std::fs::write(
+            &manifest_path,
+            format!(
+                r#"
+version: 3
+expires_after: 1h
+idle_timeout: 5m
+resources:
+  browser:
+{browser_yaml}
+allow:
+  tools: [browser_prepare, get_browser_state, browser_cdp]
+"#
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(driver)
+            .args(["mcp", "--direct"])
+            .env("HOME", &home)
+            .env(
+                "CUA_DRIVER_RS_HOME",
+                tmp.path().join(format!("home-{label}")),
+            )
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
+            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+            .env("CUA_DRIVER_PERMISSION_MODE", "bounded")
+            .env("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", &manifest_path)
+            .env("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn direct packed mcp");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send_recv = |id: u64, method: &str, params: Value| -> Value {
+            let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "{label}: EOF waiting for {method}");
+            serde_json::from_str(&line).expect("mcp json")
+        };
+        let init = send_recv(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "manifest-isolated-test", "version": "0"}
+            }),
+        );
+        assert_eq!(
+            init["result"]["serverInfo"]["name"], "cua-driver",
+            "{label}: {init}"
+        );
+        for (idx, profile) in denied_profiles.into_iter().enumerate() {
+            let reply = send_recv(
+                idx as u64 + 2,
+                "tools/call",
+                json!({"name": "browser", "arguments": {"profile": profile}}),
+            );
+            assert_eq!(
+                reply["result"]["isError"], true,
+                "{label} / {profile}: {reply}"
+            );
+            let body = text(&reply);
+            assert!(
+                body.contains("outside the capability manifest")
+                    || body.contains("permission_denied"),
+                "{label} / {profile}: {reply}"
+            );
+        }
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait child");
+        assert!(
+            output.status.success(),
+            "{label}: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

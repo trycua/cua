@@ -6,7 +6,9 @@
 //! Native IDs are full compositor addresses, never title matches or truncated
 //! protocol object IDs. IPC and capture must belong to the same compositor.
 
+use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -14,7 +16,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::compositor_peer::{
@@ -27,7 +28,12 @@ const QUERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 const QUERY_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const QUERY_MAX_ATTEMPTS: usize = 2;
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
+use super::frame::valid_dimensions;
+pub use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
+use crate::routes::Backend;
+
+mod adapter;
+pub(super) use adapter::Adapter;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Workspace {
@@ -142,7 +148,8 @@ impl DisplayMonitor {
         if !valid_dimensions(self.width, self.height) {
             bail!("invalid Hyprland display dimensions");
         }
-        let (width, height) = super::logical_output_size((self.width, self.height), self.transform);
+        let (width, height) =
+            super::geometry::logical_output_size((self.width, self.height), self.transform);
         let logical_width = (f64::from(width) / self.scale).round();
         let logical_height = (f64::from(height) / self.scale).round();
         if !logical_width.is_finite()
@@ -159,67 +166,6 @@ impl DisplayMonitor {
             bail!("invalid Hyprland logical display dimensions");
         }
         Ok((logical_width, logical_height))
-    }
-}
-
-/// One output's logical rectangle in Hyprland layout coordinates.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrameOutput {
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// The desktop action frame: the bounding box of every powered output
-/// (enabled and not in DPMS standby), in logical Hyprland layout coordinates.
-/// Desktop-scope screenshots, sizes and actions all use this frame, with
-/// frame pixel (0, 0) at layout point (`x`, `y`). It is re-derived from the
-/// compositor on every call, so monitors turned on or off take effect
-/// immediately.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DesktopFrame {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    /// Output scale reported with the frame: the largest scale among its
-    /// outputs, so a single output reports its own scale.
-    pub scale: f64,
-    pub outputs: Vec<FrameOutput>,
-}
-
-impl DesktopFrame {
-    pub fn to_layout(&self, x: i32, y: i32) -> (i32, i32) {
-        (self.x.saturating_add(x), self.y.saturating_add(y))
-    }
-
-    pub fn from_layout(&self, x: i32, y: i32) -> (i32, i32) {
-        (x.saturating_sub(self.x), y.saturating_sub(self.y))
-    }
-
-    /// Whether a layout point lies on one of the frame's outputs. With
-    /// several outputs the frame's bounding box can include gaps and outputs
-    /// in standby, where the compositor would move the pointer to some other
-    /// output edge instead of the point the caller saw.
-    pub fn output_contains_layout(&self, x: i32, y: i32) -> bool {
-        self.outputs.iter().any(|o| {
-            let (x, y) = (i64::from(x), i64::from(y));
-            x >= i64::from(o.x)
-                && y >= i64::from(o.y)
-                && x < i64::from(o.x) + i64::from(o.width)
-                && y < i64::from(o.y) + i64::from(o.height)
-        })
-    }
-
-    /// Move window geometry from layout coordinates into this frame, so it
-    /// shares an origin with a screenshot of the frame. A window with no
-    /// geometry (the compositor did not report one) has nothing to move.
-    pub fn rebase_windows(&self, windows: &mut [crate::x11::WindowInfo]) {
-        for window in windows.iter_mut().filter(|w| w.width > 0 && w.height > 0) {
-            (window.x, window.y) = self.from_layout(window.x, window.y);
-        }
     }
 }
 
@@ -246,16 +192,6 @@ pub struct Window {
     pub focus_order: i64,
 }
 
-static RECOGNIZED: OnceLock<()> = OnceLock::new();
-static UNRELATED: OnceLock<()> = OnceLock::new();
-
-#[derive(Debug, PartialEq, Eq)]
-enum SessionProbe {
-    Hyprland(libc::pid_t),
-    Unknown,
-    Unrelated,
-}
-
 fn is_hyprland_desktop() -> bool {
     desktop_names_hyprland(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())
 }
@@ -268,30 +204,6 @@ fn desktop_names_hyprland(desktops: Option<&str>) -> bool {
     })
 }
 
-fn classify_session_probe(
-    declared_hyprland: bool,
-    ipc_peer: std::result::Result<libc::pid_t, Option<io::ErrorKind>>,
-    wayland_peer: Option<libc::pid_t>,
-) -> SessionProbe {
-    match ipc_peer {
-        Ok(ipc) => match wayland_peer {
-            Some(wayland) if ipc == wayland => SessionProbe::Hyprland(ipc),
-            // Two live sockets served by different processes prove the
-            // signature came from another compositor (for example a host
-            // Hyprland around a nested session), even if XDG_CURRENT_DESKTOP
-            // was inherited.
-            Some(_) => SessionProbe::Unrelated,
-            None => SessionProbe::Unknown,
-        },
-        Err(Some(io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
-            if !declared_hyprland =>
-        {
-            SessionProbe::Unrelated
-        }
-        Err(_) => SessionProbe::Unknown,
-    }
-}
-
 /// Whether this session is Hyprland. Attests once that the Hyprland IPC socket
 /// and `WAYLAND_DISPLAY` are served by the same compositor process so a stale
 /// or inherited `HYPRLAND_INSTANCE_SIGNATURE` does not hijack or hard-error a
@@ -301,36 +213,12 @@ pub fn is_session() -> bool {
     if crate::desktop::desktop().compositor() != Some(crate::desktop::Compositor::Hyprland) {
         return false;
     }
-    if RECOGNIZED.get().is_some() {
-        return true;
+    if let Some(known) = Hyprland.known() {
+        return known;
     }
-    if UNRELATED.get().is_some() {
-        return false;
-    }
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
-    let ipc_peer = match connect_instance(deadline, None) {
-        Ok(instance) => peer_pid(instance.ipc.as_raw_fd()).map_err(|_| None),
-        Err(error) => Err(error.downcast_ref::<io::Error>().map(io::Error::kind)),
-    };
-    let wayland_peer = ipc_peer.ok().and_then(|_| wayland_peer_pid(deadline).ok());
-    match classify_session_probe(is_hyprland_desktop(), ipc_peer, wayland_peer) {
-        SessionProbe::Hyprland(pid) => {
-            let _ = RECOGNIZED.set(());
-            tracing::info!(pid, "Hyprland session recognised");
-            true
-        }
-        SessionProbe::Unrelated => {
-            tracing::warn!(
-                "HYPRLAND_INSTANCE_SIGNATURE does not match this Wayland session; ignoring Hyprland adapter"
-            );
-            let _ = UNRELATED.set(());
-            false
-        }
-        SessionProbe::Unknown => {
-            tracing::warn!("Hyprland session probe inconclusive; keeping Hyprland adapter active");
-            true
-        }
-    }
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
+    let ipc = connect_instance(deadline, None).map(|instance| instance.ipc);
+    Hyprland.detect(ipc, is_hyprland_desktop(), deadline)
 }
 
 pub(super) fn ipc_path() -> Result<PathBuf> {
@@ -472,7 +360,7 @@ fn connect_instance(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Res
 /// The directory of this session's instance, which also holds the input
 /// plugin's sockets.
 pub(super) fn instance_dir() -> Result<PathBuf> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     match connect_instance(deadline, None) {
         Ok(instance) => Ok(instance.dir),
         // Without a recovered instance the configured one stands: input to a
@@ -510,7 +398,7 @@ pub(super) fn wayland_connection() -> Result<wayland_client::Connection> {
 
 /// Bind the Wayland connection to the IPC compositor before accepting pixels.
 pub(super) fn verify_capture_peer(connection: &wayland_client::Connection) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let wayland_peer = peer_pid(connection.backend().poll_fd().as_raw_fd())?;
     attested_ipc_connection(deadline, wayland_peer).map(drop)
 }
@@ -542,7 +430,7 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
 
 /// What is left of `cap` once capped by the action's deadline.
 fn action_capped(cap: Duration) -> Result<Duration> {
-    query_time_remaining(crate::interaction::operation_deadline(cap))
+    query_time_remaining(cua_driver_core::desktop_state::foreground::operation_deadline(cap))
 }
 
 fn query_time_remaining(deadline: Instant) -> Result<Duration> {
@@ -571,7 +459,7 @@ fn query_with<T: serde::de::DeserializeOwned>(
     backoff: Duration,
     mut connect: impl FnMut(Instant) -> Result<UnixStream>,
 ) -> Result<T> {
-    let deadline = crate::interaction::operation_deadline(total);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(total);
     // Keep this a closed list: a generic "j/" prefix also admits JSON-formatted
     // dispatch commands. JSON output does not imply a read-only operation.
     let read_only = matches!(
@@ -606,7 +494,7 @@ fn query_with<T: serde::de::DeserializeOwned>(
                     attempt,
                     "Hyprland IPC observation timed out; retrying on a fresh connection"
                 );
-                crate::interaction::pause(backoff);
+                std::thread::sleep(backoff.min(deadline.saturating_duration_since(Instant::now())));
             }
         }
     }
@@ -674,10 +562,6 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
     Ok(windows)
 }
 
-fn valid_dimensions(width: u32, height: u32) -> bool {
-    width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_LOGICAL_PIXELS
-}
-
 /// Content-free logical geometry of the desktop frame (see [`DesktopFrame`])
 /// plus its output scale. A single output's frame is its mode divided by its
 /// scale, rounded as Hyprland rounds its logical monitor size. Desktop
@@ -690,7 +574,7 @@ pub fn screen_size() -> Result<(u32, u32, f64)> {
 }
 
 fn screen_size_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<(u32, u32, f64)> {
-    let frame = desktop_frame_from_monitors(monitors)?;
+    let frame = desktop_frame_from_monitors(&monitors)?;
     Ok((frame.width, frame.height, frame.scale))
 }
 
@@ -706,7 +590,7 @@ pub fn screen_report() -> Result<(DesktopFrame, serde_json::Value)> {
 fn screen_report_from_monitors(
     monitors: Vec<DisplayMonitor>,
 ) -> Result<(DesktopFrame, serde_json::Value)> {
-    let frame = desktop_frame_from_monitors(monitors.clone())?;
+    let frame = desktop_frame_from_monitors(&monitors)?;
     let report = monitor_report_for(&monitors, &frame);
     Ok((frame, report))
 }
@@ -734,105 +618,47 @@ fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> serd
     )
 }
 
-/// One compositor snapshot of everything a desktop-scope action needs: the
-/// desktop frame (screenshot coordinates) and the virtual-pointer layout.
-/// `pointer` is `None` for compositors whose input uses layout coordinates
-/// directly (such as KWin and Mutter over libei) rather than a virtual-pointer
-/// extent.
-#[derive(Clone, Debug)]
-pub struct DesktopSnapshot {
-    pub frame: DesktopFrame,
-    pub pointer: Option<(i32, i32, u32, u32)>,
-}
-
 pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
     desktop_snapshot_from_monitors(query("j/monitors")?)
 }
 
 fn desktop_snapshot_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopSnapshot> {
     Ok(DesktopSnapshot {
-        frame: desktop_frame_from_monitors(monitors.clone())?,
+        frame: desktop_frame_from_monitors(&monitors)?,
         pointer: pointer_space_from_monitors(monitors)?,
     })
 }
 
 /// Current desktop frame spanning every powered output.
 pub fn desktop_frame() -> Result<DesktopFrame> {
-    desktop_frame_from_monitors(query("j/monitors")?)
+    desktop_frame_from_monitors(&query::<Vec<_>>("j/monitors")?)
 }
 
-fn desktop_frame_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopFrame> {
-    let in_layout: Vec<DisplayMonitor> = monitors
-        .into_iter()
-        .filter(DisplayMonitor::in_layout)
-        .collect();
-    // An output in DPMS standby shows nothing, so the frame leaves it out
-    // while another output is on. With every output in standby the display is
-    // only idle (hypridle turned it off): keep the whole layout, as a single
-    // output always did, so observation and the input that wakes it still work.
-    let powered: Vec<DisplayMonitor> = if in_layout.iter().any(|m| m.dpms_status) {
-        in_layout.into_iter().filter(|m| m.dpms_status).collect()
-    } else {
-        in_layout
-    };
-    if powered.is_empty() {
+fn desktop_frame_from_monitors(monitors: &[DisplayMonitor]) -> Result<DesktopFrame> {
+    // Leave out standby outputs unless the entire desktop is idle. The user
+    // must still be able to observe it and send the input that wakes it.
+    let awake = monitors.iter().any(DisplayMonitor::powered);
+    let outputs = monitors
+        .iter()
+        .filter(|m| m.in_layout() && (!awake || m.dpms_status))
+        .map(frame_output)
+        .collect::<Result<Vec<_>>>()?;
+    if outputs.is_empty() {
         bail!("Hyprland has no enabled output: every monitor is disabled or mirrors another");
     }
-    let mut outputs = Vec::with_capacity(powered.len());
-    for monitor in &powered {
-        outputs.push(frame_output(monitor)?);
-    }
-    let (x, y, width, height) = bounding_box(&outputs)?;
-    let scale = powered.iter().map(|m| m.scale).fold(f64::MIN, f64::max);
-    Ok(DesktopFrame {
-        x,
-        y,
-        width,
-        height,
-        scale,
-        outputs,
-    })
+    Backend::Hyprland.desktop_frame(outputs)
 }
 
 fn frame_output(monitor: &DisplayMonitor) -> Result<FrameOutput> {
     let (width, height) = monitor.logical_size()?;
     Ok(FrameOutput {
         name: monitor.name.clone(),
+        scale: monitor.scale,
         x: monitor.x,
         y: monitor.y,
         width,
         height,
     })
-}
-
-/// Bounding box of logical output rectangles, in layout coordinates.
-pub(super) fn bounding_box(outputs: &[FrameOutput]) -> Result<(i32, i32, u32, u32)> {
-    let min_x = outputs
-        .iter()
-        .map(|o| i64::from(o.x))
-        .min()
-        .context("no outputs")?;
-    let min_y = outputs
-        .iter()
-        .map(|o| i64::from(o.y))
-        .min()
-        .context("no outputs")?;
-    let max_x = outputs
-        .iter()
-        .map(|o| i64::from(o.x) + i64::from(o.width))
-        .max()
-        .context("no outputs")?;
-    let max_y = outputs
-        .iter()
-        .map(|o| i64::from(o.y) + i64::from(o.height))
-        .max()
-        .context("no outputs")?;
-    let width = u32::try_from(max_x - min_x)?;
-    let height = u32::try_from(max_y - min_y)?;
-    if !valid_dimensions(width, height) {
-        bail!("invalid display dimensions: {width}x{height}");
-    }
-    Ok((i32::try_from(min_x)?, i32::try_from(min_y)?, width, height))
 }
 
 /// Hyprland maps absolute virtual-pointer motion across the bounding box of
@@ -852,7 +678,7 @@ fn pointer_layout_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<(i32, i
         })?;
         outputs.push(output);
     }
-    bounding_box(&outputs)
+    Ok(Backend::Hyprland.desktop_frame(outputs)?.bounds())
 }
 
 /// Virtual-pointer layout across every enabled, unmirrored output (including
@@ -889,7 +715,7 @@ fn pointer_space_from_monitors(
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
 /// copying one output of what may be a multi-monitor desktop.
-pub fn composite_desktop_capture() -> Option<Result<Vec<u8>>> {
+pub(super) fn composite_desktop_capture() -> Option<Result<CapturedImage>> {
     let monitors: Vec<DisplayMonitor> = match query("j/monitors") {
         Ok(monitors) => monitors,
         Err(error) => return Some(Err(error)),
@@ -898,7 +724,10 @@ pub fn composite_desktop_capture() -> Option<Result<Vec<u8>>> {
     if monitors.len() <= 1 {
         return None;
     }
-    Some(desktop_frame_from_monitors(monitors).and_then(|frame| compose_desktop_capture(&frame)))
+    Some(
+        desktop_frame_from_monitors(&monitors)
+            .and_then(|frame| Backend::Hyprland.compose_display(&frame)),
+    )
 }
 
 /// The desktop frame and whether capturing it needs per-output composition
@@ -915,24 +744,12 @@ pub fn desktop_capture_plan() -> Result<DesktopCapturePlan> {
 fn desktop_capture_plan_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopCapturePlan> {
     let composite = monitors.len() > 1;
     Ok(DesktopCapturePlan {
-        frame: desktop_frame_from_monitors(monitors)?,
+        frame: desktop_frame_from_monitors(&monitors)?,
         composite,
     })
 }
 
-/// Compose `frame` from per-output captures (see [`composite_desktop_capture`]).
-pub fn compose_desktop_capture(frame: &DesktopFrame) -> Result<Vec<u8>> {
-    let canvas = compose_frame(frame, |output| {
-        let png = capture_output_png(&output.name)?;
-        Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8())
-    })?;
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, image::ImageFormat::Png)?;
-    Ok(encoded.into_inner())
-}
-
-fn capture_output_png(name: &str) -> Result<Vec<u8>> {
-    // The PNG is decoded right away, so skip compression.
+pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
     let out = std::process::Command::new("grim")
         .args(["-t", "png", "-l", "0", "-o", name, "-"])
         .output()
@@ -943,44 +760,7 @@ fn capture_output_png(name: &str) -> Result<Vec<u8>> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    Ok(out.stdout)
-}
-
-/// Place each output's capture at its logical rectangle inside the frame. A
-/// scaled output's capture is resized to its logical size, which must be a
-/// uniform scaling of the captured image.
-pub(super) fn compose_frame(
-    frame: &DesktopFrame,
-    mut capture: impl FnMut(&FrameOutput) -> Result<image::RgbaImage>,
-) -> Result<image::RgbaImage> {
-    let mut canvas = image::RgbaImage::new(frame.width, frame.height);
-    for output in &frame.outputs {
-        let mut image = capture(output)?;
-        if (image.width(), image.height()) != (output.width, output.height) {
-            let scale_x = f64::from(image.width()) / f64::from(output.width);
-            let scale_y = f64::from(image.height()) / f64::from(output.height);
-            if (scale_x - scale_y).abs() > 0.01 {
-                bail!(
-                    "output {} captured at {}x{}, which does not scale uniformly to its {}x{} \
-                     logical size",
-                    output.name,
-                    image.width(),
-                    image.height(),
-                    output.width,
-                    output.height
-                );
-            }
-            image = image::imageops::resize(
-                &image,
-                output.width,
-                output.height,
-                image::imageops::FilterType::Lanczos3,
-            );
-        }
-        let (left, top) = frame.from_layout(output.x, output.y);
-        image::imageops::replace(&mut canvas, &image, i64::from(left), i64::from(top));
-    }
-    Ok(canvas)
+    crate::capture::pixels(CapturedImage::Png(out.stdout))
 }
 
 /// wl_output transform of the single active output. Full-display screencopy
@@ -1033,7 +813,7 @@ pub(super) fn cursor_in_frame(frame: &DesktopFrame, (x, y): (f64, f64)) -> (i32,
 /// Move the pointer (`dispatch movecursor`), no button state. For the
 /// presence shape probe only.
 pub fn move_cursor(x: f64, y: f64) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let mut ipc = attested_ipc_connection(deadline, wayland_peer_pid(deadline)?)?;
     let command = format!(
         "dispatch movecursor {} {}",
@@ -1085,15 +865,11 @@ pub fn window_for_address(address: u64) -> Option<Window> {
         .find(|w| w.address == address)
 }
 
-/// The window and its rect in the space Chromium's `Browser.getWindowBounds`
-/// reports on Hyprland: offset from its output's layout origin, in that
-/// output's device pixels. The rect is `None` when the window's output is not
-/// in the layout, so its geometry cannot be put in that space.
-pub fn browser_window(address: u64) -> Option<(Window, Option<[f64; 4]>)> {
-    let window = window_for_address(address)?;
-    let monitors: Vec<DisplayMonitor> = query("j/monitors").unwrap_or_default();
-    let bounds = output_device_rect(&window, &monitors);
-    Some((window, bounds))
+/// The window's rect as Chromium's `Browser.getWindowBounds` reports it.
+/// `None` when the window's output is not in the layout.
+pub fn browser_bounds(address: u64) -> Option<[f64; 4]> {
+    let monitors: Vec<DisplayMonitor> = query("j/monitors").ok()?;
+    output_device_rect(&window_for_address(address)?, &monitors)
 }
 
 /// Chromium on Hyprland reports window bounds relative to the window's own
@@ -1183,10 +959,7 @@ pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
         .get("address")
         .and_then(|v| v.as_str())
         .zip(active.get("pid").and_then(|v| v.as_u64()));
-    Ok(crate::interaction::policy::focused(
-        &(format!("0x{address:x}").as_str(), u64::from(target.pid)),
-        &crate::interaction::facts::Fact::Known(observed),
-    ))
+    Ok(observed == Some((format!("0x{address:x}").as_str(), u64::from(target.pid))))
 }
 
 /// Pid of the currently focused client window, or `Ok(None)` when no client
@@ -1228,28 +1001,18 @@ fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<
     Ok(target.clone())
 }
 
-pub fn capture(address: u64, pid: Option<u32>) -> Result<Vec<u8>> {
+pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     let before = capture_target(&list_windows()?, address, pid)?;
-    let bytes = super::hyprland_capture::capture_toplevel_png(address)?;
+    let pixels = super::hyprland_capture::capture_toplevel_frame(address, false)?;
     let after = capture_target(&list_windows()?, address, pid)?;
     if before != after {
         bail!("Hyprland target changed during capture; refresh the snapshot");
     }
-    // Keep the established window-local logical coordinate contract. Physical
-    // toplevel buffers can use a fractional render scale; do not make callers
-    // infer it from a monitor mode or apply an output-origin offset.
-    let image = image::load_from_memory(&bytes)?;
-    if image.width() == before.width && image.height() == before.height {
-        return Ok(bytes);
-    }
-    let image = image.resize_exact(
-        before.width,
-        before.height,
+    super::geometry::fit_window(
+        pixels.into_rgba()?,
+        (before.width, before.height),
         image::imageops::FilterType::Triangle,
-    );
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
+    )
 }
 
 #[cfg(test)]
@@ -1823,7 +1586,7 @@ mod tests {
             let layout =
                 pointer_layout_from_monitors(vec![scaled_monitor(mode_w, mode_h, scale)]).unwrap();
             let (origin_x, origin_y, extent_w, extent_h) =
-                super::super::select_virtual_pointer_space((mode_w, mode_h), Some(layout));
+                super::super::layout::select_virtual_pointer_space((mode_w, mode_h), Some(layout));
             let extent = (extent_w, extent_h);
             assert_eq!((origin_x, origin_y), (0, 0), "{mode_w}x{mode_h} @ {scale}");
             assert_eq!(extent, (frame_w, frame_h), "{mode_w}x{mode_h} @ {scale}");
@@ -1872,7 +1635,7 @@ mod tests {
     #[test]
     fn desktop_frame_spans_every_powered_output() {
         let frame =
-            desktop_frame_from_monitors(vec![monitor_at("A", -1920, 0), monitor_at("B", 0, 0)])
+            desktop_frame_from_monitors(&[monitor_at("A", -1920, 0), monitor_at("B", 0, 0)])
                 .unwrap();
         assert_eq!(
             (frame.x, frame.y, frame.width, frame.height),
@@ -1891,23 +1654,22 @@ mod tests {
     fn desktop_frame_ignores_outputs_in_standby_or_disabled() {
         let mut off = monitor_at("A", -1920, 0);
         off.dpms_status = false;
-        let frame = desktop_frame_from_monitors(vec![off.clone(), monitor_at("B", 0, 0)]).unwrap();
+        let frame = desktop_frame_from_monitors(&[off.clone(), monitor_at("B", 0, 0)]).unwrap();
         assert_eq!((frame.x, frame.width, frame.outputs.len()), (0, 1920, 1));
         // Only the left monitor on: the frame follows it to its layout offset.
         let mut right_off = monitor_at("B", 0, 0);
         right_off.disabled = true;
-        let frame =
-            desktop_frame_from_monitors(vec![monitor_at("A", -1920, 0), right_off]).unwrap();
+        let frame = desktop_frame_from_monitors(&[monitor_at("A", -1920, 0), right_off]).unwrap();
         assert_eq!((frame.x, frame.width), (-1920, 1920));
         // Every output in standby: the display is idle, and the frame keeps it.
-        let frame = desktop_frame_from_monitors(vec![off]).unwrap();
+        let frame = desktop_frame_from_monitors(&[off]).unwrap();
         assert_eq!(
             (frame.x, frame.width, frame.outputs.len()),
             (-1920, 1920, 1)
         );
         let mut disabled = monitor_at("A", 0, 0);
         disabled.disabled = true;
-        assert!(desktop_frame_from_monitors(vec![disabled]).is_err());
+        assert!(desktop_frame_from_monitors(&[disabled]).is_err());
     }
 
     /// #4161: a laptop panel with a second monitor stacked above it, so the
@@ -1918,7 +1680,7 @@ mod tests {
 
     #[test]
     fn desktop_frame_spans_outputs_stacked_at_a_negative_offset() {
-        let frame = desktop_frame_from_monitors(stacked_outputs()).unwrap();
+        let frame = desktop_frame_from_monitors(&stacked_outputs()).unwrap();
         assert_eq!(
             (frame.x, frame.y, frame.width, frame.height, frame.scale),
             (0, -1080, 1920, 2160, 1.0)
@@ -1938,7 +1700,7 @@ mod tests {
         laptop.name = "eDP-1".into();
         let mut external = monitor_at("DP-1", 1296, 0);
         (external.width, external.height) = (2560, 1440);
-        let frame = desktop_frame_from_monitors(vec![laptop.clone(), external.clone()]).unwrap();
+        let frame = desktop_frame_from_monitors(&[laptop.clone(), external.clone()]).unwrap();
         assert_eq!(
             (frame.x, frame.y, frame.width, frame.height),
             (0, 0, 3856, 1440)
@@ -1963,7 +1725,7 @@ mod tests {
         let mut mirror = monitor_at("HDMI-A-1", 1920, 0);
         mirror.mirror_of = "eDP-1".into();
         let monitors = vec![monitor_at("eDP-1", 0, 0), mirror];
-        let frame = desktop_frame_from_monitors(monitors.clone()).unwrap();
+        let frame = desktop_frame_from_monitors(&monitors).unwrap();
         assert_eq!(
             (frame.width, frame.height, frame.outputs.len()),
             (1920, 1080, 1)
@@ -2004,7 +1766,7 @@ mod tests {
     #[test]
     fn window_geometry_is_rebased_onto_the_frame_origin() {
         let frame =
-            desktop_frame_from_monitors(vec![monitor_at("A", -1920, 0), monitor_at("B", 0, 0)])
+            desktop_frame_from_monitors(&[monitor_at("A", -1920, 0), monitor_at("B", 0, 0)])
                 .unwrap();
         let mut windows = vec![crate::x11::WindowInfo {
             xid: 1,
@@ -2063,7 +1825,7 @@ mod tests {
         // A rotated output in standby beside a powered one stays in the pointer layout.
         rotated.dpms_status = false;
         let monitors = vec![monitor_at("A", -1920, 0), rotated];
-        let frame = desktop_frame_from_monitors(monitors.clone()).unwrap();
+        let frame = desktop_frame_from_monitors(&monitors).unwrap();
         assert_eq!(
             (frame.x, frame.y, frame.width, frame.height),
             (-1920, 0, 1920, 1080)
@@ -2079,7 +1841,7 @@ mod tests {
         invalid.transform = 8;
         invalid.dpms_status = false;
         let monitors = vec![monitor_at("A", -1920, 0), invalid.clone()];
-        assert!(desktop_frame_from_monitors(monitors.clone()).is_ok());
+        assert!(desktop_frame_from_monitors(&monitors).is_ok());
         let error = pointer_space_from_monitors(monitors.clone())
             .unwrap_err()
             .to_string();
@@ -2108,7 +1870,7 @@ mod tests {
     fn frame_points_off_every_output_are_detected() {
         // L-shaped layout: a gap at the bottom right of the bounding box.
         let frame =
-            desktop_frame_from_monitors(vec![monitor_at("A", 0, 0), monitor_at("B", 1920, -1080)])
+            desktop_frame_from_monitors(&[monitor_at("A", 0, 0), monitor_at("B", 1920, -1080)])
                 .unwrap();
         assert_eq!(
             (frame.x, frame.y, frame.width, frame.height),
@@ -2132,14 +1894,14 @@ mod tests {
             };
             let mut left = monitor_at("DP-1", 0, 0);
             left.transform = transform;
-            let single = desktop_frame_from_monitors(vec![left.clone()]).unwrap();
+            let single = desktop_frame_from_monitors(&[left.clone()]).unwrap();
             assert_eq!(
                 (single.width, single.height),
                 expected,
                 "single transform {transform}"
             );
             let right = monitor_at("DP-2", expected.0 as i32, 0);
-            let pair = desktop_frame_from_monitors(vec![left.clone(), right.clone()]).unwrap();
+            let pair = desktop_frame_from_monitors(&[left.clone(), right.clone()]).unwrap();
             assert_eq!(
                 (pair.x, pair.y, pair.width, pair.height),
                 (0, 0, expected.0 + 1920, expected.1.max(1080)),
@@ -2163,7 +1925,7 @@ mod tests {
         let mut standby = monitor_at("HDMI-A-1", 0, -1080);
         standby.dpms_status = false;
         let monitors = vec![monitor_at("eDP-1", 0, 0), standby];
-        let frame = desktop_frame_from_monitors(monitors.clone()).unwrap();
+        let frame = desktop_frame_from_monitors(&monitors).unwrap();
         assert_eq!((frame.y, frame.height), (0, 1080));
         assert_eq!(
             pointer_layout_from_monitors(monitors).unwrap(),
@@ -2175,13 +1937,13 @@ mod tests {
     /// pointer maps `abs / extent` across its layout box.
     #[test]
     fn frame_points_reach_the_pointer_layout_at_a_negative_offset() {
-        let frame = desktop_frame_from_monitors(stacked_outputs()).unwrap();
+        let frame = desktop_frame_from_monitors(&stacked_outputs()).unwrap();
         let layout = pointer_layout_from_monitors(stacked_outputs()).unwrap();
         let (origin_x, origin_y, extent_w, extent_h) =
-            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+            super::super::layout::select_virtual_pointer_space((1920, 1080), Some(layout));
         for point in [(0, 0), (10, 80), (960, 1079), (960, 1080), (1919, 2159)] {
             let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
-            let (abs_x, abs_y) = super::super::pointer_abs(
+            let (abs_x, abs_y) = super::super::pointer::pointer_abs(
                 origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
             );
             let landed = (
@@ -2289,10 +2051,10 @@ mod tests {
         // Virtual pointer round-trips frame points on both rotated and normal monitors.
         let layout = pointer_layout_from_monitors(monitors).unwrap();
         let (origin_x, origin_y, extent_w, extent_h) =
-            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+            super::super::layout::select_virtual_pointer_space((1920, 1080), Some(layout));
         for point in [(0, 0), (764, 1401), (1824, 800), (3324, 1900)] {
             let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
-            let (abs_x, abs_y) = super::super::pointer_abs(
+            let (abs_x, abs_y) = super::super::pointer::pointer_abs(
                 origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
             );
             let landed = (
@@ -2312,7 +2074,7 @@ mod tests {
         (rotated.name, rotated.x, rotated.y, rotated.transform) = ("DP-1".into(), -864, -200, 1);
         let mut normal = scaled_monitor(2880, 1800, 1.5);
         (normal.name, normal.x, normal.y, normal.transform) = ("eDP-1".into(), 0, 0, 0);
-        let frame = desktop_frame_from_monitors(vec![rotated, normal]).unwrap();
+        let frame = desktop_frame_from_monitors(&[rotated, normal]).unwrap();
 
         assert_eq!(cursor_in_frame(&frame, (-864.0, -200.0)), (0, 0));
         assert_eq!(cursor_in_frame(&frame, (-100.4, 1200.6)), (764, 1401));
@@ -2325,7 +2087,7 @@ mod tests {
         let mut left = monitor_at("DP-1", 100, 50);
         left.transform = 3;
         let right = monitor_at("DP-2", 1180, 50);
-        let frame = desktop_frame_from_monitors(vec![left, right]).unwrap();
+        let frame = desktop_frame_from_monitors(&[left, right]).unwrap();
         assert_eq!(cursor_in_frame(&frame, (100.0, 50.0)), (0, 0));
         assert_eq!(cursor_in_frame(&frame, (640.0, 1010.0)), (540, 960));
         assert_eq!(cursor_in_frame(&frame, (1180.0, 50.0)), (1080, 0));
@@ -2335,7 +2097,7 @@ mod tests {
         let primary = monitor_at("DP-1", 0, 0);
         let mut portrait = monitor_at("DP-2", 1920, -420);
         portrait.transform = 1;
-        let frame = desktop_frame_from_monitors(vec![primary, portrait]).unwrap();
+        let frame = desktop_frame_from_monitors(&[primary, portrait]).unwrap();
         assert_eq!(
             (frame.x, frame.y, frame.width, frame.height),
             (0, -420, 3000, 1920)
@@ -2355,14 +2117,15 @@ mod tests {
         // covers a 2x2 logical rectangle and must not spill onto the panel.
         let mut above = scaled_monitor(4, 4, 2.0);
         (above.name, above.y) = ("above".into(), -2);
-        let frame = desktop_frame_from_monitors(vec![panel, above]).unwrap();
-        let canvas = compose_frame(&frame, |output| {
-            Ok(match output.name.as_str() {
-                "above" => image::RgbaImage::from_pixel(4, 4, red),
-                _ => image::RgbaImage::from_pixel(2, 2, blue),
+        let frame = desktop_frame_from_monitors(&[panel, above]).unwrap();
+        let canvas = frame
+            .compose(|output| {
+                Ok(match output.name.as_str() {
+                    "above" => image::RgbaImage::from_pixel(4, 4, red),
+                    _ => image::RgbaImage::from_pixel(2, 2, blue),
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
         assert_eq!(canvas.dimensions(), (2, 4));
         for x in 0..2 {
             assert_eq!(*canvas.get_pixel(x, 0), red);
@@ -2371,7 +2134,9 @@ mod tests {
             assert_eq!(*canvas.get_pixel(x, 3), blue);
         }
 
-        let error = compose_frame(&frame, |_| Ok(image::RgbaImage::new(4, 2))).unwrap_err();
+        let error = frame
+            .compose(|_| Ok(image::RgbaImage::new(4, 2)))
+            .unwrap_err();
         assert!(
             error.to_string().contains("does not scale uniformly"),
             "{error}"
@@ -2387,16 +2152,17 @@ mod tests {
         (rotated.width, rotated.height, rotated.transform) = (4, 2, 1);
         let mut normal = monitor_at("DP-2", 0, 0);
         (normal.width, normal.height) = (4, 2);
-        let frame = desktop_frame_from_monitors(vec![rotated, normal]).unwrap();
+        let frame = desktop_frame_from_monitors(&[rotated, normal]).unwrap();
         assert_eq!((frame.x, frame.y, frame.width, frame.height), (-2, 0, 6, 4));
-        let canvas = compose_frame(&frame, |output| {
-            Ok(match output.name.as_str() {
-                // `grim -o` already returns the rotated buffer in logical orientation.
-                "DP-1" => image::RgbaImage::from_pixel(4, 8, red),
-                _ => image::RgbaImage::from_pixel(4, 2, blue),
+        let canvas = frame
+            .compose(|output| {
+                Ok(match output.name.as_str() {
+                    // `grim -o` already returns the rotated buffer in logical orientation.
+                    "DP-1" => image::RgbaImage::from_pixel(4, 8, red),
+                    _ => image::RgbaImage::from_pixel(4, 2, blue),
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
         assert_eq!(canvas.dimensions(), (6, 4));
         assert_eq!(*canvas.get_pixel(0, 0), red);
         assert_eq!(*canvas.get_pixel(1, 3), red);
@@ -2404,7 +2170,9 @@ mod tests {
         assert_eq!(*canvas.get_pixel(5, 1), blue);
 
         // An unrotated 4x2 capture for the 2x4 rotated output fails closed.
-        let error = compose_frame(&frame, |_| Ok(image::RgbaImage::new(4, 2))).unwrap_err();
+        let error = frame
+            .compose(|_| Ok(image::RgbaImage::new(4, 2)))
+            .unwrap_err();
         assert!(
             error.to_string().contains("DP-1")
                 && error.to_string().contains("does not scale uniformly"),
@@ -2430,10 +2198,9 @@ mod tests {
                 error.contains("DP-2") && error.contains(&transform.to_string()),
                 "transform {transform}: {error}"
             );
-            let pair_error =
-                desktop_frame_from_monitors(vec![monitor_at("DP-1", -1920, 0), monitor])
-                    .unwrap_err()
-                    .to_string();
+            let pair_error = desktop_frame_from_monitors(&[monitor_at("DP-1", -1920, 0), monitor])
+                .unwrap_err()
+                .to_string();
             assert!(
                 pair_error.contains("DP-2") && pair_error.contains(&transform.to_string()),
                 "pair transform {transform}: {pair_error}"
@@ -2441,7 +2208,7 @@ mod tests {
         }
         let mut unnamed = display_monitor();
         unnamed.transform = 8;
-        let error = desktop_frame_from_monitors(vec![unnamed])
+        let error = desktop_frame_from_monitors(&[unnamed])
             .unwrap_err()
             .to_string();
         assert!(
@@ -2457,7 +2224,7 @@ mod tests {
         mirror.transform = 99;
         mirror.mirror_of = "DP-1".into();
         let frame =
-            desktop_frame_from_monitors(vec![monitor_at("DP-1", 0, 0), disabled, mirror]).unwrap();
+            desktop_frame_from_monitors(&[monitor_at("DP-1", 0, 0), disabled, mirror]).unwrap();
         assert_eq!((frame.width, frame.height), (1920, 1080));
     }
 
@@ -2471,6 +2238,7 @@ mod tests {
             scale: 1.0,
             outputs: vec![
                 FrameOutput {
+                    scale: 1.,
                     name: "A".into(),
                     x: 0,
                     y: 0,
@@ -2478,6 +2246,7 @@ mod tests {
                     height: 2,
                 },
                 FrameOutput {
+                    scale: 1.,
                     name: "B".into(),
                     x: 2,
                     y: 0,
@@ -2486,19 +2255,20 @@ mod tests {
                 },
             ],
         };
-        let canvas = compose_frame(&frame, |output| {
-            let pixel = if output.name == "A" {
-                [255, 0, 0, 255]
-            } else {
-                [0, 255, 0, 255]
-            };
-            Ok(image::RgbaImage::from_pixel(
-                output.width,
-                output.height,
-                image::Rgba(pixel),
-            ))
-        })
-        .unwrap();
+        let canvas = frame
+            .compose(|output| {
+                let pixel = if output.name == "A" {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                };
+                Ok(image::RgbaImage::from_pixel(
+                    output.width,
+                    output.height,
+                    image::Rgba(pixel),
+                ))
+            })
+            .unwrap();
         assert_eq!(canvas.dimensions(), (4, 2));
         assert_eq!(canvas.get_pixel(0, 0).0, [255, 0, 0, 255]);
         assert_eq!(canvas.get_pixel(3, 0).0, [0, 255, 0, 255]);
@@ -2562,53 +2332,6 @@ mod tests {
         ] {
             assert_eq!(desktop_names_hyprland(value), expected, "{value:?}");
         }
-    }
-
-    #[test]
-    fn session_probe_distinguishes_attested_stale_and_unknown_peers() {
-        assert_eq!(
-            classify_session_probe(false, Ok(42), Some(42)),
-            SessionProbe::Hyprland(42)
-        );
-        assert_eq!(
-            classify_session_probe(true, Ok(42), Some(42)),
-            SessionProbe::Hyprland(42)
-        );
-        // Live peer mismatch is unrelated even when XDG_CURRENT_DESKTOP was inherited.
-        assert_eq!(
-            classify_session_probe(false, Ok(10), Some(20)),
-            SessionProbe::Unrelated
-        );
-        assert_eq!(
-            classify_session_probe(true, Ok(10), Some(20)),
-            SessionProbe::Unrelated
-        );
-        // Missing or dead sockets are unrelated unless the session declares Hyprland.
-        for kind in [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused] {
-            assert_eq!(
-                classify_session_probe(false, Err(Some(kind)), None),
-                SessionProbe::Unrelated
-            );
-            assert_eq!(
-                classify_session_probe(true, Err(Some(kind)), None),
-                SessionProbe::Unknown
-            );
-        }
-        // Transient, permission, config, and Wayland-peer failures fail closed.
-        for ipc_err in [
-            Err(Some(io::ErrorKind::TimedOut)),
-            Err(Some(io::ErrorKind::PermissionDenied)),
-            Err(None),
-        ] {
-            assert_eq!(
-                classify_session_probe(false, ipc_err, None),
-                SessionProbe::Unknown
-            );
-        }
-        assert_eq!(
-            classify_session_probe(false, Ok(42), None),
-            SessionProbe::Unknown
-        );
     }
 
     const CASE_ENV: &str = "CUA_TEST_HYPRLAND_CASE";

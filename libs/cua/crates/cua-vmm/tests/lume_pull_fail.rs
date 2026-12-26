@@ -105,6 +105,10 @@ async fn a_pull_lume_reports_failed_says_why_and_leaves_nothing() {
     let st = state.lock().unwrap();
     assert!(st.vms.is_empty(), "no VM is left: {:?}", st.vms.keys());
     assert!(!owns(&base_vm_name(REF_FAILED)), "no base record is left");
+    assert!(
+        !temp_home().join("lume-root/cua-pf-failed").exists(),
+        "a failed pull must not leave per-instance metadata"
+    );
 }
 
 #[tokio::test]
@@ -118,6 +122,60 @@ async fn a_pull_cancelled_outside_fails_within_seconds() {
     );
     assert!(state.lock().unwrap().vms.is_empty());
     assert!(!owns(&base_vm_name(REF_VANISHED)));
+}
+
+#[tokio::test]
+async fn a_failed_protected_create_leaves_no_network_or_port_metadata() {
+    let (_, url) = fake(PullEnd::Fails("image tag not found".into())).await;
+    let name = "cua-pf-protected";
+    let mut request = spec(name, "registry.example/test/macos:protected-failed");
+    request.network = Some(cua_vmm::network::NetworkSettings::internet());
+    request.ports = vec![3211];
+    let err = fake_lume::runtime(url).start(&request).await.unwrap_err();
+    assert!(matches!(err, VmmError::PullStopped { .. }), "{err}");
+    assert!(!temp_home().join("lume-root").join(name).exists());
+}
+
+#[tokio::test]
+async fn a_conflicting_create_preserves_existing_metadata() {
+    temp_home();
+    for protected in [false, true] {
+        let name = format!("cua-pf-conflict-{protected}");
+        let dir = temp_home().join("lume-root").join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("network.json", "original network settings"),
+            ("ports.json", "[8080]"),
+            ("gateway.json", "original gateway"),
+        ];
+        for (file, contents) in files {
+            std::fs::write(dir.join(file), contents).unwrap();
+        }
+        let mut state = FakeLume::default();
+        state.vms.insert(
+            name.clone(),
+            serde_json::json!({
+                "name": name, "os": "macOS", "cpuCount": 2,
+                "memorySize": 4u64 << 30,
+                "diskSize": { "allocated": 1u64 << 30, "total": 50u64 << 30 },
+                "display": "1024x768", "status": "stopped"
+            }),
+        );
+        let url = serve(Arc::new(Mutex::new(state))).await;
+        let mut request = spec(&name, "registry.example/test/macos:conflict");
+        if protected {
+            request.network = Some(cua_vmm::network::NetworkSettings::internet());
+        }
+        request
+            .labels
+            .insert("ai.cua.create".into(), "new-attempt".into());
+        request.ports = vec![3211];
+        let err = fake_lume::runtime(url).start(&request).await.unwrap_err();
+        assert!(matches!(err, VmmError::AlreadyExists(_)), "{err}");
+        for (file, contents) in files {
+            assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), contents);
+        }
+    }
 }
 
 /// `lume serve` dies mid-pull: the create fails within seconds saying so,
@@ -140,11 +198,24 @@ async fn a_serve_that_dies_mid_pull_fails_fast_and_try_again_finishes() {
         st.dead = false;
         st.pull = Some(pull(PullEnd::Completes));
         st.calls.clear();
+        st.before_run = Some(|name| {
+            let dir = temp_home().join("lume-root").join(name);
+            let ports: Vec<u16> =
+                serde_json::from_slice(&std::fs::read(dir.join("ports.json")).unwrap()).unwrap();
+            assert_eq!(ports, [3211], "published ports must be present before boot");
+            assert!(!dir.join("network.json").exists());
+        });
         state.clone()
     };
     let url = serve(again).await;
     let rt = fake_lume::runtime(url);
-    rt.start(&spec("cua-pf-died", REF_DIED)).await.unwrap();
+    let mut request = spec("cua-pf-died", REF_DIED);
+    request.ports = vec![3211];
+    rt.start(&request).await.unwrap();
+    // The stopped existing-VM path must also persist updates before boot.
+    rt.stop("cua-pf-died").await.unwrap();
+    std::fs::remove_file(temp_home().join("lume-root/cua-pf-died/ports.json")).unwrap();
+    rt.start(&request).await.unwrap();
     let st = state.lock().unwrap();
     let base = base_vm_name(REF_DIED);
     let starts = st

@@ -33,6 +33,7 @@
 //! Kept free of Wayland, D-Bus, X11, and `/proc` I/O so its unit tests compile
 //! and run on every host, not only on Linux.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -114,7 +115,6 @@ pub(crate) struct SystemdAppUnit {
 /// Verified fields parsed from `/proc/<pid>/status`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProcStatusInfo {
-    pub ppid: u32,
     pub uid: u32,
     pub comm: String,
 }
@@ -123,7 +123,6 @@ pub(crate) struct ProcStatusInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProcessCandidate {
     pub pid: u32,
-    pub ppid: u32,
     pub uid: u32,
     /// `/proc/<pid>/comm` (trimmed, kernel-truncated to 15 bytes).
     pub comm: String,
@@ -209,13 +208,8 @@ enum ChromiumBrand {
 impl ChromiumBrand {
     fn compatible(self, other: Self) -> bool {
         self == other
-            || (matches!(
-                self,
-                Self::GoogleChrome | Self::Chromium | Self::ChromeOrChromium
-            ) && matches!(
-                other,
-                Self::GoogleChrome | Self::Chromium | Self::ChromeOrChromium
-            ) && (self == Self::ChromeOrChromium || other == Self::ChromeOrChromium))
+            || (self.shares_family(other)
+                && (self == Self::ChromeOrChromium || other == Self::ChromeOrChromium))
     }
 
     fn shares_family(self, other: Self) -> bool {
@@ -269,7 +263,6 @@ pub(crate) fn parse_proc_status(
     let mut name = String::new();
     let mut state_ok = false;
     let mut tgid = None;
-    let mut ppid = 0u32;
     let mut uids = None;
     let mut is_kthread = false;
 
@@ -284,8 +277,6 @@ pub(crate) fn parse_proc_status(
                 .is_some_and(|ch| !matches!(ch, 'Z' | 'X'));
         } else if let Some(rest) = line.strip_prefix("Tgid:") {
             tgid = rest.trim().parse::<u32>().ok();
-        } else if let Some(rest) = line.strip_prefix("PPid:") {
-            ppid = rest.trim().parse::<u32>().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("Uid:") {
             let mut parts = rest.split_whitespace();
             let ruid = parts.next().and_then(|v| v.parse::<u32>().ok());
@@ -306,7 +297,6 @@ pub(crate) fn parse_proc_status(
         return None;
     }
     Some(ProcStatusInfo {
-        ppid,
         uid: euid,
         comm: name,
     })
@@ -343,34 +333,15 @@ fn unescape_systemd_unit(input: &str) -> Option<String> {
     Some(decoded)
 }
 
-fn is_uuid(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
-}
-
 fn strip_trailing_uuid(s: &str) -> Option<&str> {
-    if s.len() <= 37 {
-        return None;
-    }
-    let split = s.len() - 37;
-    let sep = s.as_bytes()[split];
-    if (sep == b'-' || sep == b'.') && is_uuid(&s[split + 1..]) {
-        Some(&s[..split])
-    } else {
-        None
-    }
+    let split = s.len().checked_sub(37)?;
+    let (prefix, suffix) = s.split_at_checked(split)?;
+    let uuid = suffix.strip_prefix(['-', '.'])?;
+    let valid = uuid.bytes().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    });
+    (valid && !prefix.is_empty()).then_some(prefix)
 }
 
 fn is_known_systemd_launcher(segment: &str) -> bool {
@@ -411,63 +382,46 @@ fn is_random_unit_suffix(segment: &str) -> bool {
 }
 
 fn looks_like_reverse_dns_id(segment: &str) -> bool {
-    let mut parts = segment.split('.');
-    let Some(first) = parts.next() else {
+    let Some((first, rest)) = segment.split_once('.') else {
         return false;
     };
-    let rest: Vec<&str> = parts.collect();
-    !rest.is_empty()
-        && first.len() >= 2
+    first.len() >= 2
         && first.bytes().all(|b| b.is_ascii_alphabetic())
         && rest
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().any(|b| b.is_ascii_alphabetic()))
+            .split('.')
+            .all(|part| part.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
-fn parse_app_unit_body(body: &str, has_random_suffix: bool) -> Option<(Option<&str>, String)> {
-    let (body, has_random) = if has_random_suffix {
-        match strip_trailing_uuid(body) {
-            Some(stripped) => (stripped, false),
-            None => (body, true),
-        }
+fn parse_app_unit_body(body: &str, scope: bool) -> Option<(Option<&str>, String)> {
+    let app = if scope {
+        strip_trailing_uuid(body)
+            .or_else(|| {
+                body.rsplit_once('-')
+                    .filter(|(_, tail)| is_random_unit_suffix(tail))
+                    .map(|(app, _)| app)
+            })
+            .unwrap_or(body)
     } else {
-        (body, false)
+        body
     };
-
-    let segments: Vec<&str> = body.split('-').collect();
-    if segments.iter().any(|s| s.is_empty()) {
+    if app.split('-').any(str::is_empty) {
         return None;
     }
 
-    let core = if has_random
-        && segments.len() >= 2
-        && segments.last().copied().is_some_and(is_random_unit_suffix)
-    {
-        &segments[..segments.len() - 1]
-    } else {
-        &segments[..]
-    };
-
-    match core {
-        [] => None,
-        [single] => Some((None, unescape_systemd_unit(single)?)),
-        [first, second] => {
-            if is_known_systemd_launcher(first) {
-                return Some((Some(first), unescape_systemd_unit(second)?));
-            }
-            if second.contains('.') {
-                let decoded = unescape_systemd_unit(second)?;
-                if looks_like_reverse_dns_id(&decoded) {
-                    return Some((Some(first), decoded));
-                }
-            }
-            Some((None, unescape_systemd_unit(&core.join("-"))?))
+    // Only drop a launcher we recognize, or a single prefix preceding a
+    // reverse-DNS id. Hyphens otherwise belong to the app name.
+    if let Some((launcher, rest)) = app.split_once('-') {
+        if is_known_systemd_launcher(launcher) {
+            return Some((Some(launcher), unescape_systemd_unit(rest)?));
         }
-        [first, rest @ ..] if is_known_systemd_launcher(first) && !rest.is_empty() => {
-            Some((Some(first), unescape_systemd_unit(&rest.join("-"))?))
+        if !rest.contains('-') && rest.contains('.') {
+            let decoded = unescape_systemd_unit(rest)?;
+            if looks_like_reverse_dns_id(&decoded) {
+                return Some((Some(launcher), decoded));
+            }
         }
-        many => Some((None, unescape_systemd_unit(&many.join("-"))?)),
     }
+    Some((None, unescape_systemd_unit(app)?))
 }
 
 /// Parse a systemd desktop application unit from `/proc/<pid>/cgroup`.
@@ -506,99 +460,43 @@ pub(crate) fn parse_systemd_app_unit(cgroup: &str, expected_uid: u32) -> Option<
         .rposition(|&c| c == user_service)
         .or_else(|| components.iter().rposition(|&c| c == user_slice))?;
 
-    for idx in (user_root_idx + 1..components.len()).rev() {
-        let unit = components[idx];
+    // Keep walking up the cgroup for a malformed or unrelated child unit.
+    (user_root_idx + 1..components.len()).rev().find_map(|idx| {
+        let (stem, kind) = components[idx].rsplit_once('.')?;
         let unit_path = || format!("/{}", components[..=idx].join("/"));
-
-        if let Some(rest) = unit
-            .strip_prefix("snap.")
-            .and_then(|s| s.strip_suffix(".scope"))
-        {
-            let stripped = strip_trailing_uuid(rest).unwrap_or(rest);
-            let Some((pkg, app)) = stripped.split_once('.') else {
-                continue;
-            };
-            if pkg.is_empty() || app.is_empty() || app.contains('/') {
-                continue;
+        if let Some(snap) = stem.strip_prefix("snap.").filter(|_| kind == "scope") {
+            let (pkg, app) = strip_trailing_uuid(snap).unwrap_or(snap).split_once('.')?;
+            if pkg.is_empty() || app.is_empty() {
+                return None;
             }
-            let app_id = format!("{pkg}_{app}");
-            let alias = (pkg == app).then(|| pkg.to_owned());
             return Some(SystemdAppUnit {
                 unit_path: unit_path(),
-                app_id,
-                alias,
+                app_id: format!("{pkg}_{app}"),
+                alias: (pkg == app).then(|| pkg.to_owned()),
                 is_flatpak: false,
             });
         }
 
-        if let Some(body) = unit
-            .strip_prefix("app-")
-            .and_then(|s| s.strip_suffix(".scope"))
-        {
-            let Some((launcher, raw_id)) = parse_app_unit_body(body, true) else {
-                continue;
-            };
-            let app_id = strip_desktop_suffix(&raw_id).to_owned();
-            if app_id.is_empty() {
-                continue;
+        let (prefix, body) = stem.split_once('-')?;
+        let service = body.split_once('@').map_or(body, |(id, _)| id);
+        let (launcher, raw) = match (prefix, kind) {
+            ("app", "scope") => parse_app_unit_body(body, true)?,
+            ("app", "service") => parse_app_unit_body(service, false)?,
+            ("dbus", "service") => {
+                let (bus, name) = service.split_once('-')?;
+                bus.strip_prefix(':')?;
+                (None, unescape_systemd_unit(name)?)
             }
-            let is_flatpak = launcher.is_some_and(|l| l.eq_ignore_ascii_case("flatpak"));
-            return Some(SystemdAppUnit {
-                unit_path: unit_path(),
-                app_id,
-                alias: None,
-                is_flatpak,
-            });
-        }
-
-        if let Some(body) = unit
-            .strip_prefix("app-")
-            .and_then(|s| s.strip_suffix(".service"))
-        {
-            let base = body.split_once('@').map_or(body, |(before, _)| before);
-            let Some((launcher, raw_id)) = parse_app_unit_body(base, false) else {
-                continue;
-            };
-            let app_id = strip_desktop_suffix(&raw_id).to_owned();
-            if app_id.is_empty() {
-                continue;
-            }
-            let is_flatpak = launcher.is_some_and(|l| l.eq_ignore_ascii_case("flatpak"));
-            return Some(SystemdAppUnit {
-                unit_path: unit_path(),
-                app_id,
-                alias: None,
-                is_flatpak,
-            });
-        }
-
-        if let Some(body) = unit
-            .strip_prefix("dbus-")
-            .and_then(|s| s.strip_suffix(".service"))
-        {
-            let base = body.split_once('@').map_or(body, |(before, _)| before);
-            let Some((bus, name)) = base.split_once('-') else {
-                continue;
-            };
-            if !bus.starts_with(':') || name.is_empty() {
-                continue;
-            }
-            let Some(raw_id) = unescape_systemd_unit(name) else {
-                continue;
-            };
-            let app_id = strip_desktop_suffix(&raw_id).to_owned();
-            if app_id.is_empty() {
-                continue;
-            }
-            return Some(SystemdAppUnit {
-                unit_path: unit_path(),
-                app_id,
-                alias: None,
-                is_flatpak: false,
-            });
-        }
-    }
-    None
+            _ => return None,
+        };
+        let id = strip_desktop_suffix(&raw);
+        (!id.is_empty()).then(|| SystemdAppUnit {
+            unit_path: unit_path(),
+            app_id: id.to_owned(),
+            alias: None,
+            is_flatpak: launcher.is_some_and(|l| l.eq_ignore_ascii_case("flatpak")),
+        })
+    })
 }
 
 /// Parse display-session and launcher metadata from raw `/proc/<pid>/environ`
@@ -699,76 +597,41 @@ fn is_field_code_or_empty(tok: &str) -> bool {
     tok.is_empty() || (tok.starts_with('%') && tok.len() == 2)
 }
 
-fn is_shell(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "sh" | "bash"
-            | "dash"
-            | "zsh"
-            | "fish"
-            | "ksh"
-            | "mksh"
-            | "tcsh"
-            | "csh"
-            | "ash"
-            | "nu"
-            | "login"
-            | "tmux"
-            | "screen"
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Runtime {
+    Python,
+    Script,
+    Electron,
+    Other,
 }
 
-fn is_python(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "python"
-        || lower.strip_prefix("python").is_some_and(|rest| {
-            !rest.is_empty()
-                && rest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b't')
-        })
-}
-
-fn is_electron_runtime(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "electron"
-        || lower
+/// Both desktop Exec= and /proc/cmdline use the same interpreter rules.
+/// Only a script or application argument can identify a hosted app.
+fn runtime(lower: &str) -> Option<Runtime> {
+    match lower {
+        "node" | "nodejs" | "deno" | "bun" | "ruby" | "perl" | "php" | "lua" | "gjs"
+        | "gjs-console" | "wish" | "tclsh" => Some(Runtime::Script),
+        "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "mksh" | "tcsh" | "csh" | "ash"
+        | "nu" | "login" | "tmux" | "screen" | "env" | "java" | "javaw" | "dotnet" | "mono"
+        | "flatpak" | "snap" | "xdg-open" => Some(Runtime::Other),
+        _ if lower.strip_prefix("python").is_some_and(|rest| {
+            rest.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b't'))
+        }) =>
+        {
+            Some(Runtime::Python)
+        }
+        _ if lower
             .strip_prefix("electron")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            Some(Runtime::Electron)
+        }
+        _ => None,
+    }
 }
 
-fn is_script_interpreter(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    is_python(&lower)
-        || matches!(
-            lower.as_str(),
-            "node"
-                | "nodejs"
-                | "deno"
-                | "bun"
-                | "ruby"
-                | "perl"
-                | "php"
-                | "lua"
-                | "gjs"
-                | "gjs-console"
-                | "wish"
-                | "tclsh"
-        )
-}
-
-fn is_shell_or_interpreter(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    is_shell(&lower)
-        || is_script_interpreter(&lower)
-        || is_electron_runtime(&lower)
-        || matches!(
-            lower.as_str(),
-            "env" | "java" | "javaw" | "dotnet" | "mono" | "flatpak" | "snap" | "xdg-open"
-        )
-}
-
-fn electron_app_from_arg(arg: &str) -> Option<String> {
+fn electron_app_from_arg(arg: &str) -> Option<&str> {
     let path_str = arg.strip_prefix("--app=").unwrap_or(arg);
     if path_str.is_empty() || path_str.starts_with('-') {
         return None;
@@ -805,46 +668,38 @@ fn electron_app_from_arg(arg: &str) -> Option<String> {
     if trimmed.is_empty() || matches!(trimmed, "usr" | "lib" | "share" | "opt" | "app") {
         return None;
     }
-    Some(trimmed.to_owned())
+    Some(trimmed)
 }
 
-fn script_basename_from_args<'a>(args: &[&'a str], interpreter: &str) -> Option<&'a str> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i];
-        if is_field_code_or_empty(arg) {
-            i += 1;
-            continue;
+impl Runtime {
+    fn app<'a>(self, mut args: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+        match self {
+            Self::Other => return None,
+            Self::Electron => return args.find_map(electron_app_from_arg),
+            Self::Python | Self::Script => {}
         }
-        if arg == "--" {
-            i += 1;
-            let next = *args.get(i)?;
-            return (!is_field_code_or_empty(next))
-                .then(|| next.rsplit('/').next().unwrap_or(next));
-        }
-        if arg.starts_with('-') {
-            // Inline code or module execution names no script file.
-            if (is_python(interpreter) && matches!(arg, "-c" | "-m"))
-                || (is_shell(interpreter) && arg == "-c")
-                || matches!(arg, "-e" | "--eval")
-            {
-                return None;
+        while let Some(arg) = args.next() {
+            match arg {
+                _ if is_field_code_or_empty(arg) => continue,
+                "--" => {
+                    return args
+                        .next()
+                        .filter(|s| !is_field_code_or_empty(s))?
+                        .rsplit('/')
+                        .next()
+                }
+                // Inline code and modules do not name a script file.
+                "-c" | "-m" if self == Self::Python => return None,
+                "-e" | "--eval" => return None,
+                "-W" | "-X" | "-I" | "-r" | "--require" | "--include-path" => {
+                    args.next()?;
+                }
+                _ if arg.starts_with('-') => continue,
+                _ => return arg.rsplit('/').next().filter(|base| !base.is_empty()),
             }
-            // Common flags that take a separate value argument.
-            if matches!(
-                arg,
-                "-W" | "-X" | "-I" | "-r" | "--require" | "--include-path"
-            ) {
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
         }
-        let base = arg.rsplit('/').next().unwrap_or(arg);
-        return (!base.is_empty()).then_some(base);
+        None
     }
-    None
 }
 
 fn normalize_abs_path(raw: &str) -> Option<String> {
@@ -914,29 +769,21 @@ pub(crate) fn parse_desktop_exec(exec_raw: &str) -> ParsedDesktopExec {
 
     if prog_base == "flatpak" && rest.first().copied() == Some("run") {
         let mut out = ParsedDesktopExec::default();
-        let mut j = 1;
-        while j < rest.len() {
-            let tok = rest[j];
-            if let Some(cmd) = tok.strip_prefix("--command=") {
-                let cmd_base = normalize_exe_name(cmd.rsplit('/').next().unwrap_or(cmd));
-                if !cmd_base.is_empty() && !is_shell_or_interpreter(cmd_base) {
-                    out.exec_path = normalize_abs_path(cmd);
-                    out.exec_basename = Some(cmd_base.to_owned());
-                }
-                j += 1;
-            } else if tok == "--command" {
-                if let Some(&cmd) = rest.get(j + 1) {
-                    let cmd_base = normalize_exe_name(cmd.rsplit('/').next().unwrap_or(cmd));
-                    if !cmd_base.is_empty() && !is_shell_or_interpreter(cmd_base) {
-                        out.exec_path = normalize_abs_path(cmd);
-                        out.exec_basename = Some(cmd_base.to_owned());
-                    }
-                }
-                j += 2;
-            } else if tok.starts_with('-') {
-                j += 1;
+        let mut args = rest[1..].iter().copied();
+        while let Some(arg) = args.next() {
+            let command = if arg == "--command" {
+                args.next()
             } else {
-                out.flatpak_id = Some(tok.to_owned());
+                arg.strip_prefix("--command=")
+            };
+            if let Some(cmd) = command {
+                let base = normalize_exe_name(cmd.rsplit('/').next().unwrap_or(cmd));
+                if !base.is_empty() && runtime(&base.to_ascii_lowercase()).is_none() {
+                    out.exec_path = normalize_abs_path(cmd);
+                    out.exec_basename = Some(base.to_owned());
+                }
+            } else if !arg.starts_with('-') {
+                out.flatpak_id = Some(arg.to_owned());
                 break;
             }
         }
@@ -947,29 +794,24 @@ pub(crate) fn parse_desktop_exec(exec_raw: &str) -> ParsedDesktopExec {
         let mut out = ParsedDesktopExec::default();
         if let Some(&app) = rest[1..].iter().find(|tok| !tok.starts_with('-')) {
             let app_base = app.split('.').next_back().unwrap_or(app);
-            if !app_base.is_empty() && !is_shell_or_interpreter(app_base) {
+            if !app_base.is_empty() && runtime(&app_base.to_ascii_lowercase()).is_none() {
                 out.exec_basename = Some(app_base.to_owned());
             }
         }
         return out;
     }
 
-    if is_electron_runtime(prog_base) {
-        let electron_app = rest.iter().find_map(|arg| electron_app_from_arg(arg));
-        return ParsedDesktopExec {
-            exec_electron_app: electron_app,
-            ..Default::default()
-        };
+    if let Some(host) = runtime(&prog_base.to_ascii_lowercase()) {
+        let mut out = ParsedDesktopExec::default();
+        let app = host.app(rest.into_iter()).map(str::to_owned);
+        if host == Runtime::Electron {
+            out.exec_electron_app = app;
+        } else {
+            out.exec_script_basename = app;
+        }
+        return out;
     }
-
-    if is_script_interpreter(prog_base) {
-        return ParsedDesktopExec {
-            exec_script_basename: script_basename_from_args(&rest, prog_base).map(str::to_owned),
-            ..Default::default()
-        };
-    }
-
-    if is_shell_or_interpreter(prog_base) || prog_base.is_empty() {
+    if prog_base.is_empty() {
         return ParsedDesktopExec::default();
     }
 
@@ -1033,8 +875,8 @@ pub(crate) fn is_non_window_helper_process(proc: &ProcessCandidate) -> bool {
     let names = [exe_norm, (!comm_trim.is_empty()).then_some(comm_trim)];
 
     let is_chromium = proc.is_chromium_or_electron
-        || exe_norm.is_some_and(crate::walk_timeout::is_chromium)
-        || crate::walk_timeout::is_chromium(comm_trim);
+        || exe_norm.is_some_and(crate::chromium::is_chromium)
+        || crate::chromium::is_chromium(comm_trim);
     if cmdline_has_chromium_subprocess_type(&proc.cmdline, is_chromium) {
         return true;
     }
@@ -1087,106 +929,63 @@ pub(crate) fn is_non_window_helper_process(proc: &ProcessCandidate) -> bool {
     false
 }
 
-fn is_chromium_pwa_id(app_id: &str) -> bool {
-    let lower = app_id.to_ascii_lowercase();
-    if lower.len() > 4 && lower.starts_with("crx_") {
-        return true;
+fn chromium_pwa_brand(id: &str) -> Option<ChromiumBrand> {
+    use ChromiumBrand::*;
+    if id.starts_with("crx_") && id.len() > 4 {
+        return Some(ChromeOrChromium);
     }
-    let Some((prefix, rest)) = lower.split_once('-') else {
-        return false;
+    let (prefix, rest) = id.split_once('-')?;
+    let brand = match prefix {
+        "chrome" => ChromeOrChromium,
+        "chromium" => Chromium,
+        "brave" => Brave,
+        "msedge" => Edge,
+        "vivaldi" => Vivaldi,
+        "opera" => Opera,
+        _ => return None,
     };
-    if !matches!(
-        prefix,
-        "chrome" | "chromium" | "brave" | "msedge" | "vivaldi" | "opera"
-    ) || rest.is_empty()
-    {
-        return false;
-    }
-    // Classic 32-letter (`a`-`p`) extension/web-app ID, or Chromium `--app=`
-    // URL form (`chrome-example.com__path-Default`).
-    rest.split('-')
-        .any(|tok| tok.len() == 32 && tok.bytes().all(|b| (b'a'..=b'p').contains(&b)))
-        || rest.contains("__")
+    let pwa = rest.contains("__")
+        || rest
+            .split('-')
+            .any(|tok| tok.len() == 32 && tok.bytes().all(|b| (b'a'..=b'p').contains(&b)));
+    pwa.then_some(brand)
 }
 
-fn chromium_brand_from_app_id(canonical_id: &str) -> Option<ChromiumBrand> {
-    if matches!(
-        canonical_id,
+fn chromium_brand_from_app_id(id: &str) -> Option<ChromiumBrand> {
+    use ChromiumBrand::*;
+    Some(match id {
         "google-chrome"
-            | "google-chrome-stable"
-            | "google-chrome-beta"
-            | "google-chrome-unstable"
-            | "com.google.chrome"
-            | "com.google.chrome.dev"
-            | "com.google.chrome.beta"
-            | "com.google.chrome.canary"
-    ) {
-        return Some(ChromiumBrand::GoogleChrome);
-    }
-    if matches!(
-        canonical_id,
+        | "google-chrome-stable"
+        | "google-chrome-beta"
+        | "google-chrome-unstable"
+        | "com.google.chrome"
+        | "com.google.chrome.dev"
+        | "com.google.chrome.beta"
+        | "com.google.chrome.canary" => GoogleChrome,
         "chromium"
-            | "chromium-browser"
-            | "chromium-freeworld"
-            | "org.chromium.chromium"
-            | "chromium_chromium"
-    ) || (canonical_id.starts_with("chromium-") && is_chromium_pwa_id(canonical_id))
-    {
-        return Some(ChromiumBrand::Chromium);
-    }
-    if matches!(
-        canonical_id,
-        "chrome"
-            | "chrome-stable"
-            | "chrome-beta"
-            | "chrome-dev"
-            | "chrome-unstable"
-            | "chrome-canary"
-    ) || ((canonical_id.starts_with("chrome-") || canonical_id.starts_with("crx_"))
-        && is_chromium_pwa_id(canonical_id))
-    {
-        return Some(ChromiumBrand::ChromeOrChromium);
-    }
-    if matches!(
-        canonical_id,
+        | "chromium-browser"
+        | "chromium-freeworld"
+        | "org.chromium.chromium"
+        | "chromium_chromium" => Chromium,
+        "chrome" | "chrome-stable" | "chrome-beta" | "chrome-dev" | "chrome-unstable"
+        | "chrome-canary" => ChromeOrChromium,
         "brave"
-            | "brave-browser"
-            | "brave-browser-stable"
-            | "brave-browser-beta"
-            | "brave-browser-nightly"
-            | "com.brave.browser"
-    ) || (canonical_id.starts_with("brave-") && is_chromium_pwa_id(canonical_id))
-    {
-        return Some(ChromiumBrand::Brave);
-    }
-    if matches!(
-        canonical_id,
+        | "brave-browser"
+        | "brave-browser-stable"
+        | "brave-browser-beta"
+        | "brave-browser-nightly"
+        | "com.brave.browser" => Brave,
         "msedge"
-            | "microsoft-edge"
-            | "microsoft-edge-stable"
-            | "microsoft-edge-beta"
-            | "microsoft-edge-dev"
-            | "com.microsoft.edge"
-            | "com.microsoft.edge.dev"
-    ) || (canonical_id.starts_with("msedge-") && is_chromium_pwa_id(canonical_id))
-    {
-        return Some(ChromiumBrand::Edge);
-    }
-    if matches!(
-        canonical_id,
-        "vivaldi" | "vivaldi-stable" | "vivaldi-snapshot" | "com.vivaldi.vivaldi"
-    ) || (canonical_id.starts_with("vivaldi-") && is_chromium_pwa_id(canonical_id))
-    {
-        return Some(ChromiumBrand::Vivaldi);
-    }
-    if matches!(
-        canonical_id,
-        "opera" | "opera-stable" | "opera-beta" | "opera-developer"
-    ) || (canonical_id.starts_with("opera-") && is_chromium_pwa_id(canonical_id))
-    {
-        return Some(ChromiumBrand::Opera);
-    }
-    None
+        | "microsoft-edge"
+        | "microsoft-edge-stable"
+        | "microsoft-edge-beta"
+        | "microsoft-edge-dev"
+        | "com.microsoft.edge"
+        | "com.microsoft.edge.dev" => Edge,
+        "vivaldi" | "vivaldi-stable" | "vivaldi-snapshot" | "com.vivaldi.vivaldi" => Vivaldi,
+        "opera" | "opera-stable" | "opera-beta" | "opera-developer" => Opera,
+        _ => return chromium_pwa_brand(id),
+    })
 }
 
 fn chromium_brand_from_process(
@@ -1275,7 +1074,7 @@ fn camel_to_kebab(input: &str) -> String {
 
 fn is_generic_segment(seg_lower: &str) -> bool {
     seg_lower.len() < 3
-        || is_shell_or_interpreter(seg_lower)
+        || runtime(seg_lower).is_some()
         || matches!(
             seg_lower,
             "app"
@@ -1338,19 +1137,19 @@ fn is_firefox_key(name: &str) -> bool {
     )
 }
 
+#[derive(Default)]
 struct AppIdentityKeys {
     canonical_id: String,
     is_pwa: bool,
     last_segment_lower: Option<String>,
     last_segment_kebab: Option<String>,
-    desktop_ids: Vec<String>,
-    desktop_names: Vec<String>,
-    desktop_wm_classes: Vec<String>,
-    desktop_exec_paths: Vec<String>,
-    desktop_execs: Vec<String>,
-    desktop_scripts: Vec<String>,
-    desktop_electron_apps: Vec<String>,
-    desktop_flatpak_ids: Vec<String>,
+    desktop_ids: HashSet<String>,
+    desktop_names: HashSet<String>,
+    desktop_exec_paths: HashSet<String>,
+    desktop_execs: HashSet<String>,
+    desktop_scripts: HashSet<String>,
+    desktop_electron_apps: HashSet<String>,
+    desktop_flatpak_ids: HashSet<String>,
     chromium_brand: Option<ChromiumBrand>,
     is_libreoffice: bool,
     is_firefox: bool,
@@ -1360,23 +1159,13 @@ impl AppIdentityKeys {
     fn from_app_id(raw_app_id: &str, desktop_entries: &[DesktopEntryInfo]) -> Self {
         let stripped = strip_desktop_suffix(raw_app_id);
         let canonical_id = stripped.to_ascii_lowercase();
-        let is_pwa = is_chromium_pwa_id(stripped);
         let mut keys = Self {
-            canonical_id: canonical_id.clone(),
-            is_pwa,
-            last_segment_lower: None,
-            last_segment_kebab: None,
-            desktop_ids: Vec::new(),
-            desktop_names: Vec::new(),
-            desktop_wm_classes: Vec::new(),
-            desktop_exec_paths: Vec::new(),
-            desktop_execs: Vec::new(),
-            desktop_scripts: Vec::new(),
-            desktop_electron_apps: Vec::new(),
-            desktop_flatpak_ids: Vec::new(),
+            is_pwa: chromium_pwa_brand(&canonical_id).is_some(),
             chromium_brand: chromium_brand_from_app_id(&canonical_id),
             is_libreoffice: is_libreoffice_key(&canonical_id),
             is_firefox: is_firefox_key(&canonical_id),
+            canonical_id,
+            ..Self::default()
         };
 
         if let Some((_, last)) = stripped.rsplit_once('.') {
@@ -1393,7 +1182,7 @@ impl AppIdentityKeys {
 
         for entry in desktop_entries {
             let entry_id = strip_desktop_suffix(&entry.desktop_id).to_ascii_lowercase();
-            let id_matches = entry_id == canonical_id;
+            let id_matches = entry_id == keys.canonical_id;
             let wm_matches = entry
                 .startup_wm_class
                 .as_deref()
@@ -1406,57 +1195,75 @@ impl AppIdentityKeys {
             if !(id_matches || wm_matches || flatpak_matches) {
                 continue;
             }
-            if !entry_id.is_empty() && !keys.desktop_ids.contains(&entry_id) {
-                keys.desktop_ids.push(entry_id);
+            if !entry_id.is_empty() {
+                keys.desktop_ids.insert(entry_id);
             }
-            if !entry.name.trim().is_empty() {
-                keys.desktop_names.push(entry.name.trim().to_owned());
+            let names = [Some(entry.name.as_str()), entry.startup_wm_class.as_deref()];
+            keys.desktop_names.extend(
+                names
+                    .into_iter()
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase),
+            );
+
+            let exec = &entry.exec;
+            keys.desktop_exec_paths.extend(exec.exec_path.clone());
+            if let Some(exe) = &exec.exec_basename {
+                let lower = exe.to_ascii_lowercase();
+                keys.chromium_brand = keys
+                    .chromium_brand
+                    .or_else(|| chromium_brand_from_app_id(&lower));
+                keys.is_libreoffice |= is_libreoffice_key(&lower);
+                keys.is_firefox |= is_firefox_key(&lower);
+                keys.desktop_execs.insert(lower);
             }
-            if let Some(ref wm) = entry.startup_wm_class {
-                if !wm.trim().is_empty() {
-                    keys.desktop_wm_classes.push(wm.trim().to_owned());
-                }
-            }
-            if let Some(ref exec_path) = entry.exec.exec_path {
-                if !keys.desktop_exec_paths.contains(exec_path) {
-                    keys.desktop_exec_paths.push(exec_path.clone());
-                }
-            }
-            if let Some(ref exec) = entry.exec.exec_basename {
-                let lower = exec.to_ascii_lowercase();
-                if keys.chromium_brand.is_none() {
-                    keys.chromium_brand = chromium_brand_from_app_id(&lower);
-                }
-                if is_libreoffice_key(&lower) {
-                    keys.is_libreoffice = true;
-                }
-                if is_firefox_key(&lower) {
-                    keys.is_firefox = true;
-                }
-                if !keys.desktop_execs.contains(&lower) {
-                    keys.desktop_execs.push(lower);
-                }
-            }
-            if let Some(ref script) = entry.exec.exec_script_basename {
-                let lower = script.to_ascii_lowercase();
-                if !keys.desktop_scripts.contains(&lower) {
-                    keys.desktop_scripts.push(lower);
-                }
-            }
-            if let Some(ref el) = entry.exec.exec_electron_app {
-                let lower = el.to_ascii_lowercase();
-                if !keys.desktop_electron_apps.contains(&lower) {
-                    keys.desktop_electron_apps.push(lower);
-                }
-            }
-            if let Some(ref fp) = entry.exec.flatpak_id {
-                let lower = fp.to_ascii_lowercase();
-                if !keys.desktop_flatpak_ids.contains(&lower) {
-                    keys.desktop_flatpak_ids.push(lower);
-                }
-            }
+            keys.desktop_scripts.extend(
+                exec.exec_script_basename
+                    .as_deref()
+                    .map(str::to_ascii_lowercase),
+            );
+            keys.desktop_electron_apps.extend(
+                exec.exec_electron_app
+                    .as_deref()
+                    .map(str::to_ascii_lowercase),
+            );
+            keys.desktop_flatpak_ids
+                .extend(exec.flatpak_id.as_deref().map(str::to_ascii_lowercase));
         }
         keys
+    }
+
+    fn matches_id(&self, id: &str) -> bool {
+        id == self.canonical_id || self.desktop_ids.contains(id)
+    }
+
+    fn matches_segment(&self, id: &str) -> bool {
+        self.last_segment_lower.as_deref() == Some(id)
+            || self.last_segment_kebab.as_deref() == Some(id)
+    }
+
+    fn matches_desktop_exec(&self, name: &str) -> bool {
+        let stem = strip_bin_suffix(name);
+        self.desktop_execs
+            .iter()
+            .any(|exe| strip_bin_suffix(exe) == stem)
+    }
+
+    fn executable_tier(&self, name: &str) -> Option<u8> {
+        let stem = strip_bin_suffix(name);
+        if self.matches_desktop_exec(name) {
+            Some(1)
+        } else if ((name == self.canonical_id || stem == self.canonical_id)
+            && runtime(&self.canonical_id).is_none())
+            || (self.is_libreoffice && name == "soffice.bin")
+            || (self.is_firefox && is_firefox_key(name))
+        {
+            Some(2)
+        } else {
+            (self.matches_segment(name) || self.matches_segment(stem)).then_some(3)
+        }
     }
 
     fn matches_systemd_unit(&self, unit: &SystemdAppUnit) -> bool {
@@ -1465,230 +1272,89 @@ impl AppIdentityKeys {
             .alias
             .as_deref()
             .map(|a| strip_desktop_suffix(a).to_ascii_lowercase());
-        let matches_str = |candidate: &str| {
-            candidate == self.canonical_id
-                || self.desktop_ids.iter().any(|id| id == candidate)
-                || self.desktop_flatpak_ids.iter().any(|fp| fp == candidate)
-        };
-        if matches_str(&unit_id) || unit_alias.as_deref().is_some_and(matches_str) {
-            return true;
-        }
-        if let Some(brand) = self.chromium_brand {
-            if self.is_pwa {
-                return chromium_brand_from_app_id(&unit_id)
-                    .is_some_and(|unit_brand| brand.compatible(unit_brand));
-            }
-        }
-        false
+        let matches = |id: &str| self.matches_id(id) || self.desktop_flatpak_ids.contains(id);
+        matches(&unit_id)
+            || unit_alias.as_deref().is_some_and(matches)
+            || (self.is_pwa
+                && self
+                    .chromium_brand
+                    .zip(chromium_brand_from_app_id(&unit_id))
+                    .is_some_and(|(a, b)| a.compatible(b)))
     }
 
     fn shares_toplevel_group(&self, other: &Self) -> bool {
         if self.canonical_id.is_empty() || other.canonical_id.is_empty() {
             return false;
         }
-        if self.canonical_id == other.canonical_id {
-            return true;
-        }
-        if let (Some(a), Some(b)) = (self.chromium_brand, other.chromium_brand) {
-            if a.shares_family(b) {
-                return true;
-            }
-        }
-        if self.is_libreoffice && other.is_libreoffice {
-            return true;
-        }
-        if self.is_firefox && other.is_firefox {
-            return true;
-        }
-        if !self.desktop_ids.is_empty()
-            && self
-                .desktop_ids
-                .iter()
-                .any(|id| other.desktop_ids.contains(id))
-        {
-            return true;
-        }
-        if !self.desktop_execs.is_empty()
-            && self
-                .desktop_execs
-                .iter()
-                .any(|ex| other.desktop_execs.contains(ex))
-        {
-            return true;
-        }
-        if let (Some(a), Some(b)) = (&self.last_segment_lower, &other.last_segment_lower) {
-            if a == b {
-                return true;
-            }
-        }
-        if let Some(a) = &self.last_segment_lower {
-            if other.canonical_id == *a {
-                return true;
-            }
-        }
-        if let Some(b) = &other.last_segment_lower {
-            if self.canonical_id == *b {
-                return true;
-            }
-        }
-        if let Some(a) = &self.last_segment_kebab {
-            if other.canonical_id == *a || other.last_segment_kebab.as_deref() == Some(a.as_str()) {
-                return true;
-            }
-        }
-        if let Some(b) = &other.last_segment_kebab {
-            if self.canonical_id == *b {
-                return true;
-            }
-        }
-        false
+        self.canonical_id == other.canonical_id
+            || self
+                .chromium_brand
+                .zip(other.chromium_brand)
+                .is_some_and(|(a, b)| a.shares_family(b))
+            || (self.is_libreoffice && other.is_libreoffice)
+            || (self.is_firefox && other.is_firefox)
+            || !self.desktop_ids.is_disjoint(&other.desktop_ids)
+            || !self.desktop_execs.is_disjoint(&other.desktop_execs)
+            || self.matches_segment(&other.canonical_id)
+            || other.matches_segment(&self.canonical_id)
+            || (self.last_segment_lower.is_some()
+                && self.last_segment_lower == other.last_segment_lower)
+            || (self.last_segment_kebab.is_some()
+                && self.last_segment_kebab == other.last_segment_kebab)
     }
 }
 
-fn process_argv(proc: &ProcessCandidate) -> Vec<String> {
-    let mut parts: Vec<String> = proc
-        .cmdline
-        .split(|&b| b == 0)
-        .map(|slice| String::from_utf8_lossy(slice).into_owned())
-        .collect();
-    while parts.last().is_some_and(String::is_empty) {
-        parts.pop();
-    }
-    parts
-}
-
-fn process_script_basename(proc: &ProcessCandidate, exe_norm: &str) -> Option<String> {
-    if !is_script_interpreter(exe_norm) {
-        return None;
-    }
-    let argv = process_argv(proc);
-    if argv.len() < 2 {
-        return None;
-    }
-    let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-    script_basename_from_args(&rest, exe_norm).map(|s| s.to_ascii_lowercase())
-}
-
-fn process_electron_app(proc: &ProcessCandidate, exe_norm: &str) -> Option<String> {
-    if !is_electron_runtime(exe_norm) {
-        return None;
-    }
-    let argv = process_argv(proc);
-    argv.iter()
-        .skip(1)
-        .find_map(|arg| electron_app_from_arg(arg))
-        .map(|s| s.to_ascii_lowercase())
-}
-
-/// Confidence tier for matching a single live non-helper process to `keys`.
-/// Lower numeric value is higher confidence.
-///
-/// Crucially, this inspects `/proc/<pid>/exe` (never `/proc/<pid>/comm` alone),
-/// so a process calling `prctl(PR_SET_NAME)` cannot impersonate another app.
+/// A path in the desktop entry outranks a matching executable name, then
+/// canonical app IDs, then reverse-DNS suffixes or compatible browser families.
+/// Always require a readable exe. A process can choose its comm arbitrarily.
 fn process_match_tier(proc: &ProcessCandidate, keys: &AppIdentityKeys) -> Option<u8> {
-    let exe_raw = proc.exe_name.as_deref()?;
-    let exe_norm = normalize_exe_name(exe_raw);
-    if exe_norm.is_empty() {
+    let exe = normalize_exe_name(proc.exe_name.as_deref()?);
+    if exe.is_empty() {
         return None;
     }
-    let exe_lower = exe_norm.to_ascii_lowercase();
-    let exe_stem = strip_bin_suffix(&exe_lower);
-    let script = process_script_basename(proc, exe_norm);
-    let electron_app = process_electron_app(proc, exe_norm);
-    let proc_brand = chromium_brand_from_process(Some(exe_norm), proc.exe_path.as_deref());
-
-    // Tier 0: exact normalized full `Exec=` path match from a `.desktop` entry
-    // (strictly outranks basename-only matches so `/tmp/<basename>` cannot tie
-    // `/usr/bin/<basename>`).
-    if !is_shell_or_interpreter(&exe_lower)
-        && proc
-            .exe_path
-            .as_deref()
-            .and_then(normalize_abs_path)
-            .is_some_and(|path| keys.desktop_exec_paths.iter().any(|p| p == &path))
-    {
-        return Some(0);
-    }
-
-    // Tier 1: desktop-entry executable / script / Electron app match.
-    if !is_shell_or_interpreter(&exe_lower)
-        && keys
-            .desktop_execs
-            .iter()
-            .any(|ex| ex == &exe_lower || strip_bin_suffix(ex) == exe_stem)
-    {
-        return Some(1);
-    }
-    if let Some(ref sc) = script {
-        if keys.desktop_scripts.iter().any(|ds| ds == sc) {
-            return Some(1);
-        }
-    }
-    if let Some(ref el) = electron_app {
-        if keys.desktop_electron_apps.iter().any(|de| de == el) {
-            return Some(1);
-        }
-    }
-
-    // Tier 2: exact canonical app_id ↔ exe, script, Electron app, or canonical
-    // browser/office wrapper binary.
-    if !is_shell_or_interpreter(&keys.canonical_id)
-        && !is_shell_or_interpreter(&exe_lower)
-        && (exe_lower == keys.canonical_id || exe_stem == keys.canonical_id)
-    {
-        return Some(2);
-    }
-    if let Some(ref sc) = script {
-        if sc == &keys.canonical_id {
-            return Some(2);
-        }
-    }
-    if let Some(ref el) = electron_app {
-        if el == &keys.canonical_id
-            || keys.last_segment_lower.as_deref() == Some(el.as_str())
-            || keys.last_segment_kebab.as_deref() == Some(el.as_str())
-        {
-            return Some(2);
-        }
-    }
-    if let (Some(want), Some(have)) = (keys.chromium_brand, proc_brand) {
-        if want == have {
-            return Some(2);
-        }
-        if want.compatible(have) {
-            return Some(3);
-        }
-    }
-    if keys.is_libreoffice && exe_lower == "soffice.bin" {
-        return Some(2);
-    }
-    if keys.is_firefox && is_firefox_key(&exe_lower) {
-        return Some(2);
-    }
-
-    // Tier 3: reverse-DNS last segment (or CamelCase→kebab-case form) against
-    // non-interpreter executable or script basename.
-    if !is_shell_or_interpreter(&exe_lower)
-        && (keys
-            .last_segment_lower
-            .as_deref()
-            .is_some_and(|seg| exe_lower == seg || exe_stem == seg)
-            || keys
-                .last_segment_kebab
+    let lower = exe.to_ascii_lowercase();
+    let by_name = if let Some(host) = runtime(&lower) {
+        let line = String::from_utf8_lossy(&proc.cmdline);
+        host.app(line.split('\0').skip(1)).and_then(|app| {
+            let app = app.to_ascii_lowercase();
+            let electron = host == Runtime::Electron;
+            let declared = if electron {
+                &keys.desktop_electron_apps
+            } else {
+                &keys.desktop_scripts
+            };
+            if declared.contains(&app) {
+                Some(1)
+            } else if app == keys.canonical_id {
+                Some(2)
+            } else {
+                keys.matches_segment(&app)
+                    .then_some(if electron { 2 } else { 3 })
+            }
+        })
+    } else {
+        if !keys.desktop_exec_paths.is_empty()
+            && proc
+                .exe_path
                 .as_deref()
-                .is_some_and(|seg| exe_lower == seg || exe_stem == seg))
-    {
-        return Some(3);
-    }
-    if let Some(ref sc) = script {
-        if keys.last_segment_lower.as_deref() == Some(sc.as_str())
-            || keys.last_segment_kebab.as_deref() == Some(sc.as_str())
+                .and_then(normalize_abs_path)
+                .is_some_and(|path| keys.desktop_exec_paths.contains(&path))
         {
-            return Some(3);
+            return Some(0);
+        }
+        keys.executable_tier(&lower)
+    };
+    if by_name.is_some_and(|tier| tier < 3) {
+        return by_name;
+    }
+    if let Some(want) = keys.chromium_brand {
+        if let Some(have) = chromium_brand_from_process(Some(exe), proc.exe_path.as_deref()) {
+            if want.compatible(have) {
+                return Some(if want == have { 2 } else { 3 });
+            }
         }
     }
-
-    None
+    by_name
 }
 
 fn chromium_title_matches(accessible: &str, native: &str) -> bool {
@@ -1719,64 +1385,21 @@ fn atspi_matches_app(window: &AtspiCandidate<'_>, keys: &AppIdentityKeys) -> boo
     let app = window.app_name.trim();
     if !app.is_empty() {
         let app_lower = strip_desktop_suffix(app).to_ascii_lowercase();
-        if app_lower == keys.canonical_id
-            || keys.desktop_ids.iter().any(|id| id == &app_lower)
-            || keys
-                .desktop_names
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(app))
-            || keys
-                .desktop_wm_classes
-                .iter()
-                .any(|wm| wm.eq_ignore_ascii_case(app))
-            || keys
-                .desktop_execs
-                .iter()
-                .any(|ex| ex == &app_lower || strip_bin_suffix(ex) == strip_bin_suffix(&app_lower))
-            || keys.last_segment_lower.as_deref() == Some(app_lower.as_str())
-            || keys.last_segment_kebab.as_deref() == Some(app_lower.as_str())
+        if keys.matches_id(&app_lower)
+            || keys.desktop_names.contains(&app.to_ascii_lowercase())
+            || keys.matches_desktop_exec(&app_lower)
+            || keys.matches_segment(&app_lower)
         {
             return true;
         }
     }
-    if let (Some(want), Some(have)) = (
-        keys.chromium_brand,
-        chromium_brand_from_atspi(app, window.exe_name),
-    ) {
-        if want.compatible(have) {
-            return true;
-        }
-    }
-    if let Some(exe) = window.exe_name {
-        let exe_lower = normalize_exe_name(exe).to_ascii_lowercase();
-        if !is_shell_or_interpreter(&exe_lower) {
-            let exe_stem = strip_bin_suffix(&exe_lower);
-            if exe_lower == keys.canonical_id
-                || exe_stem == keys.canonical_id
-                || keys
-                    .desktop_execs
-                    .iter()
-                    .any(|ex| ex == &exe_lower || strip_bin_suffix(ex) == exe_stem)
-                || keys
-                    .last_segment_lower
-                    .as_deref()
-                    .is_some_and(|seg| exe_lower == seg || exe_stem == seg)
-                || keys
-                    .last_segment_kebab
-                    .as_deref()
-                    .is_some_and(|seg| exe_lower == seg || exe_stem == seg)
-            {
-                return true;
-            }
-            if keys.is_libreoffice && exe_lower == "soffice.bin" {
-                return true;
-            }
-            if keys.is_firefox && is_firefox_key(&exe_lower) {
-                return true;
-            }
-        }
-    }
-    false
+    keys.chromium_brand
+        .zip(chromium_brand_from_atspi(app, window.exe_name))
+        .is_some_and(|(want, have)| want.compatible(have))
+        || window.exe_name.is_some_and(|exe| {
+            let name = normalize_exe_name(exe).to_ascii_lowercase();
+            runtime(&name).is_none() && keys.executable_tier(&name).is_some()
+        })
 }
 
 fn unique_index<T>(items: &[T], claimed: &[bool], predicate: impl Fn(&T) -> bool) -> Option<usize> {
@@ -1955,68 +1578,97 @@ fn check_env_compat(
     EnvCompat::Compatible
 }
 
-fn filter_by_session_env<'a>(
-    candidates: Vec<&'a ProcessCandidate>,
-    session: &SessionContext<'_>,
-    env_cache: &mut HashMap<u32, Option<ProcessEnvHint>>,
-    env_of: &mut impl FnMut(u32) -> Option<ProcessEnvHint>,
-) -> Vec<&'a ProcessCandidate> {
-    if candidates.is_empty() {
-        return candidates;
-    }
-    let mut kept = Vec::with_capacity(candidates.len());
-    let mut explicit = Vec::new();
-    for proc in candidates {
-        let env = env_cache
-            .entry(proc.pid)
-            .or_insert_with(|| env_of(proc.pid))
-            .as_ref();
-        match check_env_compat(proc, env, session, false) {
-            EnvCompat::ExplicitMatch => {
-                explicit.push(proc);
-                kept.push(proc);
-            }
-            EnvCompat::Compatible => kept.push(proc),
-            EnvCompat::Conflict => {}
-        }
-    }
-    // If multiple candidates remain and exactly one explicitly names our
-    // Wayland display (while the rest have neither WAYLAND_DISPLAY nor
-    // DISPLAY, e.g. a headless SSH process), prefer the session-matched one.
-    if kept.len() > 1 && !explicit.is_empty() {
-        let others_have_display = kept.iter().any(|proc| {
-            let is_explicit = explicit.iter().any(|e| e.pid == proc.pid);
-            if is_explicit {
-                return false;
-            }
-            let Some(Some(env)) = env_cache.get(&proc.pid) else {
-                // Unreadable environ cannot be ruled out.
-                return true;
-            };
-            env.wayland_display.is_some() || env.display.is_some() || env.has_wayland_socket
-        });
-        if !others_have_display {
-            return explicit;
-        }
-    }
-    kept
+/// Facts shared by the joins for one listing. Only read environ for a possible
+/// match, and only walk fd directories for the best tier of an unresolved app.
+struct LiveProcess<'a> {
+    proc: &'a ProcessCandidate,
+    helper: bool,
+    env: OnceCell<Option<ProcessEnvHint>>,
+    socket: OnceCell<bool>,
 }
 
-fn atspi_pid_in_session(
-    pid: Option<u32>,
-    proc_by_pid: &HashMap<u32, &ProcessCandidate>,
+impl LiveProcess<'_> {
+    fn env(&self, read: &mut impl FnMut(u32) -> Option<ProcessEnvHint>) -> Option<&ProcessEnvHint> {
+        self.env.get_or_init(|| read(self.proc.pid)).as_ref()
+    }
+
+    fn in_session(
+        &self,
+        session: &SessionContext<'_>,
+        read: &mut impl FnMut(u32) -> Option<ProcessEnvHint>,
+        x11: bool,
+    ) -> bool {
+        check_env_compat(self.proc, self.env(read), session, x11) != EnvCompat::Conflict
+    }
+}
+
+/// Rank every corroborated process together, including direct launches outside
+/// any matching systemd unit. A unit alone never establishes window ownership.
+fn matching_process(
+    keys: &AppIdentityKeys,
+    processes: &HashMap<u32, LiveProcess<'_>>,
     session: &SessionContext<'_>,
-    env_cache: &mut HashMap<u32, Option<ProcessEnvHint>>,
     env_of: &mut impl FnMut(u32) -> Option<ProcessEnvHint>,
-) -> bool {
-    let Some(pid) = pid.filter(|&p| p > 1) else {
-        return false;
-    };
-    let Some(&proc) = proc_by_pid.get(&pid) else {
-        return false;
-    };
-    let env = env_cache.entry(pid).or_insert_with(|| env_of(pid)).as_ref();
-    check_env_compat(proc, env, session, false) != EnvCompat::Conflict
+    has_socket_fd: &mut impl FnMut(u32) -> bool,
+) -> Option<u32> {
+    let mut best = Vec::new();
+    let mut best_tier = u8::MAX;
+    for p in processes.values().filter(|p| !p.helper) {
+        let Some(tier) = process_match_tier(p.proc, keys) else {
+            continue;
+        };
+        if tier > best_tier {
+            continue;
+        }
+        let compat = check_env_compat(p.proc, p.env(env_of), session, false);
+        if compat == EnvCompat::Conflict {
+            continue;
+        }
+        if tier < best_tier {
+            best_tier = tier;
+            best.clear();
+        }
+        best.push((p, compat));
+    }
+
+    // An explicitly matching display wins only against known headless
+    // processes. An unreadable environment can still be a competing GUI.
+    if best.len() > 1
+        && best.iter().any(|(_, c)| *c == EnvCompat::ExplicitMatch)
+        && best.iter().all(|(p, c)| {
+            *c == EnvCompat::ExplicitMatch
+                || p.env(env_of).is_some_and(|e| {
+                    e.wayland_display.is_none() && e.display.is_none() && !e.has_wayland_socket
+                })
+        })
+    {
+        best.retain(|(_, c)| *c == EnvCompat::ExplicitMatch);
+    }
+    best.retain(|(p, _)| *p.socket.get_or_init(|| has_socket_fd(p.proc.pid)));
+    let first = best.first()?.0.proc;
+    if best.len() == 1 {
+        return Some(first.pid);
+    }
+
+    // A single GIO launch hint may break a tie inside one corroborated
+    // application unit. It can never make a different unit disappear.
+    let unit = first.systemd_unit.as_ref()?;
+    if !keys.matches_systemd_unit(unit)
+        || !best.iter().all(|(p, _)| {
+            p.proc
+                .systemd_unit
+                .as_ref()
+                .is_some_and(|u| u.unit_path == unit.unit_path)
+        })
+    {
+        return None;
+    }
+    let mut pinned = best.iter().filter_map(|(p, _)| {
+        let id = p.env(env_of)?.gio_desktop_id.as_ref()?.to_ascii_lowercase();
+        keys.matches_id(&id).then_some(p.proc.pid)
+    });
+    let pid = pinned.next()?;
+    pinned.next().is_none().then_some(pid)
 }
 
 fn toplevel_group_count(
@@ -2085,25 +1737,25 @@ pub(crate) fn correlate_unmatched(
     // Filter processes once to live, same-UID, non-self thread-group leaders
     // before Step 2 so AT-SPI candidates are also verified against live
     // ownership and display-session compatibility.
-    let valid_procs: Vec<&ProcessCandidate> = processes
+    let live: HashMap<_, _> = processes
         .iter()
         .filter(|p| p.pid > 1 && p.pid != session.self_pid && p.uid == session.effective_uid)
+        .map(|proc| {
+            (
+                proc.pid,
+                LiveProcess {
+                    proc,
+                    helper: is_non_window_helper_process(proc),
+                    env: OnceCell::new(),
+                    socket: OnceCell::new(),
+                },
+            )
+        })
         .collect();
-    let proc_by_pid: HashMap<u32, &ProcessCandidate> =
-        valid_procs.iter().map(|&p| (p.pid, p)).collect();
-    let helper_pids: HashSet<u32> = valid_procs
-        .iter()
-        .filter(|&&p| is_non_window_helper_process(p))
-        .map(|p| p.pid)
-        .collect();
-    let eligible_procs: Vec<&ProcessCandidate> = valid_procs
-        .iter()
-        .copied()
-        .filter(|p| !helper_pids.contains(&p.pid))
-        .collect();
-
-    let mut env_cache: HashMap<u32, Option<ProcessEnvHint>> = HashMap::new();
-    let mut socket_cache: HashMap<u32, bool> = HashMap::new();
+    let mut in_session = |pid: Option<u32>| {
+        pid.and_then(|pid| live.get(&pid))
+            .is_some_and(|p| p.in_session(session, &mut env_of, false))
+    };
 
     // ── Step 2a: Globally unique Chromium / PWA title + brand AT-SPI match ───
     for (i, tl) in toplevels.iter().enumerate() {
@@ -2130,8 +1782,7 @@ pub(crate) fn correlate_unmatched(
                         || (keys_cand.is_pwa && web_app_title_matches(w.title, tl_cand.title)))
             };
         let Some(a_idx) = sole_unclaimed(atspi, &claimed_atspi, |w| {
-            pair_ok(tl, keys, w)
-                && atspi_pid_in_session(w.pid, &proc_by_pid, session, &mut env_cache, &mut env_of)
+            pair_ok(tl, keys, w) && in_session(w.pid)
         }) else {
             continue;
         };
@@ -2164,8 +1815,7 @@ pub(crate) fn correlate_unmatched(
             continue;
         }
         let Some(a_idx) = sole_unclaimed(atspi, &claimed_atspi, |w| {
-            atspi_matches_app(w, keys)
-                && atspi_pid_in_session(w.pid, &proc_by_pid, session, &mut env_cache, &mut env_of)
+            atspi_matches_app(w, keys) && in_session(w.pid)
         }) else {
             continue;
         };
@@ -2211,14 +1861,8 @@ pub(crate) fn correlate_unmatched(
             let Some(pid) = x11[x_idx].pid.filter(|&p| p > 1) else {
                 continue;
             };
-            let Some(&proc) = proc_by_pid.get(&pid) else {
-                continue;
-            };
-            if helper_pids.contains(&pid) {
-                continue;
-            }
-            let env = env_cache.entry(pid).or_insert_with(|| env_of(pid)).as_ref();
-            if check_env_compat(proc, env, session, true) == EnvCompat::Conflict {
+            let Some(p) = live.get(&pid) else { continue };
+            if p.helper || !p.in_session(session, &mut env_of, true) {
                 continue;
             }
             claimed_x11[x_idx] = true;
@@ -2237,7 +1881,7 @@ pub(crate) fn correlate_unmatched(
         .collect();
 
     // ── Step 4: Systemd user unit + /proc executable / desktop-entry match ───
-    let mut step4_picks: Vec<(usize, u32)> = Vec::new();
+    let mut picks = HashMap::new();
     for (i, _) in toplevels.iter().enumerate() {
         if matched[i].is_some() {
             continue;
@@ -2260,177 +1904,8 @@ pub(crate) fn correlate_unmatched(
             continue;
         }
 
-        // Gather systemd user units matching `keys`.
-        let mut by_unit: HashMap<&str, Vec<&ProcessCandidate>> = HashMap::new();
-        for &proc in &valid_procs {
-            if let Some(ref unit) = proc.systemd_unit {
-                if keys.matches_systemd_unit(unit) {
-                    by_unit.entry(&unit.unit_path).or_default().push(proc);
-                }
-            }
-        }
-
-        let mut resolved_pid = None;
-        if !by_unit.is_empty() {
-            let mut combined: Vec<(u8, &ProcessCandidate)> = Vec::new();
-            for unit_procs in by_unit.values() {
-                let in_unit: HashSet<u32> = unit_procs.iter().map(|p| p.pid).collect();
-                // Effective roots: non-helper processes whose nearest
-                // non-helper ancestor sits outside this systemd unit.
-                // Require a readable `/proc/<pid>/exe` and real executable /
-                // script / Electron corroboration; fail closed if a scope only
-                // contains uncorroborated binaries, shells, interpreters, or
-                // orphaned children.
-                for &p in unit_procs {
-                    if helper_pids.contains(&p.pid) || p.exe_name.is_none() {
-                        continue;
-                    }
-                    let mut cur = p.ppid;
-                    let mut depth = 0;
-                    let mut is_root = true;
-                    while cur > 1 && in_unit.contains(&cur) && depth < 64 {
-                        if !helper_pids.contains(&cur) {
-                            is_root = false;
-                            break;
-                        }
-                        cur = proc_by_pid.get(&cur).map_or(0, |parent| parent.ppid);
-                        depth += 1;
-                    }
-                    if !is_root {
-                        continue;
-                    }
-                    let Some(tier) = process_match_tier(p, keys) else {
-                        continue;
-                    };
-                    let env = env_cache
-                        .entry(p.pid)
-                        .or_insert_with(|| env_of(p.pid))
-                        .as_ref();
-                    if check_env_compat(p, env, session, false) != EnvCompat::Conflict {
-                        combined.push((tier, p));
-                    }
-                }
-            }
-
-            // Also include any corroborated non-helper process outside the
-            // systemd units (e.g. a second instance launched directly from a
-            // shell) so a single scope never hides a second live instance.
-            let seen: HashSet<u32> = combined.iter().map(|(_, p)| p.pid).collect();
-            for &p in &eligible_procs {
-                if seen.contains(&p.pid) {
-                    continue;
-                }
-                let Some(tier) = process_match_tier(p, keys) else {
-                    continue;
-                };
-                let env = env_cache
-                    .entry(p.pid)
-                    .or_insert_with(|| env_of(p.pid))
-                    .as_ref();
-                if check_env_compat(p, env, session, false) != EnvCompat::Conflict {
-                    combined.push((tier, p));
-                }
-            }
-
-            if let Some(min_tier) = combined.iter().map(|(tier, _)| *tier).min() {
-                let best: Vec<&ProcessCandidate> = combined
-                    .into_iter()
-                    .filter_map(|(tier, p)| (tier == min_tier).then_some(p))
-                    .collect();
-                let mut filtered =
-                    filter_by_session_env(best, session, &mut env_cache, &mut env_of);
-                filtered.retain(|p| {
-                    *socket_cache
-                        .entry(p.pid)
-                        .or_insert_with(|| has_socket_fd(p.pid))
-                });
-                // If `GIO_LAUNCHED_DESKTOP_FILE` (with matching PID) uniquely
-                // pins one already-corroborated, best-tier, socket-holding
-                // root among several inside the exact same systemd unit,
-                // prefer it (never across separate units or uncorroborated
-                // processes).
-                if filtered.len() > 1 {
-                    let shared_unit = filtered
-                        .first()
-                        .and_then(|p| p.systemd_unit.as_ref().map(|u| u.unit_path.as_str()));
-                    let all_same_corroborated_unit = shared_unit.is_some()
-                        && filtered.iter().all(|p| {
-                            p.systemd_unit.as_ref().map(|u| u.unit_path.as_str()) == shared_unit
-                                && p.exe_name.is_some()
-                                && process_match_tier(p, keys).is_some()
-                        });
-                    if all_same_corroborated_unit {
-                        let gio_pinned: Vec<&ProcessCandidate> = filtered
-                            .iter()
-                            .copied()
-                            .filter(|p| {
-                                env_cache
-                                    .entry(p.pid)
-                                    .or_insert_with(|| env_of(p.pid))
-                                    .as_ref()
-                                    .and_then(|e| e.gio_desktop_id.as_deref())
-                                    .is_some_and(|id| {
-                                        let lower = id.to_ascii_lowercase();
-                                        lower == keys.canonical_id
-                                            || keys.desktop_ids.contains(&lower)
-                                    })
-                            })
-                            .collect();
-                        if gio_pinned.len() == 1 {
-                            filtered = gio_pinned;
-                        }
-                    }
-                }
-
-                let distinct: HashSet<u32> = filtered.iter().map(|p| p.pid).collect();
-                if distinct.len() == 1 {
-                    resolved_pid = distinct.into_iter().next();
-                } else if distinct.len() > 1 {
-                    // Multiple corroborated candidates remain: stay fail-closed
-                    // (do not fall through to Step 4b).
-                    continue;
-                }
-            }
-        }
-
-        // Sub-step 4b: Direct /proc executable / desktop-entry / script /
-        // Electron / Chromium-brand tiered matching when no systemd unit
-        // yielded a candidate. Filter conflicting WAYLAND_DISPLAY sessions
-        // before selecting the best tier so a process in another nested
-        // compositor cannot shadow one in our session.
-        if resolved_pid.is_none() {
-            let tiered: Vec<(u8, &ProcessCandidate)> = eligible_procs
-                .iter()
-                .copied()
-                .filter_map(|proc| {
-                    let tier = process_match_tier(proc, keys)?;
-                    let env = env_cache
-                        .entry(proc.pid)
-                        .or_insert_with(|| env_of(proc.pid))
-                        .as_ref();
-                    (check_env_compat(proc, env, session, false) != EnvCompat::Conflict)
-                        .then_some((tier, proc))
-                })
-                .collect();
-            if let Some(min_tier) = tiered.iter().map(|(tier, _)| *tier).min() {
-                let best: Vec<&ProcessCandidate> = tiered
-                    .into_iter()
-                    .filter_map(|(tier, proc)| (tier == min_tier).then_some(proc))
-                    .collect();
-                let mut filtered =
-                    filter_by_session_env(best, session, &mut env_cache, &mut env_of);
-                filtered.retain(|p| {
-                    *socket_cache
-                        .entry(p.pid)
-                        .or_insert_with(|| has_socket_fd(p.pid))
-                });
-                if filtered.len() == 1 {
-                    resolved_pid = Some(filtered[0].pid);
-                }
-            }
-        }
-
-        let Some(pid) = resolved_pid else {
+        let Some(pid) = matching_process(keys, &live, session, &mut env_of, &mut has_socket_fd)
+        else {
             continue;
         };
         if prior_pids.contains(&pid) {
@@ -2442,17 +1917,14 @@ pub(crate) fn correlate_unmatched(
         {
             continue;
         }
-        step4_picks.push((i, pid));
+        // A PID selected by multiple windows is ambiguous for all of them.
+        picks
+            .entry(pid)
+            .and_modify(|pick| *pick = None)
+            .or_insert(Some(i));
     }
-
-    // Post-pass: require 1-to-1 uniqueness across Step 4 picks so iteration
-    // order can never assign the same PID to two distinct unattributed windows.
-    let mut pick_counts: HashMap<u32, usize> = HashMap::new();
-    for &(_, pid) in &step4_picks {
-        *pick_counts.entry(pid).or_default() += 1;
-    }
-    for (i, pid) in step4_picks {
-        if pick_counts.get(&pid).copied() == Some(1) {
+    for (pid, pick) in picks {
+        if let Some(i) = pick {
             matched[i] = Some(ToplevelMatch::Pid(pid));
         }
     }
@@ -2530,33 +2002,6 @@ pub(crate) fn umbriel_window_pid_ownership(
     }
 }
 
-/// Update one `(pid, xid) -> process_instance_id` entry from a live Wayland
-/// window listing.
-///
-/// When `pid` is `Some` and live, replace any older PID bound to `xid`. When
-/// `pid` is `None`, evict every stale binding for `xid` so an old `(P1, xid)`
-/// entry cannot linger once attribution becomes ambiguous or unproven.
-pub(crate) fn update_listed_window_registry(
-    registry: &mut HashMap<(u32, u64), u64>,
-    xid: u64,
-    pid: Option<u32>,
-    instance_of: impl FnOnce(u32) -> Option<u64>,
-) {
-    match pid {
-        Some(pid) => {
-            if let Some(instance_id) = instance_of(pid) {
-                registry.retain(|&(existing_pid, existing_xid), _| {
-                    existing_xid != xid || existing_pid == pid
-                });
-                registry.insert((pid, xid), instance_id);
-            }
-        }
-        None => {
-            registry.retain(|&(_, existing_xid), _| existing_xid != xid);
-        }
-    }
-}
-
 /// Verify that an `ext-foreign-toplevel-list-v1` capture requesting an explicit
 /// `pid` matches a live, previously recorded owner of `window_id`.
 ///
@@ -2613,12 +2058,11 @@ mod tests {
         }
     }
 
-    fn proc_entry(pid: u32, ppid: u32, exe: &str, cmdline: &[u8]) -> ProcessCandidate {
+    fn proc_entry(pid: u32, exe: &str, cmdline: &[u8]) -> ProcessCandidate {
         let exe_name = exe.rsplit('/').next().unwrap_or(exe).to_owned();
         let comm = exe_name.chars().take(15).collect();
         ProcessCandidate {
             pid,
-            ppid,
             uid: 1000,
             comm,
             exe_name: Some(exe_name),
@@ -2751,7 +2195,6 @@ mod tests {
         assert_eq!(
             parse_proc_status(42, ok, 1000),
             Some(ProcStatusInfo {
-                ppid: 10,
                 uid: 1000,
                 comm: "cosmic-term".into(),
             })
@@ -2863,29 +2306,26 @@ mod tests {
         }];
         let mut chrome_main = proc_entry(
             731_113,
-            100,
             "/usr/lib/chromium/chromium",
             b"/usr/lib/chromium/chromium\0--ozone-platform=wayland\0",
         );
         chrome_main.is_chromium_or_electron = true;
         let chrome_renderer = proc_entry(
             731_114,
-            731_113,
             "/usr/lib/chromium/chromium",
             b"/usr/lib/chromium/chromium --type=renderer --lang=en-US\0",
         );
         let chrome_utility = proc_entry(
             731_115,
-            731_113,
             "/usr/lib/chromium/chromium",
             b"/usr/lib/chromium/chromium\0--type=utility\0--utility-sub-type=network.mojom.NetworkService\0",
         );
         let term = with_cgroup(
-            proc_entry(800_123, 100, "/usr/bin/cosmic-term", b"cosmic-term\0"),
+            proc_entry(800_123, "/usr/bin/cosmic-term", b"cosmic-term\0"),
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-COSMIC-com.system76.CosmicTerm-800123.scope",
         );
         let bash_in_term = with_cgroup(
-            proc_entry(800_124, 800_123, "/usr/bin/bash", b"bash\0"),
+            proc_entry(800_124, "/usr/bin/bash", b"bash\0"),
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-COSMIC-com.system76.CosmicTerm-800123.scope",
         );
         let desktops = [desktop(
@@ -2934,7 +2374,7 @@ mod tests {
             "/usr/bin/gnome-calculator %U",
             None,
         )];
-        let calc1 = proc_entry(501, 200, "/usr/bin/gnome-calculator", b"gnome-calculator\0");
+        let calc1 = proc_entry(501, "/usr/bin/gnome-calculator", b"gnome-calculator\0");
         let res = correlate_toplevels(
             &toplevels,
             true,
@@ -2949,7 +2389,7 @@ mod tests {
         assert_eq!(res.matched, vec![Some(ToplevelMatch::Pid(501))]);
 
         // Two live instances on the same display -> fail closed.
-        let calc2 = proc_entry(502, 200, "/usr/bin/gnome-calculator", b"gnome-calculator\0");
+        let calc2 = proc_entry(502, "/usr/bin/gnome-calculator", b"gnome-calculator\0");
         let ambig = correlate_toplevels(
             &toplevels,
             true,
@@ -2976,7 +2416,7 @@ mod tests {
                 title: "Window 2",
             },
         ];
-        let term = proc_entry(800, 100, "/usr/bin/cosmic-term", b"cosmic-term\0");
+        let term = proc_entry(800, "/usr/bin/cosmic-term", b"cosmic-term\0");
         let res = correlate_toplevels(
             &toplevels,
             true,
@@ -2998,17 +2438,16 @@ mod tests {
             title: "Terminal",
         }];
         // Attacker calling prctl(PR_SET_NAME, "cosmic-term") while exe is /tmp/evil.
-        let mut spoofed = proc_entry(900, 100, "/tmp/evil", b"/tmp/evil\0");
+        let mut spoofed = proc_entry(900, "/tmp/evil", b"/tmp/evil\0");
         spoofed.comm = "cosmic-term".into();
         // Other user's real cosmic-term.
-        let mut other_uid = proc_entry(901, 100, "/usr/bin/cosmic-term", b"cosmic-term\0");
+        let mut other_uid = proc_entry(901, "/usr/bin/cosmic-term", b"cosmic-term\0");
         other_uid.uid = 1001;
         // Driver's own PID.
-        let self_proc = proc_entry(10, 1, "/usr/bin/cosmic-term", b"cosmic-term\0");
+        let self_proc = proc_entry(10, "/usr/bin/cosmic-term", b"cosmic-term\0");
         // Unreadable exe with matching comm.
         let unreadable_exe = ProcessCandidate {
             pid: 902,
-            ppid: 100,
             uid: 1000,
             comm: "cosmic-term".into(),
             exe_name: None,
@@ -3033,7 +2472,7 @@ mod tests {
 
         // Even with the real binary present, spoofed comm does not hijack or
         // cause ambiguity.
-        let real = proc_entry(800, 100, "/usr/bin/cosmic-term", b"cosmic-term\0");
+        let real = proc_entry(800, "/usr/bin/cosmic-term", b"cosmic-term\0");
         let res_real = correlate_toplevels(
             &toplevels,
             true,
@@ -3068,8 +2507,8 @@ mod tests {
             app_id: "foot",
             title: "foot",
         }];
-        let outer = proc_entry(100, 50, "/usr/bin/foot", b"foot\0");
-        let inner = proc_entry(200, 60, "/usr/bin/foot", b"foot\0");
+        let outer = proc_entry(100, "/usr/bin/foot", b"foot\0");
+        let inner = proc_entry(200, "/usr/bin/foot", b"foot\0");
         let env_of = |pid| match pid {
             100 => Some(ProcessEnvHint {
                 wayland_display: Some("wayland-0".into()),
@@ -3114,19 +2553,18 @@ mod tests {
             title: "Mozilla Firefox",
         }];
         let cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-55.scope";
-        let bwrap = with_cgroup(proc_entry(300, 100, "/usr/bin/bwrap", b"bwrap\0"), cgroup);
+        let bwrap = with_cgroup(proc_entry(300, "/usr/bin/bwrap", b"bwrap\0"), cgroup);
         let proxy = with_cgroup(
-            proc_entry(301, 300, "/usr/bin/xdg-dbus-proxy", b"xdg-dbus-proxy\0"),
+            proc_entry(301, "/usr/bin/xdg-dbus-proxy", b"xdg-dbus-proxy\0"),
             cgroup,
         );
         let ff = with_cgroup(
-            proc_entry(302, 300, "/app/lib/firefox/firefox-bin", b"firefox\0"),
+            proc_entry(302, "/app/lib/firefox/firefox-bin", b"firefox\0"),
             cgroup,
         );
         let ff_child = with_cgroup(
             proc_entry(
                 303,
-                302,
                 "/app/lib/firefox/firefox-bin",
                 b"firefox\x00-contentproc\x00-childID\x001\x00",
             ),
@@ -3165,12 +2603,12 @@ mod tests {
         ];
         let scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-COSMIC-com.system76.CosmicTerm-1.scope";
         let term = with_cgroup(
-            proc_entry(800, 100, "/usr/bin/cosmic-term", b"cosmic-term\0"),
+            proc_entry(800, "/usr/bin/cosmic-term", b"cosmic-term\0"),
             scope,
         );
         // Double-forked gedit reparented to systemd --user (PPID 100) while
         // remaining in cosmic-term's cgroup scope.
-        let gedit = with_cgroup(proc_entry(801, 100, "/usr/bin/gedit", b"gedit\0"), scope);
+        let gedit = with_cgroup(proc_entry(801, "/usr/bin/gedit", b"gedit\0"), scope);
         let res = correlate_toplevels(
             &toplevels,
             true,
@@ -3204,7 +2642,7 @@ mod tests {
         assert_eq!(orphan_only.matched, vec![None]);
 
         // Second cosmic-term launched outside the systemd scope -> ambiguous.
-        let term2 = proc_entry(802, 50, "/usr/bin/cosmic-term", b"cosmic-term\0");
+        let term2 = proc_entry(802, "/usr/bin/cosmic-term", b"cosmic-term\0");
         let two = correlate_toplevels(
             &[toplevels[0].clone()],
             true,
@@ -3222,8 +2660,8 @@ mod tests {
     #[test]
     fn resolves_chromium_brands_electron_asar_python_script_and_nix_wrapped() {
         // Distinct Chrome vs Chromium binaries.
-        let chrome = proc_entry(400, 100, "/opt/google/chrome/chrome", b"chrome\0");
-        let chromium = proc_entry(401, 100, "/usr/lib/chromium/chromium", b"chromium\0");
+        let chrome = proc_entry(400, "/opt/google/chrome/chrome", b"chrome\0");
+        let chromium = proc_entry(401, "/usr/lib/chromium/chromium", b"chromium\0");
         let both_res = correlate_toplevels(
             &[
                 ToplevelInput {
@@ -3286,13 +2724,11 @@ mod tests {
         // Shared Electron runtime with app.asar + helper process excluded.
         let electron_main = proc_entry(
             500,
-            100,
             "/usr/lib/electron31/electron",
             b"/usr/lib/electron31/electron\0/usr/lib/obsidian/resources/app.asar\0",
         );
         let electron_gpu = proc_entry(
             501,
-            500,
             "/usr/lib/electron31/electron",
             b"/usr/lib/electron31/electron\0--type=gpu-process\0",
         );
@@ -3316,16 +2752,10 @@ mod tests {
         // and rejects bare `python3` app_id.
         let py_gtk = proc_entry(
             600,
-            100,
             "/usr/bin/python3.12",
             b"python3\0/tmp/gtk_fixture.py\0",
         );
-        let py_other = proc_entry(
-            601,
-            100,
-            "/usr/bin/python3.12",
-            b"python3\0-m\0http.server\0",
-        );
+        let py_other = proc_entry(601, "/usr/bin/python3.12", b"python3\0-m\0http.server\0");
         let py_res = correlate_toplevels(
             &[
                 ToplevelInput {
@@ -3351,7 +2781,6 @@ mod tests {
         // NixOS-wrapped binary + deleted suffix.
         let nix = proc_entry(
             700,
-            100,
             "/nix/store/abc-foot/bin/.foot-wrapped (deleted)",
             b"foot\0",
         );
@@ -3376,14 +2805,12 @@ mod tests {
     fn resolves_packaged_electron_and_skips_utility_helpers() {
         let mut code_main = proc_entry(
             610,
-            100,
             "/usr/share/code/code",
             b"/usr/share/code/code\0--ozone-platform=wayland\0",
         );
         code_main.is_chromium_or_electron = true;
         let code_utility = proc_entry(
             611,
-            610,
             "/usr/share/code/code",
             b"/usr/share/code/code --type=utility --utility-sub-type=node.mojom.NodeService\0",
         );
@@ -3410,7 +2837,7 @@ mod tests {
             app_id: "XTerm",
             title: "user@host: ~",
         }];
-        let xterm = proc_entry(710, 100, "/usr/bin/xterm", b"xterm\0");
+        let xterm = proc_entry(710, "/usr/bin/xterm", b"xterm\0");
         let x11 = [X11Candidate {
             pid: Some(710),
             app_name: "xterm",
@@ -3532,13 +2959,8 @@ mod tests {
             None,
         )];
         let procs = [
-            proc_entry(
-                201,
-                100,
-                "/usr/bin/gnome-text-editor",
-                b"gnome-text-editor\0",
-            ),
-            proc_entry(202, 100, "/opt/google/chrome/chrome", b"chrome\0"),
+            proc_entry(201, "/usr/bin/gnome-text-editor", b"gnome-text-editor\0"),
+            proc_entry(202, "/opt/google/chrome/chrome", b"chrome\0"),
         ];
         let res = correlate_toplevels(
             &toplevels,
@@ -3560,7 +2982,7 @@ mod tests {
         // Repeated title across two native toplevels blocks Step 2b even when
         // one app_id's last segment matches the AT-SPI app_name (use an exe
         // name that does not independently match Step 4b so this isolates 2b).
-        let dup_proc = proc_entry(301, 100, "/usr/bin/custom-runner", b"custom-runner\0");
+        let dup_proc = proc_entry(301, "/usr/bin/custom-runner", b"custom-runner\0");
         let dup_title = correlate_toplevels(
             &[
                 ToplevelInput {
@@ -3593,8 +3015,8 @@ mod tests {
     fn step4_prevents_conflicting_display_from_shadowing_lower_tier_and_rejects_generic_segments() {
         // Generic `/usr/bin/chrome` on wayland-0 must not shadow
         // `/opt/google/chrome/chrome` on wayland-1 for `app_id = "chrome"`.
-        let outer = proc_entry(100, 50, "/usr/bin/chrome", b"chrome\0");
-        let inner = proc_entry(200, 60, "/opt/google/chrome/chrome", b"chrome\0");
+        let outer = proc_entry(100, "/usr/bin/chrome", b"chrome\0");
+        let inner = proc_entry(200, "/opt/google/chrome/chrome", b"chrome\0");
         let res = correlate_toplevels(
             &[ToplevelInput {
                 app_id: "chrome",
@@ -3622,7 +3044,7 @@ mod tests {
 
         // Generic reverse-DNS last segments (`app`, `client`, `test`) do not
         // match unrelated binaries without a matching desktop entry or scope.
-        let generic_bin = proc_entry(300, 50, "/usr/bin/client", b"client\0");
+        let generic_bin = proc_entry(300, "/usr/bin/client", b"client\0");
         let generic_res = correlate_toplevels(
             &[ToplevelInput {
                 app_id: "org.example.client",
@@ -3658,7 +3080,6 @@ mod tests {
         let unreadable = with_cgroup(
             ProcessCandidate {
                 pid: 801,
-                ppid: 100,
                 uid: 1000,
                 comm: "cosmic-term".into(),
                 exe_name: None,
@@ -3670,14 +3091,11 @@ mod tests {
             scope,
         );
         // Uncorroborated orphan binary inside the scope (not even listed in desktops).
-        let orphan = with_cgroup(
-            proc_entry(802, 100, "/usr/bin/sleep", b"sleep\x0099\0"),
-            scope,
-        );
+        let orphan = with_cgroup(proc_entry(802, "/usr/bin/sleep", b"sleep\x0099\0"), scope);
         // Bare shell or generic interpreter inside the scope.
-        let shell = with_cgroup(proc_entry(803, 100, "/usr/bin/bash", b"bash\0"), scope);
+        let shell = with_cgroup(proc_entry(803, "/usr/bin/bash", b"bash\0"), scope);
         let py = with_cgroup(
-            proc_entry(804, 100, "/usr/bin/python3", b"python3\0-m\0http.server\0"),
+            proc_entry(804, "/usr/bin/python3", b"python3\0-m\0http.server\0"),
             scope,
         );
 
@@ -3698,7 +3116,7 @@ mod tests {
 
         // Corroborated executable alongside uncorroborated orphan still resolves.
         let real = with_cgroup(
-            proc_entry(805, 100, "/usr/bin/cosmic-term", b"cosmic-term\0"),
+            proc_entry(805, "/usr/bin/cosmic-term", b"cosmic-term\0"),
             scope,
         );
         let res = correlate_toplevels(
@@ -3723,7 +3141,7 @@ mod tests {
             b"WAYLAND_DISPLAY=wayland-0\0FLATPAK_ID=org.mozilla.firefox\0container=flatpak\0",
             900,
         );
-        let non_fp = proc_entry(900, 100, "/usr/bin/firefox", b"firefox\0");
+        let non_fp = proc_entry(900, "/usr/bin/firefox", b"firefox\0");
         assert_eq!(
             check_env_compat(&non_fp, Some(&spoofed_env), &session(), false),
             EnvCompat::Conflict
@@ -3733,7 +3151,7 @@ mod tests {
         // (never ExplicitMatch), even when session is also wayland-0.
         let fp_cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-55.scope";
         let fp_proc = with_cgroup(
-            proc_entry(901, 300, "/app/lib/firefox/firefox-bin", b"firefox\0"),
+            proc_entry(901, "/app/lib/firefox/firefox-bin", b"firefox\0"),
             fp_cgroup,
         );
         let fp_env = ProcessEnvHint {
@@ -3767,23 +3185,29 @@ mod tests {
             EnvCompat::Conflict
         );
 
-        // Flatpak must not outrank a headless/unset-env native match via
-        // ExplicitMatch in `filter_by_session_env`.
-        let native_no_env = proc_entry(902, 100, "/usr/bin/firefox", b"firefox\0");
-        let mut cache = HashMap::new();
-        let kept = filter_by_session_env(
-            vec![&fp_proc, &native_no_env],
+        // A remapped Flatpak display cannot outrank a headless native match.
+        let native = proc_entry(902, "/usr/bin/firefox", b"firefox\0");
+        let result = correlate_toplevels(
+            &[ToplevelInput {
+                app_id: "org.mozilla.firefox",
+                title: "Browser",
+            }],
+            true,
+            &[],
+            &[],
+            &[fp_proc.clone(), native],
+            &[],
             &session(),
-            &mut cache,
-            &mut |pid| {
-                if pid == 901 {
-                    Some(fp_env.clone())
+            true,
+            |pid| {
+                Some(if pid == 901 {
+                    fp_env.clone()
                 } else {
-                    Some(ProcessEnvHint::default())
-                }
+                    ProcessEnvHint::default()
+                })
             },
         );
-        assert_eq!(kept.len(), 2);
+        assert_eq!(result.matched, vec![None]);
 
         // When a nested non-default WAYLAND_DISPLAY coexists with an outer
         // Wayland session, fail closed rather than matching an outer Flatpak.
@@ -3844,9 +3268,9 @@ mod tests {
                 exe_name: Some("gnome-text-editor"),
             },
         ];
-        let mut outer_chrome = proc_entry(401, 100, "/usr/lib/chromium/chromium", b"chromium\0");
+        let mut outer_chrome = proc_entry(401, "/usr/lib/chromium/chromium", b"chromium\0");
         outer_chrome.is_chromium_or_electron = true;
-        let outer_editor = proc_entry(402, 100, "/usr/bin/gnome-text-editor", b"editor\0");
+        let outer_editor = proc_entry(402, "/usr/bin/gnome-text-editor", b"editor\0");
 
         // Outer-session (wayland-0) AT-SPI windows must not bind in wayland-1.
         let outer_env = |_: u32| {
@@ -3886,9 +3310,9 @@ mod tests {
 
         // When an inner-session (wayland-1) AT-SPI window also exists, outer
         // conflicts are ignored and the in-session window wins cleanly.
-        let mut inner_chrome = proc_entry(501, 100, "/usr/lib/chromium/chromium", b"chromium\0");
+        let mut inner_chrome = proc_entry(501, "/usr/lib/chromium/chromium", b"chromium\0");
         inner_chrome.is_chromium_or_electron = true;
-        let inner_editor = proc_entry(502, 100, "/usr/bin/gnome-text-editor", b"editor\0");
+        let inner_editor = proc_entry(502, "/usr/bin/gnome-text-editor", b"editor\0");
         let atspi_both = [
             atspi[0].clone(),
             atspi[1].clone(),
@@ -3948,9 +3372,9 @@ mod tests {
             Some("/usr/bin/gnome-calculator")
         );
 
-        let real = proc_entry(601, 100, "/usr/bin/gnome-calculator", b"gnome-calculator\0");
-        let decoy = proc_entry(602, 100, "/tmp/gnome-calculator", b"gnome-calculator\0");
-        let unrelated = proc_entry(603, 100, "/usr/bin/unrelated", b"unrelated\0");
+        let real = proc_entry(601, "/usr/bin/gnome-calculator", b"gnome-calculator\0");
+        let decoy = proc_entry(602, "/tmp/gnome-calculator", b"gnome-calculator\0");
+        let unrelated = proc_entry(603, "/usr/bin/unrelated", b"unrelated\0");
 
         // Exact normalized exe_path (Tier 0) beats basename-only `/tmp/...` (Tier 1),
         // and `has_socket_fd` is only queried for the matched candidate (601).
@@ -3992,7 +3416,7 @@ mod tests {
         assert_eq!(cli_only.matched, vec![None]);
 
         // Two same-path binaries where only one holds a socket fd picks the GUI one.
-        let real_cli = proc_entry(604, 100, "/usr/bin/gnome-calculator", b"gnome-calculator\0");
+        let real_cli = proc_entry(604, "/usr/bin/gnome-calculator", b"gnome-calculator\0");
         let exact = match_atspi_exact(&toplevels, &[], true);
         let gui_vs_cli = correlate_unmatched(
             &toplevels,
@@ -4012,10 +3436,10 @@ mod tests {
         // a basename-only `/tmp/<basename>` binary running inside or outside.
         let scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-COSMIC-org.gnome.Calculator-1.scope";
         let scoped_real = with_cgroup(
-            proc_entry(605, 100, "/usr/bin/gnome-calculator", b"gnome-calculator\0"),
+            proc_entry(605, "/usr/bin/gnome-calculator", b"gnome-calculator\0"),
             scope,
         );
-        let outside_decoy = proc_entry(606, 100, "/tmp/gnome-calculator", b"gnome-calculator\0");
+        let outside_decoy = proc_entry(606, "/tmp/gnome-calculator", b"gnome-calculator\0");
         let scoped_res = correlate_toplevels(
             &toplevels,
             true,
@@ -4132,24 +3556,6 @@ mod tests {
     }
 
     #[test]
-    fn m4_update_listed_window_registry_evicts_stale_owner_when_pid_is_none() {
-        let mut reg = HashMap::new();
-        update_listed_window_registry(&mut reg, 100, Some(10), |_| Some(1000));
-        update_listed_window_registry(&mut reg, 200, Some(10), |_| Some(1000));
-        assert_eq!(reg.get(&(10, 100)), Some(&1000));
-
-        // Re-binding xid 100 to pid 20 replaces (10, 100).
-        update_listed_window_registry(&mut reg, 100, Some(20), |_| Some(2000));
-        assert!(!reg.contains_key(&(10, 100)));
-        assert_eq!(reg.get(&(20, 100)), Some(&2000));
-
-        // Reporting xid 100 with pid=None evicts (20, 100) without touching xid 200.
-        update_listed_window_registry(&mut reg, 100, None, |_| Some(9999));
-        assert!(!reg.contains_key(&(20, 100)));
-        assert_eq!(reg.get(&(10, 200)), Some(&1000));
-    }
-
-    #[test]
     fn m5_gio_launched_desktop_file_cannot_promote_uncorroborated_or_cross_unit_root() {
         let scope1 = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-COSMIC-com.system76.CosmicTerm-1.scope";
         let scope2 = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-COSMIC-com.system76.CosmicTerm-2.scope";
@@ -4169,8 +3575,8 @@ mod tests {
         });
 
         // Uncorroborated process spoofing GIO_LAUNCHED_DESKTOP_FILE cannot win.
-        let evil1 = with_cgroup(proc_entry(701, 100, "/tmp/evil1", b"evil1\0"), scope1);
-        let evil2 = with_cgroup(proc_entry(702, 100, "/tmp/evil2", b"evil2\0"), scope1);
+        let evil1 = with_cgroup(proc_entry(701, "/tmp/evil1", b"evil1\0"), scope1);
+        let evil2 = with_cgroup(proc_entry(702, "/tmp/evil2", b"evil2\0"), scope1);
         let uncorr = correlate_toplevels(
             &toplevels,
             true,
@@ -4186,7 +3592,7 @@ mod tests {
 
         // Uncorroborated spoofer alongside a real corroborated binary loses to the real binary.
         let real1 = with_cgroup(
-            proc_entry(710, 100, "/usr/bin/cosmic-term", b"cosmic-term\0"),
+            proc_entry(710, "/usr/bin/cosmic-term", b"cosmic-term\0"),
             scope1,
         );
         let vs_real = correlate_toplevels(
@@ -4204,7 +3610,7 @@ mod tests {
 
         // Two corroborated roots in the SAME scope: GIO_LAUNCHED_DESKTOP_FILE breaks the tie.
         let real2_same = with_cgroup(
-            proc_entry(711, 100, "/usr/bin/cosmic-term", b"cosmic-term\0"),
+            proc_entry(711, "/usr/bin/cosmic-term", b"cosmic-term\0"),
             scope1,
         );
         let same_unit = correlate_toplevels(
@@ -4220,9 +3626,36 @@ mod tests {
         );
         assert_eq!(same_unit.matched, vec![Some(ToplevelMatch::Pid(711))]);
 
+        // An unrelated process in a matching unit must not permit GIO to
+        // choose between two binaries hosted in a different unit.
+        let unrelated =
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-other-1.scope";
+        let other = |pid| {
+            with_cgroup(
+                proc_entry(pid, "/usr/bin/cosmic-term", b"cosmic-term\0"),
+                unrelated,
+            )
+        };
+        let unrelated_unit = correlate_toplevels(
+            &toplevels,
+            true,
+            &[],
+            &[],
+            &[
+                other(713),
+                other(714),
+                with_cgroup(proc_entry(715, "/usr/bin/bash", b"bash\0"), scope1),
+            ],
+            &desktops,
+            &session(),
+            true,
+            |pid| (pid == 713).then(|| gio_env.clone()).flatten(),
+        );
+        assert_eq!(unrelated_unit.matched, vec![None]);
+
         // Two corroborated roots in DIFFERENT scopes stay fail-closed even with GIO hint.
         let real2_other = with_cgroup(
-            proc_entry(712, 100, "/usr/bin/cosmic-term", b"cosmic-term\0"),
+            proc_entry(712, "/usr/bin/cosmic-term", b"cosmic-term\0"),
             scope2,
         );
         let diff_unit = correlate_toplevels(
@@ -4267,7 +3700,7 @@ mod tests {
         );
 
         // L2: an empty-`app_id` sibling toplevel blocks Steps 2b and 4 conservatively.
-        let editor = proc_entry(810, 100, "/usr/bin/gnome-text-editor", b"editor\0");
+        let editor = proc_entry(810, "/usr/bin/gnome-text-editor", b"editor\0");
         let desktops = [desktop(
             "org.gnome.TextEditor",
             "Text Editor",

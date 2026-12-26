@@ -88,7 +88,6 @@ fn incomplete_or_failed_launches_do_not_invent_a_process_to_poll() {
         json!({"pid":0,"running":true,"windows":[]}),
         json!({"pid":-1,"running":true,"windows":[]}),
         json!({"pid":"4242","running":true,"windows":[]}),
-        json!({"pid":4242,"running":false,"windows":[]}),
         json!({"pid":4242,"windows":[]}),
         json!({"pid":4242,"running":true}),
         json!({"pid":4242,"running":true,"windows":[{"window_id":7}]}),
@@ -186,8 +185,12 @@ fn macos_process_state_controls_pending_window_recovery() {
                 json!({"tool":"list_windows","arguments":{"pid":4242}})
             );
         } else {
-            assert!(data.get("hint").is_none());
-            assert!(data.get("next_call").is_none());
+            // #10334: nothing to poll, and no relaunch before looking.
+            assert!(data["hint"].as_str().unwrap().contains("exited"));
+            assert_eq!(
+                data["next_call"],
+                json!({"tool":"list_apps","arguments":{}})
+            );
         }
     }
 }

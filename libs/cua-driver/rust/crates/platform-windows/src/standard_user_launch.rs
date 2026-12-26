@@ -8,9 +8,8 @@
 //! every `launch_app` target as an elevated administrator: the user's ordinary
 //! tools could not close or automate the app, and it would behave differently
 //! from the same app started from Explorer. An elevated Driver instead
-//! launches apps with the verified standard-user token that already runs
-//! isolated browsers (#4234): the same user and desktop, `BUILTIN\Administrators`
-//! deny-only, and Medium integrity. The Driver keeps full control, because a
+//! launches apps with a verified standard-user token (#4234): the same user and
+//! desktop, `BUILTIN\Administrators` deny-only, and Medium integrity. The Driver keeps full control, because a
 //! higher-integrity process may send input to and automate a lower one.
 //!
 //! Direct executable launches use `CreateProcessAsUserW` with that token.
@@ -38,7 +37,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
     InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
     WaitForSingleObject, CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
@@ -46,8 +45,8 @@ use windows::Win32::System::Threading::{
     STARTUPINFOW,
 };
 
-use crate::browser_launch_token::windows_command_line;
-use crate::browser_standard_user::{browser_launch_context, BrowserLaunchContext, OwnedHandle};
+use crate::launch_token::windows_command_line;
+use crate::standard_user_token::{standard_user_token, OwnedHandle};
 
 /// First argument that turns this Driver executable into the shell launch
 /// helper. Never a public command.
@@ -57,7 +56,7 @@ pub const SHELL_LAUNCH_HELPER_FLAG: &str = "--cua-driver-standard-user-shell-lau
 /// which proves this executable can serve as the helper.
 static SHELL_LAUNCH_HELPER_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
-/// The token that runs apps started by `launch_app`.
+/// The token that runs launched apps.
 #[derive(Clone)]
 pub(crate) enum AppLaunchToken {
     /// The Driver is not elevated; apps start with the Driver's own token.
@@ -69,13 +68,12 @@ pub(crate) enum AppLaunchToken {
 /// Choose the launch token. An elevated Driver that cannot derive a verified
 /// standard-user token refuses rather than starting the app elevated.
 pub(crate) fn app_launch_token() -> Result<AppLaunchToken, String> {
-    match browser_launch_context() {
-        Ok(BrowserLaunchContext::Driver) => Ok(AppLaunchToken::Driver),
-        Ok(BrowserLaunchContext::StandardUser(token)) => Ok(AppLaunchToken::StandardUser(token)),
-        Err(refusal) => Err(format!(
+    match standard_user_token() {
+        Ok(None) => Ok(AppLaunchToken::Driver),
+        Ok(Some(token)) => Ok(AppLaunchToken::StandardUser(token)),
+        Err(reason) => Err(format!(
             "The Driver is elevated and could not prepare the standard-user token it uses to \
-             launch apps, so no app was started: {}",
-            refusal.message
+             launch apps, so no app was started: {reason}"
         )),
     }
 }
@@ -92,13 +90,13 @@ fn nul_terminated(mut value: Vec<u16>) -> Vec<u16> {
 /// Create `application` with `command_line` under `token`, showing its first
 /// window with `n_show`. The child inherits no handles.
 pub(crate) fn create_process(
-    token: &OwnedHandle,
-    application: &str,
-    command_line: &str,
+    token: &AppLaunchToken,
+    application: &[u16],
+    command_line: Vec<u16>,
     n_show: i32,
-) -> Result<u32, String> {
-    let application = nul_terminated(wide(OsStr::new(application)));
-    let mut command_line = nul_terminated(wide(OsStr::new(command_line)));
+) -> Result<(u32, OwnedHandle), String> {
+    let application = nul_terminated(application.to_vec());
+    let mut command_line = nul_terminated(command_line);
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         dwFlags: STARTF_USESHOWWINDOW,
@@ -106,25 +104,43 @@ pub(crate) fn create_process(
         ..Default::default()
     };
     let mut process = PROCESS_INFORMATION::default();
+    let application = PCWSTR(application.as_ptr());
+    let line = Some(PWSTR(command_line.as_mut_ptr()));
+    let flags = PROCESS_CREATION_FLAGS(0);
+    // SAFETY: both strings end in NUL and, like the two structures, outlive
+    // the call.
     unsafe {
-        CreateProcessAsUserW(
-            Some(token.raw()),
-            PCWSTR(application.as_ptr()),
-            Some(PWSTR(command_line.as_mut_ptr())),
-            None,
-            None,
-            false,
-            PROCESS_CREATION_FLAGS(0),
-            None,
-            PCWSTR::null(),
-            &startup,
-            &mut process,
-        )
+        match token {
+            AppLaunchToken::Driver => CreateProcessW(
+                application,
+                line,
+                None,
+                None,
+                false,
+                flags,
+                None,
+                PCWSTR::null(),
+                &startup,
+                &mut process,
+            ),
+            AppLaunchToken::StandardUser(token) => CreateProcessAsUserW(
+                Some(token.raw()),
+                application,
+                line,
+                None,
+                None,
+                false,
+                flags,
+                None,
+                PCWSTR::null(),
+                &startup,
+                &mut process,
+            ),
+        }
     }
-    .map_err(|error| format!("CreateProcessAsUserW failed: {error}"))?;
+    .map_err(|error| format!("could not create the process: {error}"))?;
     drop(OwnedHandle::new(process.hThread));
-    drop(OwnedHandle::new(process.hProcess));
-    Ok(process.dwProcessId)
+    Ok((process.dwProcessId, OwnedHandle::new(process.hProcess)))
 }
 
 /// Run `ShellExecuteExW` for `file` and `parameters` in a helper that holds

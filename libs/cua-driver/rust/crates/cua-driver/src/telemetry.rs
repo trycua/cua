@@ -3,33 +3,52 @@
 
 //! Content-free product telemetry for Cua Driver.
 //!
-//! Routine telemetry is enabled by default, with precedence
-//! `environment override -> persisted preference -> enabled`. Disabling
-//! telemetry stops every request while retaining the local installation ID.
-//! Normal uninstall also retains telemetry state; `telemetry reset-id` and
-//! `uninstall --purge` are the explicit identity-erasure paths.
+//! Routine telemetry is enabled by default on persistent, non-CI installs,
+//! with precedence `DO_NOT_TRACK -> environment override -> explicit opt-out
+//! (shared or local config) -> CI auto-disable -> persisted opt-in -> default`.
+//! Disabling telemetry stops every request while retaining the local
+//! installation ID. Normal uninstall also retains telemetry state;
+//! `telemetry reset-id` and `uninstall --purge` are the explicit
+//! identity-erasure paths.
+//!
+//! High-frequency usage (CLI completions, tool executions, MCP startup/session
+//! counts, daemon starts, agent sessions, and update checks) is accumulated as
+//! compact counters in a local disk-backed rollup file and flushed at most once
+//! every 24 hours per install as `cua_driver_daily_summary`. All outbound
+//! events share a persistent disk-backed cap of 10 events per 24 hours per
+//! install and require a persisted installation ID.
 //!
 //! Event builders in this module accept only fixed event names and bounded
 //! properties. They never receive prompts, tool arguments/results, typed text,
 //! screenshots, accessibility trees, application/window names, URLs, paths,
 //! raw cursor identifiers/configuration values, or raw errors.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const POSTHOG_CAPTURE_URL: &str = "https://eu.i.posthog.com/capture/";
 const POSTHOG_API_KEY: &str = "phc_eSkLnbLxsnYFaXksif1ksbrNzYlJShr35miFLDppF14";
 const POSTHOG_TIMEOUT_SECS: u64 = 3;
 const LIFECYCLE_RETRY_BACKOFF_SECS: u64 = 15 * 60;
-const TOOL_TELEMETRY_LIMIT_PER_HOUR: usize = 1_000;
-const TOOL_TELEMETRY_WINDOW: Duration = Duration::from_secs(60 * 60);
+const ROLLUP_STATE_VERSION: u32 = 1;
+const DAILY_ROLLUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const DAILY_FLUSH_RETRY_BACKOFF_SECS: u64 = 60 * 60;
+const DAILY_EVENT_CAP_PER_INSTALL: u32 = 10;
+const MAX_ROLLUP_MAP_KEYS: usize = 128;
+const ROLLUP_LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(50);
+const ROLLUP_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(2);
+const MAX_ROLLUP_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 const HOME_SUBDIRECTORY: &str = ".cua-driver";
 const LEGACY_HOME_SUBDIRECTORY: &str = ".cua-driver-rs";
@@ -42,6 +61,8 @@ const TELEMETRY_RETRY_AFTER_FILE_NAME: &str = ".telemetry_retry_after";
 const TELEMETRY_INSTALL_CHANNEL_FILE_NAME: &str = ".telemetry_install_channel";
 const INSTALLATION_RECORDED_FILE_NAME: &str = ".installation_recorded";
 const RELEASE_RECORDED_DIRECTORY: &str = ".release_installed";
+const ROLLUP_FILE_NAME: &str = "telemetry_rollup.json";
+const ROLLUP_LOCK_FILE_NAME: &str = ".telemetry_rollup.lock";
 
 pub const ENV_TELEMETRY_ENABLED: &str = "CUA_DRIVER_RS_TELEMETRY_ENABLED";
 const ENV_TELEMETRY_ENABLED_COMPAT: &str = "CUA_TELEMETRY_ENABLED";
@@ -50,29 +71,15 @@ const ENV_TELEMETRY_SYNTHETIC: &str = "CUA_DRIVER_TELEMETRY_SYNTHETIC";
 const ENV_TELEMETRY_HOME: &str = "CUA_DRIVER_TELEMETRY_HOME";
 const ENV_CLI_WRAPPED_CHILD: &str = "CUA_DRIVER_CLI_TELEMETRY_CHILD";
 const ENV_CLI_COMPLETION_WORKER: &str = "CUA_DRIVER_CLI_TELEMETRY_WORKER";
-const ENV_CLI_COMPLETION_COMMAND: &str = "CUA_DRIVER_CLI_TELEMETRY_COMMAND";
-const ENV_CLI_COMPLETION_TOOL: &str = "CUA_DRIVER_CLI_TELEMETRY_TOOL";
-const ENV_CLI_COMPLETION_COMPUTER_ACTION: &str = "CUA_DRIVER_CLI_TELEMETRY_COMPUTER_ACTION";
-const ENV_CLI_COMPLETION_OPERATION: &str = "CUA_DRIVER_CLI_TELEMETRY_OPERATION";
-const ENV_CLI_COMPLETION_CLIENT_KIND: &str = "CUA_DRIVER_CLI_TELEMETRY_CLIENT_KIND";
-const ENV_CLI_COMPLETION_EXIT_CODE: &str = "CUA_DRIVER_CLI_TELEMETRY_EXIT_CODE";
-const ENV_CLI_COMPLETION_DURATION_MS: &str = "CUA_DRIVER_CLI_TELEMETRY_DURATION_MS";
 const ENV_LIFECYCLE_WORKER: &str = "CUA_DRIVER_LIFECYCLE_TELEMETRY_WORKER";
 const ENV_UPDATE_EVENT_WORKER: &str = "CUA_DRIVER_UPDATE_TELEMETRY_WORKER";
-const ENV_UPDATE_EVENT_NAME: &str = "CUA_DRIVER_UPDATE_TELEMETRY_EVENT";
-const ENV_UPDATE_SOURCE: &str = "CUA_DRIVER_UPDATE_TELEMETRY_SOURCE";
-const ENV_UPDATE_OUTCOME: &str = "CUA_DRIVER_UPDATE_TELEMETRY_OUTCOME";
-const ENV_UPDATE_TARGET_VERSION: &str = "CUA_DRIVER_UPDATE_TELEMETRY_TARGET_VERSION";
-const ENV_UPDATE_CACHE_HIT: &str = "CUA_DRIVER_UPDATE_TELEMETRY_CACHE_HIT";
-const ENV_UPDATE_DAEMON_WAS_RUNNING: &str = "CUA_DRIVER_UPDATE_TELEMETRY_DAEMON_RUNNING";
-const ENV_UPDATE_FAILURE_CLASS: &str = "CUA_DRIVER_UPDATE_TELEMETRY_FAILURE_CLASS";
-const ENV_UPDATE_DURATION_MS: &str = "CUA_DRIVER_UPDATE_TELEMETRY_DURATION_MS";
 pub const ENV_INSTALL_CHANNEL: &str = "CUA_DRIVER_INSTALL_CHANNEL";
 pub const ENV_RELEASE_VERSION: &str = "CUA_DRIVER_RELEASE_VERSION";
 
 pub mod event {
     pub const INSTALLATION_REGISTERED: &str = "cua_driver_installation_registered";
     pub const RELEASE_INSTALLED: &str = "cua_driver_release_installed";
+    pub const DAILY_SUMMARY: &str = "cua_driver_daily_summary";
     pub const SERVE_START_LEGACY: &str = "cua_driver_serve";
     pub const CLI_COMPLETED: &str = "cua_driver_cli_completed";
     pub const MCP_SESSION_STARTED: &str = "cua_driver_mcp_session_started";
@@ -91,6 +98,7 @@ pub mod event {
 const INSPECTABLE_EVENTS: &[&str] = &[
     event::INSTALLATION_REGISTERED,
     event::RELEASE_INSTALLED,
+    event::DAILY_SUMMARY,
     event::SERVE_START_LEGACY,
     event::CLI_COMPLETED,
     event::MCP_SESSION_STARTED,
@@ -113,31 +121,11 @@ pub(crate) enum UpdateCheckSource {
     Mcp,
 }
 
-impl UpdateCheckSource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Background => "background",
-            Self::Cli => "cli",
-            Self::Mcp => "mcp",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateCheckOutcome {
     UpToDate,
     Available,
     Unavailable,
-}
-
-impl UpdateCheckOutcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::UpToDate => "up_to_date",
-            Self::Available => "available",
-            Self::Unavailable => "unavailable",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,8 +225,17 @@ fn effective_enabled() -> (bool, &'static str) {
     if shared_config_disabled() {
         return (false, "shared_config");
     }
-    if let Some(value) = persisted_enabled() {
-        return (value, "persisted");
+    let persisted = persisted_enabled();
+    if persisted == Some(false) {
+        return (false, "persisted");
+    }
+    // Disable automatically in CI environments unless an explicit environment
+    // override above opted in.
+    if is_ci() {
+        return (false, "ci");
+    }
+    if persisted == Some(true) {
+        return (true, "persisted");
     }
     (true, "default")
 }
@@ -303,10 +300,15 @@ fn reset_id_in_homes(home: &Path, legacy: Option<&Path>) -> Result<(), String> {
     identity_lock
         .lock()
         .map_err(|error| format!("failed to lock telemetry identity: {error}"))?;
+    let rollup_lock = open_lock_file(home, ROLLUP_LOCK_FILE_NAME)?;
+    rollup_lock
+        .lock()
+        .map_err(|error| format!("failed to lock telemetry rollup: {error}"))?;
     remove_file_if_exists(&home.join(TELEMETRY_ID_FILE_NAME))?;
     remove_file_if_exists(&home.join(INSTALLATION_RECORDED_FILE_NAME))?;
     remove_file_if_exists(&home.join(TELEMETRY_RETRY_AFTER_FILE_NAME))?;
     remove_file_if_exists(&home.join(TELEMETRY_INSTALL_CHANNEL_FILE_NAME))?;
+    remove_file_if_exists(&home.join(ROLLUP_FILE_NAME))?;
     let releases = home.join(RELEASE_RECORDED_DIRECTORY);
     if releases.exists() {
         std::fs::remove_dir_all(&releases)
@@ -317,6 +319,7 @@ fn reset_id_in_homes(home: &Path, legacy: Option<&Path>) -> Result<(), String> {
         remove_file_if_exists(&legacy.join(INSTALLATION_RECORDED_FILE_NAME))?;
         remove_file_if_exists(&legacy.join(TELEMETRY_RETRY_AFTER_FILE_NAME))?;
         remove_file_if_exists(&legacy.join(TELEMETRY_INSTALL_CHANNEL_FILE_NAME))?;
+        remove_file_if_exists(&legacy.join(ROLLUP_FILE_NAME))?;
         let legacy_releases = legacy.join(RELEASE_RECORDED_DIRECTORY);
         if legacy_releases.exists() {
             std::fs::remove_dir_all(&legacy_releases).map_err(|error| {
@@ -341,6 +344,22 @@ pub fn inspect_event(event_name: &str) -> Result<Value, String> {
     let properties = match event_name {
         event::INSTALLATION_REGISTERED | event::RELEASE_INSTALLED => {
             lifecycle_properties(install_channel())
+        }
+        event::DAILY_SUMMARY => {
+            let mut sample = RollupCounts {
+                cli_commands_total: 1,
+                tool_calls_total: 1,
+                computer_actions_total: 1,
+                sessions_started: 1,
+                sessions_ended: 1,
+                sessions_explicit: 1,
+                ..RollupCounts::default()
+            };
+            increment_bounded_map(&mut sample.cli_commands, "other", 1);
+            increment_bounded_map(&mut sample.tool_calls, "other", 1);
+            increment_bounded_map(&mut sample.transports, Transport::Cli.as_str(), 1);
+            increment_bounded_map(&mut sample.modalities, "window", 1);
+            daily_summary_properties(&sample, DAILY_ROLLUP_INTERVAL_SECS)
         }
         event::CLI_COMPLETED => bounded_properties(&[
             ("command", Value::String("other".into())),
@@ -472,12 +491,15 @@ pub fn inspect_event(event_name: &str) -> Result<Value, String> {
     Ok(build_payload(event_name, &properties, &identity, transport))
 }
 
-/// Transitional fixed start events for long-running processes only.
+/// Record daemon startup in the local daily rollup.
 pub fn capture_start(event_name: &'static str, transport: Transport) {
     if event_name != event::SERVE_START_LEGACY {
         return;
     }
-    capture_bounded(event_name, Map::new(), transport);
+    record_rollup(transport, |counts| {
+        counts.serve_starts = counts.serve_starts.saturating_add(1);
+        increment_bounded_map(&mut counts.transports, transport.as_str(), 1);
+    });
 }
 
 pub fn register_stdio_observer() {
@@ -511,15 +533,24 @@ const MAX_TRACKED_AGENT_SESSIONS: usize = 256;
 static AGENT_SESSIONS: OnceLock<Mutex<HashMap<String, AgentSessionState>>> = OnceLock::new();
 
 struct AgentSessionState {
+    #[cfg(test)]
     started: std::time::Instant,
     entry_transport: Transport,
+    #[cfg(test)]
     client_kind: cua_driver_core::session::SessionClientKind,
+    #[cfg(test)]
     transport_bits: u8,
+    #[cfg(test)]
     tool_count: u64,
+    #[cfg(test)]
     computer_action_count: u64,
+    #[cfg(test)]
     error_count: u64,
+    #[cfg(test)]
     browser_refusal_count: u64,
+    #[cfg(test)]
     had_successful_tool: bool,
+    #[cfg(test)]
     had_successful_computer_action: bool,
     used_browser: bool,
     used_cursor_tools: bool,
@@ -532,18 +563,28 @@ struct AgentSessionState {
 impl AgentSessionState {
     fn new(
         entry_transport: Transport,
+        #[cfg_attr(not(test), allow(unused_variables))]
         client_kind: cua_driver_core::session::SessionClientKind,
     ) -> Self {
         Self {
+            #[cfg(test)]
             started: std::time::Instant::now(),
             entry_transport,
+            #[cfg(test)]
             client_kind,
+            #[cfg(test)]
             transport_bits: transport_bit(entry_transport),
+            #[cfg(test)]
             tool_count: 0,
+            #[cfg(test)]
             computer_action_count: 0,
+            #[cfg(test)]
             error_count: 0,
+            #[cfg(test)]
             browser_refusal_count: 0,
+            #[cfg(test)]
             had_successful_tool: false,
+            #[cfg(test)]
             had_successful_computer_action: false,
             used_browser: false,
             used_cursor_tools: false,
@@ -556,12 +597,15 @@ impl AgentSessionState {
 
     fn observe(
         &mut self,
-        transport: Transport,
-        computer_action: bool,
+        #[cfg_attr(not(test), allow(unused_variables))] transport: Transport,
+        #[cfg_attr(not(test), allow(unused_variables))] computer_action: bool,
         capture_modality: Option<cua_driver_core::session::CaptureModality>,
         outcome: &cua_driver_core::server::ToolCompletionObservation,
     ) {
-        self.transport_bits |= transport_bit(transport);
+        #[cfg(test)]
+        {
+            self.transport_bits |= transport_bit(transport);
+        }
         self.used_window_modality |= matches!(
             capture_modality,
             Some(cua_driver_core::session::CaptureModality::Window)
@@ -578,18 +622,21 @@ impl AgentSessionState {
             tool_name,
             "get_browser_state" | "browser_prepare" | "browser_cdp"
         );
-        let refused = outcome.refusal_code.is_refusal();
-        let completed_computer_action = computer_action && !refused;
-        self.tool_count = self.tool_count.saturating_add(1);
-        self.computer_action_count = self
-            .computer_action_count
-            .saturating_add(u64::from(completed_computer_action));
-        self.error_count = self.error_count.saturating_add(u64::from(!outcome.success));
-        self.browser_refusal_count = self
-            .browser_refusal_count
-            .saturating_add(u64::from(used_browser && refused));
-        self.had_successful_tool |= outcome.success;
-        self.had_successful_computer_action |= outcome.success && completed_computer_action;
+        #[cfg(test)]
+        {
+            let refused = outcome.refusal_code.is_refusal();
+            let completed_computer_action = computer_action && !refused;
+            self.tool_count = self.tool_count.saturating_add(1);
+            self.computer_action_count = self
+                .computer_action_count
+                .saturating_add(u64::from(completed_computer_action));
+            self.error_count = self.error_count.saturating_add(u64::from(!outcome.success));
+            self.browser_refusal_count = self
+                .browser_refusal_count
+                .saturating_add(u64::from(used_browser && refused));
+            self.had_successful_tool |= outcome.success;
+            self.had_successful_computer_action |= outcome.success && completed_computer_action;
+        }
         self.used_browser |= used_browser;
         self.used_cursor_tools |=
             matches!(tool_name, "set_agent_cursor" | "get_agent_cursor_state");
@@ -597,6 +644,7 @@ impl AgentSessionState {
         self.used_config_write |= tool_name == "set_config";
     }
 
+    #[cfg(test)]
     fn ended_properties(
         &self,
         reason: cua_driver_core::session::SessionEndReason,
@@ -685,6 +733,7 @@ impl AgentSessionState {
     }
 }
 
+#[cfg(test)]
 fn transport_bit(transport: Transport) -> u8 {
     match transport {
         Transport::Cli => 1,
@@ -703,15 +752,7 @@ fn session_transport(transport: cua_driver_core::session::SessionTransport) -> T
     }
 }
 
-fn concurrent_sessions_bucket(count: usize) -> &'static str {
-    match count {
-        0 | 1 => "1",
-        2 => "2",
-        3..=5 => "3_5",
-        _ => "gte_6",
-    }
-}
-
+#[cfg(test)]
 fn cursor_count_bucket(count: usize) -> &'static str {
     match count {
         0 | 1 => "1",
@@ -721,6 +762,7 @@ fn cursor_count_bucket(count: usize) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn agent_session_duration_bucket(duration: Duration) -> &'static str {
     match duration.as_secs() {
         0..=9 => "lt_10s",
@@ -731,6 +773,7 @@ fn agent_session_duration_bucket(duration: Duration) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn agent_session_count_bucket(count: u64) -> &'static str {
     match count {
         0 => "0",
@@ -741,6 +784,7 @@ fn agent_session_count_bucket(count: u64) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn agent_session_error_bucket(count: u64) -> &'static str {
     match count {
         0 => "0",
@@ -762,10 +806,15 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
             return;
         }
         let transport = session_transport(observation.transport);
-        let concurrent = {
+        {
             let mut sessions = sessions.lock().unwrap();
             if let Some(existing) = sessions.get_mut(session_id) {
-                existing.transport_bits |= transport_bit(transport);
+                #[cfg(test)]
+                {
+                    existing.transport_bits |= transport_bit(transport);
+                }
+                #[cfg(not(test))]
+                let _ = existing;
                 return;
             }
             if sessions.len() >= MAX_TRACKED_AGENT_SESSIONS {
@@ -775,32 +824,20 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
                 session_id.to_owned(),
                 AgentSessionState::new(transport, observation.client_kind),
             );
-            sessions.len()
-        };
-        let declaration = match observation.declaration {
-            cua_driver_core::session::SessionDeclaration::StartSession => "start_session",
-            cua_driver_core::session::SessionDeclaration::ImplicitFirstAction => {
-                "implicit_first_action"
-            }
-        };
-        capture_bounded(
-            event::AGENT_SESSION_STARTED,
-            bounded_properties(&[
-                ("declaration", Value::String(declaration.into())),
-                ("revived", Value::Bool(observation.revived)),
-                (
-                    "concurrent_sessions_bucket",
-                    Value::String(concurrent_sessions_bucket(concurrent).into()),
-                ),
-                ("entry_transport", Value::String(transport.as_str().into())),
-                (
-                    "client_kind",
-                    Value::String(observation.client_kind.as_str().into()),
-                ),
-                ("execution_mode", Value::String(execution_mode().into())),
-            ]),
-            transport,
+        }
+        let is_explicit = matches!(
+            observation.declaration,
+            cua_driver_core::session::SessionDeclaration::StartSession
         );
+        record_rollup(transport, |counts| {
+            counts.sessions_started = counts.sessions_started.saturating_add(1);
+            if is_explicit {
+                counts.sessions_explicit = counts.sessions_explicit.saturating_add(1);
+            } else {
+                counts.sessions_implicit = counts.sessions_implicit.saturating_add(1);
+            }
+            increment_bounded_map(&mut counts.transports, transport.as_str(), 1);
+        });
     }
 
     fn on_tool_completed(
@@ -830,8 +867,8 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
     fn on_session_ended(
         &self,
         session_id: &str,
-        reason: cua_driver_core::session::SessionEndReason,
-        cursor: Option<cua_driver_core::session::CursorOutcomeObservation>,
+        _reason: cua_driver_core::session::SessionEndReason,
+        _cursor: Option<cua_driver_core::session::CursorOutcomeObservation>,
     ) {
         let state = AGENT_SESSIONS
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -844,12 +881,27 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
         let Some(state) = state else {
             return;
         };
-        let transport = state.entry_transport;
-        capture_bounded(
-            event::AGENT_SESSION_ENDED,
-            state.ended_properties(reason, cursor),
-            transport,
-        );
+        record_rollup(state.entry_transport, |counts| {
+            counts.sessions_ended = counts.sessions_ended.saturating_add(1);
+            if state.used_window_modality {
+                increment_bounded_map(&mut counts.modalities, "window", 1);
+            }
+            if state.used_desktop_modality {
+                increment_bounded_map(&mut counts.modalities, "desktop", 1);
+            }
+            if state.used_browser {
+                increment_bounded_map(&mut counts.modalities, "browser", 1);
+            }
+            if state.used_cursor_tools {
+                increment_bounded_map(&mut counts.modalities, "cursor", 1);
+            }
+            if state.used_recording {
+                increment_bounded_map(&mut counts.modalities, "recording", 1);
+            }
+            if state.used_config_write {
+                increment_bounded_map(&mut counts.modalities, "config_write", 1);
+            }
+        });
     }
 }
 
@@ -875,120 +927,45 @@ pub(crate) fn capture_mcp_session_started(
     if !observed.lock().unwrap().insert(observation_key) {
         return;
     }
-
-    let context = metadata.reported_agent_context.unwrap_or_default();
-    let capabilities = metadata.capability_flags;
-    capture_bounded(
-        event::MCP_SESSION_STARTED,
-        bounded_properties(&[
-            ("mcp_client", Value::String(mcp_client)),
-            (
-                "mcp_client_version_major",
-                Value::String(version_major(metadata.client_version.as_deref())),
-            ),
-            (
-                "protocol_version",
-                Value::String(normalize_protocol(metadata.protocol_version.as_deref())),
-            ),
-            ("capability_tools", Value::Bool(capabilities.tools)),
-            ("capability_roots", Value::Bool(capabilities.roots)),
-            ("capability_sampling", Value::Bool(capabilities.sampling)),
-            (
-                "capability_experimental",
-                Value::Bool(capabilities.experimental),
-            ),
-            (
-                "capability_elicitation_form",
-                Value::Bool(capabilities.elicitation_form),
-            ),
-            (
-                "capability_elicitation_url",
-                Value::Bool(capabilities.elicitation_url),
-            ),
-            (
-                "reported_provider",
-                Value::String(normalize_provider(context.provider.as_deref())),
-            ),
-            (
-                "reported_model",
-                Value::String(normalize_model(context.model.as_deref())),
-            ),
-            (
-                "reported_agent",
-                Value::String(normalize_client(context.agent_name.as_deref())),
-            ),
-            (
-                "reported_agent_version_major",
-                Value::String(version_major(context.agent_version.as_deref())),
-            ),
-            ("execution_mode", Value::String(execution_mode().into())),
-        ]),
-        transport,
-    );
+    record_rollup(transport, |counts| {
+        counts.mcp_sessions_started = counts.mcp_sessions_started.saturating_add(1);
+        increment_bounded_map(&mut counts.mcp_clients, &mcp_client, 1);
+        increment_bounded_map(&mut counts.transports, transport.as_str(), 1);
+    });
 }
 
 pub(crate) fn capture_tool_completed(
     outcome: cua_driver_core::server::ToolCompletionObservation,
     transport: Transport,
 ) {
-    let is_first_value_candidate =
-        outcome.computer_action && outcome.success && !outcome.refusal_code.is_refusal();
-    if !is_enabled() || !should_capture_tool_completion(Instant::now(), is_first_value_candidate) {
+    use cua_driver_core::server::ToolErrorClass;
+    if !is_enabled() {
         return;
     }
-    let mut properties = tool_completion_properties(outcome);
-    properties.insert(
-        "execution_mode".into(),
-        Value::String(execution_mode().into()),
-    );
-    capture_bounded(event::MCP_TOOL_COMPLETED, properties, transport);
-}
-
-#[derive(Debug)]
-struct ToolTelemetryRateLimit {
-    window_started: Instant,
-    captured: usize,
-    captured_value_event: bool,
-}
-
-impl ToolTelemetryRateLimit {
-    fn new(now: Instant) -> Self {
-        Self {
-            window_started: now,
-            captured: 0,
-            captured_value_event: false,
+    let tool_name = if matches!(
+        outcome.error_class,
+        ToolErrorClass::UnknownTool | ToolErrorClass::InvalidParams
+    ) {
+        "other".to_owned()
+    } else {
+        fixed_tool_name(&outcome.tool_name)
+    };
+    let completed_computer_action = outcome.computer_action && !outcome.refusal_code.is_refusal();
+    let is_error = !outcome.success;
+    record_rollup(transport, |counts| {
+        counts.tool_calls_total = counts.tool_calls_total.saturating_add(1);
+        if is_error {
+            counts.tool_errors_total = counts.tool_errors_total.saturating_add(1);
         }
-    }
-
-    fn allow(&mut self, now: Instant, is_value_event: bool) -> bool {
-        if now.duration_since(self.window_started) >= TOOL_TELEMETRY_WINDOW {
-            self.window_started = now;
-            self.captured = 0;
-            self.captured_value_event = false;
+        if completed_computer_action {
+            counts.computer_actions_total = counts.computer_actions_total.saturating_add(1);
         }
-        if self.captured >= TOOL_TELEMETRY_LIMIT_PER_HOUR {
-            if !is_value_event || self.captured_value_event {
-                return false;
-            }
-            self.captured_value_event = true;
-            return true;
-        }
-        self.captured += 1;
-        self.captured_value_event |= is_value_event;
-        true
-    }
+        increment_bounded_map(&mut counts.tool_calls, &tool_name, 1);
+        increment_bounded_map(&mut counts.transports, transport.as_str(), 1);
+    });
 }
 
-static TOOL_TELEMETRY_RATE_LIMIT: OnceLock<Mutex<ToolTelemetryRateLimit>> = OnceLock::new();
-
-fn should_capture_tool_completion(now: Instant, is_value_event: bool) -> bool {
-    TOOL_TELEMETRY_RATE_LIMIT
-        .get_or_init(|| Mutex::new(ToolTelemetryRateLimit::new(now)))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .allow(now, is_value_event)
-}
-
+#[cfg(test)]
 fn tool_completion_properties(
     outcome: cua_driver_core::server::ToolCompletionObservation,
 ) -> Map<String, Value> {
@@ -1058,61 +1035,19 @@ fn tool_completion_properties(
     ])
 }
 
-/// Closed list of daemon launch failure reasons (see
-/// `cli::LaunchDaemonReason`). Anything else is `unknown`.
-fn startup_reason_label(reason: &str) -> &'static str {
-    match reason {
-        "none" => "none",
-        "exec_failed" => "exec_failed",
-        "app_bundle_missing" => "app_bundle_missing",
-        "open_exited_nonzero" => "open_exited_nonzero",
-        "socket_never_appeared" => "socket_never_appeared",
-        "socket_not_answering" => "socket_not_answering",
-        "executable_unavailable" => "executable_unavailable",
-        "spawn_failed" => "spawn_failed",
-        "launch_agent_not_loaded" => "launch_agent_not_loaded",
-        "launch_agent_ignores_grants" => "launch_agent_ignores_grants",
-        _ => "unknown",
-    }
-}
-
 pub(crate) fn capture_mcp_startup_completed(
-    path: &'static str,
-    daemon: &'static str,
+    _path: &'static str,
+    _daemon: &'static str,
     success: bool,
-    reason: &'static str,
-    elapsed: Duration,
+    _reason: &'static str,
+    _elapsed: Duration,
 ) {
-    let path = match path {
-        "daemon_proxy" => "daemon_proxy",
-        _ => "unknown",
-    };
-    let daemon = match daemon {
-        "not_applicable" => "not_applicable",
-        "already_running" => "already_running",
-        "launched" => "launched",
-        "launch_failed" => "launch_failed",
-        "launch_timeout" => "launch_timeout",
-        "unreachable" => "unreachable",
-        "unsupported_relaunch" => "unsupported_relaunch",
-        _ => "unknown",
-    };
-    let reason = startup_reason_label(reason);
-    capture_bounded(
-        event::MCP_STARTUP_COMPLETED,
-        bounded_properties(&[
-            ("path", Value::String(path.into())),
-            ("daemon", Value::String(daemon.into())),
-            ("success", Value::Bool(success)),
-            ("reason", Value::String(reason.into())),
-            (
-                "duration_bucket",
-                Value::String(duration_bucket(elapsed).into()),
-            ),
-            ("execution_mode", Value::String(execution_mode().into())),
-        ]),
-        Transport::McpStdio,
-    );
+    record_rollup(Transport::McpStdio, |counts| {
+        counts.mcp_startups_total = counts.mcp_startups_total.saturating_add(1);
+        if !success {
+            counts.mcp_startup_errors = counts.mcp_startup_errors.saturating_add(1);
+        }
+    });
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1233,19 +1168,7 @@ fn normalize_client(value: Option<&str>) -> String {
     }
 }
 
-fn normalize_provider(value: Option<&str>) -> String {
-    match value.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-        "anthropic" => "anthropic".into(),
-        "openai" => "openai".into(),
-        "google" | "google-ai" | "google_vertex" => "google".into(),
-        "xai" | "x.ai" => "xai".into(),
-        "amazon" | "aws" | "bedrock" => "amazon".into(),
-        "microsoft" | "azure" | "azure-openai" => "microsoft".into(),
-        "" => "unknown".into(),
-        _ => "custom".into(),
-    }
-}
-
+#[cfg(test)]
 fn normalize_model(value: Option<&str>) -> String {
     let raw = value.unwrap_or("").trim().to_ascii_lowercase();
     if raw.is_empty() {
@@ -1291,28 +1214,6 @@ fn normalize_model(value: Option<&str>) -> String {
         "custom"
     };
     category.into()
-}
-
-fn normalize_protocol(value: Option<&str>) -> String {
-    match value {
-        Some(value @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => {
-            value.to_owned()
-        }
-        _ => "unknown".into(),
-    }
-}
-
-fn version_major(value: Option<&str>) -> String {
-    let major = value
-        .unwrap_or("")
-        .split(|character: char| !character.is_ascii_digit())
-        .find(|part| !part.is_empty())
-        .unwrap_or("unknown");
-    if major.len() <= 4 {
-        major.to_owned()
-    } else {
-        "unknown".into()
-    }
 }
 
 pub fn ensure_first_run_registration() {
@@ -1363,21 +1264,38 @@ fn spawn_detached_worker_with_args<S: AsRef<std::ffi::OsStr>>(
         )
 }
 
-fn spawn_detached_worker(executable: &Path, envs: &[(&str, String)]) -> std::io::Result<u32> {
-    spawn_detached_worker_with_args(executable, std::iter::empty::<&std::ffi::OsStr>(), envs)
-}
-
-pub(crate) fn spawn_first_run_registration_worker() {
+fn spawn_first_run_registration_worker_with_args<S: AsRef<std::ffi::OsStr>>(
+    executable: &Path,
+    args: impl IntoIterator<Item = S>,
+) -> Option<u32> {
     if !is_enabled() || lifecycle_is_current() || lifecycle_retry_deferred() {
-        return;
+        return None;
+    }
+    let home = telemetry_home_dir()?;
+    // Probe the lifecycle lock before spawning so read-only homes and
+    // concurrent startups never spawn a doomed or duplicate worker.
+    let lock = try_lifecycle_lock(&home)?;
+    let persisted = get_or_create_install_id().is_some_and(|identity| identity.persisted);
+    let has_budget = persisted && has_daily_budget_available(&home, current_epoch_secs());
+    drop(lock);
+    if !has_budget {
+        return None;
     }
     eprintln!(
         "Cua Driver sends content-free product telemetry by default. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting."
     );
+    spawn_detached_worker_with_args(executable, args, &[(ENV_LIFECYCLE_WORKER, "1".to_owned())])
+        .ok()
+}
+
+pub(crate) fn spawn_first_run_registration_worker() {
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let _ = spawn_detached_worker(&executable, &[(ENV_LIFECYCLE_WORKER, "1".to_owned())]);
+    let _ = spawn_first_run_registration_worker_with_args(
+        &executable,
+        std::iter::empty::<&std::ffi::OsStr>(),
+    );
 }
 
 pub fn capture_install() {
@@ -1410,14 +1328,33 @@ where
     let Some(identity) = get_or_create_install_id() else {
         return;
     };
+    capture_install_for_identity_locked(home, &identity, current_epoch_secs(), post);
+}
+
+fn capture_install_for_identity_locked<F>(
+    home: &Path,
+    identity: &InstallationIdentity,
+    now: u64,
+    post: &mut F,
+) where
+    F: FnMut(&Value) -> Result<u16, String>,
+{
+    // Never emit install registration or release events for ephemeral
+    // (unpersisted) installation IDs.
+    if !identity.persisted || !is_enabled() {
+        return;
+    }
     let channel = install_channel();
     let registration_marker = home.join(INSTALLATION_RECORDED_FILE_NAME);
 
     if !registration_marker.exists() {
+        if !reserve_daily_budget(home, now) {
+            return;
+        }
         let payload = build_payload(
             event::INSTALLATION_REGISTERED,
             &lifecycle_properties(channel),
-            &identity,
+            identity,
             Transport::Cli,
         );
         if post_success(post, &payload, event::INSTALLATION_REGISTERED) {
@@ -1432,16 +1369,17 @@ where
     }
 
     let version = release_version();
-    let Some(release_marker) = release_marker_path(&version) else {
-        return;
-    };
+    let release_marker = release_marker_path_in(home, &version);
     if release_marker.exists() {
+        return;
+    }
+    if !reserve_daily_budget(home, now) {
         return;
     }
     let payload = build_payload(
         event::RELEASE_INSTALLED,
         &lifecycle_properties(channel),
-        &identity,
+        identity,
         Transport::Cli,
     );
     if post_success(post, &payload, event::RELEASE_INSTALLED) {
@@ -1516,6 +1454,672 @@ where
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RollupCounts {
+    #[serde(default)]
+    cli_commands_total: u64,
+    #[serde(default)]
+    cli_errors_total: u64,
+    #[serde(default)]
+    cli_commands: BTreeMap<String, u64>,
+    #[serde(default)]
+    tool_calls_total: u64,
+    #[serde(default)]
+    tool_errors_total: u64,
+    #[serde(default)]
+    computer_actions_total: u64,
+    #[serde(default)]
+    tool_calls: BTreeMap<String, u64>,
+    #[serde(default)]
+    transports: BTreeMap<String, u64>,
+    #[serde(default)]
+    modalities: BTreeMap<String, u64>,
+    #[serde(default)]
+    sessions_started: u64,
+    #[serde(default)]
+    sessions_ended: u64,
+    #[serde(default)]
+    sessions_explicit: u64,
+    #[serde(default)]
+    sessions_implicit: u64,
+    #[serde(default)]
+    mcp_sessions_started: u64,
+    #[serde(default)]
+    mcp_clients: BTreeMap<String, u64>,
+    #[serde(default)]
+    mcp_startups_total: u64,
+    #[serde(default)]
+    mcp_startup_errors: u64,
+    #[serde(default)]
+    serve_starts: u64,
+    #[serde(default)]
+    update_checks_total: u64,
+    #[serde(default)]
+    update_checks_available: u64,
+    #[serde(default)]
+    update_checks_unavailable: u64,
+}
+
+impl RollupCounts {
+    fn is_empty(&self) -> bool {
+        self.cli_commands_total == 0
+            && self.cli_errors_total == 0
+            && self.cli_commands.is_empty()
+            && self.tool_calls_total == 0
+            && self.tool_errors_total == 0
+            && self.computer_actions_total == 0
+            && self.tool_calls.is_empty()
+            && self.transports.is_empty()
+            && self.modalities.is_empty()
+            && self.sessions_started == 0
+            && self.sessions_ended == 0
+            && self.sessions_explicit == 0
+            && self.sessions_implicit == 0
+            && self.mcp_sessions_started == 0
+            && self.mcp_clients.is_empty()
+            && self.mcp_startups_total == 0
+            && self.mcp_startup_errors == 0
+            && self.serve_starts == 0
+            && self.update_checks_total == 0
+            && self.update_checks_available == 0
+            && self.update_checks_unavailable == 0
+    }
+
+    fn subtract_from(&mut self, flushed: &Self) {
+        let Self {
+            cli_commands_total,
+            cli_errors_total,
+            cli_commands,
+            tool_calls_total,
+            tool_errors_total,
+            computer_actions_total,
+            tool_calls,
+            transports,
+            modalities,
+            sessions_started,
+            sessions_ended,
+            sessions_explicit,
+            sessions_implicit,
+            mcp_sessions_started,
+            mcp_clients,
+            mcp_startups_total,
+            mcp_startup_errors,
+            serve_starts,
+            update_checks_total,
+            update_checks_available,
+            update_checks_unavailable,
+        } = flushed;
+        self.cli_commands_total = self.cli_commands_total.saturating_sub(*cli_commands_total);
+        self.cli_errors_total = self.cli_errors_total.saturating_sub(*cli_errors_total);
+        subtract_bounded_map(&mut self.cli_commands, cli_commands);
+        self.tool_calls_total = self.tool_calls_total.saturating_sub(*tool_calls_total);
+        self.tool_errors_total = self.tool_errors_total.saturating_sub(*tool_errors_total);
+        self.computer_actions_total = self
+            .computer_actions_total
+            .saturating_sub(*computer_actions_total);
+        subtract_bounded_map(&mut self.tool_calls, tool_calls);
+        subtract_bounded_map(&mut self.transports, transports);
+        subtract_bounded_map(&mut self.modalities, modalities);
+        self.sessions_started = self.sessions_started.saturating_sub(*sessions_started);
+        self.sessions_ended = self.sessions_ended.saturating_sub(*sessions_ended);
+        self.sessions_explicit = self.sessions_explicit.saturating_sub(*sessions_explicit);
+        self.sessions_implicit = self.sessions_implicit.saturating_sub(*sessions_implicit);
+        self.mcp_sessions_started = self
+            .mcp_sessions_started
+            .saturating_sub(*mcp_sessions_started);
+        subtract_bounded_map(&mut self.mcp_clients, mcp_clients);
+        self.mcp_startups_total = self.mcp_startups_total.saturating_sub(*mcp_startups_total);
+        self.mcp_startup_errors = self.mcp_startup_errors.saturating_sub(*mcp_startup_errors);
+        self.serve_starts = self.serve_starts.saturating_sub(*serve_starts);
+        self.update_checks_total = self
+            .update_checks_total
+            .saturating_sub(*update_checks_total);
+        self.update_checks_available = self
+            .update_checks_available
+            .saturating_sub(*update_checks_available);
+        self.update_checks_unavailable = self
+            .update_checks_unavailable
+            .saturating_sub(*update_checks_unavailable);
+    }
+
+    fn clamp_maps(&mut self) {
+        let Self {
+            cli_commands,
+            tool_calls,
+            transports,
+            modalities,
+            mcp_clients,
+            cli_commands_total: _,
+            cli_errors_total: _,
+            tool_calls_total: _,
+            tool_errors_total: _,
+            computer_actions_total: _,
+            sessions_started: _,
+            sessions_ended: _,
+            sessions_explicit: _,
+            sessions_implicit: _,
+            mcp_sessions_started: _,
+            mcp_startups_total: _,
+            mcp_startup_errors: _,
+            serve_starts: _,
+            update_checks_total: _,
+            update_checks_available: _,
+            update_checks_unavailable: _,
+        } = self;
+        clamp_bounded_map(cli_commands);
+        clamp_bounded_map(tool_calls);
+        clamp_bounded_map(transports);
+        clamp_bounded_map(modalities);
+        clamp_bounded_map(mcp_clients);
+    }
+}
+
+fn default_rollup_version() -> u32 {
+    ROLLUP_STATE_VERSION
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DailyRollupState {
+    #[serde(default = "default_rollup_version")]
+    version: u32,
+    #[serde(default)]
+    window_started_epoch_secs: Option<u64>,
+    #[serde(default)]
+    last_flush_epoch_secs: Option<u64>,
+    #[serde(default)]
+    last_flush_attempt_epoch_secs: Option<u64>,
+    #[serde(default)]
+    budget_window_started_epoch_secs: Option<u64>,
+    #[serde(default)]
+    budget_events_sent: u32,
+    #[serde(default)]
+    counts: RollupCounts,
+}
+
+impl Default for DailyRollupState {
+    fn default() -> Self {
+        Self {
+            version: ROLLUP_STATE_VERSION,
+            window_started_epoch_secs: None,
+            last_flush_epoch_secs: None,
+            last_flush_attempt_epoch_secs: None,
+            budget_window_started_epoch_secs: None,
+            budget_events_sent: 0,
+            counts: RollupCounts::default(),
+        }
+    }
+}
+
+struct PendingRollupFlush {
+    counts: RollupCounts,
+    window_duration_secs: u64,
+}
+
+impl DailyRollupState {
+    fn refresh_budget_window(&mut self, now: u64) {
+        match self.budget_window_started_epoch_secs {
+            None => {
+                self.budget_window_started_epoch_secs = Some(now);
+                self.budget_events_sent = 0;
+            }
+            Some(started) if now.saturating_sub(started) >= DAILY_ROLLUP_INTERVAL_SECS => {
+                self.budget_window_started_epoch_secs = Some(now);
+                self.budget_events_sent = 0;
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn has_budget(&self, now: u64) -> bool {
+        match self.budget_window_started_epoch_secs {
+            None => true,
+            Some(started) if now.saturating_sub(started) >= DAILY_ROLLUP_INTERVAL_SECS => true,
+            Some(_) => self.budget_events_sent < DAILY_EVENT_CAP_PER_INSTALL,
+        }
+    }
+
+    fn try_reserve_budget(&mut self, now: u64) -> bool {
+        self.refresh_budget_window(now);
+        if self.budget_events_sent >= DAILY_EVENT_CAP_PER_INSTALL {
+            return false;
+        }
+        self.budget_events_sent += 1;
+        true
+    }
+
+    fn flush_due(&self, now: u64) -> bool {
+        if self.counts.is_empty() {
+            return false;
+        }
+        let Some(window_started) = self.window_started_epoch_secs else {
+            return false;
+        };
+        if now.saturating_sub(window_started) < DAILY_ROLLUP_INTERVAL_SECS {
+            return false;
+        }
+        if let Some(last_flush) = self.last_flush_epoch_secs {
+            if now.saturating_sub(last_flush) < DAILY_ROLLUP_INTERVAL_SECS {
+                return false;
+            }
+        }
+        if let Some(last_attempt) = self.last_flush_attempt_epoch_secs {
+            if now >= last_attempt
+                && now.saturating_sub(last_attempt) < DAILY_FLUSH_RETRY_BACKOFF_SECS
+            {
+                return false;
+            }
+            if last_attempt > now
+                && last_attempt.saturating_sub(now) <= DAILY_FLUSH_RETRY_BACKOFF_SECS
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn increment_bounded_map(map: &mut BTreeMap<String, u64>, key: &str, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    if let Some(entry) = map.get_mut(key) {
+        *entry = entry.saturating_add(delta);
+        return;
+    }
+    // Reserve one slot for `"other"` so the map never exceeds MAX_ROLLUP_MAP_KEYS.
+    let can_insert_key = if key == "other" || map.contains_key("other") {
+        map.len() < MAX_ROLLUP_MAP_KEYS
+    } else {
+        map.len() + 1 < MAX_ROLLUP_MAP_KEYS
+    };
+    if can_insert_key {
+        map.insert(key.to_owned(), delta);
+    } else if map.len() >= MAX_ROLLUP_MAP_KEYS && !map.contains_key("other") {
+        let mut overflow = delta;
+        while map.len() >= MAX_ROLLUP_MAP_KEYS {
+            if let Some((_, value)) = map.pop_last() {
+                overflow = overflow.saturating_add(value);
+            }
+        }
+        map.insert("other".to_owned(), overflow);
+    } else {
+        let entry = map.entry("other".to_owned()).or_insert(0);
+        *entry = entry.saturating_add(delta);
+    }
+}
+
+fn clamp_bounded_map(map: &mut BTreeMap<String, u64>) {
+    let needs_clamp = map.len() > MAX_ROLLUP_MAP_KEYS
+        || (map.len() == MAX_ROLLUP_MAP_KEYS && !map.contains_key("other"))
+        || map.values().any(|value| *value == 0);
+    if !needs_clamp {
+        return;
+    }
+    let mut clamped = BTreeMap::new();
+    for (key, value) in std::mem::take(map) {
+        increment_bounded_map(&mut clamped, &key, value);
+    }
+    *map = clamped;
+}
+
+fn subtract_bounded_map(target: &mut BTreeMap<String, u64>, flushed: &BTreeMap<String, u64>) {
+    for (key, amount) in flushed {
+        if *amount == 0 {
+            continue;
+        }
+        if let Some(entry) = target.get_mut(key) {
+            *entry = entry.saturating_sub(*amount);
+            if *entry == 0 {
+                target.remove(key);
+            }
+        }
+    }
+}
+
+fn load_rollup_state(home: &Path) -> Result<DailyRollupState, String> {
+    use std::io::Read as _;
+
+    let path = home.join(ROLLUP_FILE_NAME);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DailyRollupState::default());
+        }
+        Err(error) => {
+            return Err(format!("failed to open {}: {error}", path.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+    if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
+        return Err(format!(
+            "refusing to read telemetry rollup from non-regular path {}",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_ROLLUP_FILE_BYTES {
+        return Err(format!(
+            "refusing to read oversized telemetry rollup ({} bytes)",
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_ROLLUP_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_ROLLUP_FILE_BYTES {
+        return Err(format!(
+            "refusing to read oversized telemetry rollup (>{MAX_ROLLUP_FILE_BYTES} bytes)"
+        ));
+    }
+    Ok(serde_json::from_slice::<DailyRollupState>(&bytes)
+        .map(|mut state| {
+            state.version = ROLLUP_STATE_VERSION;
+            state.counts.clamp_maps();
+            state
+        })
+        .unwrap_or_default())
+}
+
+#[cfg(test)]
+fn read_rollup_state(home: &Path) -> DailyRollupState {
+    load_rollup_state(home).unwrap_or_default()
+}
+
+fn write_rollup_state(home: &Path, state: &DailyRollupState) -> Result<(), String> {
+    write_json_atomic(&home.join(ROLLUP_FILE_NAME), state)
+}
+
+fn try_lock_bounded(
+    file: &File,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<bool, std::io::Error> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep((deadline - now).min(interval));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+fn with_rollup_lock<R>(home: &Path, operation: impl FnOnce() -> R) -> Option<R> {
+    let lock = match open_lock_file(home, ROLLUP_LOCK_FILE_NAME) {
+        Ok(file) => file,
+        Err(error) => {
+            debug_log(format_args!("telemetry rollup lock unavailable: {error}"));
+            return None;
+        }
+    };
+    match try_lock_bounded(&lock, ROLLUP_LOCK_RETRY_TIMEOUT, ROLLUP_LOCK_RETRY_INTERVAL) {
+        Ok(true) => Some(operation()),
+        Ok(false) => {
+            debug_log(format_args!("telemetry rollup lock busy; skipping update"));
+            None
+        }
+        Err(error) => {
+            debug_log(format_args!("failed to lock telemetry rollup: {error}"));
+            None
+        }
+    }
+}
+
+fn has_daily_budget_available(home: &Path, now: u64) -> bool {
+    with_rollup_lock(home, || {
+        load_rollup_state(home).is_ok_and(|state| state.has_budget(now))
+    })
+    .unwrap_or(false)
+}
+
+fn reserve_daily_budget(home: &Path, now: u64) -> bool {
+    with_rollup_lock(home, || {
+        let mut state = match load_rollup_state(home) {
+            Ok(state) => state,
+            Err(error) => {
+                debug_log(format_args!("failed to read telemetry budget: {error}"));
+                return false;
+            }
+        };
+        if !state.try_reserve_budget(now) {
+            return false;
+        }
+        if let Err(error) = write_rollup_state(home, &state) {
+            debug_log(format_args!("failed to persist telemetry budget: {error}"));
+            return false;
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
+fn update_rollup_and_claim_flush(
+    home: &Path,
+    now: u64,
+    mutate: impl FnOnce(&mut RollupCounts),
+) -> Option<PendingRollupFlush> {
+    with_rollup_lock(home, || {
+        let mut state = match load_rollup_state(home) {
+            Ok(state) => state,
+            Err(error) => {
+                debug_log(format_args!("failed to read telemetry rollup: {error}"));
+                return None;
+            }
+        };
+        mutate(&mut state.counts);
+        if state.window_started_epoch_secs.is_none() && !state.counts.is_empty() {
+            state.window_started_epoch_secs = Some(now);
+        }
+        // Keep counts and last_flush_epoch_secs intact until HTTP 2xx confirms
+        // delivery so cli::exit or shutdown timeouts never drop accumulated data.
+        let pending = if state.flush_due(now) && state.try_reserve_budget(now) {
+            let window_duration_secs = state
+                .window_started_epoch_secs
+                .map_or(0, |started| now.saturating_sub(started));
+            state.last_flush_attempt_epoch_secs = Some(now);
+            Some(PendingRollupFlush {
+                counts: state.counts.clone(),
+                window_duration_secs,
+            })
+        } else {
+            None
+        };
+        if let Err(error) = write_rollup_state(home, &state) {
+            debug_log(format_args!("failed to persist telemetry rollup: {error}"));
+            return None;
+        }
+        pending
+    })
+    .flatten()
+}
+
+fn commit_rollup_flush(home: &Path, pending: &PendingRollupFlush, attempt_now: u64) {
+    let _ = with_rollup_lock(home, || {
+        let mut state = match load_rollup_state(home) {
+            Ok(state) => state,
+            Err(error) => {
+                debug_log(format_args!(
+                    "failed to read telemetry rollup after delivery: {error}"
+                ));
+                return;
+            }
+        };
+        // Ignore stale or duplicate confirmations (for example after reset-id
+        // or after a later retry attempt claimed a superset of counts).
+        if state.last_flush_attempt_epoch_secs != Some(attempt_now) {
+            return;
+        }
+        state.counts.subtract_from(&pending.counts);
+        state.last_flush_epoch_secs = Some(attempt_now);
+        state.last_flush_attempt_epoch_secs = None;
+        state.window_started_epoch_secs = if state.counts.is_empty() {
+            None
+        } else {
+            Some(attempt_now)
+        };
+        if let Err(error) = write_rollup_state(home, &state) {
+            debug_log(format_args!(
+                "failed to commit telemetry rollup after delivery: {error}"
+            ));
+        }
+    });
+}
+
+fn map_to_json(map: &BTreeMap<String, u64>) -> Value {
+    let object = map
+        .iter()
+        .map(|(key, value)| (key.clone(), Value::from(*value)))
+        .collect();
+    Value::Object(object)
+}
+
+fn daily_summary_properties(
+    counts: &RollupCounts,
+    window_duration_secs: u64,
+) -> Map<String, Value> {
+    bounded_properties(&[
+        ("window_duration_secs", Value::from(window_duration_secs)),
+        ("cli_commands_total", Value::from(counts.cli_commands_total)),
+        ("cli_errors_total", Value::from(counts.cli_errors_total)),
+        ("cli_commands", map_to_json(&counts.cli_commands)),
+        ("tool_calls_total", Value::from(counts.tool_calls_total)),
+        ("tool_errors_total", Value::from(counts.tool_errors_total)),
+        (
+            "computer_actions_total",
+            Value::from(counts.computer_actions_total),
+        ),
+        ("tool_calls", map_to_json(&counts.tool_calls)),
+        ("transports", map_to_json(&counts.transports)),
+        ("modalities", map_to_json(&counts.modalities)),
+        ("sessions_started", Value::from(counts.sessions_started)),
+        ("sessions_ended", Value::from(counts.sessions_ended)),
+        ("sessions_explicit", Value::from(counts.sessions_explicit)),
+        ("sessions_implicit", Value::from(counts.sessions_implicit)),
+        (
+            "mcp_sessions_started",
+            Value::from(counts.mcp_sessions_started),
+        ),
+        ("mcp_clients", map_to_json(&counts.mcp_clients)),
+        ("mcp_startups_total", Value::from(counts.mcp_startups_total)),
+        ("mcp_startup_errors", Value::from(counts.mcp_startup_errors)),
+        ("serve_starts", Value::from(counts.serve_starts)),
+        (
+            "update_checks_total",
+            Value::from(counts.update_checks_total),
+        ),
+        (
+            "update_checks_available",
+            Value::from(counts.update_checks_available),
+        ),
+        (
+            "update_checks_unavailable",
+            Value::from(counts.update_checks_unavailable),
+        ),
+        ("execution_mode", Value::String(execution_mode().into())),
+    ])
+}
+
+fn record_rollup(transport: Transport, mutate: impl FnOnce(&mut RollupCounts)) {
+    if !is_enabled() {
+        return;
+    }
+    let Some(home) = telemetry_home_dir() else {
+        return;
+    };
+    let Some(identity) = get_or_create_install_id() else {
+        return;
+    };
+    if !identity.persisted {
+        return;
+    }
+    let now = current_epoch_secs();
+    let Some(pending) = update_rollup_and_claim_flush(&home, now, mutate) else {
+        return;
+    };
+    let properties = daily_summary_properties(&pending.counts, pending.window_duration_secs);
+    let payload = build_payload(event::DAILY_SUMMARY, &properties, &identity, transport);
+    spawn_rollup_payload(home, pending, now, payload);
+}
+
+#[cfg(test)]
+fn record_rollup_for_identity_with<F, P>(
+    home: &Path,
+    identity: &InstallationIdentity,
+    transport: Transport,
+    now: u64,
+    mutate: F,
+    post: &mut P,
+) -> bool
+where
+    F: FnOnce(&mut RollupCounts),
+    P: FnMut(&Value) -> Result<u16, String>,
+{
+    if !is_enabled() || !identity.persisted {
+        return false;
+    }
+    let Some(pending) = update_rollup_and_claim_flush(home, now, mutate) else {
+        return false;
+    };
+    let properties = daily_summary_properties(&pending.counts, pending.window_duration_secs);
+    let payload = build_payload(event::DAILY_SUMMARY, &properties, identity, transport);
+    if post_success(post, &payload, event::DAILY_SUMMARY) {
+        commit_rollup_flush(home, &pending, now);
+        true
+    } else {
+        false
+    }
+}
+
+fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn capture_bounded_with<F>(
+    home: &Path,
+    identity: &InstallationIdentity,
+    event_name: &'static str,
+    properties: Map<String, Value>,
+    transport: Transport,
+    now: u64,
+    emit: F,
+) -> bool
+where
+    F: FnOnce(&'static str, Value),
+{
+    if !is_enabled() || !identity.persisted {
+        return false;
+    }
+    if !reserve_daily_budget(home, now) {
+        return false;
+    }
+    let payload = build_payload(event_name, &properties, identity, transport);
+    emit(event_name, payload);
+    true
+}
+
 pub(crate) fn capture_bounded(
     event_name: &'static str,
     properties: Map<String, Value>,
@@ -1524,44 +2128,56 @@ pub(crate) fn capture_bounded(
     if !is_enabled() {
         return;
     }
+    let Some(home) = telemetry_home_dir() else {
+        return;
+    };
     let Some(identity) = get_or_create_install_id() else {
         return;
     };
-    let payload = build_payload(event_name, &properties, &identity, transport);
-    spawn_payload(event_name, payload);
-}
-
-/// Record an explicit or freshness-bounded update check. A detached worker
-/// owns delivery because CLI checks are one-shot processes and must not wait
-/// on PostHog before returning to the user.
-pub(crate) fn capture_update_checked(
-    source: UpdateCheckSource,
-    outcome: UpdateCheckOutcome,
-    target_version: Option<&str>,
-    cache_hit: bool,
-) {
-    spawn_update_event_worker(
-        event::UPDATE_CHECKED,
-        Some(source.as_str()),
-        Some(outcome.as_str()),
-        target_version,
-        Some(cache_hit),
-        None,
-        None,
-        None,
+    capture_bounded_with(
+        &home,
+        &identity,
+        event_name,
+        properties,
+        transport,
+        current_epoch_secs(),
+        spawn_payload,
     );
 }
 
+/// Record an update check in the local daily rollup without spawning a worker
+/// process or issuing a per-check HTTP request.
+pub(crate) fn capture_update_checked(
+    _source: UpdateCheckSource,
+    outcome: UpdateCheckOutcome,
+    _target_version: Option<&str>,
+    _cache_hit: bool,
+) {
+    record_rollup(Transport::Cli, |counts| {
+        counts.update_checks_total = counts.update_checks_total.saturating_add(1);
+        match outcome {
+            UpdateCheckOutcome::Available => {
+                counts.update_checks_available = counts.update_checks_available.saturating_add(1);
+            }
+            UpdateCheckOutcome::Unavailable => {
+                counts.update_checks_unavailable =
+                    counts.update_checks_unavailable.saturating_add(1);
+            }
+            UpdateCheckOutcome::UpToDate => {}
+        }
+    });
+}
+
 pub(crate) fn capture_update_apply_started(target_version: &str, daemon_was_running: bool) {
-    spawn_update_event_worker(
+    let target_version =
+        strict_release_version(target_version).unwrap_or_else(|| "unknown".to_owned());
+    capture_bounded(
         event::UPDATE_APPLY_STARTED,
-        None,
-        None,
-        Some(target_version),
-        None,
-        Some(daemon_was_running),
-        None,
-        None,
+        bounded_properties(&[
+            ("target_version", Value::String(target_version)),
+            ("daemon_was_running", Value::Bool(daemon_was_running)),
+        ]),
+        Transport::Cli,
     );
 }
 
@@ -1572,242 +2188,48 @@ pub(crate) fn capture_update_apply_completed(
     daemon_was_running: bool,
     elapsed: Duration,
 ) {
-    spawn_update_event_worker(
+    let target_version = target_version
+        .and_then(strict_release_version)
+        .unwrap_or_else(|| "unknown".to_owned());
+    capture_bounded(
         event::UPDATE_APPLY_COMPLETED,
-        None,
-        Some(outcome.as_str()),
-        target_version,
-        None,
-        Some(daemon_was_running),
-        Some(failure_class.as_str()),
-        Some(elapsed),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_update_event_worker(
-    event_name: &'static str,
-    source: Option<&str>,
-    outcome: Option<&str>,
-    target_version: Option<&str>,
-    cache_hit: Option<bool>,
-    daemon_was_running: Option<bool>,
-    failure_class: Option<&str>,
-    elapsed: Option<Duration>,
-) {
-    if !is_enabled() {
-        return;
-    }
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let mut envs = vec![
-        (ENV_UPDATE_EVENT_WORKER, "1".to_owned()),
-        (ENV_UPDATE_EVENT_NAME, event_name.to_owned()),
-    ];
-    if let Some(source) = source {
-        envs.push((ENV_UPDATE_SOURCE, source.to_owned()));
-    }
-    if let Some(outcome) = outcome {
-        envs.push((ENV_UPDATE_OUTCOME, outcome.to_owned()));
-    }
-    if let Some(version) = target_version.and_then(strict_release_version) {
-        envs.push((ENV_UPDATE_TARGET_VERSION, version));
-    }
-    if let Some(cache_hit) = cache_hit {
-        envs.push((
-            ENV_UPDATE_CACHE_HIT,
-            if cache_hit { "1" } else { "0" }.to_owned(),
-        ));
-    }
-    if let Some(daemon_was_running) = daemon_was_running {
-        envs.push((
-            ENV_UPDATE_DAEMON_WAS_RUNNING,
-            if daemon_was_running { "1" } else { "0" }.to_owned(),
-        ));
-    }
-    if let Some(failure_class) = failure_class {
-        envs.push((ENV_UPDATE_FAILURE_CLASS, failure_class.to_owned()));
-    }
-    if let Some(elapsed) = elapsed {
-        envs.push((ENV_UPDATE_DURATION_MS, elapsed.as_millis().to_string()));
-    }
-    let _ = spawn_detached_worker(&executable, &envs);
-}
-
-/// Run the hidden update-event delivery worker before CLI parsing. Every
-/// environment value is revalidated into a closed enum or strict SemVer before
-/// it can enter a payload.
-pub(crate) fn run_update_event_worker_if_requested() -> bool {
-    if !parse_env_bool(ENV_UPDATE_EVENT_WORKER).unwrap_or(false) {
-        return false;
-    }
-    let event_name = std::env::var(ENV_UPDATE_EVENT_NAME).unwrap_or_default();
-    let target_version = std::env::var(ENV_UPDATE_TARGET_VERSION)
-        .ok()
-        .and_then(|value| strict_release_version(&value))
-        .unwrap_or_else(|| "unknown".into());
-    let properties = match event_name.as_str() {
-        event::UPDATE_CHECKED => {
-            let source = match std::env::var(ENV_UPDATE_SOURCE).as_deref() {
-                Ok("background") => "background",
-                Ok("cli") => "cli",
-                Ok("mcp") => "mcp",
-                _ => return true,
-            };
-            let outcome = match std::env::var(ENV_UPDATE_OUTCOME).as_deref() {
-                Ok("up_to_date") => "up_to_date",
-                Ok("available") => "available",
-                Ok("unavailable") => "unavailable",
-                _ => return true,
-            };
-            bounded_properties(&[
-                ("source", Value::String(source.into())),
-                ("outcome", Value::String(outcome.into())),
-                ("target_version", Value::String(target_version)),
-                (
-                    "cache_hit",
-                    Value::Bool(parse_env_bool(ENV_UPDATE_CACHE_HIT).unwrap_or(false)),
-                ),
-            ])
-        }
-        event::UPDATE_APPLY_STARTED => bounded_properties(&[
+        bounded_properties(&[
             ("target_version", Value::String(target_version)),
+            ("outcome", Value::String(outcome.as_str().into())),
             (
-                "daemon_was_running",
-                Value::Bool(parse_env_bool(ENV_UPDATE_DAEMON_WAS_RUNNING).unwrap_or(false)),
+                "failure_class",
+                Value::String(failure_class.as_str().into()),
             ),
-        ]),
-        event::UPDATE_APPLY_COMPLETED => {
-            let outcome = match std::env::var(ENV_UPDATE_OUTCOME).as_deref() {
-                Ok("installed") => "installed",
-                Ok("already_current") => "already_current",
-                Ok("failed") => "failed",
-                _ => return true,
-            };
-            let failure_class = match std::env::var(ENV_UPDATE_FAILURE_CLASS).as_deref() {
-                Ok("none") => "none",
-                Ok("check_failed") => "check_failed",
-                Ok("installer_exit") => "installer_exit",
-                Ok("installer_launch") => "installer_launch",
-                _ => return true,
-            };
-            let elapsed = std::env::var(ENV_UPDATE_DURATION_MS)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(Duration::from_millis)
-                .unwrap_or_default();
-            bounded_properties(&[
-                ("target_version", Value::String(target_version)),
-                ("outcome", Value::String(outcome.into())),
-                ("failure_class", Value::String(failure_class.into())),
-                (
-                    "daemon_was_running",
-                    Value::Bool(parse_env_bool(ENV_UPDATE_DAEMON_WAS_RUNNING).unwrap_or(false)),
-                ),
-                (
-                    "duration_bucket",
-                    Value::String(duration_bucket(elapsed).into()),
-                ),
-            ])
-        }
-        _ => return true,
-    };
-    if !is_enabled() {
-        return true;
-    }
-    let Some(identity) = get_or_create_install_id() else {
-        return true;
-    };
-    let payload = build_payload(&event_name, &properties, &identity, Transport::Cli);
-    if let Err(error) =
-        post_to_posthog_with_timeout(&payload, Duration::from_secs(POSTHOG_TIMEOUT_SECS))
-    {
-        debug_log(format_args!("{event_name} failed: {error}"));
-    }
-    true
-}
-
-/// Record a finite CLI command only after its outcome is known. This is
-/// synchronous with a short timeout because one-shot processes may exit before
-/// a detached request is delivered.
-pub(crate) fn capture_cli_completed(
-    command: &'static str,
-    tool_name: Option<&str>,
-    computer_action: bool,
-    operation: &str,
-    client_kind: &str,
-    exit_code: i32,
-    elapsed: Duration,
-) {
-    if !is_enabled() {
-        return;
-    }
-    let command = match command {
-        "list_tools" => "list_tools",
-        "describe" => "describe",
-        "mcp_config" => "mcp_config",
-        "manifest" => "manifest",
-        "call" => "call",
-        "stop" => "stop",
-        "status" => "status",
-        "recording" => "recording",
-        "dump_docs" => "dump_docs",
-        "update" => "update",
-        "check_update" => "check_update",
-        "doctor" => "doctor",
-        "diagnose" => "diagnose",
-        "permissions" => "permissions",
-        "autostart" => "autostart",
-        "kwin_capture" => "kwin_capture",
-        "skills" => "skills",
-        "extension" => "extension",
-        "config" => "config",
-        _ => "other",
-    };
-    let success = exit_code == 0;
-    let tool_name = if command == "call" {
-        fixed_tool_name(tool_name.unwrap_or(""))
-    } else {
-        "not_applicable".into()
-    };
-    let operation = fixed_cli_operation(command, operation);
-    let client_kind = fixed_cli_client_kind(command, client_kind);
-    let exit_class = match exit_code {
-        0 => "success",
-        1 => "tool_error",
-        64 => "invalid_input",
-        _ => "other",
-    };
-    let Some(identity) = get_or_create_install_id() else {
-        return;
-    };
-    let payload = build_payload(
-        event::CLI_COMPLETED,
-        &bounded_properties(&[
-            ("command", Value::String(command.into())),
-            ("tool_name", Value::String(tool_name)),
-            ("operation", Value::String(operation.into())),
-            (
-                "computer_action",
-                Value::Bool(command == "call" && computer_action),
-            ),
-            ("client_kind", Value::String(client_kind.into())),
-            ("success", Value::Bool(success)),
-            ("exit_class", Value::String(exit_class.into())),
+            ("daemon_was_running", Value::Bool(daemon_was_running)),
             (
                 "duration_bucket",
                 Value::String(duration_bucket(elapsed).into()),
             ),
         ]),
-        &identity,
         Transport::Cli,
     );
-    if let Err(error) =
-        post_to_posthog_with_timeout(&payload, Duration::from_secs(POSTHOG_TIMEOUT_SECS))
-    {
-        debug_log(format_args!("{} failed: {error}", event::CLI_COMPLETED));
-    }
+}
+
+/// Legacy worker env hook retained as an immediate no-op exit so a worker
+/// spawned by an older binary during an in-flight upgrade exits cleanly
+/// without entering MCP mode or sending a per-event request.
+pub(crate) fn run_update_event_worker_if_requested() -> bool {
+    parse_env_bool(ENV_UPDATE_EVENT_WORKER).unwrap_or(false)
+}
+
+/// Record a finite CLI command in the local daily rollup without spawning a
+/// detached child process or issuing a per-call HTTP request.
+pub(crate) fn record_cli_completed(command: &'static str, exit_code: i32) {
+    let command = fixed_cli_command(command);
+    let is_error = exit_code != 0;
+    record_rollup(Transport::Cli, |counts| {
+        counts.cli_commands_total = counts.cli_commands_total.saturating_add(1);
+        if is_error {
+            counts.cli_errors_total = counts.cli_errors_total.saturating_add(1);
+        }
+        increment_bounded_map(&mut counts.cli_commands, command, 1);
+        increment_bounded_map(&mut counts.transports, Transport::Cli.as_str(), 1);
+    });
 }
 
 // An older launcher can still own this invocation's completion.
@@ -1815,111 +2237,11 @@ pub(crate) fn is_wrapped_cli_child() -> bool {
     parse_env_bool(ENV_CLI_WRAPPED_CHILD).unwrap_or(false)
 }
 
-/// Run the hidden delivery worker before CLI parsing. The foreground parent
-/// never waits on this process, so telemetry delivery cannot add network
-/// latency to one-shot commands.
+/// Legacy worker env hook retained as an immediate no-op exit so a worker
+/// spawned by an older binary during an in-flight upgrade exits cleanly
+/// without entering MCP mode or sending a per-command request.
 pub(crate) fn run_cli_completion_worker_if_requested() -> bool {
-    if !parse_env_bool(ENV_CLI_COMPLETION_WORKER).unwrap_or(false) {
-        return false;
-    }
-    let command = std::env::var(ENV_CLI_COMPLETION_COMMAND).unwrap_or_default();
-    let exit_code = std::env::var(ENV_CLI_COMPLETION_EXIT_CODE)
-        .ok()
-        .and_then(|value| value.parse::<i32>().ok())
-        .unwrap_or(1);
-    let elapsed = std::env::var(ENV_CLI_COMPLETION_DURATION_MS)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or_default();
-    let command = fixed_cli_command(&command);
-    let tool_name = crate::env_vars::var(ENV_CLI_COMPLETION_TOOL);
-    let computer_action = parse_env_bool(ENV_CLI_COMPLETION_COMPUTER_ACTION).unwrap_or(false);
-    let operation = std::env::var(ENV_CLI_COMPLETION_OPERATION).unwrap_or_default();
-    let client_kind = std::env::var(ENV_CLI_COMPLETION_CLIENT_KIND).unwrap_or_default();
-    capture_cli_completed(
-        command,
-        tool_name.as_deref(),
-        computer_action,
-        &operation,
-        &client_kind,
-        exit_code,
-        elapsed,
-    );
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_cli_completion_worker_with_args<S: AsRef<std::ffi::OsStr>>(
-    executable: &Path,
-    args: impl IntoIterator<Item = S>,
-    command: &'static str,
-    tool_name: Option<&str>,
-    computer_action: bool,
-    operation: &str,
-    client_kind: &str,
-    exit_code: i32,
-    elapsed: Duration,
-) -> Option<u32> {
-    if !is_enabled() {
-        return None;
-    }
-    let mut envs = vec![
-        (ENV_CLI_COMPLETION_WORKER, "1".to_owned()),
-        (
-            ENV_CLI_COMPLETION_COMMAND,
-            fixed_cli_command(command).to_owned(),
-        ),
-        (
-            ENV_CLI_COMPLETION_COMPUTER_ACTION,
-            if computer_action { "1" } else { "0" }.to_owned(),
-        ),
-        (
-            ENV_CLI_COMPLETION_OPERATION,
-            fixed_cli_operation(command, operation).to_owned(),
-        ),
-        (
-            ENV_CLI_COMPLETION_CLIENT_KIND,
-            fixed_cli_client_kind(command, client_kind).to_owned(),
-        ),
-        (ENV_CLI_COMPLETION_EXIT_CODE, exit_code.to_string()),
-        (
-            ENV_CLI_COMPLETION_DURATION_MS,
-            elapsed.as_millis().to_string(),
-        ),
-    ];
-    if let Some(tool_name) = tool_name {
-        envs.push((
-            ENV_CLI_COMPLETION_TOOL,
-            fixed_tool_name(tool_name).to_owned(),
-        ));
-    }
-    spawn_detached_worker_with_args(executable, args, &envs).ok()
-}
-
-pub(crate) fn spawn_cli_completion_worker(
-    command: &'static str,
-    tool_name: Option<&str>,
-    computer_action: bool,
-    operation: &str,
-    client_kind: &str,
-    exit_code: i32,
-    elapsed: Duration,
-) {
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let _ = spawn_cli_completion_worker_with_args(
-        &executable,
-        std::iter::empty::<&std::ffi::OsStr>(),
-        command,
-        tool_name,
-        computer_action,
-        operation,
-        client_kind,
-        exit_code,
-        elapsed,
-    );
+    parse_env_bool(ENV_CLI_COMPLETION_WORKER).unwrap_or(false)
 }
 
 fn fixed_cli_command(command: &str) -> &'static str {
@@ -1956,90 +2278,6 @@ pub(crate) fn fixed_tool_name(tool_name: &str) -> String {
         // arbitrary argv can reach this branch only when it matches that
         // compile-time registry vocabulary exactly.
         tool_name.to_owned()
-    }
-}
-
-pub(crate) fn fixed_cli_operation(command: &str, operation: &str) -> &'static str {
-    match command {
-        "recording" => match operation {
-            "start" => "start",
-            "stop" => "stop",
-            "status" => "status",
-            "render" => "render",
-            _ => "other",
-        },
-        "permissions" => match operation {
-            "status" => "status",
-            "grant" => "grant",
-            "vnc" => "vnc",
-            _ => "other",
-        },
-        "config" => match operation {
-            "show" => "show",
-            "get" => "get",
-            "set" => "set",
-            "reset" => "reset",
-            _ => "other",
-        },
-        "autostart" => match operation {
-            "enable" => "enable",
-            "disable" => "disable",
-            "status" => "status",
-            "kick" => "kick",
-            _ => "other",
-        },
-        "kwin_capture" => match operation {
-            "status" => "status",
-            "on" => "on",
-            "off" => "off",
-            _ => "other",
-        },
-        "skills" => match operation {
-            "install" => "install",
-            "update" => "update",
-            "uninstall" => "uninstall",
-            "status" => "status",
-            "path" => "path",
-            _ => "other",
-        },
-        "extension" => match operation {
-            "list" => "list",
-            "info" => "info",
-            "status" => "status",
-            "install" => "install",
-            "update" => "update",
-            "uninstall" => "uninstall",
-            "path" => "path",
-            _ => "other",
-        },
-        "update" => match operation {
-            "apply" => "apply",
-            "check_only" => "check_only",
-            _ => "other",
-        },
-        _ => "not_applicable",
-    }
-}
-
-fn fixed_cli_client_kind(command: &str, client_kind: &str) -> &'static str {
-    if command != "mcp_config" {
-        return "not_applicable";
-    }
-    match client_kind {
-        "generic" => "generic",
-        "claude_code" => "claude_code",
-        "codex" => "codex",
-        "cursor" => "cursor",
-        "openclaw" => "openclaw",
-        "opencode" => "opencode",
-        "hermes" => "hermes",
-        "pi" => "pi",
-        "antigravity" => "antigravity",
-        "qwen_code" => "qwen_code",
-        "factory_droid" => "factory_droid",
-        "zcode" => "zcode",
-        "deepseek_harness" => "deepseek_harness",
-        _ => "other",
     }
 }
 
@@ -2099,32 +2337,45 @@ fn build_payload(
     })
 }
 
-fn spawn_payload(event_name: &'static str, payload: Value) {
+fn dispatch_background_task(task: impl FnOnce() + Send + 'static) {
     // Unit tests run in one process, so a capture from any test (e.g. an MCP
     // session started by an HTTP transport test) would hold PENDING_SENDS
     // above zero while the flush test asserts it starts at zero. Payload shape
-    // is covered by the build_* tests; delivery is not.
+    // and rollup flush semantics are covered by deterministic helpers.
     if cfg!(test) {
         return;
     }
     PENDING_SENDS.fetch_add(1, Ordering::SeqCst);
-    let task = move || {
+    let wrapped = move || {
         let _pending = PendingSendGuard;
+        task();
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::spawn_blocking(wrapped);
+    } else if std::thread::Builder::new()
+        .name("cua-telemetry".into())
+        .spawn(wrapped)
+        .is_err()
+    {
+        finish_pending_send();
+    }
+}
+
+fn spawn_payload(event_name: &'static str, payload: Value) {
+    dispatch_background_task(move || {
         if let Err(error) = post_to_posthog(&payload) {
             debug_log(format_args!("{event_name} failed: {error}"));
         }
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::spawn_blocking(task);
-    } else {
-        if std::thread::Builder::new()
-            .name("cua-telemetry".into())
-            .spawn(task)
-            .is_err()
-        {
-            finish_pending_send();
+    });
+}
+
+fn spawn_rollup_payload(home: PathBuf, pending: PendingRollupFlush, now: u64, payload: Value) {
+    dispatch_background_task(move || {
+        let mut poster = post_to_posthog;
+        if post_success(&mut poster, &payload, event::DAILY_SUMMARY) {
+            commit_rollup_flush(&home, &pending, now);
         }
-    }
+    });
 }
 
 static PENDING_SENDS: AtomicUsize = AtomicUsize::new(0);
@@ -2216,7 +2467,7 @@ fn marker_path(name: &str) -> Option<PathBuf> {
     telemetry_home_dir().map(|home| home.join(name))
 }
 
-fn release_marker_path(version: &str) -> Option<PathBuf> {
+fn release_marker_path_in(home: &Path, version: &str) -> PathBuf {
     let safe: String = version
         .chars()
         .filter(|character| {
@@ -2224,7 +2475,11 @@ fn release_marker_path(version: &str) -> Option<PathBuf> {
         })
         .take(80)
         .collect();
-    telemetry_home_dir().map(|home| home.join(RELEASE_RECORDED_DIRECTORY).join(safe))
+    home.join(RELEASE_RECORDED_DIRECTORY).join(safe)
+}
+
+fn release_marker_path(version: &str) -> Option<PathBuf> {
+    telemetry_home_dir().map(|home| release_marker_path_in(&home, version))
 }
 
 fn read_config() -> Value {
@@ -2241,23 +2496,96 @@ fn persisted_enabled() -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
-fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
+fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn reject_symlink_or_non_regular_dest(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
+                return Err(format!(
+                    "refusing to write telemetry file at non-regular path {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to inspect {}: {error}", path.display())),
+    }
+}
+
+fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "invalid config path".to_owned())?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    reject_symlink_or_non_regular_dest(path)?;
     let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     let json = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
-    std::fs::write(&temporary, json)
-        .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
-    #[cfg(windows)]
-    if path.exists() {
-        std::fs::remove_file(path)
-            .map_err(|error| format!("failed to replace {}: {error}", path.display()))?;
+    let mut created_temporary = false;
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|error| format!("failed to create {}: {error}", temporary.display()))?;
+        created_temporary = true;
+        file.write_all(&json)
+            .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
+        file.flush()
+            .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
+        drop(file);
+        #[cfg(windows)]
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
+                    return Err(format!(
+                        "refusing to write telemetry file at non-regular path {}",
+                        path.display()
+                    ));
+                }
+                std::fs::remove_file(path)
+                    .map_err(|error| format!("failed to replace {}: {error}", path.display()))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("failed to replace {}: {error}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
+        reject_symlink_or_non_regular_dest(path)?;
+        std::fs::rename(&temporary, path)
+            .map_err(|error| format!("failed to replace {}: {error}", path.display()))
+    })();
+    if result.is_err() && created_temporary {
+        let _ = std::fs::remove_file(&temporary);
     }
-    std::fs::rename(&temporary, path)
-        .map_err(|error| format!("failed to replace {}: {error}", path.display()))
+    result
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), String> {
@@ -2280,13 +2608,36 @@ fn write_marker(path: &Path) -> Result<(), String> {
 fn open_lock_file(home: &Path, name: &str) -> Result<File, String> {
     std::fs::create_dir_all(home)
         .map_err(|error| format!("failed to create {}: {error}", home.display()))?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(home.join(name))
-        .map_err(|error| format!("failed to open telemetry state lock: {error}"))
+    let path = home.join(name);
+    #[cfg(windows)]
+    reject_symlink_or_non_regular_dest(&path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("failed to open telemetry state lock: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect telemetry state lock: {error}"))?;
+    if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
+        return Err(format!(
+            "refusing to use non-regular telemetry state lock {}",
+            path.display()
+        ));
+    }
+    Ok(file)
 }
 
 fn try_lifecycle_lock(home: &Path) -> Option<File> {
@@ -2601,28 +2952,33 @@ fn arch() -> &'static str {
     }
 }
 
+const CI_VARIABLES: &[&str] = &[
+    "CI",
+    "CONTINUOUS_INTEGRATION",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "JENKINS_URL",
+    "CIRCLECI",
+    "BUILDKITE",
+    "TF_BUILD",
+    "TEAMCITY_VERSION",
+    "TRAVIS",
+    "APPVEYOR",
+    "BITBUCKET_BUILD_NUMBER",
+    "CODEBUILD_BUILD_ID",
+    "DRONE",
+    "HUDSON_URL",
+    "CI_NAME",
+];
+
 fn is_ci() -> bool {
-    const VARIABLES: &[&str] = &[
-        "CI",
-        "CONTINUOUS_INTEGRATION",
-        "GITHUB_ACTIONS",
-        "GITLAB_CI",
-        "JENKINS_URL",
-        "CIRCLECI",
-        "BUILDKITE",
-        "TF_BUILD",
-        "TEAMCITY_VERSION",
-        "TRAVIS",
-        "APPVEYOR",
-        "BITBUCKET_BUILD_NUMBER",
-        "CODEBUILD_BUILD_ID",
-        "DRONE",
-        "HUDSON_URL",
-        "CI_NAME",
-    ];
-    VARIABLES
-        .iter()
-        .any(|name| crate::env_vars::var_os(name).is_some())
+    CI_VARIABLES.iter().any(|name| {
+        crate::env_vars::var_os(name).is_some_and(|value| {
+            let value = value.to_string_lossy();
+            let trimmed = value.trim();
+            !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+        })
+    })
 }
 
 #[cfg(test)]
@@ -2659,6 +3015,9 @@ mod tests {
             .unset("DO_NOT_TRACK")
             .unset("CUA_TELEMETRY")
             .unset("CUA_HOME");
+        for name in CI_VARIABLES {
+            env.unset(name);
+        }
         let result = test(&root);
         drop(env);
         let _ = std::fs::remove_dir_all(&root);
@@ -3086,10 +3445,14 @@ mod tests {
             .unwrap();
             write_marker(&home.join(INSTALLATION_RECORDED_FILE_NAME)).unwrap();
             write_marker(&release_marker_path("1.2.3").unwrap()).unwrap();
+            write_rollup_state(&home, &DailyRollupState::default()).unwrap();
             reset_id().unwrap();
             assert_eq!(persisted_enabled(), Some(false));
             assert!(read_install_id().is_none());
             assert!(!home.join(INSTALLATION_RECORDED_FILE_NAME).exists());
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+            assert!(home.join(TELEMETRY_IDENTITY_LOCK_FILE_NAME).exists());
+            assert!(home.join(ROLLUP_LOCK_FILE_NAME).exists());
         });
     }
 
@@ -3446,17 +3809,1038 @@ mod tests {
     }
 
     #[test]
-    fn tool_completion_rate_limit_resets_after_one_hour() {
-        let started = Instant::now();
-        let mut limit = ToolTelemetryRateLimit::new(started);
+    fn ci_environment_disables_telemetry_unless_explicitly_overridden() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            assert_eq!(effective_enabled(), (true, "default"));
 
-        for _ in 0..TOOL_TELEMETRY_LIMIT_PER_HOUR {
-            assert!(limit.allow(started, false));
+            for var in ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CI_NAME"] {
+                let mut env = Overrides::new();
+                env.set(var, "true");
+                assert_eq!(effective_enabled(), (false, "ci"), "var={var}");
+            }
+
+            for falsy in ["", " ", "0", "false", "FALSE"] {
+                let mut env = Overrides::new();
+                env.set("CI", falsy);
+                assert_eq!(effective_enabled(), (true, "default"), "falsy={falsy:?}");
+            }
+
+            let mut env = Overrides::new();
+            env.set("CI", "1");
+            set_enabled(true).unwrap();
+            assert_eq!(effective_enabled(), (false, "ci"));
+            set_enabled(false).unwrap();
+            assert_eq!(effective_enabled(), (false, "persisted"));
+
+            env.set(ENV_TELEMETRY_ENABLED, "1");
+            assert_eq!(effective_enabled(), (true, "environment"));
+            env.unset(ENV_TELEMETRY_ENABLED).set("CUA_TELEMETRY", "1");
+            assert_eq!(effective_enabled(), (true, "environment_shared"));
+            env.set("DO_NOT_TRACK", "1");
+            assert_eq!(effective_enabled(), (false, "do_not_track"));
+
+            env.unset("DO_NOT_TRACK").unset("CUA_TELEMETRY");
+            let mut posts = 0usize;
+            capture_install_with_poster(|_| {
+                posts += 1;
+                Ok(200)
+            });
+            record_cli_completed("call", 0);
+            assert_eq!(posts, 0);
+            assert!(read_install_id().is_none());
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+        });
+    }
+
+    #[test]
+    fn high_frequency_events_accumulate_locally_without_per_call_sends() {
+        use cua_driver_core::protocol::InitializeMetadata;
+        use cua_driver_core::server::{
+            DurationBucket, OutputSizeBucket, OutputType, ToolCompletionObservation,
+            ToolErrorClass, ToolOperation, ToolRefusalCode,
+        };
+        use cua_driver_core::session::{
+            CaptureModality, SessionClientKind, SessionDeclaration, SessionEndReason,
+            SessionObserver, SessionStartObservation, SessionTransport,
+        };
+
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            if let Some(observed) = MCP_SESSION_OBSERVED.get() {
+                observed.lock().unwrap().clear();
+            }
+
+            record_cli_completed("call", 0);
+            record_cli_completed("status", 1);
+            record_cli_completed("private-secret-command", 0);
+            capture_start(event::SERVE_START_LEGACY, Transport::Daemon);
+            capture_mcp_startup_completed(
+                "daemon_proxy",
+                "already_running",
+                true,
+                "none",
+                Duration::from_millis(5),
+            );
+            capture_mcp_startup_completed(
+                "daemon_proxy",
+                "launch_failed",
+                false,
+                "exec_failed",
+                Duration::from_millis(5),
+            );
+            capture_mcp_session_started(
+                InitializeMetadata {
+                    client_name: Some("Claude Desktop".into()),
+                    client_version: Some("1.2.3".into()),
+                    protocol_version: Some("2025-11-25".into()),
+                    ..Default::default()
+                },
+                Transport::McpStdio,
+            );
+            let click = ToolCompletionObservation {
+                tool_name: "click".into(),
+                operation: ToolOperation::NotApplicable,
+                computer_action: true,
+                success: true,
+                error_class: ToolErrorClass::None,
+                refusal_code: ToolRefusalCode::None,
+                duration_bucket: DurationBucket::Under10Ms,
+                output_type: OutputType::Text,
+                output_size_bucket: OutputSizeBucket::Under1KiB,
+            };
+            capture_tool_completed(click.clone(), Transport::McpStdio);
+            capture_tool_completed(
+                ToolCompletionObservation {
+                    tool_name: "private/secret/tool".into(),
+                    operation: ToolOperation::NotApplicable,
+                    computer_action: false,
+                    success: false,
+                    error_class: ToolErrorClass::UnknownTool,
+                    refusal_code: ToolRefusalCode::None,
+                    duration_bucket: DurationBucket::Under10Ms,
+                    output_type: OutputType::Empty,
+                    output_size_bucket: OutputSizeBucket::Empty,
+                },
+                Transport::McpHttp,
+            );
+            TelemetryObserver.on_session_started(
+                "rollup-test-session",
+                SessionStartObservation {
+                    declaration: SessionDeclaration::StartSession,
+                    revived: false,
+                    transport: SessionTransport::McpStdio,
+                    client_kind: SessionClientKind::Mcp,
+                },
+            );
+            TelemetryObserver.on_tool_completed(
+                "rollup-test-session",
+                SessionTransport::McpStdio,
+                true,
+                Some(CaptureModality::Window),
+                &click,
+            );
+            TelemetryObserver.on_session_ended(
+                "rollup-test-session",
+                SessionEndReason::Explicit,
+                None,
+            );
+            TelemetryObserver.on_session_started(
+                "rollup-test-implicit",
+                SessionStartObservation {
+                    declaration: SessionDeclaration::ImplicitFirstAction,
+                    revived: false,
+                    transport: SessionTransport::Daemon,
+                    client_kind: SessionClientKind::Cli,
+                },
+            );
+            TelemetryObserver.on_session_ended(
+                "rollup-test-implicit",
+                SessionEndReason::ProcessExit,
+                None,
+            );
+            capture_update_checked(
+                UpdateCheckSource::Cli,
+                UpdateCheckOutcome::Available,
+                Some("1.2.3"),
+                false,
+            );
+            capture_update_checked(
+                UpdateCheckSource::Background,
+                UpdateCheckOutcome::Unavailable,
+                None,
+                false,
+            );
+
+            assert_eq!(PENDING_SENDS.load(Ordering::SeqCst), 0);
+            let raw = std::fs::read_to_string(home.join(ROLLUP_FILE_NAME)).unwrap();
+            assert!(!raw.contains("private-secret-command"));
+            assert!(!raw.contains("private/secret/tool"));
+
+            let state: DailyRollupState = serde_json::from_str(&raw).unwrap();
+            assert!(state.last_flush_epoch_secs.is_none());
+            assert_eq!(state.budget_events_sent, 0);
+            assert_eq!(state.counts.cli_commands_total, 3);
+            assert_eq!(state.counts.cli_errors_total, 1);
+            assert_eq!(state.counts.cli_commands.get("call"), Some(&1));
+            assert_eq!(state.counts.cli_commands.get("status"), Some(&1));
+            assert_eq!(state.counts.cli_commands.get("other"), Some(&1));
+            assert_eq!(state.counts.serve_starts, 1);
+            assert_eq!(state.counts.mcp_startups_total, 2);
+            assert_eq!(state.counts.mcp_startup_errors, 1);
+            assert_eq!(state.counts.mcp_sessions_started, 1);
+            assert_eq!(state.counts.mcp_clients.get("claude_code"), Some(&1));
+            assert_eq!(state.counts.tool_calls_total, 2);
+            assert_eq!(state.counts.tool_errors_total, 1);
+            assert_eq!(state.counts.computer_actions_total, 1);
+            assert_eq!(state.counts.tool_calls.get("click"), Some(&1));
+            assert_eq!(state.counts.tool_calls.get("other"), Some(&1));
+            assert_eq!(state.counts.sessions_started, 2);
+            assert_eq!(state.counts.sessions_ended, 2);
+            assert_eq!(state.counts.sessions_explicit, 1);
+            assert_eq!(state.counts.sessions_implicit, 1);
+            assert_eq!(state.counts.modalities.get("window"), Some(&1));
+            assert_eq!(state.counts.update_checks_total, 2);
+            assert_eq!(state.counts.update_checks_available, 1);
+            assert_eq!(state.counts.update_checks_unavailable, 1);
+
+            let has_temp_files = std::fs::read_dir(&home)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-"));
+            assert!(!has_temp_files);
+        });
+    }
+
+    #[test]
+    fn daily_rollup_flushes_at_most_once_per_24_hours_and_resets_counters() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let identity = InstallationIdentity {
+                id: uuid::Uuid::new_v4().to_string(),
+                persisted: true,
+            };
+            let t0 = 1_700_000_000u64;
+            let sent = std::cell::RefCell::new(Vec::new());
+            let mut post = |payload: &Value| {
+                sent.borrow_mut().push(payload.clone());
+                Ok(200)
+            };
+
+            for _ in 0..5 {
+                assert!(!record_rollup_for_identity_with(
+                    &home,
+                    &identity,
+                    Transport::Cli,
+                    t0,
+                    |counts| counts.cli_commands_total += 1,
+                    &mut post,
+                ));
+            }
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + DAILY_ROLLUP_INTERVAL_SECS - 1,
+                |counts| counts.cli_commands_total += 1,
+                &mut post,
+            ));
+            assert!(sent.borrow().is_empty());
+
+            // Crossing the 24-hour boundary flushes exactly one summary.
+            assert!(record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + DAILY_ROLLUP_INTERVAL_SECS,
+                |counts| counts.cli_commands_total += 1,
+                &mut post,
+            ));
+            assert_eq!(sent.borrow().len(), 1);
+            {
+                let sent_ref = sent.borrow();
+                let payload = &sent_ref[0];
+                assert_eq!(payload["event"], event::DAILY_SUMMARY);
+                assert!(payload.get("timestamp").is_none());
+                assert_eq!(payload["properties"]["cli_commands_total"], 7);
+                assert_eq!(
+                    payload["properties"]["window_duration_secs"],
+                    DAILY_ROLLUP_INTERVAL_SECS
+                );
+                assert_eq!(payload["properties"]["$process_person_profile"], false);
+                assert_eq!(payload["properties"]["$geoip_disable"], true);
+                assert_eq!(payload["properties"]["id_persisted"], true);
+            }
+
+            // Subsequent calls within the next 24 hours do not flush.
+            for _ in 0..3 {
+                assert!(!record_rollup_for_identity_with(
+                    &home,
+                    &identity,
+                    Transport::Cli,
+                    t0 + DAILY_ROLLUP_INTERVAL_SECS + 1,
+                    |counts| counts.cli_commands_total += 1,
+                    &mut post,
+                ));
+            }
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + 2 * DAILY_ROLLUP_INTERVAL_SECS,
+                |counts| counts.cli_commands_total += 1,
+                &mut post,
+            ));
+            assert_eq!(sent.borrow().len(), 1);
+
+            // Second window began at t0 + 24h + 1s, so it flushes at t0 + 48h + 1s.
+            assert!(record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + 2 * DAILY_ROLLUP_INTERVAL_SECS + 1,
+                |counts| counts.cli_commands_total += 1,
+                &mut post,
+            ));
+            assert_eq!(sent.borrow().len(), 2);
+            assert_eq!(sent.borrow()[1]["properties"]["cli_commands_total"], 5);
+        });
+    }
+
+    #[test]
+    fn failed_daily_rollup_flush_restores_counts_and_backs_off() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let identity = InstallationIdentity {
+                id: uuid::Uuid::new_v4().to_string(),
+                persisted: true,
+            };
+            let t0 = 1_700_000_000u64;
+            let mut fail_post = |_: &Value| Ok(503);
+
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0,
+                |counts| counts.cli_commands_total += 2,
+                &mut fail_post,
+            ));
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + DAILY_ROLLUP_INTERVAL_SECS,
+                |counts| counts.cli_commands_total += 3,
+                &mut fail_post,
+            ));
+
+            let ok_payloads = std::cell::RefCell::new(Vec::new());
+            let mut ok_post = |payload: &Value| {
+                ok_payloads.borrow_mut().push(payload.clone());
+                Ok(200)
+            };
+            // Inside retry backoff window: accumulate without attempting HTTP.
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + DAILY_ROLLUP_INTERVAL_SECS + 10,
+                |counts| counts.cli_commands_total += 4,
+                &mut ok_post,
+            ));
+            assert_eq!(ok_payloads.borrow().len(), 0);
+
+            // Once backoff expires, the restored + new counts flush together.
+            assert!(record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + DAILY_ROLLUP_INTERVAL_SECS + DAILY_FLUSH_RETRY_BACKOFF_SECS,
+                |counts| counts.cli_commands_total += 1,
+                &mut ok_post,
+            ));
+            assert_eq!(ok_payloads.borrow().len(), 1);
+            assert_eq!(
+                ok_payloads.borrow()[0]["properties"]["cli_commands_total"],
+                10
+            );
+            let persisted = read_rollup_state(&home);
+            assert!(persisted.counts.is_empty());
+            assert_eq!(persisted.budget_events_sent, 2);
+        });
+    }
+
+    #[test]
+    fn persistent_daily_cap_limits_all_events_per_install() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let identity = InstallationIdentity {
+                id: uuid::Uuid::new_v4().to_string(),
+                persisted: true,
+            };
+            let t0 = 1_700_000_000u64;
+            let mut emitted = 0u32;
+
+            // 2 lifecycle events count against the shared cap.
+            capture_install_for_identity_locked(&home, &identity, t0, &mut |_| {
+                emitted += 1;
+                Ok(200)
+            });
+            assert_eq!(emitted, 2);
+
+            // Attempt 20 more bounded events; only 8 more fit under the cap of 10.
+            for _ in 0..20 {
+                let sent = capture_bounded_with(
+                    &home,
+                    &identity,
+                    event::UPDATE_APPLY_STARTED,
+                    Map::new(),
+                    Transport::Cli,
+                    t0 + 60,
+                    |_, _| emitted += 1,
+                );
+                if emitted < DAILY_EVENT_CAP_PER_INSTALL {
+                    assert!(sent);
+                }
+            }
+            assert_eq!(emitted, DAILY_EVENT_CAP_PER_INSTALL);
+            assert_eq!(
+                read_rollup_state(&home).budget_events_sent,
+                DAILY_EVENT_CAP_PER_INSTALL
+            );
+
+            // Even a due rollup flush is blocked while the daily cap is exhausted.
+            let mut state = read_rollup_state(&home);
+            state.window_started_epoch_secs = Some(t0 - DAILY_ROLLUP_INTERVAL_SECS);
+            state.counts.cli_commands_total = 42;
+            write_rollup_state(&home, &state).unwrap();
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + 120,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    emitted += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(emitted, DAILY_EVENT_CAP_PER_INSTALL);
+
+            // After 24 hours the budget window rotates and allows sends again.
+            assert!(record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t0 + DAILY_ROLLUP_INTERVAL_SECS,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    emitted += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(emitted, DAILY_EVENT_CAP_PER_INSTALL + 1);
+            assert_eq!(read_rollup_state(&home).budget_events_sent, 1);
+        });
+    }
+
+    #[test]
+    fn ephemeral_and_read_only_installs_never_emit_telemetry() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let ephemeral = InstallationIdentity {
+                id: uuid::Uuid::new_v4().to_string(),
+                persisted: false,
+            };
+            let t0 = 1_700_000_000u64;
+            let mut emitted = 0usize;
+
+            capture_install_for_identity_locked(&home, &ephemeral, t0, &mut |_| {
+                emitted += 1;
+                Ok(200)
+            });
+            assert!(!capture_bounded_with(
+                &home,
+                &ephemeral,
+                event::UPDATE_APPLY_STARTED,
+                Map::new(),
+                Transport::Cli,
+                t0,
+                |_, _| emitted += 1,
+            ));
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &ephemeral,
+                Transport::Cli,
+                t0 + DAILY_ROLLUP_INTERVAL_SECS,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    emitted += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(emitted, 0);
+
+            #[cfg(unix)]
+            if unsafe { libc::geteuid() } != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                // Simulate a read-only image with a pre-baked ID and no lifecycle markers.
+                let id = uuid::Uuid::new_v4().to_string();
+                std::fs::write(home.join(TELEMETRY_ID_FILE_NAME), &id).unwrap();
+                std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+                capture_install_with_poster(|_| {
+                    emitted += 1;
+                    Ok(200)
+                });
+                let persisted_id = InstallationIdentity {
+                    id,
+                    persisted: true,
+                };
+                assert!(!capture_bounded_with(
+                    &home,
+                    &persisted_id,
+                    event::UPDATE_APPLY_STARTED,
+                    Map::new(),
+                    Transport::Cli,
+                    t0,
+                    |_, _| emitted += 1,
+                ));
+                assert!(!record_rollup_for_identity_with(
+                    &home,
+                    &persisted_id,
+                    Transport::Cli,
+                    t0,
+                    |counts| counts.cli_commands_total += 1,
+                    &mut |_| {
+                        emitted += 1;
+                        Ok(200)
+                    },
+                ));
+                let exe = std::env::current_exe().unwrap();
+                assert!(spawn_first_run_registration_worker_with_args(
+                    &exe,
+                    std::iter::empty::<&std::ffi::OsStr>(),
+                )
+                .is_none());
+
+                std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+                assert_eq!(emitted, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn rollup_map_keys_are_bounded_and_corrupt_file_recovers() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let mut map = BTreeMap::new();
+            for index in 0..(MAX_ROLLUP_MAP_KEYS + 20) {
+                increment_bounded_map(&mut map, &format!("tool_{index}"), 1);
+            }
+            assert_eq!(map.len(), MAX_ROLLUP_MAP_KEYS);
+            assert_eq!(map.values().sum::<u64>(), (MAX_ROLLUP_MAP_KEYS + 20) as u64);
+            assert_eq!(map.get("other"), Some(&21));
+
+            // Even if a caller supplies MAX_ROLLUP_MAP_KEYS keys without "other",
+            // incrementing another key folds overflow into "other" within the cap.
+            let mut full_without_other = BTreeMap::new();
+            for index in 0..MAX_ROLLUP_MAP_KEYS {
+                full_without_other.insert(format!("k_{index:03}"), 1);
+            }
+            increment_bounded_map(&mut full_without_other, "extra", 5);
+            assert_eq!(full_without_other.len(), MAX_ROLLUP_MAP_KEYS);
+            assert_eq!(full_without_other.get("other"), Some(&6));
+            assert_eq!(
+                full_without_other.values().sum::<u64>(),
+                (MAX_ROLLUP_MAP_KEYS + 5) as u64
+            );
+
+            // Deserializing an oversized map on disk clamps to MAX_ROLLUP_MAP_KEYS
+            // and drops zero-valued entries while preserving the total count.
+            let mut raw_state = DailyRollupState::default();
+            for index in 0..(MAX_ROLLUP_MAP_KEYS + 40) {
+                raw_state
+                    .counts
+                    .tool_calls
+                    .insert(format!("t{index:03}"), 2);
+            }
+            raw_state.counts.tool_calls.insert("zero_tool".into(), 0);
+            std::fs::write(
+                home.join(ROLLUP_FILE_NAME),
+                serde_json::to_vec(&raw_state).unwrap(),
+            )
+            .unwrap();
+            let loaded = read_rollup_state(&home);
+            assert_eq!(loaded.counts.tool_calls.len(), MAX_ROLLUP_MAP_KEYS);
+            assert!(loaded.counts.tool_calls.contains_key("other"));
+            assert!(!loaded.counts.tool_calls.contains_key("zero_tool"));
+            assert_eq!(
+                loaded.counts.tool_calls.values().sum::<u64>(),
+                ((MAX_ROLLUP_MAP_KEYS + 40) * 2) as u64
+            );
+
+            // Oversized files exceeding MAX_ROLLUP_FILE_BYTES fail closed.
+            let mut oversized = vec![b' '; (MAX_ROLLUP_FILE_BYTES as usize) + 16];
+            oversized[0] = b'{';
+            oversized[1] = b'}';
+            std::fs::write(home.join(ROLLUP_FILE_NAME), &oversized).unwrap();
+            assert!(load_rollup_state(&home).is_err());
+            assert_eq!(read_rollup_state(&home), DailyRollupState::default());
+
+            std::fs::write(home.join(ROLLUP_FILE_NAME), "{not-valid-json").unwrap();
+            assert!(
+                update_rollup_and_claim_flush(&home, 1_700_000_000, |counts| {
+                    counts.cli_commands_total += 1;
+                })
+                .is_none()
+            );
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 1);
+        });
+    }
+
+    #[test]
+    fn all_inspectable_events_disable_person_profiles_and_geoip() {
+        let _guard = env_lock();
+        assert!(INSPECTABLE_EVENTS.contains(&event::DAILY_SUMMARY));
+        for event_name in INSPECTABLE_EVENTS {
+            assert_ne!(*event_name, "$identify");
+            let payload = inspect_event(event_name).unwrap();
+            assert!(payload.get("timestamp").is_none(), "event={event_name}");
+            let properties = payload["properties"].as_object().unwrap();
+            assert_eq!(
+                properties.get("$process_person_profile"),
+                Some(&Value::Bool(false)),
+                "event={event_name}"
+            );
+            assert_eq!(
+                properties.get("$geoip_disable"),
+                Some(&Value::Bool(true)),
+                "event={event_name}"
+            );
+            for forbidden in ["$identify", "$set", "$set_once", "$ip"] {
+                assert!(
+                    !properties.contains_key(forbidden),
+                    "event={event_name} contains {forbidden}"
+                );
+            }
         }
-        assert!(!limit.allow(started, false));
-        assert!(limit.allow(started, true));
-        assert!(!limit.allow(started, true));
-        assert!(limit.allow(started + TOOL_TELEMETRY_WINDOW, false));
+    }
+
+    #[test]
+    fn concurrent_rollup_updates_preserve_every_increment() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = Arc::new(root.join(HOME_SUBDIRECTORY));
+            std::fs::create_dir_all(home.as_ref()).unwrap();
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let home = Arc::clone(&home);
+                    std::thread::spawn(move || {
+                        for _ in 0..10 {
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            let mut applied = false;
+                            while !applied {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "timed out waiting to apply concurrent rollup increment"
+                                );
+                                assert!(update_rollup_and_claim_flush(
+                                    home.as_ref(),
+                                    1_700_000_000,
+                                    |counts| {
+                                        counts.cli_commands_total += 1;
+                                        applied = true;
+                                    },
+                                )
+                                .is_none());
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            assert_eq!(
+                read_rollup_state(home.as_ref()).counts.cli_commands_total,
+                80
+            );
+        });
+    }
+
+    #[test]
+    fn rollup_update_skips_promptly_when_lock_is_held() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let lock_home = home.clone();
+            let holder = std::thread::spawn(move || {
+                let lock = open_lock_file(&lock_home, ROLLUP_LOCK_FILE_NAME).unwrap();
+                lock.lock().unwrap();
+                ready_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let started = Instant::now();
+            let mut mutated = false;
+            let pending = update_rollup_and_claim_flush(&home, 1_700_000_000, |counts| {
+                mutated = true;
+                counts.cli_commands_total += 1;
+            });
+            let elapsed = started.elapsed();
+
+            let _ = release_tx.send(());
+            holder.join().unwrap();
+
+            assert!(pending.is_none());
+            assert!(!mutated);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "expected bounded non-blocking lock attempt, took {elapsed:?}"
+            );
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+
+            // Once the lock is released, subsequent updates succeed normally.
+            assert!(
+                update_rollup_and_claim_flush(&home, 1_700_000_000, |counts| {
+                    counts.cli_commands_total += 1;
+                })
+                .is_none()
+            );
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 1);
+        });
+    }
+
+    #[test]
+    fn rollup_counts_persist_until_confirmed_2xx_and_preserve_in_flight_increments() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let identity = InstallationIdentity {
+                id: uuid::Uuid::new_v4().to_string(),
+                persisted: true,
+            };
+            let t0 = 1_700_000_000u64;
+            let t1 = t0 + DAILY_ROLLUP_INTERVAL_SECS;
+
+            assert!(update_rollup_and_claim_flush(&home, t0, |counts| {
+                counts.cli_commands_total += 3;
+                increment_bounded_map(&mut counts.cli_commands, "call", 3);
+                counts.tool_calls_total += 2;
+                increment_bounded_map(&mut counts.tool_calls, "click", 2);
+            })
+            .is_none());
+
+            // Claim a flush and simulate process exit/timeout before any HTTP response.
+            let aborted = update_rollup_and_claim_flush(&home, t1, |counts| {
+                counts.cli_commands_total += 2;
+                increment_bounded_map(&mut counts.cli_commands, "call", 2);
+            })
+            .expect("flush must be claimed after 24h");
+            assert_eq!(aborted.counts.cli_commands_total, 5);
+            assert_eq!(aborted.counts.cli_commands.get("call"), Some(&5));
+            drop(aborted);
+
+            let after_abort = read_rollup_state(&home);
+            assert_eq!(after_abort.counts.cli_commands_total, 5);
+            assert_eq!(after_abort.counts.cli_commands.get("call"), Some(&5));
+            assert_eq!(after_abort.counts.tool_calls_total, 2);
+            assert_eq!(after_abort.counts.tool_calls.get("click"), Some(&2));
+            assert_eq!(after_abort.last_flush_epoch_secs, None);
+            assert_eq!(after_abort.last_flush_attempt_epoch_secs, Some(t1));
+            assert_eq!(after_abort.window_started_epoch_secs, Some(t0));
+            assert_eq!(after_abort.budget_events_sent, 1);
+
+            // Within the 1h retry backoff, new increments accumulate without re-claiming.
+            assert!(update_rollup_and_claim_flush(&home, t1 + 60, |counts| {
+                counts.cli_commands_total += 1;
+            })
+            .is_none());
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 6);
+
+            // Non-2xx response leaves all counts intact and advances attempt timestamp only.
+            let t2 = t1 + DAILY_FLUSH_RETRY_BACKOFF_SECS;
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t2,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| Ok(500),
+            ));
+            let after_error = read_rollup_state(&home);
+            assert_eq!(after_error.counts.cli_commands_total, 7);
+            assert_eq!(after_error.last_flush_epoch_secs, None);
+            assert_eq!(after_error.last_flush_attempt_epoch_secs, Some(t2));
+            assert_eq!(after_error.budget_events_sent, 2);
+
+            // After backoff expires, claim flush and record concurrent increments during flight.
+            let t3 = t2 + DAILY_FLUSH_RETRY_BACKOFF_SECS;
+            let in_flight = update_rollup_and_claim_flush(&home, t3, |counts| {
+                counts.cli_commands_total += 1;
+                increment_bounded_map(&mut counts.cli_commands, "call", 1);
+            })
+            .expect("flush must be claimed after backoff");
+            assert_eq!(in_flight.counts.cli_commands_total, 8);
+            assert_eq!(in_flight.counts.cli_commands.get("call"), Some(&6));
+
+            assert!(update_rollup_and_claim_flush(&home, t3 + 1, |counts| {
+                counts.cli_commands_total += 4;
+                increment_bounded_map(&mut counts.cli_commands, "call", 1);
+                increment_bounded_map(&mut counts.cli_commands, "status", 3);
+                counts.tool_calls_total += 1;
+                increment_bounded_map(&mut counts.tool_calls, "type_text", 1);
+            })
+            .is_none());
+
+            // Confirming 2xx subtracts only the claimed snapshot and removes zeroed keys.
+            commit_rollup_flush(&home, &in_flight, t3);
+            let after_commit = read_rollup_state(&home);
+            assert_eq!(after_commit.counts.cli_commands_total, 4);
+            assert_eq!(after_commit.counts.cli_commands.get("call"), Some(&1));
+            assert_eq!(after_commit.counts.cli_commands.get("status"), Some(&3));
+            assert_eq!(after_commit.counts.tool_calls_total, 1);
+            assert!(!after_commit.counts.tool_calls.contains_key("click"));
+            assert_eq!(after_commit.counts.tool_calls.get("type_text"), Some(&1));
+            assert_eq!(after_commit.last_flush_epoch_secs, Some(t3));
+            assert_eq!(after_commit.last_flush_attempt_epoch_secs, None);
+            assert_eq!(after_commit.window_started_epoch_secs, Some(t3));
+
+            // Duplicate confirmation is a no-op.
+            commit_rollup_flush(&home, &in_flight, t3);
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 4);
+
+            // reset-id while a flush is in flight ignores the stale 2xx confirmation.
+            let t4 = t3 + DAILY_ROLLUP_INTERVAL_SECS;
+            let stale = update_rollup_and_claim_flush(&home, t4, |counts| {
+                counts.cli_commands_total += 1;
+            })
+            .expect("flush due after 24h");
+            reset_id_in_homes(&home, None).unwrap();
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+            commit_rollup_flush(&home, &stale, t4);
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+            assert!(update_rollup_and_claim_flush(&home, t4 + 1, |counts| {
+                counts.cli_commands_total += 2;
+            })
+            .is_none());
+            commit_rollup_flush(&home, &stale, t4);
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 2);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollup_refuses_symlinks_and_fifos_and_sets_private_mode() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{symlink, FileTypeExt as _, PermissionsExt as _};
+
+        let _guard = env_lock();
+        let has_temp_files = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        };
+        let identity = InstallationIdentity {
+            id: uuid::Uuid::new_v4().to_string(),
+            persisted: true,
+        };
+        let t0 = 1_700_000_000u64;
+        let t1 = t0 + DAILY_ROLLUP_INTERVAL_SECS;
+        let mut due_state = DailyRollupState {
+            window_started_epoch_secs: Some(t0),
+            ..DailyRollupState::default()
+        };
+        due_state.counts.cli_commands_total = 99;
+        let due_json = serde_json::to_vec(&due_state).unwrap();
+
+        with_isolated_home(|root| {
+            // 1. Existing symlink at .telemetry_rollup.lock
+            let home1 = root.join("case-lock-existing");
+            std::fs::create_dir_all(&home1).unwrap();
+            let lock_target = root.join("lock-target.txt");
+            std::fs::write(&lock_target, b"keep-lock-target").unwrap();
+            symlink(&lock_target, home1.join(ROLLUP_LOCK_FILE_NAME)).unwrap();
+            assert!(open_lock_file(&home1, ROLLUP_LOCK_FILE_NAME).is_err());
+            assert!(!has_daily_budget_available(&home1, t1));
+            assert!(!reserve_daily_budget(&home1, t1));
+            let mut posts = 0usize;
+            assert!(!record_rollup_for_identity_with(
+                &home1,
+                &identity,
+                Transport::Cli,
+                t1,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    posts += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(posts, 0);
+            assert_eq!(std::fs::read(&lock_target).unwrap(), b"keep-lock-target");
+            assert!(home1
+                .join(ROLLUP_LOCK_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!has_temp_files(&home1));
+
+            // 2. Dangling symlink at .telemetry_rollup.lock
+            let home2 = root.join("case-lock-dangling");
+            std::fs::create_dir_all(&home2).unwrap();
+            let missing_lock_target = root.join("missing-lock-target.txt");
+            symlink(&missing_lock_target, home2.join(ROLLUP_LOCK_FILE_NAME)).unwrap();
+            assert!(open_lock_file(&home2, ROLLUP_LOCK_FILE_NAME).is_err());
+            assert!(!record_rollup_for_identity_with(
+                &home2,
+                &identity,
+                Transport::Cli,
+                t1,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    posts += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(posts, 0);
+            assert!(missing_lock_target.symlink_metadata().is_err());
+            assert!(home2
+                .join(ROLLUP_LOCK_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+
+            // 3. Existing symlink at telemetry_rollup.json (pointing to flush-due state)
+            let home3 = root.join("case-rollup-existing");
+            std::fs::create_dir_all(&home3).unwrap();
+            let rollup_target = root.join("rollup-target.json");
+            std::fs::write(&rollup_target, &due_json).unwrap();
+            symlink(&rollup_target, home3.join(ROLLUP_FILE_NAME)).unwrap();
+            assert!(load_rollup_state(&home3).is_err());
+            assert!(write_json_atomic(&home3.join(ROLLUP_FILE_NAME), &due_state).is_err());
+            assert!(!has_daily_budget_available(&home3, t1));
+            assert!(!reserve_daily_budget(&home3, t1));
+            assert!(!record_rollup_for_identity_with(
+                &home3,
+                &identity,
+                Transport::Cli,
+                t1,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    posts += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(posts, 0);
+            assert_eq!(std::fs::read(&rollup_target).unwrap(), due_json);
+            assert!(home3
+                .join(ROLLUP_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!has_temp_files(&home3));
+
+            // 4. Dangling symlink at telemetry_rollup.json
+            let home4 = root.join("case-rollup-dangling");
+            std::fs::create_dir_all(&home4).unwrap();
+            let missing_rollup_target = root.join("missing-rollup-target.json");
+            symlink(&missing_rollup_target, home4.join(ROLLUP_FILE_NAME)).unwrap();
+            assert!(load_rollup_state(&home4).is_err());
+            assert!(write_json_atomic(&home4.join(ROLLUP_FILE_NAME), &due_state).is_err());
+            assert!(!record_rollup_for_identity_with(
+                &home4,
+                &identity,
+                Transport::Cli,
+                t1,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    posts += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(posts, 0);
+            assert!(missing_rollup_target.symlink_metadata().is_err());
+            assert!(home4
+                .join(ROLLUP_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!has_temp_files(&home4));
+
+            // 5. FIFOs at telemetry_rollup.json and .telemetry_rollup.lock fail closed without blocking
+            let home5 = root.join("case-fifo");
+            std::fs::create_dir_all(&home5).unwrap();
+            let rollup_fifo = home5.join(ROLLUP_FILE_NAME);
+            let c_rollup_fifo = std::ffi::CString::new(rollup_fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe { libc::mkfifo(c_rollup_fifo.as_ptr(), 0o600 as libc::mode_t) },
+                0
+            );
+            assert!(load_rollup_state(&home5).is_err());
+            assert!(write_json_atomic(&rollup_fifo, &due_state).is_err());
+            assert!(rollup_fifo
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_fifo());
+            assert!(!has_temp_files(&home5));
+
+            let lock_fifo = home5.join(ROLLUP_LOCK_FILE_NAME);
+            let c_lock_fifo = std::ffi::CString::new(lock_fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe { libc::mkfifo(c_lock_fifo.as_ptr(), 0o600 as libc::mode_t) },
+                0
+            );
+            assert!(open_lock_file(&home5, ROLLUP_LOCK_FILE_NAME).is_err());
+            assert!(lock_fifo.symlink_metadata().unwrap().file_type().is_fifo());
+
+            // 6. Newly created lock and rollup files use 0600 permissions
+            let home6 = root.join("case-mode");
+            assert!(update_rollup_and_claim_flush(&home6, t0, |counts| {
+                counts.cli_commands_total += 1;
+            })
+            .is_none());
+            let lock_mode = home6
+                .join(ROLLUP_LOCK_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let rollup_mode = home6
+                .join(ROLLUP_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(lock_mode, 0o600);
+            assert_eq!(rollup_mode, 0o600);
+        });
     }
 
     #[test]
@@ -3523,29 +4907,6 @@ mod tests {
         assert_eq!(fixed_tool_name("click"), "click");
         assert_eq!(fixed_tool_name("../../private/secret"), "other");
         assert_eq!(fixed_tool_name("https://example.com/private"), "other");
-    }
-
-    #[test]
-    fn cli_operations_and_client_kinds_are_revalidated_in_the_worker() {
-        assert_eq!(fixed_cli_operation("recording", "start"), "start");
-        assert_eq!(fixed_cli_operation("recording", "/private/path"), "other");
-        assert_eq!(fixed_cli_operation("doctor", "start"), "not_applicable");
-        assert_eq!(
-            fixed_cli_client_kind("mcp_config", "claude_code"),
-            "claude_code"
-        );
-        assert_eq!(
-            fixed_cli_client_kind("mcp_config", "deepseek_harness"),
-            "deepseek_harness"
-        );
-        assert_eq!(
-            fixed_cli_client_kind("mcp_config", "/private/client"),
-            "other"
-        );
-        assert_eq!(
-            fixed_cli_client_kind("doctor", "claude_code"),
-            "not_applicable"
-        );
     }
 
     #[test]
@@ -3617,6 +4978,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_worker_hooks_exit_cleanly_without_creating_state() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            let mut env = Overrides::new();
+            env.unset(ENV_CLI_COMPLETION_WORKER)
+                .unset(ENV_UPDATE_EVENT_WORKER);
+            assert!(!run_cli_completion_worker_if_requested());
+            assert!(!run_update_event_worker_if_requested());
+
+            env.set(ENV_CLI_COMPLETION_WORKER, "1")
+                .set(ENV_UPDATE_EVENT_WORKER, "1");
+            assert!(run_cli_completion_worker_if_requested());
+            assert!(run_update_event_worker_if_requested());
+            assert_eq!(PENDING_SENDS.load(Ordering::SeqCst), 0);
+            assert!(read_install_id().is_none());
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+        });
+    }
+
+    #[test]
     fn cli_command_values_are_fixed() {
         assert_eq!(fixed_cli_command("call"), "call");
         assert_eq!(fixed_cli_command("private-customer-command"), "other");
@@ -3630,16 +5012,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn detached_telemetry_worker_grandchild() {
-        if std::env::var(ENV_CLI_COMPLETION_WORKER).ok().as_deref() != Some("1") {
+        if std::env::var(ENV_LIFECYCLE_WORKER).ok().as_deref() != Some("1") {
             return;
         }
         let Some(root) = std::env::var_os(TEST_CHILD_ROOT).map(PathBuf::from) else {
             return;
         };
         let observed = [
-            std::env::var(ENV_CLI_COMPLETION_COMMAND).unwrap_or_default(),
-            std::env::var(ENV_CLI_COMPLETION_TOOL).unwrap_or_default(),
-            std::env::var(ENV_CLI_COMPLETION_EXIT_CODE).unwrap_or_default(),
+            std::env::var(ENV_LIFECYCLE_WORKER).unwrap_or_default(),
             std::env::var(TEST_DETACHED_PARENT_MARKER).unwrap_or_default(),
             std::env::var(TEST_DETACHED_UNICODE_MARKER).unwrap_or_default(),
         ]
@@ -3661,20 +5041,13 @@ mod tests {
         }
         let root = PathBuf::from(std::env::var_os(TEST_CHILD_ROOT).expect("middle root"));
         let exe = std::env::current_exe().expect("current test exe");
-        if let Some(pid) = spawn_cli_completion_worker_with_args(
+        if let Some(pid) = spawn_first_run_registration_worker_with_args(
             &exe,
             [
                 "telemetry::tests::detached_telemetry_worker_grandchild",
                 "--exact",
                 "--nocapture",
             ],
-            "call",
-            Some("get_config"),
-            false,
-            "read",
-            "cli",
-            7,
-            Duration::from_millis(190),
         ) {
             std::fs::write(root.join("grandchild-pid"), pid.to_string())
                 .expect("write grandchild pid");
@@ -3806,7 +5179,7 @@ mod tests {
             );
             assert_eq!(
                 std::fs::read_to_string(root.join("grandchild-env.txt")).unwrap(),
-                "call|get_config|7|parent-kept|한글-부모값"
+                "1|parent-kept|한글-부모값"
             );
             let _ = std::fs::write(root.join("grandchild-release"), "1");
             assert_eq!(unsafe { WaitForSingleObject(handle, 5_000) }, WAIT_OBJECT_0);

@@ -196,15 +196,15 @@ Returns the launched app's pid, bundle_id, name, and a `windows` array (same sha
 </Tab>
 <Tab value="Linux">
 
-Launch a Linux app in the background. Provide launch_path (preferred: round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), bundle_id (ignored on Linux), or urls (list of URLs to open). Resolution precedence: launch_path &gt; name &gt; bundle_id. Errors when the name resolves to nothing launchable.
+Launch a Linux app in the background. Provide launch_path (preferred: round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of URLs to open). Resolution precedence: urls &gt; launch_path &gt; name. bundle_id is accepted but ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to nothing launchable.
 
 **Linux parameters**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="launch_app--linux--additional_arguments"></span>`additional_arguments` | `string[]` |  | Extra command-line arguments passed to the launched process. |
-| <span id="launch_app--linux--bundle_id"></span>`bundle_id` | `string` |  | Ignored on Linux (macOS/Windows concept). |
-| <span id="launch_app--linux--launch_path"></span>`launch_path` | `string` |  | Round-trip the `launch_path` returned by `list_apps`: the Exec= command from the .desktop file with XDG field codes already stripped. Highest precedence on Linux; spawned directly via the system shell. |
+| <span id="launch_app--linux--bundle_id"></span>`bundle_id` | `string` |  | Accepted but ignored on Linux (macOS/Windows concept); pass launch_path, name or urls to launch. |
+| <span id="launch_app--linux--launch_path"></span>`launch_path` | `string` |  | Round-trip the `launch_path` returned by `list_apps`: the Exec= command from the .desktop file with XDG field codes already stripped. Takes precedence over name (urls, when given, win); split on whitespace and spawned directly, without a shell. |
 | <span id="launch_app--linux--name"></span>`name` | `string` |  | App name or command to launch. Tried as a direct command first, then matched against installed .desktop applications (exact display name, desktop-file id, or Exec basename; else an unambiguous display-name substring). |
 | <span id="launch_app--linux--urls"></span>`urls` | `string[]` |  | URLs to open via xdg-open. |
 
@@ -299,7 +299,7 @@ Persistently activate an app and leave it in the foreground. Most input does not
 </Tab>
 <Tab value="Linux">
 
-Persistently activate a window so subsequent input lands on it. This deliberately breaks the no-foreground contract and is not part of the normal input ladder. For an ordinary `background_unavailable` response, retry only the refused action with `delivery_mode:"foreground"`; the input tool performs its own activate, act, and restore sequence. Use `bring_to_front` only for a focus-proxy surface that must remain foreground across multiple calls, such as a remote desktop session, or when repeated action-scoped activation prevents the remote surface from accepting input. X11: EWMH _NET_ACTIVE_WINDOW activation (the `wmctrl -a` equivalent, with proper timestamp handling to beat focus-stealing prevention). Wayland: activates through a target-addressable compositor adapter (wlroots foreign-toplevel or the GNOME Shell helper) and refuses when the compositor offers no safe adapter. Matches the macOS / Windows bring_to_front rung.
+Persistently activate a window. Activation does not bind subsequent input to that window: focus may change before an independent input call. This deliberately breaks the no-foreground contract and is not part of the normal input ladder. For an ordinary `background_unavailable` response, retry only the refused action with `delivery_mode:"foreground"`; the input tool performs its own activate, act, and restore sequence. Use `bring_to_front` only for a focus-proxy surface that must remain foreground across multiple calls, such as a remote desktop session, or when repeated action-scoped activation prevents the remote surface from accepting input. X11: EWMH _NET_ACTIVE_WINDOW activation (the `wmctrl -a` equivalent, with proper timestamp handling to beat focus-stealing prevention). Wayland: activates through a target-addressable compositor adapter (wlroots foreign-toplevel or the GNOME Shell helper) and refuses when the compositor offers no safe adapter. Matches the macOS / Windows bring_to_front rung.
 
 **Linux parameters**
 
@@ -419,6 +419,7 @@ For app_unresponsive wait and read again. For screen_locked wake and unlock the 
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_window_state--macos--capture_timeout_ms"></span>`capture_timeout_ms` | `integer` | `5000` | Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code "px_capture_unavailable", capture_timed_out: true). Range: 500 to 30000. |
 | <span id="get_window_state--macos--include_screenshot"></span>`include_screenshot` | `boolean` |  | Default true. False returns the tree only. screenshot_out_file still forces capture. |
 | <span id="get_window_state--macos--max_depth"></span>`max_depth` | `integer` |  | Cap on walk depth. Default 25, or the saved get_window_state.max_depth (25 with query or full_output:true). Minimum: 1. |
 | <span id="get_window_state--macos--max_elements"></span>`max_elements` | `integer` |  | Walk limit (default 250 or saved setting, 2000 with full_output). With query, limits matching rows instead (default 2000). timeout_ms bounds the search. Minimum: 1. |
@@ -474,7 +475,7 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="get_window_state--display_only"></span>`display_only` | `boolean` |  | Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions. |
-| <span id="get_window_state--full_output"></span>`full_output` | `boolean` |  | Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false. |
+| <span id="get_window_state--full_output"></span>`full_output` | `boolean` |  | Both trees, all metadata, uncut text and platform walk limits unless overridden. Incompatible with since. Default false. |
 | <span id="get_window_state--include_accessibility_tree"></span>`include_accessibility_tree` | `boolean` |  | Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required. |
 | <span id="get_window_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Override the screenshot long-edge limit in pixels. 0 gives native resolution. Minimum: 0. |
 | <span id="get_window_state--query"></span>`query` | `string` |  | Case-insensitive substring (a\|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count. |

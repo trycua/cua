@@ -69,17 +69,11 @@ fn focus_target<C: FnMut(Instant) -> Result<UnixStream>>(
         .find(|window| window.id == id)
         .ok_or_else(|| foreground_unavailable(format!("niri window {id} no longer exists")))?;
     let target_pid = target.pid.and_then(|pid| u32::try_from(pid).ok());
-    if let Some(pid) = pid {
-        interaction::policy::identity(
-            &(Some(pid), id),
-            &interaction::facts::Fact::Known(Some((target_pid, target.id))),
-        )
-        .map_err(|_| {
-            foreground_unavailable(format!(
-                "niri window {id} belongs to pid {}, not pid {pid}",
-                target_pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
-            ))
-        })?;
+    if let Some(pid) = pid.filter(|pid| target_pid != Some(*pid)) {
+        return Err(foreground_unavailable(format!(
+            "niri window {id} belongs to pid {}, not pid {pid}",
+            target_pid.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string())
+        )));
     }
     Ok((!target.is_focused).then_some(target))
 }
@@ -107,7 +101,7 @@ fn focus_window<C: FnMut(Instant) -> Result<UnixStream>>(
     confirm: Duration,
 ) -> Result<()> {
     ipc.action(focus_window_action(id))?;
-    confirm_focus(ipc, id, pid, interaction::operation_deadline(confirm))
+    confirm_focus(ipc, id, pid, ipc.request().deadline(confirm))
 }
 
 pub(super) fn confirm_focus<C: FnMut(Instant) -> Result<UnixStream>>(
@@ -118,7 +112,7 @@ pub(super) fn confirm_focus<C: FnMut(Instant) -> Result<UnixStream>>(
 ) -> Result<()> {
     // The last focus niri reported, `None` until a read-back answers.
     let mut focused: Option<Option<IpcWindow>> = None;
-    if interaction::confirm(deadline, |deadline| {
+    if confirm(deadline, |deadline| {
         let Some(window) =
             read_back::<Option<IpcWindow>, _>(ipc, Request::FocusedWindow, deadline)?
         else {
@@ -126,10 +120,7 @@ pub(super) fn confirm_focus<C: FnMut(Instant) -> Result<UnixStream>>(
         };
         let observed = window.as_ref().map(|window| (window.pid, window.id));
         focused = Some(window);
-        anyhow::Ok(interaction::policy::focused(
-            &(pid, id),
-            &interaction::facts::Fact::Known(observed),
-        ))
+        anyhow::Ok(observed == Some((pid, id)))
     })? {
         return Ok(());
     }
@@ -167,8 +158,9 @@ fn timed_out(error: &anyhow::Error) -> bool {
 }
 
 /// Focus an exact niri window for input, confirmed by read-back.
-pub fn activate(id: u64, pid: Option<u32>) -> Result<()> {
-    activate_in(&mut ipc(), id, pid, FOCUS_CONFIRM_TIMEOUT).map_err(input_unavailable)
+pub fn activate(req: crate::input::Request<'_>, id: u64, pid: Option<u32>) -> Result<()> {
+    activate_in(&mut ipc().for_input(req), id, pid, FOCUS_CONFIRM_TIMEOUT)
+        .map_err(input_unavailable)
 }
 
 /// The window niri sends keyboard input to, or `None` when no window has it.
@@ -267,7 +259,7 @@ fn restore_focus<C: FnMut(Instant) -> Result<UnixStream>>(
         return Ok(());
     }
     // Someone focused another window meanwhile: theirs is the newer choice.
-    if let Some(chosen) = interaction::policy::newer_choice(focused, Some(target.id), prior_id) {
+    if let Some(chosen) = newer_choice(focused, Some(target.id), prior_id) {
         tracing::info!(
             window = chosen,
             "niri focus moved to another window during input; leaving it there"
@@ -279,7 +271,7 @@ fn restore_focus<C: FnMut(Instant) -> Result<UnixStream>>(
         .iter()
         .find(|workspace| workspace.is_focused)
         .map(|workspace| workspace.id);
-    if let Some(chosen) = interaction::policy::newer_choice(
+    if let Some(chosen) = newer_choice(
         workspaces
             .into_iter()
             .find(|workspace| workspace.is_focused)
@@ -323,7 +315,7 @@ fn restore_focus<C: FnMut(Instant) -> Result<UnixStream>>(
     // niri applies workspace switches asynchronously: poll like the
     // single-workspace restore does.
     let mut pending = None;
-    if interaction::confirm(cleanup, |deadline| {
+    if confirm(cleanup, |deadline| {
         let Some(now) = read_back::<Vec<IpcWorkspace>, _>(ipc, Request::Workspaces, deadline)?
         else {
             return Ok(false);
@@ -356,7 +348,7 @@ fn restore_workspace<C: FnMut(Instant) -> Result<UnixStream>>(
     cleanup: Instant,
 ) -> Result<()> {
     ipc.restore_action(focus_workspace_action(workspace), cleanup)?;
-    let focused = interaction::confirm(cleanup, |deadline| {
+    let focused = confirm(cleanup, |deadline| {
         let workspaces: Option<Vec<IpcWorkspace>> = read_back(ipc, Request::Workspaces, deadline)?;
         anyhow::Ok(workspaces.is_some_and(|workspaces| {
             workspaces
@@ -373,6 +365,7 @@ fn restore_workspace<C: FnMut(Instant) -> Result<UnixStream>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interaction;
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
 
@@ -383,11 +376,19 @@ mod tests {
         confirm: Duration,
         body: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        let action = ipc.action.clone();
         interaction::transaction(
+            crate::input::Request {
+                action: action.as_ref(),
+                ..Default::default()
+            },
             ipc,
             |ipc| save_focus(ipc, pid, id),
-            |ipc, saved| focus_saved(ipc, saved, confirm),
-            body,
+            |ipc, saved| match saved {
+                Some(saved) => focus_saved(ipc, saved, confirm),
+                None => activate_in(ipc, id, Some(pid), confirm),
+            },
+            |_| body(),
             restore_saved,
         )
     }
@@ -534,10 +535,9 @@ mod tests {
         let fake = focus_fixture();
         let action = crate::input::action::Action::new(Duration::from_secs(60));
         action.abandon();
-        let _bound = crate::input::action::bind(action);
         let mut ran = false;
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            &mut fake_ipc(&fake).for_input(crate::input::Request::new(&action)),
             107,
             7,
             Duration::from_millis(50),
@@ -574,9 +574,8 @@ mod tests {
         };
         let fake = focus_fixture();
         let action = crate::input::action::Action::new(Duration::from_secs(60));
-        let _bound = crate::input::action::bind(action.clone());
         let error = with_focused_window_in(
-            &mut fake_ipc(&fake),
+            &mut fake_ipc(&fake).for_input(crate::input::Request::new(&action)),
             107,
             7,
             Duration::from_millis(100),

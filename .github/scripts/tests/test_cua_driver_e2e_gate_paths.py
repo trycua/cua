@@ -30,7 +30,7 @@ R = "libs/cua-driver/rust/crates/"
         R + "app/README.MD",
         R + "cua-cursor-motion/src/lib.rs",
         R + "platform-macos/src/cursor/mod.rs",
-        R + "platform-macos/src/focus_guard.rs",
+        R + "platform-macos/src/key_focus_guard.rs",
         R + "platform-macos/src/focus_steal.rs",
         R + "platform-macos/src/background_mutation.rs",
         R + "platform-macos/src/browser/mod.rs",

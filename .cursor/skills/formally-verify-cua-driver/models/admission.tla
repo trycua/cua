@@ -16,8 +16,8 @@
 \*   Regate      not on main: a grant revoked while serving moves Open back to
 \*               AwaitingPermissions (CUA-3682 question D1(c))
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config admission.cfg admission.tla
+\* Check with EveryState:
+\*   everystate -config admission.cfg admission.tla
 \*     main today: every invariant holds
 \*   ... -config admission_pre6739.cfg  PG2 fails: the grant arrives, the gate never opens
 \*   ... -config admission_pre6802.cfg  PG1 fails: an MCP HTTP call runs while pending

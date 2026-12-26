@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use std::collections::{HashMap, HashSet};
+use super::capture::WindowMinimized;
+use super::compositor_peer::session;
+use super::identity::{windows as ids, PopupRecord, Source};
+use cua_driver_core::image_utils::RgbaFrame;
+use std::collections::HashMap;
 use std::os::fd::AsFd;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context};
@@ -157,7 +160,7 @@ impl Plasma {
         connection.display().sync(&queue.handle(), ());
         let mut state = Windows::default();
         let deadline = Instant::now() + TIMEOUT;
-        super::hyprland_capture::dispatch_until(
+        super::connection::dispatch_until(
             &mut queue,
             &mut state,
             deadline,
@@ -178,7 +181,7 @@ impl Plasma {
     fn roundtrip(&mut self, what: &str, done: impl Fn(&Windows) -> bool) -> anyhow::Result<()> {
         self.connection.display().sync(&self.queue.handle(), ());
         let target = self.state.roundtrips + 1;
-        super::hyprland_capture::dispatch_until(
+        super::connection::dispatch_until(
             &mut self.queue,
             &mut self.state,
             self.deadline,
@@ -234,77 +237,14 @@ fn owning_pid(properties: &Properties, announced: Option<u32>) -> anyhow::Result
     announced.context("KWin omitted pid")
 }
 
-#[derive(Clone)]
-struct PopupRecord {
-    owner: String,
-    pid: u32,
-}
-
-#[derive(Default)]
-struct WindowIds {
-    uuids: Vec<String>,
-    popup_owners: HashMap<u64, PopupRecord>,
-    native_wayland: HashSet<u64>,
-}
-
-impl WindowIds {
-    fn id_for(&mut self, uuid: &str) -> anyhow::Result<u64> {
-        let index = match self.uuids.iter().position(|known| same_uuid(known, uuid)) {
-            Some(index) => index,
-            None => {
-                self.uuids.push(uuid.to_owned());
-                self.uuids.len() - 1
-            }
-        };
-        ensure!(index < 0x1000_0000, "KWin window id space exhausted");
-        Ok(0xE000_0000 + index as u64)
-    }
-
-    fn known_id(&self, uuid: &str) -> Option<u64> {
-        let index = self.uuids.iter().position(|known| same_uuid(known, uuid))?;
-        Some(0xE000_0000 + index as u64)
-    }
-
-    fn uuid_for(&self, id: u64) -> Option<String> {
-        self.uuids
-            .get(usize::try_from(id.checked_sub(0xE000_0000)?).ok()?)
-            .cloned()
-    }
-
-    fn mark_top_level(&mut self, id: u64, native_wayland: bool) {
-        self.popup_owners.remove(&id);
-        if native_wayland {
-            self.native_wayland.insert(id);
-        } else {
-            self.native_wayland.remove(&id);
-        }
-    }
-
-    fn mark_popup(&mut self, id: u64, record: PopupRecord) {
-        self.popup_owners.insert(id, record);
-        self.native_wayland.remove(&id);
-    }
-
-    fn is_native_wayland(&self, id: u64) -> bool {
-        !self.popup_owners.contains_key(&id) && self.native_wayland.contains(&id)
-    }
-}
-
-fn ids() -> &'static Mutex<WindowIds> {
-    static IDS: OnceLock<Mutex<WindowIds>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(WindowIds::default()))
-}
-
-static SESSION_RECOGNIZED: OnceLock<()> = OnceLock::new();
-
 pub(crate) fn mark_session_recognized() {
-    let _ = SESSION_RECOGNIZED.set(());
+    session().kwin = true;
 }
 
 /// Whether this session is confirmed to be KWin (either previously enumerated
 /// via KWin or `XDG_CURRENT_DESKTOP` explicitly names `KDE`).
 pub(crate) fn is_confirmed_session() -> bool {
-    SESSION_RECOGNIZED.get().is_some()
+    session().kwin
         || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
             desktop
                 .split(':')
@@ -336,23 +276,18 @@ pub(crate) fn knows_window(window_id: u64) -> bool {
 
 /// KWin's internal id for a handle this adapter listed.
 pub(crate) fn uuid_for(window_id: u64) -> Option<String> {
-    ids().lock().ok()?.uuid_for(window_id)
+    Some(ids().kwin(window_id)?.0.to_owned())
 }
 
 /// The handle this adapter already gave the KWin window `uuid`, if any.
 pub(crate) fn known_id_for(uuid: &str) -> Option<u64> {
-    ids().lock().ok()?.known_id(uuid)
+    ids().kwin_id(uuid)
 }
 
 /// The verified owning top-level UUID for a KWin popup handle, if `window_id`
 /// was enumerated as a popup.
 pub(crate) fn popup_owner(window_id: u64) -> Option<String> {
-    ids()
-        .lock()
-        .ok()?
-        .popup_owners
-        .get(&window_id)
-        .map(|record| record.owner.clone())
+    Some(ids().kwin(window_id)?.1.popup()?.owner.clone())
 }
 
 /// Whether the adapter last observed `window_id` as a native Wayland
@@ -360,57 +295,39 @@ pub(crate) fn popup_owner(window_id: u64) -> Option<String> {
 /// XWayland, popup, unknown, or unverified handles. Callers must still gate on
 /// [`knows_window`] before querying or acting on KWin state.
 pub(crate) fn is_native_wayland(window_id: u64) -> bool {
-    ids()
-        .lock()
-        .is_ok_and(|ids| ids.is_native_wayland(window_id))
-}
-
-/// `windows` without KWin popups: a menu or tooltip belongs to a window and is
-/// never the one a caller means by naming only its application.
-pub(crate) fn without_popups(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
-    windows.retain(|window| popup_owner(window.xid).is_none());
-    windows
+    matches!(ids().kwin(window_id), Some((_, Source::KwinNative)))
 }
 
 #[cfg(test)]
 pub(crate) fn register_window(uuid: &str) -> u64 {
-    ids().lock().unwrap().id_for(uuid).unwrap()
+    ids().assign(uuid, Source::KwinX11).unwrap()
 }
 
 #[cfg(test)]
 pub(crate) fn register_popup(uuid: &str, owner: &str) -> u64 {
-    let id = register_window(uuid);
-    let mut registry = ids().lock().unwrap();
-    let record = PopupRecord {
-        owner: owner.into(),
-        pid: 7,
-    };
-    registry.mark_popup(id, record);
-    id
+    ids()
+        .assign(
+            uuid,
+            Source::KwinPopup(PopupRecord {
+                owner: owner.into(),
+                pid: 7,
+            }),
+        )
+        .unwrap()
 }
 
 pub(crate) fn listed(window_id: u64) -> bool {
-    ids()
-        .lock()
-        .is_ok_and(|ids| ids.uuid_for(window_id).is_some())
+    ids().kwin(window_id).is_some()
 }
 
-pub(super) fn run<T: Send + 'static>(
-    work: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+pub(super) fn run<T: Send>(
+    work: impl std::future::Future<Output = anyhow::Result<T>> + Send,
 ) -> anyhow::Result<T> {
-    // Window inspection also calls this from Tokio tasks; a separate thread avoids a nested runtime.
-    std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                tokio::time::timeout(TIMEOUT, work)
-                    .await
-                    .context("KWin capture timed out")?
-            })
+    crate::session_bus::run(async {
+        tokio::time::timeout(TIMEOUT, work)
+            .await
+            .context("KWin capture timed out")?
     })
-    .join()
-    .map_err(|_| anyhow::anyhow!("KWin capture worker panicked"))?
 }
 
 async fn owner(connection: &zbus::Connection) -> anyhow::Result<String> {
@@ -441,7 +358,7 @@ async fn info(
 }
 
 /// KWin writes a UUID with or without braces depending on the call.
-fn same_uuid(left: &str, right: &str) -> bool {
+pub(super) fn same_uuid(left: &str, right: &str) -> bool {
     left.trim_matches(['{', '}']) == right.trim_matches(['{', '}'])
 }
 
@@ -647,16 +564,13 @@ fn minimized(properties: &Properties) -> anyhow::Result<bool> {
     )?)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("The KWin window is minimized and its last image may be stale.")]
-pub(crate) struct WindowMinimized;
-
 fn require_unminimized(properties: &Properties) -> anyhow::Result<()> {
     ensure!(!minimized(properties)?, WindowMinimized);
     Ok(())
 }
 
 pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
+    let started = std::time::Instant::now();
     let (uuids, stacking) = window_snapshot(Connection::connect_to_env()?)?;
     let pids = window_pids(Connection::connect_to_env()?, &uuids)?;
     let stacking: HashMap<_, _> = stacking
@@ -701,14 +615,7 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
                     .try_clone()?,
             )?;
             let native_wayland = properties_are_native_wayland(&properties);
-            let xid = {
-                let mut registry = ids()
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("KWin id registry poisoned"))?;
-                let id = registry.id_for(&uuid)?;
-                registry.mark_top_level(id, native_wayland);
-                id
-            };
+            let xid = ids().assign(&uuid, Source::kwin(native_wayland))?;
             windows.push(WindowInfo {
                 xid,
                 pid: owning_pid(&properties, pids.get(&uuid).copied()).ok(),
@@ -727,7 +634,9 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
             });
         }
         let top_level_count = windows.len();
-        for popup in popups(&connection, &owner).await.unwrap_or_default() {
+        let popups = popups(&connection, &owner).await;
+        let complete = popups.is_ok();
+        for popup in popups.unwrap_or_default() {
             let Some(parent_id) = known_id_for(&popup.parent) else {
                 continue;
             };
@@ -764,20 +673,13 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
             if width == 0 || height == 0 {
                 continue;
             }
-            let xid = {
-                let mut registry = ids()
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("KWin id registry poisoned"))?;
-                let id = registry.id_for(&popup.uuid)?;
-                registry.mark_popup(
-                    id,
-                    PopupRecord {
-                        owner: popup.parent,
-                        pid: popup.pid,
-                    },
-                );
-                id
-            };
+            let xid = ids().assign(
+                &popup.uuid,
+                Source::KwinPopup(PopupRecord {
+                    owner: popup.parent,
+                    pid: popup.pid,
+                }),
+            )?;
             windows.push(WindowInfo {
                 xid,
                 pid: Some(popup.pid),
@@ -790,6 +692,9 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
                 width,
                 height,
             });
+        }
+        if complete {
+            ids().retire(crate::routes::Backend::KWin, started);
         }
         Ok(windows)
     })
@@ -804,11 +709,7 @@ fn is_active(state: Option<u32>) -> bool {
 /// whatever holds focus at that moment; the caller must not treat this as a
 /// binding between the window and later global input.
 pub fn activate(window_id: u64, pid: Option<u32>) -> anyhow::Result<()> {
-    let uuid = ids()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("KWin id registry poisoned"))?
-        .uuid_for(window_id)
-        .context("KWin window was not enumerated in this connection")?;
+    let uuid = uuid_for(window_id).context("KWin window was not enumerated in this connection")?;
     ensure!(
         list_windows()?
             .iter()
@@ -847,7 +748,7 @@ fn request_active(mut plasma: Plasma, uuid: String) -> anyhow::Result<()> {
     window.set_state(active, active);
     plasma.connection.display().sync(&plasma.queue.handle(), ());
     let after_request = plasma.state.roundtrips + 1;
-    let confirmed = super::hyprland_capture::dispatch_until(
+    let confirmed = super::connection::dispatch_until(
         &mut plasma.queue,
         &mut plasma.state,
         Instant::now() + Duration::from_secs(1),
@@ -859,16 +760,13 @@ fn request_active(mut plasma: Plasma, uuid: String) -> anyhow::Result<()> {
     confirmed
 }
 
-pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+pub(super) fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<RgbaFrame> {
     let (uuid, stored_popup) = {
-        let registry = ids()
-            .lock()
-            .map_err(|_| anyhow::anyhow!("KWin id registry poisoned"))?;
-        let uuid = registry
-            .uuid_for(window_id)
+        let registry = ids();
+        let (uuid, source) = registry
+            .kwin(window_id)
             .context("KWin window was not enumerated in this connection")?;
-        let stored_popup = registry.popup_owners.get(&window_id).cloned();
-        (uuid, stored_popup)
+        (uuid.to_owned(), source.popup().cloned())
     };
     let announced = window_pids(Connection::connect_to_env()?, std::slice::from_ref(&uuid))?
         .get(&uuid)
@@ -918,7 +816,7 @@ pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
             same_uuid(text(&result, "windowId")?, &uuid),
             "KWin screenshot window identity mismatch"
         );
-        let png = read_image(&result, &mut reader).await?;
+        let pixels = read_image(&result, &mut reader).await?;
         let after = info(&connection, &owner, &uuid).await?;
         ensure!(
             !after.is_empty()
@@ -936,14 +834,18 @@ pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
         );
         require_unminimized(&after)?;
         let (width, height) = logical_size(
-            (number(&result, "width")?, number(&result, "height")?),
+            (pixels.width, pixels.height),
             coordinate(&result, "scale")?,
             (
                 coordinate(&after, "width")?.round() as u32,
                 coordinate(&after, "height")?.round() as u32,
             ),
         )?;
-        to_window_frame(png, width, height)
+        super::geometry::fit_window(
+            pixels,
+            (width, height),
+            image::imageops::FilterType::Lanczos3,
+        )
     })
 }
 
@@ -966,26 +868,10 @@ fn logical_size(pixels: (u32, u32), scale: f64, frame: (u32, u32)) -> anyhow::Re
     )
 }
 
-/// KWin renders a window at its output's scale even when asked for logical
-/// resolution on some releases. Window-local coordinates are logical, so the
-/// image must be too or a pixel read off it names a different spot.
-fn to_window_frame(png: Vec<u8>, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
-    if crate::capture::png_dimensions_pub(&png)? == (width, height) {
-        return Ok(png);
-    }
-    ensure!(width > 0 && height > 0, "KWin window has no size");
-    let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?;
-    let mut out = std::io::Cursor::new(Vec::new());
-    image
-        .resize_exact(width, height, image::imageops::FilterType::Lanczos3)
-        .write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
-}
-
 async fn read_image(
     result: &Properties,
     reader: &mut tokio::net::UnixStream,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<RgbaFrame> {
     let (width, height, stride, format) = (
         number(result, "width")?,
         number(result, "height")?,
@@ -995,7 +881,7 @@ async fn read_image(
     let size = image_size(width, height, stride, format)?;
     let mut pixels = vec![0; size];
     reader.read_exact(&mut pixels).await?;
-    decode(width, height, stride, format, &pixels)
+    decode(width, height, stride, format, pixels)
 }
 
 /// The whole desktop, every output included, in logical pixels: KWin's layout
@@ -1003,7 +889,7 @@ async fn read_image(
 /// portal request or prompt, and never consults a Deny saved in the portal, so
 /// the caller checks the operator's switch first. KWin 6.7 and older refuse an
 /// executable without the ScreenShot2 grant; KWin 6.8 has no such check.
-pub fn capture_workspace() -> anyhow::Result<Vec<u8>> {
+pub(super) fn capture_workspace() -> anyhow::Result<RgbaFrame> {
     run(async move {
         let connection = zbus::Connection::session().await?;
         let owner = owner(&connection).await?;
@@ -1011,7 +897,7 @@ pub fn capture_workspace() -> anyhow::Result<Vec<u8>> {
     })
 }
 
-async fn workspace_image(connection: &zbus::Connection, owner: &str) -> anyhow::Result<Vec<u8>> {
+async fn workspace_image(connection: &zbus::Connection, owner: &str) -> anyhow::Result<RgbaFrame> {
     let (result, mut reader) = request_image(
         connection,
         owner,
@@ -1078,46 +964,42 @@ fn decode(
     height: u32,
     stride: u32,
     format: u32,
-    pixels: &[u8],
-) -> anyhow::Result<Vec<u8>> {
+    pixels: Vec<u8>,
+) -> anyhow::Result<RgbaFrame> {
     ensure!(
         pixels.len() == image_size(width, height, stride, format)?,
         "KWin screenshot data length mismatch"
     );
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for row in pixels.chunks_exact(stride as usize) {
-        for pixel in row[..width as usize * 4].chunks_exact(4) {
-            let mut color = if format <= 6 {
-                let argb = u32::from_ne_bytes(pixel.try_into()?);
-                [
-                    (argb >> 16) as u8,
-                    (argb >> 8) as u8,
-                    argb as u8,
-                    (argb >> 24) as u8,
-                ]
-            } else {
-                pixel.try_into()?
-            };
-            if matches!(format, 4 | 16) {
-                color[3] = 255;
+    let mut rgba = super::shm::pack_rows(pixels, width, height, stride, false)?;
+    for pixel in rgba.chunks_exact_mut(4) {
+        if format <= 6 {
+            // Qt stores RGB32/ARGB32 as native-endian 0xAARRGGBB.
+            let [a, r, g, b] = u32::from_ne_bytes(pixel.try_into()?).to_be_bytes();
+            pixel.copy_from_slice(&[r, g, b, a]);
+        }
+        if matches!(format, 4 | 16) {
+            pixel[3] = 255;
+        }
+        if matches!(format, 6 | 18) {
+            let alpha = u32::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = (u32::from(*channel) * 255 + alpha / 2)
+                    .checked_div(alpha)
+                    .map_or(0, |value| value.min(255) as u8);
             }
-            if matches!(format, 6 | 18) {
-                let alpha = u32::from(color[3]);
-                for channel in &mut color[..3] {
-                    *channel = (u32::from(*channel) * 255 + alpha / 2)
-                        .checked_div(alpha)
-                        .map_or(0, |value| value.min(255) as u8);
-                }
-            }
-            rgba.extend_from_slice(&color);
         }
     }
-    cua_driver_core::image_utils::encode_rgba_to_png(&rgba, width, height)
+    Ok(RgbaFrame {
+        width,
+        height,
+        rgba,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn a_minimized_window_cannot_supply_a_current_frame() {
@@ -1138,22 +1020,20 @@ mod tests {
 
     #[test]
     fn a_window_capture_is_delivered_in_the_window_frame() {
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::new(1000, 900)
-            .write_to(&mut encoded, image::ImageFormat::Png)
-            .unwrap();
-        let png = encoded.into_inner();
-        let scaled = to_window_frame(png.clone(), 800, 720).unwrap();
-        assert_eq!(
-            crate::capture::png_dimensions_pub(&scaled).unwrap(),
-            (800, 720)
-        );
-        // Already in the frame: the same bytes, no needless recompression.
-        assert_eq!(to_window_frame(png.clone(), 1000, 900).unwrap(), png);
-        assert_eq!(
-            to_window_frame(png, 0, 0).unwrap_err().to_string(),
-            "KWin window has no size"
-        );
+        let frame = RgbaFrame {
+            width: 1000,
+            height: 900,
+            rgba: vec![127; 1000 * 900 * 4],
+        };
+        let fit = |frame, size| {
+            super::super::geometry::fit_window(frame, size, image::imageops::FilterType::Lanczos3)
+        };
+        let scaled = fit(frame.clone(), (800, 720)).unwrap();
+        assert_eq!((scaled.width, scaled.height), (800, 720));
+        assert_eq!(scaled.rgba.len(), 800 * 720 * 4);
+        assert!(fit(frame.clone(), (0, 0)).is_err());
+        let buffer = frame.rgba.as_ptr();
+        assert_eq!(fit(frame, (1000, 900)).unwrap().rgba.as_ptr(), buffer);
     }
 
     #[test]
@@ -1284,7 +1164,7 @@ mod tests {
     fn atspi_kwin_handle_requires_membership_even_without_a_live_application() {
         use crate::atspi::{require_window_element, WindowElement};
 
-        let xid = ids().lock().unwrap().id_for("atspi-membership").unwrap();
+        let xid = register_window("atspi-membership");
         // No Linux process can have this PID. A fresh walk must fail closed,
         // even on a host where ordinary handles would return NotRequired.
         assert!(require_window_element(u32::MAX, xid, WindowElement::Index(1)).is_err());
@@ -1294,7 +1174,7 @@ mod tests {
     fn raw_input_at_a_kwin_handle_without_the_input_gate_is_refused() {
         // Global input after activating would reach whatever holds focus when it
         // lands, so without the helper's input gate a KWin handle is refused.
-        let window = ids().lock().unwrap().id_for("raw-input-refusal").unwrap();
+        let window = register_window("raw-input-refusal");
         assert!(listed(window));
         assert!(!super::super::kwin_gate::bindable(window, false));
         assert!(super::super::kwin_gate::bindable(window, true));
@@ -1313,11 +1193,7 @@ mod tests {
 
     #[test]
     fn a_handle_maps_back_from_its_kwin_id_with_or_without_braces() {
-        let window = ids()
-            .lock()
-            .unwrap()
-            .id_for("{1b2c3d4e-0000-4000-8000-000000000001}")
-            .unwrap();
+        let window = register_window("{1b2c3d4e-0000-4000-8000-000000000001}");
         assert_eq!(
             super::known_id_for("1b2c3d4e-0000-4000-8000-000000000001"),
             Some(window)
@@ -1377,7 +1253,7 @@ mod tests {
 
     /// `workspace_image` against a fake KWin on a private bus, or None (skip)
     /// when `dbus-daemon` is not installed.
-    fn workspace_from_fake(kind: &'static str) -> Option<(anyhow::Result<Vec<u8>>, Properties)> {
+    fn workspace_from_fake(kind: &'static str) -> Option<(anyhow::Result<RgbaFrame>, Properties)> {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("bus.conf");
         std::fs::write(
@@ -1438,13 +1314,14 @@ mod tests {
 
     #[test]
     fn the_workspace_is_asked_for_in_logical_pixels_without_the_cursor_and_decoded() {
-        let Some((png, asked)) = workspace_from_fake("raw") else {
+        let Some((frame, asked)) = workspace_from_fake("raw") else {
             return;
         };
         let flag = |name: &str| asked.get(name).and_then(|value| bool::try_from(value).ok());
         assert_eq!(flag("native-resolution"), Some(false));
         assert_eq!(flag("include-cursor"), Some(false));
-        let image = image::load_from_memory(&png.unwrap()).unwrap().to_rgba8();
+        let frame = frame.unwrap();
+        let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
         let pixels: Vec<[u8; 4]> = image.pixels().map(|pixel| pixel.0).collect();
         assert_eq!(
@@ -1462,11 +1339,11 @@ mod tests {
 
     #[test]
     fn a_workspace_reply_that_is_not_raw_pixels_is_an_error() {
-        let Some((png, _)) = workspace_from_fake("png") else {
+        let Some((frame, _)) = workspace_from_fake("png") else {
             return;
         };
         assert_eq!(
-            png.unwrap_err().to_string(),
+            frame.unwrap_err().to_string(),
             "KWin screenshot is not raw image data"
         );
     }
@@ -1734,19 +1611,6 @@ mod tests {
     }
 
     #[test]
-    fn window_ids_are_stable_and_do_not_accept_other_namespaces() {
-        let mut ids = WindowIds::default();
-        let first = ids.id_for("first").unwrap();
-        let second = ids.id_for("second").unwrap();
-        assert_eq!(ids.id_for("first").unwrap(), first);
-        assert_ne!(first, second);
-        assert_eq!(ids.uuid_for(first).as_deref(), Some("first"));
-        for id in [0, 0xDFFF_FFFF, 0xF000_0000, u64::MAX] {
-            assert_eq!(ids.uuid_for(id), None);
-        }
-    }
-
-    #[test]
     fn screenshot_decoding_handles_padding_alpha_and_invalid_layouts() {
         for format in [4, 5, 6, 16, 17, 18] {
             let alpha = if matches!(format, 4 | 16) { 255 } else { 85 };
@@ -1766,20 +1630,12 @@ mod tests {
                 color
             };
             let data = [pixel.as_slice(), &[99; 4], pixel.as_slice(), &[99; 4]].concat();
-            let png = decode(1, 2, 8, format, &data).unwrap();
-            let image = image::load_from_memory(&png).unwrap().to_rgba8();
-            assert_eq!(image.dimensions(), (1, 2));
-            assert!(image.pixels().all(|pixel| pixel.0 == expected));
+            let frame = decode(1, 2, 8, format, data).unwrap();
+            assert_eq!((frame.width, frame.height), (1, 2));
+            assert_eq!(frame.rgba, expected.repeat(2));
         }
-        let transparent = decode(1, 1, 4, 6, &[0, 0, 0, 0]).unwrap();
-        assert_eq!(
-            image::load_from_memory(&transparent)
-                .unwrap()
-                .to_rgba8()
-                .get_pixel(0, 0)
-                .0,
-            [0; 4]
-        );
+        let transparent = decode(1, 1, 4, 6, vec![0; 4]).unwrap();
+        assert_eq!(transparent.rgba, [0; 4]);
         for (args, error) in [
             ((0, 1, 4, 6), "KWin screenshot dimensions out of range"),
             ((1, 0, 4, 6), "KWin screenshot dimensions out of range"),
@@ -1799,7 +1655,7 @@ mod tests {
             );
         }
         assert_eq!(
-            decode(1, 1, 4, 6, &[0; 3]).unwrap_err().to_string(),
+            decode(1, 1, 4, 6, vec![0; 3]).unwrap_err().to_string(),
             "KWin screenshot data length mismatch"
         );
     }
@@ -1869,25 +1725,14 @@ mod tests {
 
     #[test]
     fn window_ids_track_native_wayland_and_clear_for_xwayland_or_popups() {
-        let mut ids = WindowIds::default();
-        let id = ids.id_for("surface-kind").unwrap();
-        assert!(!ids.is_native_wayland(id));
-        assert!(!ids.is_native_wayland(0xE000_9999));
-
-        ids.mark_top_level(id, true);
-        assert!(ids.is_native_wayland(id));
-
-        ids.mark_top_level(id, false);
-        assert!(!ids.is_native_wayland(id));
-
-        ids.mark_top_level(id, true);
-        ids.mark_popup(
-            id,
-            PopupRecord {
-                owner: "parent".into(),
-                pid: 42,
-            },
-        );
-        assert!(!ids.is_native_wayland(id));
+        let uuid = "surface-kind";
+        let id = register_window(uuid);
+        assert!(!is_native_wayland(id));
+        for native in [true, false, true] {
+            assert_eq!(ids().assign(uuid, Source::kwin(native)).unwrap(), id);
+            assert_eq!(is_native_wayland(id), native);
+        }
+        assert_eq!(register_popup(uuid, "parent"), id);
+        assert!(!is_native_wayland(id));
     }
 }

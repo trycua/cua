@@ -27,6 +27,24 @@
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output};
+use std::time::{Duration, Instant};
+
+/// Wait for `child` to exit, asking every `poll`, blocking. One that outlasts
+/// `deadline`, answered as `None`, or that cannot be observed is killed and
+/// reaped.
+pub fn wait_or_kill(
+    child: &mut Child,
+    deadline: Instant,
+    poll: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    let exit = crate::pacing::poll_until(left, poll, || child.try_wait().transpose());
+    if !matches!(exit, Some(Ok(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    exit.transpose()
+}
 
 /// Options for an owned child. See the [module docs](self).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -818,11 +836,27 @@ mod tests {
     use super::*;
     use std::io::BufRead as _;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
 
     fn alive(pid: i32) -> bool {
         // SAFETY: signal 0 only checks that `pid` exists.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn a_wait_answers_the_exit_or_kills_and_reaps_at_the_deadline() {
+        let sh = |script: &str| Command::new("/bin/sh").args(["-c", script]).spawn();
+        let poll = Duration::from_millis(5);
+        let soon = || Instant::now() + Duration::from_secs(30);
+        let exit = wait_or_kill(&mut sh("exit 3").unwrap(), soon(), poll).unwrap();
+        assert_eq!(exit.and_then(|exit| exit.code()), Some(3));
+
+        let mut stuck = sh("exec sleep 60").unwrap();
+        let pid = stuck.id() as i32;
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(50);
+        assert_eq!(wait_or_kill(&mut stuck, deadline, poll).unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!alive(pid), "the child was not reaped");
     }
 
     /// Spawn `sh` that starts a background `sleep` and reports its pid, so the

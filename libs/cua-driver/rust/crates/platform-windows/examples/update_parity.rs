@@ -36,10 +36,10 @@ fn main() {
     // Outcome is one of:
     //   - "Already up to date." (current ≥ latest published)
     //   - "New version available:" (current < latest published)
-    //   - "Could not reach GitHub" (network failure)
+    //   - "Could not check for updates" (the lookup failed; the reason follows)
     let outcome_present = stdout.contains("Already up to date")
         || stdout.contains("New version available:")
-        || stdout.contains("Could not reach GitHub");
+        || stdout.contains("Could not check for updates");
     assert!(
         outcome_present,
         "no outcome line found in update output:\n{stdout}"

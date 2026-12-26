@@ -53,12 +53,19 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_timeout_ms": {
+      "default": 5000,
+      "description": "Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code \"px_capture_unavailable\", capture_timed_out: true).",
+      "maximum": 30000,
+      "minimum": 500,
+      "type": "integer"
+     },
      "display_only": {
       "description": "Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions.",
       "type": "boolean"
      },
      "full_output": {
-      "description": "Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false.",
+      "description": "Both trees, all metadata, uncut text and platform walk limits unless overridden. Incompatible with since. Default false.",
       "type": "boolean"
      },
      "include_accessibility_tree": {
@@ -540,7 +547,7 @@
    "read_only": false
   },
   {
-   "description": "Use element_token from the latest AX tree for this window. For custom surfaces use visible window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover controls.\n\nA popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a known choice. Background presses that would raise a web select or covered popup are refused (select_menu_would_raise_window or background_unavailable with popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was sent. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Use element_token from the latest AX tree for this window. For custom surfaces use visible window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover controls. To hover with the real pointer (hover-only controls, tooltips), pass button:\"none\" and delivery_mode:\"foreground\" with the window target: it moves the real pointer to that window point without fronting.\n\nA popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a known choice. Background presses that would raise a web select or covered popup are refused (select_menu_would_raise_window or background_unavailable with popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was sent. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -594,7 +601,7 @@
       "type": "string"
      },
      "delivery_mode": {
-      "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection.",
+      "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. With button:\"none\" and a window target, \"background\" moves only the agent cursor, and \"foreground\" moves the real pointer to that window point without fronting so the app sees a hover (x,y stay window screenshot pixels); use it only when nobody is using this screen or the user agreed. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection.",
       "enum": [
        "background",
        "foreground"
@@ -1600,7 +1607,7 @@
    "read_only": true
   },
   {
-   "description": "Report TCC permission status and Secure Event Input state. Read-only by default. Only a trusted setup route can request Accessibility and Screen Recording.\n\nReturns: `accessibility`, `screen_recording` and optional `input_monitoring` (TCC preflights; Input Monitoring is not used for sending input and is never requested), `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides key presses from event listeners, and the driver still sends keys), `screen_recording_capturable` (a live ScreenCaptureKit probe when `prompt` is true; null on read-only calls), `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured timeout/probe failure when applicable), `direct_capture_verification` (validated source, UTC time, and bundle identity from an explicit grant probe), and `source` (which TCC identity the booleans reflect: the CuaDriver daemon vs the launching terminal/IDE). macOS attributes grants to the responsible process, so a standalone call from a terminal reports the terminal's grants, not the driver's. The prompt-capable ScreenCaptureKit probe never runs when `prompt` is false. Pass `probe_direct_capture:false` with `prompt:true` to register/request only the two required TCC grants before separately explaining Tahoe's direct-capture consent. How to get them granted: `get_guide({topic:\"permissions\"})`.",
+   "description": "Report TCC permission status and Secure Event Input state. Read-only by default. Only a trusted setup route can request Accessibility and Screen Recording.\n\nReturns: `accessibility`, `accessibility_scope` (`all_apps`, `per_app`, or `none`; distinguishes macOS 27.3+ per-app \"Choose Apps\" access from all-applications trust), `screen_recording` and optional `input_monitoring` (TCC preflights; Input Monitoring is not used for sending input and is never requested), `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides key presses from event listeners, and the driver still sends keys), `screen_recording_capturable` (a live ScreenCaptureKit probe when `prompt` is true; null on read-only calls), `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured timeout/probe failure when applicable), `direct_capture_verification` (validated source, UTC time, and bundle identity from an explicit grant probe), and `source` (which TCC identity the booleans reflect: the CuaDriver daemon vs the launching terminal/IDE). macOS attributes grants to the responsible process, so a standalone call from a terminal reports the terminal's grants, not the driver's. The prompt-capable ScreenCaptureKit probe never runs when `prompt` is false. Pass `probe_direct_capture:false` with `prompt:true` to register/request only the two required TCC grants before separately explaining Tahoe's direct-capture consent. How to get them granted: `get_guide({topic:\"permissions\"})`.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1889,7 +1896,7 @@
    "read_only": true
   },
   {
-   "description": "Attach the browser tools to a browser. For a page in the user's running Chrome, Edge, Brave or Dia (macOS), call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup; then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. Explicitly prepare an owned DevTools endpoint for a browser. pid is required for an existing process or existing-profile attachment, and optional only for allow_launch=true with an isolated profile. Existing endpoints are detected without side effects. Acting setup for an isolated profile follows the runtime permission mode and optional capability manifest. It requires allow_launch=true, launches a separate browser, and never copies, modifies, or terminates the requested user profile. Without pid, only a platform-attested system Chrome/Edge installation (or a root-owned package payload on Linux) is eligible; redirects and user-controlled locations fail closed. Existing-profile attachment is explicit and follows the runtime's immutable permission mode: standard requires an explicit --grant existing-profile launch grant or an embedding authorization host, bounded requires a launch-approved exact resource manifest, and unrestricted requires explicit trusted startup risk acceptance. Ordinary MCP transport approval never proves profile authorization. On proven platforms, an authorized request also permits one bounded exact-window setup: open the recognized browser product's fixed remote-debugging page, toggle its uniquely matched per-instance checkbox, prove the PID-owned loopback endpoint, and close the temporary tab. Every visible effect is reported; ambiguity is refused. Where attaching would bring the browser in front of the user's app (macOS Chrome shows its own remote-debugging prompt in front whenever the driver opens a new browser connection; sessions for the same browser share one approved connection, kept for up to 30 minutes idle and 8 hours in total, so later sessions do not prompt again), existing-profile attachment refuses with background_unavailable unless delivery_mode is \"foreground\" (the app that was in front is brought back afterwards) or the browser window is on another Space than the user's, where it attaches in the background while the driver reverts the browser's own brief activations. A driver-owned isolated launch result carries an advisory lifecycle object: the browser process ends with the calling session after idle_expires_in_seconds without session activity, an isolated_named profile persists after the session and an isolated_new profile does not, and explicit end, disconnect, revocation or shutdown end it earlier. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Attach the browser tools to a browser. For a page in the user's running Chromium browser, call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup, then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. The user must have turned remote debugging on in that browser (chrome://inspect/#remote-debugging), and may have to allow the connection there; the driver never changes that setting or answers for them. Attaching to a user's profile also needs the runtime's authorization: --grant existing-profile or an embedding host in standard mode, a matching manifest in bounded mode. To launch a separate browser instead, pass allow_launch:true and profile {\"mode\":\"isolated_new\"}: it uses a fresh driver-owned profile, never the user's, and ends with the session (see lifecycle in the result). With pid, the copy uses that process's executable; without it, an installed Chrome, Edge, Brave or Chromium. An app that already offers a DevTools endpoint is reported as prepared with no side effects. When a window is already ready and uniquely bound (and get_browser_state is permitted), the result also includes target_id, window_id, and tabs so you can call browser_cdp directly without an extra get_browser_state call. Setup and recovery: `get_guide({topic:\"browser\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -1901,7 +1908,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Existing-profile attachment only. background (default) attaches in the background when the browser window is on another Space than the user's, and otherwise refuses with background_unavailable, before any visible effect, where attaching would bring the browser in front of the user's app. foreground accepts that, for a screen nobody else is using or when the user agreed; the app that was in front is brought back afterwards.",
+      "description": "Existing-profile attachment only. background (default) refuses with background_unavailable, before any visible effect, where the browser's own prompt would come in front of the user's app. foreground accepts that, for a screen nobody else is using or when the user agreed.",
       "enum": [
        "background",
        "foreground"

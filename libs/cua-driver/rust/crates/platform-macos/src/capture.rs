@@ -10,7 +10,7 @@
 //! filter, then encodes PNG in memory. No subprocess, temp file, or base64
 //! on the native success path.
 //!
-//! A process-local bounded warm cache (TTL 2s, capacity 32) reuses
+//! A process-local bounded warm cache (TTL 60 s, capacity 32) reuses
 //! `SCContentFilter` + `SCStreamConfiguration` plans across rapid captures of
 //! the same window id so warm hits skip `SCShareableContent::get` and plan
 //! construction. This is not a persistent `SCStream` or frame cache.
@@ -52,19 +52,32 @@
 //! `screencapture` disabled, every display capture, recording snapshots
 //! included, goes through ScreenCaptureKit with nothing excluded, the same
 //! image `screencapture -x` takes.
+//!
+//! Full-display ScreenCaptureKit captures reuse a single-slot process-local
+//! `SCDisplay` and optional excluded overlay `SCWindow` cache (TTL 15 s) keyed
+//! by live main display ID, bounds, pixel dimensions, backing scale, and
+//! excluded overlay window ID so repeated captures skip redundant
+//! `SCShareableContent::get` IPC calls. Before reusing a cached overlay
+//! `SCWindow`, the window's owner PID is verified against the current process.
+//! Any display or overlay change, consent refusal, display-wake failure,
+//! timeout, or capture failure evicts the cached handles (dropped outside the
+//! cache mutex inside an autorelease pool), and a failed cached capture retries
+//! once with a fresh fetch within the remaining capture deadline.
 
 mod frame_status;
 pub(crate) use frame_status::frame_status;
 pub mod live;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use cua_driver_core::capture_warmup::CaptureWarmup;
+use cua_driver_core::image_utils::capped_dimensions;
 pub use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::single_flight::{Refusal, SingleFlight, SingleFlightFlight, Unanswered};
 use objc2::rc::autoreleasepool;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Bounded TTL map keyed by insertion time. Std-only; used for the warm SCK
@@ -193,6 +206,12 @@ where
         }
     }
 
+    /// Remove and return all cached values so callers can release them outside
+    /// any enclosing mutex (and inside an autorelease pool when needed).
+    fn clear(&mut self) -> Vec<V> {
+        self.map.drain().map(|(_, entry)| entry.value).collect()
+    }
+
     fn alloc_seq(&mut self) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -203,6 +222,7 @@ where
 struct SecureCapturePath {
     directory: std::path::PathBuf,
     file: std::path::PathBuf,
+    stderr_file: std::path::PathBuf,
 }
 
 impl SecureCapturePath {
@@ -216,85 +236,267 @@ impl SecureCapturePath {
         ));
         std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
         let file = directory.join(file_name);
-        Ok(Self { directory, file })
+        let stderr_file = directory.join("stderr.txt");
+        Ok(Self {
+            directory,
+            file,
+            stderr_file,
+        })
     }
 }
 
 impl Drop for SecureCapturePath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_file(&self.stderr_file);
         let _ = std::fs::remove_dir(&self.directory);
     }
 }
 
-/// Prefer `native`; on native error or empty bytes, call `fallback`.
-///
-/// On non-empty native success, returns those bytes without invoking
-/// fallback. When both paths fail, the error message preserves both
-/// contexts. Closures are not required to be `Send`/`Sync`.
-fn capture_window_with_backends<N, F>(
-    window_id: u32,
-    native: N,
-    fallback: F,
-) -> anyhow::Result<CapturedImage>
-where
-    N: FnOnce(u32) -> anyhow::Result<CapturedImage>,
-    F: FnOnce(u32) -> anyhow::Result<CapturedImage>,
-{
-    match native(window_id) {
-        Ok(bytes) if !bytes.is_empty() => Ok(bytes),
-        Ok(_) => match fallback(window_id) {
-            Ok(bytes) => Ok(bytes),
-            Err(fallback_err) => Err(anyhow::anyhow!(
-                "window {window_id} capture failed: native produced empty bytes; \
-                 shell fallback: {fallback_err:#}"
-            )),
-        },
-        Err(native_err) => match fallback(window_id) {
-            Ok(bytes) => Ok(bytes),
-            Err(fallback_err) => Err(anyhow::anyhow!(
-                "window {window_id} capture failed: native: {native_err:#}; \
-                 shell fallback: {fallback_err:#}"
-            )),
-        },
+const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_CAPTURED_STDERR_BYTES: u64 = 16 * 1024;
+
+/// Backend attempted while capturing a window screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureBackend {
+    Screencapturekit,
+    Screencapture,
+    Skylight,
+    Consent,
+}
+
+impl CaptureBackend {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Screencapturekit => "native",
+            Self::Screencapture => "shell fallback",
+            Self::Skylight => "SkyLight capture",
+            Self::Consent => "direct-capture consent",
+        }
     }
 }
 
-/// Shell compatibility path: `screencapture -l <id> -x -o <tmp.png>`.
-fn screenshot_window_bytes_shell(window_id: u32) -> anyhow::Result<Vec<u8>> {
-    let capture = SecureCapturePath::new("window.png")?;
-    let tmp_path = capture.file.to_string_lossy().into_owned();
+/// Result of one backend attempt inside a bounded window capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureAttemptOutcome {
+    Ok,
+    Timeout,
+    Error,
+    Empty,
+    Busy,
+    Disabled,
+    SkippedBudget,
+}
 
-    let output = screencapture_command(screencapture_disabled())?
-        .args([
-            "-l",
-            &window_id.to_string(),
-            "-x", // no sound
-            "-o", // no shadow
-            &tmp_path,
-        ])
-        .output()?;
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if stderr.is_empty() {
-            anyhow::bail!(
-                "screencapture failed for window {window_id} with status {}",
-                output.status
-            );
+/// Per-backend timing entry recorded for `get_window_state` observability.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CaptureAttempt {
+    pub backend: CaptureBackend,
+    pub ms: u64,
+    pub outcome: CaptureAttemptOutcome,
+    #[serde(skip_serializing_if = "is_false")]
+    pub retake: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Full outcome of a deadline-bounded window screenshot attempt.
+#[derive(Debug)]
+pub struct WindowCaptureOutcome {
+    pub result: anyhow::Result<CapturedImage>,
+    /// See [`CapturedWindow::native_size`].
+    pub(crate) native_size: Option<(u32, u32)>,
+    pub backend: Option<CaptureBackend>,
+    pub(crate) verified_window: Option<crate::windows::WindowDescription>,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+    pub attempts: Vec<CaptureAttempt>,
+}
+
+/// Captured window image alongside the post-capture `WindowDescription` when
+/// the backend already verified window identity against WindowServer.
+#[derive(Debug)]
+struct CapturedWindow {
+    image: CapturedImage,
+    /// The window's full pixel size when ScreenCaptureKit already scaled
+    /// `image` down from it; `None` when `image` is at native size. Coordinate
+    /// frames are always derived from the native size.
+    native_size: Option<(u32, u32)>,
+    verified_window: Option<crate::windows::WindowDescription>,
+}
+
+impl CapturedWindow {
+    const fn unverified(image: CapturedImage) -> Self {
+        Self {
+            image,
+            native_size: None,
+            verified_window: None,
         }
-        anyhow::bail!(
-            "screencapture failed for window {window_id} with status {}: {stderr}",
-            output.status
-        );
+    }
+}
+
+/// The native pixel size of a captured window (see
+/// [`CapturedWindow::native_size`]).
+pub(crate) fn native_dimensions(
+    image: &CapturedImage,
+    native_size: Option<(u32, u32)>,
+) -> anyhow::Result<(u32, u32)> {
+    native_size.map_or_else(|| image.dimensions(), Ok)
+}
+
+struct BackendAttemptError {
+    outcome: CaptureAttemptOutcome,
+    error: anyhow::Error,
+}
+
+fn elapsed_ms_at(started: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(started)
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    elapsed_ms_at(started, Instant::now())
+}
+
+fn remaining_budget_at(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|remaining| !remaining.is_zero())
+}
+
+pub(crate) fn remaining_budget(deadline: Instant) -> Option<Duration> {
+    remaining_budget_at(deadline, Instant::now())
+}
+
+#[derive(Debug)]
+enum SubprocessError {
+    TimedOut { elapsed: Duration },
+    Io(anyhow::Error),
+}
+
+/// Spawn `command` with stdin/stdout discarded and stderr redirected to
+/// `stderr_path`, wait until it exits or `deadline` passes, and on timeout
+/// kill and reap that exact child handle (`Child::kill` + `Child::wait`).
+fn run_command_with_deadline(
+    command: &mut Command,
+    stderr_path: &std::path::Path,
+    deadline: Instant,
+) -> Result<std::process::ExitStatus, SubprocessError> {
+    use std::process::Stdio;
+
+    let started = Instant::now();
+    if remaining_budget(deadline).is_none() {
+        return Err(SubprocessError::TimedOut {
+            elapsed: Duration::ZERO,
+        });
+    }
+    let stderr = std::fs::File::create(stderr_path)
+        .map_err(|error| SubprocessError::Io(anyhow::Error::from(error)))?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .map_err(|error| SubprocessError::Io(anyhow::Error::from(error)))?;
+
+    cua_driver_core::process::wait_or_kill(&mut child, deadline, SUBPROCESS_POLL_INTERVAL)
+        .map_err(|error| SubprocessError::Io(anyhow::Error::from(error)))?
+        .ok_or_else(|| SubprocessError::TimedOut {
+            elapsed: started.elapsed(),
+        })
+}
+
+fn read_trimmed_stderr(path: &std::path::Path) -> String {
+    use std::io::Read as _;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(MAX_CAPTURED_STDERR_BYTES).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).trim().to_owned()
+}
+
+/// Shell compatibility path: `screencapture -l <id> -x -o <tmp.png>`, bounded
+/// by `deadline`. On expiry the spawned child is killed and reaped via its
+/// handle before returning.
+fn screenshot_window_bytes_shell_within(
+    window_id: u32,
+    deadline: Instant,
+) -> Result<CapturedImage, BackendAttemptError> {
+    if screencapture_disabled() {
+        return Err(BackendAttemptError {
+            outcome: CaptureAttemptOutcome::Disabled,
+            error: screencapture_command(true).expect_err("disabled returns error"),
+        });
+    }
+    let capture = SecureCapturePath::new("window.png").map_err(|error| BackendAttemptError {
+        outcome: CaptureAttemptOutcome::Error,
+        error,
+    })?;
+    let tmp_path = capture.file.to_string_lossy().into_owned();
+    let mut command = screencapture_command(false).map_err(|error| BackendAttemptError {
+        outcome: CaptureAttemptOutcome::Error,
+        error,
+    })?;
+    command.args([
+        "-l",
+        &window_id.to_string(),
+        "-x", // no sound
+        "-o", // no shadow
+        &tmp_path,
+    ]);
+
+    let status = run_command_with_deadline(&mut command, &capture.stderr_file, deadline).map_err(
+        |error| match error {
+            SubprocessError::TimedOut { elapsed } => BackendAttemptError {
+                outcome: CaptureAttemptOutcome::Timeout,
+                error: anyhow::anyhow!(
+                    "screencapture timed out after {} ms for window {window_id}",
+                    elapsed.as_millis()
+                ),
+            },
+            SubprocessError::Io(error) => BackendAttemptError {
+                outcome: CaptureAttemptOutcome::Error,
+                error,
+            },
+        },
+    )?;
+
+    if !status.success() {
+        let stderr = read_trimmed_stderr(&capture.stderr_file);
+        let error = if stderr.is_empty() {
+            anyhow::anyhow!("screencapture failed for window {window_id} with status {status}")
+        } else {
+            anyhow::anyhow!(
+                "screencapture failed for window {window_id} with status {status}: {stderr}"
+            )
+        };
+        return Err(BackendAttemptError {
+            outcome: CaptureAttemptOutcome::Error,
+            error,
+        });
     }
 
-    let bytes = std::fs::read(&capture.file)?;
+    let bytes = std::fs::read(&capture.file).map_err(|error| BackendAttemptError {
+        outcome: CaptureAttemptOutcome::Error,
+        error: anyhow::Error::from(error),
+    })?;
 
     if bytes.is_empty() {
-        anyhow::bail!("screencapture produced empty output for window {window_id}");
+        return Err(BackendAttemptError {
+            outcome: CaptureAttemptOutcome::Empty,
+            error: anyhow::anyhow!("screencapture produced empty output for window {window_id}"),
+        });
     }
-    Ok(bytes)
+    Ok(CapturedImage::Png(bytes))
 }
 
 /// Hard ceiling on capture dimensions to avoid unbounded allocations.
@@ -394,6 +596,10 @@ struct DisplayCandidate {
     display_id: u32,
     frame: screencapturekit::cg::CGRect,
     scale_bits: u32,
+    /// Exact display-mode pixels-per-point ratio, or `None` when
+    /// `CGDisplayCopyDisplayMode` returned no usable mode. Cached alongside
+    /// `scale_bits` so `computed_window_size` never repeats a mode lookup.
+    known_scale: Option<f32>,
     /// True when `CGDisplayMirrorsDisplay` reports this display as a mirror
     /// destination rather than a source.
     is_mirrored: bool,
@@ -408,10 +614,13 @@ struct WindowDisplayBinding {
 
 /// Owned ScreenCaptureKit filter + stream config for one window id and mode.
 struct WindowCapturePlan {
+    verified_snapshot: AtomicBool,
     filter: screencapturekit::prelude::SCContentFilter,
     config: screencapturekit::prelude::SCStreamConfiguration,
     identity: WindowCaptureIdentity,
-    uses_display_crop: bool,
+    /// The window's display-local frame when `filter` is a display filter
+    /// cropped to it.
+    source_rect: Option<screencapturekit::cg::CGRect>,
 }
 
 /// Cheap WindowServer fingerprint used to reject a cached filter after a
@@ -465,21 +674,21 @@ fn current_main_display_id() -> u32 {
 }
 
 fn display_point_pixel_scale(display: &core_graphics::display::CGDisplay) -> f32 {
-    let Some(mode) = display.display_mode() else {
-        return 1.0;
-    };
+    known_display_scale(display).unwrap_or(1.0)
+}
+
+/// The display mode's pixels per point, or `None` when WindowServer does not
+/// report a usable mode.
+fn known_display_scale(display: &core_graphics::display::CGDisplay) -> Option<f32> {
+    let mode = display.display_mode()?;
     let point_width = mode.width();
     let pixel_width = mode.pixel_width();
     if point_width == 0 || pixel_width == 0 {
-        return 1.0;
+        return None;
     }
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     let ratio = (pixel_width as f64 / point_width as f64) as f32;
-    if ratio.is_finite() && ratio > 0.0 {
-        ratio
-    } else {
-        1.0
-    }
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
 fn display_candidate_from_id_and_frame(
@@ -489,21 +698,139 @@ fn display_candidate_from_id_and_frame(
     use core_graphics::display::CGDisplay;
 
     let display = CGDisplay::new(display_id);
+    let known_scale = known_display_scale(&display);
     DisplayCandidate {
         display_id,
         frame,
-        scale_bits: scale_to_bits(display_point_pixel_scale(&display)),
+        scale_bits: scale_to_bits(known_scale.unwrap_or(1.0)),
+        known_scale,
         is_mirrored: display.mirrors_display() != 0,
     }
 }
 
-fn active_display_candidates() -> Vec<DisplayCandidate> {
+/// Safety TTL for cached active-display geometry in case a process does not
+/// spin a `CFRunLoop` to receive `CGDisplayRegisterReconfigurationCallback`.
+const ACTIVE_DISPLAY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct ActiveDisplaySnapshot {
+    fetched_at: Instant,
+    main_display_id: u32,
+    candidates: Vec<DisplayCandidate>,
+}
+
+struct ActiveDisplayCache {
+    /// Incremented on every invalidation so a concurrent fetch that started
+    /// before a display reconfiguration cannot write a stale snapshot back.
+    generation: u64,
+    entry: Option<ActiveDisplaySnapshot>,
+}
+
+impl ActiveDisplayCache {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            entry: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+    }
+}
+
+fn active_display_cache() -> &'static Mutex<ActiveDisplayCache> {
+    static CACHE: Mutex<ActiveDisplayCache> = Mutex::new(ActiveDisplayCache::new());
+    &CACHE
+}
+
+fn lock_active_display_cache(
+    cache: &Mutex<ActiveDisplayCache>,
+) -> std::sync::MutexGuard<'_, ActiveDisplayCache> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn invalidate_active_display_cache() {
+    lock_active_display_cache(active_display_cache()).invalidate();
+    crate::input::skylight::invalidate_space_cache();
+}
+
+unsafe extern "C" fn display_reconfiguration_callback(
+    _display: core_graphics::display::CGDirectDisplayID,
+    _flags: u32,
+    _user_info: *const libc::c_void,
+) {
+    invalidate_active_display_cache();
+}
+
+fn ensure_display_reconfiguration_callback() {
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    let _ = REGISTERED.get_or_init(|| {
+        // SAFETY: `display_reconfiguration_callback` is a stateless `extern "C"`
+        // function that only clears a process-local cache mutex (without making
+        // any CoreGraphics calls) and never dereferences `user_info`.
+        let status = unsafe {
+            core_graphics::display::CGDisplayRegisterReconfigurationCallback(
+                display_reconfiguration_callback,
+                std::ptr::null(),
+            )
+        };
+        if status != 0 {
+            tracing::debug!(
+                status,
+                "CGDisplayRegisterReconfigurationCallback failed; relying on TTL-bounded display cache"
+            );
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn active_display_snapshot_with<N, F>(
+    cache: &Mutex<ActiveDisplayCache>,
+    ttl: Duration,
+    now: N,
+    fetch: F,
+) -> Option<(u32, Vec<DisplayCandidate>)>
+where
+    N: Fn() -> Instant,
+    F: FnOnce() -> Option<(u32, Vec<DisplayCandidate>)>,
+{
+    let generation = {
+        let guard = lock_active_display_cache(cache);
+        let current = now();
+        if let Some(entry) = guard.entry.as_ref() {
+            let age = current
+                .checked_duration_since(entry.fetched_at)
+                .unwrap_or(Duration::ZERO);
+            if age < ttl {
+                return Some((entry.main_display_id, entry.candidates.clone()));
+            }
+        }
+        guard.generation
+    };
+    let snapshot = fetch()?;
+    let fetched_at = now();
+    let mut guard = lock_active_display_cache(cache);
+    if guard.generation == generation {
+        guard.entry = Some(ActiveDisplaySnapshot {
+            fetched_at,
+            main_display_id: snapshot.0,
+            candidates: snapshot.1.clone(),
+        });
+    }
+    Some(snapshot)
+}
+
+fn fetch_active_display_snapshot() -> Option<(u32, Vec<DisplayCandidate>)> {
     use core_graphics::display::CGDisplay;
 
-    let Ok(ids) = CGDisplay::active_displays() else {
-        return Vec::new();
-    };
-    ids.into_iter()
+    let ids = CGDisplay::active_displays().ok()?;
+    let candidates = ids
+        .into_iter()
         .map(|display_id| {
             let bounds = CGDisplay::new(display_id).bounds();
             display_candidate_from_id_and_frame(
@@ -516,120 +843,192 @@ fn active_display_candidates() -> Vec<DisplayCandidate> {
                 ),
             )
         })
-        .collect()
+        .collect();
+    Some((current_main_display_id(), candidates))
+}
+
+fn active_display_snapshot() -> (u32, Vec<DisplayCandidate>) {
+    ensure_display_reconfiguration_callback();
+    active_display_snapshot_with(
+        active_display_cache(),
+        ACTIVE_DISPLAY_CACHE_TTL,
+        Instant::now,
+        fetch_active_display_snapshot,
+    )
+    .unwrap_or_else(|| (current_main_display_id(), Vec::new()))
+}
+
+fn current_window_capture_description_and_identity(
+    window_id: u32,
+    mode: WindowCaptureMode,
+) -> anyhow::Result<(crate::windows::WindowDescription, WindowCaptureIdentity)> {
+    let info = crate::windows::describe_window(window_id)
+        .ok_or_else(|| anyhow::anyhow!("WindowServer no longer lists window id {window_id}"))?;
+    let identity = window_capture_identity(&info, mode);
+    Ok((info, identity))
 }
 
 fn current_window_capture_identity(
     window_id: u32,
     mode: WindowCaptureMode,
 ) -> anyhow::Result<WindowCaptureIdentity> {
-    let info = crate::windows::describe_window(window_id)
-        .ok_or_else(|| anyhow::anyhow!("WindowServer no longer lists window id {window_id}"))?;
+    current_window_capture_description_and_identity(window_id, mode).map(|(_, identity)| identity)
+}
+
+fn resolve_window_capture_identity_with(
+    window_id: u32,
+    preflight: Option<&crate::windows::WindowDescription>,
+    from_description: impl FnOnce(&crate::windows::WindowDescription) -> WindowCaptureIdentity,
+    describe_live: impl FnOnce() -> anyhow::Result<WindowCaptureIdentity>,
+) -> anyhow::Result<WindowCaptureIdentity> {
+    match preflight.filter(|desc| desc.window_id == window_id) {
+        Some(desc) => Ok(from_description(desc)),
+        None => describe_live(),
+    }
+}
+
+fn window_capture_identity(
+    info: &crate::windows::WindowDescription,
+    mode: WindowCaptureMode,
+) -> WindowCaptureIdentity {
     let frame = screencapturekit::cg::CGRect::new(
         info.bounds.x,
         info.bounds.y,
         info.bounds.width,
         info.bounds.height,
     );
-    let candidates = active_display_candidates();
-    let display = window_display_binding(
-        mode,
-        info.is_on_screen,
-        frame,
-        &candidates,
-        current_main_display_id(),
-    );
-    Ok(WindowCaptureIdentity::new(
+    let (main_display_id, candidates) = active_display_snapshot();
+    let display =
+        window_display_binding(mode, info.is_on_screen, frame, &candidates, main_display_id);
+    WindowCaptureIdentity::new(
         mode,
         info.pid,
         info.layer,
         info.is_on_screen,
         frame,
         display,
-    ))
+    )
 }
 
-const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(2);
+/// Pixels per point of the display a window is on.
+pub(crate) fn window_display_scale(info: &crate::windows::WindowDescription) -> f64 {
+    let identity = window_capture_identity(info, WindowCaptureMode::Snapshot);
+    f64::from(f32::from_bits(identity.point_pixel_scale))
+}
+
+/// A capture plan can supply dimensions for a foreground pointer action
+/// only while the entire live identity still matches. No screen read, AX
+/// query or second window lookup on a warm hit.
+pub(crate) fn cached_window_dimensions(
+    info: &crate::windows::WindowDescription,
+) -> Option<(u32, u32)> {
+    let mode = WindowCaptureMode::Snapshot;
+    let plan = lock_window_plan_cache().get_cloned_at(&(info.window_id, mode), Instant::now())?;
+    (plan.identity == window_capture_identity(info, mode))
+        .then(|| (plan.config.width(), plan.config.height()))
+}
+
+const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(60);
 const WINDOW_PLAN_CACHE_CAPACITY: usize = 32;
-/// Keep native capture below the public observation deadline after the AX
-/// walk's own 20-second bound. The shell fallback retains its prior behavior.
-const WINDOW_CAPTURE_NATIVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default unified wall-clock deadline covering the entire window screenshot
+/// attempt across all backends (ScreenCaptureKit, `screencapture`, SkyLight).
+pub const DEFAULT_WINDOW_CAPTURE_TIMEOUT: Duration =
+    Duration::from_millis(cua_driver_core::tool_schema::CAPTURE_TIMEOUT_MS_DEFAULT);
 
-/// Permit at most one ScreenCaptureKit worker. If an Apple completion callback
-/// never fires, the timed-out worker keeps this permit, and every later request
-/// goes straight to the compatibility fallback instead of leaking more
-/// blocked threads. The refusal says whether the holder is a live capture or a
-/// worker its caller already gave up on.
-struct NativeCaptureGate {
-    tickets: AtomicU64,
-    state: Mutex<NativeCaptureState>,
+/// Permits at most one ScreenCaptureKit window worker. If an Apple completion
+/// callback never fires, the timed-out worker keeps the gate, and every later
+/// request goes straight to the compatibility fallback instead of leaking more
+/// blocked threads.
+static WINDOW_CAPTURE_GATE: LazyLock<Arc<SingleFlight>> = LazyLock::new(open_gate);
+
+/// Dedicated single-slot worker for `SLSHWCaptureWindowList`, keeping a blocked
+/// WindowServer capture from leaking extra threads or blocking ScreenCaptureKit.
+static SKYLIGHT_CAPTURE_GATE: LazyLock<Arc<SingleFlight>> = LazyLock::new(open_gate);
+
+/// A gate that reopens as soon as a timed-out worker returns.
+fn open_gate() -> Arc<SingleFlight> {
+    Arc::new(SingleFlight::new(Duration::ZERO))
 }
 
-/// `ticket` identifies one permit, so a caller that times out after its worker
-/// released the gate cannot mark a newer caller's permit as stalled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NativeCaptureState {
-    Idle,
-    InFlight { ticket: u64 },
-    Stalled { ticket: u64, since: Instant },
+#[derive(Debug)]
+enum NativeWorkerError {
+    Stalled(String),
+    Busy(String),
+    TimedOut(String),
+    Failed(anyhow::Error),
 }
 
-impl NativeCaptureGate {
-    const fn new() -> Self {
-        Self {
-            tickets: AtomicU64::new(0),
-            state: Mutex::new(NativeCaptureState::Idle),
+impl NativeWorkerError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Stalled(msg) | Self::Busy(msg) | Self::TimedOut(msg) => anyhow::anyhow!(msg),
+            Self::Failed(error) => error,
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, NativeCaptureState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// On refusal, returns the state that holds the gate.
-    fn try_acquire(&'static self) -> Result<NativeCapturePermit, NativeCaptureState> {
-        let mut state = self.lock();
-        match *state {
-            NativeCaptureState::Idle => {
-                let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
-                *state = NativeCaptureState::InFlight { ticket };
-                Ok(NativeCapturePermit { gate: self, ticket })
-            }
-            held => Err(held),
-        }
-    }
-
-    fn mark_stalled(&self, ticket: u64) {
-        let mut state = self.lock();
-        if *state == (NativeCaptureState::InFlight { ticket }) {
-            *state = NativeCaptureState::Stalled {
-                ticket,
-                since: Instant::now(),
-            };
+    fn outcome(&self) -> CaptureAttemptOutcome {
+        match self {
+            Self::Stalled(_) | Self::Busy(_) => CaptureAttemptOutcome::Busy,
+            Self::TimedOut(_) => CaptureAttemptOutcome::Timeout,
+            Self::Failed(_) => CaptureAttemptOutcome::Error,
         }
     }
 }
 
-struct NativeCapturePermit {
-    gate: &'static NativeCaptureGate,
-    ticket: u64,
-}
-
-impl Drop for NativeCapturePermit {
-    fn drop(&mut self) {
-        *self.gate.lock() = NativeCaptureState::Idle;
+fn map_unanswered_worker(backend_label: &str, error: Unanswered) -> NativeWorkerError {
+    match error {
+        Unanswered::Refused(Refusal::Busy {
+            stalled: Some(since),
+            ..
+        }) => NativeWorkerError::Stalled(format!(
+            "a timed-out {backend_label} worker is still blocked after {} ms",
+            since.elapsed().as_millis()
+        )),
+        Unanswered::Refused(_) => {
+            NativeWorkerError::Busy(format!("{backend_label} capture already in flight"))
+        }
+        Unanswered::NotStarted(error) => NativeWorkerError::Failed(anyhow::anyhow!(
+            "failed to start {backend_label} worker: {error}"
+        )),
+        Unanswered::TimedOut => {
+            NativeWorkerError::TimedOut(format!("{backend_label} capture timed out"))
+        }
+        Unanswered::Lost => NativeWorkerError::Failed(anyhow::anyhow!(
+            "{backend_label} worker ended without a result"
+        )),
     }
 }
 
-fn native_capture_gate() -> &'static NativeCaptureGate {
-    static GATE: NativeCaptureGate = NativeCaptureGate::new();
-    &GATE
+fn run_bounded_worker<T, F>(
+    gate: &Arc<SingleFlight>,
+    thread_name: &str,
+    backend_label: &str,
+    timeout: Duration,
+    work: F,
+) -> Result<T, NativeWorkerError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    let timed_out = || {
+        NativeWorkerError::TimedOut(format!(
+            "{backend_label} capture timed out after {} ms",
+            timeout.as_millis()
+        ))
+    };
+    if timeout.is_zero() {
+        return Err(timed_out());
+    }
+    match gate.run(thread_name, timeout, |_| autoreleasepool(|_| work())) {
+        Ok(result) => result.map_err(NativeWorkerError::Failed),
+        Err(Unanswered::TimedOut) => Err(timed_out()),
+        Err(other) => Err(map_unanswered_worker(backend_label, other)),
+    }
 }
 
+#[cfg(test)]
 fn run_native_capture_worker<T, F>(
-    gate: &'static NativeCaptureGate,
+    gate: &Arc<SingleFlight>,
     timeout: Duration,
     work: F,
 ) -> anyhow::Result<T>
@@ -637,37 +1036,14 @@ where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    let permit = gate.try_acquire().map_err(|held| match held {
-        NativeCaptureState::Stalled { since, .. } => anyhow::anyhow!(
-            "a timed-out ScreenCaptureKit worker is still blocked after {} ms",
-            since.elapsed().as_millis()
-        ),
-        _ => anyhow::anyhow!("ScreenCaptureKit capture already in flight"),
-    })?;
-    let ticket = permit.ticket;
-    let (sender, receiver) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("cua-sck-window-capture".into())
-        .spawn(move || {
-            let result = autoreleasepool(|_| work());
-            drop(permit);
-            let _ = sender.send(result);
-        })
-        .map_err(|error| anyhow::anyhow!("failed to start ScreenCaptureKit worker: {error}"))?;
-
-    match receiver.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            gate.mark_stalled(ticket);
-            anyhow::bail!(
-                "ScreenCaptureKit capture timed out after {} ms",
-                timeout.as_millis()
-            )
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            anyhow::bail!("ScreenCaptureKit worker ended without a result")
-        }
-    }
+    run_bounded_worker(
+        gate,
+        "cua-sck-window-capture",
+        "ScreenCaptureKit",
+        timeout,
+        work,
+    )
+    .map_err(NativeWorkerError::into_anyhow)
 }
 
 type WindowPlanCacheKey = (u32, WindowCaptureMode);
@@ -689,6 +1065,115 @@ fn lock_window_plan_cache() -> std::sync::MutexGuard<'static, WindowPlanCache> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn clear_timed_cache<K, V, R>(cache: &Mutex<TimedCache<K, V>>, release: R)
+where
+    K: Eq + Hash + Clone,
+    R: FnOnce(Vec<V>),
+{
+    let evicted = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear()
+    };
+    if !evicted.is_empty() {
+        release(evicted);
+    }
+}
+
+fn invalidate_window_plan_cache() {
+    clear_timed_cache(window_plan_cache(), |evicted| {
+        autoreleasepool(|_| drop(evicted));
+    });
+}
+
+fn invalidate_capture_caches() {
+    invalidate_main_display_cache();
+    invalidate_window_plan_cache();
+    invalidate_active_display_cache();
+}
+
+fn check_capture_consent_with<F, I>(blocked_reason: F, invalidate: I) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Option<String>,
+    I: FnOnce(),
+{
+    match blocked_reason() {
+        Some(reason) => {
+            invalidate();
+            Err(anyhow::anyhow!(reason))
+        }
+        None => Ok(()),
+    }
+}
+
+fn wake_for_capture_with<W, E, I>(wake: W, invalidate: I) -> anyhow::Result<()>
+where
+    W: FnOnce() -> Result<(), E>,
+    E: Into<anyhow::Error>,
+    I: FnOnce(),
+{
+    if let Err(error) = wake() {
+        invalidate();
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn finish_bounded_worker_with<T, I>(
+    result: Result<T, NativeWorkerError>,
+    invalidate: I,
+) -> Result<T, NativeWorkerError>
+where
+    I: FnOnce(),
+{
+    if matches!(result, Err(NativeWorkerError::TimedOut(_))) {
+        invalidate();
+    }
+    result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShareableContentQuery {
+    /// Visible normal-or-higher layer window: skip off-screen and desktop windows.
+    VisibleNonDesktop,
+    /// Off-screen or desktop-layer window, or fallback after a filtered miss.
+    All,
+}
+
+impl ShareableContentQuery {
+    const fn for_identity(identity: WindowCaptureIdentity) -> Self {
+        if identity.is_on_screen && identity.layer >= 0 {
+            Self::VisibleNonDesktop
+        } else {
+            Self::All
+        }
+    }
+}
+
+fn fetch_shareable_window_with<C, W, E, F, Find>(
+    identity: WindowCaptureIdentity,
+    has_remaining_budget: impl FnOnce() -> bool,
+    mut fetch: F,
+    find: Find,
+) -> Result<(C, Option<W>), E>
+where
+    F: FnMut(ShareableContentQuery) -> Result<C, E>,
+    Find: Fn(&C) -> Option<W>,
+{
+    let initial = ShareableContentQuery::for_identity(identity);
+    let content = fetch(initial)?;
+    if let Some(window) = find(&content) {
+        return Ok((content, Some(window)));
+    }
+    if initial == ShareableContentQuery::VisibleNonDesktop && has_remaining_budget() {
+        let fallback = fetch(ShareableContentQuery::All)?;
+        let window = find(&fallback);
+        return Ok((fallback, window));
+    }
+    Ok((content, None))
+}
+
 /// Look up shareable content and build a filter + pixel config for
 /// `expected_identity.mode`. Runs outside the cache lock.
 fn build_window_capture_plan(
@@ -699,6 +1184,20 @@ fn build_window_capture_plan(
         window_id,
         expected_identity,
         expected_identity.mode.allows_display_crop(),
+        None,
+    )
+}
+
+fn build_window_capture_plan_within(
+    window_id: u32,
+    expected_identity: WindowCaptureIdentity,
+    deadline: Instant,
+) -> anyhow::Result<std::sync::Arc<WindowCapturePlan>> {
+    build_window_capture_plan_inner(
+        window_id,
+        expected_identity,
+        expected_identity.mode.allows_display_crop(),
+        Some(deadline),
     )
 }
 
@@ -706,22 +1205,35 @@ fn build_window_capture_plan_inner(
     window_id: u32,
     expected_identity: WindowCaptureIdentity,
     allow_display_crop: bool,
+    deadline: Option<Instant>,
 ) -> anyhow::Result<std::sync::Arc<WindowCapturePlan>> {
     use screencapturekit::prelude::{SCContentFilter, SCShareableContent};
 
-    let content = SCShareableContent::get()
-        .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
+    let (content, window) = fetch_shareable_window_with(
+        expected_identity,
+        || deadline.is_none_or(|limit| remaining_budget(limit).is_some()),
+        |query| match query {
+            ShareableContentQuery::VisibleNonDesktop => SCShareableContent::create()
+                .with_exclude_desktop_windows(true)
+                .with_on_screen_windows_only(true)
+                .get(),
+            ShareableContentQuery::All => SCShareableContent::get(),
+        },
+        |content| {
+            content
+                .windows()
+                .into_iter()
+                .find(|w| w.window_id() == window_id)
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
 
-    let window = content
-        .windows()
-        .into_iter()
-        .find(|w| w.window_id() == window_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "ScreenCaptureKit: window id {window_id} not found in shareable content \
-                 (closed, not capturable, or no longer listed)"
-            )
-        })?;
+    let window = window.ok_or_else(|| {
+        anyhow::anyhow!(
+            "ScreenCaptureKit: window id {window_id} not found in shareable content \
+             (closed, not capturable, or no longer listed)"
+        )
+    })?;
 
     let frame = window.frame();
     let is_on_screen = window.is_on_screen();
@@ -732,11 +1244,29 @@ fn build_window_capture_plan_inner(
             anyhow::anyhow!("ScreenCaptureKit: window id {window_id} has no owning application")
         })?;
     let displays = content.displays();
+    let (cached_main_display_id, cached_displays) = active_display_snapshot();
+    let mut stale_display_cache = false;
     let candidates: Vec<DisplayCandidate> = displays
         .iter()
-        .map(|display| display_candidate_from_id_and_frame(display.display_id(), display.frame()))
+        .map(|display| {
+            let id = display.display_id();
+            let display_frame = display.frame();
+            let frame_bits = RectBits::from_cg_rect(display_frame);
+            if let Some(cached) = cached_displays.iter().find(|c| c.display_id == id) {
+                if RectBits::from_cg_rect(cached.frame) == frame_bits {
+                    return *cached;
+                }
+                stale_display_cache = true;
+            }
+            display_candidate_from_id_and_frame(id, display_frame)
+        })
         .collect();
-    let main_display_id = current_main_display_id();
+    let main_display_id = if stale_display_cache {
+        invalidate_active_display_cache();
+        current_main_display_id()
+    } else {
+        cached_main_display_id
+    };
     let display_binding = window_display_binding(
         expected_identity.mode,
         is_on_screen,
@@ -814,10 +1344,11 @@ fn build_window_capture_plan_inner(
     let config = window_capture_config_for_rect(out_w, out_h, source_rect);
 
     Ok(std::sync::Arc::new(WindowCapturePlan {
+        verified_snapshot: AtomicBool::new(false),
         filter,
         config,
         identity: expected_identity,
-        uses_display_crop: source_rect.is_some(),
+        source_rect,
     }))
 }
 
@@ -995,29 +1526,57 @@ fn window_capture_config_for_rect(
     }
 }
 
-/// Single-frame capture from an existing plan, kept as raw RGBA pixels.
+/// Configuration that has ScreenCaptureKit scale a window down to `max_dim`
+/// (`0`: no cap) on the GPU, or `None` to capture at native size.
+///
+/// The output size is the one [`CapturedImage::encode`] would resize to, and
+/// the exact source rect is stretched over all of it. So a pixel maps back to
+/// the window exactly as after that resize, with no letterbox from the rounded
+/// aspect ratio. A `desktopIndependentWindow:` filter names no source rect:
+/// ScreenCaptureKit picks the area it scales, which can include more than the
+/// window, so those frames stay native.
+fn downscaled_window_config(
+    native_size: (u32, u32),
+    source_rect: Option<screencapturekit::cg::CGRect>,
+    max_dim: u32,
+) -> Option<screencapturekit::prelude::SCStreamConfiguration> {
+    let source_rect = source_rect?;
+    let size = capped_dimensions(native_size.0, native_size.1, max_dim);
+    (size != native_size).then(|| {
+        window_capture_config_for_rect(size.0, size.1, Some(source_rect))
+            .with_preserves_aspect_ratio(false)
+    })
+}
+
+/// Single-frame capture from an existing plan, kept as raw RGBA pixels and
+/// scaled down to `max_dim` (`0`: native size) where the plan allows it.
 ///
 /// https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager
 fn capture_window_from_plan(
     window_id: u32,
     plan: &WindowCapturePlan,
-) -> anyhow::Result<CapturedImage> {
+    max_dim: u32,
+) -> anyhow::Result<CapturedWindow> {
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
-    let image = SCScreenshotManager::capture_image(&plan.filter, &plan.config).map_err(|e| {
+    // The plan stays valid for every size: only the output configuration
+    // depends on `max_dim`, and it is built per capture.
+    let native_size = (plan.config.width(), plan.config.height());
+    let downscaled = downscaled_window_config(native_size, plan.source_rect, max_dim);
+    let config = downscaled.as_ref().unwrap_or(&plan.config);
+    let image = SCScreenshotManager::capture_image(&plan.filter, config).map_err(|e| {
         anyhow::anyhow!("SCScreenshotManager::capture_image failed for window {window_id}: {e}")
     })?;
 
-    cgimage_to_rgba(&image, &format!("window {window_id}")).map(CapturedImage::Rgba)
-}
-
-/// Encode a ScreenCaptureKit `CGImage` as PNG after checking its geometry.
-fn cgimage_to_png(
-    image: &screencapturekit::screenshot_manager::CGImage,
-    label: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let frame = cgimage_to_rgba(image, label)?;
-    cua_driver_core::image_utils::encode_rgba_to_png(&frame.rgba, frame.width, frame.height)
+    let frame = cgimage_to_rgba(&image, &format!("window {window_id}"))?;
+    // Vouch for the native size only when the frame came back as requested.
+    // Any other size is checked against the window bounds like a native frame.
+    let as_requested = (frame.width, frame.height) == (config.width(), config.height());
+    Ok(CapturedWindow {
+        image: CapturedImage::Rgba(frame),
+        native_size: (downscaled.is_some() && as_requested).then_some(native_size),
+        verified_window: None,
+    })
 }
 
 /// Read a ScreenCaptureKit `CGImage`'s RGBA pixels after checking its geometry.
@@ -1122,8 +1681,14 @@ fn cgimage_premultiplied_rgba(
 }
 
 enum CaptureIdentityValidation {
-    Matched(CapturedImage),
+    Matched(CapturedWindow),
     Changed(WindowCaptureIdentity),
+}
+
+impl CaptureIdentityValidation {
+    fn has_verified_pixels(&self) -> bool {
+        matches!(self, Self::Matched(window) if !window.image.is_empty() && !is_fully_transparent_image(&window.image))
+    }
 }
 
 /// Do not release bytes until WindowServer confirms that the window still has
@@ -1135,13 +1700,19 @@ fn capture_then_validate_identity<C, I>(
     current_identity: I,
 ) -> anyhow::Result<CaptureIdentityValidation>
 where
-    C: FnOnce() -> anyhow::Result<CapturedImage>,
-    I: FnOnce() -> anyhow::Result<WindowCaptureIdentity>,
+    C: FnOnce() -> anyhow::Result<CapturedWindow>,
+    I: FnOnce() -> anyhow::Result<(
+        Option<crate::windows::WindowDescription>,
+        WindowCaptureIdentity,
+    )>,
 {
-    let bytes = capture()?;
-    let actual_identity = current_identity()?;
+    let captured = capture()?;
+    let (verified_window, actual_identity) = current_identity()?;
     if actual_identity == expected_identity {
-        Ok(CaptureIdentityValidation::Matched(bytes))
+        Ok(CaptureIdentityValidation::Matched(CapturedWindow {
+            verified_window,
+            ..captured
+        }))
     } else {
         Ok(CaptureIdentityValidation::Changed(actual_identity))
     }
@@ -1171,8 +1742,8 @@ where
     F: FnOnce() -> anyhow::Result<CaptureIdentityValidation>,
 {
     match outcome {
-        CaptureIdentityValidation::Matched(ref image)
-            if uses_display_crop && is_fully_transparent_image(image) =>
+        CaptureIdentityValidation::Matched(ref window)
+            if uses_display_crop && is_fully_transparent_image(&window.image) =>
         {
             fallback()
         }
@@ -1183,42 +1754,64 @@ where
 fn capture_window_from_plan_validated(
     window_id: u32,
     plan: &WindowCapturePlan,
+    max_dim: u32,
 ) -> anyhow::Result<CaptureIdentityValidation> {
-    capture_then_validate_identity(
+    let result = capture_then_validate_identity(
         plan.identity,
-        || capture_window_from_plan(window_id, plan),
-        || current_window_capture_identity(window_id, plan.identity.mode),
-    )
+        || capture_window_from_plan(window_id, plan, max_dim),
+        || {
+            current_window_capture_description_and_identity(window_id, plan.identity.mode)
+                .map(|(info, identity)| (Some(info), identity))
+        },
+    )?;
+    plan.verified_snapshot
+        .store(result.has_verified_pixels(), Ordering::Relaxed);
+    Ok(result)
 }
 
 fn capture_snapshot_from_plan_validated(
     window_id: u32,
     plan: &std::sync::Arc<WindowCapturePlan>,
+    max_dim: u32,
+    deadline: Instant,
 ) -> anyhow::Result<CaptureIdentityValidation> {
-    let outcome = capture_window_from_plan_validated(window_id, plan)?;
-    capture_with_transparent_fallback(plan.uses_display_crop, outcome, || {
+    let outcome = capture_window_from_plan_validated(window_id, plan, max_dim)?;
+    capture_with_transparent_fallback(plan.source_rect.is_some(), outcome, || {
+        if remaining_budget(deadline).is_none() {
+            anyhow::bail!(
+                "display-cropped capture of window {window_id} was fully transparent; \
+                 capture deadline expired before desktop-independent fallback"
+            );
+        }
         tracing::debug!(
             window_id,
             "display-cropped window capture returned a fully transparent frame; \
              falling back to desktopIndependentWindow filter"
         );
         evict_window_capture_plan(window_id, WindowCaptureMode::Snapshot, plan);
-        let fallback_plan = build_window_capture_plan_inner(window_id, plan.identity, false)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "display-cropped capture of window {window_id} was fully transparent; \
+        let fallback_plan =
+            build_window_capture_plan_inner(window_id, plan.identity, false, Some(deadline))
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "display-cropped capture of window {window_id} was fully transparent; \
                      desktop-independent fallback plan failed: {error:#}"
-                )
-            })?;
-        let fallback_outcome = capture_window_from_plan_validated(window_id, &fallback_plan)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "display-cropped capture of window {window_id} was fully transparent; \
-                     desktop-independent fallback capture failed: {error:#}"
-                )
-            })?;
-        if let CaptureIdentityValidation::Matched(ref image) = fallback_outcome {
-            if !is_fully_transparent_image(image) {
+                    )
+                })?;
+        if remaining_budget(deadline).is_none() {
+            anyhow::bail!(
+                "display-cropped capture of window {window_id} was fully transparent; \
+                 capture deadline expired before desktop-independent capture"
+            );
+        }
+        let fallback = capture_window_from_plan_validated(window_id, &fallback_plan, max_dim);
+        let fallback_outcome = fallback.map_err(|error| {
+            anyhow::anyhow!(
+                "display-cropped capture of window {window_id} was fully transparent; \
+                 desktop-independent fallback capture failed: {error:#}"
+            )
+        })?;
+        if let CaptureIdentityValidation::Matched(ref window) = fallback_outcome {
+            if !is_fully_transparent_image(&window.image) {
                 let mut cache = lock_window_plan_cache();
                 cache.insert_at(
                     (window_id, WindowCaptureMode::Snapshot),
@@ -1249,10 +1842,18 @@ fn retry_after_identity_change(
     window_id: u32,
     stale_plan: &std::sync::Arc<WindowCapturePlan>,
     actual_identity: WindowCaptureIdentity,
-) -> anyhow::Result<CapturedImage> {
+    max_dim: u32,
+    deadline: Instant,
+) -> anyhow::Result<CapturedWindow> {
+    if remaining_budget(deadline).is_none() {
+        evict_window_capture_plan(window_id, stale_plan.identity.mode, stale_plan);
+        anyhow::bail!(
+            "ScreenCaptureKit: window id {window_id} changed identity and capture deadline expired before retry"
+        );
+    }
     let mode = actual_identity.mode;
     evict_window_capture_plan(window_id, stale_plan.identity.mode, stale_plan);
-    let rebuilt = build_window_capture_plan(window_id, actual_identity)?;
+    let rebuilt = build_window_capture_plan_within(window_id, actual_identity, deadline)?;
     {
         let mut cache = lock_window_plan_cache();
         cache.insert_at(
@@ -1262,8 +1863,8 @@ fn retry_after_identity_change(
         );
     }
 
-    match capture_snapshot_from_plan_validated(window_id, &rebuilt) {
-        Ok(CaptureIdentityValidation::Matched(bytes)) => Ok(bytes),
+    match capture_snapshot_from_plan_validated(window_id, &rebuilt, max_dim, deadline) {
+        Ok(CaptureIdentityValidation::Matched(window)) => Ok(window),
         Ok(CaptureIdentityValidation::Changed(_)) => {
             evict_window_capture_plan(window_id, mode, &rebuilt);
             anyhow::bail!(
@@ -1283,10 +1884,20 @@ fn retry_after_identity_change(
 /// display, `desktopIndependentWindow:` otherwise or when a display-cropped
 /// frame comes back fully transparent) — see module docs for Apple + crate
 /// source URLs. No subprocess/temp/base64. Warm hits reuse a bounded
-/// two-second filter/config plan cache.
-fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedImage> {
+/// 60-second filter/config plan cache.
+fn screenshot_window_bytes_sck_inner(
+    window_id: u32,
+    preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
+    deadline: Instant,
+) -> anyhow::Result<CapturedWindow> {
     let mode = WindowCaptureMode::Snapshot;
-    let identity = current_window_capture_identity(window_id, mode)?;
+    let identity = resolve_window_capture_identity_with(
+        window_id,
+        preflight.as_ref(),
+        |desc| window_capture_identity(desc, mode),
+        || current_window_capture_identity(window_id, mode),
+    )?;
     let cached = {
         let mut cache = lock_window_plan_cache();
         cache.get_cloned_at(&(window_id, mode), Instant::now())
@@ -1296,24 +1907,37 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedI
         if plan.identity != identity {
             evict_window_capture_plan(window_id, mode, &plan);
         } else {
-            match capture_snapshot_from_plan_validated(window_id, &plan) {
-                Ok(CaptureIdentityValidation::Matched(bytes)) => return Ok(bytes),
+            match capture_snapshot_from_plan_validated(window_id, &plan, max_dim, deadline) {
+                Ok(CaptureIdentityValidation::Matched(window)) => return Ok(window),
                 Ok(CaptureIdentityValidation::Changed(actual_identity)) => {
-                    return retry_after_identity_change(window_id, &plan, actual_identity);
+                    return retry_after_identity_change(
+                        window_id,
+                        &plan,
+                        actual_identity,
+                        max_dim,
+                        deadline,
+                    );
                 }
                 Err(first_err) => {
                     // Drop only this Arc if it is still the cached value.
                     evict_window_capture_plan(window_id, mode, &plan);
+                    if remaining_budget(deadline).is_none() {
+                        return Err(anyhow::anyhow!(
+                            "ScreenCaptureKit window {window_id}: cached plan capture failed: \
+                             {first_err:#}; capture deadline expired before rebuild"
+                        ));
+                    }
 
-                    let rebuilt = match build_window_capture_plan(window_id, identity) {
-                        Ok(plan) => plan,
-                        Err(build_err) => {
-                            return Err(anyhow::anyhow!(
+                    let rebuilt =
+                        match build_window_capture_plan_within(window_id, identity, deadline) {
+                            Ok(plan) => plan,
+                            Err(build_err) => {
+                                return Err(anyhow::anyhow!(
                                 "ScreenCaptureKit window {window_id}: cached plan capture failed: \
                              {first_err:#}; rebuild failed: {build_err:#}"
                             ));
-                        }
-                    };
+                            }
+                        };
 
                     {
                         let mut cache = lock_window_plan_cache();
@@ -1324,8 +1948,10 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedI
                         );
                     }
 
-                    match capture_snapshot_from_plan_validated(window_id, &rebuilt) {
-                        Ok(CaptureIdentityValidation::Matched(bytes)) => return Ok(bytes),
+                    match capture_snapshot_from_plan_validated(
+                        window_id, &rebuilt, max_dim, deadline,
+                    ) {
+                        Ok(CaptureIdentityValidation::Matched(window)) => return Ok(window),
                         Ok(CaptureIdentityValidation::Changed(_)) => {
                             evict_window_capture_plan(window_id, mode, &rebuilt);
                             return Err(anyhow::anyhow!(
@@ -1346,10 +1972,14 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedI
         }
     }
 
+    if remaining_budget(deadline).is_none() {
+        anyhow::bail!("ScreenCaptureKit window {window_id}: capture deadline expired");
+    }
+
     // Cache miss: build outside the lock, then insert, then capture.
     // Failed builds are never inserted. Capture failure returns as-is (no
     // pointless second rebuild) so the shell fallback can run.
-    let plan = build_window_capture_plan(window_id, identity)?;
+    let plan = build_window_capture_plan_within(window_id, identity, deadline)?;
     {
         let mut cache = lock_window_plan_cache();
         cache.insert_at(
@@ -1358,10 +1988,10 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedI
             Instant::now(),
         );
     }
-    match capture_snapshot_from_plan_validated(window_id, &plan) {
-        Ok(CaptureIdentityValidation::Matched(bytes)) => Ok(bytes),
+    match capture_snapshot_from_plan_validated(window_id, &plan, max_dim, deadline) {
+        Ok(CaptureIdentityValidation::Matched(window)) => Ok(window),
         Ok(CaptureIdentityValidation::Changed(actual_identity)) => {
-            retry_after_identity_change(window_id, &plan, actual_identity)
+            retry_after_identity_change(window_id, &plan, actual_identity, max_dim, deadline)
         }
         Err(error) => {
             evict_window_capture_plan(window_id, mode, &plan);
@@ -1370,92 +2000,1346 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedI
     }
 }
 
+fn map_sck_worker_error(window_id: u32, error: NativeWorkerError) -> BackendAttemptError {
+    let outcome = error.outcome();
+    let detail = error.into_anyhow();
+    BackendAttemptError {
+        outcome,
+        error: anyhow::anyhow!(
+            "ScreenCaptureKit capture failed for window {window_id}: {detail:#}; \
+             using shell fallback"
+        ),
+    }
+}
+
+fn map_skylight_worker_error(error: NativeWorkerError) -> BackendAttemptError {
+    BackendAttemptError {
+        outcome: error.outcome(),
+        error: error.into_anyhow(),
+    }
+}
+
 /// Bound the dependency's synchronous callback wrappers without permitting an
 /// unbounded number of detached workers. Ownership of the gate permit and all
 /// ScreenCaptureKit/CF objects stays on the worker until it really returns.
-fn screenshot_window_bytes_sck(window_id: u32) -> anyhow::Result<CapturedImage> {
-    run_native_capture_worker(
-        native_capture_gate(),
-        WINDOW_CAPTURE_NATIVE_TIMEOUT,
-        move || screenshot_window_bytes_sck_inner(window_id),
+///
+/// Transient timeouts intentionally preserve `WINDOW_PLAN_CACHE`: every lookup
+/// validates exact bit-level `WindowCaptureIdentity` and per-window capture
+/// errors evict only that window's entry, so keeping the plan avoids repeating
+/// `SCShareableContent` enumeration on the next retry.
+fn screenshot_window_bytes_sck_within(
+    window_id: u32,
+    preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
+    deadline: Instant,
+) -> Result<CapturedWindow, BackendAttemptError> {
+    let started = Instant::now();
+    let timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
+    let captured = run_bounded_worker(
+        &WINDOW_CAPTURE_GATE,
+        "cua-sck-window-capture",
+        "ScreenCaptureKit",
+        timeout,
+        move || screenshot_window_bytes_sck_inner(window_id, preflight, max_dim, deadline),
     )
-    .map_err(|error| {
-        anyhow::anyhow!(
-            "ScreenCaptureKit capture failed for window {window_id}: {error:#}; \
-             using shell fallback"
-        )
-    })
+    .map_err(|error| map_sck_worker_error(window_id, error))?;
+    CAPTURE_WARMUP.mark_ready(elapsed_ms(started));
+    Ok(captured)
+}
+
+struct CachedWindowParent {
+    pid: i32,
+    windows_epoch: u64,
+    fetched_at: Instant,
+    parent: Option<u32>,
+}
+
+const WINDOW_PARENT_CACHE_TTL: Duration = Duration::from_secs(5);
+const WINDOW_PARENT_CACHE_CONNECTED_TTL: Duration = Duration::from_secs(60);
+const MAX_WINDOW_PARENT_CACHE_ENTRIES: usize = 64;
+
+fn window_parent_cache_ttl(connected: bool) -> Duration {
+    if connected {
+        WINDOW_PARENT_CACHE_CONNECTED_TTL
+    } else {
+        WINDOW_PARENT_CACHE_TTL
+    }
+}
+
+fn cached_window_parent_with(
+    cache: &Mutex<HashMap<u32, CachedWindowParent>>,
+    window_id: u32,
+    pid: i32,
+    windows_epoch: u64,
+    ttl: Duration,
+    now: Instant,
+    query: impl FnOnce(u32) -> Option<Option<u32>>,
+) -> Option<Option<u32>> {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&window_id) {
+            if entry.pid == pid
+                && entry.windows_epoch == windows_epoch
+                && now
+                    .checked_duration_since(entry.fetched_at)
+                    .unwrap_or(Duration::ZERO)
+                    < ttl
+            {
+                return Some(entry.parent);
+            }
+        }
+    }
+    let result = query(window_id)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&window_id) && guard.len() >= MAX_WINDOW_PARENT_CACHE_ENTRIES {
+        if let Some((&oldest, _)) = guard.iter().min_by_key(|(_, entry)| entry.fetched_at) {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(
+        window_id,
+        CachedWindowParent {
+            pid,
+            windows_epoch,
+            fetched_at: now,
+            parent: result,
+        },
+    );
+    Some(result)
+}
+
+/// Look up `window`'s WindowServer parent id via the `(window_id, pid,
+/// windows_epoch)` cache without guessing from the window title, so titled
+/// AppKit/Chromium/Electron child and modal windows still get accurate
+/// parent checks (#9254).
+fn query_window_parent_cached(window: &crate::windows::WindowDescription) -> Option<Option<u32>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, CachedWindowParent>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let snap = cua_driver_core::desktop_state::desktop().snapshot();
+    cached_window_parent_with(
+        cache,
+        window.window_id,
+        window.pid,
+        snap.windows_epoch,
+        window_parent_cache_ttl(snap.connected),
+        Instant::now(),
+        crate::input::skylight::query_window_parent,
+    )
+}
+
+/// Work out the native pixel size and scale (exactly 1.0 or 2.0) a capture of
+/// `window` would have, without taking one.
+///
+/// `None` means "take the capture": the window is one whose capture size does
+/// not follow from its bounds with certainty, or a capture would be refused
+/// for a missing consent or Screen Recording grant. The capture then answers,
+/// with its own error where it has one. Checks run cheapest first.
+pub(crate) fn computed_window_size(
+    window: &crate::windows::WindowDescription,
+) -> Option<((u32, u32), f64)> {
+    let (main_display_id, candidates) = active_display_snapshot();
+    let size = computed_window_size_in(window, &candidates, main_display_id, |display_id| {
+        candidates
+            .iter()
+            .find(|candidate| candidate.display_id == display_id)
+            .and_then(|candidate| candidate.known_scale)
+    })?;
+    // Attached sheets and child windows, and Open/Save panels, are the
+    // surfaces a capture has shown as something other than their bounds
+    // (#2237, #9254).
+    let certain = window_size_is_certain(
+        || query_window_parent_cached(window),
+        || crate::windows::on_current_space_for_description(window),
+        || crate::windows::is_open_save_panel(window),
+        || refuse_without_direct_capture_consent().is_ok(),
+        crate::permissions::status::screen_recording_granted_cached,
+    );
+    certain.then_some(size)
+}
+
+fn window_size_is_certain(
+    query_parent: impl FnOnce() -> Option<Option<u32>>,
+    on_current_space: impl FnOnce() -> Option<bool>,
+    is_open_save_panel: impl FnOnce() -> bool,
+    has_direct_capture_consent: impl FnOnce() -> bool,
+    screen_recording_granted: impl FnOnce() -> bool,
+) -> bool {
+    query_parent() == Some(None)
+        && on_current_space() != Some(false)
+        && !is_open_save_panel()
+        && has_direct_capture_consent()
+        && screen_recording_granted()
+}
+
+/// The size the display-cropped snapshot plan would request for `window`
+/// ([`build_window_capture_plan_inner`]): same display choice, same rounding.
+///
+/// `None` unless that plan certainly applies: a visible normal-level window,
+/// wholly inside the only display it touches, whose mode reports exactly 1x or
+/// 2x. Alerts and panels (other layers) are left to the capture.
+fn computed_window_size_in(
+    window: &crate::windows::WindowDescription,
+    displays: &[DisplayCandidate],
+    main_display_id: u32,
+    known_scale: impl Fn(u32) -> Option<f32>,
+) -> Option<((u32, u32), f64)> {
+    if window.layer != 0 || window.alpha <= 0.0 {
+        return None;
+    }
+    let bounds = &window.bounds;
+    let frame = screencapturekit::cg::CGRect::new(bounds.x, bounds.y, bounds.width, bounds.height);
+    let (index, _) = select_display_crop(
+        WindowCaptureMode::Snapshot,
+        window.is_on_screen,
+        frame,
+        displays,
+        main_display_id,
+    )?;
+    if displays
+        .iter()
+        .filter(|display| rects_intersect(frame, display.frame))
+        .count()
+        != 1
+    {
+        return None;
+    }
+    let scale = f64::from(known_scale(displays[index].display_id)?);
+    if scale != 1.0 && scale != 2.0 {
+        return None;
+    }
+    let width = rounded_pixel_dim(bounds.width * scale, "width").ok()?;
+    let height = rounded_pixel_dim(bounds.height * scale, "height").ok()?;
+    Some(((width, height), scale))
 }
 
 /// Capture a window by its `window_id` (CGWindowID).
 /// Returns raw PNG bytes or an error.
 ///
-/// Tries ScreenCaptureKit first; falls back to the `screencapture` CLI on
-/// native error or empty output.
+/// Tries ScreenCaptureKit first; falls back to the `screencapture` CLI and
+/// SkyLight within [`DEFAULT_WINDOW_CAPTURE_TIMEOUT`].
 pub fn screenshot_window_bytes(window_id: u32) -> anyhow::Result<Vec<u8>> {
     screenshot_window_image(window_id)?.into_png()
 }
 
 /// Capture a window by its `window_id` (CGWindowID), keeping the raw pixels
 /// when the backend has them so the caller resizes and encodes only once
-/// ([`CapturedImage::encode`]). Same backends and fallbacks as
-/// [`screenshot_window_bytes`].
+/// ([`CapturedImage::encode`]). Bounded by [`DEFAULT_WINDOW_CAPTURE_TIMEOUT`].
 pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> {
-    refuse_without_direct_capture_consent()?;
+    // Resolve Space routing before starting the capture deadline so slow
+    // WindowServer Space IPC does not steal budget before capture starts.
     let off_space = crate::windows::window_on_current_space_by_id(window_id) == Some(false);
-    capture_window_with_space_route(
+    screenshot_window_image_within(
         window_id,
+        Instant::now() + DEFAULT_WINDOW_CAPTURE_TIMEOUT,
         off_space,
-        |id| {
-            capture_window_with_backends(id, screenshot_window_bytes_sck, |id| {
-                screenshot_window_bytes_shell(id).map(CapturedImage::Png)
-            })
-        },
-        screenshot_window_bytes_skylight,
+        None,
+        0,
+    )
+    .result
+}
+
+/// Share of remaining capture budget given to the primary backend
+/// (ScreenCaptureKit on the current Space; SkyLight off-Space) when at least
+/// one fallback backend still follows it (70%, reserving 1.5 s of the default
+/// 5 s deadline for fallbacks).
+const PRIMARY_BACKEND_BUDGET_NUM: u32 = 7;
+const PRIMARY_BACKEND_BUDGET_DEN: u32 = 10;
+
+/// Target budget kept in reserve for the final in-process SkyLight fallback
+/// when invoking the `screencapture` subprocess ahead of it (capped at
+/// two-thirds of the remaining budget so smaller deadlines split cleanly).
+const SKYLIGHT_FALLBACK_RESERVE: Duration = Duration::from_millis(1_000);
+const SKYLIGHT_FALLBACK_RESERVE_NUM: u32 = 2;
+const SKYLIGHT_FALLBACK_RESERVE_DEN: u32 = 3;
+
+/// Compute the per-backend sub-deadline so a stalled primary or subprocess
+/// backend cannot consume 100% of the remaining budget and starve subsequent
+/// fallbacks. The final enabled backend receives the entire remaining budget.
+fn backend_deadline(
+    backend: CaptureBackend,
+    now: Instant,
+    remaining: Duration,
+    remaining_fallbacks: &[CaptureBackend],
+    shell_disabled: bool,
+) -> Instant {
+    let has_fallback = remaining_fallbacks
+        .iter()
+        .any(|next| *next != CaptureBackend::Screencapture || !shell_disabled);
+    if !has_fallback {
+        return now + remaining;
+    }
+    let share = match backend {
+        CaptureBackend::Screencapturekit | CaptureBackend::Skylight => {
+            remaining.saturating_mul(PRIMARY_BACKEND_BUDGET_NUM) / PRIMARY_BACKEND_BUDGET_DEN
+        }
+        CaptureBackend::Screencapture => {
+            let max_reserve = remaining.saturating_mul(SKYLIGHT_FALLBACK_RESERVE_NUM)
+                / SKYLIGHT_FALLBACK_RESERVE_DEN;
+            remaining.saturating_sub(SKYLIGHT_FALLBACK_RESERVE.min(max_reserve))
+        }
+        CaptureBackend::Consent => remaining,
+    };
+    now + share.max(Duration::from_millis(1)).min(remaining)
+}
+
+/// Fraction of remaining capture budget after which an on-Space capture
+/// hedges in-process SkyLight alongside the still-running ScreenCaptureKit
+/// worker (50%: `2,500 ms` of the default `5,000 ms` deadline).
+const HEDGE_DELAY_NUM: u32 = 1;
+const HEDGE_DELAY_DEN: u32 = 2;
+
+/// Minimum total remaining budget required to spawn `/usr/sbin/screencapture`
+/// ahead of SkyLight after a fast non-timeout ScreenCaptureKit failure.
+const MIN_SCREENCAPTURE_FALLBACK_BUDGET: Duration = Duration::from_millis(1_500);
+
+fn hedge_deadline(now: Instant, remaining: Duration) -> Instant {
+    let delay = (remaining.saturating_mul(HEDGE_DELAY_NUM) / HEDGE_DELAY_DEN)
+        .max(Duration::from_millis(1))
+        .min(remaining);
+    now + delay
+}
+
+fn should_skip_screencapture_fallback(
+    sck_outcome: Option<CaptureAttemptOutcome>,
+    remaining: Duration,
+    has_following_fallback: bool,
+) -> Option<(CaptureAttemptOutcome, &'static str)> {
+    if matches!(
+        sck_outcome,
+        Some(CaptureAttemptOutcome::Timeout | CaptureAttemptOutcome::Busy)
+    ) {
+        return Some((
+            CaptureAttemptOutcome::SkippedBudget,
+            "skipped screencapture after ScreenCaptureKit timeout or congestion",
+        ));
+    }
+    if has_following_fallback && remaining < MIN_SCREENCAPTURE_FALLBACK_BUDGET {
+        return Some((
+            CaptureAttemptOutcome::SkippedBudget,
+            "insufficient remaining budget for screencapture subprocess",
+        ));
+    }
+    None
+}
+
+fn skipped_screencapture_attempt(
+    shell_disabled: bool,
+    outcome: CaptureAttemptOutcome,
+    reason: &'static str,
+) -> (CaptureAttempt, String) {
+    if shell_disabled {
+        let detail = screencapture_command(true)
+            .expect_err("disabled returns error")
+            .to_string();
+        let attempt = CaptureAttempt {
+            backend: CaptureBackend::Screencapture,
+            ms: 0,
+            outcome: CaptureAttemptOutcome::Disabled,
+            retake: false,
+            detail: Some(detail.clone()),
+        };
+        return (
+            attempt,
+            format!("{}: {detail}", CaptureBackend::Screencapture.label()),
+        );
+    }
+    let attempt = CaptureAttempt {
+        backend: CaptureBackend::Screencapture,
+        ms: 0,
+        outcome,
+        retake: false,
+        detail: Some(reason.into()),
+    };
+    (
+        attempt,
+        format!("{}: {reason}", CaptureBackend::Screencapture.label()),
     )
 }
 
-/// Route a window capture by Space.
-///
-/// Off the current Space, the public backends return nothing useful, so the
-/// SkyLight capture goes first and the public chain is the fallback. On the
-/// current Space the public chain goes first and SkyLight is the last resort.
-/// When everything fails the error keeps every backend's context.
-fn capture_window_with_space_route<P, S>(
+type RaceBackendResult = Result<CapturedWindow, BackendAttemptError>;
+
+enum RaceEvent {
+    Sck(RaceBackendResult),
+    Skylight(RaceBackendResult),
+}
+
+enum RaceWait {
+    Event(RaceEvent),
+    Timeout,
+}
+
+fn spawn_sck_window_worker(
+    window_id: u32,
+    preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
+    deadline: Instant,
+    sender: std::sync::mpsc::Sender<RaceEvent>,
+) -> Result<SingleFlightFlight, BackendAttemptError> {
+    WINDOW_CAPTURE_GATE
+        .spawn(
+            "cua-sck-window-capture",
+            sender,
+            move |result| {
+                let mapped = match result {
+                    Some(Ok(captured)) => Ok(captured),
+                    Some(Err(err)) => Err(map_sck_worker_error(
+                        window_id,
+                        NativeWorkerError::Failed(err),
+                    )),
+                    None => Err(map_sck_worker_error(
+                        window_id,
+                        map_unanswered_worker("ScreenCaptureKit", Unanswered::Lost),
+                    )),
+                };
+                RaceEvent::Sck(mapped)
+            },
+            move |_| {
+                autoreleasepool(|_| {
+                    screenshot_window_bytes_sck_inner(window_id, preflight, max_dim, deadline)
+                })
+            },
+        )
+        .map_err(|err| {
+            map_sck_worker_error(window_id, map_unanswered_worker("ScreenCaptureKit", err))
+        })
+}
+
+fn spawn_skylight_window_worker(
+    window_id: u32,
+    sender: std::sync::mpsc::Sender<RaceEvent>,
+) -> Result<SingleFlightFlight, BackendAttemptError> {
+    SKYLIGHT_CAPTURE_GATE
+        .spawn(
+            "cua-skylight-window-capture",
+            sender,
+            |result| {
+                let mapped = match result {
+                    Some(Ok(image)) => Ok(CapturedWindow::unverified(image)),
+                    Some(Err(err)) => {
+                        Err(map_skylight_worker_error(NativeWorkerError::Failed(err)))
+                    }
+                    None => Err(map_skylight_worker_error(map_unanswered_worker(
+                        "SkyLight",
+                        Unanswered::Lost,
+                    ))),
+                };
+                RaceEvent::Skylight(mapped)
+            },
+            move |_| autoreleasepool(|_| screenshot_window_bytes_skylight(window_id)),
+        )
+        .map_err(|err| map_skylight_worker_error(map_unanswered_worker("SkyLight", err)))
+}
+
+fn failed_window_capture_outcome(
     window_id: u32,
     off_space: bool,
-    public: P,
-    skylight: S,
-) -> anyhow::Result<CapturedImage>
-where
-    P: FnOnce(u32) -> anyhow::Result<CapturedImage>,
-    S: FnOnce(u32) -> anyhow::Result<CapturedImage>,
-{
-    if off_space {
-        let skylight_err = match skylight(window_id) {
-            Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
-            Ok(_) => anyhow::anyhow!("SkyLight capture produced empty bytes"),
-            Err(error) => error,
-        };
-        return public(window_id).map_err(|public_err| {
-            anyhow::anyhow!(
-                "window {window_id} is on another Space; SkyLight capture: {skylight_err:#}; \
-                 {public_err:#}"
+    started: Instant,
+    now: Instant,
+    attempts: Vec<CaptureAttempt>,
+    mut errors: Vec<String>,
+) -> WindowCaptureOutcome {
+    let timed_out = attempts.iter().any(|attempt| {
+        matches!(
+            attempt.outcome,
+            CaptureAttemptOutcome::Timeout | CaptureAttemptOutcome::SkippedBudget
+        )
+    });
+    if timed_out {
+        errors.push("capture deadline expired".into());
+    }
+    let joined = errors.join("; ");
+    let message = if off_space {
+        format!("window {window_id} is on another Space; {joined}")
+    } else {
+        format!("window {window_id} capture failed: {joined}")
+    };
+    WindowCaptureOutcome {
+        result: Err(anyhow::anyhow!(message)),
+        native_size: None,
+        backend: None,
+        verified_window: None,
+        timed_out,
+        elapsed_ms: elapsed_ms_at(started, now),
+        attempts,
+    }
+}
+
+fn record_backend_failure(
+    backend: CaptureBackend,
+    ms: u64,
+    result: Result<(), BackendAttemptError>,
+) -> (CaptureAttempt, String) {
+    match result {
+        Ok(()) => {
+            let message = format!("{} produced empty bytes", backend.label());
+            (
+                CaptureAttempt {
+                    backend,
+                    ms,
+                    outcome: CaptureAttemptOutcome::Empty,
+                    retake: false,
+                    detail: Some(message.clone()),
+                },
+                message,
             )
-        });
+        }
+        Err(err) => {
+            let detail = format!("{:#}", err.error);
+            (
+                CaptureAttempt {
+                    backend,
+                    ms,
+                    outcome: err.outcome,
+                    retake: false,
+                    detail: Some(detail.clone()),
+                },
+                format!("{}: {detail}", backend.label()),
+            )
+        }
     }
-    match public(window_id) {
-        Ok(bytes) => Ok(bytes),
-        Err(public_err) => match skylight(window_id) {
-            Ok(bytes) if !bytes.is_empty() => Ok(bytes),
-            Ok(_) => Err(anyhow::anyhow!(
-                "{public_err:#}; SkyLight capture produced empty bytes"
-            )),
-            Err(skylight_err) => Err(anyhow::anyhow!(
-                "{public_err:#}; SkyLight capture: {skylight_err:#}"
-            )),
+}
+
+fn capture_on_space_hedged(
+    window_id: u32,
+    shell_disabled: bool,
+    preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
+    deadline: Instant,
+) -> WindowCaptureOutcome {
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel::<RaceEvent>();
+    let sck_tx = tx.clone();
+    let sky_tx = tx;
+    let outcome = capture_on_space_hedged_with(
+        window_id,
+        shell_disabled,
+        deadline,
+        Instant::now,
+        |until| match remaining_budget(until) {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(event) => RaceWait::Event(event),
+                Err(
+                    std::sync::mpsc::RecvTimeoutError::Timeout
+                    | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                ) => RaceWait::Timeout,
+            },
+            None => match rx.try_recv() {
+                Ok(event) => RaceWait::Event(event),
+                Err(_) => RaceWait::Timeout,
+            },
         },
+        move |wid, full_deadline| {
+            spawn_sck_window_worker(wid, preflight, max_dim, full_deadline, sck_tx)
+        },
+        screenshot_window_bytes_shell_within,
+        move |wid, _deadline| spawn_skylight_window_worker(wid, sky_tx),
+    );
+    if outcome.backend == Some(CaptureBackend::Screencapturekit) && outcome.result.is_ok() {
+        CAPTURE_WARMUP.mark_ready(elapsed_ms(started));
     }
+    outcome
+}
+
+/// On-Space hedged window capture under one monotonic `deadline`.
+///
+/// Phase A (first 50% of budget) waits exclusively on ScreenCaptureKit. If
+/// ScreenCaptureKit fails fast with a non-timeout error, the `screencapture`
+/// compatibility subprocess runs when sufficient budget remains, followed by
+/// SkyLight. If ScreenCaptureKit is still running at the hedge point, the
+/// `screencapture` subprocess is skipped and SkyLight starts in parallel while
+/// keeping ScreenCaptureKit's completion channel open across the remaining
+/// budget; whichever valid non-empty frame arrives first wins.
+#[allow(clippy::too_many_arguments)]
+fn capture_on_space_hedged_with<C, W, N, F, S>(
+    window_id: u32,
+    shell_disabled: bool,
+    deadline: Instant,
+    mut clock: C,
+    mut wait_until: W,
+    start_sck: N,
+    run_shell: F,
+    start_skylight: S,
+) -> WindowCaptureOutcome
+where
+    C: FnMut() -> Instant,
+    W: FnMut(Instant) -> RaceWait,
+    N: FnOnce(u32, Instant) -> Result<SingleFlightFlight, BackendAttemptError>,
+    F: FnOnce(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    S: FnOnce(u32, Instant) -> Result<SingleFlightFlight, BackendAttemptError>,
+{
+    let started = clock();
+    let Some(initial_remaining) = remaining_budget_at(deadline, started) else {
+        let attempts = [
+            CaptureBackend::Screencapturekit,
+            CaptureBackend::Screencapture,
+            CaptureBackend::Skylight,
+        ]
+        .into_iter()
+        .map(|backend| CaptureAttempt {
+            backend,
+            ms: 0,
+            outcome: CaptureAttemptOutcome::SkippedBudget,
+            retake: false,
+            detail: Some("capture deadline expired".into()),
+        })
+        .collect();
+        return failed_window_capture_outcome(
+            window_id,
+            false,
+            started,
+            clock(),
+            attempts,
+            Vec::new(),
+        );
+    };
+
+    let run_skylight_solo = |clock: &mut C,
+                             wait_until: &mut W,
+                             start_skylight: S,
+                             mut attempts: Vec<CaptureAttempt>,
+                             mut errors: Vec<String>|
+     -> WindowCaptureOutcome {
+        let now = clock();
+        if remaining_budget_at(deadline, now).is_none() {
+            attempts.push(CaptureAttempt {
+                backend: CaptureBackend::Skylight,
+                ms: 0,
+                outcome: CaptureAttemptOutcome::SkippedBudget,
+                retake: false,
+                detail: Some("capture deadline expired".into()),
+            });
+            return failed_window_capture_outcome(
+                window_id,
+                false,
+                started,
+                clock(),
+                attempts,
+                errors,
+            );
+        }
+        let sky_started = now;
+        let mut sky_flight = match start_skylight(window_id, deadline) {
+            Ok(flight) => flight,
+            Err(err) => {
+                let (attempt, message) = record_backend_failure(
+                    CaptureBackend::Skylight,
+                    elapsed_ms_at(sky_started, clock()),
+                    Err(err),
+                );
+                attempts.push(attempt);
+                errors.push(message);
+                return failed_window_capture_outcome(
+                    window_id,
+                    false,
+                    started,
+                    clock(),
+                    attempts,
+                    errors,
+                );
+            }
+        };
+        let response = loop {
+            match wait_until(deadline) {
+                RaceWait::Event(RaceEvent::Skylight(res)) => {
+                    sky_flight.complete();
+                    break Some(res);
+                }
+                RaceWait::Event(RaceEvent::Sck(_)) => continue,
+                RaceWait::Timeout => break None,
+            }
+        };
+        let ms = elapsed_ms_at(sky_started, clock());
+        match response {
+            Some(Ok(captured)) if !captured.image.is_empty() => {
+                attempts.push(CaptureAttempt {
+                    backend: CaptureBackend::Skylight,
+                    ms,
+                    outcome: CaptureAttemptOutcome::Ok,
+                    retake: false,
+                    detail: None,
+                });
+                WindowCaptureOutcome {
+                    result: Ok(captured.image),
+                    native_size: captured.native_size,
+                    backend: Some(CaptureBackend::Skylight),
+                    verified_window: captured.verified_window,
+                    timed_out: false,
+                    elapsed_ms: elapsed_ms_at(started, clock()),
+                    attempts,
+                }
+            }
+            Some(Ok(_)) => {
+                let (attempt, message) =
+                    record_backend_failure(CaptureBackend::Skylight, ms, Ok(()));
+                attempts.push(attempt);
+                errors.push(message);
+                failed_window_capture_outcome(window_id, false, started, clock(), attempts, errors)
+            }
+            Some(Err(err)) => {
+                let (attempt, message) =
+                    record_backend_failure(CaptureBackend::Skylight, ms, Err(err));
+                attempts.push(attempt);
+                errors.push(message);
+                failed_window_capture_outcome(window_id, false, started, clock(), attempts, errors)
+            }
+            None => {
+                sky_flight.expire();
+                let (attempt, message) = record_backend_failure(
+                    CaptureBackend::Skylight,
+                    ms,
+                    Err(BackendAttemptError {
+                        outcome: CaptureAttemptOutcome::Timeout,
+                        error: anyhow::anyhow!("SkyLight capture timed out after {ms} ms"),
+                    }),
+                );
+                attempts.push(attempt);
+                errors.push(message);
+                failed_window_capture_outcome(window_id, false, started, clock(), attempts, errors)
+            }
+        }
+    };
+
+    let run_shell_then_skylight = |clock: &mut C,
+                                   wait_until: &mut W,
+                                   run_shell: F,
+                                   start_skylight: S,
+                                   sck_outcome: CaptureAttemptOutcome,
+                                   mut attempts: Vec<CaptureAttempt>,
+                                   mut errors: Vec<String>|
+     -> WindowCaptureOutcome {
+        let now = clock();
+        if let Some(remaining) = remaining_budget_at(deadline, now) {
+            if let Some((skip_outcome, reason)) =
+                should_skip_screencapture_fallback(Some(sck_outcome), remaining, true)
+            {
+                let (attempt, message) =
+                    skipped_screencapture_attempt(shell_disabled, skip_outcome, reason);
+                attempts.push(attempt);
+                errors.push(message);
+            } else {
+                let shell_deadline = backend_deadline(
+                    CaptureBackend::Screencapture,
+                    now,
+                    remaining,
+                    &[CaptureBackend::Skylight],
+                    shell_disabled,
+                );
+                let shell_started = now;
+                let response = run_shell(window_id, shell_deadline);
+                let ms = elapsed_ms_at(shell_started, clock());
+                match response {
+                    Ok(image) if !image.is_empty() => {
+                        attempts.push(CaptureAttempt {
+                            backend: CaptureBackend::Screencapture,
+                            ms,
+                            outcome: CaptureAttemptOutcome::Ok,
+                            retake: false,
+                            detail: None,
+                        });
+                        return WindowCaptureOutcome {
+                            result: Ok(image),
+                            native_size: None,
+                            backend: Some(CaptureBackend::Screencapture),
+                            verified_window: None,
+                            timed_out: false,
+                            elapsed_ms: elapsed_ms_at(started, clock()),
+                            attempts,
+                        };
+                    }
+                    Ok(_) => {
+                        let (attempt, message) =
+                            record_backend_failure(CaptureBackend::Screencapture, ms, Ok(()));
+                        attempts.push(attempt);
+                        errors.push(message);
+                    }
+                    Err(err) => {
+                        let (attempt, message) =
+                            record_backend_failure(CaptureBackend::Screencapture, ms, Err(err));
+                        attempts.push(attempt);
+                        errors.push(message);
+                    }
+                }
+            }
+        } else {
+            attempts.push(CaptureAttempt {
+                backend: CaptureBackend::Screencapture,
+                ms: 0,
+                outcome: CaptureAttemptOutcome::SkippedBudget,
+                retake: false,
+                detail: Some("capture deadline expired".into()),
+            });
+        }
+        run_skylight_solo(clock, wait_until, start_skylight, attempts, errors)
+    };
+
+    let sck_started = started;
+    let mut sck_flight = match start_sck(window_id, deadline) {
+        Ok(flight) => Some(flight),
+        Err(err) => {
+            let outcome = err.outcome;
+            let (attempt, message) = record_backend_failure(
+                CaptureBackend::Screencapturekit,
+                elapsed_ms_at(sck_started, clock()),
+                Err(err),
+            );
+            return run_shell_then_skylight(
+                &mut clock,
+                &mut wait_until,
+                run_shell,
+                start_skylight,
+                outcome,
+                vec![attempt],
+                vec![message],
+            );
+        }
+    };
+
+    // Phase A: wait exclusively on ScreenCaptureKit until the hedge point.
+    let hedge_at = hedge_deadline(started, initial_remaining);
+    loop {
+        match wait_until(hedge_at) {
+            RaceWait::Event(RaceEvent::Sck(res)) => {
+                if let Some(mut flight) = sck_flight.take() {
+                    flight.complete();
+                }
+                let ms = elapsed_ms_at(sck_started, clock());
+                match res {
+                    Ok(captured) if !captured.image.is_empty() => {
+                        return WindowCaptureOutcome {
+                            result: Ok(captured.image),
+                            native_size: captured.native_size,
+                            backend: Some(CaptureBackend::Screencapturekit),
+                            verified_window: captured.verified_window,
+                            timed_out: false,
+                            elapsed_ms: elapsed_ms_at(started, clock()),
+                            attempts: vec![CaptureAttempt {
+                                backend: CaptureBackend::Screencapturekit,
+                                ms,
+                                outcome: CaptureAttemptOutcome::Ok,
+                                retake: false,
+                                detail: None,
+                            }],
+                        };
+                    }
+                    Ok(_) => {
+                        let (attempt, message) =
+                            record_backend_failure(CaptureBackend::Screencapturekit, ms, Ok(()));
+                        return run_shell_then_skylight(
+                            &mut clock,
+                            &mut wait_until,
+                            run_shell,
+                            start_skylight,
+                            CaptureAttemptOutcome::Empty,
+                            vec![attempt],
+                            vec![message],
+                        );
+                    }
+                    Err(err) => {
+                        let outcome = err.outcome;
+                        let (attempt, message) =
+                            record_backend_failure(CaptureBackend::Screencapturekit, ms, Err(err));
+                        return run_shell_then_skylight(
+                            &mut clock,
+                            &mut wait_until,
+                            run_shell,
+                            start_skylight,
+                            outcome,
+                            vec![attempt],
+                            vec![message],
+                        );
+                    }
+                }
+            }
+            RaceWait::Event(RaceEvent::Skylight(_)) => continue,
+            RaceWait::Timeout => break,
+        }
+    }
+
+    // Check whether the outer deadline already expired (e.g. tiny 1 ms budget).
+    let hedge_now = clock();
+    if remaining_budget_at(deadline, hedge_now).is_none() {
+        if let Some(flight) = sck_flight.take() {
+            flight.expire();
+        }
+        let sck_ms = elapsed_ms_at(sck_started, hedge_now);
+        let (sck_attempt, sck_error) = record_backend_failure(
+            CaptureBackend::Screencapturekit,
+            sck_ms,
+            Err(BackendAttemptError {
+                outcome: CaptureAttemptOutcome::Timeout,
+                error: anyhow::anyhow!("ScreenCaptureKit capture timed out after {sck_ms} ms"),
+            }),
+        );
+        return failed_window_capture_outcome(
+            window_id,
+            false,
+            started,
+            clock(),
+            vec![
+                sck_attempt,
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapture,
+                    ms: 0,
+                    outcome: CaptureAttemptOutcome::SkippedBudget,
+                    retake: false,
+                    detail: Some("capture deadline expired".into()),
+                },
+                CaptureAttempt {
+                    backend: CaptureBackend::Skylight,
+                    ms: 0,
+                    outcome: CaptureAttemptOutcome::SkippedBudget,
+                    retake: false,
+                    detail: Some("capture deadline expired".into()),
+                },
+            ],
+            vec![sck_error],
+        );
+    }
+
+    // Phase B: keep listening on ScreenCaptureKit, skip the external
+    // `screencapture` subprocess, and launch SkyLight in parallel.
+    let (shell_attempt, shell_error) = skipped_screencapture_attempt(
+        shell_disabled,
+        CaptureAttemptOutcome::SkippedBudget,
+        "skipped screencapture after ScreenCaptureKit exceeded hedge budget",
+    );
+    let mut sck_attempt: Option<CaptureAttempt> = None;
+    let mut sck_error: Option<String> = None;
+    let mut sky_attempt: Option<CaptureAttempt> = None;
+    let mut sky_error: Option<String> = None;
+
+    let sky_started = hedge_now;
+    let mut sky_flight = match start_skylight(window_id, deadline) {
+        Ok(flight) => Some(flight),
+        Err(err) => {
+            let (attempt, message) = record_backend_failure(
+                CaptureBackend::Skylight,
+                elapsed_ms_at(sky_started, clock()),
+                Err(err),
+            );
+            sky_attempt = Some(attempt);
+            sky_error = Some(message);
+            None
+        }
+    };
+
+    while sck_flight.is_some() || sky_flight.is_some() {
+        match wait_until(deadline) {
+            RaceWait::Event(RaceEvent::Sck(res)) => {
+                let Some(mut flight) = sck_flight.take() else {
+                    continue;
+                };
+                flight.complete();
+                let now = clock();
+                let ms = elapsed_ms_at(sck_started, now);
+                match res {
+                    Ok(captured) if !captured.image.is_empty() => {
+                        let mut attempts = vec![
+                            CaptureAttempt {
+                                backend: CaptureBackend::Screencapturekit,
+                                ms,
+                                outcome: CaptureAttemptOutcome::Ok,
+                                retake: false,
+                                detail: None,
+                            },
+                            shell_attempt,
+                        ];
+                        if let Some(attempt) = sky_attempt {
+                            attempts.push(attempt);
+                        } else if sky_flight.is_some() {
+                            attempts.push(CaptureAttempt {
+                                backend: CaptureBackend::Skylight,
+                                ms: elapsed_ms_at(sky_started, now),
+                                outcome: CaptureAttemptOutcome::SkippedBudget,
+                                retake: false,
+                                detail: Some("superseded by ScreenCaptureKit".into()),
+                            });
+                        }
+                        return WindowCaptureOutcome {
+                            result: Ok(captured.image),
+                            native_size: captured.native_size,
+                            backend: Some(CaptureBackend::Screencapturekit),
+                            verified_window: captured.verified_window,
+                            timed_out: false,
+                            elapsed_ms: elapsed_ms_at(started, now),
+                            attempts,
+                        };
+                    }
+                    Ok(_) => {
+                        let (attempt, message) =
+                            record_backend_failure(CaptureBackend::Screencapturekit, ms, Ok(()));
+                        sck_attempt = Some(attempt);
+                        sck_error = Some(message);
+                    }
+                    Err(err) => {
+                        let (attempt, message) =
+                            record_backend_failure(CaptureBackend::Screencapturekit, ms, Err(err));
+                        sck_attempt = Some(attempt);
+                        sck_error = Some(message);
+                    }
+                }
+            }
+            RaceWait::Event(RaceEvent::Skylight(res)) => {
+                let Some(mut flight) = sky_flight.take() else {
+                    continue;
+                };
+                flight.complete();
+                let now = clock();
+                let ms = elapsed_ms_at(sky_started, now);
+                match res {
+                    Ok(captured) if !captured.image.is_empty() => {
+                        let sck_entry = sck_attempt.unwrap_or_else(|| CaptureAttempt {
+                            backend: CaptureBackend::Screencapturekit,
+                            ms: elapsed_ms_at(sck_started, now),
+                            outcome: CaptureAttemptOutcome::Timeout,
+                            retake: false,
+                            detail: Some("still in flight when SkyLight completed".into()),
+                        });
+                        // Dropping `sck_flight` (if still `Some`) expires its
+                        // deadline so the gate remains closed until it exits.
+                        return WindowCaptureOutcome {
+                            result: Ok(captured.image),
+                            native_size: captured.native_size,
+                            backend: Some(CaptureBackend::Skylight),
+                            verified_window: captured.verified_window,
+                            timed_out: false,
+                            elapsed_ms: elapsed_ms_at(started, now),
+                            attempts: vec![
+                                sck_entry,
+                                shell_attempt,
+                                CaptureAttempt {
+                                    backend: CaptureBackend::Skylight,
+                                    ms,
+                                    outcome: CaptureAttemptOutcome::Ok,
+                                    retake: false,
+                                    detail: None,
+                                },
+                            ],
+                        };
+                    }
+                    Ok(_) => {
+                        let (attempt, message) =
+                            record_backend_failure(CaptureBackend::Skylight, ms, Ok(()));
+                        sky_attempt = Some(attempt);
+                        sky_error = Some(message);
+                    }
+                    Err(err) => {
+                        let (attempt, message) =
+                            record_backend_failure(CaptureBackend::Skylight, ms, Err(err));
+                        sky_attempt = Some(attempt);
+                        sky_error = Some(message);
+                    }
+                }
+            }
+            RaceWait::Timeout => break,
+        }
+    }
+
+    let now = clock();
+    let sck_attempt = sck_attempt.unwrap_or_else(|| {
+        if let Some(flight) = sck_flight.take() {
+            flight.expire();
+        }
+        let ms = elapsed_ms_at(sck_started, now);
+        let (attempt, message) = record_backend_failure(
+            CaptureBackend::Screencapturekit,
+            ms,
+            Err(BackendAttemptError {
+                outcome: CaptureAttemptOutcome::Timeout,
+                error: anyhow::anyhow!("ScreenCaptureKit capture timed out after {ms} ms"),
+            }),
+        );
+        sck_error = Some(message);
+        attempt
+    });
+    let sky_attempt = sky_attempt.unwrap_or_else(|| {
+        if let Some(flight) = sky_flight.take() {
+            flight.expire();
+        }
+        let ms = elapsed_ms_at(sky_started, now);
+        let (attempt, message) = record_backend_failure(
+            CaptureBackend::Skylight,
+            ms,
+            Err(BackendAttemptError {
+                outcome: CaptureAttemptOutcome::Timeout,
+                error: anyhow::anyhow!("SkyLight capture timed out after {ms} ms"),
+            }),
+        );
+        sky_error = Some(message);
+        attempt
+    });
+    let mut errors = Vec::with_capacity(3);
+    if let Some(err) = sck_error {
+        errors.push(err);
+    }
+    errors.push(shell_error);
+    if let Some(err) = sky_error {
+        errors.push(err);
+    }
+    failed_window_capture_outcome(
+        window_id,
+        false,
+        started,
+        now,
+        vec![sck_attempt, shell_attempt, sky_attempt],
+        errors,
+    )
+}
+
+/// Capture a window within a single monotonic `deadline` covering direct-
+/// capture consent, ScreenCaptureKit, `screencapture`, and SkyLight.
+///
+/// Callers pass `off_space` and any `preflight` `WindowDescription` from their
+/// preflight lookup so Space-membership IPC runs outside `deadline` and
+/// ScreenCaptureKit avoids a redundant pre-capture `describe_window` lookup.
+///
+/// `max_dim` (`0`: native size) is the long-edge cap the caller will encode
+/// with. ScreenCaptureKit may apply it on the GPU and then reports
+/// `native_size`; the fallbacks return native frames for the encoder to resize.
+pub(crate) fn screenshot_window_image_within(
+    window_id: u32,
+    deadline: Instant,
+    off_space: bool,
+    preflight: Option<crate::windows::WindowDescription>,
+    max_dim: u32,
+) -> WindowCaptureOutcome {
+    let started = Instant::now();
+    let consent_timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
+    if let Some(reason) = crate::capture_consent::capture_blocked_reason_within(consent_timeout) {
+        invalidate_capture_caches();
+        let timed_out = reason.starts_with(crate::capture_consent::CONSENT_UNREADABLE_CODE);
+        let ms = elapsed_ms(started);
+        return WindowCaptureOutcome {
+            result: Err(anyhow::anyhow!("{reason}")),
+            native_size: None,
+            backend: None,
+            verified_window: None,
+            timed_out,
+            elapsed_ms: ms,
+            attempts: vec![CaptureAttempt {
+                backend: CaptureBackend::Consent,
+                ms,
+                outcome: if timed_out {
+                    CaptureAttemptOutcome::Timeout
+                } else {
+                    CaptureAttemptOutcome::Error
+                },
+                retake: false,
+                detail: Some(reason),
+            }],
+        };
+    }
+    let shell_disabled = screencapture_disabled();
+    let mut outcome = if off_space {
+        let mut preflight = preflight;
+        capture_window_with_budget_for_shell(
+            window_id,
+            true,
+            shell_disabled,
+            deadline,
+            move |wid, attempt_deadline| {
+                screenshot_window_bytes_sck_within(wid, preflight.take(), max_dim, attempt_deadline)
+            },
+            screenshot_window_bytes_shell_within,
+            screenshot_window_bytes_skylight_within,
+        )
+    } else {
+        capture_on_space_hedged(window_id, shell_disabled, preflight, max_dim, deadline)
+    };
+    outcome.elapsed_ms = elapsed_ms(started);
+    outcome
+}
+
+/// Route a sequential window capture by Space under one monotonic `deadline`.
+///
+/// Used directly for off-Space windows (SkyLight first, then the public chain).
+/// When another enabled fallback remains, each backend gets a capped share of
+/// the remaining budget via [`backend_deadline`] so a slow backend cannot
+/// starve later fallbacks; `/usr/sbin/screencapture` is skipped after a
+/// ScreenCaptureKit timeout or busy refusal. Once `deadline` expires,
+/// remaining backends are skipped without starting.
+#[cfg(test)]
+fn capture_window_with_budget<N, F, S>(
+    window_id: u32,
+    off_space: bool,
+    deadline: Instant,
+    mut sck: N,
+    shell: F,
+    skylight: S,
+) -> WindowCaptureOutcome
+where
+    N: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    F: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    S: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+{
+    capture_window_with_budget_for_shell(
+        window_id,
+        off_space,
+        false,
+        deadline,
+        move |wid, attempt_deadline| sck(wid, attempt_deadline).map(CapturedWindow::unverified),
+        shell,
+        skylight,
+    )
+}
+
+fn capture_window_with_budget_for_shell<N, F, S>(
+    window_id: u32,
+    off_space: bool,
+    shell_disabled: bool,
+    deadline: Instant,
+    sck: N,
+    shell: F,
+    skylight: S,
+) -> WindowCaptureOutcome
+where
+    N: FnMut(u32, Instant) -> Result<CapturedWindow, BackendAttemptError>,
+    F: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    S: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+{
+    capture_window_with_clock(
+        window_id,
+        off_space,
+        shell_disabled,
+        deadline,
+        Instant::now,
+        sck,
+        shell,
+        skylight,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_window_with_clock<C, N, F, S>(
+    window_id: u32,
+    off_space: bool,
+    shell_disabled: bool,
+    deadline: Instant,
+    mut clock: C,
+    mut sck: N,
+    mut shell: F,
+    mut skylight: S,
+) -> WindowCaptureOutcome
+where
+    C: FnMut() -> Instant,
+    N: FnMut(u32, Instant) -> Result<CapturedWindow, BackendAttemptError>,
+    F: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    S: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+{
+    let started = clock();
+    let order = if off_space {
+        [
+            CaptureBackend::Skylight,
+            CaptureBackend::Screencapturekit,
+            CaptureBackend::Screencapture,
+        ]
+    } else {
+        [
+            CaptureBackend::Screencapturekit,
+            CaptureBackend::Screencapture,
+            CaptureBackend::Skylight,
+        ]
+    };
+
+    let mut attempts = Vec::with_capacity(order.len());
+    let mut errors = Vec::with_capacity(order.len());
+    let mut sck_outcome = None;
+    for (index, backend) in order.into_iter().enumerate() {
+        let now = clock();
+        let Some(remaining) = remaining_budget_at(deadline, now) else {
+            attempts.push(CaptureAttempt {
+                backend,
+                ms: 0,
+                outcome: CaptureAttemptOutcome::SkippedBudget,
+                retake: false,
+                detail: Some("capture deadline expired".into()),
+            });
+            continue;
+        };
+        if backend == CaptureBackend::Screencapture {
+            let has_following = !order[index + 1..].is_empty();
+            if let Some((skip_outcome, reason)) =
+                should_skip_screencapture_fallback(sck_outcome, remaining, has_following)
+            {
+                let (attempt, message) =
+                    skipped_screencapture_attempt(shell_disabled, skip_outcome, reason);
+                attempts.push(attempt);
+                errors.push(message);
+                continue;
+            }
+        }
+        let attempt_deadline =
+            backend_deadline(backend, now, remaining, &order[index + 1..], shell_disabled);
+        let attempt_started = now;
+        let response = match backend {
+            CaptureBackend::Screencapturekit => sck(window_id, attempt_deadline),
+            CaptureBackend::Screencapture => {
+                shell(window_id, attempt_deadline).map(CapturedWindow::unverified)
+            }
+            CaptureBackend::Skylight => {
+                skylight(window_id, attempt_deadline).map(CapturedWindow::unverified)
+            }
+            CaptureBackend::Consent => unreachable!("consent runs before backend routing"),
+        };
+        let ms = elapsed_ms_at(attempt_started, clock());
+        match response {
+            Ok(captured) if !captured.image.is_empty() => {
+                attempts.push(CaptureAttempt {
+                    backend,
+                    ms,
+                    outcome: CaptureAttemptOutcome::Ok,
+                    retake: false,
+                    detail: None,
+                });
+                return WindowCaptureOutcome {
+                    result: Ok(captured.image),
+                    native_size: captured.native_size,
+                    backend: Some(backend),
+                    verified_window: captured.verified_window,
+                    timed_out: false,
+                    elapsed_ms: elapsed_ms_at(started, clock()),
+                    attempts,
+                };
+            }
+            Ok(_) => {
+                let (attempt, message) = record_backend_failure(backend, ms, Ok(()));
+                if backend == CaptureBackend::Screencapturekit {
+                    sck_outcome = Some(attempt.outcome);
+                }
+                attempts.push(attempt);
+                errors.push(message);
+            }
+            Err(err) => {
+                if backend == CaptureBackend::Screencapturekit {
+                    sck_outcome = Some(err.outcome);
+                }
+                let (attempt, message) = record_backend_failure(backend, ms, Err(err));
+                attempts.push(attempt);
+                errors.push(message);
+            }
+        }
+    }
+
+    failed_window_capture_outcome(window_id, off_space, started, clock(), attempts, errors)
+}
+
+/// Off-Space capture through `SLSHWCaptureWindowList`, bounded on its own
+/// single-slot worker so a blocked WindowServer call returns at `deadline` and
+/// holds at most one thread. Transient timeouts leave `WINDOW_PLAN_CACHE`
+/// intact.
+fn screenshot_window_bytes_skylight_within(
+    window_id: u32,
+    deadline: Instant,
+) -> Result<CapturedImage, BackendAttemptError> {
+    let timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
+    run_bounded_worker(
+        &SKYLIGHT_CAPTURE_GATE,
+        "cua-skylight-window-capture",
+        "SkyLight",
+        timeout,
+        move || screenshot_window_bytes_skylight(window_id),
+    )
+    .map_err(map_skylight_worker_error)
 }
 
 /// Off-Space capture through `SLSHWCaptureWindowList` (see module docs).
@@ -1565,38 +3449,27 @@ fn screencapture_command(disabled: bool) -> anyhow::Result<Command> {
     Ok(Command::new(SCREENCAPTURE))
 }
 
-/// Capture a window by its `window_id` (CGWindowID).
-/// Returns (base64-encoded PNG, width, height) or an error.
-pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
-    let bytes = screenshot_window_bytes(window_id)?;
-    let (w, h) = png_dimensions(&bytes)?;
-    let b64 = BASE64.encode(&bytes);
-    Ok((b64, w, h))
-}
-
 /// Capture the full main display.
 /// Returns raw PNG bytes or an error.
 pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
+    screenshot_display_image()?.into_png()
+}
+
+fn screenshot_display_image() -> anyhow::Result<CapturedImage> {
     refuse_without_direct_capture_consent()?;
     display_capture_with(
         screencapture_disabled(),
-        screenshot_display_bytes_tool,
-        || {
-            run_native_capture_worker(
-                display_capture_gate(),
-                DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-                || screenshot_main_display_sck(None),
-            )
-        },
+        || screenshot_display_bytes_tool().map(CapturedImage::Png),
+        || run_main_display_sck_worker(None),
     )
 }
 
 /// Picks how to capture the whole display: `screencapture`, or ScreenCaptureKit
 /// when the host turned the tool off.
-fn display_capture_with<T, N>(disabled: bool, tool: T, native: N) -> anyhow::Result<Vec<u8>>
+fn display_capture_with<R, T, N>(disabled: bool, tool: T, native: N) -> anyhow::Result<R>
 where
-    T: FnOnce() -> anyhow::Result<Vec<u8>>,
-    N: FnOnce() -> anyhow::Result<Vec<u8>>,
+    T: FnOnce() -> anyhow::Result<R>,
+    N: FnOnce() -> anyhow::Result<R>,
 {
     if disabled {
         native()
@@ -1643,9 +3516,450 @@ pub const OVERLAY_EXCLUSION_METHOD: &str = "screencapturekit_excluding_windows";
 /// fallback that cannot exclude the overlay.
 const DISPLAY_CAPTURE_NATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn display_capture_gate() -> &'static NativeCaptureGate {
-    static GATE: NativeCaptureGate = NativeCaptureGate::new();
-    &GATE
+/// How long a verified main-display `SCDisplay` handle (and optional excluded
+/// overlay `SCWindow` handle) stays reusable while the live CoreGraphics
+/// display ID, bounds, pixel dimensions, backing scale, and overlay window ID
+/// remain unchanged.
+const DISPLAY_HANDLE_CACHE_TTL: Duration = Duration::from_secs(15);
+
+static DISPLAY_CAPTURE_GATE: LazyLock<Arc<SingleFlight>> = LazyLock::new(open_gate);
+
+/// Cheap CoreGraphics fingerprint for the cached main `SCDisplay` handle.
+///
+/// Any main-display switch, bounds change, pixel-dimension change, or backing
+/// scale change alters this fingerprint and immediately misses and evicts the
+/// cached handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DisplayCaptureIdentity {
+    display_id: u32,
+    bounds: RectBits,
+    pixels_wide: u64,
+    pixels_high: u64,
+    point_pixel_scale: u32,
+}
+
+impl DisplayCaptureIdentity {
+    fn new(
+        display_id: u32,
+        bounds: RectBits,
+        pixels_wide: u64,
+        pixels_high: u64,
+        point_pixel_scale: f32,
+    ) -> Self {
+        Self {
+            display_id,
+            bounds,
+            pixels_wide,
+            pixels_high,
+            point_pixel_scale: scale_to_bits(point_pixel_scale),
+        }
+    }
+}
+
+struct CachedMainDisplayHandles<D, W> {
+    display: std::sync::Arc<D>,
+    overlay: Option<(u32, std::sync::Arc<W>)>,
+}
+
+impl<D, W> Clone for CachedMainDisplayHandles<D, W> {
+    fn clone(&self) -> Self {
+        Self {
+            display: std::sync::Arc::clone(&self.display),
+            overlay: self
+                .overlay
+                .as_ref()
+                .map(|(window_id, window)| (*window_id, std::sync::Arc::clone(window))),
+        }
+    }
+}
+
+impl<D, W> CachedMainDisplayHandles<D, W> {
+    fn overlay_id(&self) -> Option<u32> {
+        self.overlay.as_ref().map(|(window_id, _)| *window_id)
+    }
+
+    fn overlay_handle(&self) -> Option<&W> {
+        self.overlay.as_ref().map(|(_, window)| window.as_ref())
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.display, &other.display)
+            && match (&self.overlay, &other.overlay) {
+                (Some((left_id, left_win)), Some((right_id, right_win))) => {
+                    left_id == right_id && std::sync::Arc::ptr_eq(left_win, right_win)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+struct CachedMainDisplay<D, W> {
+    identity: DisplayCaptureIdentity,
+    handles: CachedMainDisplayHandles<D, W>,
+    inserted_at: Instant,
+}
+
+/// Single-slot TTL cache for the main display's retained `SCDisplay` handle
+/// and optional excluded overlay `SCWindow` handle.
+///
+/// Mutating operations return any evicted handles so callers release them
+/// outside the mutex (and inside an Objective-C autorelease pool for
+/// ScreenCaptureKit objects).
+struct MainDisplayCache<D, W> {
+    ttl: Duration,
+    entry: Option<CachedMainDisplay<D, W>>,
+}
+
+impl<D, W> MainDisplayCache<D, W> {
+    const fn new(ttl: Duration) -> Self {
+        Self { ttl, entry: None }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entry.is_none()
+    }
+
+    /// Return cloned handles if `identity` and `excluded_window_id` match and
+    /// the entry age is strictly below `ttl`. On TTL expiry or any display or
+    /// overlay mismatch, evicts the stored entry immediately and returns it as
+    /// the second tuple element so the caller can release it outside the lock.
+    #[allow(clippy::type_complexity)]
+    fn get_at(
+        &mut self,
+        identity: &DisplayCaptureIdentity,
+        excluded_window_id: Option<u32>,
+        now: Instant,
+    ) -> (
+        Option<CachedMainDisplayHandles<D, W>>,
+        Option<CachedMainDisplayHandles<D, W>>,
+    ) {
+        let is_fresh_match = match self.entry.as_ref() {
+            Some(entry) => {
+                let age = now
+                    .checked_duration_since(entry.inserted_at)
+                    .unwrap_or(Duration::ZERO);
+                entry.identity == *identity
+                    && entry.handles.overlay_id() == excluded_window_id
+                    && age < self.ttl
+            }
+            None => return (None, None),
+        };
+        if is_fresh_match {
+            let handles = self.entry.as_ref().map(|entry| entry.handles.clone());
+            (handles, None)
+        } else {
+            let evicted = self.entry.take().map(|entry| entry.handles);
+            (None, evicted)
+        }
+    }
+
+    /// Store `handles` for `identity`, returning any replaced handles to
+    /// release outside the lock.
+    fn insert_at(
+        &mut self,
+        identity: DisplayCaptureIdentity,
+        handles: CachedMainDisplayHandles<D, W>,
+        now: Instant,
+    ) -> Option<CachedMainDisplayHandles<D, W>> {
+        self.entry
+            .replace(CachedMainDisplay {
+                identity,
+                handles,
+                inserted_at: now,
+            })
+            .map(|previous| previous.handles)
+    }
+
+    /// Remove the stored entry only when it holds the exact display and overlay
+    /// `Arc` pointers in `handles`, avoiding clobbering a newer entry inserted
+    /// concurrently.
+    fn remove_if_ptr_eq(
+        &mut self,
+        handles: &CachedMainDisplayHandles<D, W>,
+    ) -> Option<CachedMainDisplayHandles<D, W>> {
+        let matches = self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.handles.ptr_eq(handles));
+        if matches {
+            self.entry.take().map(|entry| entry.handles)
+        } else {
+            None
+        }
+    }
+
+    /// Clear any cached handles, returning them to release outside the lock.
+    fn clear(&mut self) -> Option<CachedMainDisplayHandles<D, W>> {
+        self.entry.take().map(|entry| entry.handles)
+    }
+}
+
+type CachedMainDisplaySckHandles = CachedMainDisplayHandles<
+    screencapturekit::shareable_content::SCDisplay,
+    screencapturekit::shareable_content::SCWindow,
+>;
+type MainDisplaySckCache = MainDisplayCache<
+    screencapturekit::shareable_content::SCDisplay,
+    screencapturekit::shareable_content::SCWindow,
+>;
+
+fn main_display_cache() -> &'static Mutex<MainDisplaySckCache> {
+    // `SCDisplay` and `SCWindow` wrap Swift/ObjC-retained ScreenCaptureKit
+    // objects and implement `Send + Sync`; `Arc` shares ownership across
+    // captures without holding the mutex during FFI release.
+    static CACHE: Mutex<MainDisplaySckCache> =
+        Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+    &CACHE
+}
+
+fn lock_main_display_cache<D, W>(
+    cache: &Mutex<MainDisplayCache<D, W>>,
+) -> std::sync::MutexGuard<'_, MainDisplayCache<D, W>> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn release_display_handles(handles: CachedMainDisplaySckHandles) {
+    // Release inside an autorelease pool so callers outside the capture worker
+    // thread (such as consent refusal or timeout invalidation) never accumulate
+    // autoreleased Objective-C temporaries.
+    autoreleasepool(|_| drop(handles));
+}
+
+fn clear_main_display_cache<D, W, R>(cache: &Mutex<MainDisplayCache<D, W>>, release: R)
+where
+    R: FnOnce(CachedMainDisplayHandles<D, W>),
+{
+    let evicted = {
+        let mut guard = lock_main_display_cache(cache);
+        guard.clear()
+    };
+    if let Some(handles) = evicted {
+        release(handles);
+    }
+}
+
+fn invalidate_main_display_cache() {
+    clear_main_display_cache(main_display_cache(), release_display_handles);
+}
+
+fn window_owned_by_pid(
+    window: Option<crate::windows::WindowDescription>,
+    expected_pid: Option<i32>,
+) -> bool {
+    expected_pid.is_some_and(|pid| window.is_some_and(|desc| desc.pid == pid))
+}
+
+fn overlay_window_owned_by_self(window_id: u32) -> bool {
+    window_owned_by_pid(
+        crate::windows::describe_window(window_id),
+        i32::try_from(std::process::id()).ok(),
+    )
+}
+
+fn current_main_display_identity() -> DisplayCaptureIdentity {
+    use core_graphics::display::CGDisplay;
+
+    let display_id = current_main_display_id();
+    let display = CGDisplay::new(display_id);
+    let bounds = display.bounds();
+    DisplayCaptureIdentity::new(
+        display_id,
+        RectBits {
+            x: f64_bits(bounds.origin.x),
+            y: f64_bits(bounds.origin.y),
+            width: f64_bits(bounds.size.width),
+            height: f64_bits(bounds.size.height),
+        },
+        display.pixels_wide(),
+        display.pixels_high(),
+        display_point_pixel_scale(&display),
+    )
+}
+
+/// Run a main-display capture through `cache` within `deadline`.
+///
+/// A fresh entry matching `current_identity()` and `excluded_window_id` skips
+/// `fetch_display`. When `excluded_window_id` is `Some(wid)`, a cached entry is
+/// reused only after `overlay_owned_by_self(wid)` confirms outside the cache
+/// mutex that `wid` still belongs to this process; otherwise the cached entry
+/// is evicted and re-enumerated. If `capture` fails with cached handles, those
+/// handles are evicted immediately and the capture retries at most once with a
+/// fresh fetch while `deadline` still has remaining budget. Fresh handles are
+/// cached only after `capture` succeeds while the live display identity,
+/// overlay ownership, and deadline still hold.
+#[allow(clippy::too_many_arguments)]
+fn capture_with_display_cache<D, W, R, Now, Id, Owned, Fetch, Capture, Release>(
+    cache: &Mutex<MainDisplayCache<D, W>>,
+    excluded_window_id: Option<u32>,
+    deadline: Instant,
+    mut now: Now,
+    mut current_identity: Id,
+    mut overlay_owned_by_self: Owned,
+    mut fetch_display: Fetch,
+    mut capture: Capture,
+    mut release: Release,
+) -> anyhow::Result<R>
+where
+    Now: FnMut() -> Instant,
+    Id: FnMut() -> DisplayCaptureIdentity,
+    Owned: FnMut(u32) -> bool,
+    Fetch: FnMut(
+        DisplayCaptureIdentity,
+        Option<u32>,
+    ) -> anyhow::Result<CachedMainDisplayHandles<D, W>>,
+    Capture: FnMut(&D, Option<&W>) -> anyhow::Result<R>,
+    Release: FnMut(CachedMainDisplayHandles<D, W>),
+{
+    let identity = current_identity();
+    let (cached, evicted) = {
+        let mut guard = lock_main_display_cache(cache);
+        guard.get_at(&identity, excluded_window_id, now())
+    };
+    if let Some(handles) = evicted {
+        release(handles);
+    }
+
+    let mut invalidated_cached_overlay = false;
+    let cached = match cached {
+        Some(cached_handles)
+            if excluded_window_id.is_some_and(|wid| !overlay_owned_by_self(wid)) =>
+        {
+            invalidated_cached_overlay = true;
+            let removed = {
+                let mut guard = lock_main_display_cache(cache);
+                guard.remove_if_ptr_eq(&cached_handles)
+            };
+            if let Some(handles) = removed {
+                release(handles);
+            }
+            release(cached_handles);
+            None
+        }
+        other => other,
+    };
+
+    let first_err = if let Some(cached_handles) = cached {
+        match capture(&cached_handles.display, cached_handles.overlay_handle()) {
+            Ok(result) => {
+                release(cached_handles);
+                return Ok(result);
+            }
+            Err(err) => {
+                let removed = {
+                    let mut guard = lock_main_display_cache(cache);
+                    guard.remove_if_ptr_eq(&cached_handles)
+                };
+                if let Some(handles) = removed {
+                    release(handles);
+                }
+                release(cached_handles);
+                Some(err)
+            }
+        }
+    } else {
+        None
+    };
+
+    if remaining_budget_at(deadline, now()).is_none() {
+        return match first_err {
+            Some(err) => Err(anyhow::anyhow!(
+                "ScreenCaptureKit main display: cached handle capture failed: {err:#}; \
+                 capture deadline expired before retry"
+            )),
+            None => Err(anyhow::anyhow!(
+                "ScreenCaptureKit main display: capture deadline expired"
+            )),
+        };
+    }
+
+    // Re-read the live identity before retrying so a display reconfiguration
+    // that caused the cached-handle failure fetches the new display.
+    let fetch_identity = if first_err.is_some() || invalidated_cached_overlay {
+        current_identity()
+    } else {
+        identity
+    };
+    let fetched_at = now();
+    let fresh = match fetch_display(fetch_identity, excluded_window_id) {
+        Ok(handles) => handles,
+        Err(fetch_err) => {
+            let cleared = {
+                let mut guard = lock_main_display_cache(cache);
+                guard.clear()
+            };
+            if let Some(handles) = cleared {
+                release(handles);
+            }
+            return match first_err {
+                Some(err) => Err(anyhow::anyhow!(
+                    "ScreenCaptureKit main display: cached handle capture failed: {err:#}; \
+                     refresh failed: {fetch_err:#}"
+                )),
+                None => Err(fetch_err),
+            };
+        }
+    };
+
+    if remaining_budget_at(deadline, now()).is_none() {
+        release(fresh);
+        return match first_err {
+            Some(err) => Err(anyhow::anyhow!(
+                "ScreenCaptureKit main display: cached handle capture failed: {err:#}; \
+                 capture deadline expired after refresh"
+            )),
+            None => Err(anyhow::anyhow!(
+                "ScreenCaptureKit main display: capture deadline expired after refresh"
+            )),
+        };
+    }
+
+    match capture(&fresh.display, fresh.overlay_handle()) {
+        Ok(result) => {
+            if current_identity() == fetch_identity
+                && excluded_window_id.is_none_or(&mut overlay_owned_by_self)
+                && remaining_budget_at(deadline, now()).is_some()
+            {
+                let replaced = {
+                    let mut guard = lock_main_display_cache(cache);
+                    guard.insert_at(fetch_identity, fresh.clone(), fetched_at)
+                };
+                if let Some(handles) = replaced {
+                    release(handles);
+                }
+            }
+            release(fresh);
+            Ok(result)
+        }
+        Err(capture_err) => {
+            release(fresh);
+            match first_err {
+                Some(err) => Err(anyhow::anyhow!(
+                    "ScreenCaptureKit main display: cached handle capture failed: {err:#}; \
+                     retry with fresh handle failed: {capture_err:#}"
+                )),
+                None => Err(capture_err),
+            }
+        }
+    }
+}
+
+fn run_main_display_sck_worker(excluded_window_id: Option<u32>) -> anyhow::Result<CapturedImage> {
+    let deadline = Instant::now() + DISPLAY_CAPTURE_NATIVE_TIMEOUT;
+    let result = finish_bounded_worker_with(
+        run_bounded_worker(
+            &DISPLAY_CAPTURE_GATE,
+            "cua-sck-window-capture",
+            "ScreenCaptureKit",
+            DISPLAY_CAPTURE_NATIVE_TIMEOUT,
+            move || screenshot_main_display_sck(excluded_window_id, deadline),
+        ),
+        invalidate_main_display_cache,
+    );
+    result.map_err(NativeWorkerError::into_anyhow)
 }
 
 /// macOS adapter of `cursor_overlay::capture_exclusion`: nothing is hidden on
@@ -1675,8 +3989,8 @@ impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExclud
     fn restore(&self, _window_id: u32) {}
 }
 
-/// Capture the main display for the agent with the Driver's cursor overlay
-/// window left out, and report how that went.
+/// Capture the main display for the agent as PNG bytes with the Driver's
+/// cursor overlay window left out, and report how that went.
 ///
 /// `screencapture` cannot leave a window out and costs a process and a file,
 /// so it is only the fallback when ScreenCaptureKit fails.
@@ -1684,38 +3998,47 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
     Vec<u8>,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
+    let (image, overlay) = screenshot_display_image_excluding_overlay()?;
+    Ok((image.into_png()?, overlay))
+}
+
+/// Capture the main display for the agent with the Driver's cursor overlay
+/// window left out, keeping raw RGBA pixels when ScreenCaptureKit succeeds so
+/// callers can resize and encode once via [`CapturedImage::encode`].
+///
+/// `screencapture` cannot leave a window out and costs a process and a file,
+/// so it is only the fallback when ScreenCaptureKit fails.
+pub fn screenshot_display_image_excluding_overlay() -> anyhow::Result<(
+    CapturedImage,
+    cursor_overlay::capture_exclusion::AgentOverlayCapture,
+)> {
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
     refuse_without_direct_capture_consent()?;
-    crate::display_awake::wake_for_capture()?;
+    wake_for_capture_with(
+        crate::display_awake::wake_for_capture,
+        invalidate_capture_caches,
+    )?;
     capture_excluding_overlays(&OverlayExcluder, |overlay| {
         let Some(&overlay_window_id) = overlay else {
-            return match run_native_capture_worker(
-                display_capture_gate(),
-                DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-                || screenshot_main_display_sck(None),
-            ) {
-                Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
+            return match run_main_display_sck_worker(None) {
+                Ok(image) => Ok((image, ResidualCheck::Clean)),
                 // With `screencapture` off the fallback is this same capture.
                 Err(error) if screencapture_disabled() => Err(error),
                 Err(error) => {
                     tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
-                    Ok((screenshot_display_bytes()?, ResidualCheck::Clean))
+                    Ok((screenshot_display_image()?, ResidualCheck::Clean))
                 }
             };
         };
-        match run_native_capture_worker(
-            display_capture_gate(),
-            DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-            move || screenshot_main_display_sck(Some(overlay_window_id)),
-        ) {
-            Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
+        match run_main_display_sck_worker(Some(overlay_window_id)) {
+            Ok(image) => Ok((image, ResidualCheck::Clean)),
             Err(error) => {
                 tracing::warn!(
                     "ScreenCaptureKit display capture without the overlay failed: {error:#}"
                 );
-                let bytes = screenshot_display_bytes()?;
+                let image = screenshot_display_image()?;
                 Ok((
-                    bytes,
+                    image,
                     ResidualCheck::Residual {
                         reason: format!(
                             "ScreenCaptureKit could not capture the display without the \
@@ -1729,44 +4052,61 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
     })
 }
 
-/// Main display at native pixel size through a ScreenCaptureKit display
-/// filter, with `excluded_window_id` (the overlay) left out. Requires macOS 14
-/// for `SCScreenshotManager`.
-///
-/// `SCScreenshotManager.captureImage(in:)` would skip the shareable-content
-/// query, but macOS keeps the `CGImage` and `IOSurface` of every call alive
-/// for the life of the process.
-fn screenshot_main_display_sck(excluded_window_id: Option<u32>) -> anyhow::Result<Vec<u8>> {
-    use core_graphics::display::CGMainDisplayID;
-    use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
-    use screencapturekit::screenshot_manager::SCScreenshotManager;
-
-    let content = SCShareableContent::get()
-        .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
-    // SAFETY: CGMainDisplayID takes no arguments and only reads WindowServer state.
-    let main_display_id = unsafe { CGMainDisplayID() };
-    let display = content
+fn main_display_from_content(
+    content: &screencapturekit::prelude::SCShareableContent,
+    main_display_id: u32,
+) -> anyhow::Result<screencapturekit::shareable_content::SCDisplay> {
+    content
         .displays()
         .into_iter()
         .find(|display| display.display_id() == main_display_id)
         .ok_or_else(|| {
             anyhow::anyhow!("ScreenCaptureKit does not list the main display {main_display_id}")
-        })?;
+        })
+}
+
+fn fetch_main_display_sck(
+    identity: DisplayCaptureIdentity,
+    excluded_window_id: Option<u32>,
+) -> anyhow::Result<CachedMainDisplaySckHandles> {
+    use screencapturekit::prelude::SCShareableContent;
+
+    let content = SCShareableContent::get()
+        .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
+    let display = main_display_from_content(&content, identity.display_id)?;
     let overlay = excluded_window_id
         .map(|window_id| {
-            content
+            let window = content
                 .windows()
                 .into_iter()
                 .find(|window| window.window_id() == window_id)
                 .ok_or_else(|| {
                     anyhow::anyhow!("ScreenCaptureKit does not list the overlay window {window_id}")
-                })
+                })?;
+            if !overlay_window_owned_by_self(window_id) {
+                anyhow::bail!("overlay window {window_id} is not owned by this process");
+            }
+            Ok::<_, anyhow::Error>((window_id, std::sync::Arc::new(window)))
         })
         .transpose()?;
+    Ok(CachedMainDisplayHandles {
+        display: std::sync::Arc::new(display),
+        overlay,
+    })
+}
 
+fn capture_main_display_with_handle(
+    display: &screencapturekit::shareable_content::SCDisplay,
+    overlay: Option<&screencapturekit::shareable_content::SCWindow>,
+) -> anyhow::Result<CapturedImage> {
+    use screencapturekit::prelude::{SCContentFilter, SCStreamConfiguration};
+    use screencapturekit::screenshot_manager::SCScreenshotManager;
+
+    let excluded: Vec<&screencapturekit::shareable_content::SCWindow> =
+        overlay.into_iter().collect();
     let mut filter = SCContentFilter::create()
-        .with_display(&display)
-        .with_excluding_windows(&overlay.iter().collect::<Vec<_>>())
+        .with_display(display)
+        .with_excluding_windows(&excluded)
         .build();
     // `screencapture` includes the menu bar; keep the same image.
     filter.set_include_menu_bar(true);
@@ -1787,16 +4127,44 @@ fn screenshot_main_display_sck(excluded_window_id: Option<u32>) -> anyhow::Resul
 
     let image = SCScreenshotManager::capture_image(&filter, &config)
         .map_err(|e| anyhow::anyhow!("SCScreenshotManager::capture_image failed: {e}"))?;
-    cgimage_to_png(&image, "main display")
+    cgimage_to_rgba(&image, "main display").map(CapturedImage::Rgba)
+}
+
+/// Main display at native pixel size through a ScreenCaptureKit display
+/// filter, with `excluded_window_id` (the overlay) left out. Requires macOS 14
+/// for `SCScreenshotManager`.
+///
+/// `SCScreenshotManager.captureImage(in:)` would skip the shareable-content
+/// query, but macOS keeps the `CGImage` and `IOSurface` of every call alive
+/// for the life of the process. Repeated captures reuse the short-TTL cached
+/// `SCDisplay` and optional excluded overlay `SCWindow` handles keyed by live
+/// CoreGraphics display geometry and `excluded_window_id` (verifying overlay
+/// owner PID before reuse) to avoid redundant `SCShareableContent::get` IPC
+/// round-trips.
+fn screenshot_main_display_sck(
+    excluded_window_id: Option<u32>,
+    deadline: Instant,
+) -> anyhow::Result<CapturedImage> {
+    capture_with_display_cache(
+        main_display_cache(),
+        excluded_window_id,
+        deadline,
+        Instant::now,
+        current_main_display_identity,
+        overlay_window_owned_by_self,
+        fetch_main_display_sck,
+        capture_main_display_with_handle,
+        release_display_handles,
+    )
 }
 
 /// Skip an implicit capture that would make macOS show its one-time
 /// direct-capture consent over the user's window (CUA-1792).
 fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
-    match crate::capture_consent::capture_blocked_reason() {
-        Some(reason) => Err(anyhow::anyhow!(reason)),
-        None => Ok(()),
-    }
+    check_capture_consent_with(
+        crate::capture_consent::capture_blocked_reason,
+        invalidate_capture_caches,
+    )
 }
 
 /// Take one tiny frame of the main display through ScreenCaptureKit.
@@ -1806,6 +4174,14 @@ fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
 /// the consent appears there, while the user expects system prompts, and not
 /// later over their window. Returns whether the frame came back.
 pub fn capture_probe_frame() -> bool {
+    let ok = capture_probe_frame_inner();
+    if !ok {
+        invalidate_capture_caches();
+    }
+    ok
+}
+
+fn capture_probe_frame_inner() -> bool {
     use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
@@ -1829,12 +4205,55 @@ pub fn capture_probe_frame() -> bool {
     SCScreenshotManager::capture_image(&filter, &config).is_ok()
 }
 
-/// Capture the main display and return (base64-encoded PNG, width, height).
-pub fn screenshot_display() -> anyhow::Result<(String, u32, u32)> {
-    let bytes = screenshot_display_bytes()?;
-    let (w, h) = png_dimensions(&bytes)?;
-    let b64 = BASE64.encode(&bytes);
-    Ok((b64, w, h))
+/// Wall-clock bound for the asynchronous startup ScreenCaptureKit warm-up
+/// probe. Matches `check_permissions`'s explicit direct-capture probe bound.
+const CAPTURE_WARMUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+static CAPTURE_WARMUP: CaptureWarmup = CaptureWarmup::new();
+
+/// Cached process-wide ScreenCaptureKit warm-up readiness.
+///
+/// Never initiates a capture probe; returns `ready: true` only after a real
+/// ScreenCaptureKit capture has completed in this process.
+pub fn capture_readiness() -> cua_driver_core::health_report::CaptureReadiness {
+    CAPTURE_WARMUP.readiness()
+}
+
+/// Trigger an asynchronous, non-blocking ScreenCaptureKit warm-up probe on the
+/// shared window-capture worker when Screen Recording is granted and direct
+/// capture consent is already recorded (so no system prompt is shown).
+///
+/// Safe to call repeatedly; no-ops while already warming or once ready.
+pub fn start_capture_warmup() {
+    let blocked = || {
+        if !crate::permissions::status::screen_recording_granted() {
+            Some("screen_recording_not_granted")
+        } else if !crate::capture_consent::direct_capture_consented() {
+            Some("direct_capture_consent_not_recorded")
+        } else {
+            None
+        }
+    };
+    let _ = CAPTURE_WARMUP.start(
+        "cua-sck-warmup",
+        blocked,
+        || match finish_bounded_worker_with(
+            run_bounded_worker(
+                &WINDOW_CAPTURE_GATE,
+                "cua-sck-warmup-probe",
+                "ScreenCaptureKit",
+                CAPTURE_WARMUP_TIMEOUT,
+                || Ok(capture_probe_frame()),
+            ),
+            invalidate_main_display_cache,
+        ) {
+            Ok(ready) => Ok(ready),
+            Err(NativeWorkerError::TimedOut(_)) => Err("probe_timed_out"),
+            Err(NativeWorkerError::Stalled(_)) => Err("worker_stalled"),
+            Err(NativeWorkerError::Busy(_)) => Err("worker_busy"),
+            Err(NativeWorkerError::Failed(_)) => Err("probe_failed"),
+        },
+    );
 }
 
 // PNG/JPEG/resize/crosshair helpers — re-exports of the shared
@@ -1842,11 +4261,6 @@ pub fn screenshot_display() -> anyhow::Result<(String, u32, u32)> {
 // near-identical to the Windows and Linux versions; the dedup-audit
 // (2026-05) moved them all to one place. See
 // `CUA_DRIVER_RS_DEDUP_AUDIT.md` for the audit trail.
-
-/// Convert raw PNG bytes to JPEG at the given quality (1-95).
-pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> anyhow::Result<Vec<u8>> {
-    cua_driver_core::image_utils::png_bytes_to_jpeg(png_bytes, quality)
-}
 
 /// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
 /// If `max_dim == 0` or the image already fits, returns the original
@@ -1873,7 +4287,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::sync::Arc;
+    use std::sync::mpsc;
 
     /// #5938: a person's `PATH` must not decide which program runs as `screencapture`.
     #[test]
@@ -1934,6 +4348,230 @@ mod tests {
         assert_eq!(native.expect("native capture"), vec![1]);
         let tool = display_capture_with(false, || Ok(vec![2]), || panic!("tool path expected"));
         assert_eq!(tool.expect("tool capture"), vec![2]);
+    }
+
+    fn described(x: f64, y: f64, width: f64, height: f64) -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id: 7,
+            pid: 42,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x,
+                y,
+                width,
+                height,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
+
+    /// A 2x main display with a 1x display on its left.
+    fn mixed_scale_displays() -> [DisplayCandidate; 2] {
+        let display = |display_id, x, width, height, scale: f32| DisplayCandidate {
+            display_id,
+            frame: screencapturekit::cg::CGRect::new(x, 0.0, width, height),
+            scale_bits: scale_to_bits(scale),
+
+            known_scale: Some(scale),
+            is_mirrored: false,
+        };
+        [
+            display(1, 0.0, 1512.0, 982.0, 2.0),
+            display(2, -2560.0, 2560.0, 1440.0, 1.0),
+        ]
+    }
+
+    fn compute(window: &crate::windows::WindowDescription) -> Option<(u32, u32, f64)> {
+        computed_window_size_in(window, &mixed_scale_displays(), 1, |id| {
+            Some(if id == 1 { 2.0 } else { 1.0 })
+        })
+        .map(|((width, height), scale)| (width, height, scale))
+    }
+
+    #[test]
+    fn computed_frame_uses_the_scale_of_the_display_holding_the_window() {
+        assert_eq!(
+            compute(&described(20.0, 30.0, 900.0, 682.0)),
+            Some((1800, 1364, 2.0))
+        );
+        assert_eq!(
+            compute(&described(-2000.0, 30.0, 900.0, 682.0)),
+            Some((900, 682, 1.0))
+        );
+    }
+
+    /// Rounding after scaling, like the capture plan: 100.25 pt is 201 px at
+    /// 2x (200.5 rounds up), not 200.
+    #[test]
+    fn computed_frame_rounds_fractional_bounds_like_the_capture_plan() {
+        assert_eq!(
+            compute(&described(10.5, 10.5, 100.25, 60.2)),
+            Some((201, 120, 2.0))
+        );
+        assert_eq!(
+            compute(&described(-100.5, 10.5, 90.5, 60.4)),
+            Some((91, 60, 1.0))
+        );
+    }
+
+    #[test]
+    fn windows_whose_capture_size_is_uncertain_are_left_to_the_capture() {
+        let base = described(20.0, 30.0, 300.0, 200.0);
+        assert!(compute(&base).is_some());
+
+        let straddling = described(-150.0, 30.0, 300.0, 200.0);
+        let past_the_edge = described(1400.0, 30.0, 300.0, 200.0);
+        let no_bounds = described(0.0, 0.0, 0.0, 0.0);
+        let nan_bounds = described(20.0, 30.0, f64::NAN, 200.0);
+        let inf_bounds = described(20.0, 30.0, 300.0, f64::INFINITY);
+        let mut off_screen = base.clone();
+        off_screen.is_on_screen = false;
+        let mut modal_panel = base.clone();
+        modal_panel.layer = 8;
+        let mut below_normal = base.clone();
+        below_normal.layer = -1;
+        let mut transparent = base.clone();
+        transparent.alpha = 0.0;
+        let mut negative_alpha = base.clone();
+        negative_alpha.alpha = -0.1;
+        for window in [
+            straddling,
+            past_the_edge,
+            no_bounds,
+            nan_bounds,
+            inf_bounds,
+            off_screen,
+            modal_panel,
+            below_normal,
+            transparent,
+            negative_alpha,
+        ] {
+            assert_eq!(compute(&window), None, "{window:?}");
+        }
+
+        // Empty display list, no usable display mode, a scale other than 1x or
+        // 2x, and a second display over the same area (mirrored/overlapping).
+        assert_eq!(computed_window_size_in(&base, &[], 1, |_| Some(2.0)), None);
+        let displays = mixed_scale_displays();
+        for scale in [None, Some(1.5), Some(3.0)] {
+            assert_eq!(
+                computed_window_size_in(&base, &displays, 1, |_| scale),
+                None
+            );
+        }
+        let mut mirrored = displays;
+        mirrored[1].frame = displays[0].frame;
+        assert_eq!(
+            computed_window_size_in(&base, &mirrored, 1, |_| Some(2.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn window_size_certainty_gates_fail_closed_and_short_circuit() {
+        let base = described(20.0, 30.0, 300.0, 200.0);
+        let resolved = |certain: bool| certain.then_some(compute(&base)).flatten();
+
+        // Confirmed top-level window on the active Space (or unreadable Space),
+        // not an Open/Save panel, with consent and Screen Recording granted.
+        assert_eq!(
+            resolved(window_size_is_certain(
+                || Some(None),
+                || Some(true),
+                || false,
+                || true,
+                || true,
+            )),
+            Some((600, 400, 2.0))
+        );
+        assert_eq!(
+            resolved(window_size_is_certain(
+                || Some(None),
+                || None,
+                || false,
+                || true,
+                || true,
+            )),
+            Some((600, 400, 2.0))
+        );
+
+        // Attached sheet / child window or unavailable parent query fails closed
+        // before running Space, panel, consent, or Screen Recording checks.
+        for parent in [Some(Some(99)), None] {
+            assert!(!window_size_is_certain(
+                || parent,
+                || panic!("Space check should short-circuit for parent {parent:?}"),
+                || panic!("panel check should short-circuit"),
+                || panic!("consent check should short-circuit"),
+                || panic!("Screen Recording check should short-circuit"),
+            ));
+        }
+
+        // Off-Space window fails closed before scanning panels or checking TCC.
+        assert!(!window_size_is_certain(
+            || Some(None),
+            || Some(false),
+            || panic!("panel check should short-circuit when off-Space"),
+            || panic!("consent check should short-circuit when off-Space"),
+            || panic!("Screen Recording check should short-circuit when off-Space"),
+        ));
+
+        // Open/Save panel fails closed before checking consent or TCC.
+        assert!(!window_size_is_certain(
+            || Some(None),
+            || Some(true),
+            || true,
+            || panic!("consent check should short-circuit for Open/Save panel"),
+            || panic!("Screen Recording check should short-circuit for Open/Save panel"),
+        ));
+
+        // Missing direct-capture consent or Screen Recording grant fails closed.
+        assert!(!window_size_is_certain(
+            || Some(None),
+            || Some(true),
+            || false,
+            || false,
+            || panic!("Screen Recording check should short-circuit without consent"),
+        ));
+        assert!(!window_size_is_certain(
+            || Some(None),
+            || Some(true),
+            || false,
+            || true,
+            || false,
+        ));
+    }
+
+    /// Reads the size of every window on screen both ways. It captures, sends
+    /// no input, and prints ids and sizes only.
+    #[test]
+    #[ignore = "needs a desktop session and the Screen Recording grant"]
+    fn computed_frames_match_real_captures() {
+        let mut compared = 0;
+        for window in crate::windows::visible_windows_without_spaces() {
+            let id = window.window_id;
+            let Some(described) = crate::windows::describe_window(id) else {
+                continue;
+            };
+            let Some((computed, scale)) = computed_window_size(&described) else {
+                eprintln!("window {id}: left to the capture");
+                continue;
+            };
+            let captured = screenshot_window_image(id)
+                .and_then(|image| image.dimensions())
+                .expect("capture");
+            // A window resized in between proves nothing either way.
+            if crate::windows::window_bounds_by_id(id).as_ref() != Some(&described.bounds) {
+                continue;
+            }
+            eprintln!("window {id}: {captured:?} at {scale}x");
+            assert_eq!(computed, captured, "window {id}");
+            compared += 1;
+        }
+        assert!(compared > 0, "no window could be compared");
     }
 
     fn png(bytes: Vec<u8>) -> CapturedImage {
@@ -2035,6 +4673,8 @@ mod tests {
             display_id: 1,
             frame: display_frame,
             scale_bits: scale_to_bits(2.0),
+
+            known_scale: Some(2.0),
             is_mirrored: false,
         }];
 
@@ -2100,18 +4740,24 @@ mod tests {
             display_id: 10,
             frame: shared_frame,
             scale_bits: scale_to_bits(1.0),
+
+            known_scale: Some(1.0),
             is_mirrored: false,
         };
         let secondary_hi = DisplayCandidate {
             display_id: 2,
             frame: shared_frame,
             scale_bits: scale_to_bits(2.0),
+
+            known_scale: Some(2.0),
             is_mirrored: false,
         };
         let mirror_dest = DisplayCandidate {
             display_id: 1,
             frame: shared_frame,
             scale_bits: scale_to_bits(3.0),
+
+            known_scale: Some(3.0),
             is_mirrored: true,
         };
 
@@ -2162,6 +4808,8 @@ mod tests {
             display_id: 5,
             frame: shared_frame,
             scale_bits: scale_to_bits(2.0),
+
+            known_scale: Some(2.0),
             is_mirrored: false,
         };
         let (idx_e, _) = select_display_crop(
@@ -2325,40 +4973,37 @@ mod tests {
             height: 1,
             rgba: vec![10, 20, 30, 255],
         });
+        let matched = |image| CaptureIdentityValidation::Matched(CapturedWindow::unverified(image));
         assert!(is_fully_transparent_image(&transparent));
         assert!(!is_fully_transparent_image(&opaque));
+        assert!(!matched(transparent.clone()).has_verified_pixels());
+        assert!(matched(opaque.clone()).has_verified_pixels());
+        assert!(!matched(png(Vec::new())).has_verified_pixels());
 
         let fallback_calls = Cell::new(0u32);
-        let got = capture_with_transparent_fallback(
-            true,
-            CaptureIdentityValidation::Matched(transparent.clone()),
-            || {
-                fallback_calls.set(fallback_calls.get() + 1);
-                Ok(CaptureIdentityValidation::Matched(opaque.clone()))
-            },
-        )
+        let got = capture_with_transparent_fallback(true, matched(transparent.clone()), || {
+            fallback_calls.set(fallback_calls.get() + 1);
+            Ok(matched(opaque.clone()))
+        })
         .expect("fallback succeeds");
         assert_eq!(fallback_calls.get(), 1);
-        assert!(matches!(got, CaptureIdentityValidation::Matched(img) if img == opaque));
+        assert!(matches!(got, CaptureIdentityValidation::Matched(w) if w.image == opaque));
 
         // Opaque display-cropped frame does not invoke fallback.
-        let got_opaque = capture_with_transparent_fallback(
-            true,
-            CaptureIdentityValidation::Matched(opaque.clone()),
-            || panic!("opaque crop must not fall back"),
-        )
+        let got_opaque = capture_with_transparent_fallback(true, matched(opaque.clone()), || {
+            panic!("opaque crop must not fall back")
+        })
         .expect("opaque returned directly");
-        assert!(matches!(got_opaque, CaptureIdentityValidation::Matched(img) if img == opaque));
+        assert!(matches!(got_opaque, CaptureIdentityValidation::Matched(w) if w.image == opaque));
 
         // Already on desktopIndependentWindow: do not recurse on transparent frame.
-        let got_non_crop = capture_with_transparent_fallback(
-            false,
-            CaptureIdentityValidation::Matched(transparent.clone()),
-            || panic!("non-cropped plan must not fall back"),
-        )
-        .expect("non-cropped transparent returned directly");
+        let got_non_crop =
+            capture_with_transparent_fallback(false, matched(transparent.clone()), || {
+                panic!("non-cropped plan must not fall back")
+            })
+            .expect("non-cropped transparent returned directly");
         assert!(
-            matches!(got_non_crop, CaptureIdentityValidation::Matched(img) if img == transparent)
+            matches!(got_non_crop, CaptureIdentityValidation::Matched(w) if w.image == transparent)
         );
 
         // Identity change flows through to normal retry logic.
@@ -2402,6 +5047,120 @@ mod tests {
         );
     }
 
+    /// The GPU downscale must land on the encoder's own output size and cover
+    /// it with exactly the window, or clicks aimed from the frame would drift.
+    #[test]
+    fn downscaled_window_config_matches_the_encoder_size_and_fills_it() {
+        use screencapturekit::cg::CGRect;
+        let crop = CGRect::new(40.0, 25.0, 151.0, 94.5);
+        let native = (302, 189);
+        for max_dim in [156, 100, 77] {
+            let config = downscaled_window_config(native, Some(crop), max_dim).expect("downscaled");
+            let size = (config.width(), config.height());
+            let frame = CapturedImage::Rgba(RgbaFrame {
+                width: native.0,
+                height: native.1,
+                rgba: vec![0x5a; native.0 as usize * native.1 as usize * 4],
+            });
+            let quality = cua_driver_core::image_utils::ScreenshotEncoding::Jpeg { quality: 1 };
+            let (_, w, h) = frame.encode(max_dim, quality).expect("encode");
+            assert_eq!(size, (w, h), "max_dim {max_dim}");
+            // A second cap at the same limit must leave the frame alone.
+            assert_eq!(capped_dimensions(size.0, size.1, max_dim), size);
+            let rect = config.source_rect();
+            assert_eq!(
+                (
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height
+                ),
+                (40.0, 25.0, 151.0, 94.5)
+            );
+            assert!(!config.shows_cursor());
+            assert!(!config.preserves_aspect_ratio(), "no letterbox");
+        }
+    }
+
+    #[test]
+    fn windows_that_fit_or_have_no_exact_source_rect_are_captured_natively() {
+        use screencapturekit::cg::CGRect;
+        let crop = Some(CGRect::new(0.0, 0.0, 700.0, 500.0));
+        assert!(downscaled_window_config((1400, 1000), crop, 0).is_none());
+        assert!(downscaled_window_config((1400, 1000), crop, 1400).is_none());
+        assert!(downscaled_window_config((1400, 1000), crop, 1568).is_none());
+        assert!(downscaled_window_config((1400, 1000), None, 800).is_none());
+    }
+
+    #[test]
+    fn native_dimensions_prefer_the_size_before_the_gpu_downscale() {
+        let image = CapturedImage::Rgba(RgbaFrame {
+            width: 2,
+            height: 1,
+            rgba: vec![255; 8],
+        });
+        assert_eq!(native_dimensions(&image, None).unwrap(), (2, 1));
+        assert_eq!(native_dimensions(&image, Some((4, 2))).unwrap(), (4, 2));
+        assert!(native_dimensions(&png(vec![1, 2, 3]), None).is_err());
+    }
+
+    /// Captures every window that ScreenCaptureKit can downscale both ways and
+    /// checks the two images line up: a shift of the GPU image by even one
+    /// pixel must match the resized native image worse than no shift.
+    #[test]
+    #[ignore = "needs a desktop session and the Screen Recording grant"]
+    fn gpu_downscale_lines_up_with_the_native_capture() {
+        const MAX_DIM: u32 = 700;
+        let capture = |id, max_dim| {
+            let deadline = Instant::now() + DEFAULT_WINDOW_CAPTURE_TIMEOUT;
+            screenshot_window_image_within(id, deadline, false, None, max_dim)
+        };
+        let mut compared = 0;
+        for window in crate::windows::visible_windows_without_spaces() {
+            let id = window.window_id;
+            let scaled = capture(id, MAX_DIM);
+            let Some(native_size) = scaled.native_size else {
+                eprintln!("window {id}: captured natively");
+                continue;
+            };
+            let CapturedImage::Rgba(gpu) = scaled.result.expect("scaled capture") else {
+                panic!("a downscaled frame holds raw pixels");
+            };
+            let native = capture(id, 0);
+            assert_eq!(native.native_size, None);
+            let native = native.result.expect("native capture");
+            if native.dimensions().expect("dimensions") != native_size {
+                continue; // Resized in between.
+            }
+            let encoding = cua_driver_core::image_utils::ScreenshotEncoding::Png;
+            let (png, w, h) = native.encode(MAX_DIM, encoding).expect("encode");
+            assert_eq!((w, h), (gpu.width, gpu.height), "window {id}");
+            let cpu = image::load_from_memory(&png).expect("decode").into_rgba8();
+            let difference = |dx: i64, dy: i64| -> f64 {
+                let (w, h) = (i64::from(w), i64::from(h));
+                let mut total = 0u64;
+                for y in 1..h - 1 {
+                    for x in 1..w - 1 {
+                        let at = (((y + dy) * w + x + dx) * 4) as usize;
+                        let want = cpu.get_pixel(x as u32, y as u32).0;
+                        total += (0..3)
+                            .map(|c| u64::from(gpu.rgba[at + c].abs_diff(want[c])))
+                            .sum::<u64>();
+                    }
+                }
+                total as f64 / (w * h) as f64
+            };
+            let aligned = difference(0, 0);
+            eprintln!("window {id}: {native_size:?} -> {w}x{h}, mean difference {aligned:.3}");
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let shifted = difference(dx, dy);
+                assert!(aligned <= shifted, "window {id} drifted by ({dx}, {dy})");
+            }
+            compared += 1;
+        }
+        assert!(compared > 0, "no window could be compared");
+    }
+
     /// Regression for trycua/cua#5476: with the pointer outside the window,
     /// a pointer-showing window capture came back scaled and offset while
     /// still sized like the window, so clicks aimed from it missed by ~37 px.
@@ -2412,102 +5171,134 @@ mod tests {
         assert_eq!((config.width(), config.height()), (1240, 900));
     }
 
+    fn backend_err(message: &str) -> BackendAttemptError {
+        BackendAttemptError {
+            outcome: CaptureAttemptOutcome::Error,
+            error: anyhow::anyhow!("{message}"),
+        }
+    }
+
+    fn generous_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
     #[test]
     fn off_space_window_uses_skylight_before_public_backends() {
         let public_calls = Cell::new(0u32);
-        let got = capture_window_with_space_route(
+        let outcome = capture_window_with_budget(
             7,
             true,
-            |_| {
+            generous_deadline(),
+            |_, _| {
                 public_calls.set(public_calls.get() + 1);
-                anyhow::bail!("public backends must not run when SkyLight succeeds off-Space")
+                Err(backend_err("sck must not run when SkyLight succeeds"))
             },
-            |window_id| Ok(png(format!("sky-{window_id}").into_bytes())),
-        )
-        .expect("off-Space SkyLight capture should succeed");
-        assert_eq!(got, png(b"sky-7".to_vec()));
+            |_, _| {
+                public_calls.set(public_calls.get() + 1);
+                Err(backend_err("shell must not run when SkyLight succeeds"))
+            },
+            |window_id, _| Ok(png(format!("sky-{window_id}").into_bytes())),
+        );
+        assert_eq!(outcome.result.unwrap(), png(b"sky-7".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
+        assert!(!outcome.timed_out);
         assert_eq!(public_calls.get(), 0);
     }
 
     #[test]
     fn off_space_skylight_failure_falls_back_to_public_backends() {
-        let got = capture_window_with_space_route(
+        let outcome = capture_window_with_budget(
             7,
             true,
-            |_| Ok(png(b"public".to_vec())),
-            |_| anyhow::bail!("SPI missing"),
-        )
-        .expect("public fallback should run");
-        assert_eq!(got, png(b"public".to_vec()));
+            generous_deadline(),
+            |_, _| Ok(png(b"public".to_vec())),
+            |_, _| Err(backend_err("shell unused")),
+            |_, _| Err(backend_err("SPI missing")),
+        );
+        assert_eq!(outcome.result.unwrap(), png(b"public".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Screencapturekit));
 
-        let got = capture_window_with_space_route(
+        let outcome = capture_window_with_budget(
             7,
             true,
-            |_| Ok(png(b"public".to_vec())),
-            |_| Ok(png(Vec::new())),
-        )
-        .expect("empty SkyLight bytes fall back");
-        assert_eq!(got, png(b"public".to_vec()));
+            generous_deadline(),
+            |_, _| Ok(png(b"public".to_vec())),
+            |_, _| Err(backend_err("shell unused")),
+            |_, _| Ok(png(Vec::new())),
+        );
+        assert_eq!(outcome.result.unwrap(), png(b"public".to_vec()));
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Empty);
+        assert_eq!(outcome.attempts[1].outcome, CaptureAttemptOutcome::Ok);
     }
 
     #[test]
     fn on_space_window_uses_public_backends_and_skylight_last() {
         let sky_calls = Cell::new(0u32);
-        let got = capture_window_with_space_route(
+        let outcome = capture_window_with_budget(
             7,
             false,
-            |_| Ok(png(b"public".to_vec())),
-            |_| {
+            generous_deadline(),
+            |_, _| Ok(png(b"public".to_vec())),
+            |_, _| Err(backend_err("shell unused")),
+            |_, _| {
                 sky_calls.set(sky_calls.get() + 1);
                 Ok(png(b"sky".to_vec()))
             },
-        )
-        .expect("public capture should succeed");
-        assert_eq!(got, png(b"public".to_vec()));
+        );
+        assert_eq!(outcome.result.unwrap(), png(b"public".to_vec()));
         assert_eq!(
             sky_calls.get(),
             0,
             "SkyLight must not run when public capture works"
         );
 
-        let got = capture_window_with_space_route(
+        let outcome = capture_window_with_budget(
             7,
             false,
-            |_| anyhow::bail!("sck and shell failed"),
-            |_| Ok(png(b"sky".to_vec())),
-        )
-        .expect("SkyLight is the last resort");
-        assert_eq!(got, png(b"sky".to_vec()));
+            generous_deadline(),
+            |_, _| Err(backend_err("sck failed")),
+            |_, _| Err(backend_err("shell failed")),
+            |_, _| Ok(png(b"sky".to_vec())),
+        );
+        assert_eq!(outcome.result.unwrap(), png(b"sky".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
     }
 
     #[test]
     fn space_route_errors_keep_every_backend_context() {
-        let off = capture_window_with_space_route(
+        let off = capture_window_with_budget(
             7,
             true,
-            |_| anyhow::bail!("public denied"),
-            |_| anyhow::bail!("sky denied"),
-        )
-        .expect_err("all backends fail")
-        .to_string();
+            generous_deadline(),
+            |_, _| Err(backend_err("sck denied")),
+            |_, _| Err(backend_err("shell denied")),
+            |_, _| Err(backend_err("sky denied")),
+        );
+        assert!(!off.timed_out);
+        let msg = off.result.unwrap_err().to_string();
         assert!(
-            off.contains("another Space")
-                && off.contains("sky denied")
-                && off.contains("public denied"),
-            "{off}"
+            msg.contains("another Space")
+                && msg.contains("sky denied")
+                && msg.contains("sck denied")
+                && msg.contains("shell denied"),
+            "{msg}"
         );
 
-        let on = capture_window_with_space_route(
+        let on = capture_window_with_budget(
             7,
             false,
-            |_| anyhow::bail!("public denied"),
-            |_| anyhow::bail!("sky denied"),
-        )
-        .expect_err("all backends fail")
-        .to_string();
+            generous_deadline(),
+            |_, _| Err(backend_err("sck denied")),
+            |_, _| Err(backend_err("shell denied")),
+            |_, _| Err(backend_err("sky denied")),
+        );
+        assert!(!on.timed_out);
+        let msg = on.result.unwrap_err().to_string();
         assert!(
-            on.contains("public denied") && on.contains("sky denied"),
-            "{on}"
+            msg.contains("sck denied")
+                && msg.contains("shell denied")
+                && msg.contains("sky denied"),
+            "{msg}"
         );
     }
 
@@ -2564,7 +5355,7 @@ mod tests {
 
     #[test]
     fn native_window_capture_short_circuits_shell_fallback() {
-        let png = cua_driver_core::image_utils::encode_rgba_to_png(&[0, 0, 0, 255], 1, 1)
+        let encoded = cua_driver_core::image_utils::encode_rgba_to_png(&[0, 0, 0, 255], 1, 1)
             .expect("encode 1x1 PNG");
 
         let native_calls = Rc::new(Cell::new(0u32));
@@ -2573,22 +5364,26 @@ mod tests {
 
         let native_calls_n = Rc::clone(&native_calls);
         let native_window_id_n = Rc::clone(&native_window_id);
-        let png_n = png.clone();
+        let png_n = encoded.clone();
         let fallback_calls_f = Rc::clone(&fallback_calls);
 
-        let got = capture_window_with_backends(
+        let outcome = capture_window_with_budget(
             42,
-            move |window_id| {
+            false,
+            generous_deadline(),
+            move |window_id, _| {
                 native_calls_n.set(native_calls_n.get() + 1);
                 native_window_id_n.set(Some(window_id));
-                Ok(CapturedImage::Png(png_n))
+                Ok(CapturedImage::Png(png_n.clone()))
             },
-            move |_window_id| {
+            move |_window_id, _| {
                 fallback_calls_f.set(fallback_calls_f.get() + 1);
-                anyhow::bail!("shell fallback must not run when native succeeds");
+                Err(backend_err(
+                    "shell fallback must not run when native succeeds",
+                ))
             },
-        )
-        .expect("native capture should succeed");
+            |_, _| Err(backend_err("skylight must not run when native succeeds")),
+        );
 
         assert_eq!(native_calls.get(), 1, "native backend called once");
         assert_eq!(
@@ -2598,36 +5393,49 @@ mod tests {
         );
         assert_eq!(fallback_calls.get(), 0, "shell fallback must not run");
         assert_eq!(
-            got,
-            CapturedImage::Png(png),
+            outcome.result.expect("native capture should succeed"),
+            CapturedImage::Png(encoded),
             "helper returns native PNG bytes verbatim"
         );
     }
 
     #[test]
     fn empty_native_capture_uses_shell_fallback() {
-        let got = capture_window_with_backends(
+        let outcome = capture_window_with_budget(
             42,
-            |_| Ok(png(Vec::new())),
-            |window_id| Ok(png(format!("fallback-{window_id}").into_bytes())),
-        )
-        .expect("empty native capture should fall back");
+            false,
+            generous_deadline(),
+            |_, _| Ok(png(Vec::new())),
+            |window_id, _| Ok(png(format!("fallback-{window_id}").into_bytes())),
+            |_, _| Err(backend_err("skylight unused")),
+        );
 
-        assert_eq!(got, png(b"fallback-42".to_vec()));
+        assert_eq!(
+            outcome
+                .result
+                .expect("empty native capture should fall back"),
+            png(b"fallback-42".to_vec())
+        );
+        assert_eq!(outcome.backend, Some(CaptureBackend::Screencapture));
     }
 
     #[test]
     fn capture_error_preserves_native_and_fallback_contexts() {
-        let error = capture_window_with_backends(
+        let error = capture_window_with_budget(
             42,
-            |_| anyhow::bail!("native denied"),
-            |_| anyhow::bail!("fallback denied"),
+            false,
+            generous_deadline(),
+            |_, _| Err(backend_err("native denied")),
+            |_, _| Err(backend_err("fallback denied")),
+            |_, _| Err(backend_err("skylight denied")),
         )
-        .expect_err("both capture backends should fail")
+        .result
+        .expect_err("all capture backends should fail")
         .to_string();
 
         assert!(error.contains("native denied"), "{error}");
         assert!(error.contains("fallback denied"), "{error}");
+        assert!(error.contains("skylight denied"), "{error}");
     }
 
     #[test]
@@ -2722,10 +5530,14 @@ mod tests {
             display,
         );
 
-        let outcome =
-            capture_then_validate_identity(before, || Ok(png(vec![1, 2, 3])), || Ok(after))
-                .expect("capture and identity read succeed");
+        let outcome = capture_then_validate_identity(
+            before,
+            || Ok(CapturedWindow::unverified(png(vec![1, 2, 3]))),
+            || Ok((None, after)),
+        )
+        .expect("capture and identity read succeed");
 
+        assert!(!outcome.has_verified_pixels());
         assert!(matches!(
             outcome,
             CaptureIdentityValidation::Changed(identity) if identity == after
@@ -2733,46 +5545,14 @@ mod tests {
     }
 
     #[test]
-    fn native_capture_gate_allows_only_one_worker_until_permit_drops() {
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
-
-        let permit = GATE.try_acquire().expect("first worker acquires gate");
-        assert!(
-            matches!(GATE.try_acquire(), Err(NativeCaptureState::InFlight { .. })),
-            "a second worker must fall back while the first is active"
-        );
-
-        drop(permit);
-        assert!(
-            GATE.try_acquire().is_ok(),
-            "gate reopens only when the worker-owned permit drops"
-        );
-    }
-
-    #[test]
-    fn late_timeout_cannot_mark_a_newer_permit_stalled() {
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
-
-        let stale_ticket = GATE.try_acquire().expect("first permit").ticket;
-        let current = GATE.try_acquire().expect("gate idle after drop");
-        GATE.mark_stalled(stale_ticket);
-        assert_eq!(
-            *GATE.lock(),
-            NativeCaptureState::InFlight {
-                ticket: current.ticket
-            }
-        );
-    }
-
-    #[test]
     fn pooled_native_worker_returns_work_result_and_error() {
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
+        let gate = open_gate();
 
-        let ok = run_native_capture_worker(&GATE, Duration::from_secs(5), || Ok(7u8));
+        let ok = run_native_capture_worker(&gate, Duration::from_secs(5), || Ok(7u8));
         assert_eq!(ok.expect("work result flows through the pooled worker"), 7);
 
         let err: anyhow::Result<u8> =
-            run_native_capture_worker(&GATE, Duration::from_secs(5), || {
+            run_native_capture_worker(&gate, Duration::from_secs(5), || {
                 Err(anyhow::anyhow!("boom"))
             });
         assert!(err
@@ -2782,62 +5562,2124 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_native_worker_blocks_replacement_until_original_returns() {
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
-        static SPAWNED_WORK: AtomicUsize = AtomicUsize::new(0);
-        let (started_sender, started_receiver) = mpsc::channel();
-        let (release_sender, release_receiver) = mpsc::channel();
-
-        let first_caller = std::thread::spawn(move || {
-            run_native_capture_worker(&GATE, Duration::from_millis(10), move || {
-                SPAWNED_WORK.fetch_add(1, AtomicOrdering::SeqCst);
-                started_sender.send(()).expect("worker reports it started");
-                release_receiver
-                    .recv()
-                    .expect("test releases stalled worker");
+    fn a_blocked_native_worker_times_out_then_refuses_as_stalled() {
+        let gate = open_gate();
+        let (release, blocked) = mpsc::channel::<()>();
+        let first = run_bounded_worker(
+            &gate,
+            "test-skylight-worker",
+            "SkyLight",
+            Duration::from_millis(50),
+            move || {
+                let _ = blocked.recv();
                 Ok(1u8)
-            })
-        });
-        started_receiver
-            .recv()
-            .expect("first worker starts before its timeout is observed");
-        let first = first_caller.join().expect("first caller joins");
-        assert!(first
-            .expect_err("stalled worker times out")
-            .to_string()
-            .contains("timed out"));
-
-        let second = run_native_capture_worker(&GATE, Duration::from_secs(1), || {
-            SPAWNED_WORK.fetch_add(1, AtomicOrdering::SeqCst);
-            Ok(2u8)
+            },
+        );
+        assert!(
+            matches!(&first, Err(NativeWorkerError::TimedOut(message)) if message == "SkyLight capture timed out after 50 ms"),
+            "{first:?}"
+        );
+        let second = run_native_capture_worker(&gate, Duration::from_secs(1), || {
+            unreachable!("a refused worker must not start") as anyhow::Result<u8>
         });
         assert!(second
-            .expect_err("replacement is refused while original remains blocked")
+            .unwrap_err()
             .to_string()
             .contains("timed-out ScreenCaptureKit worker is still blocked"));
-        assert_eq!(
-            SPAWNED_WORK.load(AtomicOrdering::SeqCst),
-            1,
-            "refused replacement must not spawn"
+        release.send(()).expect("release the original worker");
+    }
+
+    #[test]
+    fn unified_deadline_stops_fallback_chain_and_marks_timed_out() {
+        let shell_calls = Cell::new(0u32);
+        let sky_calls = Cell::new(0u32);
+        let outer_deadline = Instant::now() + Duration::from_millis(60);
+
+        let outcome = capture_window_with_budget(
+            9,
+            false,
+            outer_deadline,
+            |_, _| {
+                if let Some(remaining) = remaining_budget(outer_deadline) {
+                    std::thread::sleep(remaining + Duration::from_millis(15));
+                }
+                Err(BackendAttemptError {
+                    outcome: CaptureAttemptOutcome::Timeout,
+                    error: anyhow::anyhow!("ScreenCaptureKit timed out"),
+                })
+            },
+            |_, _| {
+                shell_calls.set(shell_calls.get() + 1);
+                Err(backend_err("shell must not start after deadline"))
+            },
+            |_, _| {
+                sky_calls.set(sky_calls.get() + 1);
+                Err(backend_err("skylight must not start after deadline"))
+            },
         );
 
-        release_sender.send(()).expect("release original worker");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while *GATE.lock() != NativeCaptureState::Idle && Instant::now() < deadline {
+        assert!(outcome.result.is_err());
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.backend, None);
+        assert_eq!(shell_calls.get(), 0);
+        assert_eq!(sky_calls.get(), 0);
+        assert_eq!(outcome.attempts.len(), 3);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Timeout);
+        assert_eq!(
+            outcome.attempts[1].outcome,
+            CaptureAttemptOutcome::SkippedBudget
+        );
+        assert_eq!(
+            outcome.attempts[2].outcome,
+            CaptureAttemptOutcome::SkippedBudget
+        );
+    }
+
+    #[test]
+    fn backend_deadline_reserves_fallback_budget_and_grants_full_slice_to_last_backend() {
+        let now = Instant::now();
+        let ms = |n| Duration::from_millis(n);
+
+        // On-space with default 5 s budget and shell enabled:
+        // SCK gets 70% (3.5 s), shell keeps 1 s for SkyLight (500 ms), SkyLight gets all 1 s.
+        let sck_on = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(5_000),
+            &[CaptureBackend::Screencapture, CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(sck_on.duration_since(now), ms(3_500));
+
+        let shell_on = backend_deadline(
+            CaptureBackend::Screencapture,
+            now,
+            ms(1_500),
+            &[CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(shell_on.duration_since(now), ms(500));
+
+        // If SCK failed immediately with full 5 s left, shell gets 4 s while reserving 1 s for SkyLight.
+        let shell_full = backend_deadline(
+            CaptureBackend::Screencapture,
+            now,
+            ms(5_000),
+            &[CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(shell_full.duration_since(now), ms(4_000));
+
+        // With shell disabled on-space, SCK still caps at 70% because SkyLight follows,
+        // so SkyLight receives the remaining 30% (1.5 s of a 5 s budget).
+        let sck_on_no_shell = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(5_000),
+            &[CaptureBackend::Screencapture, CaptureBackend::Skylight],
+            true,
+        );
+        assert_eq!(sck_on_no_shell.duration_since(now), ms(3_500));
+
+        // Final backend receives 100% of remaining budget.
+        let sky_last = backend_deadline(CaptureBackend::Skylight, now, ms(1_000), &[], false);
+        assert_eq!(sky_last.duration_since(now), ms(1_000));
+
+        // Smaller deadlines still split proportionally without starving fallbacks.
+        let sck_small = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(500),
+            &[CaptureBackend::Screencapture, CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(sck_small.duration_since(now), ms(350));
+
+        let shell_small = backend_deadline(
+            CaptureBackend::Screencapture,
+            now,
+            ms(270),
+            &[CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(shell_small.duration_since(now), ms(90));
+
+        // Off-space order: [Skylight, SCK, Screencapture].
+        // When shell is enabled, SCK reserves 30% for it; when shell is disabled, SCK is last and gets 100%.
+        let sck_off_with_shell = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(1_500),
+            &[CaptureBackend::Screencapture],
+            false,
+        );
+        assert_eq!(sck_off_with_shell.duration_since(now), ms(1_050));
+
+        let sck_off_no_shell = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(1_500),
+            &[CaptureBackend::Screencapture],
+            true,
+        );
+        assert_eq!(sck_off_no_shell.duration_since(now), ms(1_500));
+    }
+
+    #[test]
+    fn sck_timeout_skips_shell_and_leaves_budget_for_skylight_fallback() {
+        let shell_calls = Cell::new(0u32);
+        let sky_remaining_ms = Cell::new(0u128);
+        let started = Instant::now();
+        let clock = Cell::new(started);
+        let outer_deadline = started + Duration::from_millis(600);
+
+        let outcome = capture_window_with_clock(
+            11,
+            false,
+            false,
+            outer_deadline,
+            || clock.get(),
+            |_, attempt_deadline| {
+                clock.set(clock.get().max(attempt_deadline));
+                Err(BackendAttemptError {
+                    outcome: CaptureAttemptOutcome::Timeout,
+                    error: anyhow::anyhow!("ScreenCaptureKit timed out at share"),
+                })
+            },
+            |_, _| {
+                shell_calls.set(shell_calls.get() + 1);
+                Err(backend_err(
+                    "screencapture must be skipped after SCK timeout",
+                ))
+            },
+            |window_id, attempt_deadline| {
+                sky_remaining_ms.set(
+                    remaining_budget_at(attempt_deadline, clock.get())
+                        .unwrap_or(Duration::ZERO)
+                        .as_millis(),
+                );
+                Ok(png(format!("sky-{window_id}").into_bytes()))
+            },
+        );
+
+        assert_eq!(outcome.result.unwrap(), png(b"sky-11".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
+        assert!(!outcome.timed_out);
+        assert_eq!(shell_calls.get(), 0);
+        assert!(
+            sky_remaining_ms.get() > 0,
+            "SkyLight must receive positive remaining budget after SCK times out"
+        );
+        assert_eq!(outcome.attempts.len(), 3);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Timeout);
+        assert_eq!(
+            outcome.attempts[1].outcome,
+            CaptureAttemptOutcome::SkippedBudget
+        );
+        assert_eq!(outcome.attempts[2].outcome, CaptureAttemptOutcome::Ok);
+        assert!(
+            clock.get() < outer_deadline,
+            "bounded fallback chain overran: {:?} >= {:?}",
+            clock.get().saturating_duration_since(started),
+            outer_deadline.duration_since(started),
+        );
+    }
+
+    #[test]
+    fn sck_fast_error_and_shell_timeout_still_leave_budget_for_skylight_fallback() {
+        let sky_remaining_ms = Cell::new(0u128);
+        let started = Instant::now();
+        let clock = Cell::new(started);
+        let outer_deadline = started + Duration::from_millis(2_500);
+
+        let outcome = capture_window_with_clock(
+            12,
+            false,
+            false,
+            outer_deadline,
+            || clock.get(),
+            |_, _| {
+                clock.set(clock.get() + Duration::from_millis(20));
+                Err(backend_err("unsupported filter"))
+            },
+            |_, attempt_deadline| {
+                clock.set(clock.get().max(attempt_deadline));
+                Err(BackendAttemptError {
+                    outcome: CaptureAttemptOutcome::Timeout,
+                    error: anyhow::anyhow!("screencapture timed out at share"),
+                })
+            },
+            |window_id, attempt_deadline| {
+                sky_remaining_ms.set(
+                    remaining_budget_at(attempt_deadline, clock.get())
+                        .unwrap_or(Duration::ZERO)
+                        .as_millis(),
+                );
+                Ok(png(format!("sky-{window_id}").into_bytes()))
+            },
+        );
+
+        assert_eq!(outcome.result.unwrap(), png(b"sky-12".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
+        assert!(!outcome.timed_out);
+        assert_eq!(sky_remaining_ms.get(), 1_000);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Error);
+        assert_eq!(outcome.attempts[1].outcome, CaptureAttemptOutcome::Timeout);
+        assert_eq!(outcome.attempts[2].outcome, CaptureAttemptOutcome::Ok);
+    }
+
+    #[test]
+    fn subprocess_timeout_kills_and_reaps_child_at_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("child.pid");
+        let stderr_file = dir.path().join("stderr.txt");
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf '%s' \"$$\" > \"$1\"; exec /bin/sleep 60",
+            "sh",
+            pid_file.to_str().expect("utf-8 pid path"),
+        ]);
+
+        let started = Instant::now();
+        let err = run_command_with_deadline(
+            &mut command,
+            &stderr_file,
+            started + Duration::from_millis(300),
+        )
+        .expect_err("hung subprocess must time out");
+        assert!(matches!(err, SubprocessError::TimedOut { .. }), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout returned too late: {:?}",
+            started.elapsed()
+        );
+
+        let pid_text = std::fs::read_to_string(&pid_file).expect("child recorded its pid");
+        let pid: libc::pid_t = pid_text.trim().parse().expect("numeric pid");
+        // SAFETY: `kill(pid, 0)` only checks process existence without sending a signal.
+        let rc = unsafe { libc::kill(pid, 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(rc, -1, "timed-out child {pid} must be terminated");
+        assert_eq!(
+            errno,
+            Some(libc::ESRCH),
+            "timed-out child {pid} must be reaped (not a zombie)"
+        );
+    }
+
+    #[test]
+    fn subprocess_deadline_returns_exit_status_and_stderr_when_fast() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stderr_file = dir.path().join("stderr.txt");
+
+        let mut ok_cmd = Command::new("/usr/bin/true");
+        let status = run_command_with_deadline(&mut ok_cmd, &stderr_file, generous_deadline())
+            .expect("true completes within deadline");
+        assert!(status.success());
+
+        let mut fail_cmd = Command::new("/bin/sh");
+        fail_cmd.args(["-c", "echo capture-failed >&2; exit 2"]);
+        let status = run_command_with_deadline(&mut fail_cmd, &stderr_file, generous_deadline())
+            .expect("failing command returns status");
+        assert_eq!(status.code(), Some(2));
+        assert_eq!(read_trimmed_stderr(&stderr_file), "capture-failed");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_display_identity(
+        display_id: u32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        pixels_wide: u64,
+        pixels_high: u64,
+        scale: f32,
+    ) -> DisplayCaptureIdentity {
+        DisplayCaptureIdentity::new(
+            display_id,
+            RectBits {
+                x: f64_bits(x),
+                y: f64_bits(y),
+                width: f64_bits(width),
+                height: f64_bits(height),
+            },
+            pixels_wide,
+            pixels_high,
+            scale,
+        )
+    }
+
+    fn test_display_handles(
+        display: u32,
+        overlay: Option<(u32, u32)>,
+    ) -> CachedMainDisplayHandles<u32, u32> {
+        CachedMainDisplayHandles {
+            display: Arc::new(display),
+            overlay: overlay.map(|(wid, handle)| (wid, Arc::new(handle))),
+        }
+    }
+
+    #[test]
+    fn main_display_cache_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<screencapturekit::shareable_content::SCDisplay>();
+        assert_send_sync::<screencapturekit::shareable_content::SCWindow>();
+        assert_send_sync::<Mutex<MainDisplaySckCache>>();
+    }
+
+    #[test]
+    fn window_plan_cache_ttl_is_sixty_seconds() {
+        assert_eq!(WINDOW_PLAN_CACHE_TTL, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let mut cache = TimedCache::new(WINDOW_PLAN_CACHE_TTL, WINDOW_PLAN_CACHE_CAPACITY);
+        cache.insert_at(7u32, "plan", t0);
+        assert_eq!(
+            cache.get_cloned_at(&7, t0 + Duration::from_secs(30)),
+            Some("plan")
+        );
+        assert_eq!(
+            cache.get_cloned_at(&7, t0 + Duration::from_millis(59_999)),
+            Some("plan")
+        );
+        assert_eq!(cache.get_cloned_at(&7, t0 + Duration::from_secs(60)), None);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn main_display_cache_reuses_handle_within_ttl() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let id_neg_zero = test_display_identity(1, -0.0, -0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let fetches = Cell::new(0u32);
+        let captures = Cell::new(0u32);
+
+        let first = capture_with_display_cache(
+            &cache,
+            None,
+            clock.get() + Duration::from_secs(5),
+            || clock.get(),
+            || id,
+            |_| panic!("ownership check must not run without an excluded overlay"),
+            |_, overlay_id| {
+                assert_eq!(overlay_id, None);
+                let next = fetches.get() + 1;
+                fetches.set(next);
+                Ok(test_display_handles(next, None))
+            },
+            |display, overlay| {
+                assert_eq!(overlay, None);
+                captures.set(captures.get() + 1);
+                Ok(*display)
+            },
+            |handles| {
+                assert!(
+                    cache.try_lock().is_ok(),
+                    "handle release must run outside the cache lock"
+                );
+                drop(handles);
+            },
+        )
+        .expect("initial capture succeeds");
+        assert_eq!(first, 1);
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(captures.get(), 1);
+
+        // Just before the 15 s TTL (and with -0.0 bounds), reuse the cached handle.
+        clock.set(t0 + DISPLAY_HANDLE_CACHE_TTL - Duration::from_millis(1));
+        let second = capture_with_display_cache(
+            &cache,
+            None,
+            clock.get() + Duration::from_secs(5),
+            || clock.get(),
+            || id_neg_zero,
+            |_| panic!("ownership check must not run without an excluded overlay"),
+            |_, _| anyhow::bail!("cache hit must skip SCShareableContent fetch"),
+            |display, overlay| {
+                assert_eq!(overlay, None);
+                captures.set(captures.get() + 1);
+                Ok(*display)
+            },
+            |handles| {
+                assert!(cache.try_lock().is_ok());
+                drop(handles);
+            },
+        )
+        .expect("warm cache hit succeeds");
+        assert_eq!(second, 1);
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(captures.get(), 2);
+    }
+
+    #[test]
+    fn main_display_cache_reuses_overlay_handle_when_owned_by_self() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 2.0);
+        let fetches = Cell::new(0u32);
+        let ownership_checks = Cell::new(0u32);
+
+        let first = capture_with_display_cache(
+            &cache,
+            Some(42),
+            clock.get() + Duration::from_secs(5),
+            || clock.get(),
+            || id,
+            |wid| {
+                assert_eq!(wid, 42);
+                assert!(
+                    cache.try_lock().is_ok(),
+                    "overlay ownership check must run outside the cache lock"
+                );
+                ownership_checks.set(ownership_checks.get() + 1);
+                true
+            },
+            |_, overlay_id| {
+                assert_eq!(overlay_id, Some(42));
+                let next = fetches.get() + 1;
+                fetches.set(next);
+                Ok(test_display_handles(next, Some((42, 100 + next))))
+            },
+            |display, overlay| Ok((*display, overlay.copied())),
+            |handles| {
+                assert!(cache.try_lock().is_ok());
+                drop(handles);
+            },
+        )
+        .expect("initial overlay capture succeeds");
+        assert_eq!(first, (1, Some(101)));
+        assert_eq!(fetches.get(), 1);
+        let checks_after_seed = ownership_checks.get();
+
+        clock.set(t0 + Duration::from_secs(10));
+        let second = capture_with_display_cache(
+            &cache,
+            Some(42),
+            clock.get() + Duration::from_secs(5),
+            || clock.get(),
+            || id,
+            |wid| {
+                assert_eq!(wid, 42);
+                assert!(cache.try_lock().is_ok());
+                ownership_checks.set(ownership_checks.get() + 1);
+                true
+            },
+            |_, _| anyhow::bail!("warm overlay hit must skip SCShareableContent fetch"),
+            |display, overlay| Ok((*display, overlay.copied())),
+            |handles| {
+                assert!(cache.try_lock().is_ok());
+                drop(handles);
+            },
+        )
+        .expect("warm overlay hit succeeds");
+        assert_eq!(second, (1, Some(101)));
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(
+            ownership_checks.get(),
+            checks_after_seed + 1,
+            "warm overlay hit must verify owner PID before reusing cached SCWindow"
+        );
+    }
+
+    #[test]
+    fn main_display_cache_invalidates_on_overlay_id_change() {
+        let t0 = Instant::now();
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let next_gen = Cell::new(0u32);
+        let dropped = std::cell::RefCell::new(Vec::<(u32, Option<u32>)>::new());
+
+        let run = |overlay_id: Option<u32>| {
+            capture_with_display_cache(
+                &cache,
+                overlay_id,
+                t0 + Duration::from_secs(5),
+                || t0,
+                || id,
+                |_| true,
+                |_, requested_overlay| {
+                    assert_eq!(requested_overlay, overlay_id);
+                    let g = next_gen.get() + 1;
+                    next_gen.set(g);
+                    Ok(test_display_handles(
+                        g,
+                        requested_overlay.map(|wid| (wid, 100 + g)),
+                    ))
+                },
+                |display, overlay| Ok((*display, overlay.copied())),
+                |handles| {
+                    assert!(cache.try_lock().is_ok());
+                    let display_dropped = Arc::strong_count(&handles.display) == 1;
+                    let overlay_dropped = handles
+                        .overlay
+                        .as_ref()
+                        .filter(|(_, win)| Arc::strong_count(win) == 1)
+                        .map(|(_, win)| **win);
+                    if display_dropped || overlay_dropped.is_some() {
+                        dropped
+                            .borrow_mut()
+                            .push((*handles.display, overlay_dropped));
+                    }
+                    drop(handles);
+                },
+            )
+            .expect("capture succeeds")
+        };
+
+        assert_eq!(run(Some(42)), (1, Some(101)));
+        assert_eq!(run(Some(42)), (1, Some(101)));
+        assert_eq!(run(Some(43)), (2, Some(102)));
+        assert!(dropped.borrow().contains(&(1, Some(101))));
+
+        // Switching from Some(43) to None evicts and releases both handles.
+        assert_eq!(run(None), (3, None));
+        assert!(dropped.borrow().contains(&(2, Some(102))));
+
+        // Switching from None back to Some(42) re-enumerates both handles.
+        assert_eq!(run(Some(42)), (4, Some(104)));
+        assert!(dropped.borrow().contains(&(3, None)));
+        assert_eq!(next_gen.get(), 4);
+    }
+
+    #[test]
+    fn main_display_cache_invalidates_overlay_on_foreign_or_missing_pid() {
+        let self_window = crate::windows::WindowDescription {
+            window_id: 42,
+            pid: 1234,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut foreign_window = self_window.clone();
+        foreign_window.pid = 9999;
+        assert!(window_owned_by_pid(Some(self_window.clone()), Some(1234)));
+        assert!(!window_owned_by_pid(Some(foreign_window), Some(1234)));
+        assert!(!window_owned_by_pid(None, Some(1234)));
+        assert!(!window_owned_by_pid(Some(self_window), None));
+
+        let t0 = Instant::now();
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let owned = Cell::new(true);
+        let fetches = Cell::new(0u32);
+        let dropped = std::cell::RefCell::new(Vec::<(u32, Option<u32>)>::new());
+
+        let run = || {
+            capture_with_display_cache(
+                &cache,
+                Some(42),
+                t0 + Duration::from_secs(5),
+                || t0,
+                || id,
+                |wid| {
+                    assert_eq!(wid, 42);
+                    assert!(cache.try_lock().is_ok());
+                    owned.get()
+                },
+                |_, overlay_id| {
+                    let next = fetches.get() + 1;
+                    fetches.set(next);
+                    Ok(test_display_handles(
+                        next,
+                        overlay_id.map(|wid| (wid, 200 + next)),
+                    ))
+                },
+                |display, overlay| Ok((*display, overlay.copied())),
+                |handles| {
+                    assert!(cache.try_lock().is_ok());
+                    let display_dropped = Arc::strong_count(&handles.display) == 1;
+                    let overlay_dropped = handles
+                        .overlay
+                        .as_ref()
+                        .filter(|(_, win)| Arc::strong_count(win) == 1)
+                        .map(|(_, win)| **win);
+                    if display_dropped || overlay_dropped.is_some() {
+                        dropped
+                            .borrow_mut()
+                            .push((*handles.display, overlay_dropped));
+                    }
+                    drop(handles);
+                },
+            )
+            .expect("capture succeeds")
+        };
+
+        assert_eq!(run(), (1, Some(201)));
+        assert_eq!(fetches.get(), 1);
+
+        // Recycled/foreign PID or missing window invalidates and re-enumerates,
+        // and does not re-cache while ownership remains false.
+        owned.set(false);
+        assert_eq!(run(), (2, Some(202)));
+        assert_eq!(fetches.get(), 2);
+        assert!(dropped.borrow().contains(&(1, Some(201))));
+        assert!(dropped.borrow().contains(&(2, Some(202))));
+        assert!(cache.lock().unwrap().is_empty());
+
+        // Once owned again, a fresh enumeration populates the cache.
+        owned.set(true);
+        assert_eq!(run(), (3, Some(203)));
+        assert_eq!(run(), (3, Some(203)));
+        assert_eq!(fetches.get(), 3);
+    }
+
+    #[test]
+    fn main_display_cache_invalidates_on_display_id_or_geometry_change() {
+        let t0 = Instant::now();
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let base = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let variants = [
+            test_display_identity(2, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0), // display_id
+            test_display_identity(1, 100.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0), // origin x
+            test_display_identity(1, 0.0, 50.0, 1600.0, 1200.0, 1600, 1200, 1.0), // origin y
+            test_display_identity(1, 0.0, 0.0, 1920.0, 1200.0, 1600, 1200, 1.0), // bounds width
+            test_display_identity(1, 0.0, 0.0, 1600.0, 1080.0, 1600, 1200, 1.0), // bounds height
+            test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 3200, 1200, 1.0), // pixels_wide
+            test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 2400, 1.0), // pixels_high
+            test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 2.0), // backing scale
+        ];
+
+        let next_handle = Cell::new(0u32);
+        let dropped_ids = std::cell::RefCell::new(Vec::<u32>::new());
+        let run = |identity: DisplayCaptureIdentity| {
+            capture_with_display_cache(
+                &cache,
+                None,
+                t0 + Duration::from_secs(5),
+                || t0,
+                || identity,
+                |_| true,
+                |requested, _| {
+                    assert_eq!(requested, identity);
+                    let id = next_handle.get() + 1;
+                    next_handle.set(id);
+                    Ok(test_display_handles(id, None))
+                },
+                |display, _| Ok(*display),
+                |handles| {
+                    assert!(cache.try_lock().is_ok());
+                    if Arc::strong_count(&handles.display) == 1 {
+                        dropped_ids.borrow_mut().push(*handles.display);
+                    }
+                    drop(handles);
+                },
+            )
+            .expect("capture succeeds")
+        };
+
+        for variant in variants {
+            let first = run(base);
+            assert_eq!(run(base), first, "matching identity stays cached");
+            let changed = run(variant);
+            assert_eq!(changed, first + 1, "changed identity must refetch");
+            assert!(
+                dropped_ids.borrow().contains(&first),
+                "stale handle must be evicted and released immediately on mismatch"
+            );
+            // Switching back to `base` within TTL must also refetch because the
+            // single slot dropped `first` on the reconfiguration.
+            let back = run(base);
+            assert_eq!(back, changed + 1);
+            let _ = cache.lock().unwrap().clear();
+        }
+    }
+
+    #[test]
+    fn main_display_cache_refetches_on_ttl_expiry() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let fetches = Cell::new(0u32);
+        let fully_dropped = std::cell::RefCell::new(Vec::<u32>::new());
+
+        let run = |now: Instant| {
+            clock.set(now);
+            capture_with_display_cache(
+                &cache,
+                None,
+                now + Duration::from_secs(5),
+                || clock.get(),
+                || id,
+                |_| true,
+                |_, _| {
+                    let next = fetches.get() + 1;
+                    fetches.set(next);
+                    Ok(test_display_handles(next, None))
+                },
+                |display, _| Ok(*display),
+                |handles| {
+                    assert!(cache.try_lock().is_ok());
+                    if Arc::strong_count(&handles.display) == 1 {
+                        fully_dropped.borrow_mut().push(*handles.display);
+                    }
+                    drop(handles);
+                },
+            )
+            .expect("capture succeeds")
+        };
+
+        assert_eq!(run(t0), 1);
+        assert_eq!(run(t0 + Duration::from_secs(14)), 1);
+        assert_eq!(fetches.get(), 1);
+        assert!(fully_dropped.borrow().is_empty());
+
+        // Exact TTL boundary expires, evicts handle 1, and fetches handle 2.
+        assert_eq!(run(t0 + DISPLAY_HANDLE_CACHE_TTL), 2);
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(*fully_dropped.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn main_display_cache_error_invalidates_and_retries_once() {
+        let t0 = Instant::now();
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id1 = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let id2 = test_display_identity(2, 0.0, 0.0, 1920.0, 1080.0, 1920, 1080, 1.0);
+        let active_id = Cell::new(id1);
+        let fetches = Cell::new(0u32);
+        let captures = Cell::new(0u32);
+        let dropped = std::cell::RefCell::new(Vec::<(u32, Option<u32>)>::new());
+
+        // Warm the cache with display 1 and overlay 101 for id1.
+        let seeded = capture_with_display_cache(
+            &cache,
+            Some(42),
+            t0 + Duration::from_secs(5),
+            || t0,
+            || active_id.get(),
+            |_| true,
+            |_, overlay_id| {
+                let next = fetches.get() + 1;
+                fetches.set(next);
+                Ok(test_display_handles(
+                    next,
+                    overlay_id.map(|wid| (wid, 100 + next)),
+                ))
+            },
+            |display, overlay| {
+                captures.set(captures.get() + 1);
+                Ok((*display, overlay.copied()))
+            },
+            drop,
+        )
+        .expect("seed capture succeeds");
+        assert_eq!(seeded, (1, Some(101)));
+
+        // Cached handles fail (and live display switches to id2 mid-capture):
+        // evict display 1 + overlay 101, re-read id2, fetch display 2 + overlay
+        // 102, retry once, cache the fresh pair.
+        let retried = capture_with_display_cache(
+            &cache,
+            Some(42),
+            t0 + Duration::from_secs(5),
+            || t0 + Duration::from_secs(1),
+            || active_id.get(),
+            |_| true,
+            |requested, overlay_id| {
+                assert_eq!(
+                    requested, id2,
+                    "retry must fetch the refreshed live identity"
+                );
+                assert_eq!(overlay_id, Some(42));
+                assert!(
+                    dropped.borrow().contains(&(1, Some(101))),
+                    "failed cached display and overlay handles must be released before refetch"
+                );
+                let next = fetches.get() + 1;
+                fetches.set(next);
+                Ok(test_display_handles(
+                    next,
+                    overlay_id.map(|wid| (wid, 100 + next)),
+                ))
+            },
+            |display, overlay| {
+                captures.set(captures.get() + 1);
+                if *display == 1 {
+                    active_id.set(id2);
+                    anyhow::bail!("stale display handle");
+                }
+                Ok((*display, overlay.copied()))
+            },
+            |handles| {
+                assert!(cache.try_lock().is_ok());
+                let display_dropped = Arc::strong_count(&handles.display) == 1;
+                let overlay_dropped = handles
+                    .overlay
+                    .as_ref()
+                    .filter(|(_, win)| Arc::strong_count(win) == 1)
+                    .map(|(_, win)| **win);
+                if display_dropped || overlay_dropped.is_some() {
+                    dropped
+                        .borrow_mut()
+                        .push((*handles.display, overlay_dropped));
+                }
+                drop(handles);
+            },
+        )
+        .expect("retry with fresh handles succeeds");
+        assert_eq!(retried, (2, Some(102)));
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(captures.get(), 3);
+
+        // If both the cached handles and the fresh retry fail, fail without a
+        // third attempt and leave the cache empty.
+        let both_failed = capture_with_display_cache(
+            &cache,
+            Some(42),
+            t0 + Duration::from_secs(5),
+            || t0 + Duration::from_secs(2),
+            || active_id.get(),
+            |_| true,
+            |_, overlay_id| {
+                let next = fetches.get() + 1;
+                fetches.set(next);
+                Ok(test_display_handles(
+                    next,
+                    overlay_id.map(|wid| (wid, 100 + next)),
+                ))
+            },
+            |display, _| -> anyhow::Result<u32> {
+                captures.set(captures.get() + 1);
+                anyhow::bail!("capture failed for handle {display}")
+            },
+            drop,
+        )
+        .expect_err("double failure returns error")
+        .to_string();
+        assert!(
+            both_failed.contains("capture failed for handle 2"),
+            "{both_failed}"
+        );
+        assert!(
+            both_failed.contains("capture failed for handle 3"),
+            "{both_failed}"
+        );
+        assert_eq!(fetches.get(), 3);
+        assert_eq!(captures.get(), 5);
+        assert!(cache.lock().unwrap().is_empty());
+
+        // A failure on a cold miss (fresh handles) does not retry.
+        let cold_err = capture_with_display_cache(
+            &cache,
+            None,
+            t0 + Duration::from_secs(5),
+            || t0 + Duration::from_secs(3),
+            || active_id.get(),
+            |_| true,
+            |_, _| {
+                let next = fetches.get() + 1;
+                fetches.set(next);
+                Ok(test_display_handles(next, None))
+            },
+            |_, _| -> anyhow::Result<u32> {
+                captures.set(captures.get() + 1);
+                anyhow::bail!("cold capture failed")
+            },
+            drop,
+        )
+        .expect_err("cold failure returns error")
+        .to_string();
+        assert!(cold_err.contains("cold capture failed"), "{cold_err}");
+        assert_eq!(fetches.get(), 4);
+        assert_eq!(captures.get(), 6);
+        assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn main_display_cache_respects_deadline_and_mid_flight_identity_change() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let id1 = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let id2 = test_display_identity(2, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        cache
+            .lock()
+            .unwrap()
+            .insert_at(id1, test_display_handles(1, Some((42, 101))), t0);
+
+        // Cached capture fails after deadline expires: evict, do not refetch.
+        let fetches = Cell::new(0u32);
+        let deadline = t0 + Duration::from_secs(5);
+        let err = capture_with_display_cache(
+            &cache,
+            Some(42),
+            deadline,
+            || clock.get(),
+            || id1,
+            |_| true,
+            |_, _| -> anyhow::Result<CachedMainDisplayHandles<u32, u32>> {
+                fetches.set(fetches.get() + 1);
+                Ok(test_display_handles(2, Some((42, 102))))
+            },
+            |_, _| -> anyhow::Result<u32> {
+                clock.set(deadline);
+                anyhow::bail!("capture failed at deadline")
+            },
+            drop,
+        )
+        .expect_err("expired deadline blocks retry")
+        .to_string();
+        assert!(err.contains("capture failed at deadline"), "{err}");
+        assert!(err.contains("deadline expired before retry"), "{err}");
+        assert_eq!(fetches.get(), 0);
+        assert!(cache.lock().unwrap().is_empty());
+
+        // A late-returning fresh capture after deadline does not populate cache.
+        let t1 = t0 + Duration::from_secs(10);
+        clock.set(t1);
+        let late_deadline = t1 + Duration::from_secs(5);
+        let late = capture_with_display_cache(
+            &cache,
+            None,
+            late_deadline,
+            || clock.get(),
+            || id1,
+            |_| true,
+            |_, _| Ok(test_display_handles(3, None)),
+            |display, _| {
+                clock.set(late_deadline);
+                Ok(*display)
+            },
+            drop,
+        )
+        .expect("completed frame is returned");
+        assert_eq!(late, 3);
+        assert!(cache.lock().unwrap().is_empty());
+
+        // A display change during a fresh capture skips caching the old handle.
+        let t2 = t0 + Duration::from_secs(20);
+        clock.set(t2);
+        let live_id = Cell::new(id1);
+        let ok = capture_with_display_cache(
+            &cache,
+            None,
+            t2 + Duration::from_secs(5),
+            || clock.get(),
+            || live_id.get(),
+            |_| true,
+            |_, _| Ok(test_display_handles(4, None)),
+            |display, _| {
+                live_id.set(id2);
+                Ok(*display)
+            },
+            drop,
+        )
+        .expect("capture completes");
+        assert_eq!(ok, 4);
+        assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn main_display_cache_clear_and_ptr_eq_eviction() {
+        let t0 = Instant::now();
+        let mut cache: MainDisplayCache<u32, u32> = MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL);
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let shared_display = Arc::new(1);
+        let first = CachedMainDisplayHandles {
+            display: Arc::clone(&shared_display),
+            overlay: Some((42, Arc::new(10))),
+        };
+        let replacement = CachedMainDisplayHandles {
+            display: Arc::clone(&shared_display),
+            overlay: Some((42, Arc::new(20))),
+        };
+
+        assert!(cache.insert_at(id, first.clone(), t0).is_none());
+        let replaced = cache
+            .insert_at(id, replacement.clone(), t0)
+            .expect("returns replaced handles");
+        assert!(replaced.ptr_eq(&first));
+
+        // Evicting `first` must not drop `replacement` even when display Arc matches.
+        assert!(cache.remove_if_ptr_eq(&first).is_none());
+        let (hit, evicted) = cache.get_at(&id, Some(42), t0);
+        assert!(evicted.is_none());
+        assert!(hit.expect("replacement remains").ptr_eq(&replacement));
+
+        // Clear removes and returns the stored handles (e.g. consent refusal).
+        let cleared = cache.clear().expect("clear returns stored handles");
+        assert!(cleared.ptr_eq(&replacement));
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn capture_caches_clear_on_consent_refusal_wake_failure_and_worker_timeout() {
+        let t0 = Instant::now();
+        let id = test_display_identity(1, 0.0, 0.0, 1600.0, 1200.0, 1600, 1200, 1.0);
+        let display_cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let plan_cache: Mutex<TimedCache<u32, Arc<u32>>> = Mutex::new(TimedCache::new(
+            WINDOW_PLAN_CACHE_TTL,
+            WINDOW_PLAN_CACHE_CAPACITY,
+        ));
+        let display_releases = Cell::new(0u32);
+        let plan_releases = Cell::new(0u32);
+
+        let seed = || {
+            display_cache.lock().unwrap().insert_at(
+                id,
+                test_display_handles(1, Some((42, 101))),
+                t0,
+            );
+            plan_cache.lock().unwrap().insert_at(10, Arc::new(10), t0);
+            plan_cache.lock().unwrap().insert_at(20, Arc::new(20), t0);
+        };
+        let clear_both = || {
+            clear_main_display_cache(&display_cache, |handles| {
+                assert!(
+                    display_cache.try_lock().is_ok(),
+                    "display handles must drop outside mutex"
+                );
+                assert_eq!(Arc::strong_count(&handles.display), 1);
+                assert_eq!(
+                    handles
+                        .overlay
+                        .as_ref()
+                        .map(|(wid, win)| (*wid, Arc::strong_count(win))),
+                    Some((42, 1))
+                );
+                display_releases.set(display_releases.get() + 1);
+                drop(handles);
+            });
+            clear_timed_cache(&plan_cache, |plans| {
+                assert!(
+                    plan_cache.try_lock().is_ok(),
+                    "window plans must drop outside mutex"
+                );
+                assert_eq!(plans.len(), 2);
+                plan_releases.set(plan_releases.get() + 1);
+                drop(plans);
+            });
+        };
+
+        // Consent allowed preserves both caches; consent refusal clears both.
+        seed();
+        assert!(check_capture_consent_with(|| None, clear_both).is_ok());
+        assert!(!display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 2);
+        let err = check_capture_consent_with(|| Some("consent denied".into()), clear_both)
+            .expect_err("consent refusal fails");
+        assert!(err.to_string().contains("consent denied"));
+        assert!(display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 0);
+        assert_eq!((display_releases.get(), plan_releases.get()), (1, 1));
+
+        // Display wake success preserves both; wake failure clears both.
+        seed();
+        assert!(wake_for_capture_with(|| Ok::<(), anyhow::Error>(()), clear_both).is_ok());
+        assert!(!display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 2);
+        let err = wake_for_capture_with(|| Err(anyhow::anyhow!("display asleep")), clear_both)
+            .expect_err("wake failure fails");
+        assert!(err.to_string().contains("display asleep"));
+        assert!(display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 0);
+        assert_eq!((display_releases.get(), plan_releases.get()), (2, 2));
+
+        // Worker non-timeout outcomes preserve both; TimedOut clears both.
+        seed();
+        assert!(finish_bounded_worker_with(Ok(1u8), clear_both).is_ok());
+        assert!(finish_bounded_worker_with::<u8, _>(
+            Err(NativeWorkerError::Busy("busy".into())),
+            clear_both,
+        )
+        .is_err());
+        assert!(finish_bounded_worker_with::<u8, _>(
+            Err(NativeWorkerError::Stalled("stalled".into())),
+            clear_both,
+        )
+        .is_err());
+        assert!(finish_bounded_worker_with::<u8, _>(
+            Err(NativeWorkerError::Failed(anyhow::anyhow!("failed"))),
+            clear_both,
+        )
+        .is_err());
+        assert!(!display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 2);
+        // Display-worker timeout invalidates only the main-display cache when
+        // passed the display-only callback, leaving window plans intact.
+        let clear_display_only = || {
+            clear_main_display_cache(&display_cache, |handles| {
+                display_releases.set(display_releases.get() + 1);
+                drop(handles);
+            });
+        };
+        assert!(matches!(
+            finish_bounded_worker_with::<u8, _>(
+                Err(NativeWorkerError::TimedOut("timed out".into())),
+                clear_display_only,
+            ),
+            Err(NativeWorkerError::TimedOut(_))
+        ));
+        assert!(display_cache.lock().unwrap().is_empty());
+        assert_eq!(plan_cache.lock().unwrap().len(), 2);
+        assert_eq!((display_releases.get(), plan_releases.get()), (3, 2));
+    }
+
+    fn test_window_description(window_id: u32) -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id,
+            pid: 42,
+            app_name: "Demo".into(),
+            title: "Main".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        }
+    }
+
+    fn test_window_identity(is_on_screen: bool, layer: i32, width: f64) -> WindowCaptureIdentity {
+        WindowCaptureIdentity::new(
+            WindowCaptureMode::Snapshot,
+            42,
+            layer,
+            is_on_screen,
+            screencapturekit::cg::CGRect::new(0.0, 0.0, width, 600.0),
+            WindowDisplayBinding {
+                display_id: Some(1),
+                display_frame: Some(RectBits::from_cg_rect(screencapturekit::cg::CGRect::new(
+                    0.0, 0.0, 1920.0, 1080.0,
+                ))),
+                point_pixel_scale: scale_to_bits(2.0),
+            },
+        )
+    }
+
+    fn spawn_blocked_flight(
+        gate: &Arc<SingleFlight>,
+        name: &str,
+    ) -> (SingleFlightFlight, mpsc::Sender<()>, mpsc::Receiver<bool>) {
+        let (tx, _rx) = mpsc::channel::<()>();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (flag_tx, flag_rx) = mpsc::channel::<bool>();
+        let flight = gate
+            .spawn(
+                name,
+                tx,
+                |_| (),
+                move |timed_out| {
+                    let _ = blocked.recv();
+                    let _ = flag_tx.send(timed_out.load(Ordering::Acquire));
+                },
+            )
+            .expect("spawn blocked flight");
+        (flight, release, flag_rx)
+    }
+
+    fn wait_until_gate_open(gate: &SingleFlight) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while gate.is_in_flight() && Instant::now() < end {
             std::thread::yield_now();
         }
-        assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
+        assert!(!gate.is_in_flight(), "gate did not reopen");
+    }
+
+    #[test]
+    fn sck_timeout_skips_screencapture_and_hedges_skylight() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let deadline = t0 + Duration::from_millis(5_000);
+        let sck_gate = open_gate();
+        let sky_gate = open_gate();
+        let (sck_release_slot, sck_flag_slot) = (Cell::new(None), Cell::new(None));
+        let (sky_release_slot, sky_flag_slot) = (Cell::new(None), Cell::new(None));
+        let shell_calls = Cell::new(0u32);
+        let sky_started_at = Cell::new(None);
+        let step = Cell::new(0u32);
+        let verified = test_window_description(77);
+
+        let outcome = capture_on_space_hedged_with(
+            77,
+            false,
+            deadline,
+            || clock.get(),
+            |until| {
+                let current = step.get();
+                step.set(current + 1);
+                match current {
+                    0 => {
+                        assert_eq!(until.duration_since(t0), Duration::from_millis(2_500));
+                        clock.set(t0 + Duration::from_millis(2_500));
+                        RaceWait::Timeout
+                    }
+                    1 => {
+                        assert_eq!(until, deadline);
+                        // SCK finishes at 3,800 ms while SkyLight would not finish until 5,500 ms.
+                        clock.set(t0 + Duration::from_millis(3_800));
+                        RaceWait::Event(RaceEvent::Sck(Ok(CapturedWindow {
+                            image: png(b"sck-late".to_vec()),
+                            native_size: Some((3024, 1964)),
+                            verified_window: Some(verified.clone()),
+                        })))
+                    }
+                    other => panic!("unexpected wait step {other}"),
+                }
+            },
+            |wid, full_deadline| {
+                assert_eq!(wid, 77);
+                assert_eq!(full_deadline, deadline, "SCK must keep the full deadline");
+                let (flight, release, flag_rx) = spawn_blocked_flight(&sck_gate, "test-sck");
+                sck_release_slot.set(Some(release));
+                sck_flag_slot.set(Some(flag_rx));
+                Ok(flight)
+            },
+            |_, _| {
+                shell_calls.set(shell_calls.get() + 1);
+                Err(backend_err("screencapture must not run when hedging"))
+            },
+            |wid, sky_deadline| {
+                assert_eq!(wid, 77);
+                assert_eq!(sky_deadline, deadline);
+                sky_started_at.set(Some(clock.get().duration_since(t0)));
+                let (flight, release, flag_rx) = spawn_blocked_flight(&sky_gate, "test-sky");
+                sky_release_slot.set(Some(release));
+                sky_flag_slot.set(Some(flag_rx));
+                Ok(flight)
+            },
+        );
+
+        assert_eq!(outcome.result.unwrap(), png(b"sck-late".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Screencapturekit));
+        assert_eq!(outcome.verified_window, Some(verified));
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.elapsed_ms, 3_800);
+        assert_eq!(shell_calls.get(), 0);
+        assert_eq!(sky_started_at.get(), Some(Duration::from_millis(2_500)));
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Ok);
+        assert_eq!(
+            outcome.attempts[1].outcome,
+            CaptureAttemptOutcome::SkippedBudget
+        );
+
+        // Winning SCK flight was completed (not expired); superseded SkyLight
+        // flight was expired and still holds its gate until it exits.
+        assert!(matches!(
+            sky_gate.try_acquire_for(1),
+            Err(Refusal::Busy {
+                stalled: Some(_),
+                ..
+            })
+        ));
+        sck_release_slot.take().unwrap().send(()).unwrap();
+        assert!(!sck_flag_slot
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap());
+        sky_release_slot.take().unwrap().send(()).unwrap();
+        assert!(sky_flag_slot
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap());
+        wait_until_gate_open(&sck_gate);
+        wait_until_gate_open(&sky_gate);
+    }
+
+    #[test]
+    fn skylight_hedge_wins_while_sck_slow() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let deadline = t0 + Duration::from_millis(5_000);
+        let sck_gate = open_gate();
+        let sky_gate = open_gate();
+        let (sck_release_slot, sck_flag_slot) = (Cell::new(None), Cell::new(None));
+        let (sky_release_slot, sky_flag_slot) = (Cell::new(None), Cell::new(None));
+        let shell_calls = Cell::new(0u32);
+        let step = Cell::new(0u32);
+
+        let outcome = capture_on_space_hedged_with(
+            88,
+            false,
+            deadline,
+            || clock.get(),
+            |until| {
+                let current = step.get();
+                step.set(current + 1);
+                match current {
+                    0 => {
+                        assert_eq!(until.duration_since(t0), Duration::from_millis(2_500));
+                        clock.set(t0 + Duration::from_millis(2_500));
+                        RaceWait::Timeout
+                    }
+                    1 => {
+                        // SkyLight finishes 900 ms after the 2,500 ms hedge (3,400 ms total)
+                        // while SCK is still running (6,000 ms).
+                        clock.set(t0 + Duration::from_millis(3_400));
+                        RaceWait::Event(RaceEvent::Skylight(Ok(CapturedWindow::unverified(png(
+                            b"sky-win".to_vec(),
+                        )))))
+                    }
+                    other => panic!("unexpected wait step {other}"),
+                }
+            },
+            |_, _| {
+                let (flight, release, flag_rx) = spawn_blocked_flight(&sck_gate, "test-sck-slow");
+                sck_release_slot.set(Some(release));
+                sck_flag_slot.set(Some(flag_rx));
+                Ok(flight)
+            },
+            |_, _| {
+                shell_calls.set(shell_calls.get() + 1);
+                Err(backend_err("screencapture must not run when hedging"))
+            },
+            |_, _| {
+                let (flight, release, flag_rx) = spawn_blocked_flight(&sky_gate, "test-sky-fast");
+                sky_release_slot.set(Some(release));
+                sky_flag_slot.set(Some(flag_rx));
+                Ok(flight)
+            },
+        );
+
+        assert_eq!(outcome.result.unwrap(), png(b"sky-win".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.elapsed_ms, 3_400);
+        assert_eq!(shell_calls.get(), 0);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Timeout);
+        assert_eq!(
+            outcome.attempts[1].outcome,
+            CaptureAttemptOutcome::SkippedBudget
+        );
+        assert_eq!(outcome.attempts[2].outcome, CaptureAttemptOutcome::Ok);
+        assert_eq!(outcome.attempts[2].ms, 900);
+
+        // SingleFlight still blocks a second concurrent SCK worker until the slow one exits.
+        assert!(sck_gate.is_in_flight());
+        assert!(matches!(
+            sck_gate.try_acquire_for(88),
+            Err(Refusal::Busy {
+                stalled: Some(_),
+                ..
+            })
+        ));
+        sck_release_slot.take().unwrap().send(()).unwrap();
+        assert!(sck_flag_slot
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap());
+        sky_release_slot.take().unwrap().send(()).unwrap();
+        assert!(!sky_flag_slot
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap());
+        wait_until_gate_open(&sck_gate);
+        wait_until_gate_open(&sky_gate);
+    }
+
+    #[test]
+    fn hedge_phase_b_keeps_waiting_when_one_backend_errors() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(5_000);
+
+        // SkyLight errors at 2,700 ms; coordinator keeps waiting and accepts SCK at 3,600 ms.
+        let clock = Cell::new(t0);
+        let sck_gate = open_gate();
+        let sky_gate = open_gate();
+        let sck_rel = Cell::new(None);
+        let sky_rel = Cell::new(None);
+        let step = Cell::new(0u32);
+        let outcome = capture_on_space_hedged_with(
+            61,
+            false,
+            deadline,
+            || clock.get(),
+            |_| {
+                let s = step.get();
+                step.set(s + 1);
+                match s {
+                    0 => {
+                        clock.set(t0 + Duration::from_millis(2_500));
+                        RaceWait::Timeout
+                    }
+                    1 => {
+                        clock.set(t0 + Duration::from_millis(2_700));
+                        RaceWait::Event(RaceEvent::Skylight(Err(backend_err("no backing store"))))
+                    }
+                    2 => {
+                        clock.set(t0 + Duration::from_millis(3_600));
+                        RaceWait::Event(RaceEvent::Sck(Ok(CapturedWindow::unverified(png(
+                            b"sck-after-sky-err".to_vec(),
+                        )))))
+                    }
+                    other => panic!("unexpected wait step {other}"),
+                }
+            },
+            |_, _| {
+                let (flight, rel, _) = spawn_blocked_flight(&sck_gate, "test-sck-keep");
+                sck_rel.set(Some(rel));
+                Ok(flight)
+            },
+            |_, _| Err(backend_err("shell must not run")),
+            |_, _| {
+                let (flight, rel, _) = spawn_blocked_flight(&sky_gate, "test-sky-err");
+                sky_rel.set(Some(rel));
+                Ok(flight)
+            },
+        );
+        assert_eq!(outcome.result.unwrap(), png(b"sck-after-sky-err".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Screencapturekit));
+        assert_eq!(outcome.attempts[2].outcome, CaptureAttemptOutcome::Error);
+        sck_rel.take().unwrap().send(()).unwrap();
+        sky_rel.take().unwrap().send(()).unwrap();
+        wait_until_gate_open(&sck_gate);
+        wait_until_gate_open(&sky_gate);
+
+        // SCK errors at 2,700 ms; coordinator keeps waiting and accepts SkyLight at 3,200 ms.
+        let clock = Cell::new(t0);
+        let sck_gate = open_gate();
+        let sky_gate = open_gate();
+        let sck_rel = Cell::new(None);
+        let sky_rel = Cell::new(None);
+        let step = Cell::new(0u32);
+        let outcome = capture_on_space_hedged_with(
+            62,
+            false,
+            deadline,
+            || clock.get(),
+            |_| {
+                let s = step.get();
+                step.set(s + 1);
+                match s {
+                    0 => {
+                        clock.set(t0 + Duration::from_millis(2_500));
+                        RaceWait::Timeout
+                    }
+                    1 => {
+                        clock.set(t0 + Duration::from_millis(2_700));
+                        RaceWait::Event(RaceEvent::Sck(Err(backend_err("sck failed late"))))
+                    }
+                    2 => {
+                        clock.set(t0 + Duration::from_millis(3_200));
+                        RaceWait::Event(RaceEvent::Skylight(Ok(CapturedWindow::unverified(png(
+                            b"sky-after-sck-err".to_vec(),
+                        )))))
+                    }
+                    other => panic!("unexpected wait step {other}"),
+                }
+            },
+            |_, _| {
+                let (flight, rel, _) = spawn_blocked_flight(&sck_gate, "test-sck-err2");
+                sck_rel.set(Some(rel));
+                Ok(flight)
+            },
+            |_, _| Err(backend_err("shell must not run")),
+            |_, _| {
+                let (flight, rel, _) = spawn_blocked_flight(&sky_gate, "test-sky-keep");
+                sky_rel.set(Some(rel));
+                Ok(flight)
+            },
+        );
+        assert_eq!(outcome.result.unwrap(), png(b"sky-after-sck-err".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Error);
+        sck_rel.take().unwrap().send(()).unwrap();
+        sky_rel.take().unwrap().send(()).unwrap();
+        wait_until_gate_open(&sck_gate);
+        wait_until_gate_open(&sky_gate);
+    }
+
+    #[test]
+    fn sck_non_timeout_error_still_falls_back_to_screencapture() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let deadline = t0 + Duration::from_millis(5_000);
+        let sck_gate = open_gate();
+        let (sck_release_slot, _) = (Cell::new(None), Cell::new(None::<()>));
+        let shell_calls = Cell::new(0u32);
+        let sky_calls = Cell::new(0u32);
+
+        let outcome = capture_on_space_hedged_with(
+            99,
+            false,
+            deadline,
+            || clock.get(),
+            |_| {
+                clock.set(t0 + Duration::from_millis(20));
+                RaceWait::Event(RaceEvent::Sck(Err(backend_err("unsupported filter"))))
+            },
+            |_, _| {
+                let (flight, release, _flag_rx) = spawn_blocked_flight(&sck_gate, "test-sck-err");
+                sck_release_slot.set(Some(release));
+                Ok(flight)
+            },
+            |wid, shell_deadline| {
+                shell_calls.set(shell_calls.get() + 1);
+                // 4,980 ms remaining minus 1,000 ms SkyLight reserve = 3,980 ms.
+                assert_eq!(
+                    shell_deadline.duration_since(clock.get()),
+                    Duration::from_millis(3_980)
+                );
+                clock.set(clock.get() + Duration::from_millis(40));
+                Ok(png(format!("shell-{wid}").into_bytes()))
+            },
+            |_, _| {
+                sky_calls.set(sky_calls.get() + 1);
+                Err(backend_err("skylight must not run when shell succeeds"))
+            },
+        );
+
+        assert_eq!(outcome.result.unwrap(), png(b"shell-99".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Screencapture));
+        assert!(!outcome.timed_out);
+        assert_eq!(shell_calls.get(), 1);
+        assert_eq!(sky_calls.get(), 0);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Error);
+        assert_eq!(outcome.attempts[1].outcome, CaptureAttemptOutcome::Ok);
+        sck_release_slot.take().unwrap().send(()).unwrap();
+        wait_until_gate_open(&sck_gate);
+    }
+
+    #[test]
+    fn sck_busy_skips_screencapture_and_runs_skylight_and_both_timeout_expires_gates() {
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let deadline = t0 + Duration::from_millis(5_000);
+        let sky_gate = open_gate();
+        let sky_release = Cell::new(None);
+        let shell_calls = Cell::new(0u32);
+
+        let outcome = capture_on_space_hedged_with(
+            55,
+            false,
+            deadline,
+            || clock.get(),
+            |_| {
+                clock.set(t0 + Duration::from_millis(100));
+                RaceWait::Event(RaceEvent::Skylight(Ok(CapturedWindow::unverified(png(
+                    b"sky-solo".to_vec(),
+                )))))
+            },
+            |_, _| {
+                Err(BackendAttemptError {
+                    outcome: CaptureAttemptOutcome::Busy,
+                    error: anyhow::anyhow!("still blocked"),
+                })
+            },
+            |_, _| {
+                shell_calls.set(shell_calls.get() + 1);
+                Err(backend_err("shell must be skipped when SCK is busy"))
+            },
+            |_, _| {
+                let (flight, release, _) = spawn_blocked_flight(&sky_gate, "test-sky-solo");
+                sky_release.set(Some(release));
+                Ok(flight)
+            },
+        );
+        assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
+        assert_eq!(shell_calls.get(), 0);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Busy);
+        assert_eq!(
+            outcome.attempts[1].outcome,
+            CaptureAttemptOutcome::SkippedBudget
+        );
+        sky_release.take().unwrap().send(()).unwrap();
+        wait_until_gate_open(&sky_gate);
+
+        // Both SCK and SkyLight hang past deadline -> both gates stalled, timed_out = true.
+        let sck_gate = open_gate();
+        let sky_gate = open_gate();
+        let sck_rel = Cell::new(None);
+        let sky_rel = Cell::new(None);
+        let clock = Cell::new(t0);
+        let outcome = capture_on_space_hedged_with(
+            56,
+            false,
+            deadline,
+            || clock.get(),
+            |until| {
+                clock.set(until);
+                RaceWait::Timeout
+            },
+            |_, _| {
+                let (flight, rel, _) = spawn_blocked_flight(&sck_gate, "test-sck-hang");
+                sck_rel.set(Some(rel));
+                Ok(flight)
+            },
+            |_, _| Err(backend_err("shell must not run")),
+            |_, _| {
+                let (flight, rel, _) = spawn_blocked_flight(&sky_gate, "test-sky-hang");
+                sky_rel.set(Some(rel));
+                Ok(flight)
+            },
+        );
+        assert!(outcome.result.is_err());
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.backend, None);
+        assert!(matches!(
+            sck_gate.try_acquire_for(1),
+            Err(Refusal::Busy {
+                stalled: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            sky_gate.try_acquire_for(1),
+            Err(Refusal::Busy {
+                stalled: Some(_),
+                ..
+            })
+        ));
+        sck_rel.take().unwrap().send(()).unwrap();
+        sky_rel.take().unwrap().send(()).unwrap();
+        wait_until_gate_open(&sck_gate);
+        wait_until_gate_open(&sky_gate);
+    }
+
+    #[test]
+    fn sck_timeout_preserves_valid_window_capture_plan() {
+        let t0 = Instant::now();
+        let id1 = test_window_identity(true, 0, 800.0);
+        let id2 = test_window_identity(true, 0, 900.0);
+        let plan_cache: Mutex<TimedCache<u32, (WindowCaptureIdentity, Arc<&str>)>> = Mutex::new(
+            TimedCache::new(WINDOW_PLAN_CACHE_TTL, WINDOW_PLAN_CACHE_CAPACITY),
+        );
+        let display_cache: Mutex<MainDisplayCache<u32, u32>> =
+            Mutex::new(MainDisplayCache::new(DISPLAY_HANDLE_CACHE_TTL));
+        let plan = Arc::new("plan-1");
+        plan_cache
+            .lock()
+            .unwrap()
+            .insert_at(7, (id1, Arc::clone(&plan)), t0);
+
+        // Simulated bounded-worker timeout (both display-only callback and direct
+        // run_bounded_worker timeout) preserves the cached window plan.
+        let _ = finish_bounded_worker_with::<u8, _>(
+            Err(NativeWorkerError::TimedOut("sck timed out".into())),
+            || clear_main_display_cache(&display_cache, drop),
+        );
+        let (stored_id, stored_plan) = plan_cache
+            .lock()
+            .unwrap()
+            .get_cloned_at(&7, t0 + Duration::from_secs(30))
+            .expect("plan survives transient timeout and remains fresh at 30 s");
+        assert_eq!(stored_id, id1);
+        assert!(Arc::ptr_eq(&stored_plan, &plan));
+
+        // Identity mismatch evicts the stale entry.
+        {
+            let mut guard = plan_cache.lock().unwrap();
+            let (cached_id, _) = guard
+                .get_cloned_at(&7, t0 + Duration::from_secs(31))
+                .unwrap();
+            assert_ne!(cached_id, id2);
+            assert!(guard.remove_if(&7, |(id, _)| *id != id2));
+            assert_eq!(guard.len(), 0);
+        }
+
+        // Expiry at 60 s evicts the entry.
+        plan_cache
+            .lock()
+            .unwrap()
+            .insert_at(7, (id1, Arc::clone(&plan)), t0);
+        assert!(plan_cache
+            .lock()
+            .unwrap()
+            .get_cloned_at(&7, t0 + WINDOW_PLAN_CACHE_TTL)
+            .is_none());
+
+        // Consent refusal still clears the window plan cache.
+        plan_cache
+            .lock()
+            .unwrap()
+            .insert_at(7, (id1, Arc::clone(&plan)), t0);
+        assert!(check_capture_consent_with(
+            || Some("denied".into()),
+            || clear_timed_cache(&plan_cache, drop),
+        )
+        .is_err());
+        assert_eq!(plan_cache.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn visible_normal_window_uses_filtered_shareable_content_options() {
+        let visible_normal = test_window_identity(true, 0, 800.0);
+        let off_screen = test_window_identity(false, 0, 800.0);
+        let desktop_layer = test_window_identity(true, -1, 800.0);
 
         assert_eq!(
-            run_native_capture_worker(&GATE, Duration::from_secs(1), || {
-                SPAWNED_WORK.fetch_add(1, AtomicOrdering::SeqCst);
-                Ok(3u8)
-            })
-            .expect("gate reopens after original worker returns"),
-            3
+            ShareableContentQuery::for_identity(visible_normal),
+            ShareableContentQuery::VisibleNonDesktop
         );
-        assert_eq!(SPAWNED_WORK.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            ShareableContentQuery::for_identity(off_screen),
+            ShareableContentQuery::All
+        );
+        assert_eq!(
+            ShareableContentQuery::for_identity(desktop_layer),
+            ShareableContentQuery::All
+        );
+
+        // Hit on filtered query skips unfiltered enumeration.
+        let mut calls = Vec::new();
+        let (_, found) = fetch_shareable_window_with(
+            visible_normal,
+            || true,
+            |q| -> Result<Vec<u32>, ()> {
+                calls.push(q);
+                Ok(vec![10])
+            },
+            |list| list.iter().copied().find(|&id| id == 10),
+        )
+        .unwrap();
+        assert_eq!(found, Some(10));
+        assert_eq!(calls, vec![ShareableContentQuery::VisibleNonDesktop]);
+
+        // Miss on filtered query falls back once to unfiltered when budget remains.
+        calls.clear();
+        let (_, found) = fetch_shareable_window_with(
+            visible_normal,
+            || true,
+            |q| -> Result<Vec<u32>, ()> {
+                calls.push(q);
+                Ok(if q == ShareableContentQuery::All {
+                    vec![10]
+                } else {
+                    vec![]
+                })
+            },
+            |list| list.iter().copied().find(|&id| id == 10),
+        )
+        .unwrap();
+        assert_eq!(found, Some(10));
+        assert_eq!(
+            calls,
+            vec![
+                ShareableContentQuery::VisibleNonDesktop,
+                ShareableContentQuery::All
+            ]
+        );
+
+        // Miss on filtered query does not fall back when budget is exhausted.
+        calls.clear();
+        let (_, found) = fetch_shareable_window_with(
+            visible_normal,
+            || false,
+            |q| -> Result<Vec<u32>, ()> {
+                calls.push(q);
+                Ok(vec![])
+            },
+            |list| list.iter().copied().find(|&id| id == 10),
+        )
+        .unwrap();
+        assert_eq!(found, None);
+        assert_eq!(calls, vec![ShareableContentQuery::VisibleNonDesktop]);
+
+        // Off-screen window starts directly with unfiltered query and does not retry.
+        calls.clear();
+        let (_, found) = fetch_shareable_window_with(
+            off_screen,
+            || true,
+            |q| -> Result<Vec<u32>, ()> {
+                calls.push(q);
+                Ok(vec![])
+            },
+            |list| list.iter().copied().find(|&id| id == 10),
+        )
+        .unwrap();
+        assert_eq!(found, None);
+        assert_eq!(calls, vec![ShareableContentQuery::All]);
+    }
+
+    #[test]
+    fn preflight_description_skips_redundant_describe_window() {
+        let desc = test_window_description(42);
+        let expected = test_window_identity(true, 0, 800.0);
+        let live_calls = Cell::new(0u32);
+
+        let got = resolve_window_capture_identity_with(
+            42,
+            Some(&desc),
+            |d| {
+                assert_eq!(d.window_id, 42);
+                expected
+            },
+            || {
+                live_calls.set(live_calls.get() + 1);
+                Ok(expected)
+            },
+        )
+        .unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(live_calls.get(), 0);
+
+        // Missing or mismatched preflight falls back to live describe_window.
+        let other = test_window_description(99);
+        for pre in [None, Some(&other)] {
+            resolve_window_capture_identity_with(
+                42,
+                pre,
+                |_| panic!("mismatched preflight must not be used"),
+                || {
+                    live_calls.set(live_calls.get() + 1);
+                    Ok(expected)
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(live_calls.get(), 2);
+    }
+
+    #[test]
+    fn window_parent_cache_contract() {
+        let short_ttl = window_parent_cache_ttl(false);
+        let long_ttl = window_parent_cache_ttl(true);
+        assert_eq!(short_ttl, WINDOW_PARENT_CACHE_TTL);
+        assert_eq!(long_ttl, WINDOW_PARENT_CACHE_CONNECTED_TTL);
+
+        let cache = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        let queries = Cell::new(0u32);
+        // Failed query (None) is not cached.
+        assert_eq!(
+            cached_window_parent_with(&cache, 10, 50, 1, short_ttl, t0, |_| {
+                queries.set(queries.get() + 1);
+                None
+            }),
+            None
+        );
+        // Successful query (including titled child/modal windows) is cached
+        // while (pid, windows_epoch) and TTL match.
+        assert_eq!(
+            cached_window_parent_with(&cache, 10, 50, 1, short_ttl, t0, |_| {
+                queries.set(queries.get() + 1);
+                Some(None)
+            }),
+            Some(None)
+        );
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                50,
+                1,
+                short_ttl,
+                t0 + Duration::from_secs(4),
+                |_| { panic!("parent cache must hit when pid, epoch, and TTL match") }
+            ),
+            Some(None)
+        );
+        // Epoch change invalidates immediately.
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                50,
+                2,
+                short_ttl,
+                t0 + Duration::from_secs(4),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(Some(99))
+                }
+            ),
+            Some(Some(99))
+        );
+        // PID change invalidates immediately.
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                51,
+                2,
+                short_ttl,
+                t0 + Duration::from_secs(4),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                }
+            ),
+            Some(None)
+        );
+        // Disconnected short TTL expiry refreshes.
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                51,
+                2,
+                short_ttl,
+                t0 + Duration::from_secs(10),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                }
+            ),
+            Some(None)
+        );
+        // Connected TTL stays warm while windows_epoch is steady, then expires.
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                51,
+                2,
+                long_ttl,
+                t0 + Duration::from_secs(40),
+                |_| { panic!("connected parent cache must stay warm while epoch is steady") }
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                51,
+                2,
+                long_ttl,
+                t0 + Duration::from_secs(75),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(Some(12))
+                }
+            ),
+            Some(Some(12))
+        );
+        assert_eq!(queries.get(), 6);
+    }
+
+    #[test]
+    fn active_display_cache_hits_expires_and_invalidates_on_reconfiguration() {
+        let cache = Mutex::new(ActiveDisplayCache::new());
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let fetches = Cell::new(0u32);
+        let candidate = |id: u32| DisplayCandidate {
+            display_id: id,
+            frame: screencapturekit::cg::CGRect::new(0.0, 0.0, 1920.0, 1080.0),
+            scale_bits: scale_to_bits(2.0),
+
+            known_scale: Some(2.0),
+            is_mirrored: false,
+        };
+
+        // Failed fetch (None) is not cached.
+        assert_eq!(candidate(1).known_scale, Some(2.0));
+        assert!(active_display_snapshot_with(
+            &cache,
+            ACTIVE_DISPLAY_CACHE_TTL,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                None
+            }
+        )
+        .is_none());
+
+        // First successful fetch populates cache; subsequent call within 5 s hits cache.
+        let first = active_display_snapshot_with(
+            &cache,
+            ACTIVE_DISPLAY_CACHE_TTL,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                Some((1, vec![candidate(1)]))
+            },
+        )
+        .unwrap();
+        assert_eq!(first, (1, vec![candidate(1)]));
+
+        clock.set(t0 + Duration::from_millis(4_999));
+        let second = active_display_snapshot_with(
+            &cache,
+            ACTIVE_DISPLAY_CACHE_TTL,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                Some((2, vec![candidate(2)]))
+            },
+        )
+        .unwrap();
+        assert_eq!(second, (1, vec![candidate(1)]));
+        assert_eq!(fetches.get(), 2);
+
+        // Expiry at 5 s forces refetch without manual invalidation.
+        clock.set(t0 + ACTIVE_DISPLAY_CACHE_TTL);
+        let expired = active_display_snapshot_with(
+            &cache,
+            ACTIVE_DISPLAY_CACHE_TTL,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                Some((1, vec![candidate(1)]))
+            },
+        )
+        .unwrap();
+        assert_eq!(expired, (1, vec![candidate(1)]));
+        assert_eq!(fetches.get(), 3);
+
+        // Invalidation immediately forces refetch on next read.
+        cache.lock().unwrap().invalidate();
+        let third = active_display_snapshot_with(
+            &cache,
+            ACTIVE_DISPLAY_CACHE_TTL,
+            || clock.get(),
+            || {
+                fetches.set(fetches.get() + 1);
+                Some((2, vec![candidate(2)]))
+            },
+        )
+        .unwrap();
+        assert_eq!(third, (2, vec![candidate(2)]));
+        assert_eq!(fetches.get(), 4);
+
+        // Mid-flight invalidation during fetch prevents storing a stale snapshot.
+        let stale = active_display_snapshot_with(
+            &cache,
+            ACTIVE_DISPLAY_CACHE_TTL,
+            || clock.get() + Duration::from_secs(10),
+            || {
+                fetches.set(fetches.get() + 1);
+                cache.lock().unwrap().invalidate();
+                Some((3, vec![candidate(3)]))
+            },
+        )
+        .unwrap();
+        assert_eq!(stale, (3, vec![candidate(3)]));
+        assert!(cache.lock().unwrap().entry.is_none());
+
+        // Reconfiguration callback safely invalidates the global cache.
+        {
+            let mut global = lock_active_display_cache(active_display_cache());
+            global.entry = Some(ActiveDisplaySnapshot {
+                fetched_at: t0,
+                main_display_id: 1,
+                candidates: vec![candidate(1)],
+            });
+        }
+        // SAFETY: passing null user_info matches our registered callback contract.
+        unsafe { display_reconfiguration_callback(1, 0, std::ptr::null()) };
+        assert!(lock_active_display_cache(active_display_cache())
+            .entry
+            .is_none());
     }
 }

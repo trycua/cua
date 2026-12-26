@@ -109,6 +109,10 @@ pub fn edit_window_wait() -> Duration {
     Duration::ZERO
 }
 
+/// Whether an app's windows can be open but out of reach of the on-screen
+/// window list, on another macOS Space.
+pub const SPACES: bool = cfg!(target_os = "macos");
+
 /// The budget of the single read-only retry after a cold accessibility
 /// provider returned no control within the default walk. The first Windows
 /// UIA call can still be loading COM or connecting to the provider.
@@ -173,19 +177,23 @@ pub fn owned_by(_pid: u32, _window: u64) -> bool {
     false
 }
 
-/// Only classify a visible process. Listing windows must never connect to
-/// a debugger, enumerate private tabs or initiate browser approval.
-pub async fn browser(pid: u32) -> Option<cua_driver_core::browser::BrowserClassification> {
-    use cua_driver_core::browser::BrowserPlatform;
+/// Only classify a visible process and name its profile. Listing windows must
+/// never connect to a debugger, read a profile, enumerate private tabs or
+/// initiate browser approval.
+pub async fn browser_info(
+    pid: u32,
+) -> Option<(
+    cua_driver_core::browser::BrowserClassification,
+    Option<std::path::PathBuf>,
+)> {
+    use cua_driver_core::browser::{profile_directory, BrowserPlatform};
     #[cfg(target_os = "linux")]
     use platform_linux::browser_platform::LinuxBrowserPlatform as Platform;
     #[cfg(target_os = "macos")]
     use platform_macos::browser::MacOsBrowserPlatform as Platform;
     #[cfg(target_os = "windows")]
     use platform_windows::browser_platform::WindowsBrowserPlatform as Platform;
-    Platform
-        .classify_browser(i64::from(pid))
-        .await
-        .ok()
-        .filter(|c| c.is_browser)
+    let process = Platform.process(i64::from(pid)).await?;
+    let profile = profile_directory(&Platform, &process);
+    Some((process.classification, profile)).filter(|(class, _)| class.is_browser())
 }

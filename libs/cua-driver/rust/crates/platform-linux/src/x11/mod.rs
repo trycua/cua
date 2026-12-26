@@ -95,7 +95,11 @@ pub struct ClientListWatch(std::sync::atomic::AtomicU64);
 
 impl ClientListWatch {
     pub fn open() -> Option<Self> {
-        crate::input::focus_guard::events::start().ok()?;
+        if cua_driver_core::desktop_state::DesktopMode::foreground()
+            || !crate::input::focus_guard::events::start()
+        {
+            return None;
+        }
         Some(Self(
             cua_driver_core::desktop_state::desktop()
                 .snapshot()
@@ -457,7 +461,9 @@ pub fn set_window_frame(
 
     let requested = (x, y, width, height);
     let mut observed = None;
-    let deadline = crate::interaction::operation_deadline(std::time::Duration::from_millis(320));
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(
+        std::time::Duration::from_millis(320),
+    );
     for _ in 0..8 {
         observed = list_windows(Some(pid))
             .into_iter()

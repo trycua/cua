@@ -267,6 +267,20 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &[
+            "foreground_changed",
+            "input_delivery_stalled",
+            "text_delivery_stalled",
+        ],
+        build: |c| {
+            RecoveryHint::new(
+                "The input was sent, so do not send it again yet. List the app's windows and read the \
+                 one in front to see what it did.",
+            )
+            .call(c.list_windows())
+        },
+    },
+    Rule {
         codes: &["target_occluded"],
         build: |c| {
             RecoveryHint::new(format!(
@@ -751,17 +765,16 @@ static RULES: &[Rule] = &[
         build: |c| {
             match c.named_prepare_call() {
             Some(named) => RecoveryHint::new(
-                "No browser endpoint is attached to this window yet. Make the browser_prepare call in \
-                 next_call; it attaches, or refuses with nothing changed and says why. Do not switch \
-                 to desktop pointer tools.",
+                "This app has no DevTools endpoint. The browser_prepare call in next_call launches a \
+                 separate copy with one. Do not switch to desktop pointer tools.",
             )
             .call(Some(named)),
             None => RecoveryHint::new(
-                "No browser endpoint is attached to this window yet. Call browser_prepare with this pid \
-                 and window_id; it attaches, or refuses with nothing changed and says why. Do not switch \
-                 to desktop pointer tools.",
+                "The driver cannot reach this browser's DevTools endpoint, and only the user can \
+                 change that, as the refusal says. Meanwhile read the page with get_window_state and \
+                 act by element_token.",
             )
-            .call(c.attach_browser()),
+            .call(c.read_window()),
         }
         },
     },
@@ -825,26 +838,6 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
-        codes: &["browser_reconnect_exhausted"],
-        build: |c| {
-            RecoveryHint::new(
-                "The browser connection dropped and did not come back. Bind again with get_browser_state; \
-                 if it refuses, run browser_prepare from its next_call.",
-            )
-            .call(c.bind_page())
-        },
-    },
-    Rule {
-        codes: &["browser_endpoint_owner_mismatch"],
-        build: |c| {
-            RecoveryHint::new(
-                "The DevTools endpoint found is not provably this browser's, so it was refused. Act \
-                 through get_window_state and the accessibility tree instead.",
-            )
-            .call(c.read_window())
-        },
-    },
-    Rule {
         codes: &["browser_consent_revoked", "browser_origin_outside_scope"],
         build: |_| {
             RecoveryHint::new(
@@ -881,6 +874,11 @@ fn background_unavailable(c: &Ctx) -> RecoveryHint {
             "No drop landed: the drag-and-drop session did not end at the drop point. Try a route that \
              is not a drag first (Move button, menu item, shortcut). {foreground}"
         ))
+        .call(c.read_window()),
+        (_, Some("earlier_call_failed")) => RecoveryHint::new(
+            "An earlier UI Automation call failed and may have taken effect. Read the window again \
+             and check the target before you act again.",
+        )
         .call(c.read_window()),
         (_, Some("electron_main_process_unavailable")) => RecoveryHint::new(format!(
             "This Electron window cannot take a background drag. Use the app's own controls (button, \
@@ -962,11 +960,24 @@ fn browser_consent_required(c: &Ctx) -> RecoveryHint {
         .and_then(Value::as_str);
     if c.tool == "browser_prepare" && reason == Some("browser_consent_unanswered") {
         return RecoveryHint::new(
-            "Nobody answered the browser's \"Allow remote debugging?\" prompt in time, so the driver \
-             closed it. Ask the user to click Allow, then retry browser_prepare once. Meanwhile read \
-             the page with get_window_state.",
+            "Nobody answered the browser's \"Allow remote debugging?\" prompt in time. Ask the user to \
+             click Allow, then retry browser_prepare once. Meanwhile read the page with \
+             get_window_state.",
         )
         .call(c.attach_browser());
+    }
+    if matches!(
+        reason,
+        Some("launch_grant_required" | "existing_profile_not_authorized")
+    ) {
+        let message = if reason == Some("launch_grant_required") {
+            "Existing-profile attachment needs --grant existing-profile. Restart the driver with \
+             that grant, launch an isolated browser, or read the page with get_window_state."
+        } else {
+            "Existing-profile attachment is not authorized for this window. Launch an isolated \
+             browser or read the page with get_window_state instead."
+        };
+        return RecoveryHint::new(message).call(c.read_window());
     }
     if c.tool == "browser_prepare" {
         return RecoveryHint::new(
@@ -1079,16 +1090,17 @@ pub fn recovery_for(
     // process rather than retrying launch_app and creating another instance.
     if tool == "launch_app" {
         let launch = structured.get("launch_state");
-        let running = launch
-            .and_then(|state| state.get("process_running"))
-            .or_else(|| structured.get("running"))
-            .and_then(Value::as_bool)
-            == Some(true);
+        let running = launched_process_running(structured);
+        if running == Some(false) {
+            return Some(RecoveryHint::new(
+                "The app exited right after launch, so its pid has no windows. It may have failed to start, or handed over to a process that was already running: check list_apps before launching it again.",
+            ).call(Some(NextCall { tool: "list_apps", arguments: Map::new() })));
+        }
         let pending = launch
             .and_then(|state| state.get("window_ready"))
             .and_then(Value::as_bool)
             != Some(true);
-        if running
+        if running == Some(true)
             && pending
             && structured
                 .get("windows")
@@ -1115,6 +1127,16 @@ pub fn recovery_for(
         Some(effect @ ("unverifiable" | "suspected_noop")) => effect_hint(&ctx, effect),
         _ => None,
     }
+}
+
+/// Whether a `launch_app` result says the launched process is running. `None`
+/// when the launch could not tell.
+pub fn launched_process_running(structured: &Map<String, Value>) -> Option<bool> {
+    structured
+        .get("launch_state")
+        .and_then(|state| state.get("process_running"))
+        .or_else(|| structured.get("running"))
+        .and_then(Value::as_bool)
 }
 
 /// The hint for an error with no structured payload, recognised from its

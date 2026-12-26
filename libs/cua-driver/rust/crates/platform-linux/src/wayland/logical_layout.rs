@@ -19,8 +19,9 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
-use super::hyprland::{bounding_box, DesktopFrame, FrameOutput};
-use super::{bounded_roundtrip_named, Answered, RoundTripTimedOut};
+use super::connection::{bounded_roundtrip_named, Answered, RoundTripTimedOut};
+use super::frame::{DesktopFrame, FrameOutput};
+use crate::routes::Backend;
 
 /// One output's logical rectangle plus its current mode, as announced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +45,13 @@ pub(crate) enum Compositor {
 }
 
 impl Compositor {
+    fn backend(self) -> Backend {
+        match self {
+            Self::KWin => Backend::KWin,
+            Self::Mutter => Backend::Gnome,
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Compositor::KWin => "KWin",
@@ -141,7 +149,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                 height,
                 ..
             } => {
-                if super::is_current_output_mode(flags) {
+                if super::connection::is_current_output_mode(flags) {
                     rect.mode_width = width;
                     rect.mode_height = height;
                 }
@@ -160,17 +168,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
     }
 }
 
-impl Dispatch<ZxdgOutputManagerV1, ()> for Report {
-    fn event(
-        _: &mut Self,
-        _: &ZxdgOutputManagerV1,
-        _: <ZxdgOutputManagerV1 as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(Report: ignore ZxdgOutputManagerV1);
 
 impl Dispatch<ZxdgOutputV1, usize> for Report {
     fn event(
@@ -223,6 +221,7 @@ fn frame_of(compositor: Compositor, outputs: &[OutputRect]) -> anyhow::Result<De
             match (width, height) {
                 (Ok(width), Ok(height)) if width > 0 && height > 0 => Ok(FrameOutput {
                     name: output.name.clone(),
+                    scale: output_scale(output),
                     x: output.x,
                     y: output.y,
                     width,
@@ -238,16 +237,7 @@ fn frame_of(compositor: Compositor, outputs: &[OutputRect]) -> anyhow::Result<De
             }
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let (x, y, width, height) = bounding_box(&frame_outputs)?;
-    let scale = outputs.iter().map(output_scale).fold(f64::MIN, f64::max);
-    Ok(DesktopFrame {
-        x,
-        y,
-        width,
-        height,
-        scale,
-        outputs: frame_outputs,
-    })
+    compositor.backend().desktop_frame(frame_outputs)
 }
 
 /// Physical pixels per logical pixel. Compared by area, so a rotated output
@@ -271,10 +261,20 @@ const FIRST_UNDISTORTED_RELEASE: (u32, u32) = (6, 6);
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DistortedCapture {
     pub outputs: Vec<String>,
-    pub kwin_version: String,
+    kwin_version: String,
 }
 
 impl DistortedCapture {
+    /// What a reply that shows this capture adds to its text.
+    pub(crate) fn note(&self) -> String {
+        format!(
+            "; KWin {} captures rotated output {} distorted: this screenshot does \
+             not match the screen there, and desktop input there is refused",
+            self.kwin_version,
+            self.outputs.join(", ")
+        )
+    }
+
     /// Refuse a layout point on one of these outputs: a pixel read off the
     /// screenshot there is not that point on the screen.
     pub(crate) fn admit(
@@ -316,7 +316,8 @@ impl DistortedCapture {
 /// The desktop frame and what its capture gets wrong (KWin only).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DesktopLayout {
-    pub compositor: Compositor,
+    pub backend: Backend,
+    pub composite: bool,
     pub frame: DesktopFrame,
     pub distorted: Option<DistortedCapture>,
 }
@@ -372,10 +373,20 @@ pub(crate) fn desktop_layout() -> anyhow::Result<Option<DesktopLayout>> {
         Compositor::Mutter => None,
     };
     Ok(Some(DesktopLayout {
-        compositor,
+        backend: compositor.backend(),
+        composite: false,
         frame: frame_of(compositor, &outputs)?,
         distorted,
     }))
+}
+
+/// The largest output scale of a KWin or Mutter desktop, which KWin also runs
+/// XWayland at.
+pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
+    let Some((compositor, outputs)) = query()? else {
+        return Ok(None);
+    };
+    Ok(Some(frame_of(compositor, &outputs)?.scale))
 }
 
 /// The frame plus the monitor list `get_desktop_state` reports, both from one
@@ -384,23 +395,7 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json
     let Some((compositor, outputs)) = query()? else {
         return Ok(None);
     };
-    let frame = frame_of(compositor, &outputs)?;
-    let monitors = outputs
-        .iter()
-        .map(|output| {
-            let (frame_x, frame_y) = frame.from_layout(output.x, output.y);
-            serde_json::json!({
-                "name": output.name,
-                "width": output.width,
-                "height": output.height,
-                "scale": output_scale(output),
-                "powered": true,
-                "frame_x": frame_x,
-                "frame_y": frame_y,
-            })
-        })
-        .collect();
-    Ok(Some((frame, serde_json::Value::Array(monitors))))
+    Ok(Some(frame_of(compositor, &outputs)?.screen_report()))
 }
 
 const UNASKED: &str =
@@ -418,7 +413,7 @@ fn query() -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
 fn query_on(connection: &Connection) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
     query_on_until(
         connection,
-        crate::interaction::operation_deadline(QUERY_TIMEOUT),
+        cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT),
     )
 }
 
@@ -952,21 +947,27 @@ mod tests {
 
     #[test]
     fn a_silent_compositor_fails_at_the_deadline_naming_the_compositor() {
-        let started = std::time::Instant::now();
-        let error = query_script_until(
-            Script {
-                globals: KWIN_GLOBALS.to_vec(),
-                silent_at_sync: Some(2),
-                ..Script::default()
-            },
-            started + std::time::Duration::from_millis(200),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "KWin did not answer a Wayland round trip in time"
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        for (globals, name) in [
+            (KWIN_GLOBALS.to_vec(), "KWin"),
+            (MUTTER_GLOBALS.to_vec(), "GNOME Mutter"),
+        ] {
+            let started = std::time::Instant::now();
+            let error = query_script_until(
+                Script {
+                    globals,
+                    silent_at_sync: Some(2),
+                    ..Script::default()
+                },
+                started + std::time::Duration::from_millis(200),
+            )
+            .unwrap_err();
+            assert!(error.is::<RoundTripTimedOut>());
+            assert_eq!(
+                error.to_string(),
+                format!("{name} did not answer a Wayland round trip in time")
+            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
     }
 
     #[test]

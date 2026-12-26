@@ -18,10 +18,11 @@ thread_local! {
 }
 
 use crate::{
-    dispatch_identity::{DispatchIdentity, RuntimeScope},
+    authority::{CallLease, CallRefusal},
+    dispatch_identity::DispatchIdentity,
     protocol::{Content, ToolResult},
     recording::{now_ms, RecordingSession},
-    recording_tools::{GetRecordingStateTool, StartRecordingTool, StopRecordingTool},
+    session::DispatchRefusal,
 };
 
 /// Weak reference used by composite tools to dispatch through their owning registry.
@@ -276,7 +277,7 @@ impl DesktopLane {
         };
         let lease = self.hold(guard);
         if std::ptr::eq(self, desktop_lane()) {
-            crate::desktop_state::desktop().supersede();
+            crate::desktop_state::acquired();
         }
         Ok(DesktopCall(Some(lease)))
     }
@@ -1051,7 +1052,8 @@ fn schema_accepts_delivery_mode(input_schema: &Value) -> bool {
 }
 
 /// Normalize delivery before policy, authorization, recording and execution.
-/// Only an explicit foreground request opts into foreground delivery.
+/// A trusted foreground host supplies the default. A strict background
+/// action overrides that default before authorization.
 fn normalize_delivery_mode_args(tool: &ToolDef, args: &mut Value) {
     if !schema_accepts_delivery_mode(&tool.input_schema) {
         return;
@@ -1061,6 +1063,9 @@ fn normalize_delivery_mode_args(tool: &ToolDef, args: &mut Value) {
     };
 
     let Some(supplied) = arguments.get("delivery_mode") else {
+        if crate::desktop_state::DesktopMode::foreground() {
+            arguments.insert("delivery_mode".into(), Value::String("foreground".into()));
+        }
         return;
     };
     let mode = if supplied
@@ -1122,6 +1127,16 @@ impl std::fmt::Display for ProtectedResourceScopeError {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn def(&self) -> &ToolDef;
+
+    /// A sentence `tools/list` puts in front of this tool's description while
+    /// the tool cannot currently succeed (for example, an optional extension
+    /// is not installed). The tool stays listed and callable: a state change
+    /// takes effect on the next list without a restart, so the note only
+    /// saves an agent from spending turns on calls that cannot work. The
+    /// default is no note.
+    async fn list_description_note(&self) -> Option<String> {
+        None
+    }
 
     /// Implementation-attested routing that cannot touch the primary input
     /// lane. The adapter must serialize its own lifecycle and fail closed if
@@ -1202,6 +1217,11 @@ pub struct TrustedInvocationEvidence {
     /// [`ToolRegistry::invoke_with_native_window_pixels`]). Never read from
     /// arguments: only that in-process entry point sets it.
     native_window_pixels: bool,
+    /// The call is packed `browser`'s internal pinned read-only `view.js`
+    /// snapshot. Never read from arguments: only the trusted in-process Rust
+    /// adapter entry point sets it, and `SessionManifest` still verifies the
+    /// exact pinned script, read-only flags, and live tab origin.
+    internal_browser_view: bool,
 }
 
 impl TrustedInvocationEvidence {
@@ -1227,6 +1247,14 @@ impl TrustedInvocationEvidence {
         }
         crate::tool_args::sanitize_reserved_args(args);
         evidence
+    }
+
+    /// Mark trusted in-process evidence for packed `browser`'s pinned read-only
+    /// `view.js` snapshot. Never exposed on the wire or read from arguments.
+    #[doc(hidden)]
+    pub fn with_internal_browser_view(mut self) -> Self {
+        self.internal_browser_view = true;
+        self
     }
 
     /// Record the call's input origin for the cursor key it resolves to
@@ -1257,7 +1285,7 @@ impl TrustedInvocationEvidence {
         context: &crate::session_authorization::EffectiveAuthorizationContext,
     ) -> DispatchIdentity {
         DispatchIdentity::resolve(
-            RuntimeScope::new(context.runtime_scope_key()),
+            context.runtime_scope().clone(),
             self.session_id.as_deref(),
             self.transport_session_id
                 .as_deref()
@@ -1288,11 +1316,9 @@ pub struct ToolRegistry {
     order: Vec<String>,
     /// Shared recording session — auto-records each non-read-only tool call.
     pub recording: Arc<RecordingSession>,
-    registry_slot: RegistrySlot,
-    session_end_hooks: Vec<crate::session::SessionEndHookRegistration>,
-    session_revive_hooks: Vec<crate::session::SessionReviveHookRegistration>,
-    cursor_outcome_readers: Vec<crate::session::CursorOutcomeReaderRegistration>,
-    _recording_state_readers: Vec<crate::session::RecordingStateReaderRegistration>,
+    pub(crate) registry_slot: RegistrySlot,
+    /// Session callbacks this runtime registered with the process.
+    hooks: Vec<crate::session::HookRegistration>,
     runtime_cleanups: Vec<RuntimeCleanup>,
     capture_service: Arc<crate::capture_runtime::CaptureService>,
     /// Fast-path read-time state, owned by this runtime and cleared per
@@ -1373,6 +1399,34 @@ pub type WindowIdentityResolver = Arc<dyn Fn(i64, u64) -> Option<i64> + Send + S
 pub type RunningPidsResolver =
     Arc<dyn Fn() -> Option<std::collections::BTreeSet<i64>> + Send + Sync + 'static>;
 
+/// A tool that only needs its definition and a function.
+pub fn handler<Fut>(
+    def: ToolDef,
+    run: impl Fn(Value) -> Fut + Send + Sync + 'static,
+) -> Box<dyn Tool>
+where
+    Fut: std::future::Future<Output = ToolResult> + Send,
+{
+    struct Handler<F>(ToolDef, F);
+
+    #[async_trait]
+    impl<F, Fut> Tool for Handler<F>
+    where
+        F: Fn(Value) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = ToolResult> + Send,
+    {
+        fn def(&self) -> &ToolDef {
+            &self.0
+        }
+
+        async fn invoke(&self, args: Value) -> ToolResult {
+            (self.1)(args).await
+        }
+    }
+
+    Box::new(Handler(def, run))
+}
+
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::new_with_protected_consent_provider(None)
@@ -1451,10 +1505,7 @@ impl ToolRegistry {
             order: Vec::new(),
             recording,
             registry_slot: Arc::new(std::sync::Mutex::new(std::sync::Weak::new())),
-            session_end_hooks: vec![session_end_hook],
-            session_revive_hooks: Vec::new(),
-            cursor_outcome_readers: Vec::new(),
-            _recording_state_readers: vec![recording_state_reader],
+            hooks: vec![session_end_hook, recording_state_reader],
             runtime_cleanups: Vec::new(),
             capture_service,
             guard_store,
@@ -1638,32 +1689,15 @@ impl ToolRegistry {
         crate::authorization::status_json_with_provider(self.approval_broker.provider_id())
     }
 
-    /// Register a shared handler without defining a tool type on each platform.
+    /// Register [`handler`].
     pub fn register_handler<Fut>(
         &mut self,
         def: ToolDef,
-        handler: impl Fn(Value) -> Fut + Send + Sync + 'static,
+        run: impl Fn(Value) -> Fut + Send + Sync + 'static,
     ) where
         Fut: std::future::Future<Output = ToolResult> + Send,
     {
-        struct Handler<F>(ToolDef, F);
-
-        #[async_trait]
-        impl<F, Fut> Tool for Handler<F>
-        where
-            F: Fn(Value) -> Fut + Send + Sync,
-            Fut: std::future::Future<Output = ToolResult> + Send,
-        {
-            fn def(&self) -> &ToolDef {
-                &self.0
-            }
-
-            async fn invoke(&self, args: Value) -> ToolResult {
-                (self.1)(args).await
-            }
-        }
-
-        self.register(Box::new(Handler(def, handler)));
+        self.register(handler(def, run));
     }
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
@@ -1676,25 +1710,9 @@ impl ToolRegistry {
         self.tools.contains_key(name)
     }
 
-    pub fn retain_session_end_hook(
-        &mut self,
-        registration: crate::session::SessionEndHookRegistration,
-    ) {
-        self.session_end_hooks.push(registration);
-    }
-
-    pub fn retain_session_revive_hook(
-        &mut self,
-        registration: crate::session::SessionReviveHookRegistration,
-    ) {
-        self.session_revive_hooks.push(registration);
-    }
-
-    pub fn retain_cursor_outcome_reader(
-        &mut self,
-        registration: crate::session::CursorOutcomeReaderRegistration,
-    ) {
-        self.cursor_outcome_readers.push(registration);
+    /// Keep a session callback registered for as long as this runtime lives.
+    pub fn retain_hook(&mut self, registration: crate::session::HookRegistration) {
+        self.hooks.push(registration);
     }
 
     pub fn retain_runtime_cleanup(&mut self, cleanup: impl FnOnce() + Send + Sync + 'static) {
@@ -1705,22 +1723,15 @@ impl ToolRegistry {
     /// Register the platform-independent recording tools.
     /// Call this after all platform tools have been registered.
     pub fn register_recording_tools(&mut self) {
-        let session = self.recording.clone();
-        self.register(Box::new(StartRecordingTool::new(session.clone())));
-        self.register(Box::new(StopRecordingTool::new(session.clone())));
-        self.register(Box::new(GetRecordingStateTool::new(session)));
+        crate::recording_tools::register(self, self.recording.clone());
     }
 
     /// Register the platform-independent session lifecycle tools.
     pub fn register_session_tools(&mut self) {
-        use crate::session_tools::{
-            EndSessionTool, GetSessionTool, ListSessionsTool, StartSessionTool,
-        };
-        self.register(Box::new(StartSessionTool));
-        self.register(Box::new(GetSessionTool));
-        self.register(Box::new(ListSessionsTool));
-        self.register(Box::new(EndSessionTool));
-        self.register(Box::new(crate::guide::GetGuideTool));
+        crate::session_tools::register(self);
+        self.register_handler(crate::guide::def(), |args| {
+            std::future::ready(crate::guide::get_guide(args))
+        });
         self.register_batch_tools();
     }
 
@@ -1729,9 +1740,7 @@ impl ToolRegistry {
     /// registers sessions gets it; [`Self::init_self_weak`] supplies the
     /// registry handle.
     fn register_batch_tools(&mut self) {
-        self.register(Box::new(crate::batch_tools::RunStepsTool::new(
-            self.registry_slot.clone(),
-        )));
+        crate::batch_tools::register(self);
         // On by default; the operator can turn it off (see script_tool).
         #[cfg(feature = "script")]
         match crate::script_tool::disabled_by() {
@@ -1746,9 +1755,7 @@ impl ToolRegistry {
     /// `run_steps`, re-enters this registry for every driver call.
     #[cfg(feature = "script")]
     pub fn register_script_tool(&mut self) {
-        self.register(Box::new(crate::script_tool::RunScriptTool::new(
-            self.registry_slot.clone(),
-        )));
+        crate::script_tool::register(self);
     }
 
     pub fn register_perception_tool(
@@ -1757,14 +1764,16 @@ impl ToolRegistry {
     ) {
         let captures = self.capture_service();
         let resolve_binding = Arc::new(move |args: &Value| {
-            captures.binding_from_args(args).map_err(|error| {
-                crate::perception_client::error(
-                    cua_driver_contract::VisualParseErrorCode::CaptureGenerationMismatch,
-                    "capture session binding is unavailable",
-                    false,
-                    Some(error.to_string()),
-                )
-            })
+            captures
+                .session_binding(args["_session_id"].as_str())
+                .map_err(|error| {
+                    crate::perception_client::error(
+                        cua_driver_contract::VisualParseErrorCode::CaptureGenerationMismatch,
+                        "capture session binding is unavailable",
+                        false,
+                        Some(error.to_string()),
+                    )
+                })
         });
         self.register_perception_tool_with_binding_resolver(client, resolve_binding);
     }
@@ -1813,12 +1822,39 @@ impl ToolRegistry {
 
     pub fn tools_list(&self) -> Value {
         let list: Vec<Value> = self
-            .order
-            .iter()
-            .filter(|name| crate::policy::is_tool_listable(name))
-            .filter_map(|name| self.tools.get(name))
+            .listable_tools()
             .map(|tool| tool.def().to_list_entry())
             .collect();
+        Self::tools_list_envelope(list)
+    }
+
+    /// The list a connected client receives: `tools_list` plus each tool's
+    /// current-state note (see [`Tool::list_description_note`]). Inspection
+    /// and generated documentation use `tools_list`, so what they publish does
+    /// not depend on what happens to be installed on the machine that built
+    /// them.
+    pub async fn tools_list_live(&self) -> Value {
+        let mut list = Vec::with_capacity(self.order.len());
+        for tool in self.listable_tools() {
+            let mut entry = tool.def().to_list_entry();
+            if let Some(note) = tool.list_description_note().await {
+                if let Some(description) = entry["description"].as_str() {
+                    entry["description"] = Value::String(format!("{note} {description}"));
+                }
+            }
+            list.push(entry);
+        }
+        Self::tools_list_envelope(list)
+    }
+
+    fn listable_tools(&self) -> impl Iterator<Item = &dyn Tool> {
+        self.order
+            .iter()
+            .filter(|name| crate::policy::is_tool_listable(name))
+            .filter_map(|name| self.tools.get(name).map(Box::as_ref))
+    }
+
+    fn tools_list_envelope(list: Vec<Value>) -> Value {
         // `capability_version` is the contract version for the
         // capability tokens claimed by each tool entry. Bumped on
         // BREAKING vocabulary changes only; additive changes (new
@@ -1851,11 +1887,6 @@ impl ToolRegistry {
     /// Get a tool's ToolDef by name, or None if unknown.
     pub fn get_def(&self, name: &str) -> Option<&ToolDef> {
         self.tools.get(name).map(|t| t.def())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn registered_tool(&self, name: &str) -> Option<&dyn Tool> {
-        self.tools.get(name).map(|tool| tool.as_ref())
     }
 
     /// List all tool names in registration order.
@@ -1900,8 +1931,10 @@ impl ToolRegistry {
             let mut evidence = DISPATCH_TRUSTED_INVOCATION_EVIDENCE
                 .try_with(Clone::clone)
                 .unwrap_or_default();
-            // Only the outermost in-process call vouches for its pixels.
+            // Only the outermost in-process call vouches for its pixels or
+            // internal browser view snapshot.
             evidence.native_window_pixels = native_window_pixels;
+            evidence.internal_browser_view = false;
             crate::tool_args::sanitize_reserved_args(&mut args);
             if let Some(bound_session) = context.public_session() {
                 let Some(arguments) = args.as_object_mut() else {
@@ -2124,17 +2157,8 @@ impl ToolRegistry {
         // caller-forgeable here.
         crate::tool_args::sanitize_reserved_args(&mut args);
 
-        if crate::session::is_runtime_scope_suspended(&context.runtime_scope_key()) {
-            return protected_refusal(
-                "authorization_suspended",
-                "authorization for this Cua runtime has been suspended by revoke-all",
-            );
-        }
-        // The context's phase is the one authorization clock. Refuse before
-        // any lifecycle work so `start_session` cannot revive an episode
-        // that every later call would be denied in.
-        if let Some(refusal) = authorization_phase_refusal(context.phase()) {
-            return refusal;
+        if let Err(refusal) = crate::authority::check_context(context) {
+            return call_refusal(refusal, None);
         }
 
         let Some(tool) = self.tools.get(name) else {
@@ -2185,9 +2209,12 @@ impl ToolRegistry {
         // Transports may still reject earlier for defense in depth, but those
         // checks must remain side-effect free. Active consent/grant adapters
         // run only downstream of this boundary so a call cannot prompt twice.
-        if let Err(error) =
-            crate::authorization::authorize_tool_call_with_context(name, &args, context)
-        {
+        if let Err(error) = crate::authorization::authorize_tool_call_with_context_and_internal_view(
+            name,
+            &args,
+            context,
+            evidence.internal_browser_view,
+        ) {
             return permission_denied_result(error.to_string());
         }
 
@@ -2204,22 +2231,16 @@ impl ToolRegistry {
         if let (Some(session), Some(owner)) = (identity.lifecycle(), identity.owner()) {
             // A session its owner lost to the idle sweep, or a label its
             // closed owner transport released without `end_session`, is
-            // recreated at lifecycle admission below; every other ended
-            // episode refuses with the recovery that actually applies to its
-            // identity.
-            if !matches!(name, "start_session" | "end_session")
-                && crate::session::is_session_ended(session)
-            {
-                let refusal = match crate::session::next_call_refusal(session, owner) {
-                    None => None,
-                    // A closed transport can neither restart the label nor
-                    // pick a new one.
-                    Some(crate::session::DispatchRefusal::TransportClosed) => {
-                        Some(transport_closed_refusal())
-                    }
-                    Some(_) => Some(session_ended_refusal(identity.public_label())),
-                };
-                if let Some(mut result) = refusal {
+            // recreated at admission below; every other ended episode refuses
+            // with the recovery that actually applies to its identity.
+            if !matches!(name, "start_session" | "end_session") {
+                if let Some(refusal) = crate::session::ended_call_refusal(session, owner) {
+                    let mut result = match refusal {
+                        // A closed transport can neither restart the label
+                        // nor pick a new one.
+                        DispatchRefusal::TransportClosed => transport_closed_refusal(),
+                        _ => session_ended_refusal(identity.public_label()),
+                    };
                     restore_public_runtime_result(&mut result, runtime_prefix);
                     return result;
                 }
@@ -2328,45 +2349,10 @@ impl ToolRegistry {
         // Admit the call into its session before any resource adapter can ask
         // a person, so a call waiting on consent counts as in flight: neither
         // `end_session` nor the idle sweep ends the episode under it.
-        let lifecycle_dispatch = if session_requiring_tool(name) && name != "start_session" {
-            let (Some(session_id), Some(owner)) = (identity.lifecycle(), identity.owner()) else {
-                return protected_refusal(
-                    "session_unavailable",
-                    "an admitted session-requiring call has no lifecycle identity",
-                );
-            };
-            let public_label = identity.public_label();
-            let (transport, client_kind) = crate::session::infer_transport_metadata(owner);
-            let admitted = match context.lifecycle_idle_ttl_override() {
-                Some(idle_ttl) => crate::session::begin_session_dispatch_with_ttl(
-                    session_id,
-                    public_label,
-                    owner,
-                    public_label.is_none(),
-                    transport,
-                    client_kind,
-                    idle_ttl,
-                ),
-                None => crate::session::begin_session_dispatch(
-                    session_id,
-                    public_label,
-                    owner,
-                    public_label.is_none(),
-                    transport,
-                    client_kind,
-                ),
-            };
-            match admitted {
-                Ok(guard) => Some(guard),
-                Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
-                    return session_owned_by_other_transport_refusal(public_label, holder);
-                }
-                Err(crate::session::DispatchRefusal::TransportClosed) => {
-                    return transport_closed_refusal();
-                }
-                Err(refusal) => {
-                    return protected_refusal("session_ended", refusal.message());
-                }
+        let lease = if session_requiring_tool(name) && name != "start_session" {
+            match crate::authority::enter_call(&identity, context) {
+                Ok(lease) => Some(lease),
+                Err(refusal) => return call_refusal(refusal, identity.public_label()),
             }
         } else {
             None
@@ -2517,15 +2503,8 @@ impl ToolRegistry {
 
         // An end that arrived while the person decided, or while another
         // adapter ran, wins: the call was admitted but never acts.
-        if lifecycle_dispatch.is_some()
-            && identity
-                .lifecycle()
-                .is_some_and(crate::session::is_session_ending)
-        {
-            return protected_refusal(
-                "session_ended",
-                crate::session::DispatchRefusal::Ending.message(),
-            );
+        if lease.as_ref().is_some_and(CallLease::is_ending) {
+            return call_refusal(CallRefusal::Session(DispatchRefusal::Ending), None);
         }
 
         // A queued text mutation can become stale while another agent is
@@ -2544,9 +2523,7 @@ impl ToolRegistry {
         }
 
         if let Err(phase) = context.commit_authorized_dispatch() {
-            return authorization_phase_refusal(phase).unwrap_or_else(|| {
-                permission_denied_result("authorization context is not active".to_owned())
-            });
+            return call_refusal(CallRefusal::Phase(phase), None);
         }
 
         // Capture start time for recording timestamps only after validation.
@@ -2556,7 +2533,12 @@ impl ToolRegistry {
             None
         };
         let start_ms = now_ms();
-        let cursor_event = crate::cursor_events::begin_tool(name, &args);
+        let dispatch = crate::desktop_state::Dispatch::current().for_tool(name, &args);
+        let cursor_event = if dispatch.cursor_enabled() {
+            crate::cursor_events::begin_tool(name, &args)
+        } else {
+            None
+        };
 
         // Reserve and capture the turn before dispatch so recorded evidence
         // shows the application immediately before the action changed it.
@@ -2573,7 +2555,6 @@ impl ToolRegistry {
                     | "end_session"
             );
         let private_turn = name == "browser_cdp" || is_existing_profile_prepare(name, &args);
-        let dispatch = crate::desktop_state::Dispatch::current();
         let target = crate::desktop_state::Window {
             pid: args["pid"]
                 .as_u64()
@@ -2663,16 +2644,20 @@ impl ToolRegistry {
         if has_adapter(crate::security_prompt::ADAPTER_ID) {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
+        // Cua Spaces polls permission status even when no agent is using the
+        // desktop. Don't let those checks renew the macOS display-awake hold.
+        let passive_permissions_check = name == "check_permissions"
+            && args.get("prompt").and_then(Value::as_bool) != Some(true);
         // Ending a session is cleanup, not agent work. `cua-driver mcp` ends one
         // on every connect, when its compatibility check closes.
-        if name != "end_session" {
+        if name != "end_session" && !passive_permissions_check {
             crate::tool_activity::note_tool_activity();
         }
         let invoke = async {
             if is_physical_desktop_action(name) {
-                crate::desktop_state::desktop().watch(target);
+                dispatch.start_action(target);
             } else if name == "get_window_state" {
-                crate::desktop_state::desktop().observe_target(target);
+                dispatch.start_view(target);
             }
             dispatch
                 .for_target(target)
@@ -2710,7 +2695,7 @@ impl ToolRegistry {
                 result.structured_content.as_ref(),
             );
         }
-        drop(lifecycle_dispatch);
+        drop(lease);
         if result.action_record.is_none() {
             if let Some(structured) = result.structured_content.as_ref() {
                 result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
@@ -3918,7 +3903,7 @@ mod runtime_isolation_tests {
                 return result.with_action_record(
                     crate::action_record::ActionExecutionRecord::cursor_move(
                         crate::action_record::ActionTransport::MacosCgEventHid,
-                        &args,
+                        &crate::call::Call::parse(&args),
                     ),
                 );
             }
@@ -4772,8 +4757,7 @@ resources:
                 open_world: false,
             },
         }));
-        registry.register(Box::new(crate::session_tools::StartSessionTool));
-        registry.register(Box::new(crate::session_tools::EndSessionTool));
+        crate::session_tools::register(&mut registry);
         let context = standard_context();
         let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
         let call = |args: serde_json::Value| {
@@ -4872,8 +4856,7 @@ resources:
     #[tokio::test]
     async fn start_session_cannot_revive_an_episode_its_authorization_phase_denies() {
         let mut registry = super::ToolRegistry::new_with_protected_consent_provider(None);
-        registry.register(Box::new(crate::session_tools::StartSessionTool));
-        registry.register(Box::new(crate::session_tools::EndSessionTool));
+        crate::session_tools::register(&mut registry);
         for (phase, code) in [
             ("idle_expired", "permission_denied"),
             ("expired", "permission_denied"),
@@ -4888,29 +4871,21 @@ resources:
                 )
                 .unwrap(),
             );
-            let (host, connection) = authorization.trusted_in_process_binding();
             let transport = format!("auth-clock-{phase}");
             let ttl = if phase == "expired" {
                 Duration::from_millis(500)
             } else {
                 Duration::from_secs(60)
             };
-            authorization
-                .bind_delegated_session(
-                    &host,
-                    &connection,
-                    crate::session_authorization::DelegatedSessionRequest {
-                        public_session: "auth-clock".to_owned(),
-                        transport_session: transport.clone(),
-                        mode: PermissionMode::Standard,
-                        ttl,
-                        idle_ttl: ttl.min(Duration::from_secs(30)),
-                        capability_manifest: None,
-                    },
-                )
-                .unwrap();
             let context = authorization
-                .resolve_delegated(&connection, "auth-clock", &transport)
+                .delegate(crate::session_authorization::DelegatedSessionRequest {
+                    public_session: "auth-clock".to_owned(),
+                    transport_session: transport,
+                    mode: PermissionMode::Standard,
+                    ttl,
+                    idle_ttl: ttl.min(Duration::from_secs(30)),
+                    capability_manifest: None,
+                })
                 .unwrap();
             let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
             let session = context.runtime_session_key("auth-clock");
@@ -4937,7 +4912,7 @@ resources:
             match phase {
                 "idle_expired" => context.backdate_idle_for_test(Duration::from_secs(31)),
                 "expired" => tokio::time::sleep(Duration::from_millis(600)).await,
-                _ => assert!(authorization.revoke_connection(&connection)),
+                _ => assert!(authorization.revoke(&context)),
             }
             let revived = start().await;
             assert_eq!(revived.is_error, Some(true), "{phase}: {revived:?}");
@@ -6160,8 +6135,7 @@ resources:
         let hits = Arc::new(AtomicUsize::new(0));
         let mut registry = attested_registry("kill_app", None, hits.clone(), false);
         let tools = Arc::get_mut(&mut registry).unwrap();
-        tools.register(Box::new(crate::session_tools::StartSessionTool));
-        tools.register(Box::new(crate::session_tools::EndSessionTool));
+        crate::session_tools::register(tools);
         let context = standard_context();
         let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
         let call = |name: &'static str, session: &'static str| {
@@ -6276,8 +6250,7 @@ resources:
         let hits = Arc::new(AtomicUsize::new(0));
         let mut registry = attested_registry("kill_app", None, hits.clone(), false);
         let tools = Arc::get_mut(&mut registry).unwrap();
-        tools.register(Box::new(crate::session_tools::StartSessionTool));
-        tools.register(Box::new(crate::session_tools::EndSessionTool));
+        crate::session_tools::register(tools);
         let context = standard_context();
         let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
         let run = context.runtime_session_key("revived");
@@ -6322,15 +6295,12 @@ resources:
             {
                 return;
             }
-            let revived = crate::session::activate_or_revive_session_for_owner(
+            let revived = crate::session::start_session(&crate::session::SessionClaim::new(
                 ended,
                 Some("revived"),
                 ended,
-                false,
-                crate::session::SessionTransport::Daemon,
-                crate::session::SessionClientKind::Cli,
                 None,
-            );
+            ));
             if revived.is_ok() {
                 if let Some(ownership) = ownership.upgrade() {
                     ownership.mark_driver_owned_process(ended, fingerprint.clone());
@@ -7591,7 +7561,7 @@ fn transport_closed_refusal() -> ToolResult {
 /// `cua-driver call` then names. The session has not ended, so the
 /// `session_ended` recovery (`start_session` with the same label) would be
 /// refused too.
-pub(crate) fn session_owned_by_other_transport_refusal(
+fn session_owned_by_other_transport_refusal(
     public_label: Option<&str>,
     holder: crate::session::SessionTransport,
 ) -> ToolResult {
@@ -7616,20 +7586,35 @@ pub(crate) fn session_owned_by_other_transport_refusal(
     result
 }
 
-fn authorization_phase_refusal(
-    phase: crate::session_authorization::AuthorizationPhase,
-) -> Option<ToolResult> {
-    let (code, message) = phase.refusal()?;
-    Some(
-        ToolResult::error(message).with_structured(serde_json::json!({
-            "status": "refused",
-            "refusal": {
-                "code": code,
-                "message": message,
-                "authorization_phase": phase.as_str(),
+/// The refusal for a call its context or its session does not admit.
+pub(crate) fn call_refusal(refusal: CallRefusal, public_label: Option<&str>) -> ToolResult {
+    match refusal {
+        CallRefusal::Phase(phase) => match phase.refusal() {
+            Some((code, message)) => {
+                ToolResult::error(message).with_structured(serde_json::json!({
+                    "status": "refused",
+                    "refusal": {
+                        "code": code,
+                        "message": message,
+                        "authorization_phase": phase.as_str(),
+                    }
+                }))
             }
-        })),
-    )
+            None => permission_denied_result("authorization context is not active".to_owned()),
+        },
+        CallRefusal::NoSession => protected_refusal(
+            "session_unavailable",
+            "an admitted session-requiring call has no lifecycle identity",
+        ),
+        CallRefusal::Session(DispatchRefusal::OwnedByOtherTransport(holder)) => {
+            session_owned_by_other_transport_refusal(public_label, holder)
+        }
+        CallRefusal::Session(DispatchRefusal::TransportClosed) => transport_closed_refusal(),
+        CallRefusal::Session(refusal @ DispatchRefusal::Suspended) => {
+            protected_refusal("authorization_suspended", refusal.message())
+        }
+        CallRefusal::Session(refusal) => protected_refusal("session_ended", refusal.message()),
+    }
 }
 
 fn protected_refusal(code: &str, message: &str) -> ToolResult {
@@ -7917,7 +7902,7 @@ mod capability_tests {
         for name in TOOLS_REQUIRING_CAPABILITIES {
             let risk = crate::authorization::advertised_risk_for(name);
             assert_ne!(
-                risk.class,
+                risk,
                 crate::authorization::RiskClass::Unclassified,
                 "tool {name:?} must have a reviewed risk classification"
             );
@@ -7936,6 +7921,31 @@ mod capability_tests {
                      the typo in default_capabilities_for()"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn foreground_selects_delivery_at_dispatch_without_changing_the_catalog() {
+        use crate::{desktop_state::DesktopMode, os_backend::Operation};
+        use cua_driver_contract::Platform;
+        for os in [Platform::Linux, Platform::Windows, Platform::Macos] {
+            let click = Operation::Click.definition(os);
+            DesktopMode::Foreground
+                .scope(async {
+                    let mut args = serde_json::json!({});
+                    super::normalize_delivery_mode_args(&click, &mut args);
+                    assert_eq!(args["delivery_mode"], "foreground");
+                    for value in ["background", "unknown"] {
+                        args["delivery_mode"] = serde_json::json!(value);
+                        super::normalize_delivery_mode_args(&click, &mut args);
+                        assert_eq!(args["delivery_mode"], "background");
+                    }
+                    assert_eq!(
+                        click.input_schema,
+                        Operation::Click.definition(os).input_schema
+                    );
+                })
+                .await;
         }
     }
 

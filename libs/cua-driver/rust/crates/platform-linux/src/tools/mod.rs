@@ -10,6 +10,8 @@
 use cua_driver_core::tool::ToolRegistry;
 
 #[cfg(target_os = "linux")]
+mod backend;
+#[cfg(target_os = "linux")]
 mod bring_to_front;
 #[cfg(target_os = "linux")]
 mod check_permissions;
@@ -42,54 +44,13 @@ mod press_key;
 #[cfg(target_os = "linux")]
 mod scroll;
 #[cfg(target_os = "linux")]
+mod seat_input;
+#[cfg(target_os = "linux")]
 mod set_value;
 #[cfg(target_os = "linux")]
 mod set_window_frame;
 #[cfg(target_os = "linux")]
 mod type_text;
-
-pub(crate) fn cursor_overlay_unavailable(
-    reason: cua_driver_core::agent_cursor::OverlayUnavailableReason,
-) -> cua_driver_core::protocol::ToolResult {
-    use cua_driver_core::agent_cursor::OverlayUnavailableReason;
-    let detail = match reason {
-        OverlayUnavailableReason::NotEnabledByHost => {
-            "this runtime was started without a cursor overlay renderer (for example an embedded \
-             SDK runtime or `--no-overlay`); use a private worker or daemon-backed host when a \
-             visible agent cursor is required"
-        }
-        OverlayUnavailableReason::NoDisplay => {
-            "no usable X11 display or active Wayland output could be opened for the cursor overlay"
-        }
-        OverlayUnavailableReason::UnsupportedCompositor => {
-            "the active desktop/compositor has no supported overlay backend (for example XWayland \
-             without native Wayland opt-in, or a Wayland compositor without zwlr_layer_shell_v1 \
-             or a supported shell helper)"
-        }
-        OverlayUnavailableReason::SpawnFailed => "failed to spawn the Linux overlay thread",
-        OverlayUnavailableReason::InitializationFailed => {
-            "the Linux overlay backend failed to initialize its display surface or connection"
-        }
-        OverlayUnavailableReason::RendererNotStarted => {
-            "the Linux overlay thread did not finish starting in time"
-        }
-        OverlayUnavailableReason::RendererStopped => "the Linux overlay renderer has stopped",
-        OverlayUnavailableReason::CommandQueueFull => {
-            "the Linux overlay command queue is full and not draining"
-        }
-        OverlayUnavailableReason::SuppressedForSession => {
-            "the agent cursor overlay is suppressed for this human-origin session"
-        }
-        OverlayUnavailableReason::NoGraphicAccess => {
-            "no graphical session is available to render the cursor overlay"
-        }
-    };
-    cua_driver_core::agent_cursor::cursor_overlay_unavailable(
-        "linux_cursor_overlay",
-        reason,
-        format!("Linux agent cursor overlay is unavailable: {detail}"),
-    )
-}
 
 pub fn build_registry() -> ToolRegistry {
     build_registry_with_provider(None)
@@ -109,16 +70,13 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     #[allow(clippy::needless_return)] // a cfg-gated early return, not a tail
     {
         // Visibly targeted pointer actions push cursor-hook events (see
-        // `impl_::emit_cursor_hook`), so an embedder such as cua-spacesd can
+        // `CursorRegistry::emit_cursor_event`), so an embedder such as cua-spacesd can
         // publish the agent's cursor as presence without polling.
         cua_driver_core::desktop_state::desktop().install(|_| {
             if crate::desktop::desktop() == crate::desktop::Desktop::X11 {
-                if let Err(error) = crate::input::focus_guard::events::start() {
-                    tracing::debug!(%error, "desktop events unavailable");
-                }
+                crate::input::focus_guard::events::start();
             }
         });
-        cua_driver_core::cursor_hook::declare_cursor_hook_emitter();
         return impl_::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled);
     }
 

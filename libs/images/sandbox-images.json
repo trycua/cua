@@ -469,11 +469,11 @@
       "variant": "container",
       "summary": "OSWorld Verified desktop tasks.",
       "spacesd": true,
-      "digest": "sha256:de415eeb0e44addc02453479742de9b07316c3335c28ad20e8b7a5cd5c278fc6",
+      "digest": "sha256:b67477e38b298dc93baeac0afd135e58240978164f7996bc439b7097237d6e5f",
       "sizes": {
-        "digest": "sha256:de415eeb0e44addc02453479742de9b07316c3335c28ad20e8b7a5cd5c278fc6",
+        "digest": "sha256:b67477e38b298dc93baeac0afd135e58240978164f7996bc439b7097237d6e5f",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:1ca80a0b6ad089d75ba41e2ae94aa11199cee9ad7ddeafacfe2e045262547329", "download": 3474786376, "unpacked": 9435729920, "disk": 9435729920 }
+          { "arch": "amd64", "manifest": "sha256:f09fe89f4357a05dc55386fdad68ab718ad1678d20ffd362b24ae72fc6f0297e", "download": 3473938702, "unpacked": 9432985600, "disk": 9432985600 }
         ]
       },
       "browsers": ["firefox"],
@@ -496,11 +496,11 @@
       "variant": "vm",
       "summary": "OSWorld Verified as a full VM.",
       "spacesd": true,
-      "digest": "sha256:100027e76cbcfd00d49a093eec216162a9d776739bda91f3ec7adb443591cf92",
+      "digest": "sha256:33cf40325ade8811750754b9fcaa4edaa2eae5d250a5e282f57a6daab525ade8",
       "sizes": {
-        "digest": "sha256:100027e76cbcfd00d49a093eec216162a9d776739bda91f3ec7adb443591cf92",
+        "digest": "sha256:33cf40325ade8811750754b9fcaa4edaa2eae5d250a5e282f57a6daab525ade8",
         "platforms": [
-          { "arch": "amd64", "manifest": "sha256:a11680a797da124b9e5784c8005ba8c9aa2f740b47f103c493611862115b0827", "download": 9540556800, "unpacked": 0, "disk": 53687091200 }
+          { "arch": "amd64", "manifest": "sha256:96537fb557b224f00afc73d6048a1098e93142c7fd275ebfb95c1e0979b93af4", "download": 9538641920, "unpacked": 0, "disk": 53687091200 }
         ]
       },
       "browsers": ["firefox"],

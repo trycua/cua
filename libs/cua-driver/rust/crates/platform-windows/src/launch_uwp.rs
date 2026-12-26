@@ -120,23 +120,17 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
     let aumid_h = HSTRING::from(aumid);
     let args_h = HSTRING::from(args);
 
-    // Snapshot prior foreground BEFORE activation — that's our restore
-    // target. Captured even if null; the restore step is a no-op then.
-    let prior_foreground = unsafe { GetForegroundWindow() };
+    let prior = cua_driver_core::desktop_state::DesktopMode::prior(|| {
+        Some(unsafe { GetForegroundWindow() })
+    });
 
     let pid = unsafe {
         manager.ActivateApplication(PCWSTR(aumid_h.as_ptr()), PCWSTR(args_h.as_ptr()), AO_NONE)?
     };
 
-    // Restore the prior foreground window. AppX activation has already
-    // run by this point and may have stolen focus; flip it back so the
-    // human's typing context is preserved. The restore is best-effort —
-    // failures (null prior, target window destroyed, target hung) are
-    // logged at debug level and otherwise swallowed because the launch
-    // itself succeeded and we don't want to fail the tool call on a
-    // focus-restore corner case.
-    restore_foreground_best_effort(prior_foreground);
-
+    if let Some(window) = prior {
+        restore_foreground_best_effort(window);
+    }
     Ok(pid)
 }
 
@@ -144,7 +138,7 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
 /// loop because UWP activations sometimes push their own window to
 /// foreground a few milliseconds AFTER `ActivateApplication` returns —
 /// a single immediate SetForegroundWindow call would race the AppX
-/// runtime and lose. Three attempts spaced 50ms apart covers the window.
+/// runtime and lose. Asking for 100 ms covers the window.
 ///
 /// **Foreground-lock workaround:** Windows restricts SetForegroundWindow
 /// to processes that meet specific conditions (foreground process,
@@ -174,27 +168,17 @@ fn restore_foreground_best_effort(prior: HWND) {
         keybd_event(VK_NONAME, 0, KEYEVENTF_KEYUP, 0);
     }
 
-    for attempt in 0..3 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    let ms = std::time::Duration::from_millis;
+    let restored = cua_driver_core::pacing::poll_until(ms(100), ms(50), || {
+        if !unsafe { IsWindow(Some(prior)) }.as_bool() {
+            tracing::debug!(target: "launch_uwp", "prior foreground HWND no longer valid");
+            return Some(());
         }
-        unsafe {
-            if !IsWindow(Some(prior)).as_bool() {
-                tracing::debug!(target: "launch_uwp", "prior foreground HWND no longer valid");
-                return;
-            }
-            let ok = SetForegroundWindow(prior).as_bool();
-            tracing::debug!(
-                target: "launch_uwp",
-                "SetForegroundWindow attempt {} -> {}",
-                attempt + 1,
-                ok,
-            );
-            if ok {
-                return;
-            }
-        }
-    }
+        unsafe { SetForegroundWindow(prior) }
+            .as_bool()
+            .then_some(())
+    });
+    tracing::debug!(target: "launch_uwp", restored = restored.is_some(), "prior foreground");
 }
 
 /// Heuristic for "this string looks like an AUMID".

@@ -4,19 +4,20 @@
 use crate::tools::set_window_frame::parking;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use core_graphics::display::{
     CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
     CGConfigureOption, CGDisplay, CGDisplayBounds, CGDisplayConfigRef, CGDisplayMode, CGError,
 };
+use cua_driver_core::pacing::poll_until;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, msg_send_id, sel};
 use objc2_foundation::{NSArray, NSPoint, NSSize, NSString};
 
 const MAX_DISPLAYS: usize = 8;
+const FIRST_SERIAL: u32 = 0x6001;
 const MIN_EDGE: u32 = 640;
 const MAX_EDGE: u32 = 7680;
 const PIXELS_PER_INCH: f64 = 110.0;
@@ -45,10 +46,19 @@ pub struct DisplayInfo {
     pub height: f64,
 }
 
-static DISPLAYS: Mutex<Option<HashMap<u32, Handle>>> = Mutex::new(None);
-// macOS identifies a display by vendor, product and serial, so a serial is
-// never reused while the daemon runs.
-static NEXT_SERIAL: AtomicU32 = AtomicU32::new(0x6001);
+#[derive(Default)]
+struct Displays {
+    live: HashMap<u32, Handle>,
+    /// macOS identifies a display by vendor, product and serial, so a serial
+    /// is never reused while the daemon runs.
+    serials_used: u32,
+}
+
+static DISPLAYS: LazyLock<Mutex<Displays>> = LazyLock::new(Default::default);
+
+fn displays() -> MutexGuard<'static, Displays> {
+    DISPLAYS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn validate_size(width: u32, height: u32) -> Result<(), String> {
     for (label, edge) in [("width", width), ("height", height)] {
@@ -73,19 +83,12 @@ pub fn bounds_of(display_id: u32) -> DisplayInfo {
 }
 
 pub(crate) fn has_displays() -> bool {
-    DISPLAYS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|m| !m.is_empty())
+    !displays().live.is_empty()
 }
 
 pub fn list() -> Vec<DisplayInfo> {
-    let guard = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ids: Vec<u32> = guard
-        .as_ref()
-        .map(|map| map.keys().copied().collect())
-        .unwrap_or_default();
+    let displays = displays();
+    let mut ids: Vec<u32> = displays.live.keys().copied().collect();
     ids.sort_unstable();
     let mut online = [0u32; 32];
     let mut count = 0u32;
@@ -103,15 +106,15 @@ pub fn list() -> Vec<DisplayInfo> {
 pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String> {
     validate_size(width, height)?;
     let _guard = parking::lock();
-    let mut guard = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= MAX_DISPLAYS {
+    let mut displays = displays();
+    if displays.live.len() >= MAX_DISPLAYS {
         return Err(format!("at most {MAX_DISPLAYS} virtual displays"));
     }
     // Capture before creation: WindowServer may immediately mirror the new
     // display and change the physical screen's mode and origin (#9185).
     let layout = SavedLayout::capture()?;
-    let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let serial = FIRST_SERIAL + displays.serials_used;
+    displays.serials_used += 1;
     let mut restore_error = None;
     let created = (|| -> Result<_, String> {
         // Declared before `handle` so `handle` always drops first on error or
@@ -136,7 +139,7 @@ pub fn create(width: u32, height: u32, name: &str) -> Result<DisplayInfo, String
             });
         }
     };
-    map.insert(info.display_id, handle);
+    displays.live.insert(info.display_id, handle);
     Ok(info)
 }
 
@@ -148,18 +151,12 @@ pub fn remove(display_id: u32) -> Result<(), String> {
         ));
     }
     journal.restore(Some(display_id));
-    if let Some(map) = DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        map.remove(&display_id);
-    }
+    displays().live.remove(&display_id);
     Ok(())
 }
 
 fn owns(id: u32) -> bool {
-    DISPLAYS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|m| m.contains_key(&id))
+    displays().live.contains_key(&id)
 }
 
 /// Lives inside the daemon socket's exclusive lifetime.
@@ -174,16 +171,11 @@ pub fn start_daemon(path: std::path::PathBuf) -> DisplayLifetime {
 impl Drop for DisplayLifetime {
     fn drop(&mut self) {
         let mut journal = parking::lock();
-        let ids: Vec<_> = DISPLAYS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .flat_map(|map| map.keys().copied())
-            .collect();
+        let ids: Vec<_> = displays().live.keys().copied().collect();
         for id in ids {
             journal.restore(Some(id));
         }
-        *DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        displays().live.clear();
         *journal = Default::default();
     }
 }
@@ -618,28 +610,20 @@ fn saved_mode_matches(saved: Option<&CGDisplayMode>, current: Option<&CGDisplayM
 }
 
 fn wait_for_online(id: u32) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + DISPLAY_WAIT_TIMEOUT;
-    while !CGDisplay::new(id).is_online()
-        || bounds_of(id).width <= 0.0
-        || bounds_of(id).height <= 0.0
-    {
-        if std::time::Instant::now() >= deadline {
-            return Err(format!("agent display {id} did not come online"));
-        }
-        std::thread::sleep(DISPLAY_WAIT_POLL);
-    }
-    Ok(())
+    poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
+        let online = CGDisplay::new(id).is_online()
+            && bounds_of(id).width > 0.0
+            && bounds_of(id).height > 0.0;
+        online.then_some(())
+    })
+    .ok_or_else(|| format!("agent display {id} did not come online"))
 }
 
 fn wait_for_offline(id: u32) -> bool {
-    let deadline = std::time::Instant::now() + DISPLAY_WAIT_TIMEOUT;
-    while CGDisplay::new(id).is_online() {
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(DISPLAY_WAIT_POLL);
-    }
-    true
+    poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
+        (!CGDisplay::new(id).is_online()).then_some(())
+    })
+    .is_some()
 }
 
 fn round_coord(value: f64) -> i32 {

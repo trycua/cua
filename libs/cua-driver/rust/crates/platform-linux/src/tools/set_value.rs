@@ -1,107 +1,43 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
+
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::atspi::native::{OptionPick, OptionPickSent};
 
+#[cfg(test)]
+use super::impl_::ToolState;
 use super::impl_::{
     atspi_write, attach_focus_guard, background_virtual_key, background_virtual_text,
     foreground_budget, input_error_result, keys_refused_while_action_runs, non_ax_escalation,
     position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
     resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
     stale_observed_element, values_agree, window_local_to_screen, with_cleanup_warning,
-    x11_pixel_click_no_focus_steal, ToolState,
+    x11_pixel_click_no_focus_steal,
 };
 
-// ── set_value ─────────────────────────────────────────────────────────────────
-
-pub struct SetValueTool {
-    pub(crate) state: Arc<ToolState>,
-}
-static SV_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-struct ParsedSetValue {
-    pid: u32,
-    value: String,
-    resolved:
-        cua_driver_core::element_token::ResolvedElement<crate::atspi::snapshot::CachedElement>,
-    xid: u64,
-}
-
-impl SetValueTool {
-    fn parse_args(&self, args: &Value) -> Result<ParsedSetValue, ToolResult> {
-        use cua_driver_core::tool_args::ArgsExt;
-        let pid = args.require_u32("pid")?;
-        let value = match args.get("value") {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Number(number)) => number.to_string(),
-            _ => {
-                return Err(
-                    ToolResult::error("set_value: 'value' must be a string or a number.")
-                        .with_structured(json!({ "code": "invalid_arguments" })),
-                );
-            }
-        };
-        let resolved = self.state.snapshots.resolve(pid as i32, args)?;
+impl super::backend::Native {
+    pub(super) async fn deliver_set_value(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Input {
+            call,
+            action: value,
+            pid,
+            element: resolved,
+            ..
+        } = input;
+        let delivery = call.delivery;
         let xid = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { window_id, .. } => {
                 *window_id
             }
-            _ => {
-                return Err(ToolResult::error(
-                    "set_value requires element_token to address the target element.",
-                ));
-            }
-        };
-        Ok(ParsedSetValue {
-            pid,
-            value,
-            resolved,
-            xid,
-        })
-    }
-
-    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
-        self.parse_args(args).map(|_| ())
-    }
-}
-
-#[async_trait]
-impl Tool for SetValueTool {
-    fn def(&self) -> &ToolDef {
-        SV_DEF.get_or_init(|| ToolDef {
-            name: "set_value".into(),
-            description: "Set value of an AT-SPI element via SetValue action.".into(),
-            input_schema: json!({
-                "type":"object","required":["value"],"properties":{
-                    "session": cua_driver_core::tool_schema::session_schema(),
-                    "pid":{"type":"integer","description":"Target process ID. Optional with element_token (the token carries the pid)."},
-                    "window_id":{"type":"integer","description":"Omit when element_token is supplied (the token carries it)."},
-                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "value":{"type":"string","description":"New value. Written through AT-SPI EditableText/Value when the element exposes them; otherwise (GTK2 spin scales, VCL spin buttons) the field is clicked with the session's real pointer, its text selected and replaced through the virtual keyboard and committed with Tab, then read back."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
-                },"additionalProperties":false
-            }),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let ParsedSetValue {
-            pid,
-            value,
-            resolved,
-            xid,
-        } = match self.parse_args(&args) {
-            Ok(parsed) => parsed,
-            Err(e) => return e,
+            _ => unreachable!("set_value validates element_token"),
         };
         if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
             return refusal;
@@ -121,11 +57,11 @@ impl Tool for SetValueTool {
         let idx = token.index;
         let value_for_task = value.clone();
         let xid_opt = Some(xid);
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        let cursor_id = resolve_cursor_key(&args);
+
+        let cursor_id = resolve_cursor_key(&call);
         position_named_session_keyboard_cursor(
             &self.state,
-            &args,
+            &call,
             pid,
             xid,
             Some(token.clone()),
@@ -141,7 +77,7 @@ impl Tool for SetValueTool {
             delivery,
             pid,
             xid,
-            move || crate::atspi::write_token_value(pid, &target, &value_for_task),
+            move |_| crate::atspi::write_token_value(pid, &target, &value_for_task),
         )
         .await
         {
@@ -151,11 +87,12 @@ impl Tool for SetValueTool {
         let ax_error = match ax {
             Ok(option) => {
                 let target = token.clone();
-                let readback =
-                    tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&target))
-                        .await
-                        .ok()
-                        .flatten();
+                let readback = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    crate::atspi::read_value_token(&target)
+                })
+                .await
+                .ok()
+                .flatten();
                 return set_value_result(
                     idx,
                     option.as_deref().unwrap_or(&value),
@@ -218,10 +155,11 @@ impl Tool for SetValueTool {
         let typed = spawn_blocking_bounded(
             "set_value keyboard fallback",
             foreground_budget(value.len()),
-            move || -> anyhow::Result<(Option<crate::input::FocusGuardReport>, Option<String>)> {
+            move |req| -> anyhow::Result<(Option<crate::input::FocusGuardReport>, Option<String>)> {
                 let (win, lx, ly) = resolve_element_local_coords(pid, &target, xid_opt)?;
                 if is_combo {
                     return pick_from_popup(
+                        req,
                         &cursor_id,
                         pid,
                         &target,
@@ -233,36 +171,41 @@ impl Tool for SetValueTool {
                 if foreground_route {
                     let (sx, sy) = window_local_to_screen(win, lx, ly)?;
                     crate::interaction::with_x11_foreground(
+                        req,
                         win,
                         crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().menu,
-                        || {
+                        |req| {
                             crate::input::send_click_xtest_desktop(
+                                req,
                                 sx.round() as i32,
                                 sy.round() as i32,
                                 1,
                                 1,
                             )?;
                             std::thread::sleep(std::time::Duration::from_millis(80));
-                            crate::input::send_key_xtest("a", &["ctrl"])?;
-                            crate::input::send_type_text_xtest(&value_for_keys)?;
-                            crate::input::send_key_xtest("Tab", &[])
+                            crate::input::send_key_xtest(req, "a", &["ctrl"])?;
+                            crate::input::send_type_text_xtest(req, &value_for_keys)?;
+                            crate::input::send_key_xtest(req, "Tab", &[])
                         },
                     )?;
                     return Ok((None, None));
                 }
-                let (_, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                    x11_pixel_click_no_focus_steal(&cursor_id, win, lx as i32, ly as i32, 1, 1)?;
+                let (_, guard) = crate::input::focus_guard::guarded(req, Some(pid), || {
+                    x11_pixel_click_no_focus_steal(
+                        req, &cursor_id, win, lx as i32, ly as i32, 1, 1,
+                    )?;
                     std::thread::sleep(std::time::Duration::from_millis(80));
-                    background_virtual_key(&cursor_id, pid, win, "a", &["ctrl"])?;
+                    background_virtual_key(req, &cursor_id, pid, win, "a", &["ctrl"])?;
                     background_virtual_text(
+                        req,
                         &cursor_id,
                         pid,
                         win,
                         &value_for_keys,
                         crate::input::TypePacing::default(),
                     )?;
-                    background_virtual_key(&cursor_id, pid, win, "Tab", &[])?;
+                    background_virtual_key(req, &cursor_id, pid, win, "Tab", &[])?;
                     Ok(())
                 })?;
                 Ok((guard, None))
@@ -273,11 +216,12 @@ impl Tool for SetValueTool {
             Ok(Ok((guard, warning))) => {
                 // Let the toolkit commit on focus-out before reading back.
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                let readback =
-                    tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&token))
-                        .await
-                        .ok()
-                        .flatten();
+                let readback = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    crate::atspi::read_value_token(&token)
+                })
+                .await
+                .ok()
+                .flatten();
                 let result = set_value_result(
                     idx,
                     &value,
@@ -336,6 +280,7 @@ const POPUP_OPTIONS_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// open), so no popup is left behind. Returns the focus guard report and a
 /// warning when the popup could not be closed after the pick.
 fn pick_from_popup(
+    req: crate::input::Request<'_>,
     cursor_id: &str,
     pid: u32,
     token: &crate::atspi::TokenElement,
@@ -349,9 +294,9 @@ fn pick_from_popup(
         }
         if foreground {
             // Inside the click's transaction: the target still has the focus.
-            crate::input::send_key_xtest("Escape", &[])
+            crate::input::send_key_xtest(req, "Escape", &[])
         } else {
-            background_virtual_key(cursor_id, pid, win, "Escape", &[]).map(|_| ())
+            background_virtual_key(req, cursor_id, pid, win, "Escape", &[]).map(|_| ())
         }
     };
     let pick = || {
@@ -365,18 +310,25 @@ fn pick_from_popup(
         // the popup is gone instead of closing it before the pick.
         let (sx, sy) = window_local_to_screen(win, lx, ly)?;
         let (warning, _report) = crate::interaction::with_x11_foreground(
+            req,
             win,
             crate::input::ForegroundOptions::pointer(),
             crate::interaction::session_policy().menu,
-            || {
-                crate::input::send_click_xtest_desktop(sx.round() as i32, sy.round() as i32, 1, 1)?;
+            |req| {
+                crate::input::send_click_xtest_desktop(
+                    req,
+                    sx.round() as i32,
+                    sy.round() as i32,
+                    1,
+                    1,
+                )?;
                 open_and_pick()
             },
         )?;
         return Ok((None, warning));
     }
-    let (warning, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-        x11_pixel_click_no_focus_steal(cursor_id, win, lx as i32, ly as i32, 1, 1)?;
+    let (warning, guard) = crate::input::focus_guard::guarded(req, Some(pid), || {
+        x11_pixel_click_no_focus_steal(req, cursor_id, win, lx as i32, ly as i32, 1, 1)?;
         open_and_pick()
     })?;
     Ok((guard, warning))
@@ -452,7 +404,7 @@ fn pick_listed_option(
 }
 
 async fn read_back(token: crate::atspi::TokenElement) -> Option<String> {
-    tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&token))
+    cua_driver_core::desktop_state::spawn_blocking(move || crate::atspi::read_value_token(&token))
         .await
         .ok()
         .flatten()
@@ -689,10 +641,9 @@ mod set_value_tests {
         }
 
         let state = ToolState::new();
-        let wrapped = SecurityPromptGuardTool::new(SetValueTool {
-            state: state.clone(),
-        })
-        .with_arg_validator(SetValueTool::validate_args);
+        let wrapped = SecurityPromptGuardTool::new(
+            state.tool(cua_driver_core::os_backend::Operation::SetValue),
+        );
         let window_checks = Arc::new(AtomicUsize::new(0));
 
         // Missing element_token is rejected without querying the display server.

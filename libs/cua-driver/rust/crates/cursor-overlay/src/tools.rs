@@ -4,13 +4,14 @@
 //! Live session cursors. The three hosts only supply their overlay operations.
 //! Saved cursor defaults belong to the separate driver configuration tools.
 
-use crate::{CursorRegistry, CursorThemeState, MotionConfig, OverlayCommand, ReducedMotion};
-use cua_driver_contract::{CursorReducedMotion, SetAgentCursorInput, ToolInput};
+use crate::{CursorRegistry, CursorViews, MotionConfig, OverlayCommand, ReducedMotion};
+use cua_driver_contract::{CursorReducedMotion, SetAgentCursorInput};
 use cua_driver_core::{
     agent_cursor::{overlay_suppressed, OverlayUnavailableReason},
+    os_backend::CursorCommand,
     protocol::ToolResult,
-    tool::{ToolDef, ToolRegistry},
-    tool_args::parse_typed_projection,
+    session,
+    tool::ToolRegistry,
 };
 use serde_json::{json, Value};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -21,14 +22,12 @@ type SendCommand = Box<dyn Fn(String, OverlayCommand) + Send + Sync>;
 
 pub struct SessionCursors {
     pub disabled: Option<OverlayUnavailableReason>,
-    pub unavailable: fn(OverlayUnavailableReason) -> ToolResult,
+    pub platform: cua_driver_contract::Platform,
     pub ensure_ready: fn() -> OverlayFuture,
     pub set_enabled: fn(String, bool) -> OverlayFuture,
     pub read: Box<dyn Fn(&str) -> CursorReading + Send + Sync>,
     pub send: SendCommand,
-    pub motion: fn(&str) -> MotionConfig,
-    pub label_visible: fn(&str) -> bool,
-    pub theme: fn(&str) -> Option<CursorThemeState>,
+    pub views: &'static dyn CursorViews,
 }
 
 /// Linux and Windows share the same in-memory cursor registry.
@@ -55,22 +54,64 @@ pub fn registry_sender(
     })
 }
 
+/// Retire a session’s metadata and visible cursor when the session ends.
+/// A runtime only tears down its own keys.
+pub fn bind_sessions(
+    tools: &mut ToolRegistry,
+    registry: Arc<CursorRegistry>,
+    views: &'static dyn CursorViews,
+    remove: fn(String),
+    revive: fn(String),
+) {
+    let cursors = registry.clone();
+    tools.retain_hook(session::register_scoped_cursor_outcome_reader(Arc::new(
+        move |id| {
+            let state = cursors.get(id);
+            let count = cursors
+                .all_states()
+                .iter()
+                .filter(|s| s.config.cursor_id != "default")
+                .count()
+                .max(1);
+            session::bounded_cursor_outcome(
+                state.is_some(),
+                state.as_ref().is_some_and(|s| s.config.enabled),
+                state.is_some() && views.is_visible(id),
+                state.as_ref().map(|s| s.config.theme_id.as_str()),
+                state.is_some() && views.motion(id) != MotionConfig::default(),
+                count,
+            )
+        },
+    )));
+    let cursors = registry.clone();
+    tools.retain_hook(session::register_scoped_session_end_hook(move |id| {
+        cursors.remove(id);
+        remove(id.into());
+    }));
+    tools.retain_hook(session::register_scoped_session_revive_hook(move |id| {
+        revive(id.into())
+    }));
+    if let Some(scope) = cua_driver_core::tool::current_dispatch_runtime_scope() {
+        let prefix = format!("__cua_runtime_{scope}:");
+        tools.retain_runtime_cleanup(move || {
+            for cursor in registry
+                .all_states()
+                .into_iter()
+                .filter(|s| s.config.cursor_id.starts_with(&prefix))
+            {
+                let id = cursor.config.cursor_id;
+                registry.remove(&id);
+                remove(id);
+            }
+        });
+    }
+}
+
 impl SessionCursors {
-    pub fn register(self, registry: &mut ToolRegistry) {
-        let controls = Arc::new(self);
-        for name in ["set_agent_cursor", "get_agent_cursor_state"] {
-            let contract = cua_driver_contract::tool_contract(name).expect("cursor contract");
-            let controls = controls.clone();
-            registry.register_handler(ToolDef::from_contract(&contract), move |args| {
-                let controls = controls.clone();
-                async move {
-                    if name == "set_agent_cursor" {
-                        controls.set(args).await
-                    } else {
-                        controls.get(&args).await
-                    }
-                }
-            });
+    pub async fn apply(&self, command: CursorCommand) -> ToolResult {
+        match command {
+            CursorCommand::Set { input, motion } => self.update(*input, motion).await,
+            CursorCommand::Get(key) => self.state(&key).await,
         }
     }
 
@@ -93,22 +134,7 @@ impl SessionCursors {
         (self.ensure_ready)().await
     }
 
-    pub async fn set(&self, args: Value) -> ToolResult {
-        // Embedded providers may supply a trusted lifecycle key instead of
-        // a public label. Use the same identity as pointer delivery.
-        let mut args = args;
-        if args.get("session").is_none() {
-            if let Some(session) = crate::named_session_cursor_key(&args) {
-                args["session"] = session.into();
-            }
-        }
-        let input = match parse_typed_projection::<SetAgentCursorInput>("set_agent_cursor", &args) {
-            Ok(input) => input,
-            Err(error) => return error,
-        };
-        if let Err(error) = input.validate() {
-            return ToolResult::error(error);
-        }
+    async fn update(&self, input: SetAgentCursorInput, motion: Value) -> ToolResult {
         let session = input.session;
         // Resolve every fallible setting before changing any live state.
         let mut commands = Vec::new();
@@ -142,7 +168,7 @@ impl SessionCursors {
             });
         }
         if input.motion.is_some() {
-            let motion = match (self.motion)(&session).with_motion_args(&args["motion"]) {
+            let motion = match self.views.motion(&session).with_motion_args(&motion) {
                 Ok(motion) => motion,
                 Err(error) => return ToolResult::error(error),
             };
@@ -154,9 +180,10 @@ impl SessionCursors {
             commands.push(OverlayCommand::SetSessionLabelVisible(visible));
         }
         if let Err(reason) = self.access(&session, input.enabled).await {
-            return (self.unavailable)(reason);
+            return reason.refusal(self.platform);
         }
         if let Some(enabled) = input.enabled {
+            cua_driver_core::agent_cursor::set_explicit_cursor(&session, enabled);
             output["enabled"] = json!(enabled);
             commands.push(OverlayCommand::SetEnabled(enabled));
         }
@@ -166,20 +193,16 @@ impl SessionCursors {
         ToolResult::text(format!("Updated cursor for session '{session}'.")).with_structured(output)
     }
 
-    pub async fn get(&self, args: &Value) -> ToolResult {
-        let Some(key) = crate::named_session_cursor_key(args) else {
-            return ToolResult::error("A cursor session is required.");
-        };
-        let session = key.as_str();
+    async fn state(&self, session: &str) -> ToolResult {
         if let Err(reason) = self.access(session, None).await {
-            return (self.unavailable)(reason);
+            return reason.refusal(self.platform);
         }
         let (enabled, point) = (self.read)(session);
         let position = point.map(|(x, y)| json!({"x":x,"y":y}));
-        let motion = (self.motion)(session);
-        let show_session_label = (self.label_visible)(session);
+        let motion = self.views.motion(session);
+        let show_session_label = self.views.show_session_label(session);
         let (theme_id, version, profile, fallback, visual) =
-            (self.theme)(session).unwrap_or_else(|| {
+            self.views.theme_state(session).unwrap_or_else(|| {
                 (
                     crate::DEFAULT_THEME_ID.into(),
                     crate::DEFAULT_THEME_VERSION.into(),
@@ -225,25 +248,32 @@ impl SessionCursors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Overlay, RenderStateCore};
     use std::sync::Mutex;
+
+    impl SessionCursors {
+        async fn set(&self, args: Value) -> ToolResult {
+            match CursorCommand::set(args) {
+                Ok(cmd) => self.apply(cmd).await,
+                Err(e) => e,
+            }
+        }
+        async fn get(&self, args: &Value) -> ToolResult {
+            self.apply(CursorCommand::get(args).unwrap()).await
+        }
+    }
+    /// Before any renderer ran, so every query gives its default.
+    static NO_CURSORS: Overlay<RenderStateCore, ()> = Overlay::new();
 
     fn controls(send: SendCommand) -> SessionCursors {
         SessionCursors {
             disabled: None,
-            unavailable: |reason| {
-                cua_driver_core::agent_cursor::cursor_overlay_unavailable(
-                    "test",
-                    reason,
-                    "unavailable",
-                )
-            },
+            platform: cua_driver_contract::Platform::Linux,
             ensure_ready: || Box::pin(std::future::ready(Ok(()))),
             set_enabled: |_, _| Box::pin(std::future::ready(Ok(()))),
             read: Box::new(|_| (true, None)),
             send,
-            motion: |_| MotionConfig::default(),
-            label_visible: |_| true,
-            theme: |_| None,
+            views: &NO_CURSORS,
         }
     }
 

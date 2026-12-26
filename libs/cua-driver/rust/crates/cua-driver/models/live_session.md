@@ -42,7 +42,7 @@ check or a preview client asks for. They do not change the state.
 
 ## Rules
 
-EveryState and TLC check these on `live_session.cfg` with deadlock checking
+EveryState checks these on `live_session.cfg` with deadlock checking
 on, and all hold.
 
 | Rule | Meaning |
@@ -66,6 +66,10 @@ point-targeted typing and hovers check a 65×65 square centered on each
 target, clipped to the image. Scrolling requires matching image dimensions
 and a fresh surface. Drags and mixed coordinate plans check the whole
 frame. A repaint outside the checked areas leaves `pixels` unchanged.
+When a static point crop differs only by a single narrow, vertically
+contiguous caret-shaped bar, verification waits up to 1.2 s for the exact
+original crop pixels to return before sending input; any other change or
+timeout fails closed.
 A change in image dimensions always invalidates the comparison.
 
 Each control configuration drops one rule of the code, and the named

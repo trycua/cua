@@ -20,7 +20,7 @@
 \* snapshot), waits after a plan, previews of another window, and the
 \* five-minute watch lease (it expires only an idle view).
 \*
-\* Check with EveryState or TLC (deadlock checking stays on):
+\* Check with EveryState (deadlock checking stays on):
 \*   everystate -config live_session.cfg live_session.tla
 \*     the rules in src/live: every invariant holds
 \*   everystate -config live_session_<control>.cfg live_session.tla

@@ -36,6 +36,8 @@ pub struct FakeLume {
     /// `POST /lume/vms/:name/run` never answers (a boot a cancelled create
     /// cut off).
     pub hang_run: bool,
+    /// Observe local metadata at the boot request, before `finish_start`.
+    pub before_run: Option<fn(&str)>,
     /// A booted VM stops on its own before it gets an address (the guest
     /// crashed: "stopped while booting").
     pub boot_fails: bool,
@@ -232,6 +234,9 @@ fn handle(st: &mut FakeLume, method: &str, path: &str, body: Value) -> (u16, Val
         }
         ("POST", p) if p.ends_with("/run") => {
             let name = p.trim_start_matches("/lume/vms/").trim_end_matches("/run");
+            if let Some(before_run) = st.before_run {
+                before_run(name);
+            }
             let stay_stopped = if st.run_stays_stopped > 0 {
                 st.run_stays_stopped -= 1;
                 true

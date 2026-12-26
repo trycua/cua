@@ -52,8 +52,9 @@ pub const SECURITY_PROMPT_PROTECTED: &str = "security_prompt_protected";
 pub const ALLOW_ARG: &str = "_security_prompt_input_allowed";
 
 /// Whether this call may send input to a security or consent prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PromptInput {
+    #[default]
     Refuse,
     Allow,
 }
@@ -61,9 +62,7 @@ pub enum PromptInput {
 impl PromptInput {
     /// The `os_security_prompt` adapter's decision for `mode`.
     pub fn for_mode(mode: PermissionMode) -> Self {
-        let adapter = crate::authorization::ENFORCEMENT_ADAPTERS
-            .iter()
-            .find(|adapter| adapter.id == ADAPTER_ID)
+        let adapter = crate::authorization::enforcement_adapter(ADAPTER_ID)
             .expect("the os_security_prompt adapter is declared");
         match adapter.profile_behavior.for_mode(mode) {
             ModeBehavior::Allow => Self::Allow,
@@ -195,40 +194,6 @@ pub const LINUX_PROMPT_OWNERS: &[&str] = &[
     "lxqt-openssh-askpass",
 ];
 
-/// Linux keyring and credential prompters (subset of [`LINUX_PROMPT_OWNERS`]).
-///
-/// Used by the isolated-browser launch circuit breaker (matching macOS
-/// `SecurityAgent`/`coreautha` semantics) so unrelated polkit privilege prompts
-/// do not hold up isolated browser launches.
-pub const LINUX_CREDENTIAL_PROMPT_OWNERS: &[&str] = &[
-    "gcr-prompter",
-    "gcr4-prompter",
-    "kwalletd5",
-    "kwalletd6",
-    "ksecretd",
-    "pinentry",
-    "pinentry-gtk",
-    "pinentry-gtk-2",
-    "pinentry-gtk3",
-    "pinentry-gtk-3",
-    "pinentry-gnome3",
-    "pinentry-qt",
-    "pinentry-qt5",
-    "pinentry-qt6",
-    "pinentry-fltk",
-    "pinentry-curses",
-    "pinentry-tty",
-    "ksshaskpass",
-    "ssh-askpass",
-    "gnome-ssh-askpass",
-    "gnome-ssh-askpass2",
-    "gnome-ssh-askpass3",
-    "ssh-askpass-gnome",
-    "seahorse-ssh-askpass",
-    "x11-ssh-askpass",
-    "lxqt-openssh-askpass",
-];
-
 /// Kernel `TASK_COMM_LEN - 1` maximum byte length of `/proc/<pid>/comm`.
 const LINUX_COMM_MAX_LEN: usize = 15;
 
@@ -292,14 +257,6 @@ fn matching_owner_in<'a>(owners: &[&str], identity: &LinuxProcessIdentity<'a>) -
 /// from `identity`, preferring untruncated `exe`/`argv0`/`app_id` over `comm`.
 pub fn matching_linux_prompt_owner<'a>(identity: &LinuxProcessIdentity<'a>) -> Option<&'a str> {
     matching_owner_in(LINUX_PROMPT_OWNERS, identity)
-}
-
-/// Return the first matching Linux keyring or credential prompt owner label
-/// from `identity`. Polkit authentication agents are excluded.
-pub fn matching_linux_credential_prompt_owner<'a>(
-    identity: &LinuxProcessIdentity<'a>,
-) -> Option<&'a str> {
-    matching_owner_in(LINUX_CREDENTIAL_PROMPT_OWNERS, identity)
 }
 
 /// How a Linux window owned by a process with this `app_id`/WM_CLASS or exact
@@ -516,40 +473,6 @@ mod tests {
         assert_eq!(
             linux_prompt_owner(Some("cosmic-osd"), Some("cosmic-osd")),
             PromptOwner::None
-        );
-    }
-
-    #[test]
-    fn linux_credential_prompt_owners_exclude_polkit_and_are_a_subset() {
-        for owner in LINUX_CREDENTIAL_PROMPT_OWNERS {
-            assert_eq!(
-                linux_prompt_owner(None, Some(owner)),
-                PromptOwner::Always,
-                "{owner} missing from LINUX_PROMPT_OWNERS"
-            );
-        }
-        for polkit in [
-            "polkit-gnome-authentication-agent-1",
-            "polkit-kde-authentication-agent-1",
-            "hyprpolkitagent",
-            "budgie-polkit-dialog",
-            "dde-polkit-agent",
-        ] {
-            assert_eq!(
-                matching_linux_credential_prompt_owner(&LinuxProcessIdentity {
-                    exe: Some(polkit),
-                    ..Default::default()
-                }),
-                None,
-                "{polkit} must not be treated as a credential prompt"
-            );
-        }
-        assert_eq!(
-            matching_linux_credential_prompt_owner(&LinuxProcessIdentity {
-                comm: Some("gnome-ssh-askpa"),
-                ..Default::default()
-            }),
-            Some("gnome-ssh-askpa")
         );
     }
 

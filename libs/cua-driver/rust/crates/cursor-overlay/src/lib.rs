@@ -17,6 +17,7 @@ pub mod badge_mode;
 pub mod capture_exclusion;
 pub mod cursor_options;
 pub mod cursor_pose;
+pub mod host;
 pub mod motion;
 pub mod motion_defaults;
 pub mod pose_stream;
@@ -35,6 +36,9 @@ pub mod z_order;
 pub use badge_glyphs::{BadgeChip, BadgeGlyph};
 pub use badge_mode::BadgeMode;
 pub use cursor_options::{CursorOptions, RotateMode};
+pub use host::{
+    controllable, draws_cursor, install_event_sink, CursorViews, FrameLog, Overlay, Request,
+};
 pub use motion::{
     MotionConfig, MotionEffects, MotionStyle, MotionTiming, ResolvedEffects, Spring,
     DEFAULT_FIXED_MS,
@@ -69,7 +73,7 @@ pub use theme_artifact::{
 };
 #[cfg(feature = "theme-authoring")]
 pub use theme_artifact::{encode_theme, install_artifact, uninstall_theme};
-pub use z_order::ZOrderEnforcer;
+pub use z_order::{PinSlot, ZOrderEnforcer};
 
 /// Configuration assembled from CLI arguments and passed to every
 /// platform backend when it initialises the overlay window.
@@ -221,84 +225,85 @@ pub struct CursorRegistry {
 
 impl CursorRegistry {
     pub fn new() -> Self {
-        let mut map = HashMap::new();
-        map.insert(
-            "default".into(),
-            CursorInstanceState {
-                config: CursorInstanceConfig::default(),
-                x: None,
-                y: None,
-            },
-        );
+        let map = HashMap::from([("default".to_owned(), Self::initial("default"))]);
         Self {
             inner: Mutex::new(map),
         }
     }
 
-    pub fn get_or_create(&self, cursor_id: &str) -> CursorInstanceState {
-        let mut inner = self.inner.lock().unwrap();
-        inner
-            .entry(cursor_id.to_owned())
-            .or_insert_with(|| CursorInstanceState {
-                config: CursorInstanceConfig {
-                    cursor_id: cursor_id.to_owned(),
-                    ..Default::default()
-                },
-                x: None,
-                y: None,
-            })
-            .clone()
+    fn initial(id: &str) -> CursorInstanceState {
+        CursorInstanceState {
+            config: CursorInstanceConfig {
+                cursor_id: id.to_owned(),
+                ..Default::default()
+            },
+            x: None,
+            y: None,
+        }
     }
 
-    /// Read one cursor without materializing a new registry entry.
-    pub fn get(&self, cursor_id: &str) -> Option<CursorInstanceState> {
-        self.inner.lock().unwrap().get(cursor_id).cloned()
+    // Check the tombstone under the registry lock. A delayed animation or
+    // a queued input cannot recreate the session after cleanup removed it.
+    fn update<T>(&self, id: &str, change: impl FnOnce(&mut CursorInstanceState) -> T) -> Option<T> {
+        if id.is_empty() || !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
+            return None;
+        }
+        let mut cursors = self.inner.lock().unwrap();
+        if cua_driver_core::session::is_session_ended(id) {
+            return None;
+        }
+        let state = cursors
+            .entry(id.to_owned())
+            .or_insert_with(|| Self::initial(id));
+        Some(change(state))
     }
 
-    pub fn update_position(&self, cursor_id: &str, x: f64, y: f64) {
-        let mut inner = self.inner.lock().unwrap();
-        let state = inner
-            .entry(cursor_id.to_owned())
-            .or_insert_with(|| CursorInstanceState {
-                config: CursorInstanceConfig {
-                    cursor_id: cursor_id.to_owned(),
-                    ..Default::default()
-                },
-                x: None,
-                y: None,
+    pub fn get_or_create(&self, id: &str) -> CursorInstanceState {
+        self.update(id, |s| s.clone())
+            .unwrap_or_else(|| Self::initial(id))
+    }
+    pub fn get(&self, id: &str) -> Option<CursorInstanceState> {
+        self.inner.lock().unwrap().get(id).cloned()
+    }
+
+    /// Some hosts report the position only after the overlay applies it.
+    pub fn remember_position(&self, id: &str, x: f64, y: f64) {
+        self.update(id, |s| {
+            s.x = Some(x);
+            s.y = Some(y);
+        });
+    }
+
+    pub fn update_position(&self, id: &str, x: f64, y: f64) {
+        self.remember_position(id, x, y);
+        Self::emit_cursor_event(id, x, y, false);
+    }
+
+    pub fn note_press(&self, id: &str, x: f64, y: f64) {
+        Self::emit_cursor_event(id, x, y, true);
+    }
+
+    pub fn emit_cursor_event(id: &str, x: f64, y: f64, pressed: bool) {
+        use cua_driver_core::cursor_hook::{cursor_hook_enabled, CursorHookEvent};
+        if cursor_hook_enabled()
+            && !id.is_empty()
+            && !cua_driver_core::session::is_session_ended(id)
+        {
+            cua_driver_core::cursor_hook::push_cursor_event(CursorHookEvent {
+                cursor_id: id.to_owned(),
+                x,
+                y,
+                pressed,
             });
-        state.x = Some(x);
-        state.y = Some(y);
+        }
     }
 
-    pub fn set_enabled(&self, cursor_id: &str, enabled: bool) {
-        let mut inner = self.inner.lock().unwrap();
-        let state = inner
-            .entry(cursor_id.to_owned())
-            .or_insert_with(|| CursorInstanceState {
-                config: CursorInstanceConfig {
-                    cursor_id: cursor_id.to_owned(),
-                    ..Default::default()
-                },
-                x: None,
-                y: None,
-            });
-        state.config.enabled = enabled;
+    pub fn set_enabled(&self, id: &str, enabled: bool) {
+        self.update_config(id, |config| config.enabled = enabled);
     }
 
-    pub fn update_config(&self, cursor_id: &str, f: impl FnOnce(&mut CursorInstanceConfig)) {
-        let mut inner = self.inner.lock().unwrap();
-        let state = inner
-            .entry(cursor_id.to_owned())
-            .or_insert_with(|| CursorInstanceState {
-                config: CursorInstanceConfig {
-                    cursor_id: cursor_id.to_owned(),
-                    ..Default::default()
-                },
-                x: None,
-                y: None,
-            });
-        f(&mut state.config);
+    pub fn update_config(&self, id: &str, change: impl FnOnce(&mut CursorInstanceConfig)) {
+        self.update(id, |s| change(&mut s.config));
     }
 
     pub fn all_states(&self) -> Vec<CursorInstanceState> {
@@ -431,18 +436,6 @@ pub enum OverlayCommand {
 // requested coordinate at every heading and backing scale.
 pub use cua_cursor_motion::{anchor_for_pointer, pointer_for_anchor, POINTER_ANCHOR_OFFSET};
 
-/// Cursor key for a named session's keyboard and text feedback: the explicit
-/// `session` label, else the trusted lifecycle `_session_id`. Anonymous calls
-/// return `None` and keep their existing behavior.
-pub fn named_session_cursor_key(args: &serde_json::Value) -> Option<String> {
-    ["session", "_session_id"].into_iter().find_map(|key| {
-        args.get(key)
-            .and_then(serde_json::Value::as_str)
-            .filter(|session| !session.is_empty())
-            .map(str::to_owned)
-    })
-}
-
 /// Where a keyboard or text action places its session cursor: the explicit
 /// element or pixel target, else the cursor's remembered position, else the
 /// target window's centre, else the current pointer. Non-finite points are
@@ -523,24 +516,6 @@ mod pointer_tracking_tests {
     }
 
     #[test]
-    fn named_sessions_opt_into_keyboard_cursor_positioning() {
-        use serde_json::json;
-        assert_eq!(
-            named_session_cursor_key(&json!({"session": "editing-run"})).as_deref(),
-            Some("editing-run")
-        );
-        assert_eq!(
-            named_session_cursor_key(&json!({"_session_id": "implicit"})).as_deref(),
-            Some("implicit")
-        );
-        assert_eq!(
-            named_session_cursor_key(&json!({"cursor_id": "legacy"})),
-            None
-        );
-        assert_eq!(named_session_cursor_key(&json!({"session": ""})), None);
-    }
-
-    #[test]
     fn keyboard_cursor_uses_explicit_then_remembered_then_window_then_pointer() {
         let explicit = Some((10.0, 20.0));
         let remembered = Some((30.0, 40.0));
@@ -580,5 +555,68 @@ mod pointer_tracking_tests {
                 .and_then(|cursor| cursor.x.zip(cursor.y)),
             Some((56.0, 78.0))
         );
+    }
+}
+
+#[cfg(test)]
+mod cursor_session_tests {
+    use super::*;
+    use cua_driver_core::session::fire_session_end;
+
+    // Each test uses a unique session id so the process-global ENDED_SESSIONS
+    // set never collides across tests running in the same process.
+
+    #[test]
+    fn ended_session_id_is_not_resurrected_by_mutators() {
+        // THE FIX: mark a session ended (as fire_session_end does before the
+        // reaper's remove hook runs), then drive every guarded mutator with that
+        // session id. None may create an entry — proving the in-flight write
+        // that lands after session_end cannot resurrect the cleared cursor.
+        let reg = CursorRegistry::new();
+        let sid = "wb-cursor-ended-A1B2C3";
+        fire_session_end(sid);
+        assert!(cua_driver_core::session::is_session_ended(sid));
+
+        reg.set_enabled(sid, true);
+        reg.update_position(sid, 10.0, 20.0);
+        reg.update_config(sid, |c| c.theme_id = "other".into());
+        let got = reg.get_or_create(sid);
+
+        // get_or_create returns a transient default value, but must NOT persist.
+        assert_eq!(got.config.cursor_id, sid);
+        assert!(
+            reg.get(sid).is_none(),
+            "no entry may be created for an ended session"
+        );
+        assert!(
+            !reg.all_states().iter().any(|s| s.config.cursor_id == sid),
+            "ended session cursor must never appear in the registry"
+        );
+    }
+
+    #[test]
+    fn default_cursor_unaffected_by_guard() {
+        // "default" is seeded and is never tombstoned — its mutators still work.
+        let reg = CursorRegistry::new();
+        assert!(!cua_driver_core::session::is_session_ended("default"));
+        reg.set_enabled("default", false);
+        reg.update_position("default", 1.0, 2.0);
+        let s = reg.get("default").expect("default cursor always present");
+        assert!(!s.config.enabled);
+        assert_eq!(s.x.zip(s.y), Some((1.0, 2.0)));
+    }
+
+    #[test]
+    fn explicit_non_session_cursor_id_unaffected_by_guard() {
+        // A user-supplied cursor_id that is not a session id is never in
+        // ENDED_SESSIONS, so the plain is_session_ended check leaves it working.
+        let reg = CursorRegistry::new();
+        let cid = "wb-explicit-user-cursor-XYZ";
+        assert!(!cua_driver_core::session::is_session_ended(cid));
+        reg.set_enabled(cid, true);
+        reg.update_position(cid, 5.0, 6.0);
+        let s = reg.get(cid).expect("explicit cursor_id must materialise");
+        assert!(s.config.enabled);
+        assert_eq!(s.x.zip(s.y), Some((5.0, 6.0)));
     }
 }

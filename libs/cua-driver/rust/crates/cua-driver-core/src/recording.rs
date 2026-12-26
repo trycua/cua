@@ -428,7 +428,33 @@ static ELEMENT_BOUNDS_FN: OnceLock<ElementBoundsFnBox> = OnceLock::new();
 type PixelPointFnBox =
     Box<dyn Fn(&Value, Option<u64>, Option<i64>, f64, f64) -> Option<(f64, f64)> + Send + Sync>;
 
-/// Register the platform-specific element-bounds resolver. Args: (window_id, pid, element_index).
+/// Resolve the same retained target as input dispatch. Metadata-only evidence
+/// never queries geometry, and a missing point still identifies the window.
+pub fn recorded_element<S: crate::snapshot_store::SnapshotPayload>(
+    pid: i32,
+    args: &Value,
+    capture_point: bool,
+    point: impl FnOnce(u64, usize, S::Element) -> Option<(f64, f64)>,
+) -> Option<(u64, Option<(f64, f64)>)> {
+    let store = crate::snapshot_store::current_runtime_store::<S>()?;
+    let crate::element_token::ResolvedElement::Element {
+        window_id,
+        element_index,
+        element,
+        ..
+    } = store.resolve(pid, args).ok()?
+    else {
+        return None;
+    };
+    Some((
+        window_id,
+        capture_point
+            .then(|| point(window_id, element_index, element))
+            .flatten(),
+    ))
+}
+
+/// Register the platform-specific conversion to window-local screenshot pixels.
 pub fn set_element_bounds_fn(
     f: impl Fn(i64, &Value, bool) -> Option<(u64, Option<(f64, f64)>)> + Send + Sync + 'static,
 ) {
@@ -877,7 +903,7 @@ impl RecordingSession {
         // An in-flight start_recording that lands after its owning session ended
         // (passed the dispatch gate, then the proxy died) must not create a
         // recording owned by a dead session — a leaked ffmpeg/SCStream. The
-        // teardown sites call `fire_session_end` (which marks ENDED_SESSIONS)
+        // teardown sites call `fire_session_end` (which marks the session ended)
         // BEFORE `stop(StopBy::Owner)`, so either the mark is already set and we bail
         // here, or we win the lock first and the reaper's later stop
         // reaps what we started. Anonymous starts (owner = None: CLI one-shot) are never gated.
@@ -898,8 +924,10 @@ impl RecordingSession {
 
         // Single monotonic anchor shared by video, cursor sampler, and
         // per-turn `t_ms_from_session_start` math in `finish_turn()` — so all
-        // three timelines line up at the millisecond.
+        // three timelines line up at the millisecond. Read the wall clock here
+        // because video backends may wait through a 1.5 s startup probe.
         let monotonic_start = Instant::now();
+        let started_at_ms = now_ms();
 
         let mut video = None;
         let mut video_error: Option<String> = None;
@@ -932,7 +960,6 @@ impl RecordingSession {
         // Write initial session.json — final video metadata is rewritten on
         // stop. We mark `present` based on whether ffmpeg actually started,
         // not just whether the caller asked for video.
-        let started_at_ms = now_ms();
         let session_payload = session_manifest(
             started_at_ms,
             video_session_payload(video.is_some(), video_error.as_deref(), None),
@@ -2483,16 +2510,12 @@ mod tests {
             Some(format!(r#"{{"phase":{phase}}}"#).into_bytes())
         });
         set_element_bounds_fn(|pid, args, capture_point| {
-            let cache = crate::snapshot_store::current_runtime_store::<
-                crate::snapshot_test_support::Payload,
-            >()?;
-            let target = cache.resolve(pid as i32, args).ok()?;
-            let (index, window, _) = target.into_parts(None);
-            let window = window?;
-            Some((
-                window,
-                capture_point.then_some((window as f64 + index? as f64, pid as f64)),
-            ))
+            recorded_element::<crate::snapshot_test_support::Payload>(
+                pid as i32,
+                args,
+                capture_point,
+                |window, index, _| Some((window as f64 + index as f64, pid as f64)),
+            )
         });
         let cache = crate::snapshot_test_support::cache();
 

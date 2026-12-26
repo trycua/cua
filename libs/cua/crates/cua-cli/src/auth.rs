@@ -120,21 +120,23 @@ async fn link_usage(s: &cua_auth::Session) {
         return;
     }
     t.mark_account_checked();
-    if let Some(me) = fetch_me(s).await {
+    if let Some(me) = fetch_me(s, SpacesApiClient::current()).await {
         offer_account(&me);
     }
 }
 
 /// `GET /v1/me` for the signed-in session, within a few seconds; none when
 /// signed out, offline or slow.
-async fn fetch_me(s: &cua_auth::Session) -> Option<cua_host::spaces_api::ApiMe> {
+async fn fetch_me(
+    s: &cua_auth::Session,
+    api: cua_host::Result<SpacesApiClient>,
+) -> Option<cua_host::spaces_api::ApiMe> {
     let budget = std::time::Duration::from_secs(5);
     let token = tokio::time::timeout(budget, s.access_token(false))
         .await
         .ok()?
         .ok()?;
-    let api = SpacesApiClient::current().ok()?;
-    tokio::time::timeout(budget, api.me(&token))
+    tokio::time::timeout(budget, api.ok()?.me(&token))
         .await
         .ok()?
         .ok()
@@ -160,8 +162,11 @@ pub async fn refresh_usage_link_with(t: &cua_telemetry::Telemetry, s: &cua_auth:
     if !t.account_check_due(ACCOUNT_CHECK_EVERY) || !matches!(s.credentials(), Ok(Some(_))) {
         return false;
     }
+    // Before the check is recorded: a first client reads the OS roots, and a
+    // command that ends meanwhile leaves the check to the next one.
+    let api = SpacesApiClient::current();
     t.mark_account_checked();
-    if let Some(me) = fetch_me(s).await {
+    if let Some(me) = fetch_me(s, api).await {
         t.offer_account(me.analytics_id.as_deref());
     }
     true

@@ -27,6 +27,24 @@ use std::{
     time::Duration,
 };
 
+/// `Ok` while `pid` names a process. An app LaunchServices reports as already
+/// exited has pid -1, which names none.
+pub(crate) fn process_exists(pid: i32) -> std::io::Result<()> {
+    if pid <= 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // A process this one may not signal still exists.
+    match error.raw_os_error() {
+        Some(libc::EPERM) => Ok(()),
+        _ => Err(error),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppInfo {
     pub name: String,
@@ -111,7 +129,7 @@ fn all_pids() -> Vec<i32> {
 
 /// The executable path of one live pid, via `proc_pidpath`. `None` when the
 /// process has already exited or its path is not readable.
-fn path_of_pid(pid: i32) -> Option<String> {
+pub(crate) fn path_of_pid(pid: i32) -> Option<String> {
     extern "C" {
         fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
     }
@@ -1046,10 +1064,10 @@ pub fn frontmost_pid() -> Option<i32> {
 }
 
 /// Activate the app with `pid` at the driver's request (see
-/// [`crate::focus_arbiter::note_intentional`]). Returns `true` if the app was
+/// `BackgroundMachine::note_activation`). Returns `true` if the app was
 /// found and activate was attempted.
 pub fn activate_pid(pid: i32) -> bool {
-    crate::focus_arbiter::note_intentional();
+    cua_driver_core::desktop_state::desktop().note_activation();
     reactivate_app(pid)
 }
 
@@ -1231,28 +1249,6 @@ fn parse_procargs2_argv0(buffer: &[u8]) -> Option<String> {
         .position(|byte| *byte == 0)
         .unwrap_or(argv.len());
     Some(String::from_utf8_lossy(&argv[..end]).into_owned())
-}
-
-/// Format the app list in the same text style as libs/cua-driver.
-pub fn format_app_list(apps: &[AppInfo]) -> String {
-    let running: Vec<&AppInfo> = apps.iter().filter(|a| a.running).collect();
-    let total = apps.len();
-    // Match Swift `ListAppsTool.swift` `summary(_:)` text format 1:1.
-    let mut lines = vec![format!(
-        "✅ Found {} app(s): {} running, {} installed-not-running.",
-        total,
-        running.len(),
-        total - running.len()
-    )];
-    for app in &running {
-        let bundle = app
-            .bundle_id
-            .as_deref()
-            .map(|b| format!(" [{b}]"))
-            .unwrap_or_default();
-        lines.push(format!("- {} (pid {}){}", app.name, app.pid, bundle));
-    }
-    lines.join("\n")
 }
 
 #[cfg(test)]

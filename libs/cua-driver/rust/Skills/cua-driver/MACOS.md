@@ -183,6 +183,9 @@ When a cua-driver call surprises you, diagnose cua-driver first:
   (`no change since …; focused element is …` names the focused row on macOS)
   and `tree_format:"elements"` for structured rows. `full_output:true` restores
   the old payload (both forms, `_note`, `background_input`, 2 000 nodes).
+  A native table, list or outline shows only its rows in view, and a closing
+  line counts the rest: pass `query` to search every row, `full_output:true` to
+  list them, or scroll.
 - **Empty `tree_markdown`?** `get_window_state` returns **both** the
   AX tree and a screenshot by default. On a surface without AX support
   (such as a canvas), the tree is empty and the response carries
@@ -524,14 +527,35 @@ lines of the approval log: which prompts you approved, when, and on which host.
 Send these steps in plain words:
 
 1. Run `cua-driver permissions grant`.
-2. In the **CuaDriver Permissions** window, click **Open System Settings**.
-3. Under **Privacy & Security**, switch **CuaDriver** on under **Accessibility**
-   and under **Screen & System Audio Recording**. Add
-   `/Applications/CuaDriver.app` with **+** if it is missing. Enter your
-   password or use Touch ID when macOS asks.
-4. If macOS offers **Quit & Reopen**, accept it. If it asks whether CuaDriver
-   may control System Events or capture the screen directly, click **Allow**.
-5. Tell me when you are done, and I will check with `cua-driver permissions status`.
+2. In the **Set up Cua Driver** window, click **Open System Settings**.
+   If macOS asks you to confirm a change, enter your password or use Touch ID.
+3. In **Privacy & Security**, give CuaDriver permission to control apps.
+   - **macOS 27.3 or later:** if **Accessibility** opens with an empty
+     list and no **+** button, go back to **Privacy & Security**.
+     Open **System & App Protection Override**.
+     - To add CuaDriver, click **+**, select `/Applications/CuaDriver.app`,
+       then click **Choose Apps**.
+     - To edit an existing list of allowed apps, click the **Info** button
+       next to **CuaDriver**.
+     - Select only the apps you want CuaDriver to control. Use the menu
+       next to each app to choose **Ask First** if you want to approve
+       requests yourself or **At Any Time** for unattended access.
+       Click **Done** if shown.
+       See [Apple's guide to per-app access](https://support.apple.com/en-us/149699).
+   - **Otherwise, including earlier versions of macOS:** open
+     **Accessibility**. If CuaDriver isn't listed, click **+** and select
+     `/Applications/CuaDriver.app`. Turn on **CuaDriver**.
+4. In **Privacy & Security**, open **Screen & System Audio Recording**.
+   If CuaDriver isn't listed, click **+** and select `/Applications/CuaDriver.app`.
+   Turn on **CuaDriver**. If macOS offers **Quit & Reopen**, click it.
+5. If macOS asks whether CuaDriver may capture the screen directly or
+   control System Events, click **Allow** only for access you want to grant.
+6. Tell me when you're done. I'll run `cua-driver permissions status` to
+   check Accessibility and Screen Recording.
+
+With **Ask First**, the status check can report that Accessibility is
+enabled while CuaDriver still needs your approval to control a specific app.
+Check the setting for that app before retrying.
 
 ### Guardrails for approving prompts
 
@@ -619,6 +643,9 @@ window that another app's window covers:
 - A web `<select>` in Chrome or an Electron app: `set_value` types the
   option's text into the closed control and the menu never opens. A
   `click` on it is refused (`select_menu_would_raise_window`).
+- A web menu button (`<button aria-haspopup="menu">`) is also an
+  `AXPopUpButton`, but the page draws its menu and no window rises: `click`
+  it, or `press_key` down, up, space or return on it, as usual.
 - A native popup button (`AXPopUpButton`): AppKit lists its items only
   while the menu is open. `set_value` chooses the item by typing its title
   into the closed popup (AppKit type-select) when the app takes it, and
@@ -969,16 +996,11 @@ that mutation.
 
 ## Browsers on macOS
 
-Use [the browser workflow](BROWSER.md) to bind a Chrome or Edge window,
-choose a tab and issue CDP commands. Existing-profile preparation is separately
-approved and may automate the exact product-specific remote-debugging control;
-it does not depend on System Events or direct profile-file edits. When Chrome
-withholds the setup page's web AX subtree, the adapter uses only a temporary
-tab it created and navigated, proves the committed native URL and expected
-selected internal-tab title with no omnibox edit in progress, revalidates the
-window, and PID-routes its bounded checkbox-pixel fallback. The same control's
-state must verify after mutation; unsupported appearance, scale, zoom,
-window-size, or toolbar geometry refuses without a click.
+Use [the browser workflow](BROWSER.md) to bind a Chromium browser window,
+choose a tab and issue CDP commands. Only the user can turn remote debugging
+on. Chrome shows its "Allow remote debugging?" prompt in front of other apps,
+so a background attach refuses with `background_unavailable` unless the browser
+is already in front. Pass `delivery_mode:"foreground"` when the user agreed.
 
 Chrome can deliver trusted `Input.dispatchMouseEvent` events to the bound
 tab, including an inactive one, without raising the browser window or moving

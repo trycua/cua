@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import plistlib
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -47,6 +48,7 @@ import sys
 import tempfile
 import zipfile
 from typing import Callable, Sequence
+from xml.parsers.expat import ExpatError
 
 
 RELEASE_TEAM_ID = "YCK386LBJ7"
@@ -59,6 +61,8 @@ WINDOWS_ARCHES = ("x86_64", "arm64")
 NODE_RUNTIME = "cua_driver_node_runtime.node"
 SIGNED_MACHO_FILES = ("cua-driver", "cua-cursor-theme", "libcua_driver_sdk.dylib", NODE_RUNTIME)
 APP_EXECUTABLES = ("Contents/MacOS/cua-driver", "Contents/MacOS/cua-cursor-theme")
+LAUNCH_HELPER_EXECUTABLE = "Contents/Helpers/cua-launch-helper"
+LAUNCH_HELPER_IDENTIFIER = "com.trycua.driver.launch-helper"
 PE_SUFFIXES = (".exe", ".dll", ".node")
 
 
@@ -66,6 +70,7 @@ PE_SUFFIXES = (".exe", ".dll", ".node")
 class CommandResult:
     returncode: int
     output: str
+    stdout: str | None = None
 
 
 Runner = Callable[[Sequence[str]], CommandResult]
@@ -75,11 +80,15 @@ def run_command(argv: Sequence[str]) -> CommandResult:
     completed = subprocess.run(
         list(argv),
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
         check=False,
     )
-    return CommandResult(completed.returncode, completed.stdout)
+    if completed.stdout and completed.stderr and not completed.stdout.endswith("\n"):
+        output = f"{completed.stdout}\n{completed.stderr}"
+    else:
+        output = completed.stdout + completed.stderr
+    return CommandResult(completed.returncode, output, stdout=completed.stdout)
 
 
 @dataclass
@@ -108,7 +117,15 @@ def _team_pattern(team_id: str) -> re.Pattern[str]:
 
 
 def check_developer_id_signature(
-    path: Path, label: str, team_id: str, run: Runner, report: Report, *, deep: bool
+    path: Path,
+    label: str,
+    team_id: str,
+    run: Runner,
+    report: Report,
+    *,
+    deep: bool,
+    identifier: str | None = None,
+    require_library_validation: bool = False,
 ) -> bool:
     """codesign --verify plus identity details shared by apps and bare Mach-O."""
     verify = ["codesign", "--verify", "--strict", "--verbose=2"]
@@ -133,12 +150,55 @@ def check_developer_id_signature(
         problems.append("leaf authority is not a Developer ID Application certificate")
     if not re.search(r"^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*\bruntime\b", details.output, re.MULTILINE):
         problems.append("hardened runtime is not enabled")
+    if require_library_validation and not re.search(
+        r"^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*\blibrary-validation\b",
+        details.output,
+        re.MULTILINE,
+    ):
+        problems.append("library validation is not enabled")
+    if identifier is not None and not re.search(
+        rf"^Identifier={re.escape(identifier)}$", details.output, re.MULTILINE
+    ):
+        problems.append(f"signing identifier is not {identifier}")
     if re.search(r"^CodeDirectory .*\badhoc\b", details.output, re.MULTILINE):
         problems.append("signature is ad hoc")
     if problems:
         report.fail(f"{label}: " + "; ".join(problems) + f"\n{_indent(details.output)}")
         return False
     report.ok(f"{label}: Developer ID signature from {team_id}")
+    return True
+
+
+def check_no_entitlements(
+    path: Path, label: str, run: Runner, report: Report
+) -> bool:
+    """The executable carries zero embedded entitlements."""
+    result = run(["codesign", "-d", "--entitlements", "-", "--xml", str(path)])
+    if result.returncode != 0:
+        report.fail(f"{label}: could not read entitlements\n{_indent(result.output)}")
+        return False
+    # codesign prints `Executable=...` to stderr and writes the XML plist (or
+    # nothing, when no entitlements blob is present) to stdout.
+    raw = result.output if result.stdout is None else result.stdout
+    if not raw.strip():
+        actual: object = {}
+    else:
+        try:
+            actual = plistlib.loads(raw.encode("utf-8"))
+        except (
+            plistlib.InvalidFileException,
+            ExpatError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as error:
+            report.fail(
+                f"{label}: could not parse entitlements plist ({error})\n{_indent(result.output)}"
+            )
+            return False
+    if actual != {}:
+        report.fail(f"{label}: must carry zero entitlements, got {actual!r}")
+        return False
+    report.ok(f"{label}: zero entitlements")
     return True
 
 
@@ -235,6 +295,49 @@ def _extract_tar(archive: Path, destination: Path, run: Runner) -> bool:
     return result.returncode == 0
 
 
+def _verify_app_bundle(
+    app: Path,
+    name: str,
+    team_id: str,
+    run: Runner,
+    report: Report,
+    *,
+    legacy_unsigned_node_runtime: bool,
+) -> None:
+    if not app.is_dir():
+        report.fail(f"{name}: CuaDriver.app is missing")
+        return
+    label = f"{name}:CuaDriver.app"
+    if check_developer_id_signature(app, label, team_id, run, report, deep=True):
+        check_designated_requirement(app, label, team_id, run, report)
+        check_notarized(app, label, team_id, run, report, assessment="exec")
+    for executable in APP_EXECUTABLES:
+        inner = app / executable
+        if inner.is_file():
+            check_developer_id_signature(
+                inner, f"{label}/{executable}", team_id, run, report, deep=False
+            )
+        else:
+            report.fail(f"{label}: {executable} is missing")
+    if not legacy_unsigned_node_runtime:
+        helper = app / LAUNCH_HELPER_EXECUTABLE
+        if helper.is_file():
+            helper_label = f"{label}/{LAUNCH_HELPER_EXECUTABLE}"
+            if check_developer_id_signature(
+                helper,
+                helper_label,
+                team_id,
+                run,
+                report,
+                deep=False,
+                identifier=LAUNCH_HELPER_IDENTIFIER,
+                require_library_validation=True,
+            ):
+                check_no_entitlements(helper, helper_label, run, report)
+        else:
+            report.fail(f"{label}: {LAUNCH_HELPER_EXECUTABLE} is missing")
+
+
 def verify_macos(
     artifacts: Path,
     version: str,
@@ -287,45 +390,25 @@ def verify_macos(
             elif name.endswith("-cli.tar.gz"):
                 root = destination / name.removesuffix(".tar.gz")
                 verify_bare_files = False
-                app = root / "CuaDriver.app"
-                if not app.is_dir():
-                    report.fail(f"{name}: CuaDriver.app is missing")
-                else:
-                    label = f"{name}:CuaDriver.app"
-                    if check_developer_id_signature(
-                        app, label, team_id, run, report, deep=True
-                    ):
-                        check_designated_requirement(app, label, team_id, run, report)
-                        check_notarized(app, label, team_id, run, report, assessment="exec")
-                    for executable in APP_EXECUTABLES:
-                        inner = app / executable
-                        if inner.is_file():
-                            check_developer_id_signature(
-                                inner, f"{label}/{executable}", team_id, run, report, deep=False
-                            )
-                        else:
-                            report.fail(f"{label}: {executable} is missing")
+                _verify_app_bundle(
+                    root / "CuaDriver.app",
+                    name,
+                    team_id,
+                    run,
+                    report,
+                    legacy_unsigned_node_runtime=legacy_unsigned_node_runtime,
+                )
             else:
                 root = destination / name.removesuffix(".tar.gz")
                 verify_bare_files = True
-                app = root / "CuaDriver.app"
-                if not app.is_dir():
-                    report.fail(f"{name}: CuaDriver.app is missing")
-                else:
-                    label = f"{name}:CuaDriver.app"
-                    if check_developer_id_signature(
-                        app, label, team_id, run, report, deep=True
-                    ):
-                        check_designated_requirement(app, label, team_id, run, report)
-                        check_notarized(app, label, team_id, run, report, assessment="exec")
-                    for executable in APP_EXECUTABLES:
-                        inner = app / executable
-                        if inner.is_file():
-                            check_developer_id_signature(
-                                inner, f"{label}/{executable}", team_id, run, report, deep=False
-                            )
-                        else:
-                            report.fail(f"{label}: {executable} is missing")
+                _verify_app_bundle(
+                    root / "CuaDriver.app",
+                    name,
+                    team_id,
+                    run,
+                    report,
+                    legacy_unsigned_node_runtime=legacy_unsigned_node_runtime,
+                )
             if verify_bare_files:
                 for file_name in signed_files:
                     target = root / file_name

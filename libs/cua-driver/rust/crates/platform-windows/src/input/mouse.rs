@@ -7,6 +7,7 @@
 //! (via ChildWindowFromPointEx), so the message never reaches the top-level
 //! chrome that would call SetForegroundWindow in response to WM_LBUTTONDOWN.
 
+use crate::foreground_error::{refuse_foreground, ForegroundError};
 use anyhow::{anyhow, bail, Result};
 use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::thread::sleep;
@@ -32,6 +33,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
 };
+
+use cua_driver_core::desktop_state::DesktopMode;
+
+fn saved_cursor() -> Option<POINT> {
+    DesktopMode::prior(|| {
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        Some(point)
+    })
+}
+
+fn restore_order(target: HWND, previous: HWND, was_topmost: bool) {
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    unsafe {
+        if !was_topmost {
+            let _ = SetWindowPos(target, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+        }
+        if !previous.0.is_null() && previous != target {
+            let _ = SetWindowPos(previous, Some(HWND_TOP), 0, 0, 0, 0, flags);
+        }
+    }
+}
 
 const MK_LBUTTON: u32 = 0x0001;
 const MK_MBUTTON: u32 = 0x0010;
@@ -286,39 +309,14 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
     let unavailable = |error: Error| anyhow!("target thread: {error}");
     for i in 0..count {
         let press_msg = posted_press_message(down_msg, double_msg, i, wants_double);
-        if let Err(error) = Dispatch::current().admit() {
-            let target_alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
-            let fg_id = unsafe { GetForegroundWindow().0 as u64 };
-            let snapshot = desktop().snapshot();
-            let snapshot_focus_id = snapshot.focus.map(|w| w.id);
-            let menu_open = snapshot.menu.is_some();
-            if !(i > 0
-                && crate::focus::allow_target_self_activated_followup(
-                    &error,
-                    target_alive,
-                    fg_id,
-                    snapshot_focus_id,
-                    target_root.0 as u64,
-                    prev_fg.0 as u64,
-                    menu_open,
-                ))
-            {
-                if i > 0 {
-                    tracing::warn!(
-                        click_index = i,
-                        target_alive,
-                        fg_id,
-                        ?snapshot_focus_id,
-                        target_root = target_root.0 as u64,
-                        prev_fg = prev_fg.0 as u64,
-                        menu_open,
-                        %error,
-                        "post_click_on aborting follow-up click"
-                    );
-                }
-                return Err(error);
-            }
-        }
+        let live = || unsafe {
+            (
+                IsWindow(Some(hwnd)).as_bool(),
+                GetForegroundWindow().0 as u64,
+            )
+        };
+        let (target, prior) = (target_root.0 as u64, prev_fg.0 as u64);
+        Dispatch::current().admit_press(i, target, prior, live)?;
         let suspended = SuspendedThread::suspend(hwnd).map_err(unavailable)?;
         let posted = unsafe {
             // WM_MOUSEMOVE first so hover state is correct before the click.
@@ -348,42 +346,12 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
     Ok(())
 }
 
-/// Post a press-drag-release gesture via PostMessage.
-///
-/// Coordinates are root-hwnd client-area relative.
-#[allow(clippy::too_many_arguments)]
-pub fn post_drag(
-    hwnd: u64,
-    from_x: i32,
-    from_y: i32,
-    to_x: i32,
-    to_y: i32,
-    duration_ms: u64,
-    steps: usize,
-    button: &str,
-) -> Result<()> {
-    let root = HWND(hwnd as *mut _);
-    post_drag_on(
-        root,
-        root,
-        POINT {
-            x: from_x,
-            y: from_y,
-        },
-        POINT { x: to_x, y: to_y },
-        duration_ms,
-        steps,
-        button,
-    )
-}
-
 /// Press-drag-release via PostMessage, resolving the **deepest child** at the
 /// drag-start screen point and posting in that child's client coordinates.
 ///
-/// `post_drag` (above) posts to the top-level frame, so a child-windowed
-/// control (a WinForms `Panel`, a Win32 child canvas, …) never sees the drag —
-/// the frame gets messages over a region it doesn't own and ignores them. This
-/// variant mirrors `post_click`: it hit-tests down to the deepest descendant
+/// A child-windowed control (a WinForms `Panel`, a Win32 child canvas, …)
+/// never sees a drag posted to its top-level frame, which ignores messages over
+/// a region it doesn't own. This mirrors `post_click`: it hit-tests down to the deepest descendant
 /// under the start point and targets that HWND for the whole gesture (a drag
 /// stays within one control), with each point converted to the child's own
 /// client space. Endpoints are given in **screen** coordinates.
@@ -668,7 +636,9 @@ fn send_click_synthesized_mods_impl(
     modifiers: &[&str],
     mode: ClickMode,
 ) -> Result<()> {
-    let activate = mode != ClickMode::NonActivating;
+    // Desktop clicks let Windows route the screen point without changing focus first.
+    let activate = mode == ClickMode::Window;
+    let restack = mode == ClickMode::NonActivating;
     let target = HWND(target as *mut _);
     if target.0.is_null() {
         bail!("invalid target hwnd");
@@ -754,32 +724,19 @@ fn send_click_synthesized_mods_impl(
     unsafe {
         // Save previous foreground + cursor position so we can restore.
         let prev_fg = GetForegroundWindow();
-        let mut prev_cursor = POINT::default();
-        let prev_cursor_valid = GetCursorPos(&mut prev_cursor).is_ok();
-
-        // Bring the target to the top of the VISIBLE z-order so the
-        // coordinate-routed SendInput mouse click lands on it — WITHOUT stealing
-        // focus. `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)` is **lock-free**:
-        // it works from a non-UIAccess process even on a maxed foreground-lock
-        // (unlike `SetForegroundWindow`, which the lock denies), and sends no
-        // WM_ACTIVATE. `NoActivateGuard` then keeps the click itself from
-        // activating the target. This is the macOS-aligned "front → act →
-        // restore" for pointer input, done the one Windows way that doesn't
-        // need UIAccess — the technique the OG GTK path used. (Keyboard
-        // foreground still needs *real* focus; only pointer can be z-routed.)
-        // Capture whether the target was ALREADY always-on-top so we don't strip
-        // that state on restore — only demote below if WE promoted it.
-        let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
-        let dispatch = cua_driver_core::desktop_state::Dispatch::current();
-        let reuse_foreground_guard =
-            activate && dispatch.has_active_foreground_worker(target.0 as u64);
-        let _worker = if mode == ClickMode::Desktop {
-            anyhow::ensure!(
-                crate::input::force_foreground_assisted(target).0,
-                "foreground_unavailable: desktop target not active"
-            );
+        let prev_cursor = if mode == ClickMode::Desktop {
             None
-        } else if reuse_foreground_guard {
+        } else {
+            saved_cursor()
+        };
+        // Only a non-activating send raises the target above other windows.
+        let was_topmost =
+            restack && (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
+        let dispatch = cua_driver_core::desktop_state::Dispatch::current();
+        let reuse_foreground_guard = activate
+            && !DesktopMode::foreground()
+            && dispatch.has_active_foreground_worker(target.0 as u64);
+        let _worker = if mode == ClickMode::Desktop || reuse_foreground_guard {
             None
         } else {
             Some(crate::focus::pointer(target, prev_fg, activate)?)
@@ -788,8 +745,8 @@ fn send_click_synthesized_mods_impl(
         let foreground_target = if activate {
             match crate::win32::capture_foreground_target(target.0 as usize as u64) {
                 Some(target) => Some(target),
-                None => bail!(
-                    "foreground_unavailable: exact target HWND {:?} disappeared before mouse \
+                None => refuse_foreground!(
+                    "exact target HWND {:?} disappeared before mouse \
                      input could be sent",
                     target.0
                 ),
@@ -797,8 +754,12 @@ fn send_click_synthesized_mods_impl(
         } else {
             None
         };
-        let noactivate = (!activate).then(|| crate::input::NoActivateGuard::arm(target));
-        if !activate {
+        // What the click opens, as opposed to what was there before it.
+        let visible_before = foreground_target
+            .map(|target| crate::win32::visible_windows(target.pid))
+            .unwrap_or_default();
+        let noactivate = restack.then(|| crate::input::NoActivateGuard::arm(target));
+        if restack {
             let _ = SetWindowPos(
                 target,
                 Some(HWND_TOPMOST),
@@ -817,8 +778,8 @@ fn send_click_synthesized_mods_impl(
             let mut clip = RECT::default();
             let clip = GetClipCursor(&mut clip).ok().map(|()| clip);
             if cursor_clip_excludes_point(clip, sx, sy) {
-                bail!(
-                    "foreground_unavailable: Windows cursor clip excludes requested point ({sx}, {sy}); no mouse input was sent"
+                refuse_foreground!(
+                    "Windows cursor clip excludes requested point ({sx}, {sy}); no mouse input was sent"
                 );
             }
         }
@@ -876,48 +837,21 @@ fn send_click_synthesized_mods_impl(
             }
         }
 
-        // Let the target process mouse-up before any cursor or z-order restore.
-        // Retained-mode frameworks establish capture/focus on mouse-down and can
-        // lose the click if the real cursor is warped away while those queued
-        // messages are still being dispatched. A desktop click restores nothing.
-        if mode == ClickMode::Window {
-            // Cursor restoration can move a queued click. A repaint is
-            // insufficient evidence of button-up consumption on Win32.
-            sleep(Duration::from_millis(120));
+        if restack {
+            restore_order(target, prev_fg, was_topmost);
         }
-        if !was_topmost && !activate {
-            let _ = SetWindowPos(
-                target,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
-        if !activate {
-            if !prev_fg.0.is_null() && prev_fg != target {
-                let _ = SetWindowPos(
-                    prev_fg,
-                    Some(HWND_TOP),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
+        if let Some(previous) = prev_cursor {
+            // Retained-mode apps can lose a queued click if the cursor is
+            // warped away before they consume mouse-up. Yield to user moves.
+            if mode == ClickMode::Window {
+                sleep(Duration::from_millis(120));
             }
-            if prev_cursor_valid {
-                let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
-            }
-        } else if mode == ClickMode::Window && prev_cursor_valid {
-            // Restore our injected movement, but leave a later user/app move alone.
-            let mut current_cursor = POINT::default();
-            if GetCursorPos(&mut current_cursor).is_ok()
-                && cursor_still_at_injected_click(current_cursor.x, current_cursor.y, sx, sy)
+            let mut current = POINT::default();
+            if !activate
+                || (GetCursorPos(&mut current).is_ok()
+                    && cursor_still_at_injected_click(current.x, current.y, sx, sy))
             {
-                let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
+                let _ = SetCursorPos(previous.x, previous.y);
             }
         }
         drop(noactivate);
@@ -931,15 +865,16 @@ fn send_click_synthesized_mods_impl(
             let actual = GetForegroundWindow();
             if !crate::win32::foreground_after_click_matches(
                 foreground_target.expect("foreground target captured before input"),
+                &visible_before,
                 actual.0 as usize as u64,
             ) {
-                bail!(
-                    "foreground_unavailable: exact target HWND {:?} or a verified same-process \
-                     post-action window was not foreground after the click \
-                     (actual foreground HWND {:?})",
-                    target.0,
-                    actual.0
-                );
+                return Err(ForegroundError::Changed(format!(
+                    "the click was sent to HWND {:?}, and HWND {:?}, which that window did not \
+                     open, is in front now. Do not repeat the click before reading the windows \
+                     again.",
+                    target.0, actual.0
+                ))
+                .into());
             }
         }
     }
@@ -949,8 +884,8 @@ fn send_click_synthesized_mods_impl(
 
 fn verify_window_click_position(sx: i32, sy: i32, actual: Option<POINT>) -> Result<()> {
     if !actual.is_some_and(|p| p.x == sx && p.y == sy) {
-        bail!(
-            "foreground_unavailable: could not verify cursor placement at ({sx}, {sy}); \
+        refuse_foreground!(
+            "could not verify cursor placement at ({sx}, {sy}); \
              no mouse buttons or modifiers were sent"
         );
     }
@@ -1126,43 +1061,16 @@ fn send_drag_synthesized_impl(
 
     unsafe {
         let prev_fg = GetForegroundWindow();
-        let mut prev_cursor = POINT::default();
-        let _ = GetCursorPos(&mut prev_cursor);
-        // Capture whether the target was ALREADY always-on-top so we only demote
-        // below if WE promoted it (else we'd strip a legitimate topmost window).
-        let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
-
-        // Undo the desktop path's z-order raise and put the user's cursor back.
-        // The active path leaves z-order alone; its caller restores foreground.
-        // The cursor stays put when the release is unconfirmed: moving a cursor
-        // whose button may still be held would continue the drag.
-        let restore = |move_cursor: bool| {
+        let prev_cursor = saved_cursor();
+        let was_topmost =
+            !activate && (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
+        let restore = |released: bool| {
             if !activate {
-                if !was_topmost {
-                    let _ = SetWindowPos(
-                        target,
-                        Some(HWND_NOTOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                }
-                if !prev_fg.0.is_null() && prev_fg != target {
-                    let _ = SetWindowPos(
-                        prev_fg,
-                        Some(HWND_TOP),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                }
+                restore_order(target, prev_fg, was_topmost);
             }
-            if move_cursor {
-                let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
+            // Moving while the button might still be down continues the drag.
+            if let Some(point) = prev_cursor.filter(|_| released) {
+                let _ = SetCursorPos(point.x, point.y);
             }
         };
 
@@ -1199,8 +1107,8 @@ fn send_drag_synthesized_impl(
                         x: sx_from,
                         y: sy_from,
                     });
-                    bail!(
-                        "foreground_unavailable: the drag start ({sx_from},{sy_from}) is covered \
+                    refuse_foreground!(
+                        "the drag start ({sx_from},{sy_from}) is covered \
                          by HWND {:?}, not target HWND {:?}; no mouse input was sent",
                         GetAncestor(owner, GA_ROOT).0,
                         target.0
@@ -1306,7 +1214,9 @@ fn send_drag_synthesized_impl(
         // the button release still sees the modifiers held. Then release them
         // and restore z-order (demote target, restack user's window — no
         // activation) and the cursor.
-        sleep(Duration::from_millis(40));
+        if !mod_ups.is_empty() || prev_cursor.is_some() || !activate {
+            sleep(Duration::from_millis(40));
+        }
         let modifiers_released = release_modifiers();
         restore(released);
         drop(noactivate);
@@ -1421,7 +1331,7 @@ fn wheel_mouse_data(ticks: i32) -> u32 {
 ///
 /// Unlike [`send_click_synthesized`] this does NOT do a foreground swap: wheel
 /// delivery follows the cursor, so positioning the cursor is sufficient. The
-/// cursor is restored to its previous position afterward.
+/// isolated desktop restores the pointer after delivery.
 pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) -> Result<()> {
     let flag = if horizontal {
         MOUSEEVENTF_HWHEEL
@@ -1445,22 +1355,16 @@ pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) ->
     };
 
     unsafe {
-        let mut prev_cursor = POINT::default();
-        let _ = GetCursorPos(&mut prev_cursor);
-
-        // Wheel routes to the window under the cursor — place it on the target.
+        let previous = saved_cursor();
         let _ = SetCursorPos(sx, sy);
-
-        let events = [wheel_input];
-        let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != events.len() {
-            let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
-            bail!("SendInput inserted {sent}/{} wheel events", events.len());
+        let sent = SendInput(&[wheel_input], std::mem::size_of::<INPUT>() as i32);
+        if let Some(point) = previous {
+            if sent == 1 {
+                sleep(Duration::from_millis(20));
+            }
+            let _ = SetCursorPos(point.x, point.y);
         }
-
-        // Brief settle, then restore the cursor.
-        sleep(Duration::from_millis(20));
-        let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
+        anyhow::ensure!(sent == 1, "SendInput inserted {sent}/1 wheel events");
     }
 
     Ok(())

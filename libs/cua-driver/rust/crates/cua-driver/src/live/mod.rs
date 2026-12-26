@@ -89,14 +89,23 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
     // SDK futures contain the platform dispatch tree. Keep it out of the
     // enclosing turn, watch and select futures on the daemon worker stack.
     // The actor still owns the call and drops it synchronously on Stop.
-    Ok(match &driver.transport {
-        Some(transport) => {
-            scope_label(&mut args, &driver.scope, transport);
-            crate::proxy::stamp_direct_session_identity(&mut args, transport);
-            Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
-        }
-        None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    mode.scope(async {
+        Ok(match &driver.transport {
+            Some(transport) => {
+                scope_label(&mut args, &driver.scope, transport);
+                crate::proxy::stamp_direct_session_identity(&mut args, transport);
+                Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
+            }
+            None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
+        })
     })
+    .await
 }
 
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
@@ -104,6 +113,33 @@ async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
     let result = invoke(driver, name, args).await;
     // On loss of identity, discard the result. A dispatched operation has
     // an unknown receipt and must never be automatically replayed.
+    driver.target.verify()?;
+    result
+}
+
+/// Trusted internal `browser_cdp` read for packed `browser`'s pinned read-only
+/// `view.js` snapshot. All caller-supplied steps must use [`call`].
+async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResult> {
+    driver.target.verify()?;
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    let result = mode
+        .scope(async {
+            let transport = driver
+                .transport
+                .as_deref()
+                .context("internal browser view requires a desktop transport session")?;
+            scope_label(&mut args, &driver.scope, transport);
+            crate::proxy::stamp_direct_session_identity(&mut args, transport);
+            Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await;
     driver.target.verify()?;
     result
 }
@@ -224,26 +260,18 @@ struct Live {
 // macOS can attribute the capture indicator and passive autocomplete
 // popups to the app. Only skip positively classified auxiliary surfaces.
 fn auxiliary_window(w: &Value) -> bool {
-    use cua_driver_contract::{WINDOW_KIND_PASSIVE_POPUP, WINDOW_KIND_SHARING_INDICATOR};
-    matches!(
-        w["kind"].as_str(),
-        Some(WINDOW_KIND_SHARING_INDICATOR | WINDOW_KIND_PASSIVE_POPUP)
-    )
+    !cua_driver_contract::WindowKind::from_tag(w["kind"].as_str()).is_target()
 }
 
 fn authorized_windows(data: &Value, pid: u32) -> Result<(Windows, Option<u64>)> {
     let mut windows = Windows::new();
     let mut stack = BTreeMap::new();
-    for w in data["windows"].as_array().context("invalid window list")? {
-        if w["pid"] != pid || w["is_on_screen"] == false || auxiliary_window(w) {
-            continue;
-        }
-        if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
-            let title = w["title"].as_str().unwrap_or_default();
-            windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
-            if let Some(rank) = w["z_index"].as_i64() {
-                stack.insert(rank, id);
-            }
+    for w in apps::usable(data)?.remove(&pid).unwrap_or_default() {
+        let id = w["window_id"].as_u64().unwrap_or(0);
+        let title = w["title"].as_str().unwrap_or_default();
+        windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
+        if let Some(rank) = w["z_index"].as_i64() {
+            stack.insert(rank, id);
         }
     }
     ensure!(!windows.is_empty(), "authorized app has no visible windows");
@@ -348,7 +376,9 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 // SDK recovery advice can refer to arguments the live actor cannot send.
 // Translate only typed failures, never provider text or app content.
 fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
-    if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
+    if step["reason"] == "earlier_call_failed" {
+        Some("An earlier call may have taken effect. Check the target in the new view before another action.")
+    } else if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
         if step["tool"] == "click" {
             Some("background_unavailable. Use set directly on a field or combo box. Only the host can grant foreground input.")
         } else {
@@ -417,15 +447,13 @@ fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
         && actions[..i].iter().all(|a| matches!(a, Action::Expect(_)))
         && actions.iter().any(Action::uses_pixels)
     {
-        // A scroll needs the same surface and dimensions, but content can
-        // move under the pointer. Check every static target even if the plan
-        // starts with a scroll. Drags and mixed plans need the full frame.
+        // Check every planned point, even if the plan starts with a scroll.
+        // A plan that also types or uses rows needs the full frame.
         let points = actions
             .iter()
-            .filter(|a| !matches!(a, Action::Expect(_) | Action::Scroll(_)))
-            .map(Action::static_point)
+            .map(Action::check_points)
             .collect::<Option<Vec<_>>>();
-        Some(points.map_or(FrameCheck::Anchor, FrameCheck::Points))
+        Some(points.map_or(FrameCheck::Anchor, |p| FrameCheck::Points(p.concat())))
     } else if action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
@@ -497,15 +525,11 @@ impl Live {
     }
 
     async fn discover(&self, log: &mut Journal) -> Result<(Windows, Option<u64>)> {
-        let r = call(
-            &self.driver,
-            "list_windows",
-            json!({"pid":self.driver.target.pid,"on_screen_only":true}),
-        )
-        .await?;
-        ensure!(!r.is_error, "window discovery failed: {}", r.text);
-        let data = structured(&r)?;
-        let (windows, front) = authorized_windows(&data, self.driver.target.pid)?;
+        let pid = self.driver.target.pid;
+        self.driver.target.verify()?;
+        let data = self.driver.windows_of(pid).await?;
+        self.driver.target.verify()?;
+        let (windows, front) = authorized_windows(&data, pid)?;
         if !self.windows.is_empty() && self.windows != windows {
             log.windows_changed();
         }
@@ -933,7 +957,8 @@ impl Live {
         };
         // Subscribe before the authoritative window read. A modal can
         // open without repainting its parent.
-        let mut events = cua_driver_core::desktop_state::desktop().subscribe();
+        let desktop = cua_driver_core::desktop_state::desktop();
+        let mut seen = desktop.snapshot();
         loop {
             let now = self.windows(log).await?;
             if !stable(&self.windows, &now, camera.window)
@@ -943,7 +968,7 @@ impl Live {
                 return Ok(now);
             }
             let ready = tokio::select! {
-                _ = events.structure_changed(Duration::from_millis(120)) => false,
+                _ = desktop.structure_changed(&mut seen, Duration::from_millis(120)) => false,
                 _ = tokio::time::sleep_until(end) => true,
                 _ = async {
                     match until {
@@ -1243,16 +1268,15 @@ pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
             1
         }
     };
-    // A headless stdio host has no AppKit overlay to service the main
-    // dispatch queue. Keep it available to ScreenCaptureKit and the window
-    // observer while the worker owns the session.
+    // A headless stdio host has no AppKit overlay to service the main run loop
+    // or dispatch queue. `run_with_main_runloop` enters
+    // `platform_macos::run_main_runloop()` (holding `enter_main_loop()`) so
+    // `CFRunLoopGetMain()` sources and `_dispatch_main_q` stay pumped, then
+    // stops it when the worker finishes and returns its exit code so `main()`
+    // runs `cli::complete` and `telemetry::flush_pending`.
     #[cfg(target_os = "macos")]
     {
-        use crate::platform_main::PlatformMainHooks;
-        crate::Platform::run_long_lived(run, || {
-            core_foundation::runloop::CFRunLoop::run_current();
-            dispatch2::dispatch_main()
-        })
+        crate::Platform::run_with_main_runloop(run)
     }
     #[cfg(not(target_os = "macos"))]
     run()
@@ -1593,7 +1617,7 @@ mod tests {
         let turn: Turn = serde_json::from_value(json!({"actions":[
             {"expect":"Ready"}, {"right_click":[1,2]}, {"double_click":{"point":[3,4]}},
             {"scroll":{"x":5,"y":6,"direction":"up","amount":1}}, {"hover":[7,8]},
-            {"drag":[1,2,3,4]}
+            {"drag":[1,2,3,4]}, {"key":"tab"}
         ]}))
         .unwrap();
         assert_eq!(
@@ -1608,7 +1632,15 @@ mod tests {
             frame_check(&turn.actions[3..5], 0),
             Some(FrameCheck::Points(vec![[7, 8]]))
         );
-        assert_eq!(frame_check(&turn.actions, 1), Some(FrameCheck::Anchor));
+        // A drag is checked at both ends, alone or among other points.
+        assert_eq!(
+            frame_check(&turn.actions[5..6], 0),
+            Some(FrameCheck::Points(vec![[1, 2], [3, 4]]))
+        );
+        assert_eq!(
+            frame_check(&turn.actions[4..6], 0),
+            Some(FrameCheck::Points(vec![[7, 8], [1, 2], [3, 4]]))
+        );
         assert_eq!(frame_check(&turn.actions[5..], 0), Some(FrameCheck::Anchor));
     }
 
@@ -1730,6 +1762,15 @@ mod tests {
                 .chars()
                 .count(),
             1100
+        );
+    }
+
+    #[test]
+    fn an_earlier_failed_call_is_not_reported_as_missing_foreground_input() {
+        let step = json!({"code":"background_unavailable","reason":"earlier_call_failed"});
+        assert_eq!(
+            failure_hint(Some("background_unavailable"), &step),
+            Some("An earlier call may have taken effect. Check the target in the new view before another action.")
         );
     }
 
@@ -1882,7 +1923,7 @@ mod tests {
             "pid":5,"window_id":3,"layer":0,"bounds":{"width":52,"height":20}
         }));
         let pending = authorized_windows(&data, 5).unwrap().0;
-        data["windows"][2]["kind"] = cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR.into();
+        data["windows"][2]["kind"] = "window_sharing_indicator".into();
         let classified = authorized_windows(&data, 5).unwrap().0;
         let mut snapshots = [pending.clone(), pending, classified].into_iter();
         let active = startup_windows(&original, async || Ok(snapshots.next().unwrap()))

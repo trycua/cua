@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.24.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.4...cua-spacesd-v0.24.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** `cua-driver kwin-capture` is removed. Exact window capture needs a compositor that can copy one window. GNOME and KDE refuse bring_to_front and foreground input at a window. Hyprland and Niri lose isolated background input and window positions. Window-scoped input from cua-spacesd on Hyprland is refused.
+
+### Features
+
+* **cua-driver:** standardize Linux Wayland on Portals, ext/wlr protocols and cua-compositor ([#10421](https://github.com/trycua/cua/issues/10421)) ([4cf1f15](https://github.com/trycua/cua/commit/4cf1f1561a70f597a9ff99cf72e4d984d6485d42))
+
+## [0.23.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.3...cua-spacesd-v0.23.4) (2026-12-25)
+
+
+### Performance Improvements
+
+* **cua-driver:** replace heavy browser attach stack with lean CDP codemode wrapper ([#10380](https://github.com/trycua/cua/issues/10380)) ([25cbc01](https://github.com/trycua/cua/commit/25cbc01ce530c2db116b43c0e73c93691599c1cf))
+
+## [0.23.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.2...cua-spacesd-v0.23.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-driver:** say when parse_visual_regions cannot work, and stop one session's captures evicting another's ([#9677](https://github.com/trycua/cua/issues/9677)) ([39aa832](https://github.com/trycua/cua/commit/39aa83294a0879c36b7f27555d896678b892f04a))
+
+## [0.23.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.1...cua-spacesd-v0.23.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** stream niri desktops through the Wayland backend ([#9001](https://github.com/trycua/cua/issues/9001)) ([9cbe421](https://github.com/trycua/cua/commit/9cbe42171e92076ccdda1a5854a547ff3b07a7c9)), closes [#6111](https://github.com/trycua/cua/issues/6111)
+
+## [0.23.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.0...cua-spacesd-v0.23.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-driver:** close seven desktop bugs and type the platform interface ([#10340](https://github.com/trycua/cua/issues/10340)) ([2849801](https://github.com/trycua/cua/commit/28498017157daed6ef583f8e654138edead1d93e))
+
 ## [0.23.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.6...cua-spacesd-v0.23.0) (2026-12-24)
 
 

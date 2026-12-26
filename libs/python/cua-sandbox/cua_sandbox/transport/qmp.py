@@ -164,7 +164,10 @@ class QMPTransport(Transport):
             line = await self._reader.readline()
             if not line:
                 raise ConnectionError("QMP connection closed")
-            data = json.loads(line)
+            try:
+                data = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"Invalid QMP JSON response: {line!r}") from exc
             # Skip async events ({"event": ...}), return commands/greetings
             if "event" not in data:
                 if "error" in data:

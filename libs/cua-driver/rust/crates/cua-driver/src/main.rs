@@ -124,16 +124,16 @@ fn configure_startup_permission_mode(
             "1",
         );
     }
+    // The environment is final now. This compiles the process policy from it,
+    // so nothing may read the mode or a policy earlier.
+    cua_driver_core::authorization::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
     let mode =
         cua_driver_core::authorization::configured_permission_mode().map_err(anyhow::Error::msg)?;
     if !grants.is_empty() && mode != cua_driver_core::authorization::PermissionMode::Standard {
         anyhow::bail!("--grant is valid only in standard permission mode");
     }
-    cua_driver_core::authorization::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
     cua_driver_core::authorization::validate_startup_authorization()?;
-    if cua_driver_core::authorization::configured_permission_mode()
-        .is_ok_and(|mode| mode == cua_driver_core::authorization::PermissionMode::Unrestricted)
-    {
+    if mode == cua_driver_core::authorization::PermissionMode::Unrestricted {
         eprintln!(
             "DANGER: Cua Driver is running in unrestricted mode. Runtime approval prompts are disabled; prompt injection or unintended input may act with every capability allowed by the built-in, managed, and user policy ceilings. Use only in a disposable or fully trusted environment."
         );
@@ -356,12 +356,30 @@ fn direct_driver() -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     Ok(build_driver(cursor, true)?)
 }
 
-fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
-    let driver = direct_driver()?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(proxy::run_direct(driver, text_only))
+fn run_mcp_direct(text_only: bool) -> anyhow::Result<i32> {
+    let run = move || -> anyhow::Result<()> {
+        let driver = direct_driver()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(proxy::run_direct(driver, text_only))
+    };
+    // Keep `CFRunLoopGetMain()` and `_dispatch_main_q` pumped for AX observers
+    // and ScreenCaptureKit while the worker owns stdio EOF. Returning the
+    // worker's exit code lets `main()` run `cli::complete` and
+    // `telemetry::flush_pending`.
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Platform::run_with_main_runloop(move || match run() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("cua-driver-rs: {error}");
+                1
+            }
+        }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    run().map(|()| 0)
 }
 
 #[cfg(target_os = "windows")]
@@ -834,7 +852,7 @@ fn run_mcp(
             let grant = live.unwrap_or_default();
             return Ok(live::main(grant, grants));
         }
-        run_mcp_direct(text_only).map(|()| 0)
+        run_mcp_direct(text_only)
     } else if packed || live.is_some() {
         let grant = live.unwrap_or_default();
         cli::run_packed_mcp_via_daemon_proxy(socket, &grants, grant, |daemon, success, reason| {

@@ -187,19 +187,19 @@ def convert_density(raw: str) -> Tuple[Core, Samples]:
     if not kinds:
         raise NoResult("no density steps")
     order = [k for k in ("microvm", "gvisor") if k in kinds] + sorted(set(kinds) - {"microvm", "gvisor"})
-    first = kinds[order[0]]
-    last = first[-1]
-    extra: Dict[str, Any] = {"mib_per_space": round(last["mem_used_mb"] / max(last["running"], 1), 1)}
+    peaks = {k: max(kinds[k], key=lambda r: r["running"]) for k in order}
+    first_peak = peaks[order[0]]
+    extra: Dict[str, Any] = {"mib_per_space": round(first_peak["mem_used_mb"] / max(first_peak["running"], 1), 1)}
     for k in order[1:]:
-        lk = kinds[k][-1]
-        extra[f"{k}_max_running"] = lk["running"]
-        extra[f"{k}_mib_per_space"] = round(lk["mem_used_mb"] / max(lk["running"], 1), 1)
+        pk = peaks[k]
+        extra[f"{k}_max_running"] = pk["running"]
+        extra[f"{k}_mib_per_space"] = round(pk["mem_used_mb"] / max(pk["running"], 1), 1)
     rows = [
         {"kind": k, **{f: r.get(f, "") for f in ("started", "running", "batch_ms", "mem_available_mb", "mem_used_mb", "pss_mb")}}
         for k in order
         for r in kinds[k]
     ]
-    c = core("max_running_spaces", "spaces", "max", max(r["running"] for r in first), len(first), {}, extra)
+    c = core("max_running_spaces", "spaces", "max", first_peak["running"], len(kinds[order[0]]), {}, extra)
     return c, indexed(rows)
 
 

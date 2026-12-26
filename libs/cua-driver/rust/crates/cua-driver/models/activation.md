@@ -17,7 +17,8 @@ stateDiagram-v2
   Confirming --> Expired: deadline without stable evidence
 ```
 
-`Activation::sample` requires the process to be frontmost, the exact AX
+`Streak::after` in `cua-driver-core/src/desktop_state/foreground.rs`
+requires the process to be frontmost, the exact AX
 window to have focus and the ordinary target window to be visible and
 first among that process’s windows on its display. A change during a
 multi-source read discards the sample. A new focus epoch starts a new run.
@@ -39,10 +40,10 @@ switch is outside this request. The terminal states have self-loops.
 
 ## Verification
 
-EveryState 0.3.1 and TLC 2.19 (tla2tools 1.7.4) each generated 7,640
+EveryState 0.3.1 generated 7,640
 states, reached 416 distinct states at depth 8 and left zero queued.
-Both exited 0 with all seven invariants satisfied and deadlock checking
-on. All eight controls exited 12 in each engine on the named invariant.
+It exited 0 with all seven invariants satisfied and deadlock checking
+on. All eight controls exited 12 on the named invariant.
 The independent `run` and `proof` variables track the evidence across
 focus changes, separate from the implementation’s candidate timer.
 
@@ -58,6 +59,7 @@ focus changes, separate from the implementation’s candidate timer.
 | `activation_full_only.cfg` | `FastConfirmation` | 434 | 57 |
 
 See [the verification commands](observation.md#reproduce) with
-`activation.cfg` and `activation.tla`. Native tests in
-`platform-macos/src/tools/bring_to_front.rs` exercise elapsed time, PID-only
-and stale notices, partial native evidence, bounce and timeout.
+`activation.cfg` and `activation.tla`. The tests in
+`foreground.rs` exercise elapsed time, PID-only and stale notices, partial
+native evidence, bounce and timeout. Those in
+`platform-macos/src/tools/bring_to_front.rs` check what each native read shows.

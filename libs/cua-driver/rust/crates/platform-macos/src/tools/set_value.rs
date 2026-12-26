@@ -22,139 +22,65 @@
 //! * **Everything else**: Write `AXValue` directly (sliders, steppers, search
 //!   fields whose `AXConfirm` is the commit, web inputs).
 
-use async_trait::async_trait;
 use cua_driver_contract::ActionCommit;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
+use cua_driver_core::action_record::{
+    ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
+    EvidenceKind, RequestedDelivery,
 };
-use serde_json::Value;
-use std::sync::Arc;
+use cua_driver_core::desktop_state::DesktopMode;
+use cua_driver_core::protocol::ToolResult;
 
-use crate::apps;
 use crate::ax::bindings::{
     copy_action_names, copy_bool_attr, copy_children, copy_children_checked, copy_number_attr,
     copy_string_attr, copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr,
-    set_range_attr, set_string_attr, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    set_range_attr, set_string_attr, AXUIElementRef, AXUIElementSetMessagingTimeout, Ax,
 };
-use crate::focus_guard;
+use crate::key_focus_guard::{menu_would_raise, stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
-use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
+use cua_driver_core::pacing::poll_until;
 
-use super::ToolState;
-
-pub struct SetValueTool {
-    state: Arc<ToolState>,
-}
-
-impl SetValueTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "set_value".into(),
-        description: "Replace a token's value. Native non-secure single-line fields receive a typed replacement \
-            and end editing. Other fields use AXValue, which web inputs may ignore. Check `committed` \
-            for committed, not_committed or unproven. A committed edit does not prove a disk save.\n\
-            \n\
-            Choose a popup option by title or value (case-insensitive). Unknown values list options. A \
-            native menu may briefly open. Covered background popups use closed type-select with \
-            readback and may activate the app internally while the user keeps keyboard focus. If \
-            unavailable, background_unavailable reports popup_menu_would_raise_window and type_select. \
-            Check user_disturbance for focus or stacking changes.\n\
-            \n\
-            For a Calc cell the Name Box receives the address, then the cell receives one entry and \
-            Return. Empty clears it. Tabs and returns are refused. Check cell_value. On the Name Box \
-            itself, the value navigates to a cell.\n\
-            \n\
-            For a Finder file name cell pass the full name including extension. Renaming uses \
-            scripting and disk readback and may prompt for Automation consent. With \
-            --no-automation-prompts missing consent returns automation_consent_required. Get Info's \
-            Name field returns file_name_needs_rename.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "required": ["value"],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid": { "type": "integer", "description": "Target process ID. Optional with element_token (the token carries the pid)." },
-                "window_id": {
-                    "type": "integer",
-                    "description": "Window ID. Omit with element_token."
-                },
-                "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                "value": {
-                    "type": "string",
-                    "description": "New value, coerced to the element's type."
-                }
-            },
-            "additionalProperties": false
-        }),
-        read_only:   false,
-        destructive: true,
-        idempotent:  true,
-        open_world:  true,
-    })
-}
-
-#[async_trait]
-impl Tool for SetValueTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let pid = match super::target_pid(&self.state, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
+impl super::backend::Native {
+    pub(super) async fn deliver_set_value(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Input {
+            call,
+            action: value,
+            pid,
+            element: resolved,
+            ..
+        } = input;
+        let pid = pid as i32;
+        let cua_driver_core::element_token::ResolvedElement::Element {
+            window_id,
+            element_index,
+            element: element_guard,
+            ..
+        } = resolved
+        else {
+            unreachable!("set_value validates element_token")
         };
-        let value = match args.require_str("value") {
-            Ok(v) => v,
-            Err(e) => return e,
+        let Ok(window_id) = u32::try_from(window_id) else {
+            return ToolResult::error("window_id is out of range for macOS.");
         };
-
-        let (element_index, window_id, element_guard) =
-            match self.state.snapshots.resolve(pid, &args) {
-                Ok(cua_driver_core::element_token::ResolvedElement::None) => {
-                    return ToolResult::error(
-                        "set_value requires element_token to address the target element.",
-                    )
-                }
-                Ok(cua_driver_core::element_token::ResolvedElement::Element {
-                    window_id,
-                    element_index,
-                    element,
-                }) => match u32::try_from(window_id) {
-                    Ok(window_id) => (element_index, window_id, element),
-                    Err(_) => return ToolResult::error("window_id is out of range for macOS."),
-                },
-                Err(refusal) => return refusal,
-            };
-
         let element_ptr = element_guard.as_ptr();
 
         // set_value is an always-background semantic AX mutation. Re-prove
         // that the retained element still belongs to the requested exact
         // window immediately before any cursor or AX work; a cache hit alone
         // is not delivery proof after a window lifecycle or Space change.
-        let _mutation_lease = match super::gate_background_window_action(
-            pid,
-            window_id,
-            Some(element_ptr),
-            cua_driver_core::background_input::BackgroundAction::AxSemantic,
-        )
-        .await
-        {
-            Ok(lease) => lease,
-            Err(refusal_result) => return refusal_result,
-        };
+        let direct = DesktopMode::foreground();
+        if !direct {
+            let action = cua_driver_core::background_input::BackgroundAction::AxSemantic;
+            let gate =
+                super::gate_background_window_action(pid, window_id, Some(element_ptr), action);
+            if let Err(refusal) = gate.await {
+                return refusal;
+            }
+        }
         if let Some(refusal) =
-            super::refuse_if_disabled(pid, window_id, &element_guard, "set_value", false).await
+            super::refuse_if_disabled(pid, window_id, &element_guard, "set_value", direct).await
         {
             return refusal;
         }
@@ -166,7 +92,7 @@ impl Tool for SetValueTool {
         // instead, with Finder left in the background, and read back from
         // disk.
         let name_guard = element_guard.clone();
-        let name_target = tokio::task::spawn_blocking(move || unsafe {
+        let name_target = cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
             let element = name_guard.as_ptr() as AXUIElementRef;
             if file_name_cell(element) {
                 let finder =
@@ -194,7 +120,7 @@ impl Tool for SetValueTool {
             Some(NameTarget::FinderItem(path)) => {
                 let new_name = value.clone();
                 let rename_path = path.clone();
-                let renamed = tokio::task::spawn_blocking(move || {
+                let renamed = cua_driver_core::desktop_state::spawn_blocking(move || {
                     crate::apple_events::finder_rename(&rename_path, &new_name)
                 })
                 .await;
@@ -206,51 +132,20 @@ impl Tool for SetValueTool {
         // A LibreOffice Calc cell ignores the AX write: go to it through the
         // Name Box with keys posted to its window and type the value.
         let calc_guard = element_guard.clone();
-        let calc_target = tokio::task::spawn_blocking(move || unsafe {
+        let calc_target = cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
             super::calc_cell::target_of(pid, calc_guard.as_ptr() as AXUIElementRef)
         })
         .await
         .ok()
         .flatten();
         if let Some(target) = calc_target {
-            return calc_set_value(
-                &_mutation_lease,
-                pid,
-                window_id,
-                element_index,
-                element_guard,
-                target,
-                value,
-            )
-            .await;
+            return calc_set_value(pid, window_id, element_index, element_guard, target, value)
+                .await;
         }
 
-        let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-        let center_guard = element_guard.clone();
-        if let Ok((Some((screen_x, screen_y)), target_rect)) =
-            tokio::task::spawn_blocking(move || unsafe {
-                let el = center_guard.as_ptr() as AXUIElementRef;
-                (
-                    crate::ax::bindings::element_screen_center(el),
-                    crate::ax::bindings::element_screen_rect(el),
-                )
-            })
-            .await
-        {
-            crate::cursor::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::PinAbove(window_id as u64),
-            );
-            crate::cursor::overlay::animate_cursor_to_target(
-                cursor_key.clone(),
-                screen_x,
-                screen_y,
-                target_rect,
-            );
-            self.state
-                .cursor_registry
-                .update_position(&cursor_key, screen_x, screen_y);
-        }
+        super::cursor_tools::position_element_cursor(&self.state, &call, window_id, &element_guard)
+            .await;
+
         // An AXValue read-back is not ground truth for web content. Chromium,
         // WebKit, and Electron can echo the write through accessibility while
         // the renderer never observes it. Reuse type_text's bounded ancestor
@@ -268,7 +163,7 @@ impl Tool for SetValueTool {
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
         let plan = match resolve_write_plan(
-            &_mutation_lease,
+            pid,
             window_id,
             element_guard.clone(),
             &value,
@@ -285,42 +180,38 @@ impl Tool for SetValueTool {
         // AXValue writes on popups / sliders can cause reflex activations
         // in Chromium-based apps; the AXPopUpButton path also AXPresses a
         // child option which can trigger app activation in some setups.
-        let prior_front = apps::frontmost_pid();
-        let snapshot = WindowChangeDetector::snapshot(prior_front);
-        // The mutation lease is shared with the worker, which takes and
-        // restores the key window: a cancelled call keeps it until the worker
-        // is done, and a finished one keeps it through cleanup and the
-        // window-change wait below.
-        let _mutation_lease = std::sync::Arc::new(_mutation_lease);
-        let worker_lease = std::sync::Arc::clone(&_mutation_lease);
-        let undone_before = crate::key_focus_guard::undone();
+        let prior_front = KEY_FOCUS.prior();
+        let mut pre_set_windows = crate::windows::OnScreenWindows::default();
+        let snapshot =
+            WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_set_windows);
+        let undone_before = KEY_FOCUS.undone();
         let value_for_refusal = value.clone();
 
-        let result = focus_guard::with_focus_suppressed(
-            Some(pid),
-            prior_front,
-            "set_value.AXValue",
-            || async move {
-                tokio::task::spawn_blocking(move || {
-                    let lease = worker_lease;
-                    let key_scope = take_key_window(pid, window_id, &plan)?;
-                    let outcome = set_value_blocking(
-                        element_guard.as_ptr(),
-                        element_index,
-                        pid,
-                        window_id,
-                        &value,
-                        plan,
-                        webkit_field,
-                    );
-                    drop(key_scope);
-                    drop(lease);
-                    Ok(outcome)
-                })
-                .await
-            },
-        )
-        .await;
+        let result = KEY_FOCUS
+            .suppressed(
+                Some(pid),
+                prior_front,
+                "set_value.AXValue",
+                pre_set_windows.as_deref().map(stacked),
+                || async move {
+                    cua_driver_core::desktop_state::spawn_blocking(move || {
+                        let key_scope = take_key_window(pid, window_id, &plan)?;
+                        let outcome = set_value_blocking(
+                            element_guard.as_ptr(),
+                            element_index,
+                            pid,
+                            window_id,
+                            &value,
+                            plan,
+                            webkit_field,
+                        );
+                        drop(key_scope);
+                        Ok(outcome)
+                    })
+                    .await
+                },
+            )
+            .await;
         let result = match result {
             Ok(Err(refusal)) => return refusal,
             Ok(Ok(outcome)) => Ok(outcome),
@@ -330,7 +221,7 @@ impl Tool for SetValueTool {
         // Value verification is part of the write. Window observations
         // neither delay it nor turn a web accessibility echo into proof.
         let changes = snapshot.detect_async().await;
-        let disturbance = disturbance_note(undone_before, crate::key_focus_guard::undone());
+        let disturbance = disturbance_note(undone_before, KEY_FOCUS.undone());
 
         match result {
             Ok(Ok(outcome)) if outcome.not_applied && !ax_echo_surface => {
@@ -412,7 +303,6 @@ const CALC_MULTI_ENTRY: &str = "A cell takes one entry: the value has a Tab or R
 /// `set_value` on a Calc cell (or its Name Box) through keys posted to its
 /// window: Name Box, address, Return, then the value and Return.
 async fn calc_set_value(
-    lease: &super::BackgroundMutationLease,
     pid: i32,
     window_id: u32,
     element_index: usize,
@@ -437,40 +327,37 @@ async fn calc_set_value(
             (address.clone(), Some(value.clone()))
         }
     };
-    if let Err(refusal) = lease
-        .gate_again(
-            window_id,
-            None,
-            super::window_keyboard_action(
-                cua_driver_core::background_input::BackgroundAction::GenericKey,
-            ),
-        )
-        .await
-    {
-        return refusal;
+    if !DesktopMode::foreground() {
+        let gate = super::gate_background_window_action(pid, window_id, None, retype_action());
+        if let Err(refusal) = gate.await {
+            return refusal;
+        }
     }
     let _key_scope = match super::acquire_key_scope(pid, Some(window_id), false).await {
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
-    let prior_front = apps::frontmost_pid();
-    let snapshot = WindowChangeDetector::snapshot(prior_front);
+    let prior_front = KEY_FOCUS.prior();
+    let mut pre_calc_windows = crate::windows::OnScreenWindows::default();
+    let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_calc_windows);
     let typed_address = address.clone();
-    let result = focus_guard::with_focus_suppressed(
-        Some(pid),
-        prior_front,
-        "set_value.calc_cell",
-        || async move {
-            tokio::task::spawn_blocking(move || {
-                super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
-                Ok::<_, anyhow::Error>(text.map(|text| unsafe {
-                    super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)
-                }))
-            })
-            .await
-        },
-    )
-    .await;
+    let result = KEY_FOCUS
+        .suppressed(
+            Some(pid),
+            prior_front,
+            "set_value.calc_cell",
+            pre_calc_windows.as_deref().map(stacked),
+            || async move {
+                cua_driver_core::desktop_state::spawn_blocking(move || {
+                    super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
+                    Ok::<_, anyhow::Error>(text.map(|text| unsafe {
+                        super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)
+                    }))
+                })
+                .await
+            },
+        )
+        .await;
     let changes = snapshot.detect_async().await;
     let shown = match result {
         Ok(Ok(shown)) => shown,
@@ -516,29 +403,38 @@ async fn calc_set_value(
         .with_action_record(calc_cell_record(verified))
 }
 
-fn calc_cell_record(verified: bool) -> cua_driver_core::action_record::ActionExecutionRecord {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
-        EvidenceKind, RequestedDelivery,
-    };
+/// The record of a background write, confirmed by the read-back `detail` when
+/// `verified`.
+fn background_record(
+    verified: bool,
+    transport: ActionTransport,
+    kind: EvidenceKind,
+    detail: &str,
+) -> ActionExecutionRecord {
     let effect = if verified {
         ActionEffect::Confirmed
     } else {
         ActionEffect::Unverifiable
     };
-    let mut record = ActionExecutionRecord::builder(
-        effect,
-        ActionTransport::MacosCgEventPid,
-        RequestedDelivery::Background,
-    )
-    .actual_delivery(ActualDelivery::Background);
+    let mut record =
+        ActionExecutionRecord::builder(effect, transport, RequestedDelivery::Background)
+            .actual_delivery(ActualDelivery::Background);
     if verified {
         record = record.evidence(ActionEvidence {
-            kind: EvidenceKind::AccessibilityReadback,
-            detail: "the Name Box shows the address and the cell reads the value".into(),
+            kind,
+            detail: detail.into(),
         });
     }
-    record.build().expect("calc cell record is valid")
+    record.build().expect("set_value record is valid")
+}
+
+fn calc_cell_record(verified: bool) -> ActionExecutionRecord {
+    background_record(
+        verified,
+        ActionTransport::MacosCgEventPid,
+        EvidenceKind::AccessibilityReadback,
+        "the Name Box shows the address and the cell reads the value",
+    )
 }
 
 /// What the caller is told when the app raised its window over the user's, or
@@ -546,8 +442,8 @@ fn calc_cell_record(verified: bool) -> cua_driver_core::action_record::ActionExe
 /// back. The counters are daemon-wide, so another action finishing at the
 /// same moment can be counted too; the report says "during this call".
 fn disturbance_note(
-    before: crate::key_focus_guard::Undone,
-    after: crate::key_focus_guard::Undone,
+    before: cua_driver_core::desktop_state::Undone,
+    after: cua_driver_core::desktop_state::Undone,
 ) -> Option<(&'static str, serde_json::Value)> {
     let raised = after.raises > before.raises;
     let activated = after.activations > before.activations;
@@ -633,23 +529,13 @@ enum NameTarget {
 }
 
 /// A rename read back from disk: the new name is listed, the old one gone.
-fn rename_record() -> cua_driver_core::action_record::ActionExecutionRecord {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
-        EvidenceKind, RequestedDelivery,
-    };
-    ActionExecutionRecord::builder(
-        ActionEffect::Confirmed,
+fn rename_record() -> ActionExecutionRecord {
+    background_record(
+        true,
         ActionTransport::MacosAppleEvent,
-        RequestedDelivery::Background,
+        EvidenceKind::ValueReadback,
+        "The folder on disk lists the new name and not the old one",
     )
-    .actual_delivery(ActualDelivery::Background)
-    .evidence(ActionEvidence {
-        kind: EvidenceKind::ValueReadback,
-        detail: "The folder on disk lists the new name and not the old one".into(),
-    })
-    .build()
-    .expect("rename record is valid")
 }
 
 fn finder_rename_result(
@@ -852,8 +738,12 @@ fn write_plan(role: &str, subrole: &str, advertised: &[String], value: &str) -> 
     }
 }
 
+fn retype_action() -> cua_driver_core::background_input::BackgroundAction {
+    super::window_keyboard_action(cua_driver_core::background_input::BackgroundAction::GenericKey)
+}
+
 async fn resolve_write_plan(
-    lease: &super::BackgroundMutationLease,
+    pid: i32,
     window_id: u32,
     element_guard: crate::ax::snapshot::RetainedElement,
     value: &str,
@@ -868,15 +758,16 @@ async fn resolve_write_plan(
                 .to_owned(),
         ));
     }
-    let Ok((role, subrole, advertised)) = tokio::task::spawn_blocking(move || unsafe {
-        let element = element_guard.as_ptr() as AXUIElementRef;
-        (
-            copy_string_attr(element, "AXRole").unwrap_or_default(),
-            copy_string_attr(element, "AXSubrole").unwrap_or_default(),
-            copy_action_names(element),
-        )
-    })
-    .await
+    let Ok((role, subrole, advertised)) =
+        cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
+            let element = element_guard.as_ptr() as AXUIElementRef;
+            (
+                copy_string_attr(element, "AXRole").unwrap_or_default(),
+                copy_string_attr(element, "AXSubrole").unwrap_or_default(),
+                copy_action_names(element),
+            )
+        })
+        .await
     else {
         return Ok(WritePlan::Blocked(
             "the element stopped answering AX reads before the write".to_owned(),
@@ -886,16 +777,12 @@ async fn resolve_write_plan(
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
         return Ok(plan);
     }
-    let Err(refusal) = lease
-        .gate_again(
-            window_id,
-            Some(element_ptr),
-            super::window_keyboard_action(
-                cua_driver_core::background_input::BackgroundAction::GenericKey,
-            ),
-        )
-        .await
-    else {
+    if DesktopMode::foreground() {
+        return Ok(plan);
+    }
+    let gate =
+        |action| super::gate_background_window_action(pid, window_id, Some(element_ptr), action);
+    let Err(refusal) = gate(retype_action()).await else {
         return Ok(plan);
     };
     let Some(fallback) = refused_keystroke_plan(&plan, &advertised) else {
@@ -903,13 +790,7 @@ async fn resolve_write_plan(
     };
     // The fallback is an AX action, gated last as its own route: a refusal
     // that holds for both routes (target lost, screen locked) stands.
-    lease
-        .gate_again(
-            window_id,
-            Some(element_ptr),
-            cua_driver_core::background_input::BackgroundAction::AxSemantic,
-        )
-        .await?;
+    gate(cua_driver_core::background_input::BackgroundAction::AxSemantic).await?;
     Ok(fallback)
 }
 
@@ -953,14 +834,9 @@ fn take_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
 /// True only when the app's focused element is readable and is another
 /// element, so the edit session on `element_ptr` is known to have ended.
 fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
-    unsafe {
-        let Some(focused) = crate::ax::bindings::focused_element_of_pid(pid) else {
-            return false;
-        };
-        let same = CFEqual(focused as CFTypeRef, element_ptr as CFTypeRef) != 0;
-        CFRelease(focused as CFTypeRef);
-        !same
-    }
+    let element = unsafe { Ax::retain(element_ptr as AXUIElementRef) };
+    let focused = crate::ax::bindings::focused_element_of_pid(pid);
+    focused.is_some() && focused != element
 }
 
 /// How long one typed character may take to show in the field.
@@ -982,16 +858,15 @@ fn needs_clear_first(current: &str, value: &str) -> bool {
 
 /// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`].
 fn await_value(element: AXUIElementRef, expected: &str) -> bool {
-    let deadline = std::time::Instant::now() + KEY_CONFIRM_TIMEOUT;
-    loop {
-        if unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected) {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    poll_until(
+        KEY_CONFIRM_TIMEOUT,
+        std::time::Duration::from_millis(5),
+        || {
+            (unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected))
+                .then_some(())
+        },
+    )
+    .is_some()
 }
 
 /// The first typed key never showed in the field, which still reads as it
@@ -1032,7 +907,7 @@ fn type_confirmed(
     window_id: u32,
     value: &str,
     baseline: &str,
-) -> anyhow::Result<(bool, Option<usize>)> {
+) -> anyhow::Result<()> {
     let total = value.chars().count();
     let mut typed = String::with_capacity(value.len());
     for (sent, ch) in value.chars().enumerate() {
@@ -1056,7 +931,7 @@ fn type_confirmed(
             );
         }
     }
-    Ok((true, Some(total)))
+    Ok(())
 }
 
 /// Whether pid-routed keys would reach `element_ptr` now: it holds keyboard
@@ -1165,6 +1040,7 @@ fn judge_commit(
 /// evidence that the value landed: web content behind an AXWebArea accepts the
 /// write and echoes it back through AXValue while the renderer never observes
 /// it — the same trap `type_text` already documents.
+#[derive(Default)]
 struct SetValueOutcome {
     detail: String,
     verified: Option<bool>,
@@ -1185,23 +1061,13 @@ struct SetValueOutcome {
     popup_route: Option<&'static str>,
 }
 
-/// A popup item chosen by `select_popup_option`.
-struct PopupChoice {
-    detail: String,
-    /// `Some(true)` when the popup was read back showing the item.
-    verified: Option<bool>,
-    changed: Option<bool>,
-    route: Option<&'static str>,
-}
-
-impl PopupChoice {
-    /// Chosen through a route that reads nothing back.
+impl SetValueOutcome {
+    /// A write through accessibility that reads nothing back.
     fn sent(detail: String) -> Self {
         Self {
             detail,
-            verified: None,
-            changed: None,
-            route: None,
+            path: "ax",
+            ..Self::default()
         }
     }
 }
@@ -1252,17 +1118,6 @@ fn set_value_blocking(
             value,
             &element_title,
         )
-        .map(|choice| SetValueOutcome {
-            detail: choice.detail,
-            verified: choice.verified,
-            changed: choice.changed,
-            not_applied: false,
-            document_edited: None,
-            committed: None,
-            path: "ax",
-            delivered: None,
-            popup_route: choice.route,
-        })
     } else if let WritePlan::Retype(end) = plan {
         match retype_blocking(
             element,
@@ -1296,160 +1151,115 @@ fn set_value_blocking(
         // write with -25200 yet exposes a readable AXValue + increment/decrement
         // actions).
         let numeric_target = value.trim().parse::<f64>().ok();
+        let numeric = numeric_target.is_some();
         // Read the value before writing so an unchanged field can be reported as
         // idempotent rather than silently indistinguishable from a fresh write.
-        unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
-        let before = unsafe { copy_string_attr(element, "AXValue") };
-        let err = match numeric_target {
-            Some(n) => {
-                let e = unsafe { set_number_attr(element, "AXValue", n) };
-                if e == kAXErrorSuccess {
-                    e
-                } else {
-                    unsafe { set_string_attr(element, "AXValue", value) }
-                }
-            }
-            None => unsafe { set_string_attr(element, "AXValue", value) },
+        let read = || unsafe {
+            crate::ax::enablement::flush_pending_web_updates_for_element(pid, element);
+            copy_string_attr(element, "AXValue")
         };
-        if err == kAXErrorSuccess {
-            unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
-            let mut after = unsafe { copy_string_attr(element, "AXValue") };
-            let (mut verified, mut changed) = classify_write(
-                before.as_deref(),
-                after.as_deref(),
-                value,
-                numeric_target.is_some(),
-            );
-            // Some apps apply the write a moment later; give it a short
-            // settle before calling it not applied.
-            let secure = unsafe { copy_string_attr(element, "AXSubrole") }.as_deref()
-                == Some("AXSecureTextField");
+        let before = read();
+        let read_back = || {
+            let after = read();
+            let (verified, changed) =
+                classify_write(before.as_deref(), after.as_deref(), value, numeric);
+            (after, verified, changed)
+        };
+        let written = numeric_target
+            .is_some_and(|n| unsafe { set_number_attr(element, "AXValue", n) } == kAXErrorSuccess);
+        let err = if written {
+            kAXErrorSuccess
+        } else {
+            unsafe { set_string_attr(element, "AXValue", value) }
+        };
+        if err != kAXErrorSuccess {
+            // Both direct writes failed for a numeric target — fall back to
+            // stepping the control via AXIncrement / AXDecrement actions.
+            if !numeric_target.is_some_and(|target| step_to_value(element, target)) {
+                anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
+            }
+            let (_, verified, changed) = read_back();
+            return Ok(SetValueOutcome {
+                verified,
+                changed,
+                ..SetValueOutcome::sent(format!(
+                    "✅ Set AXValue on [{element_index}] {role} via AXIncrement/AXDecrement stepping."
+                ))
+            });
+        }
+        // A secure text field reads back empty or masked, so its read-back
+        // proves nothing either way.
+        let secure = unsafe { copy_string_attr(element, "AXSubrole") }.as_deref()
+            == Some("AXSecureTextField");
+        // Some apps apply the write a moment later; give it a short settle
+        // before calling it not applied.
+        let settle = |mut seen: (Option<String>, Option<bool>, Option<bool>)| {
             for _ in 0..NOT_APPLIED_REREADS {
-                if secure || !write_not_applied(verified, changed) {
+                if secure || !write_not_applied(seen.1, seen.2) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                unsafe {
-                    crate::ax::enablement::flush_pending_web_updates_for_element(pid, element)
-                };
-                after = unsafe { copy_string_attr(element, "AXValue") };
-                (verified, changed) = classify_write(
-                    before.as_deref(),
-                    after.as_deref(),
-                    value,
-                    numeric_target.is_some(),
-                );
+                seen = read_back();
             }
-            // WebKit form fields ignore an AXValue write while they are not
-            // the page's focused element and accept it once they are. Focus
-            // moves inside the app only; the app is not activated or raised.
-            let mut focused_retry = false;
-            if webkit_field && !secure && write_not_applied(verified, changed) {
-                let focused =
-                    unsafe { crate::ax::bindings::set_bool_attr_true(element, "AXFocused") };
-                if focused == kAXErrorSuccess
-                    && unsafe { set_string_attr(element, "AXValue", value) } == kAXErrorSuccess
-                {
-                    focused_retry = true;
-                    for _ in 0..NOT_APPLIED_REREADS {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        unsafe {
-                            crate::ax::enablement::flush_pending_web_updates_for_element(
-                                pid, element,
-                            )
-                        };
-                        after = unsafe { copy_string_attr(element, "AXValue") };
-                        (verified, changed) = classify_write(
-                            before.as_deref(),
-                            after.as_deref(),
-                            value,
-                            numeric_target.is_some(),
-                        );
-                        if !write_not_applied(verified, changed) {
-                            break;
-                        }
-                    }
-                }
-            }
-            // kitty exposes no text while it is not focused, yet commits the
-            // write to its pty: a blank read-back there proves nothing.
-            let blank_terminal = blank_ax_value_terminal(
-                &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
-                before.as_deref(),
-                after.as_deref(),
-            );
-            (verified, changed) = honest_verdict(verified, changed, blank_terminal);
-            let (committed, commit_detail) = commit_written_value(
-                element,
-                pid,
-                window_id,
-                value,
-                numeric_target.is_some(),
-                plan,
-            );
-            let suffix = match (verified, changed) {
-                (Some(true), Some(false)) => " Value already matched; write was idempotent.",
-                (Some(true), _) => "",
-                (Some(false), _) => " Read-back did not confirm the value; verify via screenshot.",
-                (None, _) if blank_terminal => {
-                    " The terminal shows no text through AX here; could not confirm."
-                }
-                (None, _) => " Value is not readable through AX; could not confirm.",
+            seen
+        };
+        let mut seen = settle(read_back());
+        // WebKit form fields ignore an AXValue write while they are not
+        // the page's focused element and accept it once they are. Focus
+        // moves inside the app only; the app is not activated or raised.
+        let focused_retry = webkit_field
+            && !secure
+            && write_not_applied(seen.1, seen.2)
+            && unsafe {
+                crate::ax::bindings::set_bool_attr_true(element, "AXFocused") == kAXErrorSuccess
+                    && set_string_attr(element, "AXValue", value) == kAXErrorSuccess
             };
-            // An AX write bypasses NSTextView's edit model, so a document is
-            // not marked edited and would never save the new text (DS-07).
-            let document = if changed == Some(true) {
-                unsafe { crate::document_edit::ensure_marked_after_ax_write(pid, element, true) }
-            } else {
-                crate::document_edit::DocumentEdited::NotADocument
-            };
-            Ok(SetValueOutcome {
-                detail: format!(
-                    "✅ Set AXValue on [{element_index}] {role}{}.{suffix}{commit_detail}{}",
-                    if focused_retry {
-                        " after focusing it (the first write was not applied)"
-                    } else {
-                        ""
-                    },
-                    document.note()
-                ),
-                verified,
-                changed,
-                // A secure text field reads back empty or masked, so its
-                // read-back proves nothing either way.
-                not_applied: !secure && write_not_applied(verified, changed),
-                document_edited: document.structured(),
-                committed,
-                path: "ax",
-                delivered: None,
-                popup_route: None,
-            })
-        } else if let Some(target) = numeric_target {
-            // Both direct writes failed for a numeric target — fall back to
-            // stepping the control via AXIncrement / AXDecrement actions.
-            if step_to_value(element, target) {
-                let after = unsafe { copy_string_attr(element, "AXValue") };
-                let (verified, changed) =
-                    classify_write(before.as_deref(), after.as_deref(), value, true);
-                Ok(SetValueOutcome {
-                    detail: format!(
-                        "✅ Set AXValue on [{element_index}] {role} via AXIncrement/AXDecrement stepping."
-                    ),
-                    verified,
-                    changed,
-                    not_applied: false,
-                    document_edited: None,
-                    committed: None,
-                    path: "ax",
-                    delivered: None,
-                    popup_route: None,
-                })
-            } else {
-                anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
-            }
-        } else {
-            anyhow::bail!("AXUIElementSetAttributeValue(AXValue) failed with error {err}")
+        if focused_retry {
+            seen = settle(seen);
         }
+        let (after, verified, changed) = seen;
+        // kitty exposes no text while it is not focused, yet commits the
+        // write to its pty: a blank read-back there proves nothing.
+        let blank_terminal = blank_ax_value_terminal(
+            &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
+            before.as_deref(),
+            after.as_deref(),
+        );
+        let (verified, changed) = honest_verdict(verified, changed, blank_terminal);
+        let (committed, commit_detail) =
+            commit_written_value(element, pid, window_id, value, numeric, plan);
+        let suffix = match (verified, changed) {
+            (Some(true), Some(false)) => " Value already matched; write was idempotent.",
+            (Some(true), _) => "",
+            (Some(false), _) => " Read-back did not confirm the value; verify via screenshot.",
+            (None, _) if blank_terminal => {
+                " The terminal shows no text through AX here; could not confirm."
+            }
+            (None, _) => " Value is not readable through AX; could not confirm.",
+        };
+        // An AX write bypasses NSTextView's edit model, so a document is
+        // not marked edited and would never save the new text (DS-07).
+        let document = if changed == Some(true) {
+            unsafe { crate::document_edit::ensure_marked_after_ax_write(pid, element, true) }
+        } else {
+            crate::document_edit::DocumentEdited::NotADocument
+        };
+        let retried = if focused_retry {
+            " after focusing it (the first write was not applied)"
+        } else {
+            ""
+        };
+        Ok(SetValueOutcome {
+            verified,
+            changed,
+            not_applied: !secure && write_not_applied(verified, changed),
+            document_edited: document.structured(),
+            committed,
+            ..SetValueOutcome::sent(format!(
+                "✅ Set AXValue on [{element_index}] {role}{retried}.{suffix}{commit_detail}{}",
+                document.note()
+            ))
+        })
     }
 }
 
@@ -1571,11 +1381,10 @@ fn retype_blocking(
         baseline = "";
     }
 
-    let (delivered_all, delivered) = if value.is_empty() {
-        (true, Some(0))
-    } else {
-        type_confirmed(pid, element, element_ptr, window_id, value, baseline)?
-    };
+    if !value.is_empty() {
+        type_confirmed(pid, element, element_ptr, window_id, value, baseline)?;
+    }
+    let delivered = value.chars().count();
 
     // A field that auto-advanced or lost focus while typing would pass the
     // end key to another control, so the key goes only to this field.
@@ -1587,34 +1396,20 @@ fn retype_blocking(
 
     let after = unsafe { copy_string_attr(element, "AXValue") };
     let (verified, changed) = classify_write(Some(&before), after.as_deref(), value, false);
-    let delivery = match (delivered_all, delivered) {
-        (true, _) => String::new(),
-        (false, Some(count)) => format!(
-            " Only {count} of {} character(s) were observed in the control.",
-            value.chars().count()
-        ),
-        (false, None) => " Delivery is not readable through AX.".to_owned(),
-    };
     let gesture = if value.is_empty() {
         format!("✅ Cleared [{element_index}] {role}")
     } else {
-        format!(
-            "✅ Typed {} character(s) into [{element_index}] {role}",
-            value.chars().count()
-        )
+        format!("✅ Typed {delivered} character(s) into [{element_index}] {role}")
     };
     Ok(SetValueOutcome {
-        detail: format!(
-            "{gesture} through the app's own editing pipeline.{delivery}{commit_detail}"
-        ),
         verified,
         changed,
         committed,
         path: "key_events",
-        delivered,
-        not_applied: false,
-        document_edited: None,
-        popup_route: None,
+        delivered: Some(delivered),
+        ..SetValueOutcome::sent(format!(
+            "{gesture} through the app's own editing pipeline.{commit_detail}"
+        ))
     })
 }
 
@@ -1764,18 +1559,20 @@ const POPUP_CHILD_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_
 /// Page-drawn dropdown triggers carry only a small set of label/icon children.
 const MAX_POPUP_CHILDREN: usize = 128;
 
-/// One selectable entry of a popup: the retained AX element plus the title
-/// and value it reports.
+/// One selectable entry of a popup, with the title and value it reports.
 struct PopupOption {
-    element: AXUIElementRef,
+    element: Ax,
     title: String,
     value: String,
 }
 
-/// Release every retained option.
-fn release_options(options: &[PopupOption]) {
-    for option in options {
-        unsafe { CFRelease(option.element as _) };
+impl PopupOption {
+    fn label(&self) -> &str {
+        if self.title.is_empty() {
+            &self.value
+        } else {
+            &self.title
+        }
     }
 }
 
@@ -1784,36 +1581,24 @@ fn release_options(options: &[PopupOption]) {
 /// menu's `AXMenuItem` children. Menus without items yield nothing, so an
 /// unopened popup reads as empty instead of as one untitled option.
 fn popup_options(popup: AXUIElementRef) -> Vec<PopupOption> {
-    let mut options = Vec::new();
-    for child in unsafe { copy_children(popup) } {
-        let role = unsafe { copy_string_attr(child, "AXRole") }.unwrap_or_default();
-        if role == "AXMenu" {
-            for item in unsafe { copy_children(child) } {
-                options.push(describe_option(item));
-            }
-            unsafe { CFRelease(child as _) };
-        } else {
-            options.push(describe_option(child));
-        }
-    }
-    options.retain(|option| !(option.title.is_empty() && option.value.is_empty()));
-    options
-}
-
-fn describe_option(element: AXUIElementRef) -> PopupOption {
-    PopupOption {
-        element,
-        title: unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default(),
-        value: unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default(),
-    }
+    let read =
+        |element: &Ax, name| unsafe { copy_string_attr(**element, name) }.unwrap_or_default();
+    unsafe { super::menu_equivalent::semantic_items(popup) }
+        .into_iter()
+        .map(|element| PopupOption {
+            title: read(&element, "AXTitle"),
+            value: read(&element, "AXValue"),
+            element,
+        })
+        .filter(|option| !(option.title.is_empty() && option.value.is_empty()))
+        .collect()
 }
 
 /// Index of the option whose title or value equals `value`, ignoring case and
 /// surrounding whitespace.
 fn matching_option(options: &[(String, String)], value: &str) -> Option<usize> {
-    let wanted = value.trim().to_lowercase();
     options.iter().position(|(title, option_value)| {
-        title.trim().to_lowercase() == wanted || option_value.trim().to_lowercase() == wanted
+        shows_item(title, value) || shows_item(option_value, value)
     })
 }
 
@@ -1827,56 +1612,57 @@ fn option_pairs(options: &[PopupOption]) -> Vec<(String, String)> {
 fn describe_available(options: &[PopupOption]) -> String {
     options
         .iter()
-        .map(|option| {
-            let label = if option.title.is_empty() {
-                &option.value
-            } else {
-                &option.title
-            };
-            format!("\"{label}\"")
-        })
+        .map(|option| format!("\"{}\"", option.label()))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The popup's `AXMenu` children.
+fn popup_menus(popup: AXUIElementRef) -> impl Iterator<Item = Ax> {
+    unsafe { copy_children(popup) }
+        .into_iter()
+        .filter(|child| unsafe { copy_string_attr(**child, "AXRole") }.as_deref() == Some("AXMenu"))
 }
 
 /// Whether the popup's menu is open right now: an `AXMenu` child that already
 /// lists items. A closed AppKit popup has an empty `AXMenu` (or none), and a
 /// closed Chromium popup lists only its selected item directly.
 pub(super) fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
-    let mut open = false;
-    for child in unsafe { copy_children(popup) } {
-        if unsafe { copy_string_attr(child, "AXRole") }.as_deref() == Some("AXMenu") {
-            let items = unsafe { copy_children(child) };
-            open |= !items.is_empty();
-            for item in items {
-                unsafe { CFRelease(item as _) };
-            }
-        }
-        unsafe { CFRelease(child as _) };
-    }
-    open
+    popup_menus(popup).any(|menu| unsafe { !copy_children(*menu).is_empty() })
 }
 
 /// Close a menu this call opened, without choosing anything. `AXCancel` is
 /// enough for AppKit; Chromium's menu ignores it, so fall back to Escape sent
 /// to the app (the open menu is what receives it).
 fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
-    for child in unsafe { copy_children(popup) } {
-        let role = unsafe { copy_string_attr(child, "AXRole") }.unwrap_or_default();
-        if role == "AXMenu" {
-            let _ = unsafe { perform_action(child, "AXCancel") };
-        }
-        unsafe { CFRelease(child as _) };
+    for menu in popup_menus(popup) {
+        let _ = unsafe { perform_action(*menu, "AXCancel") };
     }
-    let deadline = std::time::Instant::now() + POPUP_CLOSE_TIMEOUT;
-    while popup_menu_is_open(popup) {
-        if std::time::Instant::now() >= deadline {
-            let _ = crate::input::keyboard::press_key_no_auth(pid, "escape", &[]);
-            std::thread::sleep(POPUP_CLOSE_TIMEOUT);
-            return;
-        }
-        std::thread::sleep(POPUP_POLL_INTERVAL);
+    let closed = poll_until(POPUP_CLOSE_TIMEOUT, POPUP_POLL_INTERVAL, || {
+        (!popup_menu_is_open(popup)).then_some(())
+    });
+    if closed.is_none() {
+        let _ = crate::input::keyboard::press_key(pid, "escape", &[]);
+        std::thread::sleep(POPUP_CLOSE_TIMEOUT);
     }
+}
+
+/// `kCGPopUpMenuWindowLevel` (matches `windows::MENU_WINDOW_LAYER`).
+const MENU_WINDOW_LAYER: i32 = 101;
+
+/// On-screen menu window ids of `pid` from an already-captured on-screen
+/// window list; `None` when the list is empty (unknown, never "no menu").
+fn on_screen_menu_window_ids(
+    windows: &[crate::windows::WindowDescription],
+    pid: i32,
+) -> Option<Vec<u32>> {
+    (!windows.is_empty()).then(|| {
+        windows
+            .iter()
+            .filter(|w| w.pid == pid && w.is_on_screen && w.layer == MENU_WINDOW_LAYER)
+            .map(|w| w.window_id)
+            .collect()
+    })
 }
 
 /// Which WindowServer menu windows must disappear before a popup selection is
@@ -1964,33 +1750,6 @@ fn probe_popup_close(
     classify_popup_close(ax_is_open(), remaining_menus)
 }
 
-/// Wait until `probe` stops reporting [`PopupCloseState::Open`] or `deadline`
-/// elapses. Snapshots `state`'s structural `epoch` before each probe so an
-/// `AXMenuClosed` notice racing the probe wakes immediately without sleeping
-/// out `poll`, while capping each wait to `poll` (and `deadline`) so missing or
-/// coalesced notifications still finish promptly.
-fn wait_until_popup_closed(
-    state: &cua_driver_core::desktop_state::DesktopState,
-    deadline: std::time::Instant,
-    poll: std::time::Duration,
-    mut probe: impl FnMut() -> PopupCloseState,
-) -> PopupCloseState {
-    loop {
-        let before = state.snapshot().epoch;
-        let close_state = probe();
-        if close_state != PopupCloseState::Open {
-            return close_state;
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return PopupCloseState::Open;
-        }
-        state.until(deadline.min(now + poll), |snapshot| {
-            (snapshot.epoch != before).then_some(())
-        });
-    }
-}
-
 /// Wait for a popup's menu to finish closing after an item accepts `AXPress`.
 /// Does not send `AXCancel` or Escape on timeout, because doing so would risk
 /// cancelling an in-flight selection on a slow host.
@@ -2000,18 +1759,16 @@ fn wait_for_popup_menu_closed(
     menu_watch: Option<&MenuWindowWatch>,
     deadline: std::time::Instant,
 ) -> PopupCloseState {
-    wait_until_popup_closed(
-        cua_driver_core::desktop_state::desktop(),
-        deadline,
-        POPUP_POLL_INTERVAL,
-        || {
-            probe_popup_close(
+    cua_driver_core::desktop_state::desktop()
+        .poll(deadline, POPUP_POLL_INTERVAL, || {
+            let state = probe_popup_close(
                 menu_watch,
                 || crate::windows::menu_window_ids(pid),
                 || popup_menu_is_open(popup),
-            )
-        },
-    )
+            );
+            (state != PopupCloseState::Open).then_some(state)
+        })
+        .unwrap_or(PopupCloseState::Open)
 }
 
 fn popup_selection_suffix(opened_menu: bool, close_state: PopupCloseState) -> &'static str {
@@ -2042,18 +1799,6 @@ impl Drop for RestoreMessagingTimeout {
                 self.0,
                 crate::ax::tree::AX_MESSAGING_TIMEOUT_SECONDS,
             );
-        }
-    }
-}
-
-/// Owns a list of +1 retained AX children and releases every element on drop,
-/// even when inspection returns early or exits via panic.
-struct RetainedChildren(Vec<AXUIElementRef>);
-
-impl Drop for RetainedChildren {
-    fn drop(&mut self) {
-        for child in self.0.drain(..) {
-            unsafe { CFRelease(child as _) };
         }
     }
 }
@@ -2099,11 +1844,11 @@ fn popup_has_menu_children(popup: AXUIElementRef) -> bool {
         let Ok(children) = (unsafe { copy_children_checked(popup) }) else {
             return true;
         };
-        RetainedChildren(children)
+        children
     };
-    popup_children_count_as_menu(&children.0, MAX_POPUP_CHILDREN, |&child| {
-        bound(child)?;
-        unsafe { copy_string_attr(child, "AXRole") }
+    popup_children_count_as_menu(&children, MAX_POPUP_CHILDREN, |child| {
+        bound(**child)?;
+        unsafe { copy_string_attr(**child, "AXRole") }
     })
 }
 
@@ -2145,6 +1890,12 @@ fn is_chromium_web_popup(pid: i32, window_id: u32, element: AXUIElementRef) -> b
             Some((element as usize, None)),
             Some(window_id),
         )
+}
+
+/// Whether `element` is a page-drawn dropdown (`<button aria-haspopup>`) in a
+/// Chromium or Electron page: opening it raises no window, by click or by key.
+pub(super) fn is_page_drawn_dropdown(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
+    is_chromium_web_popup(pid, window_id, element) && !popup_has_menu_children(element)
 }
 
 /// Refusal for a background press that would open a Chromium `<select>` menu
@@ -2207,11 +1958,12 @@ impl std::error::Error for PopupMenuWouldRaise {}
 /// open a popup menu that raises the window: a Chromium `<select>` always
 /// (its window stays raised), any other popup button while another app's
 /// window covers its window. A Chromium page-drawn dropdown is never refused.
-pub(super) fn background_popup_open_refusal(
+pub(super) fn background_popup_open_refusal_with_windows(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
 ) -> Option<cua_driver_core::protocol::ToolResult> {
     if is_chromium_web_popup(pid, window_id, element) {
         // A page-drawn dropdown opens its list in the page, which raises no
@@ -2219,8 +1971,7 @@ pub(super) fn background_popup_open_refusal(
         return popup_has_menu_children(element)
             .then(|| chromium_select_open_refusal(pid, window_id, element_index, element));
     }
-    if popup_menu_is_open(element) || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
-    {
+    if popup_menu_is_open(element) || !menu_would_raise(pid, window_id, windows) {
         return None;
     }
     let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
@@ -2324,17 +2075,12 @@ fn run_type_select(
             return Err(TypeSelectMiss::NotChosen { shown: shown() });
         }
     }
-    let deadline = std::time::Instant::now() + commit;
-    loop {
-        let now_shown = shown();
-        if shows_item(&now_shown, wanted) {
-            return Ok(now_shown);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(TypeSelectMiss::NotChosen { shown: now_shown });
-        }
-        std::thread::sleep(poll);
-    }
+    let mut last = String::new();
+    poll_until(commit, poll, || {
+        last = shown();
+        shows_item(&last, wanted).then(|| last.clone())
+    })
+    .ok_or(TypeSelectMiss::NotChosen { shown: last })
 }
 
 /// How long an app may take to handle the in-app activation records before it
@@ -2449,13 +2195,7 @@ fn shown_while_inactive(
 /// re-fronting that app can still count itself active while the user's app
 /// is frontmost and keeps the keyboard.
 fn app_counts_itself_active(pid: i32) -> bool {
-    let app = unsafe { crate::ax::bindings::AXUIElementCreateApplication(pid) };
-    if app.is_null() {
-        return false;
-    }
-    let active = unsafe { copy_bool_attr(app, "AXFrontmost") } == Some(true);
-    unsafe { CFRelease(app as _) };
-    active
+    Ax::app(pid).is_some_and(|app| unsafe { copy_bool_attr(*app, "AXFrontmost") } == Some(true))
 }
 
 /// Type one character to `pid`: its own key on the current layout when it has
@@ -2491,19 +2231,18 @@ fn select_appkit_popup_by_type_select(
     pid: i32,
     window_id: u32,
     value: &str,
-) -> Result<PopupChoice, TypeSelectMiss> {
+) -> Result<SetValueOutcome, TypeSelectMiss> {
     let wanted = value.trim();
     // An AppKit popup reports no AXTitle; name it by its label.
     let element_title = super::menu_raise::label(popup);
     if shows_item(&popup_shown_value(popup), wanted) {
-        return Ok(PopupChoice {
-            detail: format!(
-                "✅ '{wanted}' is already selected in AXPopUpButton [{element_index}] \
-                 \"{element_title}\"; nothing was changed."
-            ),
+        return Ok(SetValueOutcome {
             verified: Some(true),
             changed: Some(false),
-            route: None,
+            ..SetValueOutcome::sent(format!(
+                "✅ '{wanted}' is already selected in AXPopUpButton [{element_index}] \
+                 \"{element_title}\"; nothing was changed."
+            ))
         });
     }
     let keys = type_select_keys(wanted);
@@ -2528,43 +2267,31 @@ fn select_appkit_popup_by_type_select(
         std::thread::sleep,
     )?;
     let popup_address = popup as usize;
-    let previous_focus =
-        unsafe { crate::ax::exact_target::focused_element_in_window(pid, window_id) };
-    let restore_focus = |previous: Option<AXUIElementRef>| {
-        if let Some(previous) = previous {
-            if previous as usize != popup_address {
-                let _ = crate::input::ax_actions::focus_element(previous as usize);
-            }
-            unsafe { CFRelease(previous as _) };
+    let previous_focus = crate::ax::exact_target::focused_element_in_window(pid, window_id);
+    let miss = |miss| {
+        if let Some(previous) = &previous_focus {
+            let _ = crate::input::ax_actions::focus_element(**previous as usize);
         }
+        miss
     };
     // Keys go to the window's focused element, so the window must be the
     // app's key window (in-app records only; the app is not activated).
-    let scope = match super::key_scope(pid, Some(window_id)) {
-        Ok(scope) => scope,
-        Err(_) => {
-            restore_focus(previous_focus);
-            return Err(TypeSelectMiss::NotFocused);
-        }
-    };
+    let scope =
+        super::key_scope(pid, Some(window_id)).map_err(|_| miss(TypeSelectMiss::NotFocused))?;
     // A background press can leave its app active with no key window. AppKit
     // ignores type-select then, while Accessibility still names the window as
     // focused.
     if activation.is_none() && !scope.as_ref().is_some_and(|scope| scope.posted_records()) {
         crate::input::skylight::post_window_key_records(pid, None, window_id);
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-    loop {
+    let ms = std::time::Duration::from_millis;
+    let focused = poll_until(ms(200), ms(10), || {
         let _ = crate::input::ax_actions::focus_element(popup_address);
-        if crate::input::ax_actions::element_has_keyboard_focus(pid, popup_address) {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            drop(scope);
-            restore_focus(previous_focus);
-            return Err(TypeSelectMiss::NotFocused);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        crate::input::ax_actions::element_has_keyboard_focus(pid, popup_address).then_some(())
+    });
+    if focused.is_none() {
+        drop(scope);
+        return Err(miss(TypeSelectMiss::NotFocused));
     }
     let result = run_type_select(
         wanted,
@@ -2576,27 +2303,17 @@ fn select_appkit_popup_by_type_select(
     );
     drop(scope);
     drop(activation);
-    match result {
-        Ok(shown) => {
-            if let Some(previous) = previous_focus {
-                unsafe { CFRelease(previous as _) };
-            }
-            Ok(PopupChoice {
-                detail: format!(
-                    "✅ Selected '{shown}' in AXPopUpButton [{element_index}] \
-                     \"{element_title}\" by typing its title into the closed popup \
-                     (type-select; the menu was not opened, so the window order did not change)."
-                ),
-                verified: Some(true),
-                changed: Some(true),
-                route: Some("type_select"),
-            })
-        }
-        Err(miss) => {
-            restore_focus(previous_focus);
-            Err(miss)
-        }
-    }
+    let shown = result.map_err(miss)?;
+    Ok(SetValueOutcome {
+        verified: Some(true),
+        changed: Some(true),
+        popup_route: Some("type_select"),
+        ..SetValueOutcome::sent(format!(
+            "✅ Selected '{shown}' in AXPopUpButton [{element_index}] \"{element_title}\" by \
+             typing its title into the closed popup (type-select; the menu was not opened, so \
+             the window order did not change)."
+        ))
+    })
 }
 
 /// How long the page may take to apply a type-ahead selection.
@@ -2630,8 +2347,7 @@ fn select_chromium_popup_by_typeahead(
         return None;
     }
     let selected = || unsafe { copy_string_attr(popup, "AXValue") }.unwrap_or_default();
-    let matches = |current: &str| current.trim().to_lowercase() == wanted.to_lowercase();
-    if matches(&selected()) {
+    if shows_item(&selected(), wanted) {
         return Some(format!(
             "✅ '{wanted}' is already selected in AXPopUpButton [{element_index}] \
              \"{element_title}\"; nothing was changed."
@@ -2647,26 +2363,46 @@ fn select_chromium_popup_by_typeahead(
     // app's key window (in-app records only; the app is not activated).
     let _scope = super::key_scope(pid, Some(window_id)).ok()?;
     crate::input::keyboard::type_text(pid, wanted).ok()?;
-    let deadline = std::time::Instant::now() + TYPEAHEAD_SETTLE;
-    loop {
-        let current = selected();
-        if matches(&current) {
-            return Some(format!(
-                "✅ Selected '{current}' in AXPopUpButton [{element_index}] \
-                 \"{element_title}\" by typing its label into the focused control \
-                 (the menu was not opened, so the window order did not change)."
-            ));
+    let current = poll_until(TYPEAHEAD_SETTLE, POPUP_POLL_INTERVAL, || {
+        Some(selected()).filter(|current| shows_item(current, wanted))
+    });
+    if current.is_none() {
+        tracing::debug!(
+            pid,
+            wanted,
+            "type-ahead did not select the option; opening the menu"
+        );
+    }
+    current.map(|current| {
+        format!(
+            "✅ Selected '{current}' in AXPopUpButton [{element_index}] \"{element_title}\" by \
+             typing its label into the focused control (the menu was not opened, so the window \
+             order did not change)."
+        )
+    })
+}
+
+/// The `AXPress` that opens a popup's menu, on its own thread. Dropping it
+/// waits for the press, so no AX call outlives the tool call.
+struct OpeningPress(Option<std::thread::JoinHandle<()>>);
+
+impl OpeningPress {
+    fn start(popup: AXUIElementRef) -> Self {
+        Self(unsafe { Ax::retain(popup) }.map(|popup| {
+            std::thread::spawn(move || {
+                popup.set_timeout(POPUP_PRESS_TIMEOUT_SECONDS);
+                let _ = unsafe { perform_action(*popup, "AXPress") };
+                popup.set_timeout(0.0);
+            })
+        }))
+    }
+}
+
+impl Drop for OpeningPress {
+    fn drop(&mut self) {
+        if let Some(press) = self.0.take() {
+            let _ = press.join();
         }
-        if std::time::Instant::now() >= deadline {
-            tracing::debug!(
-                pid,
-                wanted,
-                current,
-                "type-ahead did not select the option; opening the menu"
-            );
-            return None;
-        }
-        std::thread::sleep(POPUP_POLL_INTERVAL);
     }
 }
 
@@ -2677,7 +2413,7 @@ fn select_popup_option(
     window_id: u32,
     value: &str,
     element_title: &str,
-) -> anyhow::Result<PopupChoice> {
+) -> anyhow::Result<SetValueOutcome> {
     if let Some(detail) = select_chromium_popup_by_typeahead(
         element,
         element_index,
@@ -2686,12 +2422,12 @@ fn select_popup_option(
         value,
         element_title,
     ) {
-        return Ok(PopupChoice::sent(detail));
+        return Ok(SetValueOutcome::sent(detail));
     }
     let mut options = popup_options(element);
     let mut opened_menu = false;
     let mut menu_watch = None;
-    let mut press_thread = None;
+    let mut opening = None;
 
     if matching_option(&option_pairs(&options), value).is_none() {
         // Safari/WebKit: no AX children while the popup is closed. Set the
@@ -2700,7 +2436,7 @@ fn select_popup_option(
             let app_name = crate::apps::get_app_name_for_pid(pid).unwrap_or_default();
             if app_name == "Safari" {
                 return set_select_via_js(element_index, element_title, value)
-                    .map(PopupChoice::sent);
+                    .map(SetValueOutcome::sent);
             }
         }
         // AppKit NSPopUpButton and Chromium <select> publish their items only
@@ -2715,13 +2451,15 @@ fn select_popup_option(
         // the items as soon as they appear: the menu, and with it the key
         // focus it holds, stays open for the shortest time.
         let already_open = popup_menu_is_open(element);
+        let mut pre_popup_windows = crate::windows::OnScreenWindows::default();
         // Opening the menu of a background app raises the popup's window over
         // the user's window until the guard puts it back, a frame or two
         // later. Choose the item by typing its title into the closed popup
         // instead; when AppKit does not take it, leave the popup as it is
         // and say why.
-        if !already_open && crate::key_focus_guard::menu_open_would_raise(pid, window_id) {
-            release_options(&options);
+        if !already_open && menu_would_raise(pid, window_id, Some(&mut pre_popup_windows)) {
+            drop(pre_popup_windows);
+            let mut type_select = None;
             if !super::type_text::is_chromium_embedder(pid) {
                 match select_appkit_popup_by_type_select(
                     element,
@@ -2733,12 +2471,7 @@ fn select_popup_option(
                     Ok(choice) => return Ok(choice),
                     Err(miss) => {
                         tracing::debug!(pid, value, ?miss, "type-select did not choose the item");
-                        return Err(anyhow::Error::new(PopupMenuWouldRaise {
-                            element_index,
-                            title: super::menu_raise::label(element),
-                            current: popup_shown_value(element),
-                            type_select: Some(miss.code()),
-                        }));
+                        type_select = Some(miss.code());
                     }
                 }
             }
@@ -2746,7 +2479,7 @@ fn select_popup_option(
                 element_index,
                 title: super::menu_raise::label(element),
                 current: popup_shown_value(element),
-                type_select: None,
+                type_select,
             }));
         }
         let closed_titles = if already_open {
@@ -2754,7 +2487,6 @@ fn select_popup_option(
         } else {
             option_pairs(&options)
         };
-        release_options(&options);
         opened_menu = !already_open;
         // A menu left open by an earlier click is already showing its items;
         // pressing again would close it.
@@ -2762,27 +2494,21 @@ fn select_popup_option(
             // Unreadable now counts every later menu window as this call's, so
             // dismissal is never claimed while a menu window stays on screen.
             menu_watch = Some(MenuWindowWatch::OpenedSince(
-                crate::windows::menu_window_ids(pid).unwrap_or_default(),
+                on_screen_menu_window_ids(pre_popup_windows.get_or_capture(), pid)
+                    .unwrap_or_default(),
             ));
-            let popup_address = element as usize;
-            press_thread = Some(std::thread::spawn(move || unsafe {
-                let popup = popup_address as AXUIElementRef;
-                crate::ax::bindings::AXUIElementSetMessagingTimeout(
-                    popup,
-                    POPUP_PRESS_TIMEOUT_SECONDS,
-                );
-                let _ = perform_action(popup, "AXPress");
-                crate::ax::bindings::AXUIElementSetMessagingTimeout(popup, 0.0);
-            }));
+            drop(pre_popup_windows);
+            opening = Some(OpeningPress::start(element));
+        } else {
+            drop(pre_popup_windows);
         }
-        let deadline = std::time::Instant::now() + POPUP_OPEN_TIMEOUT;
         let mut last_seen: Vec<(String, String)> = Vec::new();
         let mut stable_polls = 0;
-        loop {
+        poll_until(POPUP_OPEN_TIMEOUT, POPUP_POLL_INTERVAL, || {
             options = popup_options(element);
             let seen = option_pairs(&options);
             if matching_option(&seen, value).is_some() {
-                break;
+                return Some(());
             }
             // The menu is open once the list differs from the closed one; it
             // is complete once the list stops changing.
@@ -2792,23 +2518,13 @@ fn select_popup_option(
                 } else {
                     0
                 };
-                if stable_polls >= POPUP_STABLE_POLLS {
-                    break;
-                }
             }
             last_seen = seen;
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            release_options(&options);
-            std::thread::sleep(POPUP_POLL_INTERVAL);
-        }
+            (stable_polls >= POPUP_STABLE_POLLS).then_some(())
+        });
         if options.is_empty() {
             if opened_menu {
                 dismiss_popup_menu(element, pid);
-            }
-            if let Some(press) = press_thread.take() {
-                let _ = press.join();
             }
             anyhow::bail!(
                 "AXPopUpButton [{element_index}] \"{element_title}\" exposed no options even \
@@ -2818,64 +2534,43 @@ fn select_popup_option(
         }
     }
 
-    let result = match matching_option(&option_pairs(&options), value) {
-        Some(i) => {
-            let option = &options[i];
-            if menu_watch.is_none() && popup_menu_is_open(element) {
-                menu_watch =
-                    MenuWindowWatch::for_already_open(crate::windows::menu_window_ids(pid));
-            }
-            let err = unsafe { perform_action(option.element, "AXPress") };
-            if err == kAXErrorSuccess {
-                let label = if option.title.is_empty() {
-                    &option.value
-                } else {
-                    &option.title
-                };
-                let pressed_at = std::time::Instant::now();
-                // Wait for the opening AXPress (and its timeout reset) before
-                // probing the popup for dismissal.
-                if let Some(press) = press_thread.take() {
-                    let _ = press.join();
-                }
-                let close_state = wait_for_popup_menu_closed(
-                    element,
-                    pid,
-                    menu_watch.as_ref(),
-                    pressed_at + POPUP_SELECT_CLOSE_TIMEOUT,
-                );
-                Ok(PopupChoice::sent(format!(
-                    "✅ Selected '{label}' in AXPopUpButton [{element_index}] \
-                     \"{element_title}\" via AX menu item AXPress{}.",
-                    popup_selection_suffix(opened_menu, close_state)
-                )))
-            } else {
-                if opened_menu {
-                    dismiss_popup_menu(element, pid);
-                }
-                Err(anyhow::anyhow!(
-                    "AXPress on menu item failed with error {err}"
-                ))
-            }
+    let Some(index) = matching_option(&option_pairs(&options), value) else {
+        if opened_menu {
+            dismiss_popup_menu(element, pid);
         }
-        None => {
-            if opened_menu {
-                dismiss_popup_menu(element, pid);
-            }
-            Err(anyhow::anyhow!(
-                "No option matching '{value}' in AXPopUpButton [{element_index}] \
-                 \"{element_title}\". Available: [{}]",
-                describe_available(&options)
-            ))
-        }
+        anyhow::bail!(
+            "No option matching '{value}' in AXPopUpButton [{element_index}] \
+             \"{element_title}\". Available: [{}]",
+            describe_available(&options)
+        )
     };
-    // The opening AXPress returns once the menu is closed or its timeout
-    // fires; wait for it so no AX call outlives this tool call.
-    if let Some(press) = press_thread {
-        let _ = press.join();
+    let option = &options[index];
+    if menu_watch.is_none() && popup_menu_is_open(element) {
+        menu_watch = MenuWindowWatch::for_already_open(crate::windows::menu_window_ids(pid));
     }
-    release_options(&options);
-    result
+    let err = unsafe { perform_action(*option.element, "AXPress") };
+    if err != kAXErrorSuccess {
+        if opened_menu {
+            dismiss_popup_menu(element, pid);
+        }
+        anyhow::bail!("AXPress on menu item failed with error {err}");
+    }
+    let pressed_at = std::time::Instant::now();
+    // Wait for the opening AXPress (and its timeout reset) before probing the
+    // popup for dismissal.
+    drop(opening);
+    let close_state = wait_for_popup_menu_closed(
+        element,
+        pid,
+        menu_watch.as_ref(),
+        pressed_at + POPUP_SELECT_CLOSE_TIMEOUT,
+    );
+    Ok(SetValueOutcome::sent(format!(
+        "✅ Selected '{}' in AXPopUpButton [{element_index}] \"{element_title}\" via AX menu item \
+         AXPress{}.",
+        option.label(),
+        popup_selection_suffix(opened_menu, close_state)
+    )))
 }
 
 #[cfg(test)]
@@ -3304,19 +2999,13 @@ fn set_select_via_js(
     .map_err(|e| anyhow::anyhow!("osascript launch failed: {e}"))?;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    anyhow::bail!("osascript timed out after 10 seconds");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => anyhow::bail!("osascript wait error: {e}"),
-        }
-    }
+    cua_driver_core::process::wait_or_kill(
+        &mut child,
+        deadline,
+        std::time::Duration::from_millis(50),
+    )
+    .map_err(|e| anyhow::anyhow!("osascript wait error: {e}"))?
+    .ok_or_else(|| anyhow::anyhow!("osascript timed out after 10 seconds"))?;
     let out = child
         .wait_with_output()
         .map_err(|e| anyhow::anyhow!("osascript output error: {e}"))?;
@@ -3639,161 +3328,6 @@ mod tests {
         assert!(unknown.contains("could not confirm"), "{unknown}");
     }
 
-    #[test]
-    fn popup_close_wait_returns_immediately_when_closed_or_unknown() {
-        use super::{wait_until_popup_closed, PopupCloseState};
-        use cua_driver_core::desktop_state::DesktopState;
-        use std::time::{Duration, Instant};
-
-        let state = DesktopState::default();
-        let expired = Instant::now() - Duration::from_millis(1);
-        for expected in [PopupCloseState::Closed, PopupCloseState::Unknown] {
-            let mut probes = 0;
-            let got = wait_until_popup_closed(&state, expired, Duration::from_secs(5), || {
-                probes += 1;
-                expected
-            });
-            assert_eq!(got, expected);
-            assert_eq!(probes, 1);
-        }
-    }
-
-    #[test]
-    fn popup_close_wait_wakes_immediately_on_menu_closed_event() {
-        use super::{wait_until_popup_closed, PopupCloseState};
-        use cua_driver_core::desktop_state::{DesktopState, Event, Window};
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        use std::time::{Duration, Instant};
-
-        let state = Arc::new(DesktopState::default());
-        let closed = Arc::new(AtomicBool::new(false));
-        let notifier_state = Arc::clone(&state);
-        let notifier_closed = Arc::clone(&closed);
-        let notifier = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            notifier_closed.store(true, Ordering::Release);
-            notifier_state.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
-        });
-
-        let started = Instant::now();
-        let poll = Duration::from_secs(5);
-        let got = wait_until_popup_closed(&state, started + poll, poll, || {
-            if closed.load(Ordering::Acquire) {
-                PopupCloseState::Closed
-            } else {
-                PopupCloseState::Open
-            }
-        });
-        notifier.join().unwrap();
-        assert_eq!(got, PopupCloseState::Closed);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "waited {:?} instead of waking on AXMenuClosed",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn popup_close_wait_catches_menu_closed_event_racing_a_probe() {
-        use super::{wait_until_popup_closed, PopupCloseState};
-        use cua_driver_core::desktop_state::{DesktopState, Event, Window};
-        use std::time::{Duration, Instant};
-
-        let state = DesktopState::default();
-        let started = Instant::now();
-        let poll = Duration::from_secs(5);
-        let mut probes = 0;
-        let got = wait_until_popup_closed(&state, started + poll, poll, || {
-            probes += 1;
-            if probes == 1 {
-                state.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
-                PopupCloseState::Open
-            } else {
-                PopupCloseState::Closed
-            }
-        });
-        assert_eq!(got, PopupCloseState::Closed);
-        assert_eq!(probes, 2);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "lost racing AXMenuClosed wakeup and waited {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn popup_close_wait_ignores_paint_and_cursor_events_and_falls_back_to_polling() {
-        use super::{wait_until_popup_closed, PopupCloseState};
-        use cua_driver_core::desktop_state::{DesktopState, Event};
-        use std::time::{Duration, Instant};
-
-        let state = DesktopState::default();
-        let started = Instant::now();
-        let poll = Duration::from_millis(20);
-        let mut probes = 0;
-        let got = wait_until_popup_closed(&state, started + Duration::from_secs(2), poll, || {
-            probes += 1;
-            if probes == 1 {
-                state.publish(Event::Paint(7));
-                state.publish(Event::Cursor);
-            }
-            if probes >= 3 {
-                PopupCloseState::Closed
-            } else {
-                PopupCloseState::Open
-            }
-        });
-        assert_eq!(got, PopupCloseState::Closed);
-        assert_eq!(probes, 3);
-        assert!(
-            started.elapsed() >= poll * 2,
-            "non-structural event woke popup close wait early: {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn popup_close_wait_returns_open_at_deadline_and_leaves_room_after_open_press_timeout() {
-        use super::{
-            wait_until_popup_closed, PopupCloseState, POPUP_PRESS_TIMEOUT_SECONDS,
-            POPUP_SELECT_CLOSE_TIMEOUT,
-        };
-        use cua_driver_core::desktop_state::DesktopState;
-        use std::time::{Duration, Instant};
-
-        assert!(POPUP_SELECT_CLOSE_TIMEOUT > Duration::from_secs_f32(POPUP_PRESS_TIMEOUT_SECONDS));
-
-        let state = DesktopState::default();
-        let mut probes = 0;
-        let got = wait_until_popup_closed(
-            &state,
-            Instant::now() + Duration::from_millis(25),
-            Duration::from_millis(10),
-            || {
-                probes += 1;
-                PopupCloseState::Open
-            },
-        );
-        assert_eq!(got, PopupCloseState::Open);
-        assert!(probes >= 2, "expected re-probe before timing out: {probes}");
-
-        let mut expired_probes = 0;
-        let got = wait_until_popup_closed(
-            &state,
-            Instant::now() - Duration::from_millis(1),
-            Duration::from_secs(5),
-            || {
-                expired_probes += 1;
-                PopupCloseState::Open
-            },
-        );
-        assert_eq!(got, PopupCloseState::Open);
-        assert_eq!(expired_probes, 1);
-    }
-
     use super::{
         apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
         classify_write, commit_written_value, file_name_needs_rename, honest_verdict,
@@ -3977,6 +3511,13 @@ mod tests {
     /// kitty applied the write but shows no text while unfocused: the blank
     /// read-back is unverifiable, not a write the app refused.
     #[test]
+    fn the_popup_close_wait_outlasts_the_open_press() {
+        use super::{POPUP_PRESS_TIMEOUT_SECONDS, POPUP_SELECT_CLOSE_TIMEOUT};
+        let press = std::time::Duration::from_secs_f32(POPUP_PRESS_TIMEOUT_SECONDS);
+        assert!(POPUP_SELECT_CLOSE_TIMEOUT > press);
+    }
+
+    #[test]
     fn a_blank_terminal_read_back_is_unverifiable_not_unapplied() {
         let (verified, changed) = classify_write(Some(""), Some(""), "ax-test", false);
         assert!(write_not_applied(verified, changed));
@@ -4065,15 +3606,10 @@ mod tests {
         committed: Option<ActionCommit>,
     ) -> SetValueOutcome {
         SetValueOutcome {
-            detail: detail.to_owned(),
             verified,
             changed: Some(true),
             committed,
-            path: "ax",
-            delivered: None,
-            not_applied: false,
-            document_edited: None,
-            popup_route: None,
+            ..SetValueOutcome::sent(detail.to_owned())
         }
     }
 
@@ -4401,7 +3937,7 @@ mod tests {
 
     #[test]
     fn a_raise_put_back_during_the_call_is_reported() {
-        use crate::key_focus_guard::Undone;
+        use cua_driver_core::desktop_state::Undone;
         let before = Undone {
             raises: 4,
             activations: 2,
@@ -4428,5 +3964,68 @@ mod tests {
         )
         .expect("activation reported");
         assert_eq!(report["app_activated"], true);
+    }
+
+    #[test]
+    fn on_screen_menu_window_ids_reuses_shared_popup_snapshot() {
+        use super::{on_screen_menu_window_ids, stacked, MENU_WINDOW_LAYER};
+        let make_desc = |window_id, pid, layer, is_on_screen| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 200.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        };
+        assert_eq!(on_screen_menu_window_ids(&[], 42), None);
+
+        let mut cache = crate::windows::OnScreenWindows::default();
+        let mut captures = 0usize;
+        let first = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![
+                make_desc(1, 42, 0, true),
+                make_desc(2, 42, MENU_WINDOW_LAYER, true),
+                make_desc(3, 42, MENU_WINDOW_LAYER, false),
+                make_desc(4, 99, MENU_WINDOW_LAYER, true),
+            ]
+        });
+        assert!(!stacked(first).covered(42, 1));
+        assert_eq!(
+            on_screen_menu_window_ids(
+                cache.get_or_capture_with(|| panic!("must reuse popup snapshot")),
+                42
+            ),
+            Some(vec![2])
+        );
+        assert_eq!(
+            on_screen_menu_window_ids(cache.as_deref().expect("cached"), 7),
+            Some(vec![])
+        );
+        assert_eq!(captures, 1);
+
+        // Clearing forces a fresh capture (e.g. after a mutating step).
+        cache.clear();
+        assert_eq!(
+            on_screen_menu_window_ids(
+                cache.get_or_capture_with(|| {
+                    captures += 1;
+                    vec![
+                        make_desc(1, 42, 0, true),
+                        make_desc(5, 42, MENU_WINDOW_LAYER, true),
+                    ]
+                }),
+                42
+            ),
+            Some(vec![5])
+        );
+        assert_eq!(captures, 2);
     }
 }

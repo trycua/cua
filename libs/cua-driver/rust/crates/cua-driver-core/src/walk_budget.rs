@@ -9,6 +9,8 @@
 //! the tool returns the PARTIAL tree it has, and the response says so with the
 //! same structured fields and the same note on every platform.
 
+pub mod cold_start;
+
 use crate::element_query::Query;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -78,16 +80,53 @@ pub struct WalkBudget {
     timeout_ms: u64,
     /// False for [`WalkBudget::nodes_only`], whose clock never fires.
     time_bounded: bool,
-    max_elements: usize,
+    rows: RowBudget,
     visited: usize,
     /// Nodes held back by [`WalkBudget::reserve`] for siblings not yet walked.
     reserved: usize,
     pending: usize,
     stop: Option<WalkStop>,
-    /// Set by [`WalkBudget::count_matches`]: `max_elements` then bounds the
-    /// rows matching this query, counted by [`WalkBudget::observe_row`].
+}
+
+/// What spends one slot depends on the reader. AX and UIA admit native nodes,
+/// AT-SPI charges indexed controls, and a timed query on any of them charges
+/// only matching rows. Keep the native deadline independent of this counter.
+#[derive(Debug)]
+pub struct RowBudget {
+    limit: usize,
+    spent: usize,
     query: Option<Query>,
-    matched: usize,
+}
+
+impl RowBudget {
+    pub fn new(limit: usize, query: Option<&str>) -> Self {
+        Self {
+            limit,
+            spent: 0,
+            query: query.filter(|q| !q.trim().is_empty()).map(Query::parse),
+        }
+    }
+
+    pub fn counts_matches(&self) -> bool {
+        self.query.is_some()
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.spent >= self.limit
+    }
+
+    /// Charge a native visit or indexed control in the unfiltered walk.
+    pub fn charge(&mut self) {
+        if !self.counts_matches() {
+            self.spent += 1;
+        }
+    }
+
+    pub fn observe_row(&mut self, row: &str) {
+        if self.query.as_ref().is_some_and(|q| q.matches_row(row)) {
+            self.spent += 1;
+        }
+    }
 }
 
 impl WalkBudget {
@@ -99,13 +138,11 @@ impl WalkBudget {
             timeout: Duration::from_millis(timeout_ms),
             timeout_ms,
             time_bounded: true,
-            max_elements,
+            rows: RowBudget::new(max_elements, None),
             visited: 0,
             reserved: 0,
             pending: 0,
             stop: None,
-            query: None,
-            matched: 0,
         }
     }
 
@@ -138,7 +175,7 @@ impl WalkBudget {
             Some(WalkStop::Timeout | WalkStop::AppLookupTimeout | WalkStop::AppUnresponsive)
         ) {
             true
-        } else if started.elapsed() >= self.timeout {
+        } else if self.time_bounded && started.elapsed() >= self.timeout {
             self.stop = Some(WalkStop::Timeout);
             true
         } else if self.node_budget_spent() {
@@ -152,6 +189,7 @@ impl WalkBudget {
             return false;
         }
         self.visited += 1;
+        self.rows.charge();
         true
     }
 
@@ -161,13 +199,11 @@ impl WalkBudget {
     /// walking it, so a deep early sibling cannot use up the nodes the later
     /// siblings need to be listed at all.
     pub fn reserve(&mut self, count: usize) -> usize {
-        if self.query.is_some() {
+        if self.rows.counts_matches() {
             // Visits cost nothing under a query, so there is nothing to hold.
             return 0;
         }
-        let free = self
-            .max_elements
-            .saturating_sub(self.visited + self.reserved);
+        let free = self.rows.limit.saturating_sub(self.visited + self.reserved);
         let held = count.min(free);
         self.reserved += held;
         held
@@ -188,14 +224,14 @@ impl WalkBudget {
     /// nodes: with no clock, nothing else would bound the walk.
     pub fn count_matches(&mut self, query: &str) {
         if self.time_bounded && !query.trim().is_empty() {
-            self.query = Some(Query::parse(query));
+            self.rows = RowBudget::new(self.rows.limit, Some(query));
         }
     }
 
     /// Whether `max_elements` bounds matching rows (see
     /// [`WalkBudget::count_matches`]).
     pub fn counts_matches(&self) -> bool {
-        self.query.is_some()
+        self.rows.counts_matches()
     }
 
     /// Report one row the walk emitted, as the tree renders it. Under
@@ -203,21 +239,15 @@ impl WalkBudget {
     /// ([`Query::matches_row`]) spends one of `max_elements`, the rows
     /// [`WalkBudget::filter_query_rows`] caps; otherwise this does nothing.
     pub fn observe_row(&mut self, row: &str) {
-        if self
-            .query
-            .as_ref()
-            .is_some_and(|query| query.matches_row(row))
-        {
-            self.matched += 1;
-        }
+        self.rows.observe_row(row);
     }
 
     /// Forget the matches counted so far, for a walker that replaces the
     /// rows it has with another candidate tree (the Windows CoreWindow
     /// fallback). The clock and visit counts carry on.
     pub fn restart_matches(&mut self) {
-        if self.query.is_some() {
-            self.matched = 0;
+        if self.rows.counts_matches() {
+            self.rows.spent = 0;
             if self.stop == Some(WalkStop::NodeBudget) {
                 self.stop = None;
             }
@@ -231,8 +261,8 @@ impl WalkBudget {
     /// A walker counts a row it cannot yet render exactly as not matching,
     /// so this cap is what keeps such rows within `max_elements`.
     pub fn filter_query_rows(&mut self, rows: &[(usize, String)], query: &str) -> String {
-        let (tree, cut) = match self.query.as_ref() {
-            Some(parsed) => crate::element_query::filter_rows(rows, parsed, self.max_elements),
+        let (tree, cut) = match self.rows.query.as_ref() {
+            Some(parsed) => crate::element_query::filter_rows(rows, parsed, self.rows.limit),
             None => crate::element_query::filter_rows(rows, &Query::parse(query), usize::MAX),
         };
         if cut {
@@ -242,18 +272,16 @@ impl WalkBudget {
     }
 
     fn node_budget_spent(&self) -> bool {
-        if self.query.is_some() {
-            self.matched >= self.max_elements
-        } else {
-            self.visited + self.reserved >= self.max_elements
-        }
+        self.rows.spent + self.reserved >= self.rows.limit
     }
 
     /// Whether the wall-clock budget has run out (for phases that cannot be
     /// interrupted per node). Never true before the walk has started.
     pub fn expired(&self) -> bool {
-        self.started
-            .is_some_and(|started| started.elapsed() >= self.timeout)
+        self.time_bounded
+            && self
+                .started
+                .is_some_and(|started| started.elapsed() >= self.timeout)
     }
 
     /// Record that the walk ran out of time outside [`WalkBudget::admit`]
@@ -282,6 +310,10 @@ impl WalkBudget {
     /// Whether the walk ended because the application stopped answering.
     pub fn app_unresponsive(&self) -> bool {
         self.stop == Some(WalkStop::AppUnresponsive)
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.is_some()
     }
 
     pub fn outcome(&self) -> WalkOutcome {

@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 
 from cua_s1.nano import (  # noqa: E402
     NanoElement,
+    _pool_npu_grid,
     load_nano_checkpoint,
     make_nano_system,
     save_nano_checkpoint,
@@ -106,3 +107,11 @@ def test_nano_checkpoint_round_trip_preserves_logits(tmp_path):
 
     assert restored_config == NANO_CONFIG
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("side", [14, 32])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_npu_grid_pool_matches_adaptive_pool_on_strided_features(side, dtype):
+    x = torch.randn(2, side, side, 12, dtype=dtype).permute(0, 3, 1, 2)
+    expected = torch.nn.functional.adaptive_avg_pool2d(x.float(), (8, 8)).to(dtype)
+    torch.testing.assert_close(_pool_npu_grid(x, 8), expected)

@@ -939,7 +939,7 @@ mod tests {
         let sdk = crate::sdk_adapter::SdkAdapter::load(crate::build_driver_without_cursor())
             .await
             .expect("SDK adapter");
-        let expected = sdk.tools_list();
+        let expected = sdk.tools_list().await;
         let response = dispatch(
             br#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#,
             &sdk,

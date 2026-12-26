@@ -4,6 +4,7 @@
 use crate::snapshot_store::{register_runtime_store, SnapshotPayload, SnapshotStore};
 use std::sync::Arc;
 
+#[derive(Default)]
 pub(crate) struct Payload(pub Vec<usize>);
 
 impl SnapshotPayload for Payload {

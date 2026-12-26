@@ -23,7 +23,7 @@
 //!   including resting motion.
 //!
 //! Adapters keep only what their windowing system needs: geometry in
-//! [`RenderMap::platform`], arrival waiters, and render-loop scheduling.
+//! [`RenderMap::platform`] and render-loop scheduling.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -60,9 +60,9 @@ pub trait RenderEntry {
     fn core_mut(&mut self) -> &mut RenderStateCore;
     /// Apply one render command. Returns whether pixels may have changed.
     fn apply_command(&mut self, cmd: OverlayCommand) -> bool;
-    /// Advance by `dt` seconds. Returns true on the tick a planned path ends.
-    fn tick(&mut self, dt: f64) -> bool {
-        self.core_mut().tick_motion(dt)
+    /// Advance by `dt` seconds.
+    fn tick(&mut self, dt: f64) {
+        self.core_mut().tick_motion(dt);
     }
     /// Whether the render loop must run at frame cadence for this cursor.
     /// Overrides must include the shared core predicate.
@@ -97,7 +97,7 @@ pub enum MsgOutcome {
     /// The command was dropped because `key`'s session already ended.
     Dropped(CursorKey),
     /// `key` was removed and tombstoned. `existed` reports whether a cursor
-    /// was actually removed. Adapters release that key's arrival waiter.
+    /// was actually removed.
     Removed { key: CursorKey, existed: bool },
     /// `key`'s tombstone was cleared; the cursor is recreated lazily.
     Revived(CursorKey),
@@ -153,6 +153,18 @@ impl ScreenFrame {
             let y1 = (a.y + a.height).max(b.y + b.height);
             ScreenFrame::new(x0, y0, x1 - x0, y1 - y0)
         })
+    }
+
+    /// This frame rounded outward to whole units and clipped to `clip`, or
+    /// `None` when nothing is left.
+    pub fn round_out_within(self, clip: ScreenFrame) -> Option<ScreenFrame> {
+        let (clip_right, clip_bottom) = (clip.x + clip.width, clip.y + clip.height);
+        let left = self.x.floor().clamp(clip.x, clip_right);
+        let top = self.y.floor().clamp(clip.y, clip_bottom);
+        let right = (self.x + self.width).ceil().clamp(clip.x, clip_right);
+        let bottom = (self.y + self.height).ceil().clamp(clip.y, clip_bottom);
+        (right > left && bottom > top)
+            .then(|| ScreenFrame::new(left, top, right - left, bottom - top))
     }
 }
 
@@ -375,16 +387,12 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
         true
     }
 
-    /// Advance every cursor; returns the keys whose planned path just ended.
-    pub fn tick_all(&mut self, dt: f64) -> Vec<CursorKey> {
+    /// Advance every cursor.
+    pub fn tick_all(&mut self, dt: f64) {
         update_peer_presence(self.cursors.values_mut().map(S::core_mut));
-        let mut arrived = Vec::new();
-        for (key, cursor) in self.cursors.iter_mut() {
-            if cursor.tick(dt) {
-                arrived.push(key.clone());
-            }
+        for cursor in self.cursors.values_mut() {
+            cursor.tick(dt);
         }
-        arrived
     }
 
     /// Whether any cursor needs frame-cadence ticks.
@@ -405,6 +413,47 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
 mod tests {
     use super::*;
     use crate::ReducedMotion;
+
+    #[test]
+    fn a_frame_rounds_outward_and_clips() {
+        let clip = ScreenFrame::new(-400.0, 0.0, 400.0, 300.0);
+        assert_eq!(
+            ScreenFrame::new(-399.5, 10.2, 20.1, 5.1).round_out_within(clip),
+            Some(ScreenFrame::new(-400.0, 10.0, 21.0, 6.0))
+        );
+        assert_eq!(
+            ScreenFrame::new(-20.0, 280.0, 100.0, 100.0).round_out_within(clip),
+            Some(ScreenFrame::new(-20.0, 280.0, 20.0, 20.0))
+        );
+        assert_eq!(
+            ScreenFrame::new(0.0, 10.0, 50.0, 50.0).round_out_within(clip),
+            None
+        );
+    }
+
+    #[test]
+    fn paint_bounds_are_raw_and_skip_a_cursor_that_paints_nothing() {
+        let mut core = RenderStateCore::new(CursorConfig::default());
+        let frame = ScreenFrame::new(0.0, 0.0, 400.0, 300.0);
+        core.pos = (-100.0, 150.0);
+        assert!(core.paint_bounds(frame, 1.0, true).is_none(), "unplaced");
+        core.placed = true;
+        core.badge_mode_override = Some(crate::BadgeMode::Verbose);
+        core.session_label = Some("a session with a long name".into());
+        core.session_badge_secs = 0.0;
+        let art = core.paint_bounds(frame, 1.0, false).unwrap();
+        assert!(art.x + art.width < 0.0, "not clipped to the frame");
+        let badged = core.paint_bounds(frame, 1.0, true).unwrap();
+        assert!(
+            badged.x + badged.width > 0.0,
+            "the badge is clamped into the frame"
+        );
+        core.pinned_target_off_workspace = true;
+        assert!(core.paint_bounds(frame, 1.0, true).is_none());
+        core.pinned_target_off_workspace = false;
+        core.pos.0 = f64::NAN;
+        assert!(core.paint_bounds(frame, 1.0, true).is_none());
+    }
 
     #[test]
     fn cursors_know_when_another_agent_cursor_is_on_screen() {
@@ -894,18 +943,6 @@ mod tests {
         }
         assert_eq!(map.cursors[DEFAULT_CURSOR_KEY].idle_alpha, 0.0);
         assert!(!map.needs_frame_tick(), "a fully faded cursor must park");
-    }
-
-    #[test]
-    fn tick_all_reports_each_arrival_once() {
-        let mut map = map();
-        placed(&mut map, "sessA");
-        map.apply_msg(move_msg("sessA", 120.0, 120.0));
-        let mut arrivals = Vec::new();
-        for _ in 0..600 {
-            arrivals.extend(map.tick_all(1.0 / 60.0));
-        }
-        assert_eq!(arrivals, ["sessA"]);
     }
 
     #[test]

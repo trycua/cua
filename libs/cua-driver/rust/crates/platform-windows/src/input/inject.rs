@@ -32,7 +32,7 @@
 
 use anyhow::{bail, Result};
 use core::ffi::c_void;
-use cua_driver_core::desktop_state::{desktop, Dispatch};
+use cua_driver_core::desktop_state::{desktop, Dispatch, ForegroundHold};
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
@@ -62,66 +62,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PT_TOUCH, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL, WS_EX_NOACTIVATE,
 };
 
-#[derive(Default)]
-struct ForegroundLockState {
-    holders: usize,
-    locked: bool,
-}
-
-static FOREGROUND_LOCK_STATE: Mutex<ForegroundLockState> = Mutex::new(ForegroundLockState {
-    holders: 0,
-    locked: false,
-});
+/// How long the foreground window's thread gets to answer before a foreground
+/// swap skips attaching to it.
+const FOREGROUND_ANSWER_MS: u32 = 250;
 
 /// Prevent other processes from taking the foreground during a background
-/// launch. Windows automatically clears this lock on genuine user input; Drop
-/// still balances the documented unlock call and overlapping driver launches.
-pub struct ForegroundLockGuard {
-    held: bool,
-}
-
-impl ForegroundLockGuard {
-    pub fn acquire() -> Self {
-        let mut state = FOREGROUND_LOCK_STATE.lock().unwrap();
-        if state.holders == 0 {
-            state.locked = unsafe { LockSetForegroundWindow(LSFW_LOCK) }.is_ok();
-            if state.locked {
-                tracing::debug!(target: "launch_app.focus_lock", "locked foreground changes during background launch");
-            } else {
-                tracing::warn!(target: "launch_app.focus_lock", "could not lock foreground changes during background launch");
-            }
-        }
-        if state.locked {
-            state.holders += 1;
-        }
-        Self { held: state.locked }
-    }
-
-    pub fn acquired(&self) -> bool {
-        self.held
-    }
-}
-
-impl Drop for ForegroundLockGuard {
-    fn drop(&mut self) {
-        if !self.held {
-            return;
-        }
-        let mut state = FOREGROUND_LOCK_STATE.lock().unwrap();
-        state.holders = state.holders.saturating_sub(1);
-        if state.holders == 0 {
-            let _ = unsafe { LockSetForegroundWindow(LSFW_UNLOCK) };
-            state.locked = false;
-            tracing::debug!(target: "launch_app.focus_lock", "unlocked foreground changes after background launch");
-        }
-    }
+/// launch. Windows clears this lock itself on genuine user input.
+pub(crate) fn hold_foreground() -> Option<ForegroundHold> {
+    desktop().hold_foreground(|lock| {
+        let done = unsafe { LockSetForegroundWindow(if lock { LSFW_LOCK } else { LSFW_UNLOCK }) };
+        tracing::debug!(target: "launch_app.focus_lock", lock, ?done, "background launch");
+        done.is_ok()
+    })
 }
 
 /// Bring `target` to the foreground using the AttachThreadInput trick, which
 /// inherits the current foreground thread's FG-lock token so the swap is
 /// honored even on a foreground-locked session without UIAccess (mirrors the
-/// `bring_to_front` tool). Single attach, no retry loop — bounded. Returns
-/// whether `target` actually became foreground.
+/// `bring_to_front` tool). Single attach, no retry loop — bounded. A
+/// foreground window whose thread does not answer within
+/// `FOREGROUND_ANSWER_MS` is not attached to, since attaching to a hung thread
+/// waits until it pumps again. Returns whether `target` actually became
+/// foreground.
 pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
     let cur = GetForegroundWindow();
     if cur == target {
@@ -130,7 +92,7 @@ pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
     let my_tid = GetCurrentThreadId();
     let mut pid = 0u32;
     let cur_tid = GetWindowThreadProcessId(cur, Some(&mut pid));
-    let attached = cur_tid != 0 && cur_tid != my_tid;
+    let attached = cur_tid != 0 && cur_tid != my_tid && answers_within(cur, FOREGROUND_ANSWER_MS);
     if attached {
         let _ = AttachThreadInput(my_tid, cur_tid, true);
     }
@@ -466,40 +428,15 @@ fn pen_taps(
         let mut result: Result<()> = Ok(());
         let n = count.max(1);
         for i in 0..n {
-            if let Err(error) = Dispatch::current().admit() {
-                let target_ok = IsWindow(Some(target_h)).as_bool()
+            let live = || {
+                let alive = IsWindow(Some(target_h)).as_bool()
                     && target_visible_at_point(target_h, raw_sx, raw_sy);
-                let fg_id = GetForegroundWindow().0 as u64;
-                let snapshot = desktop().snapshot();
-                let snapshot_focus_id = snapshot.focus.map(|w| w.id);
-                let menu_open = snapshot.menu.is_some();
-                if !(i > 0
-                    && crate::focus::allow_target_self_activated_followup(
-                        &error,
-                        target_ok,
-                        fg_id,
-                        snapshot_focus_id,
-                        target_root.0 as u64,
-                        prev_fg.0 as u64,
-                        menu_open,
-                    ))
-                {
-                    if i > 0 {
-                        tracing::warn!(
-                            click_index = i,
-                            target_ok,
-                            fg_id,
-                            ?snapshot_focus_id,
-                            target_root = target_root.0 as u64,
-                            prev_fg = prev_fg.0 as u64,
-                            menu_open,
-                            %error,
-                            "pen_taps aborting follow-up tap"
-                        );
-                    }
-                    result = Err(error);
-                    break;
-                }
+                (alive, GetForegroundWindow().0 as u64)
+            };
+            let (target, prior) = (target_root.0 as u64, prev_fg.0 as u64);
+            if let Err(error) = Dispatch::current().admit_press(i, target, prior, live) {
+                result = Err(error);
+                break;
             }
             let r1 = InjectSyntheticPointerInput(dev, &[down]);
             sleep(Duration::from_millis(25));

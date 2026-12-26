@@ -344,25 +344,13 @@ pub(super) async fn web_ax_focus_point(
     pid: i32,
     window_id: u32,
     element: Option<crate::ax::snapshot::RetainedElement>,
-    element_index: Option<usize>,
 ) -> Option<(f64, f64)> {
-    let (Some(element), Some(index)) = (element, element_index) else {
-        return None;
-    };
-    let web_element = element.clone();
-    let is_web = tokio::task::spawn_blocking(move || {
-        super::type_text::target_in_web_area(
-            pid,
-            Some((web_element.as_ptr(), Some(index))),
-            Some(window_id),
-        )
-    })
-    .await
-    .unwrap_or(true);
-    if !is_web {
-        return None;
-    }
+    let element = element?;
     tokio::task::spawn_blocking(move || unsafe {
+        let target = Some(element.as_ptr());
+        if !super::type_text::target_in_web_area(pid, target, Some(window_id)) {
+            return None;
+        }
         let (screen_x, screen_y) = crate::ax::bindings::element_screen_center(
             element.as_ptr() as crate::ax::bindings::AXUIElementRef
         )?;
@@ -459,7 +447,7 @@ where
     let element_ptr = target.element_guard.as_ref().map(|guard| guard.as_ptr());
     let focus_xy = match target.point {
         Some((x, y)) => Some((x, y, false)),
-        None => web_ax_focus_point(pid, wid, target.element_guard.clone(), target.element_index)
+        None => web_ax_focus_point(pid, wid, target.element_guard.clone())
             .await
             .map(|(x, y)| (x, y, true)),
     };

@@ -38,7 +38,7 @@ Init == /\ call = "waiting" /\ worker = "resolving" /\ cancelled = FALSE
         /\ pressedAfterCancel = FALSE /\ overlapped = FALSE
 
 \* The dispatch future is dropped while it awaits the worker: CancelOnDrop
-\* sets the flag (:533-537); the call's DesktopCall drops, and the lane frees
+\* sets the flag; the call's DesktopCall drops, and the lane frees
 \* once no lease clone is left (tool.rs:218-226); the pid lease `_mutation`
 \* drops with the future (:776). The worker keeps the lane and the pid lease
 \* only when it holds clones of them.
@@ -48,8 +48,8 @@ CallerGoes ==
   /\ pidLease' = IF WorkerLease /\ worker # "done" THEN "worker" ELSE "free"
   /\ UNCHANGED <<worker, next, pressedAfterCancel, overlapped>>
 
-\* invoke_path_in_background (:662-710): resolve the menu path, then
-\* PressAdmission::admit reads the flag immediately before perform_action (:545-552).
+\* press_in_background: resolve the menu path, then
+\* PressAdmission::admit reads the flag immediately before perform_action.
 WorkerChecks ==
   /\ worker = "resolving"
   /\ worker' = IF Admission /\ cancelled THEN "done" ELSE "checked"

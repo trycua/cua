@@ -143,7 +143,7 @@ impl AxWindowId {
         }
     }
 
-    #[cfg(test)]
+    /// A sheet attached to the window `root`.
     pub(crate) fn sheet(own: u32, root: u32) -> Self {
         Self {
             own,

@@ -16,7 +16,7 @@
 //! in the open menu, so refusing it would leave the agent unable to use it.
 //! Pressing it opens the menu, and the raise lasts the same frame or two
 //! before the key-focus guard puts the user's window back. That is allowed
-//! only when it cannot interrupt the user: [`defer_menu_button_with_windows`] first waits,
+//! only when it cannot interrupt the user: [`defer_menu_button`] first waits,
 //! for a bounded time, until the user has stopped using the mouse and
 //! keyboard (`cua_driver_core::user_activity`), and returns the retryable
 //! `user_busy` result if they have not.
@@ -116,28 +116,24 @@ pub(super) fn refusal(
 /// idle for [`user_activity::IDLE_THRESHOLD`], for at most
 /// [`user_activity::WAIT_BOUND`]. `None`: go ahead (the menu raises nothing, or
 /// the user is idle). `Some`: the user stayed busy, so nothing is sent and the
-/// caller returns this `user_busy` result.
-fn defer_menu_button_with_windows(
+/// caller returns this `user_busy` result. `waited` is set, and `windows`
+/// cleared, when it blocked.
+fn defer_menu_button(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
-    mut windows: Option<&mut crate::windows::OnScreenWindows>,
-    waited: Option<&mut bool>,
+    windows: &mut crate::windows::OnScreenWindows,
+    waited: &mut bool,
 ) -> Option<ToolResult> {
-    if super::set_value::popup_menu_is_open(element)
-        || !menu_would_raise(pid, window_id, windows.as_deref_mut())
+    if super::popup::popup_menu_is_open(element)
+        || !menu_would_raise(pid, window_id, Some(&mut *windows))
     {
         return None;
     }
-    if let Some(flag) = waited {
-        *flag = true;
-    }
-    // Waiting for user idle can span seconds; drop any cached pre-action
-    // snapshot so downstream checks observe fresh window state afterwards.
-    if let Some(cache) = windows {
-        cache.clear();
-    }
+    // Waiting for user idle can span seconds.
+    *waited = true;
+    windows.clear();
     let policy = user_activity::Policy::DEFAULT;
     match user_activity::wait_until_idle(&policy, crate::hid_activity::user_activity) {
         user_activity::Outcome::Idle { .. } => None,
@@ -164,84 +160,30 @@ pub(super) fn describe(element_index: Option<usize>, role: &str, label: &str) ->
 /// Refusal for a background right-click, show-menu, or press on `element`
 /// that would open a menu raising `window_id` over another app's window: the
 /// menu of a popup button, or the context menu of an element that advertises
-/// `AXShowMenu`. `context` is true for a right-click or show-menu.
-/// Like [`background_menu_refusal_for_role_with_windows`], setting `*waited` to
-/// `true` if a menu-button check blocked waiting for user idle.
-pub(super) fn background_menu_refusal_with_windows_tracked(
-    pid: i32,
-    window_id: u32,
+/// `AXShowMenu`. `context` is true for a right-click or show-menu. A menu button
+/// is deferred instead (see [`defer_menu_button`] for `windows` and `waited`).
+pub(super) fn background_menu_refusal(
+    (pid, window_id): (i32, u32),
     element_index: Option<usize>,
     element: AXUIElementRef,
+    role: &str,
     context: bool,
-    windows: Option<&mut crate::windows::OnScreenWindows>,
+    windows: &mut crate::windows::OnScreenWindows,
     waited: &mut bool,
 ) -> Option<ToolResult> {
-    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
-    background_menu_refusal_inner(
-        pid,
-        window_id,
-        element_index,
-        element,
-        &role,
-        context,
-        windows,
-        Some(waited),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn background_menu_refusal_for_role_with_windows(
-    pid: i32,
-    window_id: u32,
-    element_index: Option<usize>,
-    element: AXUIElementRef,
-    role: &str,
-    context: bool,
-    windows: Option<&mut crate::windows::OnScreenWindows>,
-    waited: Option<&mut bool>,
-) -> Option<ToolResult> {
-    background_menu_refusal_inner(
-        pid,
-        window_id,
-        element_index,
-        element,
-        role,
-        context,
-        windows,
-        waited,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn background_menu_refusal_inner(
-    pid: i32,
-    window_id: u32,
-    element_index: Option<usize>,
-    element: AXUIElementRef,
-    role: &str,
-    context: bool,
-    mut windows: Option<&mut crate::windows::OnScreenWindows>,
-    waited: Option<&mut bool>,
-) -> Option<ToolResult> {
     if role == "AXMenuButton" {
-        return defer_menu_button_with_windows(
+        return defer_menu_button(pid, window_id, element_index, element, windows, waited);
+    }
+    if role == "AXPopUpButton" {
+        let refusal = super::popup::background_popup_open_refusal(
             pid,
             window_id,
             element_index,
             element,
             windows,
-            waited,
         );
-    }
-    if role == "AXPopUpButton" {
-        if let Some(refusal) = super::set_value::background_popup_open_refusal_with_windows(
-            pid,
-            window_id,
-            element_index,
-            element,
-            windows.as_deref_mut(),
-        ) {
-            return Some(refusal);
+        if refusal.is_some() {
+            return refusal;
         }
     }
     // A web page's elements all advertise AXShowMenu, and a right-click there
@@ -251,7 +193,7 @@ fn background_menu_refusal_inner(
         || matches!(
             super::type_text::classify_target_web_area(
                 pid,
-                Some((element as usize, None)),
+                Some(element as usize),
                 Some(window_id),
             ),
             super::type_text::WebAreaClassification::WebContent
@@ -259,7 +201,7 @@ fn background_menu_refusal_inner(
         || !unsafe { copy_action_names(element) }
             .iter()
             .any(|action| action == "AXShowMenu")
-        || !menu_would_raise(pid, window_id, windows)
+        || !menu_would_raise(pid, window_id, Some(windows))
     {
         return None;
     }

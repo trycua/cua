@@ -160,3 +160,101 @@ def test_lume_exact_pin_rejects_cross_component_and_malformed_tags(
     result = run_lume_resolver(tmp_path, value)
     assert result.returncode != 0
     assert "exact x.y.z stable version or canonical nightly tag" in result.stderr
+
+
+def run_lume_daemon_loader(
+    tmp_path: Path,
+    refuse: bool,
+    loaded: bool = False,
+    bootout_removes: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Run the installer's LaunchAgent loader. `launchctl` is stubbed: it
+    records each call in `launchctl.log`, and `print` finds the service once a
+    `bootstrap` loaded it. With `refuse`, `bootstrap` fails as launchd does
+    for a caller outside the GUI session (over SSH). `loaded` starts with an
+    older copy of the service loaded; set `bootout_removes=False` to keep that
+    older copy registered after `bootout`."""
+    if loaded:
+        (tmp_path / "loaded").touch()
+    bootout_action = f'rm -f "{tmp_path}/loaded"' if bootout_removes else ":"
+    script = tmp_path / "lume-daemon-loader.sh"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            set -e
+            RED=""
+            NORMAL=""
+            SERVICE_NAME="com.trycua.lume_daemon"
+            PLIST_PATH="{tmp_path}/com.trycua.lume_daemon.plist"
+            id() {{ echo 501; }}
+            sleep() {{ :; }}
+            launchctl() {{
+              echo "$*" >> "{tmp_path}/launchctl.log"
+              case "$1" in
+                bootstrap)
+                  if [ "{str(refuse).lower()}" = true ]; then
+                    echo "Bootstrap failed: 5: Input/output error" >&2
+                    return 5
+                  fi
+                  touch "{tmp_path}/loaded" ;;
+                bootout) {bootout_action} ;;
+                print) [ -f "{tmp_path}/loaded" ] || return 113 ;;
+              esac
+            }}
+            {shell_function(LUME_INSTALLER.read_text(), "load_lume_daemon")}
+            load_lume_daemon
+            echo "the installer goes on"
+            """
+        )
+    )
+    return subprocess.run(["bash", str(script)], capture_output=True, text=True)
+
+
+def test_lume_daemon_is_bootstrapped_into_the_gui_session_and_checked(tmp_path: Path):
+    result = run_lume_daemon_loader(tmp_path, refuse=False, loaded=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the installer goes on" in result.stdout
+    target = "gui/501/com.trycua.lume_daemon"
+    assert (tmp_path / "launchctl.log").read_text().splitlines() == [
+        f"bootout {target}",
+        f"print {target}",
+        f"enable {target}",
+        f"bootstrap gui/501 {tmp_path}/com.trycua.lume_daemon.plist",
+        f"print {target}",
+    ]
+    installer = LUME_INSTALLER.read_text()
+    main = shell_function(installer, "main")
+    assert "\n    load_lume_daemon\n" in main
+    assert "launchctl load" not in main
+    assert "launchctl unload" not in main
+    updater_cleanup = shell_function(installer, "cleanup_deprecated_auto_updater")
+    assert 'launchctl bootout "gui/$(id -u)/$UPDATER_SERVICE_NAME"' in updater_cleanup
+    assert "launchctl unload" not in updater_cleanup
+
+
+def test_lume_daemon_launchd_refuses_fails_the_install(tmp_path: Path):
+    result = run_lume_daemon_loader(tmp_path, refuse=True)
+    assert result.returncode == 1
+    assert "the installer goes on" not in result.stdout
+    assert "Error: launchd did not load the Lume daemon LaunchAgent into gui/501." in result.stdout
+    assert "launchctl: Bootstrap failed: 5: Input/output error" in result.stdout
+    assert f'launchctl bootstrap gui/501 "{tmp_path}/com.trycua.lume_daemon.plist"' in result.stdout
+
+
+def test_lume_daemon_stale_bootout_does_not_mask_bootstrap_failure(tmp_path: Path):
+    result = run_lume_daemon_loader(
+        tmp_path, refuse=True, loaded=True, bootout_removes=False
+    )
+    assert result.returncode == 1
+    assert "the installer goes on" not in result.stdout
+    assert "Error: launchd did not load the Lume daemon LaunchAgent into gui/501." in result.stdout
+    assert "launchctl: Bootstrap failed: 5: Input/output error" in result.stdout
+    assert f'launchctl bootstrap gui/501 "{tmp_path}/com.trycua.lume_daemon.plist"' in result.stdout
+    target = "gui/501/com.trycua.lume_daemon"
+    assert (tmp_path / "launchctl.log").read_text().splitlines() == [
+        f"bootout {target}",
+        *([f"print {target}"] * 10),
+        f"enable {target}",
+        f"bootstrap gui/501 {tmp_path}/com.trycua.lume_daemon.plist",
+    ]
+    assert (tmp_path / "loaded").exists()

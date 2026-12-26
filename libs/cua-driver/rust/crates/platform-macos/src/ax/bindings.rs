@@ -368,7 +368,13 @@ pub(crate) fn lossy_string(string: &CFStr) -> String {
     unsafe {
         CFStringGetCharacters(raw, CFRange::init(0, length as CFIndex), utf16.as_mut_ptr());
     }
-    String::from_utf16_lossy(utf16)
+    // `from_utf16_lossy`, without its regrowth past eight bytes.
+    let mut text = String::with_capacity(length);
+    text.extend(
+        char::decode_utf16(utf16.iter().copied())
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    );
+    text
 }
 
 /// A CFString, empty included; anything else (a number, kCFNull, the AXError

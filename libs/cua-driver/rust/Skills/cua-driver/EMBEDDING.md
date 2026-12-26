@@ -330,9 +330,9 @@ for it:
   click, or 40 ms after a right or middle click.
 
 Gaps that the host set are waited inside a right or middle click and shorten its
-distance. When a gesture hands the focus back to the user's app and the target had
-confirmed its activation, the actions above also start no sooner than 50 ms
-after that.
+distance. When the target had confirmed its activation, the actions above also
+start no sooner than 50 ms after the driver begins to hand the focus back to the
+user's app.
 
 A left click or a drag without the fixed waits starts no sooner than 165 ms
 after the last key or wheel event, and a right or middle click without them no

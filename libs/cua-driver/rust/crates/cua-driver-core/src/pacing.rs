@@ -130,24 +130,61 @@ pub fn wait_until_stable(
     }
 }
 
+fn poll_until_with<T>(
+    timeout: Duration,
+    poll: Duration,
+    now: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    loop {
+        if let Some(answer) = check() {
+            return Some(answer);
+        }
+        let left = timeout.saturating_sub(now());
+        if left.is_zero() {
+            return None;
+        }
+        sleep(poll.min(left));
+    }
+}
+
 /// Ask `check` every `poll`, blocking, until it answers or `timeout` runs out.
 /// It is asked at least once, and once more when the time is up.
 pub fn poll_until<T>(
     timeout: Duration,
     poll: Duration,
-    mut check: impl FnMut() -> Option<T>,
+    check: impl FnMut() -> Option<T>,
 ) -> Option<T> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(answer) = check() {
-            return Some(answer);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+    let start = Instant::now();
+    poll_until_with(
+        timeout,
+        poll,
+        move || start.elapsed(),
+        std::thread::sleep,
+        check,
+    )
+}
+
+fn poll_until_held_with(
+    timeout: Duration,
+    poll: Duration,
+    stable: Duration,
+    now: impl Fn() -> Duration,
+    sleep: impl FnMut(Duration),
+    mut ready: impl FnMut() -> bool,
+) -> bool {
+    let mut since = None;
+    poll_until_with(timeout, poll, &now, sleep, || {
+        let t = now();
+        if !ready() {
+            since = None;
             return None;
         }
-        std::thread::sleep(poll.min(left));
-    }
+        let start = *since.get_or_insert(t);
+        (t.saturating_sub(start) >= stable).then_some(())
+    })
+    .is_some()
 }
 
 /// Wait until `ready()` has answered yes for `stable`, asking every `poll`,
@@ -156,18 +193,17 @@ pub fn poll_until_held(
     timeout: Duration,
     poll: Duration,
     stable: Duration,
-    mut ready: impl FnMut() -> bool,
+    ready: impl FnMut() -> bool,
 ) -> bool {
-    let mut since = None;
-    poll_until(timeout, poll, || {
-        let now = Instant::now();
-        if !ready() {
-            since = None;
-            return None;
-        }
-        (now.duration_since(*since.get_or_insert(now)) >= stable).then_some(())
-    })
-    .is_some()
+    let start = Instant::now();
+    poll_until_held_with(
+        timeout,
+        poll,
+        stable,
+        move || start.elapsed(),
+        std::thread::sleep,
+        ready,
+    )
 }
 
 /// Ask `check` after every `poll`, without blocking the runtime, until it
@@ -177,13 +213,13 @@ pub async fn poll_after<F: std::future::Future<Output = bool>>(
     poll: Duration,
     mut check: impl FnMut() -> F,
 ) -> bool {
-    let deadline = Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         tokio::time::sleep(poll).await;
         if check().await {
             return true;
         }
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return false;
         }
     }
@@ -363,47 +399,138 @@ mod tests {
     /// never sleeps past it, so a long poll interval cannot stretch the bound.
     #[test]
     fn poll_until_ends_at_the_first_answer_or_the_timeout() {
-        let ms = Duration::from_millis;
+        let now = Cell::new(Duration::ZERO);
+        let mut sleeps = Vec::new();
         let mut reads = 0;
-        let answer = poll_until(ms(5000), ms(1), || {
-            reads += 1;
-            (reads >= 3).then_some(reads)
-        });
+        let answer = poll_until_with(
+            ms(5000),
+            ms(1),
+            || now.get(),
+            |d| {
+                sleeps.push(d);
+                now.set(now.get() + d);
+            },
+            || {
+                reads += 1;
+                (reads >= 3).then_some(reads)
+            },
+        );
         assert_eq!(answer, Some(3));
+        assert_eq!(sleeps, vec![ms(1), ms(1)]);
+        assert_eq!(now.get(), ms(2));
 
-        let started = Instant::now();
-        assert_eq!(poll_until(ms(30), ms(5000), || None::<()>), None);
-        assert!((ms(30)..ms(1000)).contains(&started.elapsed()));
+        let now = Cell::new(Duration::ZERO);
+        let mut sleeps = Vec::new();
+        let mut reads = 0;
+        let timed_out = poll_until_with(
+            ms(30),
+            ms(5000),
+            || now.get(),
+            |d| {
+                sleeps.push(d);
+                now.set(now.get() + d);
+            },
+            || {
+                reads += 1;
+                None::<()>
+            },
+        );
+        assert_eq!(timed_out, None);
+        assert_eq!(reads, 2);
+        assert_eq!(sleeps, vec![ms(30)]);
+        assert_eq!(now.get(), ms(30));
     }
 
     #[test]
     fn a_held_wait_starts_over_when_the_condition_lapses() {
-        let ms = Duration::from_millis;
-        let started = Instant::now();
+        let now = Cell::new(Duration::ZERO);
         let mut reads = 0;
-        let held = poll_until_held(ms(5000), ms(1), ms(20), || {
-            reads += 1;
-            reads != 4
-        });
-        assert!(held && reads > 5);
-        assert!(started.elapsed() >= ms(20));
-        assert!(!poll_until_held(ms(10), ms(1), ms(5000), || true));
-        assert!(!poll_until_held(ms(10), ms(1), ms(0), || false));
+        let held = poll_until_held_with(
+            ms(5000),
+            ms(1),
+            ms(20),
+            || now.get(),
+            |d| now.set(now.get() + d),
+            || {
+                reads += 1;
+                reads != 4
+            },
+        );
+        // Reads 1..=3 hold at 0..=2 ms, read 4 lapses at 3 ms, and read 5 restarts
+        // the 20 ms hold at 4 ms, finishing on read 25 at 24 ms.
+        assert!(held);
+        assert_eq!(reads, 25);
+        assert_eq!(now.get(), ms(24));
+
+        let now = Cell::new(Duration::ZERO);
+        assert!(!poll_until_held_with(
+            ms(10),
+            ms(1),
+            ms(5000),
+            || now.get(),
+            |d| now.set(now.get() + d),
+            || true,
+        ));
+        assert_eq!(now.get(), ms(10));
+
+        let now = Cell::new(Duration::ZERO);
+        assert!(!poll_until_held_with(
+            ms(10),
+            ms(1),
+            ms(0),
+            || now.get(),
+            |d| now.set(now.get() + d),
+            || false,
+        ));
+        assert_eq!(now.get(), ms(10));
+
+        // A coarse 25 ms oversleep on the first sleep still completes deterministically
+        // once read 2 observes 25 ms elapsed since read 1.
+        let now = Cell::new(Duration::ZERO);
+        let mut reads = 0;
+        let mut sleeps = 0;
+        let held = poll_until_held_with(
+            ms(5000),
+            ms(1),
+            ms(20),
+            || now.get(),
+            |d| {
+                sleeps += 1;
+                let step = if sleeps == 1 { d.max(ms(25)) } else { d };
+                now.set(now.get() + step);
+            },
+            || {
+                reads += 1;
+                reads != 4
+            },
+        );
+        assert!(held);
+        assert_eq!(reads, 2);
+        assert_eq!(now.get(), ms(25));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_wait_after_a_request_never_reads_at_once() {
-        let ms = Duration::from_millis;
-        let started = Instant::now();
-        assert!(poll_after(ms(0), ms(10), || async { true }).await);
+        let started = tokio::time::Instant::now();
+        let reads = Cell::new(0);
+        assert!(
+            poll_after(ms(0), ms(10), || {
+                assert!(started.elapsed() >= ms(10));
+                reads.set(reads.get() + 1);
+                std::future::ready(true)
+            })
+            .await
+        );
+        assert_eq!(reads.get(), 1);
         assert!(started.elapsed() >= ms(10));
-        let reads = std::cell::Cell::new(0);
+
+        let reads = Cell::new(0);
         let check = || {
             reads.set(reads.get() + 1);
             std::future::ready(false)
         };
         assert!(!poll_after(ms(25), ms(10), check).await);
-        assert!(reads.get() >= 2);
+        assert_eq!(reads.get(), 3);
     }
 
     #[test]

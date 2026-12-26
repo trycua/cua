@@ -92,7 +92,6 @@ impl super::backend::Native {
     }
 }
 
-/// Name a partial desktop capture in the summary and the structured result.
 /// What happened to the agent cursor in a capture whose route may have left the
 /// overlay out by itself, where the driver could not.
 fn overlay_report(
@@ -106,6 +105,7 @@ fn overlay_report(
     }
 }
 
+/// Name a partial desktop capture in the summary and the structured result.
 fn report_coverage(
     coverage: crate::capture::DisplayCoverage,
     frame_note: &mut String,

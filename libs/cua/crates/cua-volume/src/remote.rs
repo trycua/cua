@@ -298,9 +298,16 @@ impl RemoteFs {
             return Err(Error::Backend("the volume's host is not connected".into()));
         }
         q.id = self.next.fetch_add(1, Ordering::Relaxed);
+        // The host answers within these same deadlines. A relay that stays
+        // connected but carries no frames (its host daemon is gone) must not
+        // hold a guest request open indefinitely.
+        let limit = match q.op.as_str() {
+            "flush" | "flush_all" => FLUSH_DEADLINE,
+            _ => OP_DEADLINE,
+        };
+        let json = serde_json::to_vec(&q)?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(q.id, tx);
-        let json = serde_json::to_vec(&q)?;
         {
             let mut w = self.writer.lock().await;
             if let Err(e) = write_frame(&mut *w, &json, data).await {
@@ -308,9 +315,14 @@ impl RemoteFs {
                 return Err(Error::Backend(format!("the volume's host: {e}")));
             }
         }
-        let (reply, bytes) = rx
-            .await
-            .map_err(|_| Error::Backend("the volume's host went away".into()))?;
+        let (reply, bytes) = match tokio::time::timeout(limit, rx).await {
+            Ok(Ok(answered)) => answered,
+            Ok(Err(_)) => return Err(Error::Backend("the volume's host went away".into())),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&q.id);
+                return Err(Error::Backend(not_answering(&q.op, limit)));
+            }
+        };
         if reply.errno != 0 {
             return Err(error_from_errno(reply.errno, reply.message));
         }
@@ -867,6 +879,36 @@ mod tests {
         let e = fs.getattr(ROOT).await.unwrap_err();
         assert_eq!(e.tag(), "backend");
         assert!(fs.is_closed());
+    }
+
+    /// The relay may stay connected while carrying nothing: the host daemon
+    /// is gone, or the tunnel is half open. A new request must fail with an
+    /// I/O error instead of waiting forever for a reply that cannot come.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_host_fails_the_call_in_time() {
+        let (_host, guest) = tokio::io::duplex(1 << 20);
+        let fs = RemoteFs::new(guest);
+        let t0 = tokio::time::Instant::now();
+        // The outer guard makes the missing deadline a deterministic failure
+        // rather than a test that hangs forever.
+        let e = tokio::time::timeout(OP_DEADLINE * 2, fs.getattr(ROOT))
+            .await
+            .expect("a silent host must not hang the call")
+            .unwrap_err();
+        assert_eq!(errno(&e), libc_errno::EIO);
+        assert!(e.to_string().contains("did not answer getattr"), "{e}");
+        assert!(t0.elapsed() >= OP_DEADLINE, "{:?}", t0.elapsed());
+        // The abandoned request must not stay in the reply table.
+        assert!(fs.pending.lock().unwrap().is_empty());
+        // An upload gets the longer deadline, as it does on the host side.
+        let t0 = tokio::time::Instant::now();
+        let e = tokio::time::timeout(FLUSH_DEADLINE * 2, fs.flush_all())
+            .await
+            .expect("a silent host must not hang a flush")
+            .unwrap_err();
+        assert_eq!(errno(&e), libc_errno::EIO);
+        assert!(t0.elapsed() >= FLUSH_DEADLINE, "{:?}", t0.elapsed());
+        assert!(fs.pending.lock().unwrap().is_empty());
     }
 
     /// Answers the root at once; everything else waits forever (a store

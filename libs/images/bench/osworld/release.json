@@ -32,6 +32,7 @@
         "lowdisk",
         "docker"
       ],
+      "required": false,
       "description": "a small runner drops the cua-spacesd build cache (its cargo volumes and rust image) before the 34 GiB download",
       "run": [
         "docker",
@@ -64,6 +65,7 @@
       "requires": [
         "lowdisk"
       ],
+      "required": false,
       "description": "a small runner drops the upstream zip once it is unpacked (the build reads the disk only)",
       "run": [
         "bash",
@@ -129,6 +131,7 @@
       "requires": [
         "lowdisk"
       ],
+      "required": false,
       "description": "a small runner drops the upstream disk once the VM disk and the rootfs layers exist",
       "run": [
         "bash",

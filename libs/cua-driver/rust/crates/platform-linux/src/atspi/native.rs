@@ -24,6 +24,7 @@ use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::action::ActionProxy;
 use atspi::proxy::component::ComponentProxy;
 use atspi::proxy::document::DocumentProxy;
+use atspi::proxy::hyperlink::HyperlinkProxy;
 use atspi::proxy::proxy_ext::ProxyExt;
 use atspi::proxy::selection::SelectionProxy;
 use atspi::proxy::text::TextProxy;
@@ -1058,7 +1059,7 @@ struct Visited<'a> {
     /// tooltip there ("Play"/"Pause", "Look in"), GTK its tooltip text.
     description: String,
     value: Option<String>,
-    document_uri: Option<String>,
+    url: Option<String>,
     checked: Option<cua_driver_contract::CheckedState>,
     expanded: Option<bool>,
     enabled: Option<bool>,
@@ -1264,6 +1265,13 @@ async fn raw_child_count(conn: &atspi::zbus::Connection, oref: &RawObjectRef) ->
 fn batches_properties(toolkit: &str) -> bool {
     // GTK3 says "gtk", GTK4 "GTK". GTK2's bridge says "GAIL".
     toolkit.eq_ignore_ascii_case("gtk")
+}
+
+/// Whether an application built on `toolkit` answers `GetText` past the end of
+/// a text with the text up to its end, so its length need not be asked first.
+/// Others refuse such a range or answer it with nothing.
+fn clamps_text_range(toolkit: &str) -> bool {
+    toolkit.eq_ignore_ascii_case("chromium")
 }
 
 /// The properties of one accessible a walk needs, as far as they are known.
@@ -3813,19 +3821,32 @@ fn web_view_of(bus: &str, parent: Option<(u64, Option<&str>)>, key: u64) -> Opti
 struct ReadPlan {
     /// See [`node_properties`].
     batch_properties: bool,
+    /// See [`clamps_text_range`].
+    clamps_text: bool,
     /// WebKitGTK's web process answers for this node.
     web_process: bool,
     child_cap: usize,
+    /// Only structured elements show URLs, so only their walk asks for them.
+    urls: bool,
 }
 
 impl ReadPlan {
-    /// `batched_bus` is the bus of an application that [`batches_properties`].
-    /// What another process plugged into it may come from any toolkit.
-    fn new(bus: &str, web_process: bool, batched_bus: Option<&str>, child_cap: usize) -> Self {
+    /// `app` is the bus and toolkit of the application. What another process
+    /// plugged into it may come from any toolkit.
+    fn new(
+        bus: &str,
+        web_process: bool,
+        app: Option<(&str, &str)>,
+        child_cap: usize,
+        urls: bool,
+    ) -> Self {
+        let toolkit = app.filter(|app| app.0 == bus).map(|app| app.1);
         Self {
-            batch_properties: web_process || batched_bus == Some(bus),
+            batch_properties: web_process || toolkit.is_some_and(batches_properties),
+            clamps_text: toolkit.is_some_and(clamps_text_range),
             web_process,
             child_cap,
+            urls,
         }
     }
 }
@@ -3847,7 +3868,7 @@ struct NodeFacts<'a> {
     child_count: usize,
     actions: Vec<String>,
     value: Option<String>,
-    document_uri: Option<String>,
+    url: Option<String>,
     description: String,
 }
 
@@ -3858,6 +3879,21 @@ enum NodeRead<'a> {
     /// The node itself refused: it is gone, or its reference is unusable.
     Unreadable,
     TimedOut,
+}
+
+/// Await `reads`, and `extra` for no longer than they take. `extra` is asked
+/// first and bridges answer in order, so a slow `extra` never delays a node.
+/// It is lost when the bridge holds it back or `reads` ask nothing themselves.
+async fn with_optional<R, T>(
+    reads: impl std::future::Future<Output = R>,
+    extra: impl std::future::Future<Output = Option<T>>,
+) -> (R, Option<T>) {
+    futures_util::pin_mut!(reads, extra);
+    tokio::select! {
+        biased;
+        extra = &mut extra => (reads.await, extra),
+        reads = &mut reads => (reads, None),
+    }
 }
 
 /// How many of one node's action names are asked for at once.
@@ -4022,29 +4058,41 @@ async fn read_node<'a>(
             return None;
         }
         let text = interface_of::<TextProxy<'_>>(&acc).await?;
-        let count = call(text.character_count()).await?.ok()?;
+        let terminal = is_terminal_role(&role_lower);
+        let count = if plan.clamps_text && !terminal {
+            TEXT_READ_CAP
+        } else {
+            call(text.character_count()).await?.ok()?
+        };
         if count <= 0 {
             return None;
         }
-        let (start, end) = text_read_range(count, is_terminal_role(&role_lower));
+        let (start, end) = text_read_range(count, terminal);
         call(text.get_text(start, end)).await?.ok()
     };
-    let document_uri = async {
+    let link_url = async {
+        if !plan.urls || role_lower != "link" || !ifaces.contains(Interface::Hyperlink) {
+            return None;
+        }
+        let hyperlink = interface_of::<HyperlinkProxy<'_>>(&acc).await?;
+        call(hyperlink.get_uri(0)).await?.ok()
+    };
+    let document_url = async {
         // Chromium puts the Document interface on nearly every node; only a
         // document's own URI names the rendered page, so read it there alone.
-        if !ifaces.contains(Interface::Document)
+        if !plan.urls
             || !matches!(role_lower.as_str(), "document web" | "document frame")
+            || !ifaces.contains(Interface::Document)
         {
             return None;
         }
-        // Chromium maps AXTreeData.url to the standard ATK / AT-SPI Document
-        // "URI" attribute. It is the rendered destination, unlike localized
-        // names and titles.
         let document = interface_of::<DocumentProxy<'_>>(&acc).await?;
-        call(document.get_attribute_value("URI"))
-            .await?
-            .ok()
-            .filter(|uri| !uri.trim().is_empty())
+        // Chromium names the attribute "URI", Firefox "DocURL".
+        let (uri, doc_url) = with_optional(call(document.get_attribute_value("URI")), async {
+            call(document.get_attribute_value("DocURL")).await?.ok()
+        })
+        .await;
+        uri?.ok().filter(|uri| !uri.trim().is_empty()).or(doc_url)
     };
     // AT-SPI `Description` for controls (one `Get` per actionable node, never
     // for passive containers/labels): Qt reports tooltips there.
@@ -4058,14 +4106,21 @@ async fn read_node<'a>(
         }
         call(acc.description()).await?.ok()
     };
-    let (children, actions, value, text_content, document_uri, description) = tokio::join!(
-        children,
-        actions,
-        value,
-        text_content,
-        document_uri,
-        description
-    );
+    let reads = async {
+        tokio::join!(
+            children,
+            actions,
+            value,
+            text_content,
+            document_url,
+            description
+        )
+    };
+    let ((children, actions, value, text_content, document_url, description), link_url) =
+        with_optional(reads, link_url).await;
+    let url = link_url
+        .or(document_url)
+        .filter(|url| !url.trim().is_empty());
 
     // Text content becomes the value of an editable widget or terminal, and
     // the display name of an unnamed text widget (see `promote_text_content`).
@@ -4097,7 +4152,7 @@ async fn read_node<'a>(
         child_count,
         actions,
         value,
-        document_uri,
+        url,
         description,
     }))
 }
@@ -4135,22 +4190,65 @@ mod node_read_tests {
         let asked = match member.as_str() {
             "Get" => format!("Get:{}", body.deserialize::<(String, String)>().unwrap().1),
             "GetName" => format!("GetName:{}", body.deserialize::<i32>().unwrap()),
+            "GetAttributeValue" => {
+                format!(
+                    "GetAttributeValue:{}",
+                    body.deserialize::<String>().unwrap()
+                )
+            }
             _ => member,
         };
         log.lock().unwrap().push(asked.clone());
         let value = |value: zbus::zvariant::Value<'static>| (value,);
         match asked.as_str() {
             "GetInterfaces" => {
-                let interfaces = ["Accessible", "Component", "Action"]
-                    .map(|interface| format!("org.a11y.atspi.{interface}"));
-                conn.reply(&header, &interfaces.to_vec()).await
+                let mut interfaces = vec!["Accessible", "Component", "Action"];
+                if is("hyperlink") {
+                    interfaces.push("Hyperlink");
+                }
+                if is("document") {
+                    interfaces.push("Document");
+                }
+                if is("/text") {
+                    interfaces.push("Text");
+                }
+                let interfaces: Vec<_> = interfaces
+                    .iter()
+                    .map(|interface| format!("org.a11y.atspi.{interface}"))
+                    .collect();
+                conn.reply(&header, &interfaces).await
             }
             // WebKit's bridge names only its text nodes.
             "GetRoleName" if is("web") => {
                 conn.reply(&header, &if is("static") { "text" } else { "" })
                     .await
             }
-            "GetRoleName" => conn.reply(&header, &"push button").await,
+            "GetRoleName" => {
+                let role = if is("/link") {
+                    "link"
+                } else if is("/page") {
+                    "document web"
+                } else if is("/terminal") {
+                    "terminal"
+                } else if is("/text") {
+                    "paragraph"
+                } else {
+                    "push button"
+                };
+                conn.reply(&header, &role).await
+            }
+            "GetURI" if is("refuses") => {
+                conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
+                    .await
+            }
+            // Hold this one answer back; the rest of the app keeps answering.
+            "GetURI" | "GetAttributeValue:DocURL" if is("stalls") => Ok(()),
+            "GetURI" if is("empty") => conn.reply(&header, &"").await,
+            "GetURI" => conn.reply(&header, &"https://example.com/docs").await,
+            "GetAttributeValue:URI" if is("firefox") => conn.reply(&header, &"").await,
+            "GetAttributeValue:URI" | "GetAttributeValue:DocURL" => {
+                conn.reply(&header, &"https://example.com/").await
+            }
             "GetRole" => {
                 let role = if is("static") {
                     atspi::Role::Static
@@ -4179,7 +4277,18 @@ mod node_read_tests {
                 ]);
                 conn.reply(&header, &all).await
             }
+            "Get:Name" if is("unnamed") => conn.reply(&header, &value("".into())).await,
             "Get:Name" => conn.reply(&header, &value("Save".into())).await,
+            "Get:CharacterCount" => {
+                let count = if is("empty") { 0i32 } else { 5 };
+                conn.reply(&header, &value(count.into())).await
+            }
+            "GetText" => {
+                let (start, end) = body.deserialize::<(i32, i32)>().unwrap();
+                let text = if is("empty") { "" } else { "Hello" };
+                let text = &text[start as usize..text.len().min(end as usize)];
+                conn.reply(&header, &text).await
+            }
             "Get:Description" => {
                 conn.reply(&header, &value(" Writes the file ".into()))
                     .await
@@ -4236,8 +4345,10 @@ mod node_read_tests {
 
     const ONE_BY_ONE: ReadPlan = ReadPlan {
         batch_properties: false,
+        clamps_text: false,
         web_process: false,
         child_cap: CHILD_ENUMERATION_CAP,
+        urls: true,
     };
     const GTK: ReadPlan = ReadPlan {
         batch_properties: true,
@@ -4289,9 +4400,10 @@ mod node_read_tests {
         for toolkit in ["Qt", "GAIL", "Chromium", "Gecko", "AccessKit", "VCL", ""] {
             assert!(!batches_properties(toolkit), "{toolkit}");
         }
-        let batches = |bus, web, app| ReadPlan::new(bus, web, app, 1).batch_properties;
-        assert!(batches(":1.4", false, Some(":1.4")));
-        assert!(!batches(":1.5", false, Some(":1.4")));
+        let batches = |bus, web, app| ReadPlan::new(bus, web, app, 1, false).batch_properties;
+        assert!(batches(":1.4", false, Some((":1.4", "gtk"))));
+        assert!(!batches(":1.4", false, Some((":1.4", "Chromium"))));
+        assert!(!batches(":1.5", false, Some((":1.4", "gtk"))));
         assert!(!batches(":1.4", false, None));
         assert!(batches(WEB_PROCESS, true, None));
     }
@@ -4375,6 +4487,89 @@ mod node_read_tests {
         let (facts, asked) = app.read(WEB_PROCESS, "/web/static", WEBKIT);
         assert_eq!(facts.role, "text");
         assert!(asked.contains(&"GetRoleName".to_owned()));
+    }
+
+    #[test]
+    fn only_chromium_is_asked_for_text_without_its_length() {
+        let clamps =
+            |bus, toolkit| ReadPlan::new(bus, false, Some((":1.4", toolkit)), 1, false).clamps_text;
+        assert!(clamps(":1.4", "Chromium"));
+        assert!(!clamps(":1.5", "Chromium"));
+        for toolkit in ["gtk", "GTK", "Qt", "GAIL", "Gecko", "AccessKit", "VCL", ""] {
+            assert!(!clamps(":1.4", toolkit), "{toolkit}");
+        }
+
+        let Some(app) = app() else { return };
+        let chromium = ReadPlan {
+            clamps_text: true,
+            ..ONE_BY_ONE
+        };
+        for (path, text) in [("/unnamed/text", "Hello"), ("/unnamed/text/empty", "")] {
+            let (slow, mut asked) = app.read(&app.name, path, ONE_BY_ONE);
+            let (fast, fewer) = app.read(&app.name, path, chromium);
+            assert_eq!(slow.name, text, "{path}");
+            assert_eq!(shown(&fast), shown(&slow), "{path}");
+            assert!(fewer.iter().any(|call| call == "GetText"), "{fewer:?}");
+            asked.retain(|call| call != "Get:CharacterCount" && call != "GetText");
+            assert_eq!(fewer.len(), asked.len() + 1, "{path}");
+        }
+        // A terminal shows its tail, which only its length can find.
+        let (_, asked) = app.read(&app.name, "/unnamed/text/terminal", chromium);
+        assert!(
+            asked.contains(&"Get:CharacterCount".to_owned()),
+            "{asked:?}"
+        );
+    }
+
+    fn asks_url(call: &str) -> bool {
+        call == "GetURI" || call.starts_with("GetAttributeValue")
+    }
+
+    #[test]
+    fn only_a_link_or_a_document_has_a_url() {
+        let Some(app) = app() else { return };
+        for (path, url) in [
+            ("/link/hyperlink", Some("https://example.com/docs")),
+            ("/page/document", Some("https://example.com/")),
+            ("/page/document/firefox", Some("https://example.com/")),
+            ("/link/hyperlink/refuses", None),
+            ("/link/hyperlink/empty", None),
+        ] {
+            let (facts, _) = app.read(&app.name, path, ONE_BY_ONE);
+            assert_eq!(facts.url.as_deref(), url, "{path}");
+        }
+        // An answer the application holds back costs the node nothing.
+        for (path, url) in [
+            ("/link/hyperlink/stalls", None),
+            ("/page/document/stalls", Some("https://example.com/")),
+            ("/page/document/firefox/stalls", None),
+        ] {
+            let started = std::time::Instant::now();
+            let (facts, asked) = app.read(&app.name, path, ONE_BY_ONE);
+            assert!(asked.iter().any(|call| asks_url(call)), "{asked:?}");
+            assert_eq!(facts.url.as_deref(), url, "{path}");
+            assert_eq!(facts.actions, ["click", ""], "{path}");
+            assert!(started.elapsed() < CALL_TIMEOUT / 2, "{path} waited");
+        }
+        // Only structured elements show URLs.
+        let input = ReadPlan {
+            urls: false,
+            ..ONE_BY_ONE
+        };
+        for path in ["/link/hyperlink", "/page/document"] {
+            let (facts, asked) = app.read(&app.name, path, input);
+            assert_eq!(facts.url, None, "{path}");
+            assert!(!asked.iter().any(|call| asks_url(call)), "{asked:?}");
+        }
+        // Neither the role nor the interface alone is worth a round trip.
+        for path in ["/link", "/button/hyperlink", "/button/document"] {
+            let (facts, asked) = app.read(&app.name, path, ONE_BY_ONE);
+            assert_eq!(facts.url, None, "{path}");
+            assert!(
+                !asked.iter().any(|call| asks_url(call)),
+                "{path}: {asked:?}"
+            );
+        }
     }
 
     #[test]
@@ -4482,13 +4677,32 @@ async fn collect_visited_bounded<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<Collected<'a>>> {
-    collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, None).await
+    collect_visited_bounded_opts(
+        conn,
+        pid,
+        xid,
+        max_elements,
+        max_depth,
+        WalkPurpose::Rows,
+        None,
+    )
+    .await
 }
 
-/// [`collect_visited_bounded`] with `walk_closed_menus`: a targeted walk
-/// (invoke_menu resolving a path segment by segment) descends into menus
-/// the snapshot walk keeps collapsed, since a toolkit that never marks its
-/// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
+/// What a walk is for, where that changes what it reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkPurpose {
+    /// Find the target of an action, or show the tree as text.
+    Rows,
+    /// invoke_menu resolving a path segment by segment. It descends into menus
+    /// the other walks keep collapsed, since a toolkit that never marks its
+    /// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
+    Menu,
+    /// Return structured elements, which alone show link and document URLs.
+    Elements,
+}
+
+/// [`collect_visited_bounded`] for a given `purpose`.
 ///
 /// With a `query`, `max_elements` counts the rendered rows that match it
 /// instead of indexed nodes, so a match past a long run of other rows is
@@ -4499,7 +4713,7 @@ async fn collect_visited_bounded_opts<'a>(
     xid: u64,
     max_elements: Option<usize>,
     max_depth: Option<usize>,
-    walk_closed_menus: bool,
+    purpose: WalkPurpose,
     query: Option<&str>,
 ) -> Result<Option<Collected<'a>>> {
     if still_unresponsive(pid) {
@@ -4628,11 +4842,10 @@ async fn collect_visited_bounded_opts<'a>(
     // time, which is right for every toolkit.
     let (web_content_pending, toolkit) =
         tokio::join!(settle, tokio::time::timeout(TOOLKIT_WAIT, toolkit_of(&app)));
-    let batched_bus = toolkit
-        .ok()
-        .flatten()
-        .filter(|toolkit| batches_properties(toolkit))
-        .map(|_| app_ref.name.as_str());
+    let toolkit = toolkit.ok().flatten();
+    let app_toolkit = toolkit
+        .as_deref()
+        .map(|toolkit| (app_ref.name.as_str(), toolkit));
 
     // Walk the caller's window FIRST when it was resolved: under a short
     // budget an application-wide pre-order (main window, then dialogs) could
@@ -4706,8 +4919,9 @@ async fn collect_visited_bounded_opts<'a>(
         ReadPlan::new(
             &node.oref.name,
             node.web_view.is_some(),
-            batched_bus,
+            app_toolkit,
             child_cap,
+            purpose == WalkPurpose::Elements,
         )
     };
 
@@ -4778,7 +4992,7 @@ async fn collect_visited_bounded_opts<'a>(
             child_count,
             actions,
             value,
-            document_uri,
+            url,
             description,
         } = match ahead.take(next.key).await {
             Some(NodeRead::Facts(facts)) => {
@@ -4893,7 +5107,7 @@ async fn collect_visited_bounded_opts<'a>(
         // any menu that is not showing) keeps its child count and is not
         // walked: its items are hidden, never indexed, and cost a round-trip
         // each. Open menus (expanded / showing popup contents) still descend.
-        let mut closed_menu = !walk_closed_menus
+        let mut closed_menu = purpose != WalkPurpose::Menu
             && role_lower == "menu"
             && (!showing || (under_menubar && !menu_expanded));
         if closed_menu && showing && under_menubar {
@@ -4953,7 +5167,7 @@ async fn collect_visited_bounded_opts<'a>(
             name,
             description,
             value,
-            document_uri,
+            url,
             checked,
             expanded,
             enabled,
@@ -5272,7 +5486,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 selected: v.selected,
                 focused: Some(v.focused),
                 description: (!description_parts.is_empty()).then(|| description_parts.join("; ")),
-                document_uri: v.document_uri.clone(),
+                url: v.url.clone(),
                 actions: v.actions.clone(),
                 element_key: idx as u64,
                 identity: v.identity.clone(),
@@ -5829,7 +6043,7 @@ pub fn walk_tree_bounded(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<WalkedTree>> {
-    walk_tree_bounded_with_timeout(pid, xid, None, max_elements, max_depth, OP_TIMEOUT)
+    walk_tree_bounded_with_timeout(pid, xid, None, max_elements, max_depth, OP_TIMEOUT, false)
 }
 
 /// With a `query`, `max_elements` counts the rows that match it rather than
@@ -5842,6 +6056,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     timeout: Duration,
+    urls: bool,
 ) -> Result<Option<WalkedTree>> {
     runtime().block_on(async {
         // Tree traversal and bounds collection form one snapshot. Keep one
@@ -5857,8 +6072,20 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let backstop = deadline + Duration::from_millis(500);
         let walk = OP_DEADLINE.scope(deadline, async {
             let conn = shared_connection().await?;
-            collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, query)
-                .await
+            collect_visited_bounded_opts(
+                conn,
+                pid,
+                xid,
+                max_elements,
+                max_depth,
+                if urls {
+                    WalkPurpose::Elements
+                } else {
+                    WalkPurpose::Rows
+                },
+                query,
+            )
+            .await
         });
         let walked = match before_snapshot_deadline(backstop, walk).await {
             Ok(Ok(result)) => result,
@@ -7277,10 +7504,17 @@ pub fn invoke_menu_path_in(
         async {
             let conn = shared_connection().await?;
             let walk = || async {
-                let collected =
-                    collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
-                        .await?
-                        .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+                let collected = collect_visited_bounded_opts(
+                    conn,
+                    pid,
+                    xid,
+                    None,
+                    None,
+                    WalkPurpose::Menu,
+                    None,
+                )
+                .await?
+                .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
                 let scoped = collected.scoped_frame;
                 if !menu_scope_proven(
                     requires_frame_identity(xid),

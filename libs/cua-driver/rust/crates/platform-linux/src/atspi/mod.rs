@@ -89,9 +89,9 @@ pub struct AtspiNode {
     /// never inferred from a localized accessible name.
     pub focused: Option<bool>,
     pub description: Option<String>,
-    /// Exact document URI reported by the AT-SPI Document interface. Unlike a
-    /// localized title or accessible name, this identifies the rendered page.
-    pub document_uri: Option<String>,
+    /// A link's navigation target, from the AT-SPI Hyperlink interface, or a
+    /// document's URI, from the Document interface. `None` everywhere else.
+    pub url: Option<String>,
     pub actions: Vec<String>,
     /// For AT-SPI: element_key = element_index as u64.
     /// For X11 fallback: element_key = xid.
@@ -131,6 +131,7 @@ impl AtspiNode {
             unlabelled,
             description: description.filter(|d| !d.is_empty()),
             value: self.value.as_deref(),
+            url: self.url.as_deref(),
             enabled: self.enabled,
             selected: self.selected,
             checked: self.checked,
@@ -287,7 +288,7 @@ pub(crate) fn walk_tree_for_recording(
 ) -> AtspiTreeResult {
     let started = std::time::Instant::now();
     if let Ok(Some(walked)) =
-        native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
+        native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout, false)
     {
         if !walked.rows.is_empty() {
             return AtspiTreeResult::from_walked(walked, None, None);
@@ -317,6 +318,7 @@ pub fn walk_tree_bounded(
         max_elements,
         max_depth,
         DEFAULT_WALK_TIMEOUT,
+        false,
     )
 }
 
@@ -347,7 +349,8 @@ fn bridge_retry_tracker(
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
 /// operation: the cold-registry retry loop, the tree walk and the bounds
 /// phase all share `timeout`. A walk that runs out of budget returns the
-/// partial tree with `truncated = true` rather than nothing.
+/// partial tree with `truncated = true` rather than nothing. `urls` asks for
+/// link and document URLs, one call each, which only structured elements show.
 pub fn walk_tree_bounded_within(
     pid: u32,
     xid: u64,
@@ -355,6 +358,7 @@ pub fn walk_tree_bounded_within(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     timeout: std::time::Duration,
+    urls: bool,
 ) -> AtspiTreeResult {
     // Native AT-SPI (most complete). On a COLD launch the Qt6 (and some GTK)
     // AT-SPI bridge registers lazily — the first walk against a freshly
@@ -399,6 +403,7 @@ pub fn walk_tree_bounded_within(
             max_elements,
             max_depth,
             remaining,
+            urls,
         ) {
             Ok(Some(walked)) => {
                 // Only retry a possible cold bridge. Keep partial results
@@ -1187,7 +1192,7 @@ pub(crate) fn x11_property_tree(
         selected: None,
         focused: None,
         description: (!wm_class.is_empty()).then_some(wm_class),
-        document_uri: None,
+        url: None,
         actions: vec![],
         element_key: xid,
         identity: None,
@@ -1280,7 +1285,7 @@ mod budget_tests {
                 selected: None,
                 focused: None,
                 description: None,
-                document_uri: None,
+                url: None,
                 actions,
                 element_key: idx as u64,
                 depth,
@@ -1338,8 +1343,15 @@ mod budget_tests {
     #[test]
     fn a_kwin_popup_is_withheld_without_retrying() {
         let popup = crate::wayland::kwin_capture::register_popup("unwalked-popup", "main");
-        let tree =
-            walk_tree_bounded_within(u32::MAX, popup, None, None, None, DEFAULT_WALK_TIMEOUT);
+        let tree = walk_tree_bounded_within(
+            u32::MAX,
+            popup,
+            None,
+            None,
+            None,
+            DEFAULT_WALK_TIMEOUT,
+            false,
+        );
         // Retrying would sleep through three backoffs.
         assert!(tree.elapsed_ms < 450);
         assert!(tree

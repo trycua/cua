@@ -28,8 +28,9 @@ use super::libei_input::{
 };
 use super::PORTAL_INPUT_ENABLED;
 use crate::input::Request;
-use crate::routes::{CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, Outcome};
+use crate::routes::{CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, Outcome};
 use cua_driver_core::action_record::ActionTransport;
+use cua_driver_core::os_backend::{Pointer, PointerSource};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::Connection;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
@@ -776,7 +777,12 @@ pub fn last_synth_cursor_pos() -> Option<(i32, i32)> {
 
 impl CursorReadoutRoute {
     /// Read the pointer on this route. An error carries the whole message.
-    pub(crate) fn read(self) -> anyhow::Result<CursorReadout> {
+    pub(crate) fn read(self) -> anyhow::Result<Option<Pointer>> {
+        let at = |(x, y): (i32, i32), source| Pointer {
+            x: x.into(),
+            y: y.into(),
+            source,
+        };
         match self {
             // The synthetic registry holds layout coordinates, not the
             // desktop frame, so a failed compositor query is an error.
@@ -785,7 +791,7 @@ impl CursorReadoutRoute {
                 .map_or(Outcome::NotApplicable, |compositor| {
                     compositor.cursor_position()
                 })
-                .map(|(x, y)| CursorReadout::Compositor(x, y))
+                .map(|point| Some(at(point, PointerSource::Compositor)))
                 .unwrap_or_refuse(|| anyhow::anyhow!("{route:?} does not report the pointer")),
             // Native Wayland has no protocol for clients to query the real
             // global cursor position, so report the synthetic registry that
@@ -799,12 +805,11 @@ impl CursorReadoutRoute {
                     .map(|l| l.frame);
                 let in_frame =
                     |(x, y): (i32, i32)| frame.as_ref().map_or((x, y), |f| f.from_layout(x, y));
-                Ok(CursorReadout::Unsupported {
-                    last_synthetic: last_synth_cursor_pos().map(in_frame),
-                })
+                Ok(last_synth_cursor_pos()
+                    .map(|point| at(in_frame(point), PointerSource::LastSent)))
             }
             CursorReadoutRoute::X11 => {
-                x11_pointer_position().map(|(x, y)| CursorReadout::X11(x, y))
+                x11_pointer_position().map(|point| Some(at(point, PointerSource::X11)))
             }
         }
     }

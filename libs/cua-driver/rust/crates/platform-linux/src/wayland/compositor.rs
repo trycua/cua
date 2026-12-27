@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 use cua_driver_core::desktop_state::foreground::{identity, operation_deadline};
 use cua_driver_core::desktop_state::Window;
 use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::os_backend::Monitor;
 use std::time::{Duration, Instant};
 
 /// `(x, y, width, height)` in layout coordinates.
@@ -199,7 +200,7 @@ pub(super) trait WaylandCompositor: Sync {
         Ok((frame, composite))
     }
 
-    fn screen_report(&self) -> Result<(DesktopFrame, serde_json::Value)> {
+    fn screen_report(&self) -> Result<(DesktopFrame, Vec<Monitor>)> {
         Ok(self.desktop_snapshot()?.frame.screen_report())
     }
 

@@ -39,6 +39,7 @@ use super::compositor_peer::peer_pid;
 use cua_driver_core::desktop_state::foreground::{
     confirm, newer_choice, operation_deadline, reach, settled, Miss, Point, SETTLE_CAP,
 };
+use cua_driver_core::os_backend::Monitor;
 
 use super::frame::{valid_dimensions, DesktopFrame, DesktopSnapshot, FrameOutput};
 use super::gate::{AimedPoint, InputGate, PointerTarget};
@@ -142,7 +143,7 @@ fn screen_frame_in(scene: &Scene) -> Result<DesktopFrame> {
     Backend::Niri.desktop_frame(outputs)
 }
 
-pub fn screen_report() -> Result<(DesktopFrame, serde_json::Value)> {
+pub fn screen_report() -> Result<(DesktopFrame, Vec<Monitor>)> {
     Ok(screen_frame_in(&ipc().scene()?)?.screen_report())
 }
 

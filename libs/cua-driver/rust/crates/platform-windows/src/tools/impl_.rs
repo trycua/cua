@@ -907,17 +907,6 @@ pub(crate) async fn winui3_background_gesture(
     )))
 }
 
-/// Read the primary display size in PHYSICAL pixels.
-///
-/// With permonitorv2 DPI awareness (set in cua-driver.manifest),
-/// `SM_CXSCREEN` / `SM_CYSCREEN` already return physical pixels — the same
-/// coordinate space screenshots and pixel clicks use on Windows. Shared by
-/// desktop metadata and screenshot reads.
-pub(crate) fn physical_screen_size() -> (i32, i32) {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
-}
-
 // ── registry builder ──────────────────────────────────────────────────────────
 
 pub(crate) fn build_registry_with_provider_and_overlay(

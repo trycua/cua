@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::{OsBackend, Refusal};
 use crate::{
     action_record::{
         ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
@@ -9,12 +8,16 @@ use crate::{
     },
     call::Call,
     delivery::DeliveryMode,
+    engine::apps::WindowFilter,
+    os_backend::{OsBackend, Refusal, WindowInventory, WindowRecord, WindowScope},
     protocol::ToolResult,
     security_prompt::PromptInput,
-    tool_args::parse_typed_input,
+    tool_args::{app_filter_matches, parse_typed_input},
+    wire,
 };
-use cua_driver_contract::{InvokeMenuInput, Platform, SetWindowFrameInput, WindowKind};
+use cua_driver_contract::{InvokeMenuInput, Platform, SetWindowFrameInput};
 use serde_json::{json, Value};
+use std::{cell::RefCell, collections::HashMap};
 
 pub struct Menu {
     pub pid: u32,
@@ -25,7 +28,7 @@ pub struct Menu {
 }
 
 impl Menu {
-    pub(super) fn parse(
+    pub(crate) fn parse(
         mut args: Value,
         default_window: impl FnOnce(u32) -> Option<u64>,
     ) -> Result<Self, Refusal> {
@@ -108,7 +111,7 @@ impl FrameReadback {
     }
 }
 
-pub(super) async fn set_frame(
+pub(crate) async fn set_frame(
     os: &impl OsBackend,
     input: SetWindowFrameInput,
 ) -> Result<ToolResult, ToolResult> {
@@ -144,7 +147,7 @@ pub struct ActivateWindow {
 }
 
 impl ActivateWindow {
-    pub(super) fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
+    pub(crate) fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
         use crate::tool_args::ArgsExt;
         let pid = match args.get("pid").and_then(Value::as_i64) {
             Some(pid)
@@ -181,111 +184,63 @@ impl ActivateWindow {
     }
 }
 
-/// The records carry the native extensions (Spaces, minimized state or
-/// legacy geometry) that are also published by window observation.
-#[derive(Default)]
-pub struct WindowList {
-    pub records: Vec<Value>,
-    pub current_space_id: Option<u64>,
-    pub notes: Vec<String>,
+pub(crate) async fn list<B: OsBackend>(
+    os: &B,
+    filter: WindowFilter,
+) -> Result<ToolResult, ToolResult> {
+    let os = os.clone();
+    let inventory = crate::desktop_state::spawn_blocking(move || inventory(&os, &filter))
+        .await
+        .map_err(Refusal::task)??;
+    Ok(wire::window_list(B::PLATFORM, inventory))
 }
 
-impl WindowList {
-    pub fn summary(&self, platform: Platform) -> String {
-        let total = self.records.len();
-        let header = match platform {
-            Platform::Linux => format!("Found {total} windows:"),
-            Platform::Macos => format!("Found {total} window(s)."),
-            Platform::Windows => {
-                let pid_count = self
-                    .records
-                    .iter()
-                    .filter_map(|r| r["pid"].as_u64())
-                    .collect::<std::collections::HashSet<_>>()
-                    .len();
-                let on_screen = self
-                    .records
-                    .iter()
-                    .filter(|r| r["is_on_screen"] == true)
-                    .count();
-                format!(
-                    "✅ Found {total} window(s) across {pid_count} app(s); {on_screen} on-screen. \
-                (SkyLight Space SPIs unavailable — on_current_space / space_ids omitted.)"
-                )
-            }
+fn inventory<B: OsBackend>(os: &B, filter: &WindowFilter) -> Result<WindowInventory, Refusal> {
+    let names = RefCell::new(HashMap::new());
+    let own = std::process::id();
+    let wanted = |pid: u32, app: &str| {
+        // The driver's own windows (the agent cursor overlay) are no targets.
+        if pid == own && B::PLATFORM != Platform::Linux {
+            return false;
+        }
+        let Some(filter) = &filter.app else {
+            return true;
         };
-        let mut lines = vec![header];
-        if platform == Platform::Windows {
-            lines.extend_from_slice(&self.notes);
+        let mut names = names.borrow_mut();
+        let known = names.entry(pid).or_insert_with(|| os.app_names(pid));
+        let named: Vec<_> = std::iter::once(app)
+            .chain(known.names.iter().map(String::as_str))
+            .collect();
+        app_filter_matches(filter, &named, known.bundle_id.as_deref())
+    };
+    let mut found = os.windows(WindowScope {
+        pid: filter.pid,
+        on_screen_only: filter.on_screen_only,
+        wanted: &wanted,
+    })?;
+    found.windows.retain(|window| {
+        (window.on_screen || !filter.on_screen_only)
+            && wanted(window.pid.map_or(0, |pid| pid.0), &window.app)
+    });
+    dense_z(&mut found.windows);
+    if let Some(pid) = filter.pid.filter(|_| found.windows.is_empty()) {
+        if B::PLATFORM == Platform::Windows {
+            found.notes.push(wire::no_window_of(pid, os.front_app()));
         }
-        for row in &self.records {
-            let title = row["title"].as_str().unwrap_or_default();
-            let app = row["app_name"].as_str().unwrap_or_default();
-            let id = &row["window_id"];
-            let pid = row["pid"]
-                .as_u64()
-                .map(|pid| pid.to_string())
-                .unwrap_or_else(|| "?".into());
-            if platform == Platform::Linux {
-                let app = if app.is_empty() {
-                    String::new()
-                } else {
-                    format!(" app={app}")
-                };
-                let bounds = &row["bounds"];
-                lines.push(format!(
-                    "  window_id={id} pid={pid} \"{title}\" {}x{}+{}+{}{app}",
-                    bounds["width"], bounds["height"], bounds["x"], bounds["y"]
-                ));
-                continue;
-            }
-            let title = if title.is_empty() {
-                "(no title)".to_owned()
-            } else {
-                format!("\"{title}\"")
-            };
-            let tag = if row["is_on_screen"] == true {
-                ""
-            } else {
-                " [off-screen]"
-            };
-            let kind = match WindowKind::from_tag(row["kind"].as_str()) {
-                WindowKind::SharingIndicator => " [window-sharing indicator]",
-                WindowKind::TransientPopup => " [passive popup]",
-                _ => "",
-            };
-            lines.push(format!(
-                "- {app} (pid {pid}) {title} [window_id: {id}]{tag}{kind}"
-            ));
-        }
-        if platform != Platform::Windows {
-            lines.extend_from_slice(&self.notes);
-        }
-        lines.join("\n")
     }
+    Ok(found)
+}
 
-    pub(super) fn finish(self, platform: Platform) -> ToolResult {
-        let summary = self.summary(platform);
-        let mut data = json!({});
-        if platform != Platform::Linux {
-            data["current_space_id"] = json!(self.current_space_id);
-        }
-        if platform == Platform::Windows {
-            data["_legacy_windows"] = Value::Array(
-                self.records
-                    .iter()
-                    .map(|row| {
-                        let mut flat = row["bounds"].clone();
-                        for key in ["window_id", "pid", "title", "is_on_screen", "minimized"] {
-                            flat[key] = row[key].clone();
-                        }
-                        flat
-                    })
-                    .collect(),
-            );
-        }
-        data["windows"] = Value::Array(self.records);
-        ToolResult::text(summary).with_structured(data)
+/// Renumber the windows whose order is known from 0 without gaps, highest in
+/// front. Adapters number before the filters ran, and by their own values.
+/// Equal values keep their place in the list, which is front to back.
+pub(crate) fn dense_z(windows: &mut [WindowRecord]) {
+    let mut order: Vec<_> = (0..windows.len())
+        .filter(|&slot| windows[slot].z_index.is_some())
+        .collect();
+    order.sort_by_key(|&slot| (windows[slot].z_index, std::cmp::Reverse(slot)));
+    for (z, slot) in order.into_iter().enumerate() {
+        windows[slot].z_index = Some(z);
     }
 }
 
@@ -347,5 +302,36 @@ mod tests {
                 assert!(parse(os, json!({"pid":42,"window_id":value})).is_err());
             }
         }
+    }
+
+    #[test]
+    fn order_is_dense_from_zero_and_unknown_order_stays_unknown() {
+        use crate::os_backend::{Pid, WindowDetail, WindowId};
+        let rank = |order: &[Option<usize>]| {
+            let mut windows: Vec<_> = order
+                .iter()
+                .map(|&z_index| WindowRecord {
+                    id: WindowId(1),
+                    pid: Some(Pid(1)),
+                    app: String::new(),
+                    title: String::new(),
+                    frame: crate::accessibility::Frame::Pixels(0, 0, 1, 1),
+                    on_screen: true,
+                    z_index,
+                    native: WindowDetail::Linux,
+                })
+                .collect();
+            dense_z(&mut windows);
+            windows.iter().map(|w| w.z_index).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rank(&[Some(0), Some(4), None, Some(9)]),
+            [Some(0), Some(1), None, Some(2)]
+        );
+        assert_eq!(
+            rank(&[Some(7), Some(7), Some(2)]),
+            [Some(2), Some(1), Some(0)]
+        );
+        assert_eq!(rank(&[None, None]), [None, None]);
     }
 }

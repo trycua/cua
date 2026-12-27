@@ -2,16 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::ToolState;
+use crate::os::{process, screen, windows};
 use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
-    image_utils::ScreenshotEncoding,
     os_backend::{
-        ActivateWindow, Answer, AppList, Click, CursorCommand, DeliveryOutcome, DesktopImage,
-        Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, Launch, Menu,
-        OsBackend, RawWindowObservation, Refusal, Scroll, Text, WindowFilter, WindowList,
-        WindowRead, WindowTarget,
+        ActivateWindow, Answer, AppList, AppNames, Click, CursorCommand, DeliveryOutcome, Display,
+        Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, KillFault, Launch, Menu,
+        OsBackend, Pointer, RawDesktop, RawWindowObservation, Refusal, Scroll, Terminated, Text,
+        WindowInventory, WindowRead, WindowScope, WindowTarget,
     },
     screen_lock::ScreenshotPublish,
 };
@@ -154,13 +154,14 @@ impl OsBackend for Native {
         );
         Ok(super::get_window_state::frame_failure(&error, false))
     }
-    fn capture(
-        &self,
-        session: Option<&str>,
-        cap: Option<u32>,
-        encoding: ScreenshotEncoding,
-    ) -> Result<DesktopImage, Refusal> {
-        self.capture_desktop(session, cap, encoding)
+    fn desktop_image_cap(&self, session: Option<&str>) -> u32 {
+        let config = self.state.config.read().unwrap();
+        self.state
+            .session_config
+            .effective_max_image_dimension(session, &config)
+    }
+    fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(cap)
     }
     fn publish_desktop(
         &self,
@@ -174,14 +175,17 @@ impl OsBackend for Native {
             .publish_desktop(call, png, encoded, native)
             .map(Some)
     }
-    async fn display_info(&self) -> Result<Display, Refusal> {
-        super::get_desktop_state::display_metadata()
+    fn display(&self) -> Result<Display, Refusal> {
+        screen::display()
     }
-    async fn pointer_location(&self) -> Result<Answer, Refusal> {
-        super::get_desktop_state::pointer_metadata().await
+    fn pointer(&self) -> Result<Option<Pointer>, Refusal> {
+        screen::pointer()
     }
-    fn windows(&self, filter: WindowFilter) -> Result<WindowList, Refusal> {
-        super::list_windows::windows(filter)
+    fn windows(&self, scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
+        Ok(windows::list(scope))
+    }
+    fn app_names(&self, pid: u32) -> AppNames {
+        windows::app_names(pid)
     }
     async fn activate(&self, target: ActivateWindow) -> Result<Answer, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
@@ -211,9 +215,9 @@ impl OsBackend for Native {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::launch_app::launch(launch).await
     }
-    async fn kill(&self, pid: u32) -> Result<Answer, Refusal> {
+    fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
-        super::kill_app::kill(pid).await
+        process::terminate(pid)
     }
     fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();

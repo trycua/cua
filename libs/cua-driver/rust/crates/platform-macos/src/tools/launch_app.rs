@@ -240,7 +240,7 @@ fn launched(launched: Launched) -> Answer {
 
     let windows_json: Vec<Value> = windows
         .iter()
-        .map(super::list_windows::window_record_json)
+        .map(|w| cua_driver_core::wire::window(&w.into()))
         .collect();
 
     let mut structured = serde_json::json!({

@@ -16,6 +16,7 @@ use cua_driver_contract::{
 };
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Frame {
     Pixels(i32, i32, u32, u32),
     Points([f64; 4]),

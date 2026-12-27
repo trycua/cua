@@ -173,7 +173,7 @@ fn displays() -> Vec<Display> {
         .map(crate::virtual_display::bounds_of)
         .filter(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
         .map(|bounds| {
-            let scale = crate::tools::get_desktop_state::get_backing_scale(bounds.display_id);
+            let scale = crate::os::screen::backing_scale(bounds.display_id);
             Display {
                 x: bounds.x,
                 y: bounds.y,

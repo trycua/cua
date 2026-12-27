@@ -20,23 +20,17 @@ mod click;
 #[cfg(target_os = "linux")]
 mod drag;
 #[cfg(target_os = "linux")]
-mod get_desktop_state;
-#[cfg(target_os = "linux")]
 mod get_window_state;
 #[cfg(target_os = "linux")]
 mod hover;
 #[cfg(target_os = "linux")]
-mod impl_;
+pub(crate) mod impl_;
 #[cfg(target_os = "linux")]
 mod invoke_menu;
-#[cfg(target_os = "linux")]
-mod kill_app;
 #[cfg(target_os = "linux")]
 mod launch_app;
 #[cfg(target_os = "linux")]
 mod list_apps;
-#[cfg(target_os = "linux")]
-mod list_windows;
 #[cfg(target_os = "linux")]
 mod parallel_mouse_drag;
 #[cfg(target_os = "linux")]

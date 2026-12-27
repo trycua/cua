@@ -136,7 +136,7 @@ impl WaylandCompositor for Adapter {
         desktop_snapshot()
     }
 
-    fn screen_report(&self) -> Result<(DesktopFrame, serde_json::Value)> {
+    fn screen_report(&self) -> Result<(DesktopFrame, Vec<Monitor>)> {
         screen_report()
     }
 

@@ -120,7 +120,7 @@ impl MacCaptureBindings {
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), Refusal> {
-        let (width, height, _) = super::get_desktop_state::main_screen_size().ok_or_else(|| {
+        let (width, height, _) = crate::os::screen::main_screen_size().ok_or_else(|| {
             capture_error("capture_target_mismatch", "primary display is unavailable")
         })?;
         let native = NativeActionDimensions::new(

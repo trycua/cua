@@ -5,6 +5,7 @@
 //! and the evidence. Core turns it into a tool result, so each reason has one
 //! envelope.
 
+use super::KillFault;
 use crate::{
     action_record::ActionExecutionRecord,
     observations::ObservationRefusal,
@@ -18,6 +19,12 @@ pub enum Refusal {
     /// The token or screenshot behind the call is not one it can act on.
     #[error(transparent)]
     Stale(#[from] ObservationRefusal),
+    /// A process was not ended.
+    #[error("{}", crate::wire::kill_fault(*.pid, .fault).0)]
+    Kill { pid: u32, fault: KillFault },
+    /// The display is off and would not wake, so there is nothing to capture.
+    #[error("{0}")]
+    DisplayAsleep(String),
     /// Something the caller can read about in `fields`, an object published
     /// beside the message, is in the way.
     #[error("{detail}")]
@@ -134,6 +141,16 @@ impl From<Refusal> for ToolResult {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Stale(refusal) => refusal.into(),
+            Refusal::Kill { pid, fault } => {
+                let (message, fields) = crate::wire::kill_fault(pid, &fault);
+                ToolResult::error(message).with_structured(fields)
+            }
+            Refusal::DisplayAsleep(message) => {
+                let refusal = json!({"code": "display_asleep", "message": message});
+                let fields =
+                    json!({"code": "display_asleep", "status": "refused", "refusal": refusal});
+                ToolResult::error(message).with_structured(fields)
+            }
             Refusal::Blocked {
                 detail,
                 fields,

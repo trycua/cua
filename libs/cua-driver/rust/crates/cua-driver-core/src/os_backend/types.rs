@@ -13,7 +13,7 @@ use crate::{
     protocol::{Content, ToolResult},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Pid(pub u32);
@@ -216,71 +216,10 @@ impl<T: Into<ToolResult>> From<Result<T, Refusal>> for ToolResult {
     }
 }
 
-/// The desktop a `scope:"desktop"` action aims at.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Display {
-    pub width: i64,
-    pub height: i64,
-    /// What a coordinate counts: `points`, or `pixels` where the two differ.
-    pub unit: &'static str,
-    pub scale: f64,
-    /// The outputs it spans, where the session reports them.
-    pub monitors: Option<Monitors>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Monitors {
-    /// The desktop frame's top-left corner in window coordinates. An output
-    /// can lie left of or above (0, 0).
-    pub origin: (i32, i32),
-    /// One record per connected output, powered or not.
-    pub outputs: Value,
-}
-
-impl From<Display> for ToolResult {
-    fn from(display: Display) -> Self {
-        let Display {
-            width: w,
-            height: h,
-            unit,
-            scale,
-            monitors,
-        } = display;
-        let mut facts = json!({"width": w, "height": h, "scale_factor": scale});
-        let Some(Monitors { origin, outputs }) = monitors else {
-            return Answer::new(format!("✅ Main display: {w}x{h} {unit} @ {scale}x"), facts)
-                .into();
-        };
-        // Which monitors are on: the desktop frame covers those only, and
-        // changes as they turn on or off.
-        let mut text = format!(
-            "✅ Desktop frame: {w}x{h} {unit} @ {scale}x, spanning every monitor that is on.\n"
-        );
-        let lines: Vec<_> = outputs
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|output| {
-                let name = output["name"].as_str().unwrap_or("?");
-                match (&output["frame_x"], &output["frame_y"]) {
-                    (Value::Number(x), Value::Number(y)) if output["powered"] == true => format!(
-                        "{name} {}x{} on, at ({x},{y}) in the desktop frame",
-                        output["width"], output["height"]
-                    ),
-                    _ => format!("{name} off (standby), not in the desktop frame"),
-                }
-            })
-            .collect();
-        text.push_str(&lines.join("\n"));
-        facts["frame_origin"] = json!({"x": origin.0, "y": origin.1});
-        facts["monitors"] = outputs;
-        Answer::new(text, facts).into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn public(outcome: DeliveryOutcome) -> Value {
         let result = ToolResult::from(outcome);
@@ -348,25 +287,5 @@ mod tests {
         );
         let facts = wire(Answer::new("Done.", json!({"pid": 7})));
         assert_eq!(facts["structuredContent"], json!({"pid": 7}));
-    }
-
-    #[test]
-    fn a_display_names_its_unit() {
-        let display = Display {
-            width: 1920,
-            height: 1080,
-            unit: "pixels",
-            scale: 1.5,
-            monitors: None,
-        };
-        let wire = serde_json::to_value(ToolResult::from(display)).unwrap();
-        assert_eq!(
-            wire["content"][0]["text"],
-            "✅ Main display: 1920x1080 pixels @ 1.5x"
-        );
-        assert_eq!(
-            wire["structuredContent"],
-            json!({"width": 1920, "height": 1080, "scale_factor": 1.5})
-        );
     }
 }

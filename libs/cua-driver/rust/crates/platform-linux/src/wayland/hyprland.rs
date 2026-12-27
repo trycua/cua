@@ -9,6 +9,7 @@
 use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::os_backend;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -543,39 +544,37 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
 /// list always describe the same layout. Sizes and positions are
 /// desktop-frame (logical) pixels; positions are `None` for monitors outside
 /// the frame (standby). Mirrors are omitted: they repeat another output.
-pub fn screen_report() -> Result<(DesktopFrame, serde_json::Value)> {
+pub fn screen_report() -> Result<(DesktopFrame, Vec<os_backend::Monitor>)> {
     screen_report_from_monitors(query("j/monitors")?)
 }
 
 fn screen_report_from_monitors(
     monitors: Vec<DisplayMonitor>,
-) -> Result<(DesktopFrame, serde_json::Value)> {
+) -> Result<(DesktopFrame, Vec<os_backend::Monitor>)> {
     let frame = desktop_frame_from_monitors(&monitors)?;
     let report = monitor_report_for(&monitors, &frame);
     Ok((frame, report))
 }
 
-fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> serde_json::Value {
-    serde_json::Value::Array(
-        monitors
-            .iter()
-            .filter(|m| m.in_layout())
-            .map(|m| {
-                let size = m.logical_size().ok();
-                let (fx, fy) = frame.from_layout(m.x, m.y);
-                let in_frame = frame.outputs.iter().any(|o| o.name == m.name);
-                serde_json::json!({
-                    "name": m.name,
-                    "width": size.map(|(width, _)| width),
-                    "height": size.map(|(_, height)| height),
-                    "scale": m.scale,
-                    "powered": m.powered(),
-                    "frame_x": in_frame.then_some(fx),
-                    "frame_y": in_frame.then_some(fy),
-                })
-            })
-            .collect(),
-    )
+fn monitor_report_for(
+    monitors: &[DisplayMonitor],
+    frame: &DesktopFrame,
+) -> Vec<os_backend::Monitor> {
+    monitors
+        .iter()
+        .filter(|m| m.in_layout())
+        .map(|m| {
+            let size = m.logical_size().ok();
+            let in_frame = frame.outputs.iter().any(|o| o.name == m.name);
+            os_backend::Monitor {
+                name: m.name.clone(),
+                size,
+                scale: m.scale,
+                powered: m.powered(),
+                frame_origin: in_frame.then(|| frame.from_layout(m.x, m.y)),
+            }
+        })
+        .collect()
 }
 
 pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
@@ -1699,18 +1698,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!((frame.x, frame.width, frame.height), (-1920, 3840, 1080));
-        let report = report.as_array().unwrap();
-        assert_eq!(report.len(), 3);
+        let placed: Vec<_> = report.iter().map(|m| (m.powered, m.frame_origin)).collect();
         assert_eq!(
-            (report[0]["frame_x"].as_i64(), report[1]["frame_x"].as_i64()),
-            (Some(0), Some(1920))
-        );
-        assert_eq!(
-            (
-                report[2]["powered"].as_bool(),
-                report[2]["frame_x"].as_i64()
-            ),
-            (Some(false), None)
+            placed,
+            [(true, Some((0, 0))), (true, Some((1920, 0))), (false, None)]
         );
         assert!(screen_report_from_monitors(vec![]).is_err());
     }
@@ -1948,33 +1939,14 @@ mod tests {
             pointer_layout_from_monitors(monitors.clone()).unwrap(),
             (-864, -200, 3864, 2020)
         );
-        let report = report.as_array().unwrap();
+        let placed: Vec<_> = report.iter().map(|m| (m.size, m.frame_origin)).collect();
         assert_eq!(
-            (
-                report[0]["width"].as_u64(),
-                report[0]["height"].as_u64(),
-                report[0]["frame_x"].as_i64(),
-                report[0]["frame_y"].as_i64(),
-            ),
-            (Some(864), Some(1536), Some(0), Some(0))
-        );
-        assert_eq!(
-            (
-                report[1]["width"].as_u64(),
-                report[1]["height"].as_u64(),
-                report[1]["frame_x"].as_i64(),
-                report[1]["frame_y"].as_i64(),
-            ),
-            (Some(1920), Some(1200), Some(864), Some(200))
-        );
-        assert_eq!(
-            (
-                report[2]["width"].as_u64(),
-                report[2]["height"].as_u64(),
-                report[2]["frame_x"].as_i64(),
-                report[2]["frame_y"].as_i64(),
-            ),
-            (Some(1080), Some(1920), Some(2784), Some(100))
+            placed,
+            [
+                (Some((864, 1536)), Some((0, 0))),
+                (Some((1920, 1200)), Some((864, 200))),
+                (Some((1080, 1920)), Some((2784, 100))),
+            ]
         );
 
         // Interior points on rotated portrait spans are included; gaps above/below are not.

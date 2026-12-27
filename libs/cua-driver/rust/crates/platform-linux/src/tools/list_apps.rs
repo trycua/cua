@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::impl_::{exec_basename, window_record_json};
+use super::impl_::exec_basename;
 use cua_driver_contract::AppInfo;
 use cua_driver_core::os_backend::{AppList, Applications};
 
@@ -73,7 +73,7 @@ pub(super) fn applications() -> AppList {
                 .into_iter()
                 .flatten()
                 .filter(|w| class.is_none_or(|a| a.owns_window_class(&w.app_name)))
-                .map(|w| window_record_json(w))
+                .map(|&w| w.into())
                 .collect();
             (app, windows)
         })

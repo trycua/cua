@@ -101,10 +101,10 @@ impl<const OS: char> OsBackend for Fake<OS> {
     async fn launch(&self, _: Launch) -> Result<Answer, Refusal> {
         unimplemented!()
     }
-    async fn kill(&self, _: u32) -> Result<Answer, Refusal> {
+    fn terminate(&self, _: u32) -> Result<Terminated, KillFault> {
         unimplemented!()
     }
-    fn windows(&self, _: WindowFilter) -> Result<WindowList, Refusal> {
+    fn windows(&self, _: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
         unimplemented!()
     }
     async fn activate(&self, _: ActivateWindow) -> Result<Answer, Refusal> {
@@ -116,12 +116,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
     async fn menu(&self, _: Menu) -> Result<DeliveryOutcome, Refusal> {
         unimplemented!()
     }
-    fn capture(
-        &self,
-        _: Option<&str>,
-        _: Option<u32>,
-        _: ScreenshotEncoding,
-    ) -> Result<DesktopImage, Refusal> {
+    fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
         unimplemented!()
     }
     fn publish_desktop(
@@ -133,10 +128,10 @@ impl<const OS: char> OsBackend for Fake<OS> {
     ) -> Result<Option<String>, Refusal> {
         unimplemented!()
     }
-    async fn display_info(&self) -> Result<Display, Refusal> {
+    fn display(&self) -> Result<Display, Refusal> {
         unimplemented!()
     }
-    async fn pointer_location(&self) -> Result<Answer, Refusal> {
+    fn pointer(&self) -> Result<Option<Pointer>, Refusal> {
         unimplemented!()
     }
     async fn cursor(&self, _: CursorCommand) -> Result<Answer, Refusal> {

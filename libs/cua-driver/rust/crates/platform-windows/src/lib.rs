@@ -37,6 +37,8 @@ mod events;
 #[cfg(target_os = "windows")]
 mod focus;
 pub mod health_report;
+#[cfg(target_os = "windows")]
+mod os;
 pub mod overlay;
 #[cfg(target_os = "windows")]
 pub mod recording_hooks;

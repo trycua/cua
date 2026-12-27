@@ -9,7 +9,7 @@ use cua_driver_core::{
     tool::{Tool, ToolRegistry},
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -403,75 +403,6 @@ pub(crate) fn exec_basename(s: &str) -> String {
         return basename.to_ascii_lowercase();
     }
     String::new()
-}
-
-/// Build the structured `list_windows` record for one Linux window.
-///
-/// Emits the canonical cross-platform shape — geometry nested under a
-/// `bounds: {x,y,width,height}` object plus `app_name` / `is_on_screen`,
-/// matching the macOS and Windows backends (#2017) — while KEEPING the
-/// historical flat `x/y/width/height` fields inline as a legacy alias so
-/// existing Linux callers don't break. Fully additive; no field removed,
-/// no schema_version bump.
-///
-pub(crate) fn window_record_json(w: &crate::x11::WindowInfo) -> Value {
-    json!({
-        "window_id": w.xid,
-        "pid": w.pid,
-        "app_name": w.app_name,
-        "title": w.title,
-        // Canonical cross-platform geometry (macOS/Windows parity).
-        "bounds": { "x": w.x, "y": w.y, "width": w.width, "height": w.height },
-        "is_on_screen": w.is_on_screen,
-        "z_index": w.z_index,
-        // Legacy alias: flat fields kept inline for pre-existing callers.
-        "x": w.x, "y": w.y,
-        "width": w.width, "height": w.height,
-    })
-}
-
-#[cfg(test)]
-mod list_windows_tests {
-    use super::*;
-
-    #[test]
-    fn record_has_bounds_and_flat_legacy_fields() {
-        let w = crate::x11::WindowInfo {
-            xid: 42,
-            pid: Some(1234),
-            app_name: "example-app".to_owned(),
-            title: "Example".to_owned(),
-            is_on_screen: true,
-            z_index: Some(3),
-            x: 10,
-            y: 20,
-            width: 300,
-            height: 400,
-        };
-        let rec = window_record_json(&w);
-
-        // Canonical cross-platform shape: nested `bounds` object.
-        let bounds = rec
-            .get("bounds")
-            .expect("record must carry a `bounds` object");
-        assert_eq!(bounds["x"], json!(10));
-        assert_eq!(bounds["y"], json!(20));
-        assert_eq!(bounds["width"], json!(300));
-        assert_eq!(bounds["height"], json!(400));
-
-        // Legacy alias: flat fields must still be present.
-        assert_eq!(rec["x"], json!(10));
-        assert_eq!(rec["y"], json!(20));
-        assert_eq!(rec["width"], json!(300));
-        assert_eq!(rec["height"], json!(400));
-
-        // Cross-platform companions.
-        assert_eq!(rec["app_name"], json!("example-app"));
-        assert_eq!(rec["is_on_screen"], json!(true));
-        assert_eq!(rec["z_index"], json!(3));
-        assert_eq!(rec["window_id"], json!(42));
-        assert_eq!(rec["title"], json!("Example"));
-    }
 }
 
 /// Roles a popup's rows carry: menu entries, and the list / tree / table
@@ -3612,80 +3543,6 @@ pub(crate) fn is_modifier(k: &str) -> bool {
 /// Numeric-aware equality for the `set_value` read-back ("40" == "40.0").
 pub(crate) use cua_driver_core::typed_text::values_agree;
 
-/// Read the true X11 root-window size in pixels: (width, height).
-/// Shared by desktop metadata and screenshot reads.
-pub(crate) fn x11_screen_size() -> anyhow::Result<(u32, u32)> {
-    use x11rb::connection::Connection;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, screen_num) = RustConnection::connect(None)
-        .map_err(|e| anyhow::anyhow!("{e}{}", crate::no_display_hint()))?;
-    let setup = conn.setup();
-    let screen = &setup.roots[screen_num];
-    let w = screen.width_in_pixels as u32;
-    let h = screen.height_in_pixels as u32;
-    // WSLg / headless XWayland quirk: the X server connects but the
-    // root screen advertises a 0-px geometry until a real output is
-    // attached. Returning {width:0,height:0} here would propagate a
-    // success with zero dimensions to the client, which then either
-    // divides by zero when scaling or feeds the value into `int(...)`
-    // after the missing key collapses to None. Fail loudly with an
-    // actionable, typed error instead (never emit a 0/null where the
-    // client expects a usable int). See issue #2005.
-    if w == 0 || h == 0 {
-        anyhow::bail!(
-            "X11 connected but reports a 0x0 root screen — no usable \
-             display geometry.{}",
-            crate::no_display_hint()
-        );
-    }
-    Ok((w, h))
-}
-
-/// Put the desktop image in the exact coordinate frame consumed by desktop
-/// actions. Native Wayland capture buffers may use backing pixels while the
-/// compositor's pointer protocol and reported screen geometry use logical
-/// pixels. Returning the backing image alongside logical dimensions violates
-/// the screenshot-to-action contract and makes every vision-grounded action
-/// miss by the output scale.
-pub(crate) fn normalize_desktop_capture_for_action_frame(
-    image: cua_driver_core::image_utils::CapturedImage,
-    action_width: u32,
-    action_height: u32,
-    max_dim: u32,
-    encoding: cua_driver_core::image_utils::ScreenshotEncoding,
-) -> anyhow::Result<(Vec<u8>, u32, u32, f64)> {
-    use cua_driver_core::image_utils::CapturedImage;
-    if action_width == 0 || action_height == 0 {
-        anyhow::bail!("desktop action frame is empty: {action_width}x{action_height}");
-    }
-
-    let (capture_width, capture_height) = image.dimensions()?;
-    let scale_x = f64::from(capture_width) / f64::from(action_width);
-    let scale_y = f64::from(capture_height) / f64::from(action_height);
-    if (scale_x - scale_y).abs() > 0.01 {
-        anyhow::bail!(
-            "desktop capture {capture_width}x{capture_height} cannot be mapped uniformly to \
-             action frame {action_width}x{action_height} (scale {scale_x:.4}x{scale_y:.4})"
-        );
-    }
-
-    let image = if (capture_width, capture_height) == (action_width, action_height) {
-        image
-    } else {
-        let pixels = crate::capture::pixels(image)?;
-        let resized = image::imageops::resize(
-            &pixels,
-            action_width,
-            action_height,
-            image::imageops::FilterType::Lanczos3,
-        );
-        CapturedImage::Rgba(crate::capture::rgba_frame(resized))
-    };
-    // Scale to the desktop action frame before applying the optional long-edge cap.
-    let (bytes, w, h) = image.encode(max_dim, encoding)?;
-    Ok((bytes, w, h, scale_x))
-}
-
 #[cfg(test)]
 #[tokio::test]
 async fn check_permissions_accepts_the_status_prompt_argument() {
@@ -3829,68 +3686,8 @@ mod pid_window_target_tests {
 }
 
 #[cfg(test)]
-mod desktop_capture_frame_tests {
-    use super::{capture_admission_error, normalize_desktop_capture_for_action_frame};
-    use cua_driver_core::image_utils::ScreenshotEncoding::{Jpeg, Png};
-
-    fn png(width: u32, height: u32) -> cua_driver_core::image_utils::CapturedImage {
-        let rgba = vec![0x7f; (width * height * 4) as usize];
-        cua_driver_core::image_utils::CapturedImage::Png(
-            cua_driver_core::image_utils::encode_rgba_to_png(&rgba, width, height)
-                .expect("encode fixture"),
-        )
-    }
-
-    #[test]
-    fn raw_desktop_frames_apply_the_long_edge_cap_after_logical_scaling() {
-        use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
-        let image = CapturedImage::Rgba(RgbaFrame {
-            width: 80,
-            height: 60,
-            rgba: [20, 60, 80, 255].repeat(80 * 60),
-        });
-        let (png, w, h, scale) =
-            normalize_desktop_capture_for_action_frame(image, 40, 30, 20, Png).unwrap();
-        assert_eq!((w, h, scale), (20, 15, 2.0));
-        let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
-        assert_eq!(decoded.dimensions(), (20, 15));
-        assert_eq!(decoded.get_pixel(0, 0).0, [20, 60, 80, 255]);
-    }
-
-    #[test]
-    fn native_wayland_capture_is_resized_to_the_reported_action_frame() {
-        let (normalized, width, height, scale) =
-            normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1000, 0, Png)
-                .expect("normalize 2x capture");
-
-        assert_eq!((width, height), (1600, 1000));
-        assert_eq!(
-            cua_driver_core::image_utils::png_dimensions(&normalized).unwrap(),
-            (1600, 1000)
-        );
-        assert_eq!(scale, 2.0);
-    }
-
-    #[test]
-    fn nonuniform_capture_mapping_fails_instead_of_distorting_coordinates() {
-        let error = normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1200, 0, Png)
-            .expect_err("nonuniform mapping must fail closed");
-        assert!(error.to_string().contains("cannot be mapped uniformly"));
-    }
-
-    #[test]
-    fn a_jpeg_desktop_capture_keeps_the_action_frame() {
-        let encode = |encoding| {
-            normalize_desktop_capture_for_action_frame(png(320, 200), 160, 100, 80, encoding)
-                .unwrap()
-        };
-        let (png_bytes, w, h, scale) = encode(Png);
-        let (jpeg_bytes, jpeg_w, jpeg_h, jpeg_scale) = encode(Jpeg { quality: 80 });
-        assert_eq!((w, h, scale), (80, 50, 2.0));
-        assert_eq!((jpeg_w, jpeg_h, jpeg_scale), (w, h, scale));
-        assert!(png_bytes.starts_with(b"\x89PNG"));
-        assert!(jpeg_bytes.starts_with(b"\xff\xd8\xff"));
-    }
+mod capture_admission_tests {
+    use super::capture_admission_error;
 
     #[test]
     fn capture_refusal_exposes_specific_code_and_refused_effect() {

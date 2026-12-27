@@ -22,8 +22,6 @@ mod debug_window_info;
 #[cfg(target_os = "windows")]
 mod drag;
 #[cfg(target_os = "windows")]
-mod get_desktop_state;
-#[cfg(target_os = "windows")]
 mod get_window_state;
 #[cfg(target_os = "windows")]
 mod hover;
@@ -32,13 +30,9 @@ mod impl_;
 #[cfg(target_os = "windows")]
 mod invoke_menu;
 #[cfg(target_os = "windows")]
-mod kill_app;
-#[cfg(target_os = "windows")]
 mod launch_app;
 #[cfg(target_os = "windows")]
 mod list_apps;
-#[cfg(target_os = "windows")]
-mod list_windows;
 #[cfg(target_os = "windows")]
 mod press_key;
 #[cfg(target_os = "windows")]

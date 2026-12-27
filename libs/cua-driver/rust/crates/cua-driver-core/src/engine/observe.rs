@@ -9,19 +9,20 @@
 //! saves the image, records the read, and writes the response, in that order,
 //! once for every platform.
 
-use super::{OsBackend, Refusal, WindowTarget};
 use crate::{
     accessibility::{Node, Projection},
     background_input::refusal_codes,
     call::Call,
     image_utils::{CapturedImage, ScreenshotEncoding},
     observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
+    os_backend::{DesktopDetail, OsBackend, RawDesktop, Refusal, WindowTarget},
     protocol::{Content, ToolResult},
     screen_lock::{self, ScreenshotPublish},
     tool_args::{desktop_state_input, ArgsExt},
     tool_schema,
     walk_defaults::{self, WalkDefaults, WalkLimits},
     window_state_view::{self, ViewContext, ViewKey, ViewOptions},
+    wire::{self, append_overlay_note},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_contract::{AgentOverlayCapture, DesktopMetadata, Platform};
@@ -87,7 +88,7 @@ pub struct WindowView {
 }
 
 impl WindowRead {
-    pub(super) fn parse(
+    pub(crate) fn parse(
         args: &Value,
         platform: Platform,
         limits: WalkLimits,
@@ -293,7 +294,7 @@ impl FrameSize {
     }
 }
 
-pub(super) async fn window<B: OsBackend>(
+pub(crate) async fn window<B: OsBackend>(
     os: &B,
     read: WindowRead,
 ) -> Result<ToolResult, ToolResult> {
@@ -589,7 +590,7 @@ impl ResponseParts<'_> {
         if let Some(report) = image.overlay.take() {
             self.structured["agent_overlay_capture"] = json!(report);
             let mut note = String::new();
-            append_summary_note(&mut note, &report);
+            append_overlay_note(&mut note, &report);
             let note = note.trim_start_matches("; ");
             if !note.is_empty() {
                 self.content.push(Content::text(note));
@@ -608,34 +609,91 @@ fn response(content: Vec<Content>, structured: Value) -> ToolResult {
     }
 }
 
-/// Encoded pixels, original capture pixels and desktop input units are
-/// independent on scaled displays.
-pub struct DesktopImage {
-    /// The delivered image, encoded as `encoding`.
-    pub bytes: Vec<u8>,
-    pub encoding: ScreenshotEncoding,
-    pub size: (u32, u32),
-    pub original: (u32, u32),
-    pub screen: (u32, u32),
-    pub scale: f64,
-    pub overlay: AgentOverlayCapture,
-    pub extra: Value,
-    pub note: String,
-    pub windows: String,
+/// A desktop image as delivered. Encoded pixels, original capture pixels and
+/// desktop input units are independent on scaled displays.
+struct DesktopImage {
+    bytes: Vec<u8>,
+    encoding: ScreenshotEncoding,
+    size: (u32, u32),
+    original: (u32, u32),
+    screen: (u32, u32),
+    scale: f64,
+    overlay: AgentOverlayCapture,
+    detail: DesktopDetail,
+}
+
+impl DesktopImage {
+    fn encode(raw: RawDesktop, cap: u32, encoding: ScreenshotEncoding) -> anyhow::Result<Self> {
+        let RawDesktop {
+            capture,
+            screen,
+            scale,
+            overlay,
+            detail,
+        } = raw;
+        let (image, original, density) = match &detail {
+            DesktopDetail::Display => (capture.image, capture.native, 1.0),
+            DesktopDetail::Session { .. } => {
+                let (image, density) = capture.image.fit(screen)?;
+                (image, screen, density)
+            }
+        };
+        let (bytes, width, height) = image.encode(cap, encoding)?;
+        Ok(Self {
+            bytes,
+            encoding,
+            size: (width, height),
+            original,
+            screen,
+            scale: scale.unwrap_or(density),
+            overlay,
+            detail,
+        })
+    }
+}
+
+/// Capture the desktop and encode it once, scaled to the call's own limit, or
+/// else to the one the session is set to.
+fn capture_desktop<B: OsBackend>(
+    os: &B,
+    session: Option<&str>,
+    cap: Option<u32>,
+    encoding: ScreenshotEncoding,
+) -> Result<DesktopImage, Refusal> {
+    let failed = |error: &dyn std::fmt::Display| match B::PLATFORM {
+        Platform::Linux => format!("Capture error: {error}"),
+        _ => format!("Desktop screenshot failed: {error}"),
+    };
+    let cap = cap.unwrap_or_else(|| os.desktop_image_cap(session));
+    let raw = os.capture_display(cap).map_err(|refusal| match refusal {
+        Refusal::Failed(error) => Refusal::failed(failed(&error)),
+        Refusal::DisplayAsleep(why) => Refusal::DisplayAsleep(failed(&why)),
+        refusal => refusal,
+    })?;
+    DesktopImage::encode(raw, cap, encoding).map_err(|error| Refusal::failed(failed(&error)))
 }
 
 /// `frame_note` on a display-only desktop response.
 const DESKTOP_DISPLAY_ONLY_FRAME_NOTE: &str = "Display-only preview; not registered for input actions. Obtain a normal get_desktop_state screenshot before acting.";
 
-pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolResult, ToolResult> {
+pub(crate) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolResult, ToolResult> {
     let call = Call::parse(&args);
     let display_only = args["display_only"] == true;
     let observation_only = display_only || args["_observation_only"] == true;
     let encoding = screenshot_encoding("get_desktop_state", &args);
     let input = desktop_state_input(args)?;
     match input.metadata_only {
-        Some(DesktopMetadata::Display) => return Ok(os.display_info().await?.into()),
-        Some(DesktopMetadata::Pointer) => return Ok(os.pointer_location().await?.into()),
+        Some(DesktopMetadata::Display) => {
+            let os = os.clone();
+            let read = crate::desktop_state::spawn_blocking(move || os.display()).await;
+            return Ok(wire::display(read.map_err(Refusal::task)??));
+        }
+        Some(DesktopMetadata::Pointer) => {
+            let os = os.clone();
+            let read = crate::desktop_state::spawn_blocking(move || os.pointer()).await;
+            let pointer = read.map_err(Refusal::task)??;
+            return Ok(wire::pointer(B::PLATFORM, pointer));
+        }
         None => {}
     }
     let encoding = encoding?;
@@ -644,7 +702,7 @@ pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
         .map(|path| output_path(B::PLATFORM, path));
     let os = os.clone();
     crate::desktop_state::spawn_blocking(move || {
-        let image = os.capture(call.session(), input.max_image_dimension, encoding)?;
+        let image = capture_desktop(&os, call.session(), input.max_image_dimension, encoding)?;
         let mut response = desktop_response(
             B::PLATFORM,
             image,
@@ -679,7 +737,26 @@ fn desktop_response(
     let (w, h) = image.size;
     let (sw, sh) = image.screen;
     let mut content = Vec::with_capacity(2);
-    let mut data = image.extra;
+    let mut data = json!({});
+    let mut caveats = String::new();
+    let mut listed = String::new();
+    if let DesktopDetail::Session {
+        windows,
+        distorted,
+        x11_windows_only,
+    } = &image.detail
+    {
+        data["windows"] = wire::window_records(windows);
+        listed = wire::desktop_windows(windows, f64::from(sw) / f64::from(w.max(1)));
+        if let Some(distorted) = distorted {
+            caveats.push_str(&wire::distorted(distorted));
+            data["distorted_outputs"] = json!(distorted.outputs);
+        }
+        if *x11_windows_only {
+            caveats.push_str(&format!("; this frame has {}", wire::X11_WINDOWS_ONLY));
+            data["capture_coverage"] = json!("x11_windows_only");
+        }
+    }
     if let Some(path) = &file {
         std::fs::write(path, &image.bytes)
             .map_err(|e| Refusal::failed(format!("Desktop screenshot failed: {e}")))?;
@@ -711,8 +788,8 @@ fn desktop_response(
         data["screenshot_original_height"] = json!(image.original.1);
     }
     let mut note = String::new();
-    append_summary_note(&mut note, &image.overlay);
-    note.push_str(&image.note);
+    append_overlay_note(&mut note, &image.overlay);
+    note.push_str(&caveats);
     let mut summary = match platform {
         Platform::Linux => {
             let frame_scale = f64::from(sw) / f64::from(w.max(1));
@@ -727,10 +804,7 @@ fn desktop_response(
                 );
             }
             let output = file.map(|p| format!(" written to {p}")).unwrap_or_default();
-            format!(
-                "\u{2705} Desktop screenshot {w}x{h}{output} (screen {sw}x{sh}{note}){}",
-                image.windows
-            )
+            format!("\u{2705} Desktop screenshot {w}x{h}{output} (screen {sw}x{sh}{note}){listed}")
         }
         Platform::Macos => format!(
             "desktop screenshot {w}x{h} px (screen {sw}x{sh} pts @ {}x){note}",
@@ -745,20 +819,6 @@ fn desktop_response(
     }
     content.push(Content::text(summary));
     Ok(response(content, data))
-}
-
-/// Append the one-line caveat an agent reading only the text content needs:
-/// nothing for a clean capture, the reason when overlay pixels may be present.
-pub fn append_summary_note(summary: &mut String, report: &AgentOverlayCapture) {
-    if report.is_clean() {
-        return;
-    }
-    summary.push_str("; the Driver's agent cursor overlay may appear in this image");
-    if let Some(reason) = &report.reason {
-        summary.push_str(" (");
-        summary.push_str(reason);
-        summary.push(')');
-    }
 }
 
 /// An encoded image, written to a file or held as a content part.
@@ -830,6 +890,7 @@ mod window_tests;
 mod tests {
     use super::*;
     use crate::observations::Observations;
+    use crate::os_backend::{Distorted, RawCapture};
     use crate::snapshot_test_support::Payload;
 
     /// Read a window with a screenshot, read it again without one, then resolve
@@ -887,9 +948,7 @@ mod tests {
             screen: (8, 4),
             scale: 1.0,
             overlay: AgentOverlayCapture::not_present(),
-            extra: json!({}),
-            note: String::new(),
-            windows: String::new(),
+            detail: DesktopDetail::Display,
         }
     }
 
@@ -929,6 +988,86 @@ mod tests {
                 assert_eq!(data["screenshot_original_height"], 4);
             }
         }
+    }
+
+    fn raw_desktop(size: (u32, u32), screen: (u32, u32), detail: DesktopDetail) -> RawDesktop {
+        let pixels = [20, 60, 80, 255].repeat((size.0 * size.1) as usize);
+        RawDesktop {
+            capture: RawCapture {
+                image: CapturedImage::Rgba(crate::image_utils::RgbaFrame {
+                    width: size.0,
+                    height: size.1,
+                    rgba: pixels,
+                }),
+                native: (302, 196),
+            },
+            screen,
+            scale: matches!(detail, DesktopDetail::Display).then_some(2.0),
+            overlay: AgentOverlayCapture::not_present(),
+            detail,
+        }
+    }
+
+    fn session() -> DesktopDetail {
+        DesktopDetail::Session {
+            windows: Vec::new(),
+            distorted: None,
+            x11_windows_only: false,
+        }
+    }
+
+    /// The OS already scaled the frame, so it is encoded as it is and still
+    /// reports the display's full size.
+    #[test]
+    fn a_display_keeps_its_own_size_beside_the_delivered_one() {
+        for encoding in [
+            ScreenshotEncoding::Png,
+            ScreenshotEncoding::Jpeg { quality: 85 },
+        ] {
+            let raw = raw_desktop((136, 88), (151, 98), DesktopDetail::Display);
+            let image = DesktopImage::encode(raw, 136, encoding).unwrap();
+            assert_eq!((image.size, image.original), ((136, 88), (302, 196)));
+            assert_eq!((image.screen, image.scale), ((151, 98), 2.0));
+        }
+    }
+
+    #[test]
+    fn a_session_capture_is_fitted_to_the_action_frame_before_the_cap() {
+        let raw = raw_desktop((80, 60), (40, 30), session());
+        let image = DesktopImage::encode(raw, 20, ScreenshotEncoding::Png).unwrap();
+        assert_eq!((image.size, image.original), ((20, 15), (40, 30)));
+        assert_eq!(image.scale, 2.0, "how much denser the capture was");
+        let shown = CapturedImage::Png(image.bytes).into_rgba().unwrap();
+        assert_eq!(shown.rgba[..4], [20, 60, 80, 255]);
+
+        let skewed = raw_desktop((320, 200), (160, 120), session());
+        let error = DesktopImage::encode(skewed, 0, ScreenshotEncoding::Png).err();
+        let error = error.expect("a skewed capture would misplace every point");
+        assert!(error.to_string().contains("cannot be mapped uniformly"));
+    }
+
+    #[test]
+    fn a_partial_or_distorted_session_capture_says_so() {
+        let mut image = desktop_image(ScreenshotEncoding::Png);
+        image.detail = DesktopDetail::Session {
+            windows: Vec::new(),
+            distorted: Some(Distorted {
+                outputs: vec!["DP-1".into()],
+                by: "KWin 6.1".into(),
+            }),
+            x11_windows_only: true,
+        };
+        let result =
+            desktop_response(Platform::Linux, image, None, true, |_, _, _| Ok(None)).unwrap();
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["capture_coverage"], "x11_windows_only");
+        assert_eq!(data["distorted_outputs"], json!(["DP-1"]));
+        let Some(Content::Text { text, .. }) = result.content.last() else {
+            panic!("a summary follows the image");
+        };
+        assert!(text.contains("KWin 6.1 captures rotated output DP-1 distorted"));
+        assert!(text.contains("native Wayland windows are missing"));
+        assert!(text.contains("Visible windows: none"));
     }
 
     #[test]

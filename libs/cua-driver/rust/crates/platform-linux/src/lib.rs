@@ -47,6 +47,9 @@ pub(crate) mod x11_mpx_pool;
 pub mod input;
 
 #[cfg(target_os = "linux")]
+mod os;
+
+#[cfg(target_os = "linux")]
 pub mod tty;
 
 #[cfg(target_os = "linux")]

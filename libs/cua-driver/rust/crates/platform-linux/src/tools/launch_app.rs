@@ -6,7 +6,7 @@ use cua_driver_core::os_backend::{Answer, Refusal};
 use cua_driver_core::tool::Tool;
 use serde_json::{json, Value};
 
-use super::impl_::{chromium_family_program, exec_basename, window_record_json};
+use super::impl_::{chromium_family_program, exec_basename};
 
 /// Spawn a launcher command line (an executable plus arguments, e.g. an XDG
 /// `Exec=` value with field codes stripped) in the background and return the
@@ -431,7 +431,11 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Resul
             .await
             .unwrap_or_else(|_| LaunchedWindows::default());
             let has_windows = !resolved.windows.is_empty();
-            let windows: Vec<Value> = resolved.windows.iter().map(window_record_json).collect();
+            let windows: Vec<Value> = resolved
+                .windows
+                .iter()
+                .map(|w| cua_driver_core::wire::window(&w.into()))
+                .collect();
             let mut text = message;
             let mut structured = json!({
                 "pid": resolved.pid,

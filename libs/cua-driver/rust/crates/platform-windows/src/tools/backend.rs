@@ -2,16 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::impl_::ToolState;
+use crate::os::{process, screen, windows};
 use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
-    image_utils::ScreenshotEncoding,
     os_backend::{
-        ActivateWindow, Answer, AppList, Click, CursorCommand, DeliveryOutcome, DesktopImage,
-        Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, Launch, Menu,
-        OsBackend, RawWindowObservation, Refusal, Scroll, Text, WindowFilter, WindowList,
-        WindowRead, WindowTarget,
+        ActivateWindow, Answer, AppList, Click, CursorCommand, DeliveryOutcome, Display, Drag,
+        FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, KillFault, Launch, Menu,
+        OsBackend, Pid, Pointer, RawDesktop, RawWindowObservation, Refusal, Scroll, Terminated,
+        Text, WindowInventory, WindowRead, WindowScope, WindowTarget,
     },
     screen_lock::ScreenshotPublish,
 };
@@ -122,13 +122,8 @@ impl OsBackend for Native {
     ) -> Result<FrameFailure, Refusal> {
         Err(Refusal::failed(format!("Error: {error}")))
     }
-    fn capture(
-        &self,
-        session: Option<&str>,
-        cap: Option<u32>,
-        encoding: ScreenshotEncoding,
-    ) -> Result<DesktopImage, Refusal> {
-        self.capture_desktop(session, cap, encoding)
+    fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
+        Ok(screen::capture_display()?)
     }
     fn publish_desktop(
         &self,
@@ -157,14 +152,17 @@ impl OsBackend for Native {
                 Refusal::failed(format!("Desktop capture publication failed: {error}"))
             })
     }
-    async fn display_info(&self) -> Result<Display, Refusal> {
-        Ok(super::get_desktop_state::display_metadata())
+    fn display(&self) -> Result<Display, Refusal> {
+        Ok(screen::display())
     }
-    async fn pointer_location(&self) -> Result<Answer, Refusal> {
-        super::get_desktop_state::pointer_metadata().await
+    fn pointer(&self) -> Result<Option<Pointer>, Refusal> {
+        screen::pointer()
     }
-    fn windows(&self, filter: WindowFilter) -> Result<WindowList, Refusal> {
-        super::list_windows::windows(filter)
+    fn windows(&self, scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
+        Ok(windows::list(scope))
+    }
+    fn front_app(&self) -> Option<(Pid, String)> {
+        Some(windows::front_app())
     }
     async fn activate(&self, target: ActivateWindow) -> Result<Answer, Refusal> {
         self.bring_to_front(target).await
@@ -175,8 +173,8 @@ impl OsBackend for Native {
     async fn launch(&self, launch: Launch) -> Result<Answer, Refusal> {
         super::launch_app::launch(launch).await
     }
-    async fn kill(&self, pid: u32) -> Result<Answer, Refusal> {
-        super::kill_app::kill(pid).await
+    fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
+        process::terminate(pid)
     }
     fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String> {
         super::set_window_frame::set_frame(input)

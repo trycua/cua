@@ -236,7 +236,7 @@ impl super::backend::Native {
             let (x, y) = point.expect("desktop scroll requires a point");
             let direction = direction.as_str();
             let (x, y) = resolve_desktop_scroll_point(&call, x, y, || {
-                super::get_desktop_state::main_screen_size().map_or(1.0, |(_, _, s)| s)
+                crate::os::screen::main_screen_size().map_or(1.0, |(_, _, s)| s)
             })?;
             super::desktop_pointer_guard::check("scroll", &call, vec![(x, y)]).await?;
             let prompt = call.prompt;

@@ -92,6 +92,7 @@ pub mod driver_surface;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;
+mod engine;
 pub mod health_report;
 pub mod image_defaults;
 pub mod image_utils;
@@ -142,6 +143,7 @@ pub mod window_inspection;
 pub mod window_observation;
 pub mod window_state_view;
 pub mod window_target;
+pub mod wire;
 
 pub use cua_driver_contract::TOOL_INVOCATION_FAILED_CODE;
 pub use recording::{video, RecordingSession};

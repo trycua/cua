@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::OsBackend;
 use crate::{
     launch_guard::{contains_remote_debugging_flag, REMOTE_DEBUGGING_LAUNCH_REFUSAL},
+    os_backend::{OsBackend, Refusal},
     protocol::ToolResult,
     tool::ProtectedResourceScopeError,
     tool_args::ArgsExt,
+    wire,
 };
 use cua_driver_contract::{AppInfo, Platform};
 use serde_json::{json, Map, Value};
@@ -26,7 +27,7 @@ pub struct Launch {
 }
 
 impl Launch {
-    pub(super) fn parse(args: &Value) -> Result<Self, ToolResult> {
+    pub(crate) fn parse(args: &Value) -> Result<Self, ToolResult> {
         let launch = Self {
             launch_path: args.opt_str("launch_path"),
             path: args.opt_str("path"),
@@ -81,7 +82,7 @@ pub struct WindowFilter {
 }
 
 impl WindowFilter {
-    pub(super) fn parse(args: &Value) -> Result<Self, ToolResult> {
+    pub(crate) fn parse(args: &Value) -> Result<Self, ToolResult> {
         Ok(Self {
             pid: args
                 .get("pid")
@@ -94,7 +95,7 @@ impl WindowFilter {
     }
 }
 
-pub(super) async fn process_scope(
+pub(crate) async fn process_scope(
     os: &impl OsBackend,
     args: &Value,
 ) -> Result<Value, ProtectedResourceScopeError> {
@@ -111,9 +112,19 @@ pub(super) async fn process_scope(
     Ok(json!({ "kind": "process_instance", "fingerprint": fingerprint }))
 }
 
+pub(crate) async fn kill<B: OsBackend>(os: &B, args: &Value) -> Result<ToolResult, ToolResult> {
+    let pid = kill_target(os, args).await?;
+    let os = os.clone();
+    let ended = crate::desktop_state::spawn_blocking(move || os.terminate(pid))
+        .await
+        .map_err(Refusal::task)?;
+    let ended = ended.map_err(|fault| Refusal::Kill { pid, fault })?;
+    Ok(wire::terminated(pid, ended))
+}
+
 /// Re-check the approved process instance at the termination boundary, even
 /// when consent preflight and native dispatch are separated by a lane wait.
-pub(super) async fn kill_target<B: OsBackend>(os: &B, args: &Value) -> Result<u32, ToolResult> {
+async fn kill_target<B: OsBackend>(os: &B, args: &Value) -> Result<u32, ToolResult> {
     if let Some(expected) = args.get("_protected_process_fingerprint") {
         let current = process_scope(os, args)
             .await
@@ -224,61 +235,12 @@ impl Applications {
     }
 }
 
-pub type AppList = Vec<(AppInfo, Vec<Value>)>;
-
-pub(super) async fn list<B: OsBackend>(os: &B) -> Result<ToolResult, ToolResult> {
+pub(crate) async fn list<B: OsBackend>(os: &B) -> Result<ToolResult, ToolResult> {
     let os = os.clone();
     let apps = crate::desktop_state::spawn_blocking(move || os.applications())
         .await
-        .map_err(super::Refusal::task)?;
-    Ok(report(B::PLATFORM, apps))
-}
-
-fn report(platform: Platform, apps: AppList) -> ToolResult {
-    let total = apps.len();
-    let mac = platform == Platform::Macos;
-    let mut lines = Vec::new();
-    let mut processes = Vec::new();
-    let mut rows = Vec::with_capacity(total);
-    for (app, windows) in apps {
-        if app.running {
-            let bundle = app
-                .bundle_id
-                .as_deref()
-                .filter(|_| mac)
-                .map(|b| format!(" [{b}]"))
-                .unwrap_or_default();
-            lines.push(format!("- {} (pid {}){bundle}", app.name, app.pid));
-            if !mac {
-                processes.push(json!({"pid":app.pid,"name":app.name}));
-            }
-        }
-        let mut row = json!(app);
-        if !mac {
-            // Earlier clients expect explicit nulls and a window array.
-            for field in ["bundle_id", "kind", "last_used", "launch_path"] {
-                if row.get(field).is_none() {
-                    row[field] = Value::Null;
-                }
-            }
-            row["windows"] = Value::Array(windows);
-        }
-        rows.push(row);
-    }
-    let count = lines.len();
-    lines.insert(
-        0,
-        format!(
-            "✅ Found {total} app(s): {count} running, {} installed-not-running.",
-            total - count
-        ),
-    );
-    let mut data = json!({});
-    data["apps"] = Value::Array(rows);
-    if !mac {
-        data["processes"] = Value::Array(processes);
-    }
-    ToolResult::text(lines.join("\n")).with_structured(data)
+        .map_err(Refusal::task)?;
+    Ok(wire::app_list(B::PLATFORM, apps))
 }
 
 #[cfg(test)]
@@ -286,7 +248,7 @@ mod tests {
     use super::*;
 
     fn mac_record(app: AppInfo) -> Value {
-        report(Platform::Macos, vec![(app, vec![])])
+        wire::app_list(Platform::Macos, vec![(app, vec![])])
             .structured_content
             .unwrap()["apps"][0]
             .take()
@@ -405,7 +367,9 @@ mod tests {
         );
         assert!(apps[1].active && !apps[0].active && !apps[3].running);
         let rows = apps.into_iter().map(|a| (a, vec![])).collect();
-        let report = report(Platform::Windows, rows).structured_content.unwrap();
+        let report = wire::app_list(Platform::Windows, rows)
+            .structured_content
+            .unwrap();
         assert_eq!(report["processes"].as_array().unwrap().len(), 3);
         assert_eq!(report["apps"][3]["launch_path"], "/c/demo");
         assert_eq!(report["apps"][0]["windows"], json!([]));

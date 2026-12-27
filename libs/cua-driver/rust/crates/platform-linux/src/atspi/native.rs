@@ -1276,24 +1276,20 @@ struct NodeProperties {
     description: Option<String>,
 }
 
-/// Every property of the proxy's interface in one round trip. Only for a peer
-/// that [`batches_properties`], or WebKitGTK's web process.
-async fn all_properties(proxy: &zbus::Proxy<'_>) -> zbus::Result<zbus::Message> {
-    proxy
+/// Name, ChildCount and Description in one round trip. Only for a peer that
+/// [`batches_properties`], or WebKitGTK's web process.
+async fn node_properties(acc: &AccessibleProxy<'_>) -> Result<NodeProperties> {
+    let proxy = acc.inner();
+    let reply = proxy
         .connection()
         .call_method(
             Some(proxy.destination()),
             proxy.path(),
             Some("org.freedesktop.DBus.Properties"),
             "GetAll",
-            &(proxy.interface(),),
+            &("org.a11y.atspi.Accessible",),
         )
-        .await
-}
-
-/// Name, ChildCount and Description, by [`all_properties`].
-async fn node_properties(acc: &AccessibleProxy<'_>) -> Result<NodeProperties> {
-    let reply = all_properties(acc.inner()).await?;
+        .await?;
     let body = reply.body();
     let mut all: HashMap<&str, zbus::zvariant::Value<'_>> = body.deserialize()?;
     let mut text = |key| {
@@ -1316,50 +1312,26 @@ fn has_range(role: &str) -> bool {
     matches!(role, "slider" | "spin button" | "spin box")
 }
 
-type ValueAndRange = (f64, Option<(f64, f64)>);
-
-/// The current value and its bounds, by [`all_properties`].
-async fn value_properties(value: &ValueProxy<'_>) -> Result<ValueAndRange> {
-    let reply = all_properties(value.inner()).await?;
-    let body = reply.body();
-    let mut all: HashMap<&str, zbus::zvariant::Value<'_>> = body.deserialize()?;
-    let mut number = |key| all.remove(key).and_then(|value| f64::try_from(value).ok());
-    let current = number("CurrentValue").ok_or_else(|| anyhow!("no CurrentValue"))?;
-    let range = number("MinimumValue").zip(number("MaximumValue"));
-    Ok((current, range))
-}
-
-/// The current value and, for a role that [`has_range`], the bounds around it
-/// if the plan wants them.
+/// The current value and, when `wants_range`, the bounds around it.
+///
+/// Never by `Properties.GetAll`: libatk-bridge aborts the application on it
+/// when one bound is unset, as on a slider in Chrome's own toolbar. A single
+/// `Get` of that bound only fails.
 async fn read_value(
     acc: &AccessibleProxy<'_>,
-    role: &str,
-    plan: ReadPlan,
-) -> Option<ValueAndRange> {
+    wants_range: bool,
+) -> Option<(f64, Option<(f64, f64)>)> {
     let value = interface_of::<ValueProxy<'_>>(acc).await?;
-    if !plan.wants_range || !has_range(role) {
+    if !wants_range {
         return Some((call(value.current_value()).await?.ok()?, None));
     }
-    let batch = if plan.batch_properties {
-        call(value_properties(&value))
-            .await?
-            .inspect_err(|error| dlog!("  Value GetAll failed: {error:#}"))
-            .ok()
-    } else {
-        None
-    };
-    let (current, range) = match batch {
-        Some(read) => read,
-        None => {
-            let (current, min, max) = tokio::join!(
-                call(value.current_value()),
-                call(value.minimum_value()),
-                call(value.maximum_value())
-            );
-            let range = min.and_then(Result::ok).zip(max.and_then(Result::ok));
-            (current?.ok()?, range)
-        }
-    };
+    let (current, min, max) = tokio::join!(
+        call(value.current_value()),
+        call(value.minimum_value()),
+        call(value.maximum_value())
+    );
+    let current = current?.ok()?;
+    let range = min.and_then(Result::ok).zip(max.and_then(Result::ok));
     let range = range.filter(|&(min, max)| (min..=max).contains(&current));
     Some((current, range))
 }
@@ -3870,7 +3842,7 @@ fn web_view_of(bus: &str, parent: Option<(u64, Option<&str>)>, key: u64) -> Opti
 /// How to read one node in the fewest calls its provider answers correctly.
 #[derive(Clone, Copy)]
 struct ReadPlan {
-    /// See [`all_properties`].
+    /// See [`node_properties`].
     batch_properties: bool,
     /// See [`has_range`].
     wants_range: bool,
@@ -4062,7 +4034,8 @@ async fn read_node<'a>(
     };
     let value = async {
         if has_value {
-            let (current, range) = read_value(&acc, &role_lower, plan).await?;
+            let (current, range) =
+                read_value(&acc, plan.wants_range && has_range(&role_lower)).await?;
             Some((Some(format_value(current)), range))
         } else if role_lower == "combo box"
             && !has_editable
@@ -4257,19 +4230,9 @@ mod node_read_tests {
                 conn.reply(&header, &vec![bits as u32, (bits >> 32) as u32])
                     .await
             }
-            "GetAll:Accessible" | "GetAll:Value" if is("refuses") => {
+            "GetAll:Accessible" if is("refuses") => {
                 conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
                     .await
-            }
-            "GetAll:Value" => {
-                let mut all: HashMap<_, _> = ["CurrentValue", "MinimumValue", "MaximumValue"]
-                    .into_iter()
-                    .filter_map(|property| Some((property, number(&path, property)?)))
-                    .collect();
-                if is("valueless") {
-                    all.remove("CurrentValue");
-                }
-                conn.reply(&header, &all).await
             }
             "GetAll:Accessible" => {
                 let all: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::from([
@@ -4463,36 +4426,29 @@ mod node_read_tests {
     }
 
     #[test]
-    fn a_range_is_read_only_when_wanted_and_in_one_call_where_it_can_be() {
+    fn a_range_is_read_only_when_wanted_and_never_with_get_all() {
         let Some(app) = app() else { return };
-        let single = ReadPlan {
+        let ranged = |plan| ReadPlan {
             wants_range: true,
-            ..ONE_BY_ONE
-        };
-        let batched = ReadPlan {
-            wants_range: true,
-            ..GTK
+            ..plan
         };
         let one = &["Get:CurrentValue"][..];
         let gets = &["Get:CurrentValue", "Get:MaximumValue", "Get:MinimumValue"][..];
-        let batch = &["GetAll:Value"][..];
-        let both = &[gets, batch].concat()[..];
-        let range = Some((-10., 20.));
         for (path, plan, value, range, calls) in [
-            ("/slider", single, "4.0", range, gets),
-            ("/slider", batched, "4.0", range, batch),
+            (
+                "/slider",
+                ranged(ONE_BY_ONE),
+                "4.0",
+                Some((-10., 20.)),
+                gets,
+            ),
+            ("/slider", ranged(GTK), "4.0", Some((-10., 20.)), gets),
             ("/slider", ONE_BY_ONE, "4.0", None, one),
             ("/slider", GTK, "4.0", None, one),
-            ("/slider/refuses", batched, "4.0", range, both),
-            ("/slider/valueless", batched, "4.0", range, both),
-            ("/slider/no_maximum", single, "4.0", None, gets),
-            ("/slider/no_maximum", batched, "4.0", None, batch),
-            ("/slider/bad_maximum", single, "4.0", None, gets),
-            ("/slider/bad_maximum", batched, "4.0", None, batch),
-            ("/slider/outside", single, "21.0", None, gets),
-            ("/slider/outside", batched, "21.0", None, batch),
-            ("/progress", single, "4.0", None, one),
-            ("/progress", batched, "4.0", None, one),
+            ("/slider/no_maximum", ranged(GTK), "4.0", None, gets),
+            ("/slider/bad_maximum", ranged(GTK), "4.0", None, gets),
+            ("/slider/outside", ranged(GTK), "21.0", None, gets),
+            ("/progress", ranged(GTK), "4.0", None, one),
         ] {
             let (facts, mut asked) = app.read(&app.name, path, plan);
             asked.retain(|call| call.contains("Value"));

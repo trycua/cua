@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.46.4](https://github.com/trycua/cua/compare/cua-spaces-v0.46.3...cua-spaces-v0.46.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** unlock InstanceLock on drop ([#10705](https://github.com/trycua/cua/issues/10705)) ([a949a6a](https://github.com/trycua/cua/commit/a949a6ab5ae3f482d42ac5785bc1367faf6ddcbc))
+* **cua-volume:** release replica state lock during owner disk I/O and harden takeover recovery ([#10709](https://github.com/trycua/cua/issues/10709)) ([8f7330a](https://github.com/trycua/cua/commit/8f7330ab16135a9ef160e361e500557883f136ca))
+* **spaces-macos:** bundle cua 0.36.0 in Cua Spaces ([#10696](https://github.com/trycua/cua/issues/10696)) ([c94d724](https://github.com/trycua/cua/commit/c94d724db3c618f538d2c1769ab4d4bc97912771))
+* **spaces-macos:** bundle cua 0.36.1 in Cua Spaces ([#10706](https://github.com/trycua/cua/issues/10706)) ([d3fe2bc](https://github.com/trycua/cua/commit/d3fe2bc03e4f906ea0c72f19374b444dd9024efc))
+
 ## [0.46.3](https://github.com/trycua/cua/compare/cua-spaces-v0.46.2...cua-spaces-v0.46.3) (2026-12-27)
 
 

@@ -1244,7 +1244,7 @@ async fn writes_made_while_apart_by_the_machine_that_takes_over_reach_the_other(
 /// log records) and reaches the other machine whole.
 #[tokio::test]
 async fn a_batch_of_files_is_one_write_at_the_owner_and_reaches_the_other_machine() {
-    let sim = Sim::new(&[("studio", 9000), ("laptop", 2000)]).await;
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], disk_tolerant_fast()).await;
     group_ready(&sim, "studio").await;
     let items: Vec<(String, Vec<u8>)> = (0..300)
         .map(|i| {
@@ -1279,5 +1279,176 @@ async fn a_batch_of_files_is_one_write_at_the_owner_and_reaches_the_other_machin
     for (k, v) in items.iter().step_by(37) {
         assert_eq!(&sim.get("laptop").store.get(k, None).await.unwrap().0, v);
     }
+    sim.shutdown().await;
+}
+
+/// A disk that stops taking `m`'s writes until the guard is dropped: the
+/// store's own lock, held by someone else.
+fn stall_disk(m: &M) -> std::fs::File {
+    std::fs::create_dir_all(m.store.root()).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(m.store.root().join(".lock"))
+        .unwrap();
+    f.lock().unwrap();
+    f
+}
+
+/// Waits until a write of `m` is on its way to the (stalled) disk.
+async fn write_under_way(m: &M) {
+    let intent = m.dir.path().join("replica/intent.json");
+    eventually("the write reaches the disk", 10, || async {
+        intent.is_file()
+    })
+    .await;
+}
+
+/// A slow disk is not a dead machine: while a batch waits for the disk, the
+/// owner answers heartbeats and status, and nobody takes the volume from it.
+#[tokio::test]
+async fn an_owner_whose_disk_is_slow_keeps_answering_and_keeps_the_volume() {
+    let cfg = disk_tolerant_fast();
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], cfg.clone()).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    let epoch = studio.node.status().await.epoch;
+    let disk = stall_disk(studio);
+    let items: Vec<_> = (0..20)
+        .map(|i| (format!("agents/ada/slow/f{i}"), vec![i]))
+        .collect();
+    let backend = studio.backend.clone();
+    let write = tokio::spawn(async move { backend.put_many(items).await });
+    write_under_way(studio).await;
+    // Longer than the silence that counts as a death.
+    let end = Instant::now() + cfg.timing.floor + cfg.timing.confirm + Duration::from_secs(2);
+    let mut waits = vec![];
+    while Instant::now() < end {
+        let t0 = Instant::now();
+        // The disk stays stalled meanwhile, so an answer cannot have waited
+        // for it.
+        tokio::time::timeout(Duration::from_secs(5), studio.node.status())
+            .await
+            .expect("the status waits for the disk");
+        waits.push(t0.elapsed());
+        let seen = laptop.node.status().await;
+        assert_ne!(seen.peers[0].health, "down", "a slow disk looked dead");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    waits.sort();
+    let typical = waits[waits.len() / 2];
+    assert!(
+        typical < Config::fast().timing.floor,
+        "answers took {typical:?}"
+    );
+    assert!(!write.is_finished(), "the disk was not stalled");
+    drop(disk);
+    assert_eq!(write.await.unwrap().unwrap().len(), 20);
+    eventually("the batch is on the laptop", 20, || async {
+        heads(laptop).await.len() == 20 && converged(&sim, &["studio", "laptop"]).await
+    })
+    .await;
+    for m in [studio, laptop] {
+        let s = m.node.status().await;
+        assert_eq!((s.owner.as_str(), s.epoch), ("studio", epoch));
+    }
+    sim.shutdown().await;
+}
+
+/// The laptop takes the volume while the studio's writes wait for the disk.
+/// Returns once the studio knows, its disk still stalled.
+async fn lose_the_volume_mid_write(sim: &Sim, lease: &str) {
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    write_under_way(studio).await;
+    sim.cut("studio", "laptop");
+    needs_authority(laptop, lease).await;
+    sim.heal("studio", "laptop");
+    let learned = eventually("the studio learns it lost the volume", 15, || async {
+        let s = studio.node.status().await;
+        !s.i_own && s.peers[0].connected
+    });
+    // An owner that cannot answer while it writes would hang here.
+    tokio::time::timeout(Duration::from_secs(20), learned)
+        .await
+        .expect("the status waits for the disk");
+}
+
+/// Stays with the laptop once it took over.
+fn no_handback() -> Config {
+    let mut cfg = disk_tolerant_fast();
+    cfg.handback_after = Duration::from_secs(3600);
+    cfg
+}
+
+/// The era moves while a batch is being written without the state lock: the
+/// batch goes through the new owner, and no head is left that its log does
+/// not know.
+#[tokio::test]
+async fn a_batch_the_volume_moved_away_from_goes_through_the_new_owner() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    studio
+        .backend
+        .put("agents/ada/f0", b"old".to_vec(), Condition::None)
+        .await
+        .unwrap();
+    let items: Vec<_> = (0..20)
+        .map(|i| (format!("agents/ada/f{i}"), format!("new {i}").into_bytes()))
+        .collect();
+    let disk = stall_disk(studio);
+    let (backend, batch) = (studio.backend.clone(), items.clone());
+    let write = tokio::spawn(async move { backend.put_many(batch).await });
+    lose_the_volume_mid_write(&sim, "agents/ada/.cua-lease").await;
+    drop(disk);
+    let metas = write.await.unwrap().unwrap();
+    eventually(
+        "both hold the batch as the laptop ordered it",
+        20,
+        || async {
+            let (a, b) = (
+                studio.store.list("").await.unwrap(),
+                laptop.store.list("").await.unwrap(),
+            );
+            // Versions too: a head of the studio's own would differ.
+            a == b && a.len() == 21
+        },
+    )
+    .await;
+    for ((key, bytes), meta) in items.iter().zip(&metas) {
+        let (got, head) = laptop.store.get(key, None).await.unwrap();
+        assert_eq!((&got, &head), (bytes, meta));
+    }
+    let s = studio.node.status().await;
+    assert_eq!((s.owner.as_str(), s.conflict_copies), ("laptop", 0));
+    assert!(s.pending.is_empty());
+    sim.shutdown().await;
+}
+
+/// A lease the studio was still writing when the laptop took the volume and
+/// granted the same lease must not be granted twice.
+#[tokio::test]
+async fn a_lease_is_not_granted_by_an_owner_that_lost_the_volume_while_writing_it() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    const LEASE: &str = "agents/ada/.cua-lease";
+    let disk = stall_disk(studio);
+    let backend = studio.backend.clone();
+    let write = tokio::spawn(async move {
+        backend
+            .put(LEASE, b"studio".to_vec(), Condition::IfNoneMatch)
+            .await
+    });
+    lose_the_volume_mid_write(&sim, LEASE).await;
+    drop(disk);
+    let e = write.await.unwrap().unwrap_err();
+    assert_eq!(e.tag(), "precondition_failed", "{e}");
+    eventually("both hold the laptop's lease", 20, || async {
+        converged(&sim, &["studio", "laptop"]).await
+            && laptop.store.get(LEASE, None).await.unwrap().0 == b"x"
+    })
+    .await;
     sim.shutdown().await;
 }

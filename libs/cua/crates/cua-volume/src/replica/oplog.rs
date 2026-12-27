@@ -241,15 +241,24 @@ impl OpLog {
     }
 
     /// Drops every record after `keep` and returns them (newest first):
-    /// the divergent tail.
+    /// the divergent tail. They stay when the disk refuses.
     pub fn cut_after(&mut self, keep: Pos) -> Result<Vec<Record>> {
         let i = self.recs.partition_point(|r| r.pos <= keep);
-        let mut tail: Vec<Record> = self.recs.drain(i..).collect();
-        tail.reverse();
-        if !tail.is_empty() {
-            self.rewrite()?;
+        let mut tail = self.recs.split_off(i);
+        if !tail.is_empty()
+            && let Err(e) = self.rewrite()
+        {
+            self.recs.append(&mut tail);
+            return Err(e);
         }
+        tail.reverse();
         Ok(tail)
+    }
+
+    /// Whether this log was ever at `pos`, as far as it reaches back. A
+    /// position whose record was cut is not one of its own.
+    pub fn passed(&self, pos: Pos) -> bool {
+        pos == self.floor || self.has(pos)
     }
 
     /// Whether the record at `pos` is held.

@@ -239,22 +239,18 @@ impl FsBackend {
         }
     }
 
-    /// Many unconditional writes under one lock, on a few threads (each file
-    /// is still written, synced and renamed into place on its own).
-    fn put_many_blocking(&self, items: Vec<(String, Vec<u8>)>) -> Result<Vec<ObjectMeta>> {
-        let _lock = self.lock()?;
+    /// Runs `f` over `items` on a few threads; the results keep their order.
+    fn on_threads<T: Sync, R: Send>(
+        items: &[T],
+        f: impl Fn(&T) -> Result<R> + Sync,
+    ) -> Result<Vec<R>> {
         const THREADS: usize = 8;
         let chunk = items.len().div_ceil(THREADS).max(1);
-        let results: Vec<Result<Vec<ObjectMeta>>> = std::thread::scope(|s| {
+        let f = &f;
+        let results: Vec<Result<Vec<R>>> = std::thread::scope(|s| {
             let handles: Vec<_> = items
                 .chunks(chunk)
-                .map(|part| {
-                    s.spawn(move || {
-                        part.iter()
-                            .map(|(k, b)| self.put_locked_with(k, b, false))
-                            .collect::<Result<Vec<_>>>()
-                    })
-                })
+                .map(|part| s.spawn(move || part.iter().map(f).collect::<Result<Vec<_>>>()))
                 .collect();
             handles
                 .into_iter()
@@ -264,18 +260,31 @@ impl FsBackend {
                 })
                 .collect()
         });
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(items.len());
         for r in results {
             out.extend(r?);
         }
-        // One full barrier for the whole batch.
+        Ok(out)
+    }
+
+    /// The full disk barrier that ends a batch (store lock held).
+    fn batch_barrier(&self) -> Result<()> {
+        // Opened for writing: Windows refuses FlushFileBuffers on a
+        // read-only handle (Access is denied).
+        OpenOptions::new()
+            .write(true)
+            .open(self.root.join(".lock"))?
+            .sync_all()?;
+        Ok(())
+    }
+
+    /// Many unconditional writes under one lock, on a few threads (each file
+    /// is still written, synced and renamed into place on its own).
+    fn put_many_blocking(&self, items: Vec<(String, Vec<u8>)>) -> Result<Vec<ObjectMeta>> {
+        let _lock = self.lock()?;
+        let out = Self::on_threads(&items, |(k, b)| self.put_locked_with(k, b, false))?;
         if !out.is_empty() {
-            // Opened for writing: Windows refuses FlushFileBuffers on a
-            // read-only handle (Access is denied).
-            OpenOptions::new()
-                .write(true)
-                .open(self.root.join(".lock"))?
-                .sync_all()?;
+            self.batch_barrier()?;
         }
         Ok(out)
     }
@@ -653,35 +662,45 @@ impl FsBackend {
         .await
     }
 
-    /// [`FsBackend::apply_put`] for many small objects at once: one lock, one
-    /// disk barrier at the end (each file is still written and renamed whole,
-    /// so a crash leaves each either old or new).
+    /// [`FsBackend::apply_put`] for many small objects at once: one lock, a
+    /// few threads, one disk barrier at the end (each file is still written,
+    /// synced and renamed whole, so a crash leaves each either old or new).
+    /// `items` are in log order; a key that comes up twice ends at its last.
     pub async fn apply_many(&self, items: Vec<(ObjectMeta, Vec<u8>)>) -> Result<()> {
         let me = self.clone();
         blocking(move || {
+            if items.is_empty() {
+                return Ok(());
+            }
             let _lock = me.lock()?;
-            for (meta, bytes) in &items {
+            // Every version first, then the heads that point at them.
+            Self::on_threads(&items, |(meta, bytes)| {
                 me.install_version(
                     &meta.key,
                     &meta.version,
                     ApplySource::Bytes(bytes.clone()),
                     false,
-                )?;
+                )
+            })?;
+            let last: std::collections::BTreeMap<&str, &ObjectMeta> =
+                items.iter().map(|(m, _)| (m.key.as_str(), m)).collect();
+            let heads: Vec<&ObjectMeta> = last.into_values().collect();
+            Self::on_threads(&heads, |meta| {
                 Self::atomic_write_with(
                     &me.head_path(&meta.key)?,
                     &serde_json::to_vec(meta)?,
                     false,
-                )?;
-            }
-            if !items.is_empty() {
-                OpenOptions::new()
-                    .write(true)
-                    .open(me.root.join(".lock"))?
-                    .sync_all()?;
-            }
-            Ok(())
+                )
+            })?;
+            me.batch_barrier()
         })
         .await
+    }
+
+    /// The heads of `keys`, in order.
+    pub async fn heads(&self, keys: Vec<String>) -> Result<Vec<Option<ObjectMeta>>> {
+        let me = self.clone();
+        blocking(move || keys.iter().map(|k| me.read_head(k)).collect()).await
     }
 
     /// Records the owner's delete marker `version` and removes the head.
@@ -978,6 +997,33 @@ mod tests {
             for t in threads {
                 t.join().unwrap().unwrap();
             }
+        }
+    }
+
+    /// A run of log records may hold several versions of one key: all are
+    /// kept, and the head is the last one, however the threads interleave.
+    #[tokio::test]
+    async fn a_batch_applied_with_a_key_twice_ends_at_its_last_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        let items: Vec<(ObjectMeta, Vec<u8>)> = (0..64)
+            .map(|i| {
+                let bytes = format!("{i}").into_bytes();
+                let meta = ObjectMeta {
+                    key: format!("k{}", i % 2),
+                    size: bytes.len() as u64,
+                    etag: sha256_hex(&bytes),
+                    version: FsBackend::new_version(),
+                    modified_ms: 0,
+                };
+                (meta, bytes)
+            })
+            .collect();
+        b.apply_many(items.clone()).await.unwrap();
+        for (key, last) in [("k0", 62), ("k1", 63)] {
+            let (bytes, meta) = b.get(key, None).await.unwrap();
+            assert_eq!((&meta, &bytes), (&items[last].0, &items[last].1));
+            assert_eq!(b.versions(key).await.unwrap().len(), 32);
         }
     }
 

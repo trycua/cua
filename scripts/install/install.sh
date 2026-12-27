@@ -90,6 +90,8 @@ MINISIGN_PUBKEY="${CUA_INSTALL_MINISIGN_PUBKEY:-}"
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
 # The Apple team that signs every Cua app (Cua AI, Inc.). Not configurable.
 APPLE_TEAM="YCK386LBJ7"
+# The macOS Cua Spaces bundle identifier. Not configurable.
+APPLE_BUNDLE_ID="com.trycua.spaces.macos"
 
 want_cli=1
 cli_only=0
@@ -129,6 +131,9 @@ assume_yes=0
 tmp=""
 mounted=""
 app_staging=""
+prev_app=""
+prev_app_dest=""
+link_staging=""
 file_staging=""
 existing_cua=""
 # What this run installed, for the closing summary.
@@ -167,6 +172,22 @@ detach_dmg() {
     hdiutil detach -quiet -force "$1" >/dev/null 2>&1 || true
 }
 
+restore_prev_app() {
+    if [ -n "$prev_app" ] && [ -n "$prev_app_dest" ] &&
+        { [ -e "$prev_app" ] || [ -L "$prev_app" ]; } &&
+        [ ! -e "$prev_app_dest" ] && [ ! -L "$prev_app_dest" ]; then
+        if mv -- "$prev_app" "$prev_app_dest"; then
+            prev_app=""
+            prev_app_dest=""
+        else
+            warn "could not restore $prev_app_dest; previous copy kept at $prev_app"
+            prev_app=""
+            prev_app_dest=""
+            app_staging=""
+        fi
+    fi
+}
+
 cleanup() {
     rc=$?
     if [ "$rc" != 0 ] && [ "$tel_on" = 1 ] && [ "$tel_ended" = 0 ]; then
@@ -177,17 +198,21 @@ cleanup() {
         stty "$tty_saved" </dev/tty 2>/dev/null || true
         tty_saved=""
     fi
+    restore_prev_app
     if [ -n "$mounted" ]; then
         detach_dmg "$mounted"
     fi
     if [ -n "$app_staging" ]; then
-        rm -rf "$app_staging"
+        rm -rf -- "$app_staging"
+    fi
+    if [ -n "$link_staging" ]; then
+        rm -rf -- "$link_staging"
     fi
     if [ -n "$file_staging" ]; then
-        rm -f "$file_staging"
+        rm -f -- "$file_staging"
     fi
     if [ -n "$tmp" ] && [ -d "$tmp" ]; then
-        rm -rf "$tmp"
+        rm -rf -- "$tmp"
     fi
 }
 trap cleanup EXIT
@@ -695,6 +720,7 @@ rewrite_desktop_entry() {
     to_app="$3"
     [ -f "$desktop_file" ] && [ ! -L "$desktop_file" ] || return 0
     rw_rc=0
+    file_staging="$(mktemp "${desktop_file%/*}/.cua-desktop.XXXXXX")" || die "cannot create a file in ${desktop_file%/*}"
     CUA_FROM="$from_app" CUA_TO="$to_app" awk '
         BEGIN {
             from = ENVIRON["CUA_FROM"]
@@ -728,12 +754,14 @@ rewrite_desktop_entry() {
             print
         }
         END { exit(changed ? 0 : 2) }
-    ' "$desktop_file" >"$desktop_file.tmp.$$" || rw_rc=$?
+    ' "$desktop_file" >"$file_staging" || rw_rc=$?
     if [ "$rw_rc" -eq 0 ]; then
-        mv -f "$desktop_file.tmp.$$" "$desktop_file"
+        chmod 0644 "$file_staging"
+        mv -f -- "$file_staging" "$desktop_file"
     else
-        rm -f "$desktop_file.tmp.$$"
+        rm -f -- "$file_staging"
     fi
+    file_staging=""
 }
 
 # migrate_appimage BINDIR [DESKTOP_DIR]: move a legacy Linux AppImage at
@@ -949,12 +977,18 @@ detect_platform() {
 }
 
 # check_url URL: HTTPS only. Plain HTTP is allowed only to a loopback host
-# (tests and local mirrors), file:// only for a local manifest.
+# when the manifest itself is unset or loopback HTTP (tests and local
+# mirrors), file:// only for a local manifest.
 check_url() {
     case "$1" in
     *[[:space:]]* | http://*@*) die "refusing a malformed download URL: $1" ;;
     https://*) ;;
-    http://127.0.0.1[:/]* | http://localhost[:/]* | http://\[::1\][:/]*) ;;
+    http://127.0.0.1[:/]* | http://localhost[:/]* | http://\[::1\][:/]*)
+        case "${manifest_url:-}" in
+        "" | http://127.0.0.1[:/]* | http://localhost[:/]* | http://\[::1\][:/]*) ;;
+        *) die "refusing a loopback http:// URL from a remote manifest: $1" ;;
+        esac
+        ;;
     file://*)
         case "${manifest_url:-}" in
         file://*) ;;
@@ -970,7 +1004,7 @@ fetch() {
     check_url "$1"
     case "$1" in
     file://*)
-        cp "${1#file://}" "$2" || die "could not read $1"
+        cp -- "${1#file://}" "$2" || die "could not read $1"
         return
         ;;
     esac
@@ -1039,7 +1073,8 @@ resolve_url() {
 }
 
 # cosign_identity ENTRY: the Sigstore certificate identity (workflow at its
-# release tag) that must have signed this manifest entry's artifact.
+# release tag) that must have signed this manifest entry's artifact. When
+# --version is pinned, a CLI entry for any other version is refused.
 cosign_identity() {
     c="$(json_field "$1" component)"
     v="$(json_field "$1" version)"
@@ -1047,7 +1082,13 @@ cosign_identity() {
     "" | *[!0-9A-Za-z.+-]*) return 1 ;;
     esac
     case "$c" in
-    cli) printf 'https://github.com/%s/.github/workflows/cd-cua-sdk.yml@refs/tags/cua-sdk-v%s\n' "$REPO" "$v" ;;
+    cli)
+        if [ -n "$version" ] && [ "$v" != "$version" ]; then
+            printf 'cua-install: error: manifest CLI version %s does not match requested --version %s\n' "$v" "$version" >&2
+            return 1
+        fi
+        printf 'https://github.com/%s/.github/workflows/cd-cua-sdk.yml@refs/tags/cua-sdk-v%s\n' "$REPO" "$v"
+        ;;
     app) printf 'https://github.com/%s/.github/workflows/cd-cua-spaces.yml@refs/tags/cua-spaces-v%s\n' "$REPO" "$v" ;;
     *) return 1 ;;
     esac
@@ -1089,8 +1130,8 @@ cosign_verify() {
 verify_rebuild_claim() {
     claim="$1.rebuild-claim.txt"
     # fetch dies on a missing file; a release without a claim is a failed check.
-    (fetch "$(dirname "$2")/rebuild-claim.txt" "$claim") >/dev/null 2>&1 || return 1
-    (fetch "$(dirname "$2")/rebuild-claim.txt.sigstore.json" "$claim.sigstore.json") >/dev/null 2>&1 || return 1
+    (fetch "${2%/*}/rebuild-claim.txt" "$claim") >/dev/null 2>&1 || return 1
+    (fetch "${2%/*}/rebuild-claim.txt.sigstore.json" "$claim.sigstore.json") >/dev/null 2>&1 || return 1
     cosign_verify "$claim" "$claim.sigstore.json" "$(rebuilt_identity)" rebuilt || return 1
     grep -Fx "tag cua-spaces-v$3" "$claim" >/dev/null || return 1
     grep -Fx "$(sha256_of "$1")  ${1##*/}" "$claim" >/dev/null || return 1
@@ -1156,7 +1197,7 @@ download() {
     sum="$(json_field "$entry" sha256)"
     [ -n "$name" ] && [ -n "$sum" ] || die "incomplete manifest entry for $1 $2 on $platform"
     case "$name" in
-    */* | .* | "") die "bad artifact name in manifest: $name" ;;
+    */* | .* | -* | "") die "bad artifact name in manifest: $name" ;;
     esac
     if [ "$dry_run" = 1 ]; then
         say "[dry-run] download $url (sha256 $sum)"
@@ -1423,8 +1464,17 @@ install_cli() {
         if [ "$dry_run" = 1 ]; then
             say "[dry-run] link $cua_link -> cua-spaces"
         elif [ -x "$target" ]; then
-            ln -sfn cua-spaces "$bindir/.cua.tmp.$$"
-            mv -f "$bindir/.cua.tmp.$$" "$cua_link"
+            if [ -d "$cua_link" ] && [ ! -L "$cua_link" ]; then
+                die "$cua_link is a directory; cannot install over it"
+            fi
+            link_staging="$(mktemp -d "$bindir/.cua-link.XXXXXX")" || die "cannot create a directory in $bindir"
+            ln -s cua-spaces "$link_staging/cua"
+            if [ -L "$cua_link" ] && [ -d "$cua_link" ]; then
+                rm -f -- "$cua_link"
+            fi
+            mv -f -- "$link_staging/cua" "$cua_link"
+            rmdir -- "$link_staging"
+            link_staging=""
         fi
     fi
     cua_bin="$target"
@@ -1451,8 +1501,8 @@ verify_macos_app() {
     fi
     # TeamIdentifier is text inside the signature. The requirement ties it to a
     # Developer ID certificate that Apple issued to the team.
-    codesign --verify -R "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM\"" "$1" >/dev/null 2>&1 ||
-        die "the code signature of ${1##*/} was not made with the Apple Developer ID of Cua AI, Inc.; refusing to install it"
+    codesign --verify -R "=anchor apple generic and identifier \"$APPLE_BUNDLE_ID\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM\"" "$1" >/dev/null 2>&1 ||
+        die "the code signature of ${1##*/} was not made with the Apple Developer ID of Cua AI, Inc. for $APPLE_BUNDLE_ID; refusing to install it"
     # Exit 3 is a denial, which can be transient while macOS looks up the
     # notarization. With Gatekeeper turned off, spctl accepts.
     try=1
@@ -1522,7 +1572,8 @@ install_app_darwin() {
     app_path="$appdir/Cua Spaces.app"
     mkdir -p "$appdir"
     # Copy into a private directory on the same disk, check that copy, then
-    # move it into place. An app already there stays until the check passed.
+    # swap it into place. An app already there stays until the check passed,
+    # and is moved back if placing the new app fails.
     app_staging="$(mktemp -d "$appdir/.cua-spaces.XXXXXX")" || die "cannot create a directory in $appdir"
     staged="$app_staging/Cua Spaces.app"
     ditto "$src" "$staged" || die "could not copy Cua Spaces.app from ${artifact##*/}"
@@ -1531,9 +1582,22 @@ install_app_darwin() {
     xattr -d com.apple.FinderInfo "$staged" 2>/dev/null || true
     verify_macos_app "$staged"
     app_sig=1
-    rm -rf "$app_path"
-    mv "$staged" "$app_path"
-    rm -rf "$app_staging"
+    if [ -e "$app_path" ] || [ -L "$app_path" ]; then
+        prev_app="$app_staging/previous.app"
+        prev_app_dest="$app_path"
+        mv -- "$app_path" "$prev_app" || {
+            prev_app=""
+            prev_app_dest=""
+            die "could not move existing $app_path aside"
+        }
+    fi
+    if ! mv -- "$staged" "$app_path"; then
+        restore_prev_app
+        die "could not install Cua Spaces.app to $appdir"
+    fi
+    prev_app=""
+    prev_app_dest=""
+    rm -rf -- "$app_staging"
     app_staging=""
     detach_dmg "$mounted"
     mounted=""
@@ -1580,7 +1644,12 @@ install_app_linux() {
     mkdir -p "$bindir" "$desktop_dir"
     install_file "$artifact" "$target"
     did_app="$target"
-    cat >"$desktop_dir/cua-spaces.desktop" <<EOF
+    desktop_file="$desktop_dir/cua-spaces.desktop"
+    if [ -d "$desktop_file" ] && [ ! -L "$desktop_file" ]; then
+        die "$desktop_file is a directory; cannot install over it"
+    fi
+    file_staging="$(mktemp "$desktop_dir/.cua-desktop.XXXXXX")" || die "cannot create a file in $desktop_dir"
+    cat >"$file_staging" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Cua Spaces
@@ -1589,6 +1658,12 @@ Exec="$target" %U
 Terminal=false
 Categories=Development;
 EOF
+    chmod 0644 "$file_staging"
+    if [ -L "$desktop_file" ] && [ -d "$desktop_file" ]; then
+        rm -f -- "$desktop_file"
+    fi
+    mv -f -- "$file_staging" "$desktop_file"
+    file_staging=""
 }
 
 runtime_ready() {

@@ -254,8 +254,10 @@ mod tests {
         for remote in ["https://example.com", "about:blank", "myapp://open/item"] {
             assert_eq!(file(remote), None, "{remote}");
         }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        assert_eq!(file("~/Desktop"), Some(home.join("Desktop")));
+        // Without `HOME`, as on Windows, the path stays as it is.
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let desktop = home.map_or("~/Desktop".into(), |home| home.join("Desktop"));
+        assert_eq!(file("~/Desktop"), Some(desktop));
 
         let missing = "/tmp/cua-driver-definitely-missing-file-for-test.md";
         let expected = (RefusalCode::InvalidArguments, Some("file_not_found"));

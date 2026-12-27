@@ -498,7 +498,7 @@ mod tests {
                 assert_ne!(empty.is_error, Some(true), "{empty:?}");
                 assert_eq!(
                     empty.structured_content,
-                    Some(json!({"windows":[]})),
+                    Some(json!({"windows": [], "current_space_id": null})),
                     "{empty:?}"
                 );
                 let failed = tools.invoke("list_windows", json!({})).await;

@@ -417,8 +417,9 @@ def main(argv: list[str] | None = None, registry: Registry | None = None) -> int
     print(json.dumps({"version": version, **summary}))
     for o in silent:
         seen = ", ".join(sorted({t.floating_version or "no doctor report" for t in o.tags}))
+        builder = OSES.get(o.key, (o.key, o.key))[1] or o.key
         print(
-            f"::error::{OSES[o.key][1]} succeeded for cua-spacesd {version} but "
+            f"::error::{builder} succeeded for cua-spacesd {version} but "
             f"{', '.join(t.ref for t in o.tags)} reports {seen} instead of {version}",
             file=sys.stderr,
         )

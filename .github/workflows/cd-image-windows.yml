@@ -92,6 +92,10 @@ jobs:
         run: |
           set -euo pipefail
           stage="${INPUT_STAGE:-probe}"
+          case "$stage" in
+            probe|build|publish) ;;
+            *) echo "::error::unknown stage: $stage (want probe, build or publish)"; exit 1 ;;
+          esac
           source="${INPUT_SOURCE:-local}"
           case "$source" in
             local|release) ;;
@@ -174,8 +178,8 @@ jobs:
           asset="cua-spacesd-x86_64-pc-windows-msvc.exe"
           retry gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$dl_dir" \
             -p "$asset" -p "$asset.sha256" --clobber
-          want="$(tr -d '\r' <"$tmp/$asset.sha256" | awk '{print $1}')"
-          got="$(cd "$tmp" && sha256sum "$asset" | awk '{print $1}')"
+          want="$(tr -d '\r' <"$tmp/$asset.sha256" | awk -v f="$asset" 'NF == 2 && ($2 == f || $2 == "*" f) { print $1; count++ } END { if (count != 1) exit 1 }')"
+          got="$(cd "$tmp" && sha256sum -b "$asset" | awk '{print $1}')"
           [ -n "$want" ] && [ "$want" = "$got" ] || {
             echo "::error::sha256 mismatch for $asset: expected ${want:-empty}, got $got"
             exit 1
@@ -185,9 +189,15 @@ jobs:
         if: env.SPACESD_SOURCE == 'release' && github.repository == 'trycua/cua'
         shell: pwsh
         run: |
-          $sig = Get-AuthenticodeSignature -FilePath "dist/cua-spacesd.exe"
+          $sig = Get-AuthenticodeSignature -LiteralPath "dist/cua-spacesd.exe" -ErrorAction Stop
           $sig | Format-List Status, StatusMessage, SignerCertificate
           if ($sig.Status -ne 'Valid') { throw "invalid Authenticode signature: $($sig.StatusMessage)" }
+          $cn = if ($sig.SignerCertificate) {
+            $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+          }
+          if ($cn -cne 'Cua AI, Inc.') {
+            throw "unexpected Authenticode signer: $($sig.SignerCertificate.Subject)"
+          }
       - name: Stage
         run: |
           set -euo pipefail
@@ -297,6 +307,7 @@ jobs:
           sudo docker image prune -af >/dev/null 2>&1 || true
           df -h /
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: env.STAGE != 'probe'
         with:
           name: cua-cli-linux-amd64
           path: ${{ runner.temp }}/cli

@@ -178,14 +178,22 @@ RUN --mount=type=bind,source=linux/dist,target=/dist \
             | python3 -c 'import json,sys; print(next(r["tag_name"][len("cua-spacesd-v"):] for r in json.load(sys.stdin) if r["tag_name"].startswith("cua-spacesd-v") and not r["draft"] and not r["prerelease"]))')"; \
           echo "latest cua-spacesd release: $CUA_SPACESD_VERSION"; \
         fi; \
-        url="$(echo "$CUA_SPACESD_RELEASE_URL" | sed "s/{version}/$CUA_SPACESD_VERSION/g; s/{arch}/x86_64/g")"; \
+        if [ "$(printf '%s' "$CUA_SPACESD_VERSION" | wc -l)" -ne 0 ] \
+          || ! printf '%s' "$CUA_SPACESD_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then \
+          echo "invalid CUA_SPACESD_VERSION=$CUA_SPACESD_VERSION (want X.Y.Z)" >&2; exit 1; \
+        fi; \
+        url="$(printf '%s' "$CUA_SPACESD_RELEASE_URL" | sed "s/{version}/$CUA_SPACESD_VERSION/g; s/{arch}/x86_64/g")"; \
         echo "fetching $url"; \
         curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/cua-spacesd.tar.gz "$url"; \
-        sum="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "$url.sha256" | awk '{print $1}')"; \
-        echo "$sum  /tmp/cua-spacesd.tar.gz" | sha256sum -c -; \
-        tar -xzf /tmp/cua-spacesd.tar.gz -C /usr/local/bin cua-spacesd; \
-        rm /tmp/cua-spacesd.tar.gz; \
-        chmod 0755 "$bin"; \
+        asset="$(basename "$url")"; \
+        sum="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "$url.sha256" | tr -d '\r' | awk -v f="$asset" 'NF == 2 && ($2 == f || $2 == "*" f) { print $1; count++ } END { if (count != 1) exit 1 }')"; \
+        printf '%s' "$sum" | grep -Eq '^[0-9a-fA-F]{64}$' || { echo "invalid sha256 for $asset: $sum" >&2; exit 1; }; \
+        printf '%s  /tmp/cua-spacesd.tar.gz\n' "$sum" | sha256sum --strict -c -; \
+        rm -rf /tmp/cua-spacesd-extract && mkdir -p /tmp/cua-spacesd-extract; \
+        tar -xzf /tmp/cua-spacesd.tar.gz --no-same-owner --no-same-permissions -C /tmp/cua-spacesd-extract cua-spacesd; \
+        [ -f /tmp/cua-spacesd-extract/cua-spacesd ] && [ ! -L /tmp/cua-spacesd-extract/cua-spacesd ] || { echo "archive member cua-spacesd is not a regular file" >&2; exit 1; }; \
+        install -o root -g root -m 0755 /tmp/cua-spacesd-extract/cua-spacesd "$bin"; \
+        rm -rf /tmp/cua-spacesd.tar.gz /tmp/cua-spacesd-extract; \
         echo "$CUA_SPACESD_VERSION" >/tmp/cua-spacesd-version ;; \
       none) echo "building without cua-spacesd" ;; \
       *) echo "unknown CUA_SPACESD_SOURCE=$CUA_SPACESD_SOURCE" >&2; exit 1 ;; \

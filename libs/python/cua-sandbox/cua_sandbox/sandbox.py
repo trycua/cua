@@ -440,7 +440,10 @@ def _remove_orphan_container(name: str) -> bool:
         return False
     if found.returncode != 0:
         return False
-    container = json.loads(found.stdout)[0]
+    containers = json.loads(found.stdout)
+    if not containers:
+        return False
+    container = containers[0]
     # `docker inspect` also takes an id or an id prefix: only a name counts.
     if container["Name"].lstrip("/") != name:
         return False
@@ -1806,7 +1809,7 @@ class Sandbox:
                 image, cpu=cpu, memory_mb=memory_mb, server_port=server_port, engine=engine
             )
         if image and runtime:
-            sb_name = validate_sandbox_name(name or _random_name())
+            sb_name = validate_sandbox_name(_random_name() if name is None else name)
             # Forward the sizing knobs the caller gave Sandbox.create/ephemeral so a
             # local VM honours cpu= and memory_mb=.
             start_opts: dict = {}

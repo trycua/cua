@@ -211,7 +211,7 @@ class TartRuntime(Runtime):
                 if code != 0:
                     logger.warning(f"tart set failed: {stderr}")
 
-            record = {"name": name, "home": home_tag(), "ephemeral": ephemeral}
+            record = {"id": temp, "name": name, "home": home_tag(), "ephemeral": ephemeral}
             (_vm_dir(temp) / OWNER_FILE).write_text(json.dumps(record))
 
             code, _, stderr = await _tart("rename", temp, name)

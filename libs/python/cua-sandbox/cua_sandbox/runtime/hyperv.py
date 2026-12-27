@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 
 from cua_sandbox._names import validate_image_version, validate_sandbox_name
-from cua_sandbox._paths import cua_home, guard_write
+from cua_sandbox._paths import cua_home, guard_write, patched_or
 from cua_sandbox.builder.windows_unattend import (
     create_unattend_iso,
     download_windows_iso,
@@ -40,7 +40,14 @@ from cua_sandbox.runtime.images import DEFAULT_API_PORT
 
 logger = logging.getLogger(__name__)
 
+#: Import-time default; tests may patch it. Use :func:`_cache_dir`.
 CACHE_DIR = cua_home() / "cua-sandbox" / "hyperv"
+_CACHE_DIR_DEFAULT = CACHE_DIR
+
+
+def _cache_dir() -> Path:
+    """``$CUA_HOME/cua-sandbox/hyperv`` now (or the patched ``CACHE_DIR``)."""
+    return patched_or(CACHE_DIR, _CACHE_DIR_DEFAULT, "cua-sandbox", "hyperv")
 
 
 def _has_hyperv() -> bool:
@@ -88,6 +95,7 @@ def _ps(script: str, **values: str | int | Path) -> str:
 
 def _create_diff_vhdx(parent: Path, child: Path) -> Path:
     """Create a differencing VHDX with the given parent."""
+    guard_write(child)
     child.parent.mkdir(parents=True, exist_ok=True)
     _ps(
         "New-VHD -ParentPath $env:CUA_PS_PARENT -Path $env:CUA_PS_CHILD -Differencing",
@@ -104,10 +112,20 @@ def _record_path(name: str) -> Path:
 
 def owner_record(name: str) -> Optional[dict]:
     """The ownership record of the sandbox ``name``, or None."""
+    path = _record_path(name)
     try:
-        record = json.loads(_record_path(name).read_text())
+        record = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise RuntimeError(
+            f"Corrupt Hyper-V ownership record for {name!r} at {path}: {exc}"
+        ) from exc
+    if not isinstance(record, dict) or not isinstance(record.get("name"), str):
+        raise RuntimeError(
+            f"Invalid Hyper-V ownership record for {name!r} at {path}: "
+            "expected a JSON object with a string 'name'"
+        )
     return record if record["name"] == name else None
 
 
@@ -129,6 +147,8 @@ def _record_vm_id(record: dict, vm_id: str) -> None:
     record["vm_id"] = vm_id
     path = _record_path(record["name"])
     temp = path.with_suffix(".tmp")
+    guard_write(path)
+    guard_write(temp)
     temp.write_text(json.dumps(record))
     os.replace(temp, path)
 
@@ -198,9 +218,17 @@ class HyperVRuntime(Runtime):
         self.memory_mb = memory_mb
         self.cpu_count = cpu_count
         self.disk_size_gb = disk_size_gb
-        self.cache_dir = cache_dir or CACHE_DIR
+        self._cache_dir = cache_dir
         self.windows_iso = windows_iso
         self.product_key = product_key
+
+    @property
+    def cache_dir(self) -> Path:
+        return self._cache_dir if self._cache_dir is not None else _cache_dir()
+
+    @cache_dir.setter
+    def cache_dir(self, value: Optional[Path]) -> None:
+        self._cache_dir = value
 
     async def start(self, image: Image, name: str, **opts) -> RuntimeInfo:
         validate_sandbox_name(name)
@@ -223,6 +251,7 @@ class HyperVRuntime(Runtime):
         session_disk = (
             self.cache_dir / "sessions" / f"{name}-{uuid.uuid4().hex[:12]}.vhdx"
         ).absolute()
+        guard_write(session_disk)
         record = _claim(name, session_disk)
         try:
             _create_diff_vhdx(backing, session_disk)
@@ -305,7 +334,9 @@ class HyperVRuntime(Runtime):
         Layer 0: base-windows-{ver}.vhdx (Windows + CUA server, cached)
         Layer 1: user-{hash}.vhdx (user layers applied, cached) — only if image has layers
         """
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        cache = self.cache_dir
+        guard_write(cache)
+        cache.mkdir(parents=True, exist_ok=True)
 
         version = image.version or "11"
 
@@ -317,7 +348,7 @@ class HyperVRuntime(Runtime):
             layer_hash = hashlib.sha256(
                 json.dumps(list(image._layers), sort_keys=True).encode()
             ).hexdigest()[:16]
-            user_layer = self.cache_dir / f"user-{layer_hash}.vhdx"
+            user_layer = cache / f"user-{layer_hash}.vhdx"
             if not user_layer.exists():
                 user_layer = await self._build_user_layer(image, base, user_layer)
             return user_layer
@@ -336,6 +367,8 @@ class HyperVRuntime(Runtime):
         )
 
         work_dir = self.cache_dir / "build"
+        guard_write(work_dir)
+        guard_write(base_vhdx)
         work_dir.mkdir(parents=True, exist_ok=True)
 
         # Get Windows ISO
@@ -351,6 +384,7 @@ class HyperVRuntime(Runtime):
 
         vm_name = f"cua-hyperv-build-{uuid.uuid4().hex[:12]}"
         build_vhdx = work_dir / f"{vm_name}.vhdx"
+        guard_write(build_vhdx)
         _ps(
             "New-VHD -Path $env:CUA_PS_DISK -SizeBytes ([uint64]$env:CUA_PS_SIZE) -Dynamic",
             disk=build_vhdx,
@@ -382,6 +416,7 @@ class HyperVRuntime(Runtime):
             logger.info("CUA computer-server installed and verified!")
 
         # Move build disk to final cached location
+        guard_write(base_vhdx)
         build_vhdx.rename(base_vhdx)
         logger.info(f"Base image cached: {base_vhdx}")
         return base_vhdx
@@ -392,6 +427,9 @@ class HyperVRuntime(Runtime):
 
         vm_name = f"cua-hyperv-build-user-{uuid.uuid4().hex[:12]}"
         build_disk = user_layer.with_name(f"{vm_name}.vhdx")
+        meta = user_layer.with_suffix(".json")
+        guard_write(user_layer)
+        guard_write(meta)
         _create_diff_vhdx(parent, build_disk)
 
         async with self._build_vm(vm_name, build_disk) as vm_id:
@@ -406,8 +444,9 @@ class HyperVRuntime(Runtime):
             await executor.execute_layers(list(image._layers))
             logger.info("User layers applied, shutting down build VM...")
 
+        guard_write(user_layer)
         build_disk.rename(user_layer)
-        meta = user_layer.with_suffix(".json")
+        guard_write(meta)
         meta.write_text(
             json.dumps(
                 {

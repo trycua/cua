@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from cua_sandbox import Image, Sandbox, sandbox_state
+from cua_sandbox._names import validate_image_version, validate_sandbox_name
 from cua_sandbox._paths import home_tag
 from cua_sandbox.runtime import hyperv, tart
 from cua_sandbox.runtime.hyperv import HyperVRuntime
@@ -22,6 +23,17 @@ from cua_sandbox.runtime.tart import TartRuntime
 # cua_sandbox exports a `sandbox()` function that shadows the submodule.
 sandbox_module = importlib.import_module("cua_sandbox.sandbox")
 
+WINDOWS_UNSAFE_NAMES = [
+    "con",
+    "NUL",
+    "CON.1",
+    "COM0",
+    "COM1.foo",
+    "LPT0",
+    "LPT9",
+    "vm.",
+    "a..b",
+]
 HOSTILE = [
     "../escape",
     "a/../../b",
@@ -35,6 +47,7 @@ HOSTILE = [
     "a;b",
     "-f",
     "",
+    *WINDOWS_UNSAFE_NAMES,
 ]
 IMAGE = Image.from_registry("ghcr.io/cirruslabs/macos-tahoe-base:latest")
 
@@ -72,11 +85,18 @@ async def test_create_and_delete_refuse_unsafe_names(monkeypatch, name):
             await runtime.start(IMAGE, name)
         with pytest.raises(ValueError, match="Invalid sandbox name"):
             await runtime.stop(name)
-        if name:  # Sandbox.create() picks a name when none is given
-            with pytest.raises(ValueError, match="Invalid sandbox name"):
-                await Sandbox.create(IMAGE, name=name, runtime=runtime)
+        with pytest.raises(ValueError, match="Invalid sandbox name"):
+            await Sandbox.create(IMAGE, name=name, runtime=runtime)
     with pytest.raises(ValueError, match="Invalid sandbox name"):
         await Sandbox._delete_local(name)
+
+
+@pytest.mark.parametrize("name", WINDOWS_UNSAFE_NAMES)
+def test_windows_reserved_and_dot_names_are_refused(name):
+    with pytest.raises(ValueError, match="Invalid sandbox name"):
+        validate_sandbox_name(name)
+    with pytest.raises(ValueError, match="Invalid image version"):
+        validate_image_version(name)
 
 
 # -- Docker --------------------------------------------------------------------
@@ -179,6 +199,14 @@ async def test_an_orphan_of_cua_is_removed_by_id(docker, labels):
     fake = docker("box", labels)
     await Sandbox.delete("box")
     assert fake.removed == [FULL_ID]
+
+
+def test_remove_orphan_container_ignores_empty_inspect_list(monkeypatch):
+    def run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert sandbox_module._remove_orphan_container("box") is False
 
 
 def test_the_home_tag_matches_the_rust_core(monkeypatch):
@@ -340,6 +368,32 @@ async def test_tart_never_stops_or_deletes_a_vm_it_did_not_create(tart_host):
     await runtime.stop("mine")
 
 
+async def test_tart_stop_does_not_delete_same_home_replacement(tart_host, monkeypatch):
+    runtime = TartRuntime()
+    await runtime.start(IMAGE, "dev", ephemeral=True)
+    [[_, _, temp]] = tart_host.calls("clone")
+    original = tart.owner_record("dev")
+    assert original == {"id": temp, "name": "dev", "home": home_tag(), "ephemeral": True}
+
+    replacement = {**original, "id": f"cua-tmp-{uuid.uuid4().hex}"}
+    real_tart = tart._tart
+
+    async def swap_during_stop(*args):
+        result = await real_tart(*args)
+        if args == ("stop", "dev"):
+            (tart_host.vms / "dev" / "disk.img").write_text("replacement")
+            (tart_host.vms / "dev" / tart.OWNER_FILE).write_text(json.dumps(replacement))
+        return result
+
+    monkeypatch.setattr(tart, "_tart", swap_during_stop)
+    with pytest.raises(RuntimeError, match="Refusing to stop or delete Tart VM 'dev'"):
+        await runtime.stop("dev")
+    assert runtime._proc is None
+    assert tart_host.calls("delete") == []
+    assert (tart_host.vms / "dev" / "disk.img").read_text() == "replacement"
+    assert tart.owner_record("dev") == replacement
+
+
 # -- Hyper-V -------------------------------------------------------------------
 
 
@@ -498,6 +552,91 @@ async def test_hyperv_image_builds_use_their_own_vm_and_disk(hyperv_host, monkey
 async def test_an_image_version_cannot_leave_the_cache(hyperv_host):
     with pytest.raises(ValueError, match="Invalid image version"):
         await HyperVRuntime(cache_dir=hyperv_host.cache)._ensure_base_image("../../x")
+
+
+async def test_hyperv_cache_dir_tracks_cua_home_and_patch(hyperv_host, monkeypatch, tmp_path):
+    runtime = HyperVRuntime()
+    home1 = tmp_path / "home1"
+    home2 = tmp_path / "home2"
+    monkeypatch.setenv("CUA_HOME", str(home1))
+    assert runtime.cache_dir == home1 / "cua-sandbox" / "hyperv"
+    assert hyperv._cache_dir() == home1 / "cua-sandbox" / "hyperv"
+
+    monkeypatch.setenv("CUA_HOME", str(home2))
+    assert runtime.cache_dir == home2 / "cua-sandbox" / "hyperv"
+    (home2 / "cua-sandbox" / "hyperv").mkdir(parents=True)
+    (home2 / "cua-sandbox" / "hyperv" / "base-windows-11.vhdx").write_text("base")
+    await runtime.start(WINDOWS, "dev")
+    record = hyperv.owner_record("dev")
+    assert record is not None
+    assert Path(record["disk"]).is_relative_to(home2 / "cua-sandbox" / "hyperv" / "sessions")
+    assert (home2 / "cua-sandbox" / "hyperv-vms" / "dev.json").exists()
+
+    patched = tmp_path / "patched-hyperv"
+    monkeypatch.setattr(hyperv, "CACHE_DIR", patched)
+    assert runtime.cache_dir == patched
+
+    explicit = tmp_path / "explicit-hyperv"
+    assert HyperVRuntime(cache_dir=explicit).cache_dir == explicit
+
+
+async def test_hyperv_guards_writes_under_real_cua_home(hyperv_host, monkeypatch, tmp_path):
+    fake_real = tmp_path / "fake-real-cua"
+    monkeypatch.setattr("cua_sandbox._paths.real_cua_home", lambda: fake_real)
+    monkeypatch.setenv("CUA_HOME", str(fake_real))
+
+    runtime = HyperVRuntime()
+    with pytest.raises(PermissionError, match="real ~/.cua"):
+        await runtime._resolve_backing_disk(WINDOWS)
+    with pytest.raises(PermissionError, match="real ~/.cua"):
+        await runtime._ensure_base_image("11")
+    with pytest.raises(PermissionError, match="real ~/.cua"):
+        hyperv._create_diff_vhdx(
+            tmp_path / "parent.vhdx", fake_real / "cua-sandbox" / "hyperv" / "sessions" / "a.vhdx"
+        )
+    with pytest.raises(PermissionError, match="real ~/.cua"):
+        await runtime._build_user_layer(
+            WINDOWS.run("echo hi"),
+            tmp_path / "base.vhdx",
+            fake_real / "cua-sandbox" / "hyperv" / "user-1.vhdx",
+        )
+    assert not fake_real.exists()
+    assert hyperv_host.calls == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"{",
+        b"not json",
+        b"[]",
+        b'"dev"',
+        b"123",
+        b"null",
+        b"{}",
+        b'{"vm_id": null, "disk": "x.vhdx"}',
+        b'{"name": 123}',
+        b"\xff\xfe",
+    ],
+)
+async def test_hyperv_corrupt_owner_record_fails_closed(hyperv_host, raw):
+    path = hyperv._record_path("dev")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    vm_id = str(uuid.uuid4())
+    hyperv_host.vms[vm_id] = "dev"
+
+    runtime = HyperVRuntime(cache_dir=hyperv_host.cache)
+    with pytest.raises(RuntimeError, match="Hyper-V ownership record"):
+        hyperv.owner_record("dev")
+    with pytest.raises(RuntimeError, match="Hyper-V ownership record"):
+        await runtime.start(WINDOWS, "dev")
+    with pytest.raises(RuntimeError, match="Hyper-V ownership record"):
+        await runtime.stop("dev")
+    assert path.read_bytes() == raw
+    assert hyperv_host.vms == {vm_id: "dev"}
+    assert hyperv_host.calls == []
 
 
 HOSTILE_VALUES = [

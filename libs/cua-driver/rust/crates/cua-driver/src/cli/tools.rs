@@ -214,36 +214,6 @@ pub(super) fn shell_argument(value: &str) -> String {
     }
 }
 
-/// Compatibility with a daemon from before session negotiation.
-fn legacy_call(socket_path: &str, tool: &str, args: Value) -> anyhow::Result<DaemonResponse> {
-    let named = args["session"]
-        .as_str()
-        .is_some_and(|session| !session.is_empty() && session != "default");
-    // Calls that name a public session share one daemon-scoped namespace. Any
-    // other call owns a disposable transport session, closed right after it.
-    let session_id = if named {
-        "cli-explicit".to_owned()
-    } else {
-        format!("cli-{}", uuid::Uuid::new_v4())
-    };
-    let request = DaemonRequest {
-        session_id: Some(session_id.clone()),
-        ..tool_request(tool, args)
-    };
-    let response = send_request(socket_path, &request);
-    if !named {
-        let cleanup = DaemonRequest {
-            session_id: Some(session_id),
-            client_kind: Some(DaemonClientKind::Cli),
-            ..DaemonRequest::new("session_end")
-        };
-        if let Err(error) = send_request(socket_path, &cleanup) {
-            eprintln!("warning: disposable session cleanup failed: {error}");
-        }
-    }
-    response
-}
-
 /// Invoke a tool through the running daemon: result on stdout, errors on
 /// stderr. Calls never bypass the daemon, so policy, session state and
 /// platform identity keep one enforcement point.
@@ -261,12 +231,7 @@ pub fn call(call: CallArgs) {
 
     let mut args = json_args.unwrap_or_else(|| json!({}));
     cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
-    let response = match crate::proxy::stream::cli_call(&socket_path, tool, &args) {
-        Ok(None) => legacy_call(&socket_path, tool, args),
-        Ok(Some(response)) => Ok(response),
-        Err(error) => Err(error),
-    };
-    let response = response.unwrap_or_else(|error| {
+    let response = cua_driver_live::cli_call(&socket_path, tool, &args).unwrap_or_else(|error| {
         eprintln!("Cua Driver daemon request on {socket_path} failed: {error}");
         exit(1);
     });

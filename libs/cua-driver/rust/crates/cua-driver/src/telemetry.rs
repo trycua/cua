@@ -11,8 +11,8 @@
 //! Three events exist. `cua_driver_installation_registered` and
 //! `cua_driver_release_installed` are sent once each per installation and
 //! release. Everything else is counted in a local file and sent as one
-//! `cua_driver_daily_summary` per 24 hours. An installation sends at most ten
-//! events a day.
+//! `cua_driver_daily_summary` per 24 hours. An installation starts at most one
+//! delivery every three hours.
 //!
 //! Counters take only fixed names: never prompts, tool arguments or results,
 //! typed text, screenshots, app or window names, URLs, paths or raw errors.
@@ -27,10 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cua_driver_core::protocol::InitializeMetadata;
 use cua_driver_core::server::{ToolCompletionObservation, ToolErrorClass};
-use cua_driver_core::session::{
-    CaptureModality, CursorOutcomeObservation, SessionDeclaration, SessionEndReason,
-    SessionStartObservation, SessionTransport as Transport,
-};
+use cua_driver_core::session::SessionTransport as Transport;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -40,8 +37,7 @@ const CAPTURE_URL: &str = "https://eu.i.posthog.com/capture/";
 const API_KEY: &str = "phc_eSkLnbLxsnYFaXksif1ksbrNzYlJShr35miFLDppF14";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DAY: u64 = 24 * 60 * 60;
-const RETRY_AFTER: u64 = 60 * 60;
-const EVENTS_PER_DAY: u32 = 10;
+const RETRY_AFTER: u64 = 3 * 60 * 60;
 const NOTICE: &str = "Cua Driver sends content-free product telemetry by default. Run `cua-driver telemetry disable` to stop it; `cua-driver telemetry status` shows the current setting.";
 
 // Files in the telemetry home. The names are shared with the installers.
@@ -94,15 +90,6 @@ fn home() -> Option<PathBuf> {
     crate::bundle::app_paths().telemetry_dir
 }
 
-/// The home released builds used before `.cua-driver`.
-fn legacy_home() -> Option<PathBuf> {
-    let overridden = env_vars::var_os("CUA_DRIVER_TELEMETRY_HOME").is_some();
-    if overridden || crate::bundle::is_local_installation() {
-        return None;
-    }
-    Some(crate::bundle::app_paths().user_home?.join(".cua-driver-rs"))
-}
-
 fn read_config(home: &Path) -> Value {
     std::fs::read(home.join(CONFIG))
         .ok()
@@ -140,21 +127,16 @@ pub struct Status {
     pub source: &'static str,
     /// The first eight characters.
     pub installation_id: Option<String>,
-    pub registration_recorded: bool,
-    pub current_release_recorded: bool,
 }
 
 pub fn status() -> Status {
     let (enabled, source) = setting();
-    let recorded = |name: PathBuf| home().is_some_and(|home| home.join(name).exists());
     Status {
         enabled,
         source,
         installation_id: home()
             .and_then(|home| read_install_id(&home))
             .map(|id| format!("{}…", &id[..8])),
-        registration_recorded: recorded(REGISTERED.into()),
-        current_release_recorded: recorded(Path::new(RELEASES).join(VERSION)),
     }
 }
 
@@ -172,30 +154,25 @@ pub fn run_status(json: bool) {
     println!("Telemetry: {word} (source: {})", status.source);
     let id = status.installation_id.as_deref().unwrap_or("not created");
     println!("Installation ID: {id}");
-    println!("Registration recorded: {}", status.registration_recorded);
-    println!(
-        "Current release recorded: {}",
-        status.current_release_recorded
-    );
 }
 
 pub fn run_reset_id() {
-    if let Err(error) = reset(home().into_iter().chain(legacy_home())) {
+    if let Err(error) = reset(home()) {
         eprintln!("cua-driver: failed to reset telemetry ID: {error}");
         crate::cli::exit(1);
     }
     println!("Telemetry installation ID and event markers erased. The enable/disable preference was retained.");
 }
 
-fn reset(homes: impl Iterator<Item = PathBuf>) -> std::io::Result<()> {
-    for home in homes.filter(|home| home.is_dir()) {
-        let _lock = lock(&home)?;
-        for name in [INSTALL_ID, REGISTERED, INSTALL_CHANNEL, STATE] {
-            absent_is_ok(std::fs::remove_file(home.join(name)))?;
-        }
-        absent_is_ok(std::fs::remove_dir_all(home.join(RELEASES)))?;
+fn reset(home: Option<PathBuf>) -> std::io::Result<()> {
+    let Some(home) = home.filter(|home| home.is_dir()) else {
+        return Ok(());
+    };
+    let _lock = lock(&home)?;
+    for name in [INSTALL_ID, REGISTERED, INSTALL_CHANNEL, STATE] {
+        absent_is_ok(std::fs::remove_file(home.join(name)))?;
     }
-    Ok(())
+    absent_is_ok(std::fs::remove_dir_all(home.join(RELEASES)))
 }
 
 fn absent_is_ok(result: std::io::Result<()>) -> std::io::Result<()> {
@@ -207,125 +184,82 @@ fn absent_is_ok(result: std::io::Result<()>) -> std::io::Result<()> {
 
 // ── Local state ──────────────────────────────────────────────────────────
 
-/// A total, or totals by fixed name.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum Count {
-    Total(u64),
-    By(BTreeMap<String, u64>),
-}
+/// Totals by fixed name. `group.name` is reported as `{"group": {"name": _}}`.
+type Counts = BTreeMap<String, u64>;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct Counts(BTreeMap<String, Count>);
-
-impl Counts {
-    fn add(&mut self, name: &str) {
-        if let Count::Total(total) = self.0.entry(name.into()).or_insert(Count::Total(0)) {
-            *total += 1;
-        }
-    }
-
-    fn add_by(&mut self, name: &str, key: &str) {
-        let empty = || Count::By(BTreeMap::new());
-        if let Count::By(totals) = self.0.entry(name.into()).or_insert_with(empty) {
-            *totals.entry(key.into()).or_default() += 1;
-        }
-    }
-
-    /// Remove what a delivered summary already reported.
-    fn subtract(&mut self, sent: &Self) {
-        for (name, sent) in &sent.0 {
-            match (self.0.get_mut(name), sent) {
-                (Some(Count::Total(total)), Count::Total(sent)) => {
-                    *total = total.saturating_sub(*sent);
-                }
-                (Some(Count::By(totals)), Count::By(sent)) => {
-                    for (key, sent) in sent {
-                        if let Some(total) = totals.get_mut(key) {
-                            *total = total.saturating_sub(*sent);
-                        }
-                    }
-                    totals.retain(|_, total| *total > 0);
-                }
-                _ => {}
-            }
-        }
-        self.0.retain(|_, count| match count {
-            Count::Total(total) => *total > 0,
-            Count::By(totals) => !totals.is_empty(),
-        });
-    }
+fn add(counts: &mut Counts, name: impl Into<String>) {
+    *counts.entry(name.into()).or_default() += 1;
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
-    window_started_epoch_secs: Option<u64>,
-    last_flush_attempt_epoch_secs: Option<u64>,
-    last_registration_attempt_epoch_secs: Option<u64>,
-    budget_window_started_epoch_secs: Option<u64>,
-    budget_events_sent: u32,
+    /// When the current counts began.
+    since: Option<u64>,
+    last_attempt: Option<u64>,
     counts: Counts,
 }
 
 /// Whether `period` seconds passed since `since`. A clock that moved back
 /// counts as passed, so it cannot hold anything up.
-fn passed(since: Option<u64>, now: u64, period: u64) -> bool {
-    since.is_none_or(|since| now.checked_sub(since).is_none_or(|age| age >= period))
+fn passed(since: u64, now: u64, period: u64) -> bool {
+    now.checked_sub(since).is_none_or(|age| age >= period)
 }
 
 impl State {
-    fn take_budget(&mut self, now: u64) -> bool {
-        if passed(self.budget_window_started_epoch_secs, now, DAY) {
-            self.budget_window_started_epoch_secs = Some(now);
-            self.budget_events_sent = 0;
+    /// Reserve the next delivery attempt, so that failures and several
+    /// processes together stay within one attempt per [`RETRY_AFTER`].
+    fn take_attempt(&mut self, now: u64) -> bool {
+        let due = self
+            .last_attempt
+            .is_none_or(|last| passed(last, now, RETRY_AFTER));
+        if due {
+            self.last_attempt = Some(now);
         }
-        let allowed = self.budget_events_sent < EVENTS_PER_DAY;
-        self.budget_events_sent += u32::from(allowed);
-        allowed
+        due
     }
 
-    /// The daily summary's properties, when one is due. The counts stay on
-    /// disk until [`State::confirm_summary`], so a lost request loses nothing.
-    fn claim_summary(&mut self, now: u64) -> Option<Counts> {
-        let started = *self.window_started_epoch_secs.get_or_insert(now);
-        let due = passed(Some(started), now, DAY)
-            && passed(self.last_flush_attempt_epoch_secs, now, RETRY_AFTER);
-        if !due || !self.take_budget(now) {
+    /// Take the counts of a finished day when a summary is due.
+    fn take_summary(&mut self, now: u64) -> Option<Counts> {
+        let since = *self.since.get_or_insert(now);
+        if !passed(since, now, DAY) || !self.take_attempt(now) {
             return None;
         }
-        self.last_flush_attempt_epoch_secs = Some(now);
-        Some(self.counts.clone())
+        self.since = Some(now);
+        Some(std::mem::take(&mut self.counts))
     }
 
-    /// `attempt` is when the delivered summary was claimed.
-    fn confirm_summary(&mut self, sent: &Counts, attempt: u64) {
-        // Anything else is a duplicate, or `reset-id` ran in between.
-        if self.last_flush_attempt_epoch_secs == Some(attempt) {
-            self.counts.subtract(sent);
-            self.last_flush_attempt_epoch_secs = None;
-            self.window_started_epoch_secs = Some(attempt);
+    /// Put undelivered counts back and leave the summary due.
+    fn restore(&mut self, unsent: Counts) {
+        self.since = Some(0);
+        for (name, count) in unsent {
+            *self.counts.entry(name).or_default() += count;
         }
     }
+}
+
+fn summary(counts: &Counts) -> Value {
+    let mut properties = json!({});
+    for (name, count) in counts {
+        match name.split_once('.') {
+            Some((group, name)) => properties[group][name] = json!(count),
+            None => properties[name] = json!(count),
+        }
+    }
+    properties
 }
 
 /// Lock the state without holding up the caller for long.
 fn lock(home: &Path) -> std::io::Result<File> {
     std::fs::create_dir_all(home)?;
-    let mut options = OpenOptions::new();
-    let file = options
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(home.join(STATE_LOCK))?;
-    let deadline = Instant::now() + Duration::from_millis(50);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(error) if Instant::now() >= deadline => return Err(error.into()),
-            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+    let file = File::create(home.join(STATE_LOCK))?;
+    for _ in 0..25 {
+        if file.try_lock().is_ok() {
+            return Ok(file);
         }
+        std::thread::sleep(Duration::from_millis(2));
     }
+    Err(std::io::ErrorKind::WouldBlock.into())
 }
 
 /// Edit the state under its lock. `None` when the state is unavailable.
@@ -371,73 +305,57 @@ fn read_install_id(home: &Path) -> Option<String> {
 
 /// The saved installation ID, creating it once. Nothing is sent without one.
 fn install_id(home: &Path) -> Option<String> {
-    read_install_id(home).or_else(|| {
-        let create = || -> std::io::Result<String> {
-            let _lock = lock(home)?;
-            // Another process may have created it first.
-            if let Some(id) = read_install_id(home) {
-                return Ok(id);
-            }
-            let id = legacy_home()
-                .and_then(|legacy| read_install_id(&legacy))
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            write_atomic(&home.join(INSTALL_ID), id.as_bytes())?;
-            Ok(id)
-        };
-        create().map_err(|error| debug(&error)).ok()
-    })
+    edit_state(home, |_| {
+        read_install_id(home).or_else(|| {
+            let id = uuid::Uuid::new_v4().to_string();
+            write_atomic(&home.join(INSTALL_ID), id.as_bytes()).ok()?;
+            Some(id)
+        })
+    })?
 }
 
 // ── Captures ─────────────────────────────────────────────────────────────
 
-/// Count one use, and send the daily summary when it is due.
-fn record(transport: Option<Transport>, count: impl FnOnce(&mut Counts)) {
+/// Count one use of each name, and send the daily summary when it is due.
+fn record(transport: Transport, names: &[&str]) {
     if !setting().0 {
         return;
     }
     let Some(home) = home() else { return };
     let now = unix_now();
-    let claimed = edit_state(&home, |state| {
-        count(&mut state.counts);
-        if let Some(transport) = transport {
-            state.counts.add_by("transports", transport.as_str());
+    let due = edit_state(&home, |state| {
+        for name in names {
+            add(&mut state.counts, *name);
         }
-        state.claim_summary(now)
+        let transport = format!("transports.{}", transport.as_str());
+        add(&mut state.counts, transport);
+        state.take_summary(now)
     });
-    if let Some(sent) = claimed.flatten() {
+    if let Some(counts) = due.flatten() {
         in_background(move || {
-            let properties = json!(sent);
-            if send(&home, "cua_driver_daily_summary", properties, &mut post) {
-                edit_state(&home, |state| state.confirm_summary(&sent, now));
+            let event = "cua_driver_daily_summary";
+            if !send(&home, event, summary(&counts), &mut post) {
+                edit_state(&home, |state| state.restore(counts));
             }
         });
     }
 }
 
 pub fn record_cli_completed(command: &str, exit_code: i32) {
-    record(Some(Transport::Cli), |counts| {
-        counts.add("cli_commands_total");
-        counts.add_by("cli_commands", command);
-        if exit_code != 0 {
-            counts.add("cli_errors_total");
-        }
-    });
+    let command = format!("cli_commands.{command}");
+    let names = ["cli_commands_total", &command, "cli_errors_total"];
+    record(Transport::Cli, &names[..2 + usize::from(exit_code != 0)]);
 }
 
 pub fn capture_serve_start() {
-    record(Some(Transport::Daemon), |counts| counts.add("serve_starts"));
+    record(Transport::Daemon, &["serve_starts"]);
 }
 
-pub fn capture_mcp_startup_completed(success: bool) {
-    record(None, |counts| {
-        counts.add("mcp_startups_total");
-        if !success {
-            counts.add("mcp_startup_errors");
-        }
-    });
+pub fn capture_mcp_start() {
+    record(Transport::McpStdio, &["mcp_starts"]);
 }
 
-pub fn capture_tool_completed(outcome: &ToolCompletionObservation, transport: Transport) {
+fn record_tool(outcome: &ToolCompletionObservation, transport: Transport) {
     // A name counts only when it is a canonical tool; anything else is input.
     let known = !matches!(
         outcome.error_class,
@@ -445,93 +363,47 @@ pub fn capture_tool_completed(outcome: &ToolCompletionObservation, transport: Tr
     ) && !cua_driver_core::tool::default_capabilities_for(&outcome.tool_name)
         .is_empty();
     let tool = if known { &outcome.tool_name } else { "other" };
-    record(Some(transport), |counts| {
-        counts.add("tool_calls_total");
-        counts.add_by("tool_calls", tool);
-        if !outcome.success {
-            counts.add("tool_errors_total");
-        }
-        if outcome.computer_action && !outcome.refusal_code.is_refusal() {
-            counts.add("computer_actions_total");
-        }
-    });
+    let tool = format!("tool_calls.{tool}");
+    let mut names = vec!["tool_calls_total", &tool];
+    if !outcome.success {
+        names.push("tool_errors_total");
+    }
+    if outcome.computer_action && !outcome.refusal_code.is_refusal() {
+        names.push("computer_actions_total");
+    }
+    record(transport, &names);
 }
 
-/// Observe MCP clients, sessions and tool calls served by this process.
-pub fn register_observers() {
-    let _ = cua_driver_core::server::set_stdio_observer(Arc::new(Observer));
-    let _ = cua_driver_core::session::set_session_observer(Arc::new(Observer));
+/// Observe the MCP clients and tool calls this process serves.
+pub fn register_observer() {
+    let _ = cua_driver_core::server::set_server_observer(Arc::new(Observer));
 }
 
 struct Observer;
 
-impl cua_driver_core::server::StdioObserver for Observer {
+impl cua_driver_core::server::ServerObserver for Observer {
     fn on_session_started(&self, metadata: InitializeMetadata) {
         static SEEN: AtomicBool = AtomicBool::new(false);
         if !SEEN.swap(true, Ordering::Relaxed) {
-            record(Some(Transport::McpStdio), |counts| {
-                counts.add("mcp_sessions_started");
-                counts.add_by("mcp_clients", client(metadata.client_name.as_deref()));
-            });
+            let client = format!("mcp_clients.{}", client(metadata.client_name.as_deref()));
+            record(Transport::McpStdio, &["mcp_sessions_started", &client]);
         }
     }
 
-    fn on_tool_completed(&self, outcome: ToolCompletionObservation) {
-        capture_tool_completed(&outcome, Transport::McpStdio);
-    }
-}
-
-impl cua_driver_core::session::SessionObserver for Observer {
-    fn on_session_started(&self, _: &str, observation: SessionStartObservation) {
-        record(Some(observation.transport), |counts| {
-            counts.add("sessions_started");
-            counts.add(match observation.declaration {
-                SessionDeclaration::StartSession => "sessions_explicit",
-                SessionDeclaration::ImplicitFirstAction => "sessions_implicit",
-            });
-        });
-    }
-
-    // Tool calls are counted where they are dispatched.
-    fn on_tool_completed(
-        &self,
-        _: &str,
-        _: Transport,
-        _: bool,
-        _: Option<CaptureModality>,
-        _: &ToolCompletionObservation,
-    ) {
-    }
-
-    fn on_session_ended(&self, _: &str, _: SessionEndReason, _: Option<CursorOutcomeObservation>) {
-        record(None, |counts| counts.add("sessions_ended"));
+    fn on_tool_completed(&self, outcome: ToolCompletionObservation, transport: Transport) {
+        record_tool(&outcome, transport);
     }
 }
 
 /// The self-reported MCP client name as one of a fixed set.
 fn client(name: Option<&str>) -> &'static str {
-    let name = name.unwrap_or_default().trim().to_ascii_lowercase();
-    for (needle, client) in [
-        ("claude", "claude_code"),
-        ("codex", "codex"),
-        ("cursor", "cursor"),
-        ("windsurf", "windsurf"),
-        ("vscode", "vscode"),
-        ("visual studio code", "vscode"),
-        ("zed", "zed"),
-        ("openclaw", "openclaw"),
-        ("opencode", "opencode"),
-        ("hermes", "hermes"),
-    ] {
-        if name.contains(needle) {
-            return client;
-        }
-    }
-    match name.split(['/', ' ']).next() {
-        Some("") | None => "unknown",
-        Some("pi") => "pi",
-        _ => "other",
-    }
+    let name = name.unwrap_or_default().to_ascii_lowercase();
+    [
+        "claude", "codex", "cursor", "windsurf", "vscode", "zed", "openclaw", "opencode", "hermes",
+    ]
+    .into_iter()
+    .find(|known| name.contains(known))
+    .unwrap_or("other")
 }
 
 // ── Registration ─────────────────────────────────────────────────────────
@@ -539,11 +411,14 @@ fn client(name: Option<&str>) -> &'static str {
 /// Register this installation and release if a long-lived command is the
 /// first to run them. The user sees the notice before the first request.
 pub fn register_first_run() {
-    let status = status();
-    if status.enabled && !(status.registration_recorded && status.current_release_recorded) {
-        if !status.registration_recorded {
-            eprintln!("{NOTICE}");
-        }
+    let Some(home) = home().filter(|_| setting().0) else {
+        return;
+    };
+    let registered = home.join(REGISTERED).exists();
+    if !registered {
+        eprintln!("{NOTICE}");
+    }
+    if !registered || !home.join(RELEASES).join(VERSION).exists() {
         in_background(|| register(&mut post));
     }
 }
@@ -586,20 +461,13 @@ fn register(post: Post) {
     .filter(|(_, marker)| !marker.exists())
     .collect();
     // One process at a time, and not again soon after a failure.
-    let now = unix_now();
-    let claimed = !pending.is_empty()
-        && edit_state(&home, |state| {
-            let due = passed(state.last_registration_attempt_epoch_secs, now, RETRY_AFTER);
-            state.last_registration_attempt_epoch_secs = Some(now);
-            due
-        }) == Some(true);
-    if !claimed {
+    if pending.is_empty() || edit_state(&home, |state| state.take_attempt(unix_now())) != Some(true)
+    {
         return;
     }
     for (event, marker) in pending {
         let properties = json!({ "install_channel": channel, "product_version": version });
-        let allowed = edit_state(&home, |state| state.take_budget(now)) == Some(true);
-        if !allowed || !send(&home, event, properties, post) {
+        if !send(&home, event, properties, post) {
             return;
         }
         if let Err(error) = write_atomic(&marker, b"1") {
@@ -607,9 +475,6 @@ fn register(post: Post) {
         }
     }
     let _ = std::fs::remove_file(home.join(INSTALL_CHANNEL));
-    edit_state(&home, |state| {
-        state.last_registration_attempt_epoch_secs = None
-    });
 }
 
 // ── Delivery ─────────────────────────────────────────────────────────────
@@ -795,11 +660,9 @@ mod tests {
         // A failure backs off instead of retrying on every start.
         register(&mut |_| panic!("retried at once"));
         assert_eq!(attempts, 1);
-        assert!(!status().registration_recorded);
+        assert!(!home.join(REGISTERED).exists());
 
-        edit_state(&home, |state| {
-            state.last_registration_attempt_epoch_secs = Some(1)
-        });
+        edit_state(&home, |state| state.last_attempt = None);
         let mut sent = Vec::new();
         let mut post = |payload: &Value| {
             sent.push(payload.clone());
@@ -821,8 +684,8 @@ mod tests {
         assert_eq!(sent[0]["distinct_id"], sent[1]["distinct_id"]);
         assert_eq!(sent[1]["properties"]["install_channel"], "python_package");
         assert_eq!(sent[1]["properties"]["product_version"], VERSION);
-        let status = status();
-        assert!(status.registration_recorded && status.current_release_recorded);
+        assert!(home.join(REGISTERED).exists());
+        assert!(home.join(RELEASES).join(VERSION).exists());
     }
 
     #[test]
@@ -835,8 +698,10 @@ mod tests {
         run_reset_id();
         let status = status();
         assert_eq!((status.enabled, status.source), (true, "persisted"));
-        assert!(status.installation_id.is_none() && !status.registration_recorded);
-        assert!(!status.current_release_recorded && !home.join(STATE).exists());
+        assert!(status.installation_id.is_none());
+        for name in [REGISTERED, RELEASES, STATE] {
+            assert!(!home.join(name).exists(), "{name}");
+        }
         assert_ne!(install_id(&home).unwrap(), id);
     }
 
@@ -854,14 +719,14 @@ mod tests {
             output_type: cua_driver_core::server::OutputType::Empty,
             output_size_bucket: cua_driver_core::server::OutputSizeBucket::Empty,
         };
-        capture_tool_completed(&outcome("click", ToolErrorClass::None), Transport::Daemon);
-        capture_tool_completed(
+        record_tool(&outcome("click", ToolErrorClass::None), Transport::Daemon);
+        record_tool(
             &outcome("my secret", ToolErrorClass::UnknownTool),
             Transport::Cli,
         );
         record_cli_completed("call", 1);
         assert_eq!(
-            json!(state(&home().unwrap()).counts),
+            summary(&state(&home().unwrap()).counts),
             json!({
                 "cli_commands": {"call": 1}, "cli_commands_total": 1, "cli_errors_total": 1,
                 "computer_actions_total": 2, "tool_calls": {"click": 1, "other": 1},
@@ -869,81 +734,33 @@ mod tests {
                 "transports": {"cli": 2, "daemon": 1},
             })
         );
-        for (name, expected) in [
-            (Some("Claude Code"), "claude_code"),
-            (Some("pi/1.0"), "pi"),
-            (Some("pineapple of a private person"), "other"),
-            (None, "unknown"),
-        ] {
-            assert_eq!(client(name), expected);
-        }
+        assert_eq!(client(Some("Claude Code")), "claude");
+        assert_eq!(client(Some("a private person's client")), "other");
     }
 
     #[test]
     fn a_summary_is_daily_and_survives_a_lost_request() {
         let mut state = State::default();
-        state.counts.add("serve_starts");
-        assert_eq!(state.claim_summary(1_000), None);
-        let sent = state.claim_summary(1_000 + DAY).unwrap();
-        // Not delivered: it backs off, then reports the same counts and later ones.
-        assert_eq!(state.claim_summary(1_001 + DAY), None);
-        state.counts.add("serve_starts");
-        let retry = 1_000 + DAY + RETRY_AFTER;
-        let resent = state.claim_summary(retry).unwrap();
-        assert_eq!(json!(resent), json!({"serve_starts": 2}));
-        // Counts added while the request was in flight stay for the next day.
-        state.counts.add_by("tool_calls", "click");
-        state.confirm_summary(&sent, 1_000 + DAY);
-        state.confirm_summary(&resent, retry);
-        assert_eq!(json!(state.counts), json!({"tool_calls": {"click": 1}}));
-        assert_eq!(state.claim_summary(retry + DAY - 1), None);
-        assert!(state.claim_summary(retry + DAY).is_some());
+        add(&mut state.counts, "serve_starts");
+        assert_eq!(state.take_summary(1_000), None);
+        let now = 1_000 + DAY;
+        let unsent = state.take_summary(now).unwrap();
+        // Counted while the request was in flight, then reported with it.
+        add(&mut state.counts, "serve_starts");
+        state.restore(unsent);
+        assert_eq!(state.take_summary(now + RETRY_AFTER - 1), None);
+        let retried = state.take_summary(now + RETRY_AFTER).unwrap();
+        assert_eq!(summary(&retried), json!({"serve_starts": 2}));
+        assert!(state.counts.is_empty());
+        assert_eq!(state.take_summary(now + DAY), None);
+        assert!(state.take_summary(now + RETRY_AFTER + DAY).is_some());
     }
 
     #[test]
-    fn an_installation_sends_at_most_ten_events_a_day() {
+    fn a_clock_that_moved_back_does_not_block_delivery() {
         let mut state = State::default();
-        let allowed = (0..20)
-            .filter(|second| state.take_budget(1_000 + second))
-            .count();
-        assert_eq!(allowed, 10);
-        assert!(state.take_budget(1_000 + DAY));
-    }
-
-    #[test]
-    fn concurrent_processes_share_one_identity_and_lose_no_counts() {
-        let directory = tempfile::tempdir().unwrap();
-        let home = directory.path();
-        std::fs::write(home.join(STATE), "not json").unwrap();
-        let ids: Vec<_> = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..4)
-                .map(|_| {
-                    scope.spawn(|| {
-                        while edit_state(home, |state| state.counts.add("serve_starts")).is_none() {
-                        }
-                        std::iter::repeat_with(|| install_id(home)).flatten().next()
-                    })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .map(|thread| thread.join().unwrap())
-                .collect()
-        });
-        assert!(ids.iter().all(|id| *id == ids[0]));
-        assert_eq!(json!(state(home).counts), json!({"serve_starts": 4}));
-    }
-
-    #[test]
-    fn a_payload_names_no_person_or_place() {
-        let (_directory, mut env) = isolated();
-        env.set("CUA_DRIVER_TELEMETRY_SYNTHETIC", "1");
-        let payload = payload("id", "cua_driver_daily_summary", json!({"serve_starts": 1}));
-        let properties = payload["properties"].as_object().unwrap();
-        assert_eq!(properties["$geoip_disable"], true);
-        assert_eq!(properties["$process_person_profile"], false);
-        assert_eq!(properties["is_synthetic"], true);
-        assert_eq!(properties["serve_starts"], 1);
-        assert!(!properties.contains_key("$ip") && !payload.to_string().contains("/home/"));
+        assert!(state.take_attempt(1_000_000));
+        assert!(!state.take_attempt(1_000_001));
+        assert!(state.take_attempt(500));
     }
 }

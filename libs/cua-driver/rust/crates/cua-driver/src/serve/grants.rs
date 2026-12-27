@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::DaemonResponse;
-use crate::sdk_adapter::SdkAdapter;
+use cua_driver_live::SdkAdapter;
 
 const GRANT_CHALLENGE_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_GRANT_CHALLENGES: usize = 16;
@@ -469,12 +469,17 @@ mod grant_ipc_tests {
         }
     }
 
-    fn req(method: &str, name: Option<&str>, args: Option<serde_json::Value>) -> DaemonRequest {
-        DaemonRequest {
-            name: name.map(str::to_owned),
-            args,
+    /// Send `method` with JSON `args` on one connection.
+    async fn ask(
+        client: &mut BufReader<tokio::net::UnixStream>,
+        method: &str,
+        args: serde_json::Value,
+    ) -> DaemonResponse {
+        let request = DaemonRequest {
+            args: Some(args),
             ..DaemonRequest::new(method)
-        }
+        };
+        exchange(client, &request).await
     }
 
     async fn exchange(
@@ -492,7 +497,7 @@ mod grant_ipc_tests {
     }
 
     fn spawn_conn(
-        sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+        sdk: Arc<cua_driver_live::SdkAdapter>,
         trusted_host: bool,
         coordinator: GrantCoordinator,
     ) -> (
@@ -522,26 +527,20 @@ mod grant_ipc_tests {
         let (mut client, handle) = spawn_conn(sdk.clone(), false, coordinator.clone());
 
         // 1. Missing challenge is refused with exit 77.
-        let missing = exchange(
+        let missing = ask(
             &mut client,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({"grant": "existing-profile"})),
-            ),
+            "grant_authorization",
+            json!({"grant": "existing-profile"}),
         )
         .await;
         assert!(!missing.ok);
         assert_eq!(missing.exit_code, Some(77), "{missing:?}");
 
         // 2. Forged `confirmed: true` is rejected.
-        let forged = exchange(
+        let forged = ask(
             &mut client,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({"grant": "existing-profile", "confirmed": true})),
-            ),
+            "grant_authorization",
+            json!({"grant": "existing-profile", "confirmed": true}),
         )
         .await;
         assert!(!forged.ok, "{forged:?}");
@@ -550,13 +549,10 @@ mod grant_ipc_tests {
         ));
 
         // 3. Wrong code is refused and burns the single-use challenge so replay fails.
-        let ch = exchange(
+        let ch = ask(
             &mut client,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile", "browsers": ["chrome"], "ttl": "30m"})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile", "browsers": ["chrome"], "ttl": "30m"}),
         )
         .await;
         assert!(ch.ok, "{ch:?}");
@@ -566,66 +562,54 @@ mod grant_ipc_tests {
         let code = ch_val["code"].as_str().unwrap().to_owned();
         assert_eq!(code.len(), super::GRANT_CODE_LEN);
 
-        let wrong = exchange(
+        let wrong = ask(
             &mut client,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({
-                    "grant": "existing-profile",
-                    "browsers": ["chrome"],
-                    "ttl": "30m",
-                    "challenge_id": ch_id,
-                    "confirmation_code": "WRONG999",
-                })),
-            ),
+            "grant_authorization",
+            json!({
+                "grant": "existing-profile",
+                "browsers": ["chrome"],
+                "ttl": "30m",
+                "challenge_id": ch_id,
+                "confirmation_code": "WRONG999",
+            }),
         )
         .await;
         assert!(!wrong.ok);
         assert_eq!(wrong.exit_code, Some(77), "{wrong:?}");
 
-        let replay = exchange(
+        let replay = ask(
             &mut client,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({
-                    "grant": "existing-profile",
-                    "browsers": ["chrome"],
-                    "ttl": "30m",
-                    "challenge_id": ch_id,
-                    "confirmation_code": code,
-                })),
-            ),
+            "grant_authorization",
+            json!({
+                "grant": "existing-profile",
+                "browsers": ["chrome"],
+                "ttl": "30m",
+                "challenge_id": ch_id,
+                "confirmation_code": code,
+            }),
         )
         .await;
         assert!(!replay.ok);
         assert_eq!(replay.exit_code, Some(77), "{replay:?}");
 
         // 4. Scope mismatch is refused and burns the challenge.
-        let ch = exchange(
+        let ch = ask(
             &mut client,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile", "browsers": ["chrome"]})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile", "browsers": ["chrome"]}),
         )
         .await
         .result
         .unwrap();
-        let mismatch = exchange(
+        let mismatch = ask(
             &mut client,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({
-                    "grant": "existing-profile",
-                    "browsers": ["edge"],
-                    "challenge_id": ch["challenge_id"],
-                    "confirmation_code": ch["code"],
-                })),
-            ),
+            "grant_authorization",
+            json!({
+                "grant": "existing-profile",
+                "browsers": ["edge"],
+                "challenge_id": ch["challenge_id"],
+                "confirmation_code": ch["code"],
+            }),
         )
         .await;
         assert!(!mismatch.ok);
@@ -644,17 +628,14 @@ mod grant_ipc_tests {
                 expires_at: Instant::now() - Duration::from_secs(1),
             },
         );
-        let expired = exchange(
+        let expired = ask(
             &mut client,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({
-                    "grant": "existing-profile",
-                    "challenge_id": "gc-expired",
-                    "confirmation_code": "ABCDEFGH",
-                })),
-            ),
+            "grant_authorization",
+            json!({
+                "grant": "existing-profile",
+                "challenge_id": "gc-expired",
+                "confirmation_code": "ABCDEFGH",
+            }),
         )
         .await;
         assert!(!expired.ok);
@@ -663,13 +644,10 @@ mod grant_ipc_tests {
         // 6. Concurrent confirmation attempts are serialized (exit 75 when busy).
         {
             let _held = coordinator.0.confirm_lock.lock().await;
-            let busy = exchange(
+            let busy = ask(
                 &mut client,
-                &req(
-                    "grant_challenge",
-                    None,
-                    Some(json!({"grant": "existing-profile"})),
-                ),
+                "grant_challenge",
+                json!({"grant": "existing-profile"}),
             )
             .await;
             assert!(!busy.ok);
@@ -677,35 +655,29 @@ mod grant_ipc_tests {
         }
 
         // 7. Valid scoped grant succeeds and hides from legacy launch_grants.
-        let ch = exchange(
+        let ch = ask(
             &mut client,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile", "browsers": ["chrome", "edge"]})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile", "browsers": ["chrome", "edge"]}),
         )
         .await
         .result
         .unwrap();
-        let granted = exchange(
+        let granted = ask(
             &mut client,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({
-                    "grant": "existing-profile",
-                    "browsers": ["chrome", "edge"],
-                    "challenge_id": ch["challenge_id"],
-                    "confirmation_code": ch["code"].as_str().unwrap().to_ascii_lowercase(),
-                })),
-            ),
+            "grant_authorization",
+            json!({
+                "grant": "existing-profile",
+                "browsers": ["chrome", "edge"],
+                "challenge_id": ch["challenge_id"],
+                "confirmation_code": ch["code"].as_str().unwrap().to_ascii_lowercase(),
+            }),
         )
         .await;
         assert!(granted.ok, "{granted:?}");
         assert_eq!(granted.result.unwrap()["status"], "granted");
 
-        let status = exchange(&mut client, &req("authorization_status", None, None))
+        let status = exchange(&mut client, &DaemonRequest::new("authorization_status"))
             .await
             .result
             .unwrap();
@@ -716,13 +688,10 @@ mod grant_ipc_tests {
         );
 
         // 8. Scoped revoke removes only Chrome.
-        let rev_chrome = exchange(
+        let rev_chrome = ask(
             &mut client,
-            &req(
-                "revoke_authorization",
-                None,
-                Some(json!({"grant": "existing-profile", "browsers": ["chrome"]})),
-            ),
+            "revoke_authorization",
+            json!({"grant": "existing-profile", "browsers": ["chrome"]}),
         )
         .await;
         assert!(rev_chrome.ok, "{rev_chrome:?}");
@@ -737,40 +706,31 @@ mod grant_ipc_tests {
         ));
 
         // 9. Grant `all`, reject single-browser revoke, then `revoke_authorization {all: true}`.
-        let ch = exchange(
+        let ch = ask(
             &mut client,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile"})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile"}),
         )
         .await
         .result
         .unwrap();
         assert!(
-            exchange(
+            ask(
                 &mut client,
-                &req(
-                    "grant_authorization",
-                    None,
-                    Some(json!({
-                        "grant": "existing-profile",
-                        "challenge_id": ch["challenge_id"],
-                        "confirmation_code": ch["code"],
-                    })),
-                ),
+                "grant_authorization",
+                json!({
+                    "grant": "existing-profile",
+                    "challenge_id": ch["challenge_id"],
+                    "confirmation_code": ch["code"],
+                })
             )
             .await
             .ok
         );
-        let bad_rev = exchange(
+        let bad_rev = ask(
             &mut client,
-            &req(
-                "revoke_authorization",
-                None,
-                Some(json!({"grant": "existing-profile", "browsers": ["edge"]})),
-            ),
+            "revoke_authorization",
+            json!({"grant": "existing-profile", "browsers": ["edge"]}),
         )
         .await;
         assert!(!bad_rev.ok);
@@ -778,33 +738,31 @@ mod grant_ipc_tests {
 
         // 10. MCP `call` cannot reach grant RPC methods.
         for tool in ["grant", "grant_challenge", "grant_authorization"] {
-            let called = exchange(&mut client, &req("call", Some(tool), Some(json!({})))).await;
+            let call = DaemonRequest {
+                name: Some(tool.to_owned()),
+                args: Some(json!({})),
+                ..DaemonRequest::new("call")
+            };
+            let called = exchange(&mut client, &call).await;
             assert!(!called.ok, "{tool} must not be callable as a tool");
             assert_eq!(called.exit_code, Some(64), "{tool}: {called:?}");
         }
 
         // 11. Connection that already bound a session is refused (not fresh).
-        let mut begin = req("session_begin", None, None);
+        let mut begin = DaemonRequest::new("session_begin");
         begin.session_id = Some("bound-sess".to_owned());
         assert!(exchange(&mut client, &begin).await.ok);
-        let non_fresh = exchange(
+        let non_fresh = ask(
             &mut client,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile"})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile"}),
         )
         .await;
         assert!(!non_fresh.ok);
         assert_eq!(non_fresh.exit_code, Some(77), "{non_fresh:?}");
 
         // 12. `revoke_authorization {all: true}` clears both sessions and grants.
-        let rev_all = exchange(
-            &mut client,
-            &req("revoke_authorization", None, Some(json!({"all": true}))),
-        )
-        .await;
+        let rev_all = ask(&mut client, "revoke_authorization", json!({"all": true})).await;
         assert!(rev_all.ok, "{rev_all:?}");
         let rev_val = rev_all.result.unwrap();
         assert!(rev_val["revoked"].is_u64());
@@ -829,13 +787,10 @@ mod grant_ipc_tests {
         let denied_check_coord =
             GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::CheckDenied);
         let (mut c, h) = spawn_conn(sdk.clone(), false, denied_check_coord);
-        let ch_denied = exchange(
+        let ch_denied = ask(
             &mut c,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile"})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile"}),
         )
         .await;
         assert!(!ch_denied.ok, "{ch_denied:?}");
@@ -850,25 +805,19 @@ mod grant_ipc_tests {
         // Deny
         let deny_coord = GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::Deny);
         let (mut c, h) = spawn_conn(sdk.clone(), false, deny_coord);
-        let ch = exchange(
+        let ch = ask(
             &mut c,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile"})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile"}),
         )
         .await
         .result
         .unwrap();
         assert_eq!(ch["method"], "local_authentication");
-        let denied = exchange(
+        let denied = ask(
             &mut c,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({"grant": "existing-profile", "challenge_id": ch["challenge_id"]})),
-            ),
+            "grant_authorization",
+            json!({"grant": "existing-profile", "challenge_id": ch["challenge_id"]}),
         )
         .await;
         assert!(!denied.ok);
@@ -882,25 +831,19 @@ mod grant_ipc_tests {
         // Approve
         let ok_coord = GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::Approve);
         let (mut c, h) = spawn_conn(sdk.clone(), false, ok_coord);
-        let ch = exchange(
+        let ch = ask(
             &mut c,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile"})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile"}),
         )
         .await
         .result
         .unwrap();
         assert_eq!(ch["method"], "local_authentication");
-        let ok = exchange(
+        let ok = ask(
             &mut c,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({"grant": "existing-profile", "challenge_id": ch["challenge_id"]})),
-            ),
+            "grant_authorization",
+            json!({"grant": "existing-profile", "challenge_id": ch["challenge_id"]}),
         )
         .await;
         assert!(ok.ok, "{ok:?}");
@@ -915,28 +858,22 @@ mod grant_ipc_tests {
         let fb_coord =
             GrantCoordinator::with_test_local_auth(super::TestLocalAuthMode::EvaluateUnavailable);
         let (mut c, h) = spawn_conn(sdk, false, fb_coord);
-        let ch = exchange(
+        let ch = ask(
             &mut c,
-            &req(
-                "grant_challenge",
-                None,
-                Some(json!({"grant": "existing-profile", "browsers": ["brave"]})),
-            ),
+            "grant_challenge",
+            json!({"grant": "existing-profile", "browsers": ["brave"]}),
         )
         .await
         .result
         .unwrap();
-        let fallback = exchange(
+        let fallback = ask(
             &mut c,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({
-                    "grant": "existing-profile",
-                    "browsers": ["brave"],
-                    "challenge_id": ch["challenge_id"],
-                })),
-            ),
+            "grant_authorization",
+            json!({
+                "grant": "existing-profile",
+                "browsers": ["brave"],
+                "challenge_id": ch["challenge_id"],
+            }),
         )
         .await
         .result
@@ -946,18 +883,15 @@ mod grant_ipc_tests {
         assert!(!cua_driver_core::authorization::has_any_active_grant(
             "existing_profile"
         ));
-        let completed = exchange(
+        let completed = ask(
             &mut c,
-            &req(
-                "grant_authorization",
-                None,
-                Some(json!({
-                    "grant": "existing-profile",
-                    "browsers": ["brave"],
-                    "challenge_id": fallback["challenge_id"],
-                    "confirmation_code": fallback["code"],
-                })),
-            ),
+            "grant_authorization",
+            json!({
+                "grant": "existing-profile",
+                "browsers": ["brave"],
+                "challenge_id": fallback["challenge_id"],
+                "confirmation_code": fallback["code"],
+            }),
         )
         .await;
         assert!(completed.ok, "{completed:?}");

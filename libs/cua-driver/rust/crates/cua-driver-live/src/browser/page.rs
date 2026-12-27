@@ -5,7 +5,7 @@
 
 use super::session::{is_forbidden, receipt, Attached};
 use super::*;
-use crate::live::{call_browser_view, MAX_FRAME_BYTES};
+use crate::{call_browser_view, MAX_FRAME_BYTES};
 use anyhow::bail;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_core::{browser::view_params, image_utils::CapturedImage};

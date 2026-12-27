@@ -1,28 +1,41 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Live MCP surface: the `computer` tool for one authorized process, either
+//! The MCP surfaces of Cua Driver, over stdio and daemon connections.
+//!
+//! The live surface is the `computer` tool for one authorized process, either
 //! locked by the host with `cua-driver mcp --pid` or selected with `apps` or
-//! `browser` on the desktop surface. All desktop operations go through
-//! the native Rust SDK and its tool checks. `models/live_session.tla` checks
-//! the session states and the checks before each input, and
+//! `browser` on the desktop surface. All desktop operations go through the
+//! native Rust SDK and its tool checks. `models/live_session.tla` checks the
+//! session states and the checks before each input, and
 //! `models/live_select.tla` the app switch, stop and cancellation.
+//!
+//! The registry surface is the full tool list: `direct` serves it, `dispatch`
+//! runs a daemon's calls and `relay` is the stdio client of a daemon.
 
 mod apps;
 mod browser;
 mod camera;
 mod context;
+mod direct;
+mod dispatch;
 mod journal;
 mod lookup;
 mod os;
 mod preview;
 mod program;
+mod relay;
+mod sdk_adapter;
 mod source;
 mod target;
 mod transport;
 
+pub use direct::serve_registry;
+pub use dispatch::invoke_daemon_tool;
+pub use relay::{cli_call, proxy};
+pub use sdk_adapter::SdkAdapter;
+
 use cua_driver_core::ipc::lanes::{self, Surface};
-pub(crate) use transport::to_stdio;
 
 use anyhow::{bail, ensure, Context, Result};
 use camera::{Camera, FrameCheck};
@@ -1271,35 +1284,14 @@ async fn close(camera: &mut Option<Camera>) {
 /// Serve the live surface: `computer` for `cua-driver mcp --pid`, or the
 /// packed desktop surface of `cua-driver mcp`. `grants` are the launch-time
 /// grants of the desktop surface. Returns the process exit status.
-pub(crate) fn main(grant: Grant, grants: Vec<String>, cursor: cursor_overlay::CursorConfig) -> i32 {
-    let run = move || match run(grant, &grants, cursor) {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("cua-driver live: {error}");
-            1
-        }
-    };
-    // A headless stdio host has no AppKit overlay to service the main run loop
-    // or dispatch queue. `run_with_main_runloop` enters
-    // `platform_macos::run_main_runloop()` (holding `enter_main_loop()`) so
-    // `CFRunLoopGetMain()` sources and `_dispatch_main_q` stay pumped, then
-    // stops it when the worker finishes and returns its exit code so `main()`
-    // runs `cli::complete` and `telemetry::flush_pending`.
-    #[cfg(target_os = "macos")]
-    {
-        crate::Platform::run_with_main_runloop(run)
-    }
-    #[cfg(not(target_os = "macos"))]
-    run()
-}
-
-fn run(grant: Grant, grants: &[String], cursor: cursor_overlay::CursorConfig) -> Result<()> {
+/// Serve the live surface on stdio, over a runtime this process owns. The
+/// target is bound before `open` compiles policy and starts the runtime.
+pub fn serve_live(grant: Grant, open: impl FnOnce() -> Result<Arc<CuaDriver>>) -> Result<()> {
     let target = match grant.pid {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),
     };
-    crate::configure_launch_authorization(grants)?;
-    let driver = Driver::new(crate::direct_driver(cursor)?, target, grant);
+    let driver = Driver::new(open()?, target, grant);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -1338,19 +1330,19 @@ async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
     result
 }
 
-/// Both surfaces share the daemon's existing runtime and peer checks. Bind
+/// Serve one daemon connection. Both surfaces share the daemon's existing runtime and peer checks. Bind
 /// the grant before acknowledging or conveying a read-only frame handle.
-pub(crate) async fn accept<R>(
-    sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+pub async fn accept<R>(
+    sdk: Arc<SdkAdapter>,
     surface: Surface,
     reader: R,
     mut writer: lanes::ServerWriter,
-    versioned: bool,
 ) -> Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
 {
-    use crate::serve::DaemonResponse;
+    use cua_driver_core::daemon::DaemonResponse;
+    use direct::Registry;
     let grant = match surface {
         Surface::Live(grant) => grant,
         Surface::Tools { .. } | Surface::Cli => Grant::default(),
@@ -1370,12 +1362,9 @@ where
     let desktop = match surface {
         Surface::Tools { text_only } => Some(transport::Desktop::registry(
             sdk,
-            crate::proxy::Registry::Mcp { text_only },
+            Registry::Mcp { text_only },
         )),
-        Surface::Cli => Some(transport::Desktop::registry(
-            sdk,
-            crate::proxy::Registry::Cli,
-        )),
+        Surface::Cli => Some(transport::Desktop::registry(sdk, Registry::Cli)),
         Surface::Live(_) if scoped => None,
         Surface::Live(_) => Some(transport::Desktop::from_adapter(sdk)),
     };
@@ -1385,116 +1374,26 @@ where
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     );
-    let frames = if versioned {
-        let frames = lanes::FrameWriter::new()?;
-        lanes::acknowledge(&mut writer, &session, &frames).await?;
-        Some(frames)
-    } else {
-        lanes::send(
-            &mut writer,
-            &DaemonResponse::ok(json!({"packed_mcp_stream": 1})),
-        )
-        .await?;
-        None
-    };
+    let frames = lanes::FrameWriter::new()?;
+    lanes::acknowledge(&mut writer, &session, &frames).await?;
     let mut driver = Driver::new(driver, target, grant);
     driver.transport = transport.map(Into::into);
     let (mut live, viewer) = new_session(driver, scoped);
-    transport::serve_io(&mut live, viewer, desktop.as_ref(), reader, writer, frames).await
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ProxyOutcome {
-    Completed,
-    Unsupported,
-}
-
-/// Both MCP surfaces use the same v1 stdio adapter. Only a confirmed
-/// unversioned daemon can enter the released packed handshake below.
-/// Callers that fall back to the legacy proxy on `ProxyOutcome::Unsupported`
-/// must refuse the fallback when `grant != Grant::default()` so an explicit
-/// live grant is never dropped silently.
-pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcome> {
-    let surface = Surface::Live(grant);
-    if let Some(client) = lanes::Client::connect(socket_path, surface).await? {
-        crate::proxy::stream::relay(socket_path, surface, client, &[]).await?;
-        return Ok(ProxyOutcome::Completed);
-    }
-    let stream = cua_driver_core::ipc::LocalIpcStream::connect(
-        socket_path,
-        cua_driver_core::ipc::ConnectPolicy::REQUEST,
+    transport::serve_io(
+        &mut live,
+        viewer,
+        desktop.as_ref(),
+        reader,
+        writer,
+        Some(frames),
     )
-    .await?;
-    proxy_io(stream, grant, tokio::io::stdin(), tokio::io::stdout()).await
+    .await
 }
 
-pub(crate) async fn proxy_io<S, I, O>(
-    stream: S,
-    grant: Grant,
-    mut stdin: I,
-    mut stdout: O,
-) -> Result<ProxyOutcome>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    I: tokio::io::AsyncRead + Unpin,
-    O: tokio::io::AsyncWrite + Unpin,
-{
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut reader = BufReader::new(reader);
-    let upgrade = json!({
-        "method": "packed_mcp_stream",
-        "args": grant,
-    });
-    writer
-        .write_all((serde_json::to_string(&upgrade)? + "\n").as_bytes())
-        .await?;
-    writer.flush().await?;
-
-    let mut ack_line = String::new();
-    let n = reader.read_line(&mut ack_line).await?;
-    ensure!(
-        n > 0,
-        "daemon closed connection during packed_mcp_stream handshake"
-    );
-    let ack: Value = serde_json::from_str(&ack_line)
-        .context("invalid packed_mcp_stream acknowledgement from daemon")?;
-    if ack.get("ok").and_then(Value::as_bool) != Some(true) {
-        let code = ack.get("error_code").and_then(Value::as_i64);
-        let msg = ack
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("packed_mcp_stream unavailable");
-        if code == Some(-32601) || msg.contains("Unknown method") {
-            return Ok(ProxyOutcome::Unsupported);
-        }
-        bail!("{msg}");
-    }
-
-    let to_daemon = async {
-        let result = tokio::io::copy(&mut stdin, &mut writer).await;
-        let _ = writer.shutdown().await;
-        result
-    };
-    let from_daemon = async {
-        let result = tokio::io::copy(&mut reader, &mut stdout).await;
-        let _ = stdout.flush().await;
-        result
-    };
-    let (up, down) = tokio::join!(to_daemon, from_daemon);
-    // Ignore normal EOF/broken-pipe errors when either side closes cleanly.
-    if let Err(err) = up {
-        if err.kind() != std::io::ErrorKind::BrokenPipe {
-            return Err(err.into());
-        }
-    }
-    if let Err(err) = down {
-        if err.kind() != std::io::ErrorKind::BrokenPipe {
-            return Err(err.into());
-        }
-    }
-    Ok(ProxyOutcome::Completed)
+#[cfg(test)]
+fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 #[cfg(test)]

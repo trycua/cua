@@ -4,7 +4,7 @@
 //! The `browser` tool's arguments, all checked before a window is chosen or
 //! any step runs.
 
-use crate::live::{camera::Capture, program::check_query};
+use crate::{camera::Capture, program::check_query};
 use anyhow::{bail, ensure, Context, Result};
 use cua_driver_core::browser::{
     is_valid_isolated_profile_name, is_valid_navigation_url, MAX_VIEW_QUERY_CHARS,
@@ -196,7 +196,7 @@ impl Profile {
     }
 }
 
-pub(in crate::live) struct Request {
+pub(crate) struct Request {
     pid: Option<u32>,
     app: Option<String>,
     pub(super) window_id: Option<u64>,
@@ -208,7 +208,7 @@ pub(in crate::live) struct Request {
 }
 
 impl Request {
-    pub(in crate::live) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.steps.len()
     }
 
@@ -223,7 +223,7 @@ impl Request {
             && app.is_none_or(|app| name.eq_ignore_ascii_case(app))
     }
 
-    pub(in crate::live) fn parse(args: &Value, defaults: ImageDefaults) -> Result<Self> {
+    pub(crate) fn parse(args: &Value, defaults: ImageDefaults) -> Result<Self> {
         for (key, value) in args.as_object().context("expected an options object")? {
             let options =
                 "pid app window_id profile steps tab query image format quality max_width";
@@ -315,7 +315,7 @@ impl Request {
     }
 }
 
-pub(in crate::live) fn tool() -> Value {
+pub(crate) fn tool() -> Value {
     let tab = json!({"type":"string","minLength":1});
     let selector = json!({"type":"string","minLength":1,"maxLength":MAX_SELECTOR});
     let coord = json!({"type":"number","minimum":0});
@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn images_share_the_session_defaults_and_explicit_overrides_with_computer() {
-        use crate::live::program::Turn;
+        use crate::program::Turn;
         use cua_driver_core::image_utils::ScreenshotEncoding::{Jpeg, Png};
         let defaults = serde_json::from_value(json!({"format":"jpeg","quality":75})).unwrap();
         for (options, expected) in [

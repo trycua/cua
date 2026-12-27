@@ -902,7 +902,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_drag_is_refused_only_for_changes_near_either_end() {
-        let drag: crate::live::program::Action =
+        let drag: crate::program::Action =
             serde_json::from_value(json!({"drag":[40, 50, 260, 50]})).unwrap();
         let drag = FrameCheck::Points(drag.check_points().unwrap());
         let (sender, mut camera) = camera(&png(400, None));
@@ -1353,8 +1353,8 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let target = crate::live::target::Target::bind(app.id()).unwrap();
-        let mut driver = Driver::new(sdk.clone(), target, crate::live::Grant::default());
+        let target = crate::target::Target::bind(app.id()).unwrap();
+        let mut driver = Driver::new(sdk.clone(), target, crate::Grant::default());
         // One shared label, held by the first transport.
         driver.transport = Some("mcp-holder".into());
         let _ = read_preview(&driver, 1, None, Capture::default()).await;

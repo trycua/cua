@@ -20,20 +20,22 @@ mod cli;
 mod doctor;
 mod env_vars;
 mod grant;
-mod live;
 mod perception_cli;
 mod perception_install;
 mod platform_main;
 mod private_worker;
-mod proxy;
 mod responsibility;
-mod sdk_adapter;
 mod serve;
 mod stop;
 mod telemetry;
+#[cfg(test)]
+mod test_support;
 
+use cua_driver_core::ipc::lanes::Surface;
 use platform_main::{Platform, PlatformMainHooks};
 use std::sync::Arc;
+#[cfg(test)]
+use test_support::{probe_sdk, test_runtime_lock};
 use tracing_subscriber::EnvFilter;
 
 fn init_logging() {
@@ -41,7 +43,7 @@ fn init_logging() {
         .with_writer(std::io::stderr)
         .with_env_filter(log_filter(&std::env::var("CUA_LOG").unwrap_or_default()))
         .init();
-    telemetry::register_observers();
+    telemetry::register_observer();
 }
 
 fn log_filter(cua_log: &str) -> EnvFilter {
@@ -128,18 +130,6 @@ fn build_driver(
     })
 }
 
-#[cfg(test)]
-fn build_driver_without_cursor() -> Arc<cua_driver_sdk::CuaDriver> {
-    build_driver(
-        cursor_overlay::CursorConfig {
-            enabled: false,
-            ..cursor_overlay::CursorConfig::default()
-        },
-        false,
-    )
-    .expect("test host requires an available desktop runtime")
-}
-
 /// Load the canonical SDK inventory without constructing an action runtime.
 ///
 /// Finite metadata commands remain usable from non-interactive Windows
@@ -158,66 +148,6 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
         authorization_host: None,
         activity_observer: None,
     })
-}
-
-/// A cua-driver host whose `list_windows` is a counting probe, so a test
-/// can prove whether a route reached tool execution. The name is one the
-/// typed envelope route admits.
-#[cfg(test)]
-async fn probe_sdk() -> (
-    Arc<cua_driver_sdk::CuaDriver>,
-    Arc<sdk_adapter::SdkAdapter>,
-    &'static std::sync::atomic::AtomicUsize,
-) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static CALLS: AtomicUsize = AtomicUsize::new(0);
-    struct Probe(cua_driver_core::tool::ToolDef);
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for Probe {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            &self.0
-        }
-        async fn invoke(&self, _: serde_json::Value) -> cua_driver_core::protocol::ToolResult {
-            CALLS.fetch_add(1, Ordering::SeqCst);
-            cua_driver_core::protocol::ToolResult::text("probe ran")
-        }
-    }
-    fn register(registry: &mut cua_driver_core::tool::ToolRegistry) {
-        registry.register(Box::new(Probe(cua_driver_core::tool::ToolDef {
-            name: "list_windows".into(),
-            description: "test probe".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        })));
-    }
-    CALLS.store(0, Ordering::SeqCst);
-    let driver =
-        cua_driver_sdk::CuaDriver::try_create_service_for_host(cua_driver_sdk::DriverHostOptions {
-            cursor: cursor_overlay::CursorConfig {
-                enabled: false,
-                ..cursor_overlay::CursorConfig::default()
-            },
-            host_owns_permission_ux: false,
-            host_bundle_id: None,
-            prepare_desktop_environment: false,
-            register_host_tools: Some(register),
-            authorization_host: None,
-            activity_observer: None,
-        })
-        .expect("probe host runtime");
-    let sdk = sdk_adapter::SdkAdapter::load(driver.clone())
-        .await
-        .expect("SDK adapter");
-    (driver, sdk, &CALLS)
-}
-
-#[cfg(test)]
-fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn direct_driver(
@@ -241,30 +171,22 @@ fn direct_driver(
     Ok(build_driver(cursor, true)?)
 }
 
-fn run_mcp_direct(text_only: bool, cursor: cursor_overlay::CursorConfig) -> anyhow::Result<i32> {
-    let run = move || -> anyhow::Result<()> {
-        let driver = direct_driver(cursor)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(proxy::run_direct(driver, text_only))
+/// Serve MCP on stdio from a runtime this process owns.
+fn run_direct(serve: impl FnOnce() -> anyhow::Result<()> + Send + 'static) -> i32 {
+    let run = move || match serve() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("cua-driver: {error}");
+            1
+        }
     };
-    // Keep `CFRunLoopGetMain()` and `_dispatch_main_q` pumped for AX observers
-    // and ScreenCaptureKit while the worker owns stdio EOF. Returning the
-    // worker's exit code lets `main()` run `cli::complete` and
-    // `telemetry::flush_pending`.
+    // A headless host has no AppKit overlay to pump `CFRunLoopGetMain()` and
+    // `_dispatch_main_q`, which AX observers and ScreenCaptureKit need.
+    // Returning the worker's exit code lets `main()` record it.
     #[cfg(target_os = "macos")]
-    {
-        Ok(Platform::run_with_main_runloop(move || match run() {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("cua-driver-rs: {error}");
-                1
-            }
-        }))
-    }
+    return Platform::run_with_main_runloop(run);
     #[cfg(not(target_os = "macos"))]
-    run().map(|()| 0)
+    run()
 }
 
 #[cfg(target_os = "windows")]
@@ -402,14 +324,8 @@ fn dispatch() -> i32 {
     telemetry::register_first_run();
     match command {
         cli::Command::Serve(options) => run_serve(options),
-        // A host-locked process never falls back to another surface.
-        cli::Command::Mcp(options) if options.pid.is_some() => live::main(
-            options.live().unwrap_or_default(),
-            Vec::new(),
-            options.cursor.config(),
-        ),
         cli::Command::Mcp(options) => run_mcp(options).unwrap_or_else(|error| {
-            eprintln!("cua-driver-rs: {error}");
+            eprintln!("cua-driver: {error}");
             1
         }),
     }
@@ -487,8 +403,11 @@ fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> b
 
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
-    let direct = mcp_uses_direct_runtime(options.socket.as_deref(), options.owns_runtime())?;
+    telemetry::capture_mcp_start();
     let live = options.live();
+    // A host-locked session always runs in this process.
+    let direct = options.pid.is_some()
+        || mcp_uses_direct_runtime(options.socket.as_deref(), options.owns_runtime())?;
     let cli::McpOptions {
         socket,
         grants,
@@ -501,22 +420,25 @@ fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
     // Packed-surface options refuse every legacy selector at parse time.
     let packed = live.is_some() || mcp_serves_packed_surface(embedded, legacy_mcp, text_only);
     let live = live.unwrap_or_default();
-    if direct {
-        if !packed {
-            configure_launch_authorization(&grants)?;
-        }
-        telemetry::capture_mcp_startup_completed(true);
-        return if packed {
-            Ok(live::main(live, grants, cursor.config()))
+    if !direct {
+        let surface = if packed {
+            Surface::Live(live)
         } else {
-            run_mcp_direct(text_only, cursor.config())
+            Surface::Tools { text_only }
         };
+        return cli::daemon::run_mcp_proxy(socket, grants, surface).map(|()| 0);
     }
-    let on_startup = telemetry::capture_mcp_startup_completed;
-    if packed {
-        cli::daemon::run_packed_mcp_proxy(socket, &grants, live, on_startup)?;
-    } else {
-        cli::daemon::run_mcp_proxy(socket, &grants, text_only, on_startup)?;
-    }
-    Ok(0)
+    let open = move || {
+        configure_launch_authorization(&grants)?;
+        direct_driver(cursor.config())
+    };
+    Ok(run_direct(move || {
+        if packed {
+            return cua_driver_live::serve_live(live, open);
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(cua_driver_live::serve_registry(open()?, text_only))
+    }))
 }

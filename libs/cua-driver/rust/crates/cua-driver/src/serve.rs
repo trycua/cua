@@ -41,16 +41,15 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 pub use claim::INHERITED_SOCKET_LOCK_FD_ENV;
 pub use claim::{claim_socket_for_launch, PidFile};
-pub(crate) use connection::{invoke_daemon_tool, is_session_lifecycle_tool};
 #[cfg(target_os = "macos")]
 pub use connection::{set_permission_gate_pending, settle_permission_gate};
 pub(crate) use control::{ask_or_exit, wait_for_release};
 pub use control::{run_revoke_cmd, run_sessions_list_cmd, run_status_cmd, run_stop_cmd};
 pub use cua_driver_core::daemon::{
-    is_daemon_listening, send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin,
+    is_daemon_listening, send_request, DaemonRequest, DaemonResponse,
 };
 
-use crate::sdk_adapter::SdkAdapter;
+use cua_driver_live::SdkAdapter;
 
 /// Returns the platform default socket/pipe path.
 pub fn default_socket_path() -> String {
@@ -314,7 +313,7 @@ fn termination_signal() -> std::io::Result<impl Future<Output = ()>> {
 
 /// Run the daemon server on `socket_path` after claiming it.
 #[cfg(all(test, unix))]
-async fn run_serve(
+pub(crate) async fn run_serve(
     sdk: Arc<SdkAdapter>,
     socket_path: &str,
     pid_file: Option<&PidFile>,

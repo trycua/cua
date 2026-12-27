@@ -263,8 +263,8 @@ fn print_json(value: &serde_json::Value, pretty: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live::Grant;
     use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
+    use cua_driver_core::ipc::lanes::LiveGrant as Grant;
 
     fn parse_line(line: &str) -> Result<(Cli, String), clap::Error> {
         parse(line.split_whitespace().map(str::to_owned).collect())

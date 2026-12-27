@@ -8,8 +8,8 @@
 use super::page::LastView;
 use super::request::{Profile, Request};
 use super::Host;
-use crate::live::apps::{usable, App};
-use crate::live::{call, invoke, os, structured, target::Target, Driver, Live};
+use crate::apps::{usable, App};
+use crate::{call, invoke, os, structured, target::Target, Driver, Live};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cua_driver_core::authorization::{
     authorize_tool_call_with_context, grant_covers_product, has_any_active_grant, PermissionMode,
@@ -30,7 +30,7 @@ use std::time::Duration;
 const DETACHED: &str = "Browser detached. Check apps.";
 
 #[derive(Default)]
-pub(in crate::live) struct Session {
+pub(crate) struct Session {
     attached: Option<Attached>,
     /// The engine's id of every tab seen. A tab is named by its place here,
     /// so a name never moves to another tab.
@@ -63,7 +63,7 @@ pub(super) struct Tab {
 }
 
 impl Session {
-    pub(in crate::live) fn app_selected(&mut self, pid: u32) {
+    pub(crate) fn app_selected(&mut self, pid: u32) {
         self.attached.take_if(|page| page.driver.target.pid != pid);
     }
 
@@ -303,7 +303,7 @@ fn supported(class: &BrowserClassification) -> bool {
 
 /// What the daemon's policy allows. Reading it never opens a connection,
 /// changes the foreground or asks for approval.
-pub(in crate::live) struct Access {
+pub(crate) struct Access {
     context: Arc<EffectiveAuthorizationContext>,
     prepare: bool,
     #[cfg(test)]
@@ -311,7 +311,7 @@ pub(in crate::live) struct Access {
 }
 
 impl Access {
-    pub(in crate::live) fn configured(prepare: bool) -> Option<Self> {
+    pub(crate) fn configured(prepare: bool) -> Option<Self> {
         let context = configured_registry().and_then(|registry| registry.legacy_context());
         Some(Self {
             context: context.ok()?,
@@ -335,7 +335,7 @@ impl Access {
         }
     }
 
-    pub(in crate::live) fn instructions(&self) -> &'static str {
+    pub(crate) fn instructions(&self) -> &'static str {
         if self.prepare && self.needs_grant(None) {
             "Select a PID with apps, then use computer. For browser.cdp=grant_required, run `cua-driver grant existing-profile` (no restart) or start the driver with --grant existing-profile to enable browser attachment, or pass profile:\"isolated\" to browser to launch a fresh isolated browser."
         } else {
@@ -353,7 +353,7 @@ impl Access {
     }
 
     /// Whether `browser` may start an isolated browser and work in it.
-    pub(in crate::live) fn can_launch_isolated(&self) -> bool {
+    pub(crate) fn can_launch_isolated(&self) -> bool {
         let launch = json!({"allow_launch":true, "profile":{"mode":"isolated_new"}});
         let commands = self.listed("browser_cdp") && self.listed("get_browser_state");
         self.prepare && commands && self.allows("browser_prepare", &launch)
@@ -458,7 +458,7 @@ fn choose_window(
 }
 
 impl Live {
-    pub(in crate::live) async fn browser_hint(
+    pub(crate) async fn browser_hint(
         &self,
         access: &Access,
         class: &BrowserClassification,

@@ -13,7 +13,10 @@
 //! the daemon's ordinary call boundary, with no live selection or routers.
 
 use super::{apps, browser, preview, program, text, Journal, Live};
-use crate::proxy::Registry;
+use crate::{
+    direct::{DirectTransport, Registry},
+    SdkAdapter,
+};
 use anyhow::Result;
 use cua_driver_core::{
     image_defaults::ImageDefaults,
@@ -41,7 +44,7 @@ type Message = serde_json::Result<Request>;
 
 /// The registry side of the desktop surface.
 pub struct Desktop {
-    direct: Arc<crate::proxy::DirectTransport>,
+    direct: Arc<DirectTransport>,
     pub(super) browser: Option<browser::Access>,
     // Some for the full registry. Packed sessions are the only ones
     // that expose the live actor, preview and selection tools.
@@ -57,23 +60,23 @@ enum Call {
 
 impl Desktop {
     pub async fn load(sdk: Arc<cua_driver_sdk::CuaDriver>) -> Result<Self> {
-        let direct = crate::proxy::DirectTransport::open(sdk).await?;
+        let direct = DirectTransport::open(sdk).await?;
         Ok(Self::from_direct(direct))
     }
 
-    pub fn from_adapter(sdk: Arc<crate::sdk_adapter::SdkAdapter>) -> Self {
-        Self::from_direct(crate::proxy::DirectTransport::from_adapter(sdk))
+    pub fn from_adapter(sdk: Arc<SdkAdapter>) -> Self {
+        Self::from_direct(DirectTransport::from_adapter(sdk))
     }
 
-    pub fn registry(sdk: Arc<crate::sdk_adapter::SdkAdapter>, registry: Registry) -> Self {
+    pub fn registry(sdk: Arc<SdkAdapter>, registry: Registry) -> Self {
         Self {
-            direct: Arc::new(crate::proxy::DirectTransport::from_adapter(sdk)),
+            direct: Arc::new(DirectTransport::from_adapter(sdk)),
             registry: Some(registry),
             browser: None,
         }
     }
 
-    fn from_direct(direct: crate::proxy::DirectTransport) -> Self {
+    fn from_direct(direct: DirectTransport) -> Self {
         // The policy-filtered legacy inventory gates every packed tool.
         let listed = direct.sdk.inventory();
         let tools = listed["tools"].as_array().map_or(&[][..], Vec::as_slice);
@@ -123,7 +126,7 @@ impl Desktop {
             .params
             .as_ref()
             .and_then(|p| p["name"].as_str())
-            .is_some_and(crate::serve::is_session_lifecycle_tool);
+            .is_some_and(crate::dispatch::is_session_lifecycle_tool);
         // Poll the platform registry on its own task. Some backends do
         // synchronous work before yielding, and their deep call stacks
         // must not include the entire live actor and connection dispatcher.
@@ -531,7 +534,7 @@ async fn requests(
         if req.method != "tools/call" {
             if !observed {
                 if let Some(metadata) = req.initialize_metadata() {
-                    cua_driver_core::server::observe_proxy_session_started(metadata);
+                    cua_driver_core::server::observe_session_started(metadata);
                     observed = true;
                 }
             }

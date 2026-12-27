@@ -8,18 +8,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cua_driver_core::daemon::{DaemonClientKind, ToolObservationOrigin};
 use cua_driver_core::ipc::lanes;
-use cua_driver_core::protocol::{Response, ResponseBody};
-use cua_driver_core::server::{StdioExecutionPath, ToolObservationTimer};
-use cua_driver_core::session::{SessionClientKind, SessionToolContext, SessionTransport};
+use cua_driver_live::SdkAdapter;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Mutex};
 
 use super::grants::{self, GrantCoordinator};
 use super::listener::Client;
 use super::{DaemonRequest, DaemonResponse};
-use crate::sdk_adapter::SdkAdapter;
 
 /// State every connection of one daemon shares.
 #[derive(Clone)]
@@ -111,31 +107,12 @@ impl Connection {
                 "session_begin" if request.args.is_some() => match self.lane_surface(request) {
                     Ok(surface) => {
                         let sdk = self.service.sdk.clone();
-                        let _ = crate::live::accept(sdk, surface, lines.into_inner(), writer, true)
-                            .await;
+                        let _ =
+                            cua_driver_live::accept(sdk, surface, lines.into_inner(), writer).await;
                         return;
                     }
                     Err(refusal) => refusal,
                 },
-                // Released clients use the same actor without the v1 frame handoff.
-                "packed_mcp_stream" if self.is_fresh() => {
-                    match serde_json::from_value(request.args.unwrap_or_else(empty_object)) {
-                        Ok(grant) => {
-                            let sdk = self.service.sdk.clone();
-                            let surface = lanes::Surface::Live(grant);
-                            let _ = crate::live::accept(
-                                sdk,
-                                surface,
-                                lines.into_inner(),
-                                writer,
-                                false,
-                            )
-                            .await;
-                            return;
-                        }
-                        Err(_) => DaemonResponse::err("invalid packed MCP grant", 65),
-                    }
-                }
                 "shutdown" | "shutdown_if_pid" => match check_shutdown(&request) {
                     Ok(()) => {
                         let accepted = DaemonResponse::ok(json!({"shutdown": true}));
@@ -206,7 +183,7 @@ impl Connection {
                 let args = request.args.unwrap_or_default();
                 respond(grants::revoke(sdk, &args).await, 64)
             }
-            "call" => invoke_daemon_tool(sdk, request).await,
+            "call" => cua_driver_live::invoke_daemon_tool(sdk, request).await,
             "trusted_session_begin" | "trusted_session_resume" => {
                 self.begin_trusted_session(request).await
             }
@@ -320,123 +297,6 @@ impl Connection {
     }
 }
 
-/// What telemetry records about a `call` whose client declared its origin.
-struct Observation {
-    timer: ToolObservationTimer,
-    transport: SessionTransport,
-    session: Option<SessionToolContext>,
-}
-
-impl Observation {
-    fn finish(self, result: Value) -> Value {
-        let response = Response::ok(Value::Null, result);
-        let outcome = self.timer.finish(&response);
-        if let Some(session) = self.session {
-            session.complete(&outcome);
-        }
-        crate::telemetry::capture_tool_completed(&outcome, self.transport);
-        match response.body {
-            ResponseBody::Result { result } => result,
-            ResponseBody::Error { .. } => unreachable!("constructed ok response"),
-        }
-    }
-
-    /// A call that never produced a tool result does not complete its session.
-    fn fail(mut self, exit_code: i32) {
-        self.session = None;
-        self.finish(json!({
-            "content": [],
-            "isError": true,
-            "structuredContent": { "exit_code": exit_code },
-        }));
-    }
-}
-
-/// Who observes this call, and as what. Legacy callers did not declare
-/// ownership. Leaving them unobserved preserves the legacy proxy as the single
-/// emitter during rollout; current direct callers explicitly select `Direct`.
-fn observed_as(request: &DaemonRequest) -> Option<(SessionTransport, SessionClientKind)> {
-    Some(match request.observation_origin? {
-        ToolObservationOrigin::McpProxy => (SessionTransport::McpStdio, SessionClientKind::Mcp),
-        ToolObservationOrigin::Direct => (
-            SessionTransport::Daemon,
-            match request.client_kind {
-                Some(DaemonClientKind::Cli) => SessionClientKind::Cli,
-                Some(DaemonClientKind::PythonSdk) => SessionClientKind::PythonSdk,
-                Some(DaemonClientKind::TypescriptSdk) => SessionClientKind::TypescriptSdk,
-                Some(DaemonClientKind::Unknown) | None => SessionClientKind::Direct,
-            },
-        ),
-    })
-}
-
-pub(crate) async fn invoke_daemon_tool(
-    sdk: &Arc<SdkAdapter>,
-    request: DaemonRequest,
-) -> DaemonResponse {
-    if let Some(refusal) = sdk.permissions_pending_result() {
-        return permissions_pending_response(request.observation_origin, refusal);
-    }
-    let observed_as = observed_as(&request);
-    let tool_name = request.name.unwrap_or_default();
-    let known_tool = sdk.is_known_tool(&tool_name);
-    let mut args = request.args.unwrap_or_else(empty_object);
-    cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
-    let transport_session = request.session_id.as_deref();
-    let effective_session =
-        cua_driver_core::tool_args::apply_session_identity(&mut args, transport_session);
-    let mut observation = observed_as.map(|(transport, _)| Observation {
-        timer: ToolObservationTimer::start_with_operation(
-            tool_name.clone(),
-            cua_driver_core::server::tool_operation(&tool_name, Some(&args)),
-            known_tool,
-            true,
-            StdioExecutionPath::DirectDaemon,
-        ),
-        transport,
-        session: None,
-    });
-    let finish = |observation: Option<Observation>, result: Value| {
-        DaemonResponse::ok(match observation {
-            Some(observation) => observation.finish(result),
-            None => result,
-        })
-    };
-    let fail = |observation: Option<Observation>, error: String, exit_code: i32| {
-        if let Some(observation) = observation {
-            observation.fail(exit_code);
-        }
-        DaemonResponse::err(error, exit_code)
-    };
-
-    if let Some(sid) = &effective_session {
-        if !is_session_lifecycle_tool(&tool_name) && sdk.is_session_ended(sid, transport_session) {
-            // An unnamed call's lifecycle id is the transport session, which
-            // is not a label the caller can pass back to start_session.
-            let public_label = (transport_session != Some(sid)).then_some(sid.as_str());
-            // The same tool result the in-process runtime returns, so every
-            // socket client can branch on the `session_ended` code.
-            let refusal =
-                serde_json::to_value(cua_driver_core::tool::session_ended_refusal(public_label))
-                    .expect("tool result is serializable");
-            return finish(observation, refusal);
-        }
-    }
-    if !known_tool {
-        return fail(observation, format!("Unknown tool: {tool_name}"), 64);
-    }
-    if let Err(error) = cua_driver_core::authorization::authorize_tool_call(&tool_name, &args) {
-        return fail(observation, error.to_string(), 1);
-    }
-    if let (Some(observation), Some((transport, client))) = (&mut observation, observed_as) {
-        observation.session = sdk.begin_tool_call(&tool_name, &args, transport, client);
-    }
-    match sdk.invoke_raw(&tool_name, args).await {
-        Ok(result) => finish(observation, result),
-        Err(error) => fail(observation, error, 1),
-    }
-}
-
 /// Whether a shutdown request may stop this process.
 fn check_shutdown(request: &DaemonRequest) -> Result<(), DaemonResponse> {
     if request.method == "shutdown" {
@@ -462,33 +322,6 @@ fn check_shutdown(request: &DaemonRequest) -> Result<(), DaemonResponse> {
         ));
     }
     Ok(())
-}
-
-/// Whether `tool_name` manages session lifecycle and so must be EXEMPT from the
-/// resurrection guard. `start_session` revives an ended id (the explicit,
-/// caller-intended way to reuse one) and `end_session` is idempotent — both
-/// would be wrongly rejected if the guard gated them on an already-ended id.
-pub(crate) fn is_session_lifecycle_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "start_session" | "end_session")
-}
-
-/// A pending gate answers before every other socket refusal (unknown tool,
-/// ended session, authorization). Direct socket clients read it as a
-/// retryable transport error (`EX_TEMPFAIL`). The MCP proxy forwards tool
-/// results, so it gets the structured `permissions_pending` refusal instead.
-fn permissions_pending_response(
-    request_origin: Option<ToolObservationOrigin>,
-    refusal: Value,
-) -> DaemonResponse {
-    if request_origin == Some(ToolObservationOrigin::McpProxy) {
-        return DaemonResponse::ok(refusal);
-    }
-    let message = refusal
-        .pointer("/structuredContent/refusal/message")
-        .and_then(Value::as_str)
-        .unwrap_or("permissions_pending")
-        .to_owned();
-    DaemonResponse::err(message, 75)
 }
 
 fn daemon_metadata_response(sdk: &SdkAdapter) -> DaemonResponse {
@@ -695,308 +528,96 @@ mod shutdown_tests {
 }
 
 #[cfg(all(test, unix))]
-mod gate_tests {
-    //! Ended-session resurrection guard wired into the `call` dispatch.
-    //!
-    //! Closes PR #1779's gap: `is_session_ended()` was dead code, so an
-    //! in-flight per-call request landing AFTER `session_end` fired would
-    //! re-create session-owned metadata (cursor registry / config override)
-    //! the reaper already passed. The gate REJECTS a `call` carrying an ended
-    //! session id LOUDLY (isError) — a silent benign-ok was a trap that looked
-    //! like success while doing nothing. The session-lifecycle tools are exempt:
-    //! a `start_session` re-declare REVIVES the id so its subsequent actions run
-    //! again. Live and anonymous calls always pass through.
+mod session_tests {
+    //! A `call` for an ended session must be refused loudly: a silent success
+    //! would hide that nothing ran, and running it would recreate state the
+    //! cleanup already removed. Only `start_session` revives the label.
 
-    use crate::serve::{run_serve, send_request, DaemonRequest};
-    use async_trait::async_trait;
-    use cua_driver_core::protocol::ToolResult;
-    use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
-    use serde_json::Value;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use super::{DaemonRequest, DaemonResponse};
+    use crate::test_support::TestDaemon;
+    use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
 
-    static PROBE_INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
-    struct ProbeTool {
-        def: ToolDef,
-    }
-
-    impl ProbeTool {
-        fn new() -> Self {
-            Self {
-                def: ToolDef {
-                    name: "probe".into(),
-                    description: "test probe; bumps a shared invocation counter".into(),
-                    input_schema: serde_json::json!({"type": "object"}),
-                    read_only: false,
-                    destructive: false,
-                    idempotent: true,
-                    open_world: false,
-                },
-            }
-        }
-    }
-
-    fn register_probe(registry: &mut ToolRegistry) {
-        registry.register(Box::new(ProbeTool::new()));
-    }
-
-    #[async_trait]
-    impl Tool for ProbeTool {
-        fn def(&self) -> &ToolDef {
-            &self.def
-        }
-        async fn invoke(&self, _args: Value) -> ToolResult {
-            PROBE_INVOCATIONS.fetch_add(1, Ordering::SeqCst);
-            ToolResult::text("probe ran")
-        }
-    }
-
-    /// The `(code, message)` of a `session_ended`-style refusal: a daemon
-    /// `ok` envelope carrying the tool result the in-process runtime returns.
-    fn ended_refusal(resp: &cua_driver_core::daemon::DaemonResponse) -> Option<(&str, &str)> {
-        let result = resp.result.as_ref().filter(|_| resp.ok)?;
-        if result.get("isError") != Some(&Value::Bool(true)) {
-            return None;
-        }
-        let refusal = result.pointer("/structuredContent/refusal")?;
-        Some((
-            refusal.get("code")?.as_str()?,
-            refusal.get("message")?.as_str()?,
-        ))
-    }
-
-    fn call_req(sid: Option<&str>) -> DaemonRequest {
+    /// A request of one transport, about one public session label.
+    fn request(
+        method: &str,
+        name: Option<&str>,
+        label: Option<&str>,
+        transport: Option<&str>,
+    ) -> DaemonRequest {
         DaemonRequest {
-            name: Some("probe".into()),
-            args: Some(serde_json::json!({})),
-            session_id: sid.map(|s| s.to_owned()),
-            ..DaemonRequest::new("call")
+            name: name.map(str::to_owned),
+            args: label.map(|label| json!({ "session": label })),
+            session_id: transport.map(str::to_owned),
+            ..DaemonRequest::new(method)
         }
+    }
+
+    fn call(tool: &str, label: Option<&str>, transport: &str) -> DaemonRequest {
+        request("call", Some(tool), label, Some(transport))
+    }
+
+    fn probe(label: Option<&str>, transport: &str) -> DaemonRequest {
+        call("list_windows", label, transport)
+    }
+
+    fn ran(response: &DaemonResponse) -> bool {
+        response.ok && response.result.as_ref().unwrap()["isError"] != true
+    }
+
+    /// The refusal inside an `ok` envelope, as the in-process runtime
+    /// returns it.
+    fn refusal(response: &DaemonResponse) -> Value {
+        assert!(response.ok && !ran(response), "{response:?}");
+        response.result.as_ref().unwrap()["structuredContent"]["refusal"].clone()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ended_session_and_runtime_revocation_are_gated() {
-        let _runtime_guard = crate::test_runtime_lock().lock().await;
-        PROBE_INVOCATIONS.store(0, Ordering::SeqCst);
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        let session = "gate-test-session";
 
-        let driver =
-            cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..cursor_overlay::CursorConfig::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register_probe),
-                authorization_host: None,
-                activity_observer: None,
-            });
-        let direct_driver = driver.clone();
-        let sdk = crate::sdk_adapter::SdkAdapter::load(driver)
-            .await
-            .expect("SDK adapter");
-        let direct = direct_driver
-            .call_tool("probe".into(), "{}".into())
-            .await
-            .expect("direct SDK probe");
-        assert!(direct.raw_json.contains("probe ran"));
-        assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 1);
-        PROBE_INVOCATIONS.store(0, Ordering::SeqCst);
-
-        // Unique temp socket — never the default socket / CuaDriver.app daemon.
-        let socket = format!(
-            "/tmp/cua-driver-gate-test-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let socket_for_server = socket.clone();
-        let reg_for_server = sdk.clone();
-        let server = tokio::spawn(async move {
-            let _ = run_serve(reg_for_server, &socket_for_server, None).await;
-        });
-
-        // Wait for the daemon to bind.
-        for _ in 0..100 {
-            if std::path::Path::new(&socket).exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        let sid = "gate-test-session-A1B2C3";
-
-        let unknown_socket = socket.clone();
-        let unknown = DaemonRequest {
-            name: Some("get_active_window".into()),
-            args: Some(serde_json::json!({})),
-            session_id: Some(sid.to_owned()),
-            ..DaemonRequest::new("call")
-        };
-        let response = tokio::task::spawn_blocking(move || send_request(&unknown_socket, &unknown))
-            .await
-            .unwrap()
-            .expect("unknown call response");
-        assert!(!response.ok);
-        assert_eq!(response.exit_code, Some(64));
+        let unknown = daemon.send(call("get_active_window", None, session)).await;
+        assert_eq!((unknown.ok, unknown.exit_code), (false, Some(64)));
         assert_eq!(
-            response.error.as_deref(),
+            unknown.error.as_deref(),
             Some("Unknown tool: get_active_window")
         );
 
-        // 1. LIVE session call → tool runs.
-        let socket1 = socket.clone();
-        let s1 = sid.to_owned();
-        let resp =
-            tokio::task::spawn_blocking(move || send_request(&socket1, &call_req(Some(&s1))))
-                .await
-                .unwrap()
-                .expect("live call response");
-        assert!(resp.ok, "live-session call should succeed");
+        assert!(ran(&daemon.send(probe(None, session)).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let end = request("session_end", None, None, Some(session));
+        assert!(daemon.send(end).await.ok);
+        let ended = refusal(&daemon.send(probe(None, session)).await);
+        assert_eq!(ended["code"], "session_ended");
         assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            1,
-            "live-session call must invoke the tool"
+            ended["message"],
+            "this transport's unnamed session has ended; call start_session without a session label to start a new one"
         );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a refused call ran");
 
-        // 2. End the session (mirrors the control-conn EOF reaper path).
-        let socket2 = socket.clone();
-        let end = DaemonRequest {
-            session_id: Some(sid.to_owned()),
-            ..DaemonRequest::new("session_end")
-        };
-        let resp = tokio::task::spawn_blocking(move || send_request(&socket2, &end))
-            .await
-            .unwrap()
-            .expect("session_end response");
-        assert!(resp.ok, "session_end should ack ok");
+        let start = call("start_session", Some(session), session);
+        assert!(daemon.send(start).await.ok);
+        assert!(ran(&daemon.send(probe(None, session)).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // 3. ENDED session call carrying the same sid → REJECTED LOUDLY. The
-        //    tool must NOT run, and the caller must see a failure (not a phantom
-        //    success that silently does nothing).
-        let socket3 = socket.clone();
-        let s3 = sid.to_owned();
-        let resp =
-            tokio::task::spawn_blocking(move || send_request(&socket3, &call_req(Some(&s3))))
-                .await
-                .unwrap()
-                .expect("ended call response");
-        assert_eq!(
-            ended_refusal(&resp),
-            Some((
-                "session_ended",
-                "this transport's unnamed session has ended; call start_session without a session label to start a new one",
-            )),
-            "ended-session call must be refused with the session_ended code; got {resp:?}"
-        );
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            1,
-            "rejected ended-session call must not invoke the tool — resurrection closed"
-        );
-
-        // 3b. Explicit re-declare via start_session REVIVES the id.
-        let socket3b = socket.clone();
-        let s3b = sid.to_owned();
-        let start = DaemonRequest {
-            name: Some("start_session".into()),
-
-            // The public lifecycle label is caller-declared. The transport
-            // session id is cleanup metadata and cannot grant authority.
-            args: Some(serde_json::json!({ "session": s3b.clone() })),
-            session_id: Some(s3b),
-            ..DaemonRequest::new("call")
-        };
-        let resp = tokio::task::spawn_blocking(move || send_request(&socket3b, &start))
-            .await
-            .unwrap()
-            .expect("start_session response");
-        assert!(
-            resp.ok,
-            "start_session must run even for an ended id (lifecycle-exempt)"
-        );
-
-        // 3c. A call on the revived id now RUNS again.
-        let socket3c = socket.clone();
-        let s3c = sid.to_owned();
-        let resp =
-            tokio::task::spawn_blocking(move || send_request(&socket3c, &call_req(Some(&s3c))))
-                .await
-                .unwrap()
-                .expect("revived call response");
-        assert!(resp.ok, "call on a revived session should succeed");
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            2,
-            "revived-session call must invoke the tool again"
-        );
-
-        // 3d. Bulk revocation must update the adapter-local public tombstone
-        // mirror as well as the runtime-private core tracker.
-        let socket3d = socket.clone();
+        // Revoking everything ends the session for the adapter's own record
+        // as well, and suspends the runtime for calls without a label.
         let revoke_all = DaemonRequest {
-            args: Some(serde_json::json!({"all": true})),
+            args: Some(json!({"all": true})),
             ..DaemonRequest::new("revoke_authorization")
         };
-        let resp = tokio::task::spawn_blocking(move || send_request(&socket3d, &revoke_all))
-            .await
-            .unwrap()
-            .expect("revoke-all response");
-        assert!(resp.ok, "revoke-all should ack ok");
-
-        let socket3e = socket.clone();
-        let s3e = sid.to_owned();
-        let resp =
-            tokio::task::spawn_blocking(move || send_request(&socket3e, &call_req(Some(&s3e))))
-                .await
-                .unwrap()
-                .expect("bulk-revoked call response");
-        assert_eq!(
-            ended_refusal(&resp).map(|(code, _)| code),
-            Some("session_ended"),
-            "bulk-revoked session call must be refused as ended; got {resp:?}"
-        );
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            2,
-            "bulk-revoked session call must not invoke the tool"
-        );
-
-        // 4. Runtime-wide revocation is terminal for every later dispatch,
-        // including anonymous calls that do not carry a public session label.
-        let socket4 = socket.clone();
-        let resp = tokio::task::spawn_blocking(move || send_request(&socket4, &call_req(None)))
-            .await
-            .unwrap()
-            .expect("anon call response");
-        assert!(
-            resp.ok,
-            "tool-level authorization refusals remain successful daemon envelopes"
-        );
-        let result = resp.result.expect("anonymous refusal result");
-        assert_eq!(result.get("isError"), Some(&serde_json::Value::Bool(true)));
-        assert_eq!(
-            result.pointer("/structuredContent/refusal/code"),
-            Some(&serde_json::Value::String(
-                "authorization_suspended".to_owned()
-            )),
-            "anonymous calls must not bypass a terminal runtime revocation"
-        );
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            2,
-            "runtime-wide revocation must stop anonymous dispatch"
-        );
-
-        // Tear down the daemon.
-        let socket5 = socket.clone();
-        let shutdown = DaemonRequest::new("shutdown");
-        let _ = tokio::task::spawn_blocking(move || send_request(&socket5, &shutdown)).await;
-        let _ = server.await;
-        let _ = std::fs::remove_file(&socket);
+        assert!(daemon.send(revoke_all).await.ok);
+        let revoked = refusal(&daemon.send(probe(None, session)).await);
+        assert_eq!(revoked["code"], "session_ended");
+        let anonymous = request("call", Some("list_windows"), None, None);
+        let suspended = refusal(&daemon.send(anonymous).await);
+        assert_eq!(suspended["code"], "authorization_suspended");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a revoked call ran");
+        daemon.stop().await;
     }
 
     /// Each `cua-driver mcp` process is its own transport. A label its
@@ -1005,126 +626,46 @@ mod gate_tests {
     /// ends, and a label it ended explicitly still needs `start_session`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closed_transports_session_labels_are_reusable() {
-        let _runtime_guard = crate::test_runtime_lock().lock().await;
-        PROBE_INVOCATIONS.store(0, Ordering::SeqCst);
-
-        let driver =
-            cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..cursor_overlay::CursorConfig::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register_probe),
-                authorization_host: None,
-                activity_observer: None,
-            });
-        let sdk = crate::sdk_adapter::SdkAdapter::load(driver)
-            .await
-            .expect("SDK adapter");
-        let socket = format!(
-            "/tmp/cua-driver-label-test-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let socket_for_server = socket.clone();
-        let server = tokio::spawn(async move {
-            let _ = run_serve(sdk, &socket_for_server, None).await;
-        });
-        for _ in 0..100 {
-            if std::path::Path::new(&socket).exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        let send = |method: &str, name: Option<&str>, label: Option<&str>, transport: &str| {
-            let socket = socket.clone();
-            let request = DaemonRequest {
-                name: name.map(str::to_owned),
-                args: label.map(|label| serde_json::json!({ "session": label })),
-                session_id: Some(transport.to_owned()),
-                ..DaemonRequest::new(method)
-            };
-            async move {
-                tokio::task::spawn_blocking(move || send_request(&socket, &request))
-                    .await
-                    .unwrap()
-                    .expect("daemon response")
-            }
-        };
-        let ran = |resp: &cua_driver_core::daemon::DaemonResponse| {
-            resp.ok
-                && resp
-                    .result
-                    .as_ref()
-                    .and_then(|result| result.get("isError"))
-                    != Some(&serde_json::Value::Bool(true))
-        };
-        let (a, b, c) = (
-            "label-test-transport-a",
-            "label-test-transport-b",
-            "label-test-transport-c",
-        );
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        let (a, b, c) = ("transport-a", "transport-b", "transport-c");
 
         // Transport A uses two labels and explicitly ends one of them.
-        assert!(ran(&send("call", Some("probe"), Some("calc"), a).await));
-        assert!(ran(&send("call", Some("probe"), Some("done"), a).await));
-        assert!(ran(
-            &send("call", Some("end_session"), Some("done"), a).await
-        ));
-        let ended = send("call", Some("probe"), Some("done"), a).await;
+        assert!(ran(&daemon.send(probe(Some("calc"), a)).await));
+        assert!(ran(&daemon.send(probe(Some("done"), a)).await));
+        let end = call("end_session", Some("done"), a);
+        assert!(ran(&daemon.send(end).await));
+        let ended = refusal(&daemon.send(probe(Some("done"), a)).await);
+        assert_eq!(ended["code"], "session_ended");
+
+        // A's process exits. Its late call stays refused, but B may reuse the
+        // label A never ended.
+        let closed = request("session_end", None, None, Some(a));
+        assert!(daemon.send(closed).await.ok);
+        assert!(!ran(&daemon.send(probe(Some("calc"), a)).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(ran(&daemon.send(probe(Some("calc"), b)).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // The label A ended explicitly needs `start_session` from anyone.
+        let ended = refusal(&daemon.send(probe(Some("done"), b)).await);
+        assert_eq!(ended["code"], "session_ended");
         assert_eq!(
-            ended_refusal(&ended).map(|(code, _)| code),
-            Some("session_ended"),
-            "an explicit end stays terminal for its live owner: {ended:?}"
+            ended["message"],
+            "session 'done' has ended; call start_session with session 'done' to start it again, or use a new session label"
         );
-
-        // A's process exits: its control connection ends its transport.
-        assert!(send("session_end", None, None, a).await.ok);
-        let late = send("call", Some("probe"), Some("calc"), a).await;
-        assert!(
-            !ran(&late),
-            "a late call from the closed transport stays refused"
-        );
-        assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 2);
-
-        // The next transport reuses the label A never ended.
-        assert!(ran(&send("call", Some("probe"), Some("calc"), b).await));
-        assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 3);
-
-        // The label A ended explicitly stays refused for ordinary calls after
-        // A closed, and any other transport may restart it with start_session.
-        let still_ended = send("call", Some("probe"), Some("done"), b).await;
-        assert_eq!(
-            ended_refusal(&still_ended),
-            Some((
-                "session_ended",
-                "session 'done' has ended; call start_session with session 'done' to start it again, or use a new session label",
-            )),
-            "{still_ended:?}"
-        );
-        assert!(ran(
-            &send("call", Some("start_session"), Some("done"), b).await
-        ));
-        assert!(ran(&send("call", Some("probe"), Some("done"), b).await));
-        assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 4);
+        let start = call("start_session", Some("done"), b);
+        assert!(ran(&daemon.send(start).await));
+        assert!(ran(&daemon.send(probe(Some("done"), b)).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         // A label held by a live transport is not available to another one.
-        let foreign = send("call", Some("probe"), Some("calc"), c).await;
-        assert!(!ran(&foreign), "{:?}", foreign.result);
-        let foreign_start = send("call", Some("start_session"), Some("calc"), c).await;
-        assert!(!ran(&foreign_start), "{:?}", foreign_start.result);
-        assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 4);
-
-        let _ = send("shutdown", None, None, a).await;
-        let _ = server.await;
-        let _ = std::fs::remove_file(&socket);
+        assert!(!ran(&daemon.send(probe(Some("calc"), c)).await));
+        let start = call("start_session", Some("calc"), c);
+        assert!(!ran(&daemon.send(start).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        daemon.stop().await;
     }
 
     /// A label a live `cua-driver mcp` process started is refused to a
@@ -1132,141 +673,49 @@ mod gate_tests {
     /// runs for the CLI once the MCP process has closed (#4724).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_live_label_held_by_another_transport_is_refused_as_owned_not_ended() {
-        let _runtime_guard = crate::test_runtime_lock().lock().await;
-        PROBE_INVOCATIONS.store(0, Ordering::SeqCst);
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, calls) = crate::probe_sdk().await;
+        let daemon = TestDaemon::start(sdk).await;
+        let (mcp, cli, label) = ("mcp-owned-test", "cli-owned-test", Some("ra-transport"));
 
-        let driver =
-            cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..cursor_overlay::CursorConfig::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register_probe),
-                authorization_host: None,
-                activity_observer: None,
-            });
-        let sdk = crate::sdk_adapter::SdkAdapter::load(driver)
-            .await
-            .expect("SDK adapter");
-        let socket = format!(
-            "/tmp/cua-driver-owned-test-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let socket_for_server = socket.clone();
-        let server = tokio::spawn(async move {
-            let _ = run_serve(sdk, &socket_for_server, None).await;
-        });
-        for _ in 0..100 {
-            if std::path::Path::new(&socket).exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        let send = |method: &str, name: Option<&str>, label: Option<&str>, transport: &str| {
-            let socket = socket.clone();
-            let request = DaemonRequest {
-                name: name.map(str::to_owned),
-                args: label.map(|label| serde_json::json!({ "session": label })),
-                session_id: Some(transport.to_owned()),
-                ..DaemonRequest::new(method)
-            };
-            async move {
-                tokio::task::spawn_blocking(move || send_request(&socket, &request))
-                    .await
-                    .unwrap()
-                    .expect("daemon response")
-            }
-        };
-        let refusal = |resp: &cua_driver_core::daemon::DaemonResponse| {
-            assert!(resp.ok, "{resp:?}");
-            let result = resp.result.clone().expect("tool result");
-            assert_eq!(result.get("isError"), Some(&Value::Bool(true)), "{result}");
-            result
-                .pointer("/structuredContent/refusal")
-                .cloned()
-                .unwrap_or_else(|| panic!("no refusal in {result}"))
-        };
-        // The transport ids `cua-driver mcp` and `cua-driver call` send.
-        let (mcp, cli) = ("mcp-owned-test-4724", "cli-owned-test-4724");
-
-        let started = send("call", Some("start_session"), Some("ra-transport"), mcp).await;
-        assert!(started.ok, "{started:?}");
-        assert!(
-            send("call", Some("probe"), Some("ra-transport"), mcp)
-                .await
-                .ok
-        );
-        assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 1);
-
-        let foreign = refusal(&send("call", Some("probe"), Some("ra-transport"), cli).await);
+        assert!(daemon.send(call("start_session", label, mcp)).await.ok);
+        assert!(ran(&daemon.send(probe(label, mcp)).await));
+        let owned = refusal(&daemon.send(probe(label, cli)).await);
         assert_eq!(
-            foreign,
-            serde_json::json!({
+            owned,
+            json!({
                 "code": "session_owned_by_other_transport",
                 "message": "session 'ra-transport' is live on another connection (mcp_stdio); make this call from that connection, or use a new session label here",
                 "owner_transport": "mcp_stdio",
             })
         );
-        let foreign_start = send("call", Some("start_session"), Some("ra-transport"), cli).await;
-        assert_eq!(refusal(&foreign_start), foreign);
-        let result = foreign_start.result.as_ref().unwrap();
-        assert!(result["content"].as_array().unwrap().iter().any(|item| {
-            item["text"].as_str().is_some_and(|text| {
-                text.contains("make this call from that connection, or use a new session label")
-            })
-        }));
-        let serialized = result.to_string();
-        assert!(!serialized.contains(mcp));
-        assert!(!serialized.contains(cli));
-        assert!(!serialized.contains("__cua_runtime_"));
-
-        assert_eq!(
-            PROBE_INVOCATIONS.load(Ordering::SeqCst),
-            1,
-            "the refused call must not run the tool"
+        let start = daemon.send(call("start_session", label, cli)).await;
+        assert_eq!(refusal(&start), owned);
+        let result = start.result.unwrap().to_string();
+        assert!(
+            result.contains("make this call from that connection, or use a new session label"),
+            "{result}"
         );
+        for private in [mcp, cli, "__cua_runtime_"] {
+            assert!(!result.contains(private), "{private} leaked: {result}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a refused call ran");
 
         // Once the MCP process closes, the CLI's next call starts the label.
-        assert!(send("session_end", None, None, mcp).await.ok);
-        let after = send("call", Some("probe"), Some("ra-transport"), cli).await;
-        assert!(after.ok, "{after:?}");
-        assert_ne!(
-            after
-                .result
-                .as_ref()
-                .and_then(|result| result.get("isError")),
-            Some(&Value::Bool(true)),
-            "{after:?}"
-        );
-        assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 2);
-        // The closed MCP transport binds no label again, so a second MCP
+        let closed = request("session_end", None, None, Some(mcp));
+        assert!(daemon.send(closed).await.ok);
+        assert!(ran(&daemon.send(probe(label, cli)).await));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // The closed transport binds no label again, so a second MCP
         // connection checks the reverse direction.
-        let reverse = send(
-            "call",
-            Some("start_session"),
-            Some("ra-transport"),
-            "mcp-owned-test-4724-second",
-        )
-        .await;
-        assert_eq!(refusal(&reverse)["owner_transport"], "cli");
-        assert_eq!(
-            refusal(&reverse)["code"],
-            "session_owned_by_other_transport"
-        );
-        let repeated = send("call", Some("start_session"), Some("ra-transport"), cli).await;
-        assert_ne!(repeated.result.unwrap()["isError"], true);
-
-        let _ = send("shutdown", None, None, cli).await;
-        let _ = server.await;
-        let _ = std::fs::remove_file(&socket);
+        let reverse = daemon
+            .send(call("start_session", label, "mcp-second"))
+            .await;
+        let reverse = refusal(&reverse);
+        assert_eq!(reverse["code"], "session_owned_by_other_transport");
+        assert_eq!(reverse["owner_transport"], "cli");
+        assert!(ran(&daemon.send(call("start_session", label, cli)).await));
+        daemon.stop().await;
     }
 }
 
@@ -1279,156 +728,75 @@ mod permission_gate_tests {
         result.pointer("/structuredContent/refusal/code")?.as_str()
     }
 
-    /// On main the socket checked the gate before anything else, so a pending
-    /// gate answers `permissions_pending` even for an unknown tool, an ended
-    /// session or a call authorization would refuse. Each of those keeps its
-    /// own answer once the gate opens.
+    /// A pending gate answers `permissions_pending` even for an unknown tool,
+    /// an ended session or a call authorization would refuse. Each of those
+    /// keeps its own answer once the gate opens.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn socket_permissions_pending_wins_over_every_other_refusal() {
-        use crate::serve::{run_serve, send_request, DaemonRequest, ToolObservationOrigin};
+        use super::DaemonRequest;
         let _guard = crate::test_runtime_lock().lock().await;
         let (driver, sdk, calls) = crate::probe_sdk().await;
-        let socket = format!(
-            "/tmp/cua-driver-pending-{}-{}.sock",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let server = tokio::spawn({
-            let (sdk, socket) = (sdk.clone(), socket.clone());
-            async move {
-                let _ = run_serve(sdk, &socket, None).await;
-            }
-        });
-        for _ in 0..100 {
-            if std::path::Path::new(&socket).exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let send = |request: DaemonRequest| {
-            let socket = socket.clone();
-            async move {
-                tokio::task::spawn_blocking(move || send_request(&socket, &request))
-                    .await
-                    .unwrap()
-                    .expect("daemon response")
-            }
+        let daemon = crate::test_support::TestDaemon::start(sdk).await;
+        let call = |tool: &str, args, session: Option<&str>| DaemonRequest {
+            name: Some(tool.to_owned()),
+            args: Some(args),
+            session_id: session.map(str::to_owned),
+            ..DaemonRequest::new("call")
         };
-        let request =
-            |method: &str, name: Option<&str>, args, session: Option<&str>| DaemonRequest {
-                name: name.map(str::to_owned),
-                args,
-                session_id: session.map(str::to_owned),
-                ..DaemonRequest::new(method)
-            };
-        let ended = "pending-ended-session";
-        let probe = |session| {
-            request(
-                "call",
-                Some("list_windows"),
-                Some(serde_json::json!({})),
-                session,
-            )
-        };
-        let refusals = || {
-            [
-                (
-                    "unknown tool",
-                    request(
-                        "call",
-                        Some("no_such_tool"),
-                        Some(serde_json::json!({})),
-                        None,
-                    ),
-                ),
-                ("ended session", probe(Some(ended))),
-                (
-                    "failed authorization",
-                    request(
-                        "call",
-                        Some("click"),
-                        Some(serde_json::json!({"pid": std::process::id(), "x": 1, "y": 1})),
-                        None,
-                    ),
-                ),
-            ]
+        let probe = |session| call("list_windows", serde_json::json!({}), session);
+        let ended = Some("pending-ended-session");
+        let unknown = || call("no_such_tool", serde_json::json!({}), None);
+        let unauthorized = || {
+            let own_process = serde_json::json!({"pid": std::process::id(), "x": 1, "y": 1});
+            call("click", own_process, None)
         };
 
-        assert!(send(probe(Some(ended))).await.ok);
-        assert!(
-            send(request("session_end", None, None, Some(ended)))
-                .await
-                .ok
-        );
+        assert!(daemon.send(probe(ended)).await.ok);
+        let end = DaemonRequest {
+            session_id: ended.map(str::to_owned),
+            ..DaemonRequest::new("session_end")
+        };
+        assert!(daemon.send(end).await.ok);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         driver.set_awaiting_permissions(true);
         let mut proxied = probe(None);
-        proxied.observation_origin = Some(ToolObservationOrigin::McpProxy);
-        let proxied = send(proxied).await;
-        assert!(
-            proxied.ok,
-            "the MCP proxy forwards the refusal as a tool result"
-        );
+        proxied.observation_origin = Some(cua_driver_core::daemon::ToolObservationOrigin::McpProxy);
+        let proxied = daemon.send(proxied).await;
+        assert!(proxied.ok, "MCP clients get the refusal as a tool result");
         assert_eq!(
-            proxied.result.as_ref().and_then(refusal_code),
+            refusal_code(&proxied.result.unwrap()),
             Some("permissions_pending")
         );
-        for (label, call) in std::iter::once(("open call", probe(None))).chain(refusals()) {
-            let pending = send(call).await;
-            assert!(!pending.ok, "{label}");
-            assert_eq!(pending.exit_code, Some(75), "{label}: {:?}", pending.error);
-            assert!(
-                pending
-                    .error
-                    .as_deref()
-                    .is_some_and(|message| message.starts_with("permissions_pending:")),
-                "{label}: {:?}",
-                pending.error
-            );
+        for request in [probe(None), unknown(), probe(ended), unauthorized()] {
+            let pending = daemon.send(request).await;
+            assert_eq!((pending.ok, pending.exit_code), (false, Some(75)));
+            let error = pending.error.unwrap();
+            assert!(error.starts_with("permissions_pending:"), "{error}");
         }
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "no tool may run while pending"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a pending call ran");
 
         driver.set_awaiting_permissions(false);
-        let [unknown, ended_session, failed_authorization] = refusals();
-        let ended_refused = send(ended_session.1).await;
-        assert!(ended_refused.ok, "{:?}", ended_refused.error);
+        let refused = daemon.send(probe(ended)).await;
+        assert!(refused.ok, "{:?}", refused.error);
         assert_eq!(
-            ended_refused.result.as_ref().and_then(refusal_code),
+            refusal_code(&refused.result.unwrap()),
             Some("session_ended")
         );
-        for ((label, call), (code, text)) in [unknown, failed_authorization].into_iter().zip([
-            (64, "Unknown tool: no_such_tool"),
-            (1, "own authorization process"),
-        ]) {
-            let refused = send(call).await;
-            assert_eq!(
-                refused.exit_code,
-                Some(code),
-                "{label}: {:?}",
-                refused.error
-            );
-            assert!(
-                refused
-                    .error
-                    .as_deref()
-                    .is_some_and(|message| message.contains(text)),
-                "{label}: {:?}",
-                refused.error
-            );
+        for (request, code, text) in [
+            (unknown(), 64, "Unknown tool: no_such_tool"),
+            (unauthorized(), 1, "own authorization process"),
+        ] {
+            let refused = daemon.send(request).await;
+            assert_eq!(refused.exit_code, Some(code), "{:?}", refused.error);
+            let error = refused.error.unwrap();
+            assert!(error.contains(text), "{error}");
         }
-        let open = send(probe(None)).await;
+        let open = daemon.send(probe(None)).await;
         assert!(open.ok, "{:?}", open.error);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        let _ = send(request("shutdown", None, None, None)).await;
-        let _ = server.await;
-        let _ = std::fs::remove_file(&socket);
+        daemon.stop().await;
     }
 
     #[cfg(target_os = "macos")]
@@ -1559,8 +927,6 @@ mod permission_gate_tests {
             .env(CHILD_SOCKET_ENV, &socket)
             .env(cua_driver_core::EMBEDDED_ENV, "1")
             .env_remove(cua_driver_core::PARENT_LIVENESS_STDIN_ENV)
-            .env_remove("CUA_DRIVER_RS_MCP_HTTP_PORT")
-            .env_remove("CUA_DRIVER_ENVELOPE_HTTP_PORT")
             .stdin(std::process::Stdio::piped())
             .spawn()
             .expect("spawn embedded daemon"),
@@ -1649,36 +1015,6 @@ mod permission_gate_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert!(status.success(), "embedded daemon child failed: {status}");
-    }
-}
-
-#[cfg(test)]
-mod telemetry_routing_tests {
-    use super::*;
-
-    fn request(origin: Option<ToolObservationOrigin>) -> DaemonRequest {
-        DaemonRequest {
-            name: Some("browser_cdp".into()),
-            args: Some(serde_json::json!({})),
-            session_id: Some("bounded-session".into()),
-            observation_origin: origin,
-            ..DaemonRequest::new("call")
-        }
-    }
-
-    #[test]
-    fn observation_origin_is_additive_and_backward_compatible() {
-        let legacy: DaemonRequest = serde_json::from_value(serde_json::json!({
-            "method": "call",
-            "name": "click",
-            "args": {},
-            "session_id": "bounded-session"
-        }))
-        .unwrap();
-        assert_eq!(legacy.observation_origin, None);
-
-        let current = serde_json::to_value(request(Some(ToolObservationOrigin::McpProxy))).unwrap();
-        assert_eq!(current["observation_origin"], "mcp_proxy");
     }
 }
 

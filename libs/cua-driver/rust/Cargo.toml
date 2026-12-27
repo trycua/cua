@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/cua-driver",
+    "crates/cua-driver-live",
     "crates/cua-driver-contract",
     "crates/cua-driver-sdk",
     "crates/cua-driver-bindgen",

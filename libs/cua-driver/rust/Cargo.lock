@@ -950,6 +950,7 @@ dependencies = [
  "core-foundation",
  "cua-driver-contract",
  "cua-driver-core",
+ "cua-driver-live",
  "cua-driver-sdk",
  "cua-driver-testkit",
  "cua-telemetry",
@@ -978,8 +979,6 @@ dependencies = [
  "uuid",
  "windows 0.61.3",
  "zbus",
- "zeroize",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -1060,6 +1059,34 @@ dependencies = [
  "tokio-tungstenite",
  "windows 0.61.3",
  "x11rb",
+]
+
+[[package]]
+name = "cua-driver-live"
+version = "0.86.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64",
+ "cua-driver-contract",
+ "cua-driver-core",
+ "cua-driver-sdk",
+ "cursor-overlay",
+ "image",
+ "jsonschema",
+ "platform-linux",
+ "platform-macos",
+ "platform-windows",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows 0.61.3",
+ "zune-jpeg",
 ]
 
 [[package]]

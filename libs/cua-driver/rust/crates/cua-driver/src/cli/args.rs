@@ -4,11 +4,11 @@
 //! Every command and option. The doc comments are the `--help` text and the
 //! generated reference pages (`cua-driver dump-docs`).
 
-use crate::live::Grant;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::error::{ContextKind, ContextValue};
 use clap::{value_parser, Args, Parser, Subcommand};
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
+use cua_driver_core::ipc::lanes::LiveGrant as Grant;
 use cursor_overlay::CursorConfig;
 use std::path::PathBuf;
 

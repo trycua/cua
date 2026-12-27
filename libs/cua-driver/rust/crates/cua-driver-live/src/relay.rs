@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! A stdio edge for both surfaces. Tool admission, the inventory and every
-//! session identity stay in the daemon. The only local decision is an
-//! independent, possibly stricter policy of the process that owns stdin.
+//! Stdio clients of a daemon. Tool admission, the inventory and every session
+//! identity stay in the daemon. The only local decision is an independent,
+//! possibly stricter policy of the process that owns stdin. No path retries a
+//! tool call that may have run.
 
-use super::{Client, Request, Response, Surface};
 use anyhow::{ensure, Context, Result};
-use cua_driver_core::ipc::lanes::{self, FrameReader, Message};
+use cua_driver_core::daemon::{DaemonResponse, REPLY_DEADLINE};
+use cua_driver_core::ipc::lanes::{self, Client, FrameReader, Message, Surface};
+use cua_driver_core::policy;
+use cua_driver_core::protocol::{Request, Response};
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::transport::to_stdio;
 
 type Output = (Message, Option<Arc<FrameReader>>);
 
@@ -28,9 +33,7 @@ fn stdout() -> Result<(mpsc::Sender<Output>, oneshot::Receiver<Result<()>>)> {
                 let mut out = io::BufWriter::new(io::stdout().lock());
                 let mut bytes = Vec::new();
                 while let Some((message, frames)) = rx.blocking_recv() {
-                    if let Some(value) =
-                        crate::live::to_stdio(message, frames.as_deref(), &mut bytes)?
-                    {
+                    if let Some(value) = to_stdio(message, frames.as_deref(), &mut bytes)? {
                         serde_json::to_writer(&mut out, &value)?;
                         out.write_all(b"\n")?;
                         out.flush()?;
@@ -61,21 +64,13 @@ async fn initialize(client: &mut Client) -> Result<()> {
     Ok(())
 }
 
-/// Return None only on the positive unversioned handshake, before the
-/// command is sent. Retain the CLI's response and exit status conventions.
-pub(crate) fn cli_call(
-    path: &str,
-    name: &str,
-    args: &Value,
-) -> Result<Option<super::DaemonResponse>> {
-    use cua_driver_core::daemon::{DaemonResponse, REPLY_DEADLINE};
+/// Run one tool call for `cua-driver call`, with the CLI's exit codes.
+pub fn cli_call(path: &str, name: &str, args: &Value) -> Result<DaemonResponse> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let Some(mut client) = Client::connect(path, Surface::Cli).await? else {
-                return Ok(None);
-            };
+            let mut client = Client::connect(path, Surface::Cli).await?;
             tokio::time::timeout(REPLY_DEADLINE, async {
                 initialize(&mut client).await?;
                 lanes::send(
@@ -89,21 +84,20 @@ pub(crate) fn cli_call(
                     .receive()
                     .await?
                     .context("daemon closed during call")?;
-                let mut reply =
-                    crate::live::to_stdio(record.message, client.frames.as_ref(), &mut Vec::new())?
-                        .context("missing CLI receipt")?;
+                let mut reply = to_stdio(record.message, client.frames.as_ref(), &mut Vec::new())?
+                    .context("missing CLI receipt")?;
                 ensure!(reply["id"] == 1, "unexpected CLI receipt");
                 if let Some(error) = reply.get("error") {
                     let code = error["code"]
                         .as_i64()
                         .filter(|c| (1..=255).contains(c))
                         .unwrap_or(1) as i32;
-                    Ok(Some(DaemonResponse::err(
+                    Ok(DaemonResponse::err(
                         error["message"].as_str().unwrap_or("daemon rejected call"),
                         code,
-                    )))
+                    ))
                 } else {
-                    Ok(Some(DaemonResponse::ok(reply["result"].take())))
+                    Ok(DaemonResponse::ok(reply["result"].take()))
                 }
             })
             .await
@@ -111,28 +105,13 @@ pub(crate) fn cli_call(
         })
 }
 
-async fn reconnect(
-    path: &str,
-    grants: &[String],
-    surface: Surface,
-    initialized: bool,
-) -> Result<Client> {
-    let socket = path.to_owned();
-    let grants = grants.to_vec();
-    tokio::task::spawn_blocking(move || {
-        crate::cli::daemon::ensure_mcp_daemon(&socket, &grants, |_| {})
-    })
-    .await??;
-    super::check_compatibility(path).await?;
-    let mut client = Client::connect(path, surface)
-        .await?
-        .context("daemon lost v1 support")?;
-    if initialized {
-        // Restore only a successful legacy protocol negotiation. Never send
-        // an action twice or retain modern per-request client capabilities.
-        initialize(&mut client).await?;
-    }
-    Ok(client)
+/// Connect to a daemon whose SDK contract matches this build. A daemon can
+/// outlive the package that started it.
+async fn connect(path: &str, surface: Surface) -> Result<Client> {
+    cua_driver_sdk::CuaDriver::connect(Some(path.to_owned()))?
+        .metadata()
+        .await?;
+    Client::connect(path, surface).await
 }
 
 fn local_refusal(req: &Request) -> Option<Response> {
@@ -141,7 +120,7 @@ fn local_refusal(req: &Request) -> Option<Response> {
     }
     let mut call = req.tool_call().ok()?;
     cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
-    let error = super::authorize_tool_call(&call.name, &call.args).err()?;
+    let error = policy::authorize_tool_call(&call.name, &call.args).err()?;
     let result = cua_driver_core::mcp_result::tool_error_result(
         error.to_string(),
         json!({"code":"permission_denied"}),
@@ -156,18 +135,22 @@ fn local_refusal(req: &Request) -> Option<Response> {
     })
 }
 
-pub(crate) async fn relay(
+/// Serve MCP stdio through the daemon on `path` until either side closes. The
+/// registry surface comes back after a daemon restart: `ensure_daemon` blocks
+/// until one listens again. A live session ends with its daemon.
+pub async fn proxy(
     path: &str,
     surface: Surface,
-    mut client: Client,
-    grants: &[String],
+    ensure_daemon: impl Fn() -> Result<()> + Clone + Send + 'static,
 ) -> Result<()> {
+    policy::validate_configured_policy()?;
+    let mut client = connect(path, surface).await?;
     let tools = matches!(surface, Surface::Tools { .. });
     let policy = tools
-        && (cua_driver_core::policy::configured_policy()
+        && (policy::configured_policy()
             .map_err(anyhow::Error::msg)?
             .is_some()
-            || cua_driver_core::policy::configured_managed_policy()
+            || policy::configured_managed_policy()
                 .map_err(anyhow::Error::msg)?
                 .is_some());
     let (output, drained) = stdout()?;
@@ -261,7 +244,17 @@ pub(crate) async fn relay(
                 }
             }
             if client.is_none() {
-                match reconnect(path, grants, surface, initialized).await {
+                let reconnect = async {
+                    tokio::task::spawn_blocking(ensure_daemon.clone()).await??;
+                    let mut client = connect(path, surface).await?;
+                    if initialized {
+                        // Restore only a successful legacy negotiation. Never
+                        // resend an action or a modern client's capabilities.
+                        initialize(&mut client).await?;
+                    }
+                    anyhow::Ok(client)
+                };
+                match reconnect.await {
                     Ok(mut fresh) => {
                         frames = fresh.frames.take().map(Arc::new);
                         client = Some(fresh);

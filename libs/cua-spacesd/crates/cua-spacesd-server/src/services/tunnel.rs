@@ -143,14 +143,27 @@ impl<T> Listening<T> {
     /// Takes the session out if it `matches` and runs `end` on it, before
     /// any other session can be installed.
     fn take(&self, matches: impl FnOnce(&T) -> bool, end: impl FnOnce(&T)) -> bool {
+        let Ok(ended) = self.try_take(|| Ok::<_, std::convert::Infallible>(()), matches, end);
+        ended
+    }
+
+    /// Like [`Self::take`], but checks `guard` while holding `session`
+    /// before touching or taking the session.
+    fn try_take<E>(
+        &self,
+        guard: impl FnOnce() -> Result<(), E>,
+        matches: impl FnOnce(&T) -> bool,
+        end: impl FnOnce(&T),
+    ) -> Result<bool, E> {
         let mut slot = self.session.lock().expect("session");
-        match slot.take_if(|s| matches(s)) {
+        guard()?;
+        Ok(match slot.take_if(|s| matches(s)) {
             Some(session) => {
                 end(&session);
                 true
             }
             None => false,
-        }
+        })
     }
 
     /// Waits until the listeners of ended sessions are closed and their
@@ -160,6 +173,14 @@ impl<T> Listening<T> {
             self.listeners.ended().await;
         }
     }
+}
+
+/// Revocation snapshot for a single tunnel call: both `TunnelState::revocations`
+/// and `ServerContext::session_revocation` must still match when the call runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revocation {
+    tunnel: u64,
+    sessions: u64,
 }
 
 /// State shared by the gRPC service and the WebSocket routes.
@@ -180,6 +201,7 @@ pub struct TunnelState {
 impl TunnelState {
     /// Creates empty state.
     pub fn new(ctx: ServerContext) -> Self {
+        let slots = Arc::new(ShareSlots::with_revocations(ctx.session_revocations()));
         let state = Self {
             ctx,
             forwards: Arc::default(),
@@ -187,7 +209,7 @@ impl TunnelState {
             spawn: Arc::default(),
             exit: Arc::default(),
             host_ports: Arc::default(),
-            slots: Arc::default(),
+            slots,
             revocations: Arc::default(),
         };
         // Revoked sessions (token file rotated or emptied): stop every
@@ -275,16 +297,20 @@ impl TunnelState {
     }
 
     /// The revocations so far; a call reads it first.
-    fn revocation(&self) -> u64 {
-        self.revocations.load(Ordering::SeqCst)
+    fn revocation(&self) -> Revocation {
+        Revocation {
+            tunnel: self.revocations.load(Ordering::SeqCst),
+            sessions: self.ctx.session_revocation(),
+        }
     }
 
-    /// Refuses a call that began before the last revocation. A start checks
-    /// it as soon as it has the turn, because the session it would replace
-    /// (or, for the exit, report) may be the next owner's, and again with
-    /// the lock held that guards what the call is about to add.
+    /// Refuses a call that began before the last revocation. Starts and stops
+    /// check it as soon as they have the turn (under `session` when taking or
+    /// installing a session), because the session they would touch (or, for
+    /// the exit, report) may be the next owner's, and a call queued behind
+    /// `turn` must fail closed before the watcher runs [`Self::revoke_all`].
     #[allow(clippy::result_large_err)]
-    fn not_revoked_since(&self, revocation: u64) -> Result<(), Status> {
+    fn not_revoked_since(&self, revocation: Revocation) -> Result<(), Status> {
         if self.revocation() == revocation {
             return Ok(());
         }
@@ -303,84 +329,112 @@ impl TunnelState {
             .retain(|_, f| f.expires_at > now || f.active.load(Ordering::SeqCst) > 0);
     }
 
+    fn cancel_host_ports(h: &HostPorts) {
+        h.stop.cancel();
+        tracing::info!(session = %h.id, "host ports stopped");
+    }
+
+    fn cancel_exit(exit: &Exit) {
+        exit.stop.cancel();
+        tracing::info!(address = %exit.socks_address, "exit stopped");
+    }
+
+    fn cancel_spawn(&self, spawn: &Spawn) {
+        spawn.stop.cancel();
+        spawn.files.remove();
+        self.ctx.update_init(|state| state.spawn_env.clear());
+        tracing::info!(spawn = %spawn.id, "spawn channel stopped");
+    }
+
+    fn cancel_hotspot(&self, hotspot: &Hotspot) {
+        hotspot.stop.cancel();
+        if hotspot.set_system_proxy {
+            self.ctx.update_init(|state| state.proxy_env.clear());
+        }
+        tracing::info!(hotspot = %hotspot.id, "hotspot stopped");
+    }
+
     fn end_host_ports(&self, id: Option<&str>) -> bool {
-        self.host_ports.take(
-            |h| id.is_none_or(|id| h.id == id),
-            |h| {
-                h.stop.cancel();
-                tracing::info!(session = %h.id, "host ports stopped");
-            },
-        )
+        self.host_ports
+            .take(|h| id.is_none_or(|id| h.id == id), Self::cancel_host_ports)
     }
 
     fn end_exit(&self) -> bool {
-        self.exit.take(
-            |_| true,
-            |exit| {
-                exit.stop.cancel();
-                tracing::info!(address = %exit.socks_address, "exit stopped");
-            },
-        )
+        self.exit.take(|_| true, Self::cancel_exit)
     }
 
     fn end_spawn(&self, id: Option<&str>) -> bool {
-        self.spawn.take(
-            |s| id.is_none_or(|id| s.id == id),
-            |spawn| {
-                spawn.stop.cancel();
-                spawn.files.remove();
-                self.ctx.update_init(|state| state.spawn_env.clear());
-                tracing::info!(spawn = %spawn.id, "spawn channel stopped");
-            },
-        )
+        self.spawn
+            .take(|s| id.is_none_or(|id| s.id == id), |s| self.cancel_spawn(s))
     }
 
     fn end_hotspot(&self, id: Option<&str>) -> bool {
         self.hotspot.take(
             |h| id.is_none_or(|id| h.id == id),
-            |hotspot| {
-                hotspot.stop.cancel();
-                if hotspot.set_system_proxy {
-                    self.ctx.update_init(|state| state.proxy_env.clear());
-                }
-                tracing::info!(hotspot = %hotspot.id, "hotspot stopped");
-            },
+            |h| self.cancel_hotspot(h),
         )
     }
 
-    /// Stops the host ports (only session `id`, if given) and returns once
-    /// their ports are free.
-    async fn stop_host_ports(&self, id: Option<&str>) -> bool {
-        let _turn = self.host_ports.turn.lock().await;
-        let ended = self.end_host_ports(id);
-        self.host_ports.closed().await;
-        ended
+    /// Stops `listening` when `matches`, unless a revocation ran since
+    /// `revocation`, and returns once its ports are free.
+    async fn stop_listening<T>(
+        &self,
+        listening: &Listening<T>,
+        revocation: Revocation,
+        matches: impl FnOnce(&T) -> bool,
+        end: impl FnOnce(&T),
+    ) -> Result<bool, Status> {
+        let _turn = listening.turn.lock().await;
+        let ended = listening.try_take(|| self.not_revoked_since(revocation), matches, end)?;
+        listening.closed().await;
+        Ok(ended)
     }
 
-    /// Stops the exit and returns once its port is free.
-    async fn stop_exit(&self) -> bool {
-        let _turn = self.exit.turn.lock().await;
-        let ended = self.end_exit();
-        self.exit.closed().await;
-        ended
+    /// Stops the host ports (only session `id`, if given) and returns once
+    /// their ports are free. Fails if a revocation ran since `revocation`.
+    async fn stop_host_ports(
+        &self,
+        id: Option<&str>,
+        revocation: Revocation,
+    ) -> Result<bool, Status> {
+        self.stop_listening(
+            &self.host_ports,
+            revocation,
+            |h| id.is_none_or(|id| h.id == id),
+            Self::cancel_host_ports,
+        )
+        .await
+    }
+
+    /// Stops the exit and returns once its port is free. Fails if a revocation
+    /// ran since `revocation`.
+    async fn stop_exit(&self, revocation: Revocation) -> Result<bool, Status> {
+        self.stop_listening(&self.exit, revocation, |_| true, Self::cancel_exit)
+            .await
     }
 
     /// Stops the spawn channel (only `id`, if given) and returns once its
-    /// port is free.
-    async fn stop_spawn(&self, id: Option<&str>) -> bool {
-        let _turn = self.spawn.turn.lock().await;
-        let ended = self.end_spawn(id);
-        self.spawn.closed().await;
-        ended
+    /// port is free. Fails if a revocation ran since `revocation`.
+    async fn stop_spawn(&self, id: Option<&str>, revocation: Revocation) -> Result<bool, Status> {
+        self.stop_listening(
+            &self.spawn,
+            revocation,
+            |s| id.is_none_or(|id| s.id == id),
+            |s| self.cancel_spawn(s),
+        )
+        .await
     }
 
     /// Stops the hotspot (only `id`, if given) and returns once its port is
-    /// free.
-    async fn stop_hotspot(&self, id: Option<&str>) -> bool {
-        let _turn = self.hotspot.turn.lock().await;
-        let ended = self.end_hotspot(id);
-        self.hotspot.closed().await;
-        ended
+    /// free. Fails if a revocation ran since `revocation`.
+    async fn stop_hotspot(&self, id: Option<&str>, revocation: Revocation) -> Result<bool, Status> {
+        self.stop_listening(
+            &self.hotspot,
+            revocation,
+            |h| id.is_none_or(|id| h.id == id),
+            |h| self.cancel_hotspot(h),
+        )
+        .await
     }
 }
 
@@ -709,8 +763,9 @@ impl TunnelService for TunnelServiceImpl {
         &self,
         request: Request<StopHotspotRequest>,
     ) -> Result<GrpcResponse<StopHotspotResponse>, Status> {
+        let revocation = self.state.revocation();
         let id = request.into_inner().hotspot_id;
-        if !self.state.stop_hotspot(Some(&id)).await {
+        if !self.state.stop_hotspot(Some(&id), revocation).await? {
             return Err(session_not_found("hotspot", &id));
         }
         Ok(GrpcResponse::new(StopHotspotResponse {}))
@@ -809,7 +864,8 @@ impl TunnelService for TunnelServiceImpl {
         &self,
         _request: Request<StopExitRequest>,
     ) -> Result<GrpcResponse<StopExitResponse>, Status> {
-        self.state.stop_exit().await;
+        let revocation = self.state.revocation();
+        self.state.stop_exit(revocation).await?;
         Ok(GrpcResponse::new(StopExitResponse {}))
     }
 
@@ -913,7 +969,8 @@ impl TunnelService for TunnelServiceImpl {
         &self,
         _request: Request<StopHostPortsRequest>,
     ) -> Result<GrpcResponse<StopHostPortsResponse>, Status> {
-        self.state.stop_host_ports(None).await;
+        let revocation = self.state.revocation();
+        self.state.stop_host_ports(None, revocation).await?;
         Ok(GrpcResponse::new(StopHostPortsResponse {}))
     }
 
@@ -1027,6 +1084,7 @@ impl TunnelService for TunnelServiceImpl {
         &self,
         request: Request<StopSpawnRequest>,
     ) -> Result<GrpcResponse<StopSpawnResponse>, Status> {
+        let revocation = self.state.revocation();
         let caller = caller(&request);
         if !caller.token_verified || caller.account.is_some() || caller.viewer.is_some() {
             return Err(status(
@@ -1037,7 +1095,7 @@ impl TunnelService for TunnelServiceImpl {
         }
         let id = request.into_inner().spawn_id;
         let id = (!id.is_empty()).then_some(id);
-        if !self.state.stop_spawn(id.as_deref()).await && id.is_some() {
+        if !self.state.stop_spawn(id.as_deref(), revocation).await? && id.is_some() {
             return Err(session_not_found("spawn", id.as_deref().unwrap_or("")));
         }
         Ok(GrpcResponse::new(StopSpawnResponse {}))
@@ -1064,6 +1122,7 @@ impl TunnelService for TunnelServiceImpl {
         &self,
         request: Request<PublishShareSlotRequest>,
     ) -> Result<GrpcResponse<PublishShareSlotResponse>, Status> {
+        let revocations = self.state.slots.revocation();
         let caller = caller(&request);
         // The Space's host (its token) or its owner through the relay;
         // never a viewer or someone it is shared with.
@@ -1091,7 +1150,7 @@ impl TunnelService for TunnelServiceImpl {
         let expires = self
             .state
             .slots
-            .publish(spec)
+            .publish_since(spec, revocations)
             .await
             .map_err(|e| publish_failed(slot, &e))?;
         Ok(GrpcResponse::new(PublishShareSlotResponse {
@@ -1104,6 +1163,7 @@ impl TunnelService for TunnelServiceImpl {
         &self,
         request: Request<UnpublishShareSlotRequest>,
     ) -> Result<GrpcResponse<UnpublishShareSlotResponse>, Status> {
+        let revocations = self.state.slots.revocation();
         let caller = caller(&request);
         let owner = caller.token_verified && caller.account.is_none()
             || caller.account.as_ref().is_some_and(|a| a.role == "owner");
@@ -1121,7 +1181,11 @@ impl TunnelService for TunnelServiceImpl {
                 "slot out of range",
             )
         })?;
-        self.state.slots.unpublish(slot).await;
+        self.state
+            .slots
+            .unpublish_since(slot, revocations)
+            .await
+            .map_err(|e| unpublish_failed(slot, &e))?;
         Ok(GrpcResponse::new(UnpublishShareSlotResponse {}))
     }
 
@@ -1161,6 +1225,15 @@ impl TunnelService for TunnelServiceImpl {
 
 /// The status of a failed publish of `slot`.
 fn publish_failed(slot: u16, error: &std::io::Error) -> Status {
+    slot_failed("serve", slot, error)
+}
+
+/// The status of a failed unpublish of `slot`.
+fn unpublish_failed(slot: u16, error: &std::io::Error) -> Status {
+    slot_failed("unpublish", slot, error)
+}
+
+fn slot_failed(action: &str, slot: u16, error: &std::io::Error) -> Status {
     let code = match error.kind() {
         // Revoked meanwhile, as `not_revoked_since` reports it.
         std::io::ErrorKind::ConnectionAborted => Code::Aborted,
@@ -1169,7 +1242,7 @@ fn publish_failed(slot: u16, error: &std::io::Error) -> Status {
     status(
         code,
         ErrorReason::Unspecified,
-        format!("cannot serve slot {slot}: {error}"),
+        format!("cannot {action} slot {slot}: {error}"),
     )
 }
 
@@ -1318,6 +1391,7 @@ pub async fn hotspot_ws(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let revocation = state.revocation();
     let (claims, subprotocol) =
         match state
             .ctx
@@ -1339,7 +1413,7 @@ pub async fn hotspot_ws(
         .on_upgrade(move |socket| async move {
             let _claim = claim;
             serve_peer(socket, &hotspot.hub, &hotspot.stop).await;
-            state.stop_hotspot(Some(&hotspot.id)).await;
+            let _ = state.stop_hotspot(Some(&hotspot.id), revocation).await;
         })
 }
 
@@ -1351,6 +1425,7 @@ pub async fn host_ports_ws(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let revocation = state.revocation();
     let (claims, subprotocol) =
         match state
             .ctx
@@ -1372,7 +1447,7 @@ pub async fn host_ports_ws(
             let _claim = claim;
             serve_peer(socket, &session.hub, &session.stop).await;
             // By id: a newer session is not this socket's to stop.
-            state.stop_host_ports(Some(&session.id)).await;
+            let _ = state.stop_host_ports(Some(&session.id), revocation).await;
         })
 }
 
@@ -1621,15 +1696,44 @@ mod tests {
         (port, files)
     }
 
+    /// Installs a hotspot with `id` on `port` without taking `turn`.
+    async fn install_hotspot(s: &TunnelServiceImpl, id: &str, port: u16, set_system_proxy: bool) {
+        let (hub, stop) = (Hub::new(), CancellationToken::new());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let socks_address = listener.local_addr().unwrap();
+        {
+            let (hub, stop) = (hub.clone(), stop.clone());
+            let policy: cua_spacesd_socks::Policy = Arc::new(|_, _| Route::Peer);
+            s.state.hotspot.listeners.spawn(async move {
+                tokio::select! {
+                    _ = cua_spacesd_socks::serve_socks(listener, hub, policy) => {}
+                    _ = stop.cancelled() => {}
+                }
+            });
+        }
+        *s.state.hotspot.session.lock().unwrap() = Some(Arc::new(Hotspot {
+            id: id.into(),
+            socks_address,
+            hub,
+            peer_principal: Mutex::new(String::new()),
+            attached: Arc::default(),
+            stop,
+            set_system_proxy,
+        }));
+    }
+
     #[tokio::test]
     async fn a_stopped_spawn_channel_frees_its_port() {
         let (_ctx, s) = service();
         let dir = tempfile::tempdir().unwrap();
         let (port, files) = install_spawn(&s, "sp-1", dir.path()).await;
+        let revocation = s.state.revocation();
         // Another id's stop leaves it (and does not wait for it).
-        assert!(!s.state.stop_spawn(Some("sp-2")).await);
+        assert!(!s.state.stop_spawn(Some("sp-2"), revocation).await.unwrap());
         assert!(!is_free(port));
-        assert!(s.state.stop_spawn(Some("sp-1")).await);
+        assert!(s.state.stop_spawn(Some("sp-1"), revocation).await.unwrap());
         assert!(is_free(port));
         assert!(!files.token.exists() && !files.address.exists());
     }
@@ -1762,12 +1866,179 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_revoked_stop_or_unpublish_leaves_the_next_owners_sessions() {
+        let (_ctx, s) = service();
+        let [port, socks, out, slot] = free_ports();
+        let turns = (
+            s.state.host_ports.turn.lock().await,
+            s.state.hotspot.turn.lock().await,
+            s.state.exit.turn.lock().await,
+            s.state.spawn.turn.lock().await,
+            s.state.slots.lock_turn().await,
+        );
+        let mut stop_ports = s.stop_host_ports(from_host(StopHostPortsRequest {}));
+        let mut stop_way_out = s.stop_exit(from_host(StopExitRequest {}));
+        let mut stop_spawn_any = s.stop_spawn(from_host(StopSpawnRequest::default()));
+        let mut stop_spawn_old = s.stop_spawn(from_host(StopSpawnRequest {
+            spawn_id: "sp-old".into(),
+        }));
+        let mut stop_spawn_next = s.stop_spawn(from_host(StopSpawnRequest {
+            spawn_id: "sp-next".into(),
+        }));
+        let mut stop_spot_old = s.stop_hotspot(from_host(StopHotspotRequest {
+            hotspot_id: "hs-old".into(),
+        }));
+        let mut stop_spot_next = s.stop_hotspot(from_host(StopHotspotRequest {
+            hotspot_id: "hs-next".into(),
+        }));
+        let mut unpublish =
+            s.unpublish_share_slot(from_host(UnpublishShareSlotRequest { slot: slot.into() }));
+        assert!(futures_util::poll!(&mut stop_ports).is_pending());
+        assert!(futures_util::poll!(&mut stop_way_out).is_pending());
+        assert!(futures_util::poll!(&mut stop_spawn_any).is_pending());
+        assert!(futures_util::poll!(&mut stop_spawn_old).is_pending());
+        assert!(futures_util::poll!(&mut stop_spawn_next).is_pending());
+        assert!(futures_util::poll!(&mut stop_spot_old).is_pending());
+        assert!(futures_util::poll!(&mut stop_spot_next).is_pending());
+        assert!(futures_util::poll!(&mut unpublish).is_pending());
+        s.state.revoke_all();
+        // The next owner's sessions are installed while the test holds `turn`.
+        let (_next_ctx, next) = service();
+        let new_ports = host_ports(&next, &[port.into()]).await.session_id;
+        exit(&next, out).await;
+        next.state.slots.publish(slot_spec(slot)).await.unwrap();
+        *s.state.host_ports.session.lock().unwrap() = next.state.host_ports.current();
+        *s.state.exit.session.lock().unwrap() = next.state.exit.current();
+        install_hotspot(&s, "hs-next", socks, true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (spawn_port, files) = install_spawn(&s, "sp-next", dir.path()).await;
+        s.state.slots.move_slot_from(slot, &next.state.slots);
+        s.state.ctx.update_init(|state| {
+            state
+                .proxy_env
+                .insert("ALL_PROXY".into(), format!("socks5h://127.0.0.1:{socks}"));
+            state
+                .spawn_env
+                .insert(super::super::spawn::ENV_SPACE.into(), "next".into());
+        });
+        drop(turns);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(stop_ports.await.unwrap_err().code(), Code::Aborted);
+            assert_eq!(stop_way_out.await.unwrap_err().code(), Code::Aborted);
+            assert_eq!(stop_spawn_any.await.unwrap_err().code(), Code::Aborted);
+            assert_eq!(stop_spawn_old.await.unwrap_err().code(), Code::Aborted);
+            assert_eq!(stop_spawn_next.await.unwrap_err().code(), Code::Aborted);
+            assert_eq!(stop_spot_old.await.unwrap_err().code(), Code::Aborted);
+            assert_eq!(stop_spot_next.await.unwrap_err().code(), Code::Aborted);
+            assert_eq!(unpublish.await.unwrap_err().code(), Code::Aborted);
+        })
+        .await
+        .expect("revoked stops returned in time");
+        assert_eq!(s.state.host_ports.current().unwrap().id, new_ports);
+        assert_eq!(s.state.hotspot.current().unwrap().id, "hs-next");
+        assert_eq!(s.state.exit.current().unwrap().socks_address.port(), out);
+        assert_eq!(s.state.spawn.current().unwrap().id, "sp-next");
+        assert_eq!(s.state.slots.served().len(), 1);
+        assert!(files.token.exists() && files.address.exists());
+        s.state.ctx.update_init(|state| {
+            assert!(state.proxy_env.contains_key("ALL_PROXY"));
+            assert_eq!(
+                state
+                    .spawn_env
+                    .get(super::super::spawn::ENV_SPACE)
+                    .map(String::as_str),
+                Some("next")
+            );
+        });
+        // Long enough for any cancelled listener to close.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for port in [port, socks, out, spawn_port, slot] {
+            assert!(!is_free(port));
+        }
+        // A fresh call after revocation still succeeds.
+        s.unpublish_share_slot(from_host(UnpublishShareSlotRequest { slot: slot.into() }))
+            .await
+            .unwrap();
+        assert!(s.state.slots.served().is_empty());
+        assert!(is_free(slot));
+    }
+
+    #[tokio::test]
+    async fn a_session_revocation_rejects_queued_stops_before_the_watcher_runs() {
+        use std::task::Poll;
+        let (ctx, s) = service();
+        let [port, socks, out, slot] = free_ports();
+        let new_ports = host_ports(&s, &[port.into()]).await.session_id;
+        let new_spot = hotspot(&s, socks).await.hotspot_id;
+        exit(&s, out).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (spawn_port, files) = install_spawn(&s, "sp-1", dir.path()).await;
+        s.state.slots.publish(slot_spec(slot)).await.unwrap();
+        let turns = (
+            s.state.host_ports.turn.lock().await,
+            s.state.hotspot.turn.lock().await,
+            s.state.exit.turn.lock().await,
+            s.state.spawn.turn.lock().await,
+            s.state.slots.lock_turn().await,
+        );
+        let mut stop_ports = s.stop_host_ports(from_host(StopHostPortsRequest {}));
+        let mut stop_spot = s.stop_hotspot(from_host(StopHotspotRequest {
+            hotspot_id: new_spot.clone(),
+        }));
+        let mut stop_way_out = s.stop_exit(from_host(StopExitRequest {}));
+        let mut stop_spawn = s.stop_spawn(from_host(StopSpawnRequest::default()));
+        let mut unpublish =
+            s.unpublish_share_slot(from_host(UnpublishShareSlotRequest { slot: slot.into() }));
+        assert!(futures_util::poll!(&mut stop_ports).is_pending());
+        assert!(futures_util::poll!(&mut stop_spot).is_pending());
+        assert!(futures_util::poll!(&mut stop_way_out).is_pending());
+        assert!(futures_util::poll!(&mut stop_spawn).is_pending());
+        assert!(futures_util::poll!(&mut unpublish).is_pending());
+        // Revoke without yielding so the watcher has not called `revoke_all`.
+        ctx.revoke_sessions_keep_connections();
+        drop(turns);
+        fn aborted<T>(poll: Poll<Result<T, Status>>) -> Code {
+            match poll {
+                Poll::Ready(Err(err)) => err.code(),
+                Poll::Ready(Ok(_)) => panic!("expected Aborted, got Ok"),
+                Poll::Pending => panic!("expected immediate Aborted"),
+            }
+        }
+        assert_eq!(aborted(futures_util::poll!(&mut stop_ports)), Code::Aborted);
+        assert_eq!(aborted(futures_util::poll!(&mut stop_spot)), Code::Aborted);
+        assert_eq!(
+            aborted(futures_util::poll!(&mut stop_way_out)),
+            Code::Aborted
+        );
+        assert_eq!(aborted(futures_util::poll!(&mut stop_spawn)), Code::Aborted);
+        assert_eq!(aborted(futures_util::poll!(&mut unpublish)), Code::Aborted);
+        // None of the rejected stops mutated state before the watcher ran.
+        assert_eq!(s.state.host_ports.current().unwrap().id, new_ports);
+        assert_eq!(s.state.hotspot.current().unwrap().id, new_spot);
+        assert_eq!(s.state.exit.current().unwrap().socks_address.port(), out);
+        assert_eq!(s.state.spawn.current().unwrap().id, "sp-1");
+        assert!(files.token.exists() && files.address.exists());
+        assert_eq!(s.state.slots.served().len(), 1);
+        for port in [port, socks, out, spawn_port, slot] {
+            becomes_free(port).await;
+        }
+    }
+
     #[test]
     fn a_revoked_publish_is_aborted() {
         use std::io::{Error, ErrorKind};
         let code = |kind| publish_failed(26500, &Error::from(kind)).code();
         assert_eq!(code(ErrorKind::ConnectionAborted), Code::Aborted);
         assert_eq!(code(ErrorKind::AddrInUse), Code::Unavailable);
+    }
+
+    #[test]
+    fn a_revoked_unpublish_is_aborted() {
+        use std::io::{Error, ErrorKind};
+        let code = |kind| unpublish_failed(26500, &Error::from(kind)).code();
+        assert_eq!(code(ErrorKind::ConnectionAborted), Code::Aborted);
+        assert_eq!(code(ErrorKind::Other), Code::Unavailable);
     }
 
     type Client = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
@@ -1857,7 +2128,11 @@ mod tests {
         .expect("the old socket ended");
         assert_eq!(s.state.host_ports.current().unwrap().id, new.session_id);
         assert!(!is_free(port));
-        assert!(!s.state.stop_host_ports(Some(&old.session_id)).await);
+        assert!(!s
+            .state
+            .stop_host_ports(Some(&old.session_id), s.state.revocation())
+            .await
+            .unwrap());
         assert!(attach(at, &new.ws_path).await.is_ok());
     }
 

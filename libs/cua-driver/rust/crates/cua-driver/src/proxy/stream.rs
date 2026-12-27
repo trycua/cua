@@ -120,7 +120,7 @@ async fn reconnect(
     let socket = path.to_owned();
     let grants = grants.to_vec();
     tokio::task::spawn_blocking(move || {
-        crate::cli::daemon::ensure_mcp_daemon(&socket, &grants, |_, _, _| {})
+        crate::cli::daemon::ensure_mcp_daemon(&socket, &grants, |_| {})
     })
     .await??;
     super::check_compatibility(path).await?;

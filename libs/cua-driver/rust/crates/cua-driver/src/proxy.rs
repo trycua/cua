@@ -312,7 +312,7 @@ pub async fn run_proxy(
             let path = socket_path.clone();
             let grants = grants.to_vec();
             tokio::task::spawn_blocking(move || {
-                crate::cli::daemon::ensure_mcp_daemon(&path, &grants, |_, _, _| {})
+                crate::cli::daemon::ensure_mcp_daemon(&path, &grants, |_| {})
             })
             .await??;
             check_compatibility(&socket_path).await?;

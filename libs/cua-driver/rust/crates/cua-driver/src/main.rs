@@ -416,10 +416,7 @@ fn dispatch() -> i32 {
     if let Some(generation) = private_worker::requested_generation() {
         return run_private_worker(generation);
     }
-    if telemetry::run_cli_completion_worker_if_requested()
-        || telemetry::run_lifecycle_worker_if_requested()
-        || telemetry::run_update_event_worker_if_requested()
-    {
+    if telemetry::is_legacy_worker() || telemetry::run_lifecycle_worker_if_requested() {
         return 0;
     }
 
@@ -460,10 +457,7 @@ fn run_serve(options: cli::ServeOptions) -> i32 {
     responsibility::warn_if_unbundled();
     let gate =
         Platform::serve_preflight(options.no_permissions_gate, options.no_automation_prompts);
-    telemetry::capture_start(
-        telemetry::event::SERVE_START_LEGACY,
-        telemetry::Transport::Daemon,
-    );
+    telemetry::capture_serve_start();
     // In the background, before any blocking work, so the banner lands early.
     version_check::maybe_announce_update();
 
@@ -526,7 +520,6 @@ fn mcp_serves_packed_surface(
 
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
-    let started = std::time::Instant::now();
     let cli::McpOptions {
         socket,
         direct,
@@ -553,28 +546,14 @@ fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
         if !packed {
             configure_launch_authorization(&grants)?;
         }
-        telemetry::capture_mcp_startup_completed(
-            "sdk_owned_runtime",
-            "not_applicable",
-            true,
-            "none",
-            started.elapsed(),
-        );
+        telemetry::capture_mcp_startup_completed(true);
         return if packed {
             Ok(live::main(live, grants))
         } else {
             run_mcp_direct(text_only)
         };
     }
-    let on_startup = |daemon: cli::daemon::McpDaemonStartup, success, reason| {
-        telemetry::capture_mcp_startup_completed(
-            "daemon_proxy",
-            daemon.telemetry_value(),
-            success,
-            reason,
-            started.elapsed(),
-        )
-    };
+    let on_startup = telemetry::capture_mcp_startup_completed;
     if packed {
         cli::daemon::run_packed_mcp_proxy(socket, &grants, live, on_startup)?;
     } else {

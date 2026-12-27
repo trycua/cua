@@ -84,6 +84,25 @@ describe.skipIf(process.platform === "win32")("running cua", () => {
   it("reports a cua that cannot start", async () => {
     expect((await runCua(path.join(dir, "missing"), [], {})).ok).toBe(false);
   });
+  it("waits for stderr to close before resolving and preserves multi-byte UTF-8 split across chunks", async () => {
+    const drain = script("drain", `(sleep 0.05; echo "error: pairing failed after exit" >&2) & exit 1`);
+    const drained = await runCua(drain, [], {});
+    expect(drained.ok).toBe(false);
+    expect(failureText(drained.stderr, drained.status)).toBe("error: pairing failed after exit");
+
+    const utf8 = script(
+      "utf8",
+      `"${process.execPath}" -e '
+        const err = Buffer.from("error: código 🚀 inválido\\n", "utf8");
+        const split = err.indexOf(0xf0) + 2;
+        process.stderr.write(err.subarray(0, split));
+        setTimeout(() => { process.stderr.write(err.subarray(split)); process.exit(1); }, 40);
+      '`,
+    );
+    const decoded = await runCua(utf8, [], {});
+    expect(decoded.ok).toBe(false);
+    expect(failureText(decoded.stderr, decoded.status)).toBe("error: código 🚀 inválido");
+  });
 });
 
 describe("host.joinWithCode", () => {

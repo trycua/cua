@@ -78,6 +78,25 @@ describe.skipIf(process.platform === "win32")("running cua ci app", () => {
     expect(await runCiApp(script("slow", "sleep 5"), "overview", {}, {}, 100)).toMatchObject({ ok: false, status: "timed out" });
     expect((await runCiApp(path.join(dir, "missing"), "overview", {}, {})).ok).toBe(false);
   });
+  it("waits for stdio to close before resolving and preserves multi-byte UTF-8 split across chunks", async () => {
+    const drain = script("drain", `(sleep 0.05; printf '{"ok":true,"result":{"drained":true}}\\n') & exit 0`);
+    const drained = await runCiApp(drain, "overview", {}, {});
+    expect(drained.ok).toBe(true);
+    expect(ciAnswer(drained)).toEqual({ drained: true });
+
+    const utf8 = script(
+      "utf8",
+      `"${process.execPath}" -e '
+        const out = Buffer.from(JSON.stringify({ ok: true, result: { msg: "café 🚀" } }) + "\\n", "utf8");
+        const split = out.indexOf(0xf0) + 2;
+        process.stdout.write(out.subarray(0, split));
+        setTimeout(() => process.stdout.write(out.subarray(split)), 40);
+      '`,
+    );
+    const decoded = await runCiApp(utf8, "overview", {}, {});
+    expect(decoded.ok).toBe(true);
+    expect(ciAnswer(decoded)).toEqual({ msg: "café 🚀" });
+  });
 });
 
 describe("the methods", () => {

@@ -992,11 +992,39 @@ fn fs_last_used(path: &std::path::Path) -> Option<String> {
     cua_driver_core::timestamp::unix_secs_to_rfc3339(duration.as_secs() as i64)
 }
 
+#[derive(Debug)]
+enum BundlePlistRead {
+    Parsed(CFDictionary),
+    /// The file does not exist (`NotFound`) or is not a valid plist dictionary.
+    AbsentOrInvalid,
+    /// Reading the file failed with a non-`NotFound` I/O error (for example
+    /// `EMFILE` under file-descriptor exhaustion).
+    IoError,
+}
+
+fn read_bundle_plist_status(path: &std::path::Path) -> BundlePlistRead {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return BundlePlistRead::AbsentOrInvalid;
+        }
+        Err(_) => return BundlePlistRead::IoError,
+    };
+    let Ok((plist, _)) = create_with_data(CFData::from_buffer(&bytes), kCFPropertyListImmutable)
+    else {
+        return BundlePlistRead::AbsentOrInvalid;
+    };
+    match unsafe { CFType::wrap_under_create_rule(plist) }.downcast_into::<CFDictionary>() {
+        Some(dict) => BundlePlistRead::Parsed(dict),
+        None => BundlePlistRead::AbsentOrInvalid,
+    }
+}
+
 fn read_bundle_plist(path: &std::path::Path) -> Option<CFDictionary> {
-    let bytes = std::fs::read(path).ok()?;
-    let (plist, _) =
-        create_with_data(CFData::from_buffer(&bytes), kCFPropertyListImmutable).ok()?;
-    unsafe { CFType::wrap_under_create_rule(plist) }.downcast_into::<CFDictionary>()
+    match read_bundle_plist_status(path) {
+        BundlePlistRead::Parsed(dict) => Some(dict),
+        BundlePlistRead::AbsentOrInvalid | BundlePlistRead::IoError => None,
+    }
 }
 
 fn plist_value(plist: &CFDictionary, key: &str) -> Option<CFType> {
@@ -1511,32 +1539,119 @@ pub(crate) fn bundle_name_for_pid(pid: i32) -> Option<String> {
     read_app_plist(std::path::Path::new(&plist)).map(|info| info.name)
 }
 
+/// Maximum entries retained in the `(pid, start_stamp)` bundle-names LRU cache.
+const BUNDLE_NAMES_CACHE_CAPACITY: usize = 2048;
+
+fn bundle_names_cache() -> &'static Mutex<ProcessMetadataCache<Vec<String>>> {
+    static CACHE: OnceLock<Mutex<ProcessMetadataCache<Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ProcessMetadataCache::with_capacity(
+            BUNDLE_NAMES_CACHE_CAPACITY,
+        ))
+    })
+}
+
+/// Outcome of probing [`bundle_names_for_pid`] on a cache miss.
+enum BundleNamesProbe {
+    /// Complete positive lookup eligible for caching.
+    Cacheable(Vec<String>),
+    /// Partial lookup (such as the `.app` stem after a transient `Info.plist`
+    /// I/O error): return to the caller without storing in the cache.
+    Uncacheable(Vec<String>),
+    /// Unbundled or missing process: return empty without storing.
+    Missing,
+}
+
+fn bundle_names_for_pid_live(pid: i32) -> BundleNamesProbe {
+    let Some(path) = path_of_pid(pid) else {
+        return BundleNamesProbe::Missing;
+    };
+    let Some(app_path) = bundle_root_of_executable(&path) else {
+        return BundleNamesProbe::Missing;
+    };
+    let (names, cacheable) = bundle_names_with_plist_status(app_path, read_bundle_plist_status);
+    if names.is_empty() {
+        BundleNamesProbe::Missing
+    } else if cacheable {
+        BundleNamesProbe::Cacheable(names)
+    } else {
+        BundleNamesProbe::Uncacheable(names)
+    }
+}
+
+fn bundle_names_for_pid_cached_with(
+    cache: &Mutex<ProcessMetadataCache<Vec<String>>>,
+    pid: i32,
+    read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+    probe: impl FnOnce(i32) -> BundleNamesProbe,
+) -> Vec<String> {
+    if pid <= 0 {
+        return Vec::new();
+    }
+    let mut uncacheable: Option<Vec<String>> = None;
+    let cached =
+        ProcessMetadataCache::get_or_probe(cache, pid, read_stamp, |pid| match probe(pid) {
+            BundleNamesProbe::Cacheable(names) if !names.is_empty() => Some(names),
+            BundleNamesProbe::Cacheable(_) | BundleNamesProbe::Missing => None,
+            BundleNamesProbe::Uncacheable(names) => {
+                uncacheable = Some(names);
+                None
+            }
+        });
+    cached.or(uncacheable).unwrap_or_default()
+}
+
 /// The names `pid`'s bundle has before localization: its `.app` file name and
 /// the display, bundle and executable names in its Info.plist. WindowServer
 /// names a window's owner in the system language (`计算器` on a Chinese Mac),
 /// while these stay the names `list_apps` and `launch_app` report
 /// (`Calculator`). Empty when the process is not in an app bundle.
+///
+/// Complete positive bundle-name lists are cached in a bounded LRU map
+/// ([`BUNDLE_NAMES_CACHE_CAPACITY`]) keyed by `(pid, process_start_stamp)` so
+/// repeated `list_windows(app=...)` calls do not reparse `Info.plist` from
+/// disk while PID reuse cannot return stale names. Missing/unbundled results
+/// and partial results returned after a transient `Info.plist` I/O error are
+/// never cached (so transient failures or pre-`exec` wrappers like `xpcproxy`
+/// are re-checked), and calls whose start stamp cannot be read or changes
+/// mid-probe bypass the cache.
 pub(crate) fn bundle_names_for_pid(pid: i32) -> Vec<String> {
-    path_of_pid(pid)
-        .and_then(|path| bundle_root_of_executable(&path).map(bundle_names_at))
-        .unwrap_or_default()
+    bundle_names_for_pid_cached_with(
+        bundle_names_cache(),
+        pid,
+        crate::ax::enablement::process_start_stamp,
+        bundle_names_for_pid_live,
+    )
 }
 
-fn bundle_names_at(app_path: &str) -> Vec<String> {
+fn bundle_names_with_plist_status(
+    app_path: &str,
+    read_plist: impl FnOnce(&std::path::Path) -> BundlePlistRead,
+) -> (Vec<String>, bool) {
     let app_path = std::path::Path::new(app_path);
     let mut names: Vec<String> = app_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .into_iter()
         .collect();
-    if let Some(info) = read_bundle_plist(&app_path.join("Contents/Info.plist")) {
-        for key in ["CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"] {
-            names.extend(plist_string(&info, key));
+    let cacheable = match read_plist(&app_path.join("Contents/Info.plist")) {
+        BundlePlistRead::Parsed(info) => {
+            for key in ["CFBundleDisplayName", "CFBundleName", "CFBundleExecutable"] {
+                names.extend(plist_string(&info, key));
+            }
+            true
         }
-    }
+        BundlePlistRead::AbsentOrInvalid => true,
+        BundlePlistRead::IoError => false,
+    };
     let mut seen = std::collections::HashSet::new();
     names.retain(|name| seen.insert(name.clone()));
-    names
+    (names, cacheable)
+}
+
+#[cfg(test)]
+fn bundle_names_at(app_path: &str) -> Vec<String> {
+    bundle_names_with_plist_status(app_path, read_bundle_plist_status).0
 }
 
 /// `argv[0]` of `pid` from `KERN_PROCARGS2`, or `None` when the kernel does
@@ -2598,5 +2713,275 @@ mod tests {
             bounded.lock().unwrap().entries.len(),
             super::PROCESS_METADATA_CACHE_CAPACITY
         );
+    }
+
+    #[test]
+    fn bundle_names_cache_hits_invalidates_on_pid_reuse_and_caps_at_2048() {
+        use super::{BundleNamesProbe, BundlePlistRead};
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let cache = Mutex::new(super::ProcessMetadataCache::<Vec<String>>::with_capacity(2));
+        let stamps = RefCell::new(HashMap::from([
+            (10, (100u64, 1u64)),
+            (20, (100u64, 2u64)),
+            (30, (100u64, 3u64)),
+        ]));
+        let read_stamp = |pid| {
+            assert!(cache.try_lock().is_ok(), "cache mutex held in read_stamp");
+            stamps.borrow().get(&pid).copied()
+        };
+        let probes = Cell::new(0usize);
+        let run_probe = |result: BundleNamesProbe| {
+            assert!(cache.try_lock().is_ok(), "cache mutex held in probe");
+            probes.set(probes.get() + 1);
+            result
+        };
+
+        // Non-positive PIDs return empty without probing or storing.
+        for bad_pid in [0, -1, -42] {
+            assert!(super::bundle_names_for_pid_cached_with(
+                &cache,
+                bad_pid,
+                read_stamp,
+                |_| panic!("non-positive pid must not be probed"),
+            )
+            .is_empty());
+        }
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Missing start stamp fails closed: probes live and never stores.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["NoStamp".to_owned()]))
+            }),
+            vec!["NoStamp".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["NoStamp".to_owned()]))
+            }),
+            vec!["NoStamp".to_owned()]
+        );
+        assert_eq!(probes.get(), 2);
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Missing and empty results (unbundled / pre-exec wrapper) are not cached.
+        assert!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Missing)
+            })
+            .is_empty()
+        );
+        assert!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(Vec::new()))
+            })
+            .is_empty()
+        );
+        // Transient Info.plist I/O failure returns the stem without caching it.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Uncacheable(vec!["Calculator".to_owned()]))
+            }),
+            vec!["Calculator".to_owned()]
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        // Once the transient failure clears, the full list is returned and cached.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec![
+                    "Calculator".to_owned(),
+                    "Calc".to_owned(),
+                ]))
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        // Matching (pid, stamp) hits without re-probing.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("bundle_names cache must hit for matching (pid, stamp)")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(probes.get(), 6);
+
+        // Fill capacity (2), touch pid 10 so pid 20 is LRU, then insert pid 30.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["Safari".to_owned()]))
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("pid 10 should remain cached")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 30, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["Finder".to_owned()]))
+            }),
+            vec!["Finder".to_owned()]
+        );
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("recently used pid 10 must not be evicted")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["Safari".to_owned()]))
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(probes.get(), 9);
+
+        // PID reuse (new start stamp) misses and replaces without evicting pid 20.
+        stamps.borrow_mut().insert(10, (200, 9));
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Cacheable(vec!["Notes".to_owned()]))
+            }),
+            vec!["Notes".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                panic!("replacing reused pid 10 must not evict pid 20")
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(probes.get(), 10);
+
+        // PID reuse by an unbundled process evicts the stale entry and returns empty.
+        stamps.borrow_mut().insert(10, (250, 1));
+        assert!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                run_probe(BundleNamesProbe::Missing)
+            })
+            .is_empty()
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        assert_eq!(probes.get(), 11);
+
+        // Mid-probe stamp change (PID exited/reused while probing) is not stored.
+        stamps.borrow_mut().insert(10, (300, 1));
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                assert!(cache.try_lock().is_ok(), "cache mutex held in probe");
+                probes.set(probes.get() + 1);
+                stamps.borrow_mut().insert(10, (301, 2));
+                BundleNamesProbe::Cacheable(vec!["Stale".to_owned()])
+            }),
+            vec!["Stale".to_owned()]
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        assert_eq!(probes.get(), 12);
+
+        // `bundle_names_with_plist_status` distinguishes non-NotFound I/O errors
+        // (uncacheable stem-only result) from absent or invalid Info.plist files.
+        let temp = tempfile::tempdir().unwrap();
+        let valid_app = temp.path().join("Fixture.app");
+        std::fs::create_dir_all(valid_app.join("Contents")).unwrap();
+        std::fs::write(
+            valid_app.join("Contents/Info.plist"),
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#,
+                r#"<plist version="1.0"><dict><key>CFBundleDisplayName</key><string>Calc</string></dict></plist>"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::bundle_names_with_plist_status(
+                valid_app.to_str().unwrap(),
+                super::read_bundle_plist_status,
+            ),
+            (vec!["Fixture".to_owned(), "Calc".to_owned()], true)
+        );
+        let missing_app = temp.path().join("Missing.app");
+        assert_eq!(
+            super::bundle_names_with_plist_status(
+                missing_app.to_str().unwrap(),
+                super::read_bundle_plist_status,
+            ),
+            (vec!["Missing".to_owned()], true)
+        );
+        let invalid_app = temp.path().join("Invalid.app");
+        std::fs::create_dir_all(invalid_app.join("Contents")).unwrap();
+        std::fs::write(invalid_app.join("Contents/Info.plist"), b"not-a-plist").unwrap();
+        assert_eq!(
+            super::bundle_names_with_plist_status(
+                invalid_app.to_str().unwrap(),
+                super::read_bundle_plist_status,
+            ),
+            (vec!["Invalid".to_owned()], true)
+        );
+        let dir_plist_app = temp.path().join("IoErr.app");
+        std::fs::create_dir_all(dir_plist_app.join("Contents/Info.plist")).unwrap();
+        assert!(matches!(
+            super::read_bundle_plist_status(&dir_plist_app.join("Contents/Info.plist")),
+            BundlePlistRead::IoError
+        ));
+        assert_eq!(
+            super::bundle_names_with_plist_status(
+                dir_plist_app.to_str().unwrap(),
+                super::read_bundle_plist_status,
+            ),
+            (vec!["IoErr".to_owned()], false)
+        );
+        assert_eq!(
+            super::bundle_names_with_plist_status("/Applications/Transient.app", |_| {
+                BundlePlistRead::IoError
+            }),
+            (vec!["Transient".to_owned()], false)
+        );
+
+        // Production cache capacity stays bounded at BUNDLE_NAMES_CACHE_CAPACITY (2048).
+        assert_eq!(super::BUNDLE_NAMES_CACHE_CAPACITY, 2048);
+        let bounded = Mutex::new(super::ProcessMetadataCache::<Vec<String>>::with_capacity(
+            super::BUNDLE_NAMES_CACHE_CAPACITY,
+        ));
+        let overflow = 32;
+        let total = super::BUNDLE_NAMES_CACHE_CAPACITY as i32 + overflow;
+        for pid in 1..=total {
+            let names = super::bundle_names_for_pid_cached_with(
+                &bounded,
+                pid,
+                |p| {
+                    assert!(bounded.try_lock().is_ok());
+                    Some((1, p as u64))
+                },
+                |p| {
+                    assert!(bounded.try_lock().is_ok());
+                    BundleNamesProbe::Cacheable(vec![format!("App{p}")])
+                },
+            );
+            assert_eq!(names, vec![format!("App{pid}")]);
+        }
+        assert_eq!(
+            bounded.lock().unwrap().entries.len(),
+            super::BUNDLE_NAMES_CACHE_CAPACITY
+        );
+        // The oldest `overflow` entries were evicted; the newest 2048 stay warm.
+        assert!(!bounded.lock().unwrap().entries.contains_key(&1));
+        assert!(!bounded.lock().unwrap().entries.contains_key(&overflow));
+        for pid in (overflow + 1)..=total {
+            let names = super::bundle_names_for_pid_cached_with(
+                &bounded,
+                pid,
+                |p| {
+                    assert!(bounded.try_lock().is_ok());
+                    Some((1, p as u64))
+                },
+                |_| panic!("newest pid {pid} should stay cached within capacity"),
+            );
+            assert_eq!(names, vec![format!("App{pid}")]);
+        }
     }
 }

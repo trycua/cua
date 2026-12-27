@@ -204,6 +204,12 @@ pub fn qemu_command(plan: &InstallPlan, stage: &str) -> String {
     args.join(" ")
 }
 
+/// Copies the installed disk from `stage` to `out` and drops the stage. The
+/// guest wrote that disk, so its format is given, never probed.
+fn copy_back_script(stage: &str, out: &str) -> String {
+    format!("set -e; qemu-img convert -f qcow2 -O qcow2 {stage}/disk.qcow2 '{out}'; rm -rf {stage}")
+}
+
 async fn qmp(cmd: &str) -> bool {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let go = async {
@@ -322,10 +328,7 @@ impl<W: Wsl + 'static> Installer for WslInstaller<W> {
         let _ = tokio::time::timeout(Duration::from_secs(60), vm).await;
         result?;
         let out = plan.work_dir.join("installed.qcow2");
-        let copy = format!(
-            "set -e; qemu-img convert -O qcow2 {stage}/disk.qcow2 '{}'; rm -rf {stage}",
-            to(&out)
-        );
+        let copy = copy_back_script(&stage, &to(&out));
         let (code, _) = self.wsl.sh(&copy, Duration::from_secs(1800)).await?;
         if code != 0 || !out.exists() {
             return Err(ImageError::Build {
@@ -471,6 +474,15 @@ mod tests {
         assert!(!c.contains("/mnt/"), "{c}");
         assert!(c.contains("hostfwd=tcp:0.0.0.0:18000-:3211"));
         assert!(c.contains("-m 6144 -smp 4"));
+    }
+
+    #[test]
+    fn the_installed_disk_is_read_as_qcow2_never_probed() {
+        assert_eq!(
+            copy_back_script("$HOME/cua-build/n", "/mnt/c/w/installed.qcow2"),
+            "set -e; qemu-img convert -f qcow2 -O qcow2 $HOME/cua-build/n/disk.qcow2 \
+             '/mnt/c/w/installed.qcow2'; rm -rf $HOME/cua-build/n"
+        );
     }
 
     #[tokio::test]

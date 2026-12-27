@@ -125,6 +125,20 @@ fn malformed_qcow2_headers_are_refused() {
         b[116..120].copy_from_slice(&u32::MAX.to_be_bytes());
         b
     };
+    // The backing file name 4 bytes after an extension of 4 bytes: its
+    // padding would end behind the start of the name.
+    let padded_past_the_end = {
+        let mut b = Qcow2 {
+            extensions: vec![(0x6803_f857, vec![0; 4])],
+            ..Qcow2::overlay("base", "raw")
+        }
+        .bytes();
+        b[8..16].copy_from_slice(&124u64.to_be_bytes());
+        b[124..128].copy_from_slice(b"base");
+        b
+    };
+    let why = parse_qcow2(&padded_past_the_end, 1 << 16).unwrap_err();
+    assert!(why.contains("extensions are malformed"), "{why}");
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("version 1", Qcow2 { version: 1, ..q() }.bytes()),
         ("version 4", Qcow2 { version: 4, ..q() }.bytes()),
@@ -185,6 +199,14 @@ fn malformed_qcow2_headers_are_refused() {
             }
             .bytes(),
         ),
+        (
+            "unaligned header",
+            Qcow2 {
+                header_length: 108,
+                ..q()
+            }
+            .bytes(),
+        ),
         ("overflowing extension", long_ext),
     ];
     for (what, bytes) in cases {
@@ -234,6 +256,15 @@ fn other_disk_formats_are_refused_not_taken_for_raw() {
             format!("#x\r\n\r\n  \nversion=1\n{extent}").into_bytes(),
         ),
         ("VMDK", format!("version = 3\n{extent}").into_bytes()),
+        (
+            "VMDK",
+            format!("\u{feff}# Disk DescriptorFile\nversion=1\n{extent}").into_bytes(),
+        ),
+        (
+            "VMDK",
+            format!("\u{feff}\r\nversion=1\n{extent}").into_bytes(),
+        ),
+        ("VMDK", format!("#x\rversion=1\r{extent}").into_bytes()),
         ("VHD", at(0, b"conectix")),
         ("VHD", at(8192 - 512, b"conectix")),
         ("VHD", at(8192 - 511, b"conectix")),

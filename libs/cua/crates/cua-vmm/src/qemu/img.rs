@@ -171,7 +171,7 @@ pub async fn delete_snapshot(disk: &AdmittedDisk, name: &str) -> Result<()> {
     let opts = format!(
         "driver={},file.driver=file,file.filename={}",
         disk.format().as_str(),
-        disk.path().display().to_string().replace(',', ",,")
+        super::args::escape_qemu_opt(disk.path())
     );
     host::run(
         qemu_img()?,

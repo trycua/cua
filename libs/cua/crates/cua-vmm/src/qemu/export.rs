@@ -14,8 +14,9 @@
 //! its verified copies), the disk layers are pointed at their backing
 //! files' copies (`qemu-img rebase -u`, metadata only), and the state is
 //! saved under the checkpoint's name. Forks of it then work as forks of a
-//! local checkpoint. Every disk, ISO and firmware file the state names must be
-//! one of the copies. An `_imported` directory no state names any more is
+//! local checkpoint. Every file the state names (disks, ISOs, firmware, memory,
+//! SSH key) must be one of the copies, only its own layers are rebased, and it
+//! brings no QEMU arguments. An `_imported` directory no state names any more is
 //! removed with unused layers.
 //!
 //! **Containment.** Only disks in cua's own directories are exported: a
@@ -33,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{EntryKind, Firmware, QemuRuntime, QemuState, img, validate_name};
-use crate::disk_image;
+use crate::disk_image::{self, AdmittedDisk};
 use crate::error::{Result, VmmError};
 use crate::host;
 use crate::runtime::{CheckpointExport, ExportFile};
@@ -232,7 +233,8 @@ impl QemuRuntime {
                 }
             )));
         }
-        self.rebase_imported(rebase).await?;
+        let own = self.imported_owner(&st.disk)?;
+        self.rebase_imported(&own, rebase).await?;
         self.check_imported(&mut st)?;
         st.name = name.to_string();
         st.pid = None;
@@ -247,7 +249,7 @@ impl QemuRuntime {
         self.save(&st)
     }
 
-    /// Whether `p` is a file of a copied checkpoint, and of which one.
+    /// The directory of the copied checkpoint `p` is a file of.
     fn imported_owner(&self, p: &Path) -> Result<PathBuf> {
         let root = std::fs::canonicalize(self.cfg.root.join(IMPORTED));
         std::fs::canonicalize(p)
@@ -262,10 +264,30 @@ impl QemuRuntime {
             })
     }
 
-    /// Points each copied overlay at its backing file's copy, the lowest
-    /// ones first, so each backing file's own chain is final (and checked)
-    /// before an overlay is put on it.
-    async fn rebase_imported(&self, mut pending: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    /// Checks that `p` is a file of the copied checkpoint in `own`.
+    fn check_own(&self, own: &Path, p: &Path) -> Result<()> {
+        if self.imported_owner(p)? == own {
+            return Ok(());
+        }
+        Err(VmmError::Refused(format!(
+            "the copied checkpoint is refused: {} belongs to another one",
+            p.display()
+        )))
+    }
+
+    /// Points each overlay of the copied checkpoint in `own` at its backing
+    /// file's copy, the lowest ones first, so each backing file's own chain
+    /// is final (and checked) before an overlay is put on it. Nothing is
+    /// written unless every pair is the checkpoint's own.
+    async fn rebase_imported(&self, own: &Path, rebase: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+        let mut pending = Vec::with_capacity(rebase.len());
+        for (overlay, backing) in &rebase {
+            self.check_own(own, overlay)?;
+            self.check_own(own, backing)?;
+            let overlay = std::fs::canonicalize(overlay)?;
+            disk_image::check_rebasable(&overlay)?;
+            pending.push((overlay, std::fs::canonicalize(backing)?));
+        }
         while !pending.is_empty() {
             let next = pending
                 .iter()
@@ -276,13 +298,6 @@ impl QemuRuntime {
                     )
                 })?;
             let (overlay, backing) = pending.swap_remove(next);
-            if self.imported_owner(&overlay)? != self.imported_owner(&backing)? {
-                return Err(VmmError::Refused(
-                    "the copied checkpoint is refused: its disk layers are in different copies"
-                        .into(),
-                ));
-            }
-            disk_image::check_rebasable(&overlay)?;
             let backing = self.admitted_disk(&backing)?;
             let o = overlay.display().to_string();
             let b = backing.path().display().to_string();
@@ -296,20 +311,44 @@ impl QemuRuntime {
         Ok(())
     }
 
-    /// Checks that every file a VM of copied checkpoint `st` would open as a
-    /// drive or firmware is one of the checkpoint's own files, whole chains
-    /// included. An ISO the other host no longer had is dropped.
+    /// Checks that every file a VM of copied checkpoint `st` would use (its
+    /// drives with their whole chains, firmware, memory, SSH key) is one of
+    /// the checkpoint's own files, and that it brings no QEMU arguments,
+    /// which could name any other. An ISO or SSH key the other host no longer
+    /// had is dropped.
     fn check_imported(&self, st: &mut QemuState) -> Result<()> {
+        if !st.extra_args.is_empty() {
+            return Err(VmmError::Refused(
+                "the copied checkpoint is refused: it has QEMU arguments of its own".into(),
+            ));
+        }
         let own = self.imported_owner(&st.disk)?;
         for iso in [&mut st.install_iso, &mut st.seed_iso] {
             if iso.as_ref().is_some_and(|p| !p.exists()) {
                 *iso = None;
             }
         }
+        if st.ssh.as_ref().is_some_and(|s| !s.private_key.exists()) {
+            st.ssh = None;
+        }
+        let isos: Vec<PathBuf> = st.install_iso.iter().chain(&st.seed_iso).cloned().collect();
         let mut disks = vec![st.disk.clone()];
-        let mut files: Vec<PathBuf> = st.install_iso.iter().chain(&st.seed_iso).cloned().collect();
+        let mut files = isos.clone();
         if let Some(m) = &st.memory {
+            // The directory may be the checkpoint's own one itself.
+            if std::fs::canonicalize(&m.dir).ok().as_ref() != Some(&own) {
+                files.push(m.dir.clone());
+            }
+            files.extend(m.ram_file.clone());
+            files.push(m.state());
             disks.push(m.disk());
+        }
+        if let Some(ssh) = &st.ssh {
+            files.push(ssh.private_key.clone());
+            let public = PathBuf::from(format!("{}.pub", ssh.private_key.display()));
+            if public.exists() {
+                files.push(public);
+            }
         }
         match &st.firmware {
             Firmware::Bios => {}
@@ -320,12 +359,10 @@ impl QemuRuntime {
             }
         }
         for p in files.iter().chain(&disks) {
-            if self.imported_owner(p)? != own {
-                return Err(VmmError::Refused(format!(
-                    "the copied checkpoint is refused: {} belongs to another one",
-                    p.display()
-                )));
-            }
+            self.check_own(&own, p)?;
+        }
+        for iso in &isos {
+            AdmittedDisk::admit_iso(iso)?;
         }
         for d in &disks {
             self.disk_chain(d, Some(std::slice::from_ref(&own)))?;
@@ -566,8 +603,159 @@ mod tests {
             vec![(top.clone(), base.clone()), (base.clone(), top.clone())],
             vec![(data.clone(), base.clone())],
         ] {
-            let e = r.rebase_imported(rebase.clone()).await.unwrap_err();
+            let e = r.rebase_imported(&one, rebase.clone()).await.unwrap_err();
             assert!(matches!(e, VmmError::Refused(_)), "{rebase:?}: {e}");
+        }
+    }
+
+    /// The memory, SSH key, ISOs and QEMU arguments a copied checkpoint
+    /// brings are held to its own directory like its disks.
+    #[test]
+    fn an_import_brings_only_its_own_memory_key_and_no_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = std::fs::canonicalize(tmp.path()).unwrap();
+        let r = runtime(&tmp.join("qemu"));
+        let (one, two) = (r.imported_dir("one"), r.imported_dir("two"));
+        let out = tmp.join("elsewhere");
+        for d in [&one.join("d0"), &two, &out] {
+            std::fs::create_dir_all(d).unwrap();
+            for f in ["mem.ram", "state.mig", "id_ed25519", "x.iso"] {
+                std::fs::write(d.join(f), b"some bytes").unwrap();
+            }
+        }
+        let (d0, top) = (one.join("d0"), one.join("top.qcow2"));
+        Qcow2::default().write(&top);
+        for d in [&d0, &two, &out] {
+            Qcow2::default().write(&d.join("disk.qcow2"));
+        }
+        let check = |more: &serde_json::Value| {
+            let mut st = state("ck", &top, more.clone());
+            r.check_imported(&mut st).map(|()| st)
+        };
+        let memory = |key: &str, p: &Path| {
+            let mut m = serde_json::json!({
+                "dir": d0, "ram_file": d0.join("mem.ram"), "disk": top,
+            });
+            m[key] = serde_json::json!(p);
+            serde_json::json!({ "memory": m })
+        };
+        let ssh = |p: &Path| serde_json::json!({"ssh": {"user": "cua", "private_key": p}});
+
+        // Its own files, a snapshot directly in its directory included.
+        std::fs::write(one.join("state.mig"), b"some bytes").unwrap();
+        for more in [
+            memory("dir", &d0),
+            memory("dir", &one),
+            memory("state_file", &d0.join("state.mig")),
+            ssh(&d0.join("id_ed25519")),
+            serde_json::json!({"install_iso": d0.join("x.iso"), "seed_iso": d0.join("x.iso")}),
+        ] {
+            check(&more).unwrap_or_else(|e| panic!("{more}: {e}"));
+        }
+        // A key only the other host ever had is forgotten.
+        assert_eq!(check(&ssh(Path::new("/no/such/key"))).unwrap().ssh, None);
+
+        let mut refused = vec![
+            serde_json::json!({"extra_args": ["-drive", "file=/etc/hosts,format=raw"]}),
+            // An ISO that is a disk with a format of its own, or no file.
+            serde_json::json!({"install_iso": top}),
+            serde_json::json!({"seed_iso": d0}),
+            // No memory stream at all.
+            memory("state_file", &d0.join("missing")),
+        ];
+        // The host's files, another copy's, and the directory of all copies.
+        for d in [&out, &two] {
+            refused.extend([
+                memory("dir", d),
+                memory("ram_file", &d.join("mem.ram")),
+                memory("state_file", &d.join("state.mig")),
+                memory("disk", &d.join("disk.qcow2")),
+                ssh(&d.join("id_ed25519")),
+                serde_json::json!({"seed_iso": d.join("x.iso")}),
+            ]);
+        }
+        refused.push(memory("dir", one.parent().unwrap()));
+        refused.push(memory(
+            "ram_file",
+            &d0.join("../../../../elsewhere/mem.ram"),
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = one.join("linked");
+            std::fs::create_dir(&dir).unwrap();
+            for f in ["mem.ram", "state.mig", "id_ed25519"] {
+                symlink(out.join(f), dir.join(f)).unwrap();
+            }
+            refused.extend([
+                memory("dir", &dir),
+                memory("ram_file", &dir.join("mem.ram")),
+                ssh(&dir.join("id_ed25519")),
+            ]);
+            // Its own key, with a public one that is not.
+            let key = one.join("key");
+            std::fs::write(&key, b"some bytes").unwrap();
+            symlink(out.join("id_ed25519"), one.join("key.pub")).unwrap();
+            refused.push(ssh(&key));
+        }
+        for more in refused {
+            let e = check(&more).expect_err(&more.to_string());
+            assert!(matches!(e, VmmError::Refused(_)), "{more}: {e}");
+        }
+    }
+
+    /// An import never writes to the layers of another copied checkpoint,
+    /// nor to its own when any pair is not its own. (No `qemu-img`: refused
+    /// before it would run.)
+    #[tokio::test]
+    async fn an_import_never_rebases_another_checkpoints_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = std::fs::canonicalize(tmp.path()).unwrap();
+        let r = QemuRuntime::new(super::super::QemuConfig {
+            root: tmp.join("qemu"),
+            identity: Some(std::sync::Arc::new(Ident)),
+            ..Default::default()
+        });
+        let layers = |digest: &str| {
+            let d = r.imported_dir(digest);
+            std::fs::create_dir_all(&d).unwrap();
+            let (base, top) = (d.join("base.qcow2"), d.join("top.qcow2"));
+            Qcow2::default().write(&base);
+            Qcow2::overlay("/the/other/host/base.qcow2", "qcow2").write(&top);
+            (base, top)
+        };
+        let (base, top) = layers("one");
+        let (victim_base, victim_top) = layers("two");
+        let all = [&base, &top, &victim_base, &victim_top];
+        let bytes = || all.map(|p| std::fs::read(p).unwrap());
+        let before = bytes();
+        let own = (top.clone(), base.clone());
+        for foreign in [
+            (victim_top.clone(), victim_base.clone()),
+            (victim_top.clone(), base.clone()),
+            (top.clone(), victim_base.clone()),
+        ] {
+            for rebase in [
+                vec![foreign.clone()],
+                vec![own.clone(), foreign.clone()],
+                vec![foreign.clone(), own.clone()],
+            ] {
+                let e = r
+                    .rebase_imported(&r.imported_dir("one"), rebase.clone())
+                    .await
+                    .unwrap_err();
+                assert!(matches!(e, VmmError::Refused(_)), "{rebase:?}: {e}");
+                // The import as a whole, where this machine can restore one.
+                if let Some(abi) = r.restorable_abis().first() {
+                    let accel = abi.split('/').nth(1).unwrap();
+                    let st = state("x", &top, serde_json::json!({"accel": accel}));
+                    let st = serde_json::to_value(&st).unwrap();
+                    let e = r.import("ck", st, rebase.clone()).await.unwrap_err();
+                    assert!(matches!(e, VmmError::Refused(_)), "{rebase:?}: {e}");
+                    assert!(!r.state_path("ck").exists());
+                }
+                assert!(bytes() == before, "{rebase:?} changed a layer");
+            }
         }
     }
 

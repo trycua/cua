@@ -128,6 +128,8 @@ fn settle(dir: &Path, disk: &Path) -> Result<bool> {
         Err(e @ ImageError::Vmm(VmmError::Refused(_))) => {
             tracing::warn!(disk = %disk.display(), error = %e, "removing an unsafe disk from the image cache");
             std::fs::remove_file(disk)?;
+            // Its record too: the next pull may fail and leave nothing.
+            let _ = std::fs::remove_file(dir.join(Admission::FILE));
             Ok(false)
         }
         // Unreadable now says nothing about what it is.

@@ -374,17 +374,21 @@ fn other_format(head: &[u8], tail: &[u8]) -> Option<&'static str> {
 
 /// Whether `head` starts a VMDK descriptor, read as QEMU's probe does: the
 /// first line that is neither blank nor a comment sets `version`. The usual
-/// first comment is enough too.
+/// first comment is enough too. A byte order mark and lines that end in a
+/// lone CR, which other readers of the format accept, hide nothing.
 fn is_vmdk_descriptor(head: &[u8]) -> bool {
     const TITLE: &[u8] = b"# disk descriptorfile";
-    let text = head.trim_ascii_start();
+    let text = head
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(head)
+        .trim_ascii_start();
     if text
         .get(..TITLE.len())
         .is_some_and(|t| t.eq_ignore_ascii_case(TITLE))
     {
         return true;
     }
-    text.split(|b| *b == b'\n')
+    text.split(|b| matches!(b, b'\n' | b'\r'))
         .map(|l| l.trim_ascii())
         .find(|l| !l.is_empty() && !l.starts_with(b"#"))
         .is_some_and(|l| {
@@ -450,7 +454,7 @@ fn parse_qcow2(c: &[u8], cluster: usize) -> std::result::Result<Header, String> 
             ));
         }
         let len = be32(c, 100).ok_or(TRUNCATED)? as usize;
-        if !(V3_HEADER..=cluster).contains(&len) {
+        if !(V3_HEADER..=cluster).contains(&len) || !len.is_multiple_of(8) {
             return Err(format!("its qcow2 header length ({len}) is invalid"));
         }
         len
@@ -496,6 +500,12 @@ fn parse_qcow2(c: &[u8], cluster: usize) -> std::result::Result<Header, String> 
         if kind == EXT_END {
             break;
         }
+        // The padding ends in the header as well: nothing read here may be
+        // beyond where the extensions end.
+        let padded = len.next_multiple_of(8);
+        if padded > ext_end - at {
+            return Err("its qcow2 header extensions are malformed".into());
+        }
         let data = c.get(at..at + len).ok_or(TRUNCATED)?;
         match kind {
             EXT_DATA_FILE => return Err("it names an external data file".into()),
@@ -509,7 +519,7 @@ fn parse_qcow2(c: &[u8], cluster: usize) -> std::result::Result<Header, String> 
             // Feature names, bitmaps, and what QEMU skips as unknown.
             _ => {}
         }
-        at += len.next_multiple_of(8);
+        at += padded;
     }
     Ok(Header {
         format: DiskFormat::Qcow2,

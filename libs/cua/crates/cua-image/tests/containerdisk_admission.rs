@@ -127,6 +127,9 @@ async fn only_admitted_disks_leave_the_cache() {
         "vmdk",
         b"# Disk DescriptorFile\nversion=1\n",
     );
+    // The same registry, having lost its layers (the gzip blobs).
+    let mut lost = docs.clone();
+    lost.retain(|_, (_, body)| !body.starts_with(b"\x1f\x8b"));
     let server = tokio::spawn(serve(listener, Arc::new(docs)));
     // SAFETY: this test binary runs this one test; nothing else reads the
     // environment concurrently.
@@ -200,4 +203,15 @@ async fn only_admitted_disks_leave_the_cache() {
     server.abort();
     std::fs::write(&disk, &evil).unwrap();
     assert!(get(&cache, "good").await.is_err());
+
+    // Removed for a pull that then fails, it leaves no record behind either.
+    assert!(disk.exists() && record.exists());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = tokio::spawn(serve(listener, Arc::new(lost)));
+    let client = RegistryClient::new(vec![host.clone()]);
+    let got = pull(&client, &cache, &format!("{host}/good:1"), "arm64").await;
+    assert!(got.is_err(), "{got:?}");
+    assert!(!disk.exists() && !record.exists());
+    server.abort();
 }

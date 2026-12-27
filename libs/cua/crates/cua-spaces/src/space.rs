@@ -455,7 +455,8 @@ impl Space {
 
     /// The spacesd client, for anything the Spaces API does not wrap.
     /// Fails with [`Error::CapabilityMissing`] (`spacesd`) when the image
-    /// runs no cua-spacesd.
+    /// runs no cua-spacesd, or [`Error::SpacesdNotAvailable`] when a
+    /// recorded connection attempt failed or had no route to the Space.
     pub fn spacesd(&self) -> Result<&SpacesdClient> {
         self.inner.env.as_ref().ok_or_else(|| self.no_spacesd())
     }
@@ -487,19 +488,55 @@ impl Space {
                 .is_some_and(|at| at.elapsed() >= after)
     }
 
-    /// When no cua-spacesd answered because this host has no route to a
-    /// local VM (on macOS: Local Network privacy blocks this process), the
-    /// cause in words, naming the app to allow. `None` for any other reason
-    /// (still starting, nothing listening) or a Space that is not local.
-    pub fn spacesd_unreachable_cause(&self) -> Option<String> {
+    /// Endpoint and static route-error label when no cua-spacesd answered
+    /// because this host has no route to a local VM. Pure and non-blocking:
+    /// unlike [`Self::spacesd_unreachable_cause`], it does not call
+    /// `cua_vmm::probe::unreachable_error` (which may spawn `ioreg` on macOS).
+    pub(crate) fn spacesd_unreachable_route(&self) -> Option<(String, &'static str)> {
         if !matches!(self.inner.id, SpaceId::Local { .. }) {
             return None;
         }
         let (endpoint, reason) = self.inner.spacesd_unavailable.get()?;
-        unreachable_cause(endpoint, reason)
+        let label = unreachable_reason_label(reason)?;
+        Some((endpoint.clone(), label))
+    }
+
+    /// When no cua-spacesd answered because this host has no route to a
+    /// local VM (on macOS: Local Network privacy blocks this process), the
+    /// cause in words, naming the app to allow. `None` for any other reason
+    /// (still starting, nothing listening) or a Space that is not local.
+    ///
+    /// Calls `cua_vmm::probe::unreachable_error`, which may inspect host state
+    /// (spawning `ioreg` on macOS); async retry paths should classify via
+    /// `spacesd_unreachable_route` and format on a blocking thread only when
+    /// returning an error.
+    pub fn spacesd_unreachable_cause(&self) -> Option<String> {
+        let (endpoint, label) = self.spacesd_unreachable_route()?;
+        Some(format_unreachable_cause(&endpoint, label))
+    }
+
+    /// Formatted reason recorded when connecting could not reach cua-spacesd
+    /// (for example `connection refused` while waking, or an unpublished port
+    /// on a Space known to run it). `None` when the Space has no recorded
+    /// connect failure.
+    pub(crate) fn spacesd_unavailable_reason(&self) -> Option<String> {
+        let (endpoint, reason) = self.inner.spacesd_unavailable.get()?;
+        Some(unavailable_reason(endpoint, reason))
     }
 
     fn no_spacesd(&self) -> Error {
+        if let Some(cause) = self.spacesd_unreachable_cause() {
+            return Error::SpacesdNotAvailable {
+                space: self.inner.id.to_string(),
+                reason: format!("cua-spacesd is not reachable: {cause}"),
+            };
+        }
+        if let Some(reason) = self.spacesd_unavailable_reason() {
+            return Error::SpacesdNotAvailable {
+                space: self.inner.id.to_string(),
+                reason,
+            };
+        }
         Error::CapabilityMissing {
             space: self.inner.id.to_string(),
             feature: SPACESD_FEATURE.into(),
@@ -536,7 +573,9 @@ impl Space {
         self.feature(name).is_some_and(|f| f.supported)
     }
 
-    /// Fails with [`Error::CapabilityMissing`] unless `name` is supported.
+    /// Fails with [`Error::CapabilityMissing`] unless `name` is supported,
+    /// or [`Error::SpacesdNotAvailable`] when a recorded connection attempt
+    /// could not reach cua-spacesd.
     pub fn require(&self, name: &str) -> Result<()> {
         if self.inner.env.is_none() {
             let mut e = self.no_spacesd();
@@ -1009,27 +1048,115 @@ mod tests {
     }
 }
 
-/// [`Space::spacesd_unreachable_cause`] from the endpoint and the
-/// connect's reason (pure).
-pub(crate) fn unreachable_cause(endpoint: &str, reason: &str) -> Option<String> {
+fn has_os_error(lower: &str, code: &str) -> bool {
+    const PREFIX: &str = "os error ";
+    let mut rest = lower;
+    while let Some(idx) = rest.find(PREFIX) {
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        if let Some(after_code) = after_prefix.strip_prefix(code)
+            && !after_code
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+        {
+            return true;
+        }
+        rest = after_prefix;
+    }
+    false
+}
+
+/// Static cause label when `reason` reports a missing route or unreachable network.
+pub(crate) fn unreachable_reason_label(reason: &str) -> Option<&'static str> {
     let l = reason.to_ascii_lowercase();
-    let cause = if l.contains("no route to host") {
-        "No route to host"
-    } else if l.contains("network is unreachable") {
-        "Network is unreachable"
+    let host_errno = has_os_error(&l, "10065")
+        || (cfg!(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )) && has_os_error(&l, "65"))
+        || (cfg!(target_os = "linux") && has_os_error(&l, "113"));
+    let net_errno = has_os_error(&l, "10051")
+        || (cfg!(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )) && has_os_error(&l, "51"))
+        || (cfg!(target_os = "linux") && has_os_error(&l, "101"));
+    if l.contains("no route to host")
+        || l.contains("unreachable host")
+        || l.contains("host unreachable")
+        || host_errno
+    {
+        Some("No route to host")
+    } else if l.contains("network is unreachable")
+        || l.contains("unreachable network")
+        || l.contains("network unreachable")
+        || net_errno
+    {
+        Some("Network is unreachable")
     } else {
-        return None;
-    };
+        None
+    }
+}
+
+/// Formats the unreachable cause for an endpoint and classified route label.
+/// Calls `cua_vmm::probe::unreachable_error`, which may spawn `ioreg` on macOS,
+/// so async callers should invoke it via `tokio::task::spawn_blocking`.
+pub(crate) fn format_unreachable_cause(endpoint: &str, label: &str) -> String {
     let addr = endpoint
+        .trim()
         .trim_start_matches("http://")
         .trim_start_matches("https://")
         .trim_end_matches('/');
-    Some(cua_vmm::probe::unreachable_error(addr, &cause).to_string())
+    cua_vmm::probe::unreachable_error(addr, &label).to_string()
+}
+
+/// [`Space::spacesd_unreachable_cause`] from the endpoint and the
+/// connect's reason. Calls [`format_unreachable_cause`].
+#[cfg(test)]
+fn unreachable_cause(endpoint: &str, reason: &str) -> Option<String> {
+    let label = unreachable_reason_label(reason)?;
+    Some(format_unreachable_cause(endpoint, label))
+}
+
+pub(crate) fn unavailable_reason(endpoint: &str, reason: &str) -> String {
+    let endpoint = endpoint.trim();
+    let trimmed = endpoint.trim_end_matches('/');
+    let detail = reason.trim();
+    if detail.is_empty() {
+        "cua-spacesd is not reachable yet".into()
+    } else if endpoint.is_empty()
+        || detail.contains(endpoint)
+        || (!trimmed.is_empty() && detail.contains(trimmed))
+    {
+        format!("cua-spacesd is not reachable: {detail}")
+    } else {
+        format!("cua-spacesd at {endpoint} is not reachable: {detail}")
+    }
 }
 
 #[cfg(test)]
 mod unreachable_tests {
-    use super::unreachable_cause;
+    use super::*;
+
+    fn local_without_spacesd() -> Space {
+        Space::new(
+            SpaceId::Local {
+                name: "test-vm".into(),
+            },
+            "test-vm".into(),
+            None,
+            Default::default(),
+            None,
+            None,
+            BTreeMap::new(),
+        )
+    }
 
     #[test]
     fn no_route_to_a_local_vm_names_local_network_access() {
@@ -1041,5 +1168,260 @@ mod unreachable_tests {
             assert!(c.contains("Local Network access is not available"), "{c}");
         }
         assert!(unreachable_cause("http://x:1", "nothing answered: connection refused").is_none());
+    }
+
+    #[test]
+    fn missing_spacesd_without_recorded_failure_reports_capability_missing() {
+        let s = local_without_spacesd();
+        let err = s.spacesd().unwrap_err();
+        assert_eq!(err.tag(), "capability_missing", "{err}");
+        assert!(
+            matches!(&err, Error::CapabilityMissing { feature, .. } if feature == SPACESD_FEATURE),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("this Space's image runs no cua-spacesd"),
+            "{msg}"
+        );
+
+        let req = s.require("pty").unwrap_err();
+        assert_eq!(req.tag(), "capability_missing", "{req}");
+        assert!(
+            matches!(&req, Error::CapabilityMissing { feature, .. } if feature == "pty"),
+            "{req:?}"
+        );
+        assert!(
+            req.to_string()
+                .contains("this Space's image runs no cua-spacesd"),
+            "{req}"
+        );
+    }
+
+    #[test]
+    fn no_route_to_host_reports_unreachable_cause_instead_of_missing_image_driver() {
+        let s = local_without_spacesd();
+        s.set_spacesd_unavailable(
+            "http://192.0.2.10:3211/".into(),
+            "nothing answered at http://192.0.2.10:3211/: grpc: transport error \
+             (No route to host (os error 65))"
+                .into(),
+        );
+        for err in [s.spacesd().unwrap_err(), s.require("pty").unwrap_err()] {
+            assert_eq!(err.tag(), "spacesd_not_available", "{err}");
+            assert!(matches!(err, Error::SpacesdNotAvailable { .. }), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("192.0.2.10:3211"), "{msg}");
+            assert!(msg.contains("No route to host"), "{msg}");
+            if cfg!(target_os = "macos") {
+                assert!(
+                    msg.contains("Local Network access is not available"),
+                    "{msg}"
+                );
+            } else {
+                assert!(
+                    msg.contains("network route to the guest is not available"),
+                    "{msg}"
+                );
+            }
+            assert!(!msg.contains("runs no cua-spacesd"), "{msg}");
+            assert!(!msg.contains("has no cua-spacesd"), "{msg}");
+            assert!(!msg.contains("does not support"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn network_is_unreachable_reports_unreachable_cause_instead_of_missing_image_driver() {
+        let s = local_without_spacesd();
+        s.set_spacesd_unavailable(
+            "http://192.0.2.11:3211/".into(),
+            "grpc: transport error (Network is unreachable)".into(),
+        );
+        for err in [s.spacesd().unwrap_err(), s.require("pty").unwrap_err()] {
+            assert_eq!(err.tag(), "spacesd_not_available", "{err}");
+            assert!(matches!(err, Error::SpacesdNotAvailable { .. }), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("192.0.2.11:3211"), "{msg}");
+            assert!(msg.contains("Network is unreachable"), "{msg}");
+            if cfg!(target_os = "macos") {
+                assert!(
+                    msg.contains("Local Network access is not available"),
+                    "{msg}"
+                );
+            } else {
+                assert!(
+                    msg.contains("network route to the guest is not available"),
+                    "{msg}"
+                );
+            }
+            assert!(!msg.contains("runs no cua-spacesd"), "{msg}");
+            assert!(!msg.contains("has no cua-spacesd"), "{msg}");
+            assert!(!msg.contains("does not support"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn connection_refused_reports_recorded_reason_instead_of_missing_image_driver() {
+        let s = local_without_spacesd();
+        s.set_spacesd_unavailable("http://127.0.0.1:3211/".into(), "connection refused".into());
+        for err in [s.spacesd().unwrap_err(), s.require("pty").unwrap_err()] {
+            assert_eq!(err.tag(), "spacesd_not_available", "{err}");
+            assert!(matches!(err, Error::SpacesdNotAvailable { .. }), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("127.0.0.1:3211"), "{msg}");
+            assert!(msg.contains("connection refused"), "{msg}");
+            assert!(!msg.contains("runs no cua-spacesd"), "{msg}");
+            assert!(!msg.contains("has no cua-spacesd"), "{msg}");
+            assert!(!msg.contains("does not support"), "{msg}");
+        }
+
+        // Empty, whitespace-only, and already-embedded (including without
+        // trailing slash) endpoints avoid broken or duplicated URLs.
+        assert_eq!(
+            unavailable_reason("", "the Space's cua-spacesd port is not published yet"),
+            "cua-spacesd is not reachable: the Space's cua-spacesd port is not published yet"
+        );
+        assert_eq!(
+            unavailable_reason("   \t ", "connection refused"),
+            "cua-spacesd is not reachable: connection refused"
+        );
+        assert_eq!(
+            unavailable_reason("  http://127.0.0.1:3211/  ", "connection refused"),
+            "cua-spacesd at http://127.0.0.1:3211/ is not reachable: connection refused"
+        );
+        assert_eq!(
+            unavailable_reason(
+                "http://127.0.0.1:3211/",
+                "nothing answered at http://127.0.0.1:3211/: connection refused"
+            ),
+            "cua-spacesd is not reachable: nothing answered at http://127.0.0.1:3211/: connection refused"
+        );
+        assert_eq!(
+            unavailable_reason(
+                "http://127.0.0.1:3211/",
+                "nothing answered at http://127.0.0.1:3211: connection refused"
+            ),
+            "cua-spacesd is not reachable: nothing answered at http://127.0.0.1:3211: connection refused"
+        );
+        // A slash-only endpoint must not match an arbitrary detail via an empty trimmed string.
+        assert_eq!(
+            unavailable_reason("/", "connection refused"),
+            "cua-spacesd at / is not reachable: connection refused"
+        );
+    }
+
+    #[test]
+    fn spacesd_unreachable_route_only_matches_local_route_errors() {
+        let local = local_without_spacesd();
+        assert_eq!(local.spacesd_unreachable_route(), None);
+
+        let local_route = local_without_spacesd();
+        local_route.set_spacesd_unavailable(
+            "http://192.0.2.12:3211/".into(),
+            "grpc: transport error (os error 10065)".into(),
+        );
+        assert_eq!(
+            local_route.spacesd_unreachable_route(),
+            Some(("http://192.0.2.12:3211/".into(), "No route to host"))
+        );
+
+        let local_refused = local_without_spacesd();
+        local_refused
+            .set_spacesd_unavailable("http://127.0.0.1:3211/".into(), "connection refused".into());
+        assert_eq!(local_refused.spacesd_unreachable_route(), None);
+
+        let direct = Space::new(
+            SpaceId::Direct {
+                authority: "192.0.2.12:3211".into(),
+            },
+            "direct".into(),
+            None,
+            Default::default(),
+            None,
+            None,
+            BTreeMap::new(),
+        );
+        direct.set_spacesd_unavailable("http://192.0.2.12:3211/".into(), "No route to host".into());
+        assert_eq!(direct.spacesd_unreachable_route(), None);
+    }
+
+    #[test]
+    fn unreachable_reason_label_handles_cross_platform_variants_and_errno_boundaries() {
+        for host in [
+            "No route to host",
+            "grpc: transport error (no route to host)",
+            "A socket operation was attempted to an unreachable host.",
+            "Host unreachable",
+            "grpc: transport error (os error 10065)",
+            "os error 10065",
+            "os error 100650 then os error 10065",
+        ] {
+            assert_eq!(
+                unreachable_reason_label(host),
+                Some("No route to host"),
+                "{host}"
+            );
+        }
+
+        for net in [
+            "Network is unreachable",
+            "A socket operation was attempted to an unreachable network.",
+            "network unreachable",
+            "grpc: transport error (os error 10051)",
+            "os error 10051",
+            "os error 100510 then os error 10051",
+        ] {
+            assert_eq!(
+                unreachable_reason_label(net),
+                Some("Network is unreachable"),
+                "{net}"
+            );
+        }
+
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            assert_eq!(
+                unreachable_reason_label("grpc: (os error 65)"),
+                Some("No route to host")
+            );
+            assert_eq!(
+                unreachable_reason_label("grpc: (os error 51)"),
+                Some("Network is unreachable")
+            );
+            assert_eq!(unreachable_reason_label("grpc: (os error 113)"), None);
+            assert_eq!(unreachable_reason_label("grpc: (os error 101)"), None);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                unreachable_reason_label("grpc: (os error 113)"),
+                Some("No route to host")
+            );
+            assert_eq!(
+                unreachable_reason_label("grpc: (os error 101)"),
+                Some("Network is unreachable")
+            );
+            assert_eq!(unreachable_reason_label("grpc: (os error 65)"), None);
+            assert_eq!(unreachable_reason_label("grpc: (os error 51)"), None);
+        }
+
+        for other in [
+            "grpc: (os error 650)",
+            "os error 510",
+            "os error 1130",
+            "os error 1010",
+            "os error 100650",
+            "os error 100510",
+            "connection refused",
+        ] {
+            assert_eq!(unreachable_reason_label(other), None, "{other}");
+        }
     }
 }

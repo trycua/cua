@@ -13,19 +13,24 @@ const GUIDANCE: &str = "python -m pip install --upgrade cua-driver";
 fn driver_in(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let driver = dir.join(format!("cua-driver{}", std::env::consts::EXE_SUFFIX));
+    // `std::fs::copy` writes, copies permissions, and closes the destination
+    // file descriptor before returning; `run` still retries `ETXTBSY` in case
+    // a concurrent test thread forked while that descriptor was open.
     std::fs::copy(env!("CARGO_BIN_EXE_cua-driver"), &driver).unwrap();
     driver
 }
 
 fn run(driver: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(driver)
-        .args(args)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("CUA_DRIVER_RS_HOME", home)
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .output()
-        .unwrap()
+    cua_driver_testkit::retry_executable_file_busy(|| {
+        Command::new(driver)
+            .args(args)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("CUA_DRIVER_RS_HOME", home)
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .output()
+    })
+    .unwrap()
 }
 
 #[test]

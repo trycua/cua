@@ -6,7 +6,7 @@ use cua_spacesd_client::{
     Command, ConnectOptions, Error, FileAccess, Keepalive, ProcessEvent, ProcessRef, Replay,
     RetryPolicy, RunAsMode, SpacesdClient, StaticBearer, Transport, TransportPreference,
     UploadOptions, pb,
-    testing::{CutProxy, MockAuth, MockGateway, MockServer},
+    testing::{AgentRunsPage, CutProxy, MockAuth, MockGateway, MockServer},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -1033,4 +1033,52 @@ async fn sudo_is_the_fallback_for_older_and_sudo_agents_only() {
             1
         );
     }
+}
+
+/// A page of `count` runs after `after`, always with another to follow.
+fn endless_page(after: &str, count: u64) -> pb::ListAgentRunsResponse {
+    let first = after
+        .strip_prefix("run-")
+        .map_or(0, |n| n.parse::<u64>().unwrap() + 1);
+    let runs: Vec<_> = (first..first + count)
+        .map(|n| pb::AgentRunRecord {
+            run_id: format!("run-{n:08}"),
+            ..Default::default()
+        })
+        .collect();
+    let next_run_id = runs.last().unwrap().run_id.clone();
+    pb::ListAgentRunsResponse { runs, next_run_id }
+}
+
+#[tokio::test]
+async fn a_list_of_runs_that_never_ends_is_an_error() {
+    let cases: [(AgentRunsPage, u64, &str); 2] = [
+        // The cursor always goes up.
+        (|after| endless_page(after, 1), 100, "100 pages"),
+        // Full pages reach the limit of runs before that of pages.
+        (|after| endless_page(after, 1000), 51, "50000 agent runs"),
+    ];
+    for (page, calls, why) in cases {
+        let srv = server().await;
+        *srv.state.agent_runs_page.lock().unwrap() = Some(page);
+        let env = connect_to(&srv.url(), Transport::Native).await;
+        let requests = || srv.state.observed.grpc_requests.load(Ordering::Relaxed);
+        let before = requests();
+        let error = env.agent_run_records().await.unwrap_err();
+        assert!(
+            matches!(&error, Error::Protocol(m) if m.contains(why)),
+            "{error:?}"
+        );
+        assert_eq!(requests() - before, calls);
+    }
+}
+
+#[tokio::test]
+async fn a_list_of_runs_may_take_every_page_allowed() {
+    let srv = server().await;
+    // The mock serves one run a page.
+    let runs = endless_page("", 100).runs;
+    *srv.state.agent_runs.lock().unwrap() = Some(runs.clone());
+    let env = connect_to(&srv.url(), Transport::Native).await;
+    assert_eq!(env.agent_run_records().await.unwrap(), Some(runs));
 }

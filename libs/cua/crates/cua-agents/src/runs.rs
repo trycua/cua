@@ -1522,6 +1522,24 @@ impl Agents {
 
     /// Every run in the sandbox, newest first.
     pub async fn list(&self) -> Result<Vec<RunInfo>> {
+        match read_runs(&self.guest).await? {
+            Some(runs) => Ok(runs),
+            None => self.list_by_shell().await,
+        }
+    }
+
+    /// [`Agents::list`] over `guest` without opening an [`Agents`], which
+    /// runs commands on the computer. Use it for a list an app refreshes on
+    /// its own: a command there counts as someone connected.
+    pub async fn list_on(guest: &SpacesdClient) -> Result<Vec<RunInfo>> {
+        match read_runs(guest).await? {
+            Some(runs) => Ok(runs),
+            None => Agents::new(guest.clone()).await?.list_by_shell().await,
+        }
+    }
+
+    /// The list on a cua-spacesd without `AgentRunsService`.
+    async fn list_by_shell(&self) -> Result<Vec<RunInfo>> {
         let root = format!("{}/{RUNS_DIR}", self.home.trim_end_matches('/'));
         let out = self
             .sh(
@@ -1549,10 +1567,7 @@ impl Agents {
             });
             runs.push(info(&meta.run_id.clone(), meta, &state, alive));
         }
-        runs.sort_by(|a, b| {
-            let t = |r: &RunInfo| r.meta.as_ref().map(|m| m.created_at).unwrap_or(0.0);
-            t(b).total_cmp(&t(a))
-        });
+        newest_first(&mut runs);
         Ok(runs)
     }
 
@@ -1793,6 +1808,29 @@ impl Agents {
         self.guest.remove(&self.run_dir(run_id), true).await?;
         Ok(())
     }
+}
+
+fn newest_first(runs: &mut [RunInfo]) {
+    let t = |r: &RunInfo| r.meta.as_ref().map(|m| m.created_at).unwrap_or(0.0);
+    runs.sort_by(|a, b| t(b).total_cmp(&t(a)));
+}
+
+/// Every run, newest first, from `AgentRunsService`: a read that starts
+/// nothing on the computer. `None` when its cua-spacesd does not serve it.
+async fn read_runs(guest: &SpacesdClient) -> Result<Option<Vec<RunInfo>>> {
+    let Some(records) = guest.agent_run_records().await? else {
+        return Ok(None);
+    };
+    let mut runs: Vec<RunInfo> = records
+        .into_iter()
+        .filter_map(|r| {
+            let meta = serde_json::from_slice::<RunMeta>(&r.meta_json).ok()?;
+            let state = serde_json::from_slice(&r.state_json).unwrap_or(Value::Null);
+            Some(info(&r.run_id, meta, &state, Some(r.alive)))
+        })
+        .collect();
+    newest_first(&mut runs);
+    Ok(Some(runs))
 }
 
 fn info(run_id: &str, meta: RunMeta, state: &Value, alive: Option<bool>) -> RunInfo {

@@ -4,6 +4,7 @@
 //! gRPC services implemented by this crate (Process and Filesystem live in
 //! their own top-level modules).
 
+pub mod agent_runs;
 pub mod diagnose;
 pub mod driver;
 pub mod share_slots;

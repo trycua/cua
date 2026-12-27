@@ -22,6 +22,7 @@ import { createReport, reportMailto, type CreateReport, type ReportSend } from "
 import type { AboutInput } from "./contracts/settings";
 import { passedSteps } from "./onboarding";
 import type {
+  HostStatus,
   MachineRow,
   MachinesView,
   OnboardingMode,
@@ -57,6 +58,7 @@ import {
   groupByApp,
   hostPanelFromState,
   hostState,
+  isThisMachine,
   machinesView,
   keyvaultViews,
   reduceCreates,
@@ -1333,6 +1335,12 @@ export class BridgeStore {
 
   /* ---- agents ---- */
 
+  /** This machine as a host, from the machines list when it is loaded; null when the host does not say. */
+  private async thisHost(): Promise<HostStatus | null> {
+    const listed = this.machineRows.find((m) => m.current && !m.device)?.host;
+    return listed ?? this.adapter.call("host.status", {}).catch(() => null);
+  }
+
   /** Persistent agents, and the runs in every running Space. */
   private async loadAgents(): Promise<AgentsData> {
     const spacesLoading = this.inflight.get("spaces");
@@ -1341,11 +1349,14 @@ export class BridgeStore {
     const spaces = (this.resources.spaces.data as Space[] | undefined) ?? [];
     // A machine that does not share its desktop (a spare Mac that only
     // provides Spaces) refuses the processes a run list starts: not asked.
-    // Nor is this machine's own entry: it is not a Space with runs.
+    // Nor is this machine's own entry: it is not a Space with runs, however
+    // it is listed.
+    const host = spaces.some((s) => s.provider === "direct" || s.provider === "relay") ? await this.thisHost() : null;
     const live = spaces.filter(
       (s) =>
         !s.id.startsWith("pending:") &&
         s.id !== THIS_MACHINE_ID &&
+        !isThisMachine(s, host) &&
         (s.status === "running" || s.status === "approval" || s.status === "local") &&
         !s.power?.off &&
         sharesDesktop(this.core, s) !== false,

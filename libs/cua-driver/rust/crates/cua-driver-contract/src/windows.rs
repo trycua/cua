@@ -433,8 +433,9 @@ pub struct WindowElement {
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
-    /// macOS only, from `AXURL`: a link's navigation target, or a web
-    /// area's document URL. Windows and Linux omit this.
+    /// A link's navigation target, or a web document's URL. macOS reads it
+    /// from `AXURL`, Linux from the AT-SPI Hyperlink and Document interfaces.
+    /// Windows omits this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }

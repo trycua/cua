@@ -89,9 +89,9 @@ pub struct AtspiNode {
     /// never inferred from a localized accessible name.
     pub focused: Option<bool>,
     pub description: Option<String>,
-    /// Exact document URI reported by the AT-SPI Document interface. Unlike a
-    /// localized title or accessible name, this identifies the rendered page.
-    pub document_uri: Option<String>,
+    /// A link's navigation target, from the AT-SPI Hyperlink interface, or a
+    /// document's URI, from the Document interface. `None` everywhere else.
+    pub url: Option<String>,
     pub actions: Vec<String>,
     /// For AT-SPI: element_key = element_index as u64.
     /// For X11 fallback: element_key = xid.
@@ -131,6 +131,7 @@ impl AtspiNode {
             unlabelled,
             description: description.filter(|d| !d.is_empty()),
             value: self.value.as_deref(),
+            url: self.url.as_deref(),
             enabled: self.enabled,
             selected: self.selected,
             focused: self.focused,
@@ -1188,7 +1189,7 @@ pub(crate) fn x11_property_tree(
         selected: None,
         focused: None,
         description: (!wm_class.is_empty()).then_some(wm_class),
-        document_uri: None,
+        url: None,
         actions: vec![],
         element_key: xid,
         identity: None,
@@ -1281,7 +1282,7 @@ mod budget_tests {
                 selected: None,
                 focused: None,
                 description: None,
-                document_uri: None,
+                url: None,
                 actions,
                 element_key: idx as u64,
                 depth,

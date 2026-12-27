@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 /// Checks one guest file name as a single path component on any host.
 /// Refused: an empty name, `.`, `..`, `/`, `\`, `:` (drives and NTFS
-/// streams), NUL, a trailing dot or space (Windows drops them, so the name
-/// becomes another one) and Windows device names, with or without an
-/// extension.
+/// streams), control characters (NUL included), a trailing dot or space
+/// (Windows drops them, so the name becomes another one) and Windows device
+/// names, with or without an extension.
 pub fn check_host_component(name: &str) -> std::result::Result<(), String> {
     let why = if name.is_empty() {
         "it is empty"
@@ -22,8 +22,8 @@ pub fn check_host_component(name: &str) -> std::result::Result<(), String> {
         "it contains a path separator"
     } else if name.contains(':') {
         "it contains a colon (a Windows drive or file stream)"
-    } else if name.contains('\0') {
-        "it contains a NUL"
+    } else if name.chars().any(char::is_control) {
+        "it contains a control character"
     } else if name.ends_with(['.', ' ']) {
         "it ends with a dot or a space"
     } else if is_windows_device(name) {
@@ -68,7 +68,7 @@ fn is_windows_device(name: &str) -> bool {
     let mut port = port.chars();
     matches!(
         port.next(),
-        Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+        Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
     ) && port.next().is_none()
 }
 
@@ -185,6 +185,11 @@ mod tests {
             "C:",
             "note.txt:stream",
             "nul\0byte",
+            "tab\tname",
+            "line\nbreak",
+            "\x1b[2J.txt",
+            "del\x7f",
+            "c1\u{85}",
             "a.",
             "a ",
             ".. ",
@@ -195,6 +200,9 @@ mod tests {
             "NUL.txt",
             "nul.tar.gz",
             "NUL .txt",
+            "COM0",
+            "LPT0",
+            "com0.txt",
             "COM1",
             "com9.log",
             "LPT1",
@@ -213,7 +221,6 @@ mod tests {
             "a b",
             "CONSOLE",
             "com",
-            "COM0",
             "COM10",
             "nullable.rs",
             "auxiliary",

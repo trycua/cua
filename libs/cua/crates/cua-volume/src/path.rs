@@ -175,13 +175,10 @@ pub fn space_folder(space_id: &str) -> String {
 /// The one form of every spelling of a key component that a filesystem may
 /// treat as the same name, for comparing with a reserved name: case (APFS,
 /// HFS+ and NTFS ignore it), the letters that fold to ASCII ones, characters
-/// HFS+ ignores, and the trailing dots, spaces and `:$` stream suffix
-/// Windows drops. Never store it: distinct names share a form.
+/// HFS+ ignores, the trailing dots and spaces Windows drops, and its `:`
+/// stream suffix (`sessions:x` is a stream of `sessions`). Never store it: distinct names share a form.
 pub fn fold_component(name: &str) -> String {
-    let name = match name.split_once(':') {
-        Some((base, _)) if name.contains(":$") => base,
-        _ => name,
-    };
+    let name = name.split_once(':').map_or(name, |(base, _)| base);
     let mut out = String::with_capacity(name.len());
     for c in name.trim_end_matches(['.', ' ']).chars() {
         match c {
@@ -277,13 +274,18 @@ mod tests {
             "ses\u{200c}sions",
             "sessions.\u{feff}",
             "sessions::$INDEX_ALLOCATION",
+            "sessions:stream",
+            "Sessions.:stream:$DATA",
         ] {
             assert_eq!(fold_component(s), "sessions", "{s:?}");
         }
+        assert_eq!(fold_component("thread:alt"), "thread");
+        assert_eq!(fold_component("s:essions"), "s");
         for s in [
             "session",
             "sessions2",
             "sessions.md",
+            "sessions.md:x",
             "my sessions",
             "s:essions",
         ] {

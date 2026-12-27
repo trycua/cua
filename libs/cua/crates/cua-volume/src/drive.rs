@@ -902,6 +902,11 @@ impl Session {
     /// Makes `version` the current content again (a new version).
     pub async fn restore(&self, path: &str, version: &str) -> Result<ObjectMeta> {
         let key = Self::file_key(path)?;
+        if is_internal(&key) {
+            return Err(Error::Invalid(format!(
+                "names starting with {INTERNAL_PREFIX} are reserved"
+            )));
+        }
         self.require(&key, Mode::ReadWrite, "restore")?;
         let (bytes, _) = self.drive.backend().get(&key, Some(version)).await?;
         self.scan_or_block(&key, &bytes)?;
@@ -1033,6 +1038,11 @@ impl Session {
     /// existing while they do).
     pub async fn rmdir(&self, path: &str) -> Result<()> {
         let folder = path::folder(path)?;
+        if is_internal(&folder) {
+            return Err(Error::Invalid(format!(
+                "names starting with {INTERNAL_PREFIX} are reserved"
+            )));
+        }
         let (files, folders) = self.drive.backend().list_dir(&folder).await?;
         let visible = files.iter().filter(|m| !is_internal(&m.key)).count()
             + folders.iter().filter(|f| !is_internal(f)).count();
@@ -1613,6 +1623,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s.remove_tree("spaces/local-w/tmp/").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn reserved_names_cannot_be_restored_or_removed_as_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = drive(dir.path());
+        let b = d.backend();
+        let ada = d.session(Context::agent("ada", None));
+        for name in [".cua-lease", ".CUA-lease"] {
+            let file = format!("agents/ada/{name}");
+            let marker = format!("agents/ada/{name}-dir/{FOLDER_MARKER}");
+            let old = b
+                .put(&file, b"old".to_vec(), Condition::None)
+                .await
+                .unwrap();
+            b.put(&file, b"held".to_vec(), Condition::None)
+                .await
+                .unwrap();
+            b.put(&marker, vec![], Condition::None).await.unwrap();
+            let e = ada.restore(&file, &old.version).await.unwrap_err();
+            assert_eq!(e.tag(), "invalid_argument", "{file}");
+            assert_eq!(b.get(&file, None).await.unwrap().0, b"held");
+            let e = ada
+                .rmdir(&format!("agents/ada/{name}-dir"))
+                .await
+                .unwrap_err();
+            assert_eq!(e.tag(), "invalid_argument", "{marker}");
+            assert!(b.head(&marker).await.unwrap().is_some());
+        }
     }
 
     #[tokio::test]

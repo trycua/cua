@@ -933,13 +933,11 @@ async fn create_download_temp(local: &Path) -> Result<(PathBuf, tokio::fs::File)
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let name = local
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".into());
     let mut last = None;
     for _ in 0..16 {
-        let tmp = dir.join(format!(".{name}.{:016x}.part", rand::random::<u64>()));
+        // Not named after `local`: a name near the filesystem's limit leaves
+        // no room for a suffix.
+        let tmp = dir.join(format!(".cua-dl-{:016x}.part", rand::random::<u64>()));
         match tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

@@ -397,6 +397,13 @@ async fn small_upload_download_and_typed_errors(t: Transport) {
     assert_eq!(r.sha256, sha(&body[..1000]));
     assert_eq!(std::fs::read(&out).unwrap(), body[..1000].to_vec());
 
+    // A name as long as the filesystem allows still downloads.
+    let long = dir.path().join("n".repeat(255));
+    env.download_to_file("/tmp/b.bin", &long, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&long).unwrap(), body[..1000].to_vec());
+
     // A failed download leaves an existing local file intact and no temp
     // file behind.
     let kept = dir.path().join("kept.bin");

@@ -9,7 +9,7 @@
 //! All coordinates are in window-local screenshot pixels (same space as
 //! `get_window_state` returns).
 
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{desktop, spawn_blocking};
 use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
@@ -25,7 +25,6 @@ use crate::input::mouse::{
 };
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
-use cua_driver_core::pacing::poll_until;
 use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
 
 impl super::backend::Native {
@@ -558,8 +557,8 @@ fn observe(cursors: Arc<CursorRegistry>, cursor_key: String) -> impl FnMut(f64, 
 }
 
 /// Wait (up to 2 s) until `pid` shows no drag image, so a drag-and-drop
-/// session started by a foreground drag has finished dropping, then let AppKit
-/// settle briefly. A drag that started no session returns almost at once.
+/// session started by a foreground drag has finished dropping, then let its
+/// main thread end the session. A drag that started no session returns almost at once.
 fn await_drag_session_end(pid: i32) {
     // The HID release has already had its own 100 ms to drain.
     // Only a visible drag image needs the additional drop settle.
@@ -567,10 +566,12 @@ fn await_drag_session_end(pid: i32) {
         return;
     }
     let ms = std::time::Duration::from_millis;
-    poll_until(ms(2000), ms(50), || {
+    desktop().poll(std::time::Instant::now() + ms(2000), ms(25), || {
         drag_image_windows(pid).is_empty().then_some(())
     });
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    // AppKit takes the image away as the drop ends, on the thread that then
+    // ends the session.
+    crate::ax::bindings::main_thread_turn(pid, ms(150));
 }
 
 /// Structured record of a brief foreground step, for the agent and the log.

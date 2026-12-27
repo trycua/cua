@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_contract::SetWindowFrameInput;
+use cua_driver_core::desktop_state::desktop;
+use std::time::{Duration, Instant};
 pub(crate) mod parking;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -116,6 +118,68 @@ fn initial_mutations(
         &POSITION_ONLY
     } else {
         &FRAME_MUTATION_ORDER
+    }
+}
+
+/// Gap between two looks at a frame when no window event arrives, between two
+/// corrections, and how long a frame with two written components must match.
+const FRAME_TICK: Duration = Duration::from_millis(50);
+/// How long the app may take to apply the frame.
+const FRAME_SETTLE: Duration = Duration::from_secs(1);
+/// How many corrections a frame that does not settle gets.
+const FRAME_CORRECTIONS: u32 = 6;
+
+/// When to look at a written frame again, correct it, or stop.
+struct FrameSettle {
+    deadline: Instant,
+    next_correction: Instant,
+    corrections: u32,
+    /// Position and size were both written, so one can still roll the other
+    /// back after a match.
+    can_roll_back: bool,
+    matched_since: Option<Instant>,
+}
+
+struct FrameStep {
+    /// Write the component that differs again.
+    correct: bool,
+    /// Wait for a window event until then; `None` when the wait is over.
+    wait_until: Option<Instant>,
+}
+
+impl FrameSettle {
+    fn new(now: Instant, mutations: usize) -> Self {
+        Self {
+            deadline: now + FRAME_SETTLE,
+            next_correction: now + FRAME_TICK,
+            corrections: 0,
+            can_roll_back: mutations > 1,
+            matched_since: None,
+        }
+    }
+
+    /// What follows a read at `now` that did or did not match the request.
+    fn next(&mut self, now: Instant, matches: bool) -> FrameStep {
+        self.matched_since = matches.then(|| self.matched_since.unwrap_or(now));
+        let settled = self
+            .matched_since
+            .is_some_and(|since| !self.can_roll_back || now >= since + FRAME_TICK);
+        if settled || now >= self.deadline {
+            return FrameStep {
+                correct: false,
+                wait_until: None,
+            };
+        }
+        let correct = self.corrections < FRAME_CORRECTIONS && now >= self.next_correction;
+        if correct {
+            self.corrections += 1;
+            self.next_correction = now + FRAME_TICK;
+        }
+        let held = self.matched_since.unwrap_or(now) + FRAME_TICK;
+        FrameStep {
+            correct,
+            wait_until: Some(held.min(self.deadline)),
+        }
     }
 }
 
@@ -271,6 +335,7 @@ fn apply_frame(
                 None
             }
         };
+        let mut epoch = desktop().snapshot().epoch;
         let mut mutation_errors = Vec::new();
         let apply_mutations = |mutations: &[FrameMutation]| {
             let mut errors = Vec::new();
@@ -294,27 +359,29 @@ fn apply_frame(
         mutation_errors.extend(apply_mutations(mutations));
 
         let mut observed = None;
-        for attempt in 0..20 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-
+        let mut settle = FrameSettle::new(Instant::now(), mutations.len());
+        loop {
+            // Confirmation comes from WindowServer, not the AX values written
+            // above. This is also the coordinate source exposed by list_windows.
+            let frame = window_server_frame(window_id);
+            observed = frame.or(observed);
+            let matches = frame.is_some_and(|frame| frame.approximately_eq(requested, 2.0));
+            let next = settle.next(Instant::now(), matches);
             // Tahoe can settle either mutation while rolling the other one
             // back. Correct only the component that still differs so the two
             // writes converge instead of continually undoing each other.
-            if attempt < 6 {
+            if next.correct {
                 if let Some(rect) = element_screen_rect(target) {
                     let corrections = corrective_mutations(requested, Frame::from_ax(rect));
                     mutation_errors.extend(apply_mutations(corrections));
                 }
             }
-
-            // Confirmation comes from WindowServer, not the AX values written
-            // above. This is also the coordinate source exposed by list_windows.
-            if let Some(frame) = window_server_frame(window_id) {
-                observed = Some(frame);
-                if frame.approximately_eq(requested, 2.0) {
-                    break;
-                }
-            }
+            let Some(until) = next.wait_until else {
+                break;
+            };
+            // The window's own move and resize events wake the next read.
+            desktop().changed_after(epoch, until);
+            epoch = desktop().snapshot().epoch;
         }
         let confirmed = observed.is_some_and(|frame| frame.approximately_eq(requested, 2.0));
         let changed = observed.is_some_and(|frame| !frame.approximately_eq(before, 2.0));
@@ -387,6 +454,41 @@ pub(super) fn set_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_that_matches_ends_the_wait_and_two_written_components_must_hold() {
+        let start = Instant::now();
+        let mut one = FrameSettle::new(start, 1);
+        assert!(one.next(start, true).wait_until.is_none());
+
+        let mut two = FrameSettle::new(start, 2);
+        let ms = Duration::from_millis;
+        assert_eq!(two.next(start, true).wait_until, Some(start + FRAME_TICK));
+        // Rolled back inside the hold: the match starts over.
+        assert!(two.next(start + ms(20), false).wait_until.is_some());
+        assert!(two.next(start + ms(40), true).wait_until.is_some());
+        assert!(two.next(start + ms(60), true).wait_until.is_some());
+        assert!(two.next(start + ms(90), true).wait_until.is_none());
+    }
+
+    #[test]
+    fn a_frame_that_never_matches_gets_paced_corrections_until_the_deadline() {
+        let start = Instant::now();
+        let mut settle = FrameSettle::new(start, 2);
+        let mut corrected = Vec::new();
+        // Window events can wake the wait far more often than the tick.
+        for at in 0u64.. {
+            let step = settle.next(start + Duration::from_millis(at), false);
+            if step.correct {
+                corrected.push(at);
+            }
+            if step.wait_until.is_none() {
+                assert_eq!(u128::from(at), FRAME_SETTLE.as_millis());
+                break;
+            }
+        }
+        assert_eq!(corrected, [50, 100, 150, 200, 250, 300]);
+    }
 
     #[test]
     fn frame_validation_rejects_non_positive_or_non_finite_size() {

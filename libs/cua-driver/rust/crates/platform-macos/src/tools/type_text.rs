@@ -35,14 +35,14 @@ use crate::ax::bindings::{
     AXUIElementRef, Ax,
 };
 use crate::ax::exact_target::{addressed_or_focused, focused_element_in_window};
+use crate::events::{AxSignal, AxWait};
 use crate::input::keyboard::KeyForwarder;
 use crate::key_focus_guard::KEY_FOCUS;
 use cua_driver_core::background_input::BackgroundRefusal;
-use cua_driver_core::pacing::{poll_until, poll_until_held};
 use cua_driver_core::security_prompt::PromptInput;
 use cua_driver_core::typed_text::{
     appends_prefix, await_typed_delivery, ax_insert_progress, reported_delivery, retype_from,
-    TypedProgress, DELIVERY_DRAIN_POLL_INTERVAL, DELIVERY_DRAIN_TIMEOUT,
+    TypedProgress, DELIVERY_DRAIN_TIMEOUT,
 };
 
 use super::action_common::{input_refusal, run_guarded, run_input};
@@ -895,10 +895,19 @@ const SELECTED_RANGE: &str = "AXSelectedTextRange";
 /// process front for `stable` (see [`front_hold`]), bounded by
 /// [`FRONT_SETTLE_TIMEOUT`]. Returns whether it settled.
 fn await_front_settled(pid: i32, window_id: u32, stable: std::time::Duration) -> bool {
-    let poll = std::time::Duration::from_millis(20);
-    poll_until_held(FRONT_SETTLE_TIMEOUT, poll, stable, || {
-        crate::input::skylight::front_process_matches(pid, window_id) == Some(true)
-    })
+    // The app announces its activation before the previous one can take the
+    // front back, so a notice only wakes the read and never shortens the hold.
+    let signals = &[
+        AxSignal::Activated,
+        AxSignal::Deactivated,
+        AxSignal::KeyWindow,
+    ];
+    AxWait::arm(pid, signals)
+        .until_unbroken(FRONT_SETTLE_TIMEOUT, stable, || {
+            (crate::input::skylight::front_process_matches(pid, window_id) == Some(true))
+                .then_some(())
+        })
+        .is_some()
 }
 
 /// How long the front must hold after an activation. A window that was front
@@ -1053,6 +1062,7 @@ impl Insert<'_> {
     /// remembered first responder over it.
     fn focus(&self) -> anyhow::Result<()> {
         crate::input::ax_actions::with_confirmed_key_focus(
+            self.pid,
             self.element,
             |ptr| {
                 let _ = crate::input::ax_actions::focus_element(ptr);
@@ -1130,6 +1140,7 @@ fn type_text_blocking(insert: &Insert, route: KeyboardRoute) -> anyhow::Result<T
             let view = unsafe { kitty_text_view(insert) };
             let typed = view.and_then(|view| {
                 kitty_delivery(
+                    &AxWait::arm(pid, &[AxSignal::Value]),
                     || unsafe { copy_string_attr(*view, "AXValue") },
                     || unsafe { set_string_attr(*view, "AXValue", insert.text) },
                     insert.text,
@@ -1195,6 +1206,15 @@ fn type_text_under_lock(insert: &Insert, window_id: u32) -> anyhow::Result<TypeT
     Ok(TypeTextDelivery::Typed(insert.keys_outcome((false, None))))
 }
 
+/// Whether the app's own notices and reads show when its typing target is ready
+/// for keys. A page's focus lives in a renderer process that takes the
+/// activation later than the app reports it, and says nothing when it did.
+fn reports_focus_in_process(pid: i32, element: Option<usize>, window_id: Option<u32>) -> bool {
+    !is_browser_pid(pid)
+        && !is_chromium_embedder(pid)
+        && classify_target_web_area(pid, element, window_id) == WebAreaClassification::NonWebContent
+}
+
 /// Fronts the window, types and restores the user's app.
 fn type_in_foreground(insert: &Insert, prompt: PromptInput) -> anyhow::Result<TypeTextDelivery> {
     let &Insert {
@@ -1219,17 +1239,43 @@ fn type_in_foreground(insert: &Insert, prompt: PromptInput) -> anyhow::Result<Ty
         return Ok(refused);
     }
     let before = insert.read_value();
-    let settle = std::time::Duration::from_millis(foreground_settle_ms(pid, apps::frontmost_pid()));
+    let front = apps::frontmost_pid();
+    let settle = std::time::Duration::from_millis(foreground_settle_ms(pid, front));
+    // Armed before the window comes to the front. An app that is there already
+    // announces only the focus.
+    let fronting = AxWait::arm(
+        pid,
+        if front == Some(pid) {
+            &[AxSignal::FocusedElement]
+        } else {
+            &[AxSignal::Activated]
+        },
+    );
     // Runs once the window is in front. The caller's early AXEnabled read
     // skips an app in the background, so read it again here. The surface is not
     // ready for input for a few tens of ms even then, and the first character is
     // lost without the settle, during which AppKit can move the focus again.
     let prepare = || {
         if let Some(ptr) = element {
-            crate::input::ax_actions::ensure_ax_action_enabled_after_activation(ptr, "type_text")?;
+            crate::input::ax_actions::ensure_ax_action_enabled_after_activation(
+                pid,
+                ptr,
+                "type_text",
+            )?;
         }
         insert.focus()?;
-        std::thread::sleep(settle);
+        if reports_focus_in_process(pid, element, window_id) {
+            // The app announced its activation, and its main thread answers
+            // these reads, so AppKit is done moving the focus.
+            fronting.until_held(settle, settle, || {
+                super::popup::app_counts_itself_active(pid)
+                    && element.is_none_or(|ptr| {
+                        crate::input::ax_actions::element_has_keyboard_focus(pid, ptr)
+                    })
+            });
+        } else {
+            std::thread::sleep(settle);
+        }
         insert.focus()
     };
     let type_keys = |window| type_keys_verified(insert, before.as_deref(), window);
@@ -1567,8 +1613,9 @@ fn ax_insert(
 /// commits to the pty as typed text with no key window. `None` when AX refused
 /// the write outright, so the text may go out as keys. An error that could
 /// follow an applied write (a messaging timeout) reports the text as unverified,
-/// since keys would type it twice.
+/// since keys would type it twice. `wait` is armed for kitty's value.
 fn kitty_delivery(
+    wait: &AxWait,
     value: impl Fn() -> Option<String>,
     write: impl FnOnce() -> crate::ax::bindings::AXError,
     text: &str,
@@ -1584,10 +1631,11 @@ fn kitty_delivery(
     let confirmable =
         err == kAXErrorSuccess && before.as_deref().is_some_and(|before| !before.is_empty());
     let landed = confirmable
-        && poll_until(AX_VALUE_ECHO_TIMEOUT, DELIVERY_DRAIN_POLL_INTERVAL, || {
-            ax_value_insert_landed(before.as_deref(), value().as_deref(), text).then_some(())
-        })
-        .is_some();
+        && wait
+            .until(AX_VALUE_ECHO_TIMEOUT, |_| {
+                ax_value_insert_landed(before.as_deref(), value().as_deref(), text).then_some(())
+            })
+            .is_some();
     Some(TypeTextOutcome {
         detail: " via AXValue (kitty commits it to the terminal as typed text)".to_string(),
         path: PATH_AX,
@@ -1864,7 +1912,7 @@ mod tests {
             written.set(true);
             err
         };
-        let outcome = super::kitty_delivery(value, write, "git status");
+        let outcome = super::kitty_delivery(&AxWait::arm(0, &[]), value, write, "git status");
         (outcome, reads.get())
     }
 

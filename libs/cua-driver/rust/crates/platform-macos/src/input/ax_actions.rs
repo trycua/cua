@@ -4,6 +4,7 @@
 //! AX action dispatch — the preferred click/interaction path for indexed elements.
 
 use crate::ax::bindings::*;
+use crate::events::{AxSignal, AxWait};
 
 const MAX_SELECTION_ANCESTORS: usize = 8;
 
@@ -240,15 +241,15 @@ pub fn ensure_ax_action_enabled(element_ptr: usize, action: &str) -> anyhow::Res
 /// How long a read made right after a foreground activation waits for a
 /// control that reports disabled to become enabled.
 const ACTIVATION_ENABLE_SETTLE: std::time::Duration = std::time::Duration::from_millis(750);
-const ACTIVATION_ENABLE_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Like [`ensure_ax_action_enabled`], for a read made right after a foreground
-/// activation. The window reports focus before the app has handled its
+/// activation of `pid`. The window reports focus before the app has handled its
 /// activation, so a control that is enabled only while the app is active can
-/// still read `AXEnabled=false` for a moment. Re-read until it reports enabled
-/// or the settle window ends, then refuse. A control that stays disabled costs
+/// still read `AXEnabled=false` for a moment. Re-read on the app's activation
+/// and focus notices, and now and then without one, until it reports enabled or the settle window ends, then refuse. A control that stays disabled costs
 /// one settle window before the refusal.
 pub fn ensure_ax_action_enabled_after_activation(
+    pid: i32,
     element_ptr: usize,
     action: &str,
 ) -> anyhow::Result<()> {
@@ -256,7 +257,15 @@ pub fn ensure_ax_action_enabled_after_activation(
     let mut role_checked = false;
     let mut is_link = false;
     let mut in_web_content: Option<bool> = None;
-    cua_driver_core::pacing::poll_until(ACTIVATION_ENABLE_SETTLE, ACTIVATION_ENABLE_POLL, || {
+    let wait = AxWait::arm(
+        pid,
+        &[
+            AxSignal::Activated,
+            AxSignal::KeyWindow,
+            AxSignal::FocusedElement,
+        ],
+    );
+    wait.until(ACTIVATION_ENABLE_SETTLE, |_| {
         if unsafe { copy_bool_attr(element, "AXEnabled") } != Some(false) {
             return Some(());
         }
@@ -353,18 +362,21 @@ pub struct KeyFocusUnconfirmed;
 /// A target whose focus is not confirmed within 200ms fails with
 /// [`KeyFocusUnconfirmed`] and nothing is dispatched; `None` dispatches as is.
 pub fn with_confirmed_key_focus<T>(
+    pid: i32,
     target: Option<usize>,
     mut focus: impl FnMut(usize) -> anyhow::Result<()>,
     mut is_focused: impl FnMut(usize) -> bool,
     dispatch: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(target) = target {
-        let ms = std::time::Duration::from_millis;
-        cua_driver_core::pacing::poll_until(ms(200), ms(10), || match focus(target) {
-            Ok(()) => is_focused(target).then_some(Ok(())),
-            Err(error) => Some(Err(error)),
-        })
-        .unwrap_or_else(|| Err(KeyFocusUnconfirmed.into()))?;
+        AxWait::arm(pid, &[AxSignal::FocusedElement])
+            .until(std::time::Duration::from_millis(200), |_| {
+                match focus(target) {
+                    Ok(()) => is_focused(target).then_some(Ok(())),
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .unwrap_or_else(|| Err(KeyFocusUnconfirmed.into()))?;
     }
     dispatch()
 }

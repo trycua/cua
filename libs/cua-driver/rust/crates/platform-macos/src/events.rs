@@ -39,6 +39,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod signals;
+#[cfg(test)]
+pub(crate) use signals::AxSignals;
+pub(crate) use signals::{note_displays, AxSignal, AxWait};
+
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
 const AX_SUBSCRIBE_TIMEOUT_SECONDS: f32 = 0.25;
 const AX_TEARDOWN_TIMEOUT_SECONDS: f32 = 0.25;
@@ -63,6 +68,10 @@ const NOTIFICATIONS: &[&str] = &[
     "AXUIElementDestroyed",
     "AXMenuOpened",
     "AXMenuClosed",
+    "AXValueChanged",
+    "AXSelectedChildrenChanged",
+    "AXSelectedRowsChanged",
+    "AXTitleChanged",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,35 +573,38 @@ unsafe extern "C" fn changed(
 
 /// Apply synchronous, non-IPC invalidations on `CFRunLoopGetMain()` so focus
 /// changes and primed-window invalidations do not wait behind queued blocking
-/// events on `cua-ax-dispatch`. Returns `true` when the notification is fully
-/// handled here and should not be enqueued (`AXFocusedUIElementChanged`).
+/// events on `cua-ax-dispatch`, and wake the [`AxWait`]s armed for it. Returns
+/// `true` when the notification is fully handled here and should not be
+/// enqueued: focused-element, value, selection and title changes.
 fn note_ax_notification_in_callback(pid: u32, name: &str) -> bool {
-    let own = pid == std::process::id();
-    if name == "AXFocusedUIElementChanged" {
-        if !own {
-            invalidate_focused_ui_element_epoch();
-        }
-        return true;
+    // Changes inside a window: no structure moves, so nothing is dispatched.
+    let content = matches!(
+        name,
+        "AXValueChanged" | "AXSelectedChildrenChanged" | "AXSelectedRowsChanged" | "AXTitleChanged"
+    );
+    let handled = content || name == "AXFocusedUIElementChanged";
+    if pid == std::process::id() {
+        return handled;
     }
-    if !own {
-        if !matches!(name, "AXMoved" | "AXResized") {
-            invalidate_focused_ui_element_epoch();
-        }
-        if matches!(
-            name,
-            "AXApplicationDeactivated"
-                | "AXFocusedWindowChanged"
-                | "AXMainWindowChanged"
-                | "AXWindowMiniaturized"
-                | "AXWindowDeminiaturized"
-                | "AXSheetCreated"
-                | "AXMenuOpened"
-                | "AXMenuClosed"
-        ) {
-            crate::input::skylight::invalidate_primed_key_windows();
-        }
+    if !content && !matches!(name, "AXMoved" | "AXResized") {
+        invalidate_focused_ui_element_epoch();
     }
-    false
+    if matches!(
+        name,
+        "AXApplicationDeactivated"
+            | "AXFocusedWindowChanged"
+            | "AXMainWindowChanged"
+            | "AXWindowMiniaturized"
+            | "AXWindowDeminiaturized"
+            | "AXSheetCreated"
+            | "AXMenuOpened"
+            | "AXMenuClosed"
+    ) {
+        crate::input::skylight::invalidate_primed_key_windows();
+    }
+    // Last, so a woken waiter never reads a cache this notice retires.
+    signals::note(pid, name);
+    handled
 }
 
 /// Ignore AX events for `cua-driver`'s own process or registered cursor-overlay
@@ -1952,6 +1964,64 @@ mod tests {
                 before + 1,
                 "{note} must invalidate PrimedKeyWindows immediately in callback"
             );
+        }
+
+        // Content notices are handled here: no cache, no dispatch, and no
+        // desktop change, but the wait armed for them ends.
+        for (note, signals) in [
+            ("AXValueChanged", &[AxSignal::Value]),
+            ("AXSelectedChildrenChanged", &[AxSignal::Selection]),
+            ("AXSelectedRowsChanged", &[AxSignal::Selection]),
+        ] {
+            let caches = || {
+                (
+                    crate::input::skylight::thread_primed_invalidations_for_test(),
+                    crate::windows::thread_ipc_counters_for_test(),
+                )
+            };
+            let before = caches();
+            let wait = AxWait::arm(foreign_pid as i32, signals);
+            assert!(
+                note_ax_notification_in_callback(foreign_pid, note),
+                "{note}"
+            );
+            assert!(wait.arrived(Duration::ZERO), "{note} wakes its waiter");
+            assert_eq!(caches(), before, "{note}");
+            // Tests on other threads move this process-wide epoch too, so one
+            // undisturbed try is the proof; a bump of its own fails them all.
+            let epoch = || FOCUSED_UI_ELEMENT_EPOCH.load(Ordering::SeqCst);
+            assert!(
+                (0..50).any(|_| {
+                    let before = epoch();
+                    note_ax_notification_in_callback(foreign_pid, note);
+                    epoch() == before
+                }),
+                "{note} must not retire the focused element"
+            );
+            assert!(note_ax_notification_in_callback(std::process::id(), note));
+        }
+
+        // Focus and activation notices wake theirs, after the caches are gone.
+        for (note, signal, handled) in [
+            (
+                "AXFocusedUIElementChanged",
+                &[AxSignal::FocusedElement],
+                true,
+            ),
+            ("AXApplicationActivated", &[AxSignal::Activated], false),
+            ("AXApplicationDeactivated", &[AxSignal::Deactivated], false),
+            ("AXMainWindowChanged", &[AxSignal::KeyWindow], false),
+        ] {
+            let wait = AxWait::arm(foreign_pid as i32, signal);
+            assert_eq!(note_ax_notification_in_callback(foreign_pid, note), handled);
+            assert!(wait.arrived(Duration::ZERO), "{note} wakes its waiter");
+            // The driver's own windows never answer for another app.
+            let own = AxWait::arm(std::process::id() as i32, signal);
+            assert_eq!(
+                note_ax_notification_in_callback(std::process::id(), note),
+                handled
+            );
+            assert!(!own.arrived(Duration::ZERO), "{note}");
         }
 
         // Geometry notifications do not invalidate PrimedKeyWindows or focused element epoch.

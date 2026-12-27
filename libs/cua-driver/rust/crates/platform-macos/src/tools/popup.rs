@@ -13,20 +13,20 @@
 use std::time::{Duration, Instant};
 
 use cua_driver_core::desktop_state::desktop;
-use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
 use crate::ax::bindings::{
     copy_bool_attr, copy_children, copy_children_checked, copy_string_attr, kAXErrorSuccess,
     perform_action, AXUIElementRef, Ax,
 };
+use crate::events::{AxSignal, AxWait};
 use crate::key_focus_guard::menu_would_raise;
 use crate::windows::{menu_window_ids, new_menu_windows};
 
 /// How long to wait for a popup's menu to publish its items after AXPress.
 const POPUP_OPEN_TIMEOUT: Duration = Duration::from_millis(2500);
-/// Consecutive unchanged polls that mean the menu has finished filling in.
-const POPUP_STABLE_POLLS: u32 = 3;
+/// How long the menu's list must stay the same to count as filled in.
+const POPUP_STABLE: Duration = Duration::from_millis(150);
 /// How long a dismissed menu may take to close before Escape is sent.
 const POPUP_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 /// How long to wait for a popup's menu to finish closing after an option
@@ -35,6 +35,7 @@ const POPUP_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
 /// finish, and only dispatches `NSPopUpButton`'s target-action once the menu
 /// closes.
 const POPUP_SELECT_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Longest gap between two looks at a menu when no menu event arrives.
 const POPUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// AX messaging timeout while opening the menu. The target app enters its
 /// menu-tracking loop inside the AXPress, so the call would otherwise block
@@ -141,16 +142,18 @@ pub(super) fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
 /// Close a menu this call opened, without choosing anything. `AXCancel` is
 /// enough for AppKit; Chromium's menu ignores it, so fall back to Escape sent
 /// to the app (the open menu is what receives it).
-fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
+/// Menu windows in `before` were on screen before this call opened its menu.
+fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32, before: &[u32]) {
     for menu in popup_menus(popup) {
         let _ = unsafe { perform_action(*menu, "AXCancel") };
     }
-    let closed = poll_until(POPUP_CLOSE_TIMEOUT, POPUP_POLL_INTERVAL, || {
+    let deadline = Instant::now() + POPUP_CLOSE_TIMEOUT;
+    let closed = desktop().poll(deadline, POPUP_POLL_INTERVAL, || {
         (!popup_menu_is_open(popup)).then_some(())
     });
     if closed.is_none() {
         let _ = crate::input::keyboard::press_key(pid, "escape", &[]);
-        std::thread::sleep(POPUP_CLOSE_TIMEOUT);
+        popup_menu_closed(popup, pid, before, Instant::now() + POPUP_CLOSE_TIMEOUT);
     }
 }
 
@@ -346,7 +349,6 @@ fn already_selected(wanted: &str, element_index: usize, title: &str) -> String {
 /// AppKit applies a type-select once typing pauses for its type-select
 /// interval (about one second); wait this long after the last key.
 const TYPE_SELECT_COMMIT: Duration = Duration::from_millis(1800);
-const TYPE_SELECT_POLL: Duration = Duration::from_millis(50);
 
 /// The keys that type-select `title` in a closed popup: its characters up to
 /// the first whitespace or control character. A space (like Return or an
@@ -394,14 +396,15 @@ impl TypeSelectMiss {
 }
 
 /// Type `keys` with `press` and wait, reading the popup with `shown`, until it
-/// shows `wanted` or `commit` has passed since the last key.
+/// shows `wanted` or `commit` has passed since the last key. `wait` was armed
+/// for the popup's value before the keys.
 fn run_type_select(
     wanted: &str,
     keys: &[char],
     mut press: impl FnMut(char) -> anyhow::Result<()>,
     mut shown: impl FnMut() -> String,
+    wait: &AxWait,
     commit: Duration,
-    poll: Duration,
 ) -> Result<String, TypeSelectMiss> {
     if keys.is_empty() {
         return Err(TypeSelectMiss::NoKeys);
@@ -412,7 +415,7 @@ fn run_type_select(
         }
     }
     let mut last = String::new();
-    poll_until(commit, poll, || {
+    wait.until(commit, |_| {
         last = shown();
         shows_item(&last, wanted).then(|| last.clone())
     })
@@ -423,26 +426,27 @@ fn run_type_select(
 /// reports itself active, or the deactivation record before it reports itself
 /// inactive again.
 const ACTIVATION_SETTLE: Duration = Duration::from_millis(500);
-const ACTIVATION_POLL: Duration = Duration::from_millis(25);
 /// Have AppKit count the app as active before anything is typed. An app that
 /// already does needs nothing (`Ok(None)`). Otherwise `activate` posts the
 /// in-app activation and returns its guard, which undoes the activation when
 /// it is dropped: after the typing, or here when the app does not report itself
 /// active within `settle` or shows another window. AppKit hides some panels
 /// while an app is inactive, and showing one would change the user's screen.
+/// `wait` was armed for the app's activation.
 fn ensure_counts_itself_active<G>(
     mut is_active: impl FnMut() -> bool,
     activate: impl FnOnce() -> Option<G>,
     mut on_screen: impl FnMut() -> Vec<u32>,
+    wait: &AxWait,
     settle: Duration,
-    poll: Duration,
 ) -> Result<Option<G>, TypeSelectMiss> {
     if is_active() {
         return Ok(None);
     }
     let before = on_screen();
     let guard = activate().ok_or(TypeSelectMiss::AppNotActive)?;
-    poll_until(settle, poll, || is_active().then_some(())).ok_or(TypeSelectMiss::AppNotActive)?;
+    wait.until(settle, |_| is_active().then_some(()))
+        .ok_or(TypeSelectMiss::AppNotActive)?;
     if on_screen().iter().any(|id| !before.contains(id)) {
         return Err(TypeSelectMiss::ActivationShowedWindows);
     }
@@ -456,7 +460,7 @@ fn ensure_counts_itself_active<G>(
 /// sheet answered in the background) was handed back to the user's app by
 /// re-fronting that app can still count itself active while the user's app
 /// is frontmost and keeps the keyboard.
-fn app_counts_itself_active(pid: i32) -> bool {
+pub(super) fn app_counts_itself_active(pid: i32) -> bool {
     Ax::app(pid).is_some_and(|app| unsafe { copy_bool_attr(*app, "AXFrontmost") } == Some(true))
 }
 
@@ -521,8 +525,8 @@ fn select_appkit_popup_by_type_select(
         || app_counts_itself_active(pid),
         || crate::input::skylight::InAppActivation::enter(pid, window_id),
         on_screen,
+        &AxWait::arm(pid, &[AxSignal::Activated]),
         ACTIVATION_SETTLE,
-        ACTIVATION_POLL,
     )?;
     let popup_address = popup as usize;
     let previous_focus = crate::ax::exact_target::focused_element_in_window(pid, window_id);
@@ -542,8 +546,8 @@ fn select_appkit_popup_by_type_select(
     if activation.is_none() && !scope.as_ref().is_some_and(|scope| scope.posted_records()) {
         crate::input::skylight::post_window_key_records(pid, None, window_id);
     }
-    let ms = Duration::from_millis;
-    let focused = poll_until(ms(200), ms(10), || {
+    let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
+    let focused = wait.until(Duration::from_millis(200), |_| {
         let _ = crate::input::ax_actions::focus_element(popup_address);
         crate::input::ax_actions::element_has_keyboard_focus(pid, popup_address).then_some(())
     });
@@ -556,8 +560,8 @@ fn select_appkit_popup_by_type_select(
         &keys,
         |key| press_type_select_key(pid, key),
         || popup_shown_value(popup),
+        &AxWait::arm(pid, &[AxSignal::Value]),
         TYPE_SELECT_COMMIT,
-        TYPE_SELECT_POLL,
     );
     drop(scope);
     drop(activation);
@@ -573,6 +577,8 @@ fn select_appkit_popup_by_type_select(
     })
 }
 
+/// How long the page may take to move its focus to the control.
+const TYPEAHEAD_FOCUS: Duration = Duration::from_millis(50);
 /// How long the page may take to apply a type-ahead selection.
 const TYPEAHEAD_SETTLE: Duration = Duration::from_millis(800);
 
@@ -608,16 +614,17 @@ fn select_chromium_popup_by_typeahead(
         return Some(already_selected(wanted, element_index, element_title));
     }
     // Focus moves inside the page only: no activation, no window order change.
+    let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
     unsafe { crate::ax::bindings::set_bool_attr_true(popup, "AXFocused") };
-    std::thread::sleep(POPUP_POLL_INTERVAL);
-    if unsafe { copy_bool_attr(popup, "AXFocused") } != Some(true) {
-        return None;
-    }
+    wait.until(TYPEAHEAD_FOCUS, |_| {
+        (unsafe { copy_bool_attr(popup, "AXFocused") } == Some(true)).then_some(())
+    })?;
     // Keys go to the window's focused element, so the window must be the
     // app's key window (in-app records only; the app is not activated).
     let _scope = super::key_scope(pid, Some(window_id)).ok()?;
+    let wait = AxWait::arm(pid, &[AxSignal::Value]);
     crate::input::keyboard::type_text(pid, wanted).ok()?;
-    let current = poll_until(TYPEAHEAD_SETTLE, POPUP_POLL_INTERVAL, || {
+    let current = wait.until(TYPEAHEAD_SETTLE, |_| {
         Some(selected()).filter(|current| shows_item(current, wanted))
     });
     if current.is_none() {
@@ -714,7 +721,7 @@ pub(super) fn select_popup_option(
     let opened_menu = opening.is_some();
     let dismiss = || {
         if opened_menu {
-            dismiss_popup_menu(element, pid);
+            dismiss_popup_menu(element, pid, &menus_before);
         }
     };
     if !listed {
@@ -774,18 +781,20 @@ fn await_popup_options(
         option_pairs(options)
     };
     let mut last = Vec::new();
-    let mut stable_polls = 0;
-    poll_until(POPUP_OPEN_TIMEOUT, POPUP_POLL_INTERVAL, || {
+    let mut unchanged_since = Instant::now();
+    let deadline = unchanged_since + POPUP_OPEN_TIMEOUT;
+    desktop().poll(deadline, POPUP_POLL_INTERVAL, || {
         *options = popup_options(popup);
         let seen = option_pairs(options);
         if matching_option(&seen, value).is_some() {
             return Some(());
         }
-        if !seen.is_empty() && seen != closed {
-            stable_polls = if seen == last { stable_polls + 1 } else { 0 };
+        let filled = !seen.is_empty() && seen != closed;
+        if seen != last {
+            unchanged_since = Instant::now();
+            last = seen;
         }
-        last = seen;
-        (stable_polls >= POPUP_STABLE_POLLS).then_some(())
+        (filled && unchanged_since.elapsed() >= POPUP_STABLE).then_some(())
     });
 }
 
@@ -838,6 +847,11 @@ mod tests {
         }
     }
 
+    /// A wait for an app that never sends a notice.
+    fn silent() -> crate::events::AxWait<'static> {
+        crate::events::AxWait::arm(0, &[])
+    }
+
     fn choose(popup: &FakePopup, wanted: &str) -> Result<String, TypeSelectMiss> {
         // FakePopup applies all posted keys on its first read.
         run_type_select(
@@ -845,7 +859,7 @@ mod tests {
             &type_select_keys(wanted),
             |key| popup.press(key),
             || popup.read(),
-            Duration::ZERO,
+            &silent(),
             Duration::ZERO,
         )
     }
@@ -931,7 +945,7 @@ mod tests {
             &type_select_keys("High"),
             |_| anyhow::bail!("post failed"),
             || popup.read(),
-            Duration::ZERO,
+            &silent(),
             Duration::ZERO,
         );
         assert_eq!(
@@ -1009,8 +1023,8 @@ mod tests {
                     let panel = self.panel && self.state.active.get();
                     std::iter::once(1).chain(panel.then_some(7)).collect()
                 },
+                &silent(),
                 settle,
-                Duration::ZERO,
             )
         }
     }

@@ -144,10 +144,9 @@ impl Inner {
         let gate = self.gate.lock().await;
         // A write that reached the store and could not be logged (the disk
         // was full) is logged before the next one replaces its intent.
-        self.recover_intent_gated().await?;
         // A machine that lost the volume and took it back may still hold a
         // tail another owner did not see. New records must not cover it.
-        self.reconcile_locked().await?;
+        self.settle_past().await?;
         let st = self.st.lock().await;
         Ok(self.orders_writes(&st).then(|| Turn {
             _gate: gate,
@@ -156,10 +155,11 @@ impl Inner {
     }
 
     /// A crash between the store write and the log append leaves a head
-    /// the log does not know. Make it known.
+    /// the log does not know. Make it known. A crash after that may leave a
+    /// divergent tail with no intent: it is handed over too.
     pub(super) async fn recover_intent(&self) -> Result<()> {
         let _g = self.gate.lock().await;
-        self.recover_intent_gated().await
+        self.settle_past().await
     }
 
     /// [`Inner::recover_intent`] with the gate held. Whatever moves the log's
@@ -1617,11 +1617,16 @@ mod tests {
     }
 
     async fn takes_over(node: &ReplicaNode, who: &str) {
+        let base = node.inner.st.lock().await.log.tail();
+        takes_over_at(node, who, base).await;
+    }
+
+    async fn takes_over_at(node: &ReplicaNode, who: &str, base: Pos) {
         let mut st = node.inner.st.lock().await;
         let rec = EraRec {
             epoch: st.eras.epoch() + 1,
             owner: who.into(),
-            base: st.log.tail(),
+            base,
             at_ms: 0,
         };
         assert!(st.eras.adopt(rec));
@@ -2033,5 +2038,222 @@ mod tests {
         assert_eq!(m, Msg::Ack { applied: at });
         assert_handed_over(&node, &before, &during).await;
         assert_eq!(node.inner.st.lock().await.log.tail(), at);
+    }
+
+    /// `a` was logged by the studio after the laptop had taken over, and the
+    /// crash came before it was handed over: no intent is left.
+    async fn logged_and_lost(node: &ReplicaNode) -> (ObjectMeta, ObjectMeta) {
+        let before = put(node, "a", b"before").await;
+        let base = node.inner.st.lock().await.log.tail();
+        let during = put(node, "a", b"during").await;
+        takes_over_at(node, "laptop", base).await;
+        assert!(!node.inner.intent_path().exists());
+        (before, during)
+    }
+
+    fn append_of(rec: Record) -> Vec<RecordW> {
+        vec![RecordW {
+            pos: rec.pos,
+            op: rec.op,
+            at_ms: rec.at_ms,
+            body: Some((0, 0)),
+        }]
+    }
+
+    async fn tail(node: &ReplicaNode) -> Pos {
+        node.inner.st.lock().await.log.tail()
+    }
+
+    /// The record leaves the log only once its change is in the outbox.
+    #[tokio::test]
+    async fn a_divergent_record_stays_in_the_log_until_it_is_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let (before, during) = landed_and_lost(&node).await;
+        let outbox = node.inner.dir.join("outbox");
+        std::fs::remove_dir(&outbox).unwrap();
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let last = Pos { epoch: 1, seq: 2 };
+        // The first try logs the write and clears its intent. The next ones
+        // find the record alone.
+        for _ in 0..2 {
+            node.inner.recover_intent().await.unwrap_err();
+            assert!(!node.inner.intent_path().exists());
+            let recs = append_of(from_laptop("b"));
+            let m = node.inner.handle_append(&link, 2, recs, vec![]).await;
+            assert!(matches!(m, Msg::Error { .. }), "{m:?}");
+            let m = node.inner.handle_snapshot(&link, last).await;
+            assert!(matches!(m, Msg::Error { .. }), "{m:?}");
+            let head = node.inner.store.head("a").await.unwrap();
+            assert_eq!(head.as_ref(), Some(&during));
+            let st = node.inner.st.lock().await;
+            assert_eq!(st.log.tail(), last);
+            assert!(st.log.has(last));
+            assert!(st.outbox.is_empty());
+        }
+
+        std::fs::create_dir(&outbox).unwrap();
+        for _ in 0..2 {
+            node.inner.recover_intent().await.unwrap();
+            assert_handed_over(&node, &before, &during).await;
+            assert_eq!(tail(&node).await, Pos { epoch: 1, seq: 1 });
+        }
+    }
+
+    /// The disk refuses the shorter log after the change was queued and its
+    /// head moved back: the next try finishes, and queues nothing twice.
+    #[tokio::test]
+    async fn a_failed_cut_is_finished_later() {
+        for reopened in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            let (before, during) = logged_and_lost(&node).await;
+            let in_the_way = node.inner.dir.join("oplog.tmp");
+            std::fs::create_dir(&in_the_way).unwrap();
+            node.inner.recover_intent().await.unwrap_err();
+            assert_handed_over(&node, &before, &during).await;
+            assert_eq!(tail(&node).await, Pos { epoch: 1, seq: 2 });
+
+            std::fs::remove_dir(&in_the_way).unwrap();
+            let node = if reopened {
+                drop(node);
+                open(dir.path()).await
+            } else {
+                node.inner.recover_intent().await.unwrap();
+                node
+            };
+            assert_handed_over(&node, &before, &during).await;
+            assert_eq!(tail(&node).await, Pos { epoch: 1, seq: 1 });
+        }
+    }
+
+    /// Several changes to one key go to the owner oldest first, and the head
+    /// goes back past all of them, also from half way.
+    #[tokio::test]
+    async fn a_chain_of_divergent_records_is_handed_over_in_order() {
+        for half_way in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            let (before, first) = logged_and_lost(&node).await;
+            let store = &node.inner.store;
+            let second = store.put("a", b"second".to_vec(), Condition::None).await;
+            let second = second.unwrap();
+            let rec = Record {
+                pos: Pos { epoch: 1, seq: 3 },
+                op: Op::Put {
+                    meta: second.clone(),
+                    prev: Some(first.clone()),
+                },
+                at_ms: crate::now_ms(),
+            };
+            node.inner.st.lock().await.log.append(rec.clone()).unwrap();
+            if half_way {
+                node.inner.rewind(&rec.op).await.unwrap();
+            }
+            node.inner.recover_intent().await.unwrap();
+            assert_eq!(store.head("a").await.unwrap(), Some(before.clone()));
+            let st = node.inner.st.lock().await;
+            let waiting: Vec<_> = st
+                .outbox
+                .items()
+                .iter()
+                .map(|p| (p.meta.clone().unwrap(), p.base.clone().unwrap()))
+                .collect();
+            let first_version = first.version.clone();
+            assert_eq!(waiting, [(first, before.version), (second, first_version)]);
+            assert_eq!(st.log.tail(), Pos { epoch: 1, seq: 1 });
+        }
+    }
+
+    /// A machine that joined by a snapshot past the new era's base has no
+    /// records to hand over.
+    #[tokio::test]
+    async fn a_divergent_snapshot_without_records_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let at = Pos { epoch: 1, seq: 5 };
+        node.inner.st.lock().await.log.reset_to(at).unwrap();
+        takes_over_at(&node, "laptop", Pos { epoch: 1, seq: 3 }).await;
+        tokio::time::timeout(Duration::from_secs(10), node.inner.recover_intent())
+            .await
+            .expect("it ends")
+            .unwrap();
+        assert_eq!(tail(&node).await, at);
+        assert!(node.inner.st.lock().await.outbox.is_empty());
+    }
+
+    /// The new owner's first record arrives before anything else looked at
+    /// the divergent tail.
+    #[tokio::test]
+    async fn an_append_hands_over_a_divergent_tail_first() {
+        for key in ["a", "b"] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            let (before, during) = logged_and_lost(&node).await;
+            let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+            let rec = from_laptop(key);
+            let newer = match &rec.op {
+                Op::Put { meta, .. } => meta.clone(),
+                op => panic!("{op:?}"),
+            };
+            let recs = append_of(rec.clone());
+            let m = node.inner.handle_append(&link, 2, recs, vec![]).await;
+            assert_eq!(m, Msg::Ack { applied: rec.pos });
+            let a = if key == "a" { &newer } else { &before };
+            let head = node.inner.store.head("a").await.unwrap();
+            assert_eq!(head.as_ref(), Some(a));
+            let head = node.inner.store.head(key).await.unwrap();
+            assert_eq!(head, Some(newer));
+            let st = node.inner.st.lock().await;
+            assert!(!st.log.has(Pos { epoch: 1, seq: 2 }));
+            assert_eq!(st.log.tail(), rec.pos);
+            let [p] = st.outbox.items() else {
+                panic!("one change waits: {:?}", st.outbox.items());
+            };
+            assert_eq!(p.meta, Some(during));
+            assert_eq!(p.base, Some(before.version));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_hands_over_a_divergent_tail_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let (before, during) = logged_and_lost(&node).await;
+        let (link, _laptop) = laptop_link(Chan::Data, vec![before.clone()]);
+        let data = PeerLinks {
+            ctl: None,
+            data: Some(link.clone()),
+        };
+        {
+            let mut links = node.inner.links.lock().unwrap();
+            links.insert("laptop".into(), data);
+        }
+        let at = Pos { epoch: 2, seq: 1 };
+        let m = node.inner.handle_snapshot(&link, at).await;
+        assert_eq!(m, Msg::Ack { applied: at });
+        assert_handed_over(&node, &before, &during).await;
+        assert_eq!(tail(&node).await, at);
+    }
+
+    /// Opening hands the tail over without an intent, and does not take the
+    /// heads that went back for changes made while replication was off.
+    #[tokio::test]
+    async fn opening_hands_over_a_divergent_tail() {
+        for stopped_cleanly in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            let (before, during) = logged_and_lost(&node).await;
+            if stopped_cleanly {
+                node.inner.save_snapshot().await;
+            }
+            drop(node);
+            // The second time, the saved heads are older than the cut.
+            for _ in 0..2 {
+                let node = open(dir.path()).await;
+                assert_handed_over(&node, &before, &during).await;
+                assert_eq!(tail(&node).await, Pos { epoch: 1, seq: 1 });
+            }
+        }
     }
 }

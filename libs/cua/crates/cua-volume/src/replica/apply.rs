@@ -116,7 +116,7 @@ impl Inner {
                 };
             }
         }
-        if let Err(e) = self.recover_intent_gated().await {
+        if let Err(e) = self.settle_past().await {
             return Msg::Error {
                 kind: e.tag().into(),
                 message: e.to_string(),
@@ -262,7 +262,7 @@ impl Inner {
 
     pub(super) async fn handle_snapshot(self: &Arc<Self>, link: &Arc<Link>, at: Pos) -> Msg {
         let _g = self.gate.lock().await;
-        let r = match self.recover_intent_gated().await {
+        let r = match self.settle_past().await {
             Ok(()) => self.pull_snapshot(link, at).await,
             Err(e) => Err(e),
         };
@@ -340,13 +340,18 @@ impl Inner {
     /// keep every version, and queue the changes for the new owner.
     pub(super) async fn reconcile_eras(self: &Arc<Self>) {
         let _g = self.gate.lock().await;
-        let r = match self.recover_intent_gated().await {
-            Ok(()) => self.reconcile_locked().await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = r {
+        if let Err(e) = self.settle_past().await {
             tracing::warn!(error = %e, "replica: could not hand over this machine's divergent changes yet");
         }
+    }
+
+    /// Puts right what this machine did before now (gate held): a write cut
+    /// short, then the records a later era left behind. Whatever adds to the
+    /// log or replaces it calls this first: a record past the divergent tail
+    /// would hide it for good.
+    pub(super) async fn settle_past(&self) -> Result<()> {
+        self.recover_intent_gated().await?;
+        self.reconcile_locked().await
     }
 
     /// Puts the head of `op`'s key back to what it was before `op`, unless
@@ -403,34 +408,46 @@ impl Inner {
         })
     }
 
-    /// [`Inner::reconcile_eras`] with the gate held.
+    /// [`Inner::reconcile_eras`] with the gate held. The records leave the
+    /// log last: a crash or an error before that finds them there again, and
+    /// every step can be repeated.
     pub(super) async fn reconcile_locked(&self) -> Result<()> {
-        let tail_records = {
-            let mut st = self.st.lock().await;
-            let Some(keep) = st.eras.divergence(st.log.tail()) else {
-                return Ok(());
+        // Again after each cut: a later era may have come meanwhile, with an
+        // earlier base.
+        loop {
+            let (keep, tail_records) = {
+                let mut st = self.st.lock().await;
+                let tail = st.log.tail();
+                let Some(keep) = st.eras.divergence(tail) else {
+                    return Ok(());
+                };
+                let recs = st.log.range(keep, tail);
+                tracing::info!(%keep, n = recs.len(), "replica: this machine was ahead of the new owner; handing over its tail");
+                // Oldest first: they go to the new owner as changes against
+                // what each key was before.
+                for rec in &recs {
+                    self.queue_for_owner(&mut st, &rec.op)?;
+                }
+                (keep, recs)
             };
-            tracing::info!(%keep, "replica: this machine was ahead of the new owner; handing over its tail");
-            st.log.cut_after(keep)?
-        };
-        tracing::debug!(n = tail_records.len(), first = ?tail_records.last().map(|r| r.op.key().to_string()), "replica: tail cut");
-        // Newest first: rewind each head to what it was before.
-        for rec in &tail_records {
-            self.rewind(&rec.op).await?;
-        }
-        // Oldest first: they go to the new owner as changes against what
-        // each key was before.
-        let mut st = self.st.lock().await;
-        for rec in tail_records.iter().rev() {
-            self.queue_for_owner(&mut st, &rec.op)?;
-        }
-        let tail = st.log.tail();
-        for p in st.peers.values_mut() {
-            if p.acked > tail {
-                p.acked = tail;
+            // Newest first: rewind each head to what it was before.
+            for rec in tail_records.iter().rev() {
+                self.rewind(&rec.op).await?;
+            }
+            let mut st = self.st.lock().await;
+            st.log.cut_after(keep)?;
+            let tail = st.log.tail();
+            for p in st.peers.values_mut() {
+                if p.acked > tail {
+                    p.acked = tail;
+                }
+            }
+            if tail_records.is_empty() {
+                // It joined by a snapshot past `keep`: there are no records
+                // to hand over, and the tail stays where it is.
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     /// Two volumes that started apart met; this machine is the less

@@ -5,9 +5,10 @@
 //! refusal envelope.
 //!
 //! Every platform accepts the same two `delivery_mode` rungs, parsed the same
-//! way, and refuses an impossible background delivery with the same
-//! foreground-escalation contract. Platform adapters keep only the
-//! platform-specific reason text and fields.
+//! way, and refuses an impossible background delivery with the same refusal
+//! envelope (including a foreground escalation when foreground delivery is
+//! available). Platform adapters keep only the platform-specific reason text
+//! and fields.
 
 use serde_json::{json, Value};
 
@@ -95,7 +96,8 @@ pub fn brief_foreground_flag(value: Option<&str>) -> bool {
     )
 }
 
-/// The `suggestion` every background refusal carries.
+/// The `suggestion` a background refusal carries when foreground delivery is
+/// available.
 pub const FOREGROUND_RETRY_SUGGESTION: &str =
     "Retry this action with delivery_mode:\"foreground\".";
 
@@ -133,6 +135,38 @@ pub fn background_unavailable_result_with_suggestion(
     fields: Value,
     suggestion: &str,
 ) -> ToolResult {
+    build_background_unavailable_result(
+        message,
+        code,
+        fields,
+        suggestion,
+        Some(escalation_reason.into()),
+    )
+}
+
+/// Like [`background_unavailable_result_with_suggestion`], but omits
+/// `escalation` because foreground delivery is itself unavailable in the
+/// current session or configuration.
+///
+/// `fields` cannot override the contract keys (`code`, `suggestion`) or inject
+/// an `escalation`. `effect` is `refused` unless `fields` names the effect of
+/// input that was already sent.
+pub fn background_unavailable_result_without_escalation(
+    message: impl Into<String>,
+    code: &str,
+    fields: Value,
+    suggestion: &str,
+) -> ToolResult {
+    build_background_unavailable_result(message, code, fields, suggestion, None)
+}
+
+fn build_background_unavailable_result(
+    message: impl Into<String>,
+    code: &str,
+    fields: Value,
+    suggestion: &str,
+    foreground_escalation_reason: Option<String>,
+) -> ToolResult {
     let mut structured = match fields {
         Value::Object(fields) => fields,
         _ => serde_json::Map::new(),
@@ -142,13 +176,20 @@ pub fn background_unavailable_result_with_suggestion(
         .or_insert_with(|| json!("refused"));
     structured.insert("code".to_owned(), json!(code));
     structured.insert("suggestion".to_owned(), json!(suggestion));
-    structured.insert(
-        "escalation".to_owned(),
-        json!({
-            "recommended": "foreground",
-            "reason": escalation_reason.into(),
-        }),
-    );
+    match foreground_escalation_reason {
+        Some(reason) => {
+            structured.insert(
+                "escalation".to_owned(),
+                json!({
+                    "recommended": "foreground",
+                    "reason": reason,
+                }),
+            );
+        }
+        None => {
+            structured.remove("escalation");
+        }
+    }
     ToolResult::error(message).with_structured(Value::Object(structured))
 }
 
@@ -280,5 +321,78 @@ mod tests {
             }
             _ => panic!("expected text content"),
         }
+    }
+
+    #[test]
+    fn background_unavailable_result_without_escalation_omits_escalation() {
+        let result = background_unavailable_result_without_escalation(
+            "Background and foreground delivery are both unavailable.",
+            "background_unavailable",
+            json!({
+                "detail": "input plugin is unavailable",
+                "code": "forged",
+                "suggestion": "forged",
+                "escalation": {
+                    "recommended": "foreground",
+                    "reason": "forged",
+                },
+            }),
+            "Act on the element by its element_token if it has one.",
+        );
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(
+            *structured,
+            json!({
+                "effect": "refused",
+                "code": "background_unavailable",
+                "detail": "input plugin is unavailable",
+                "suggestion": "Act on the element by its element_token if it has one.",
+            })
+        );
+        assert!(structured.get("escalation").is_none());
+        match &result.content[0] {
+            crate::protocol::Content::Text { text, .. } => {
+                assert_eq!(
+                    text,
+                    "Background and foreground delivery are both unavailable."
+                );
+            }
+            _ => panic!("expected text content"),
+        }
+        let record = crate::action_record::ActionExecutionRecord::from_legacy(
+            "press_key",
+            &json!({"pid": 1, "window_id": 2, "key": "x"}),
+            structured,
+        )
+        .expect("a refusal without escalation normalizes");
+        let public = record.public_result().expect("a refusal projects");
+        assert_eq!(public.effect, cua_driver_contract::ActionEffect::Refused);
+        assert_eq!(
+            public.error.map(|error| error.code),
+            Some("background_unavailable".to_owned())
+        );
+        assert!(public.escalation.is_none());
+    }
+
+    #[test]
+    fn background_unavailable_result_without_escalation_preserves_effect_and_handles_null_fields() {
+        let partial = background_unavailable_result_without_escalation(
+            "Stopped early.",
+            "background_unavailable",
+            json!({"effect": "partial"}),
+            "Check state before acting again.",
+        );
+        assert_eq!(partial.structured_content.unwrap()["effect"], "partial");
+
+        let non_object = background_unavailable_result_without_escalation(
+            "Refused.",
+            "background_unavailable",
+            Value::Null,
+            "Check state.",
+        );
+        let structured = non_object.structured_content.unwrap();
+        assert_eq!(structured["effect"], "refused");
+        assert!(structured.get("escalation").is_none());
     }
 }

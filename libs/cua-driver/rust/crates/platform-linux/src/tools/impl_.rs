@@ -1788,23 +1788,40 @@ fn with_uinput_hint(mut refusal: ToolResult) -> ToolResult {
     refusal
 }
 
-/// Honest refusal for a background keyboard action that has no focus-free
-/// actuator. Carries the uinput hint whenever the MPX route is missing only
-/// because `/dev/uinput` is not writable (the fixable case).
-pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> ToolResult {
-    let mut refusal = crate::input::delivery::background_unavailable_error(
+fn background_keyboard_refusal_with(
+    atspi_ok: bool,
+    foreground_available: bool,
+    include_uinput_hint: bool,
+) -> ToolResult {
+    let mut refusal = crate::input::delivery::background_unavailable_error_for(
         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+        foreground_available,
     );
     let bus = crate::health_report::START_ATSPI_BUS_HINT;
-    let hint = format!("AT-SPI is unavailable. {bus} Or use delivery_mode \"foreground\".");
+    let hint = if foreground_available {
+        format!("AT-SPI is unavailable. {bus} Or use delivery_mode \"foreground\".")
+    } else {
+        format!("AT-SPI is unavailable. {bus}")
+    };
     refusal
         .content
         .extend((!atspi_ok).then(|| cua_driver_core::protocol::Content::text(hint)));
-    if !crate::wayland::is_wayland() && !crate::input::uinput_accessible() {
+    if include_uinput_hint {
         with_uinput_hint(refusal)
     } else {
         refusal
     }
+}
+
+/// Honest refusal for a background keyboard action that has no focus-free
+/// actuator. Carries the uinput hint whenever the MPX route is missing only
+/// because `/dev/uinput` is not writable (the fixable case).
+pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> ToolResult {
+    background_keyboard_refusal_with(
+        atspi_ok,
+        crate::wayland::agent_seat::foreground_input_available(),
+        !crate::wayland::is_wayland() && !crate::input::uinput_accessible(),
+    )
 }
 
 pub(crate) fn atspi_up() -> bool {
@@ -3276,6 +3293,48 @@ fn background_keyboard_refusal_names_missing_atspi_bus() {
         assert_eq!(structured["code"], expected["code"]);
         assert_eq!(structured["escalation"], expected["escalation"]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn background_keyboard_refusal_omits_foreground_hint_when_unavailable() {
+    let text = |refusal: &ToolResult| -> String {
+        refusal
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                cua_driver_core::protocol::Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for atspi_ok in [true, false] {
+        let refusal = background_keyboard_refusal_with(atspi_ok, false, false);
+        assert_eq!(refusal.is_error, Some(true));
+        let structured = refusal.structured_content.as_ref().unwrap();
+        assert_eq!(structured["code"], "background_unavailable");
+        assert_eq!(structured["effect"], "refused");
+        assert!(structured.get("escalation").is_none(), "{structured}");
+        let body = text(&refusal);
+        assert!(!body.contains("delivery_mode"), "{body}");
+        assert!(!body.contains("Retry"), "{body}");
+        assert_eq!(body.contains("AT-SPI is unavailable"), !atspi_ok, "{body}");
+    }
+    let with_fg = background_keyboard_refusal_with(false, true, false);
+    assert_eq!(
+        with_fg.structured_content.as_ref().unwrap()["escalation"]["recommended"],
+        "foreground"
+    );
+    let with_fg_body = text(&with_fg);
+    assert!(
+        with_fg_body.contains("AT-SPI is unavailable"),
+        "{with_fg_body}"
+    );
+    assert!(
+        with_fg_body.contains("delivery_mode \"foreground\""),
+        "{with_fg_body}"
+    );
 }
 
 #[cfg(test)]

@@ -15,6 +15,11 @@ use serde_json::Value;
 
 use super::{hyprland_input as transport, text_keys};
 
+/// Why an agent-seat-served session cannot send input while its plugin is
+/// absent. Shared between foreground refusals and background-refusal advice so
+/// both report the same reason.
+pub(crate) const UNAVAILABLE_DETAIL: &str = "production Hyprland input plugin is unavailable";
+
 /// Whether this session's exact-target input is the compositor's to deliver,
 /// also while its plugin is not loaded: there is no other route to fall back to.
 pub(crate) fn serves_session() -> bool {
@@ -24,6 +29,21 @@ pub(crate) fn serves_session() -> bool {
 /// Whether the transport is there to take input now.
 pub(crate) fn enabled() -> bool {
     transport::enabled()
+}
+
+/// Pure predicate behind [`foreground_input_available`]: when the compositor's
+/// agent seat owns input for the session, foreground delivery needs the
+/// transport to be enabled; other sessions keep their own foreground routes.
+pub(crate) fn foreground_input_available_for(serves_session: bool, enabled: bool) -> bool {
+    !serves_session || enabled
+}
+
+/// Whether foreground input delivery is available through this layer (or left
+/// to another session's foreground route). Returns `false` when the compositor
+/// owns input for this session and its input plugin is unavailable.
+pub(crate) fn foreground_input_available() -> bool {
+    let serves = serves_session();
+    foreground_input_available_for(serves, serves && enabled())
 }
 
 pub(crate) fn end_session(owner: &str) {
@@ -301,4 +321,17 @@ pub(crate) fn unknown_dispatch(error: anyhow::Error, acknowledged_phases: u32) -
         detail: error.to_string(),
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::foreground_input_available_for;
+
+    #[test]
+    fn foreground_input_requires_enabled_plugin_only_when_seat_serves_session() {
+        assert!(foreground_input_available_for(false, false));
+        assert!(foreground_input_available_for(false, true));
+        assert!(!foreground_input_available_for(true, false));
+        assert!(foreground_input_available_for(true, true));
+    }
 }

@@ -46,12 +46,8 @@ pub(crate) fn refusal(route: DeliveryRoute, detail: impl Into<String>) -> ToolRe
 /// Why no foreground input can go out now. Background calls are only routed
 /// here while the plugin takes input.
 pub(crate) fn foreground_unavailable() -> Option<ToolResult> {
-    (!agent_seat::enabled()).then(|| {
-        refusal(
-            DeliveryRoute::Foreground,
-            "production Hyprland input plugin is unavailable",
-        )
-    })
+    (!agent_seat::enabled())
+        .then(|| refusal(DeliveryRoute::Foreground, agent_seat::UNAVAILABLE_DETAIL))
 }
 
 /// What a dispatch did, as the tool answers it.

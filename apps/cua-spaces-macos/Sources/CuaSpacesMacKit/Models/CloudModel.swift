@@ -168,14 +168,35 @@ public final class CloudModel {
 
     public var view: AppCloudConnectView { appCloudConnectView(input: input, state: state) }
 
+    /// Timer for `refreshSeconds` (tests replace it so a pause on the main actor
+    /// from another suite does not expire an in-memory `cloud_status` read).
+    @ObservationIgnored var refreshDeadline: DeadlineScheduler = dispatchDeadline
+    /// `cloud_status` reads started so far and the newest one applied: an older
+    /// read that answers late (such as the one started by `open()`) does not
+    /// overwrite a newer one (such as the post-connect refresh).
+    @ObservationIgnored private var refreshReads: UInt64 = 0
+    @ObservationIgnored private var refreshShownRead: UInt64 = 0
+
     /// Reads `cloud_status` again (a missing daemon or tool leaves none).
     /// Bounded, as New Space waits for it: a daemon that does not answer in
     /// time leaves what was read before.
     public func refresh() async {
         guard let tools else { return }
-        switch await withTimeout(seconds: Self.refreshSeconds, { CloudStatusAnswer(value: try await tools.cloudTool("cloud_status", [:])) }) {
-        case .success(let answer): status = answer.value
-        case .failure(let error): if !(error is TimeoutError) { status = nil }
+        refreshReads &+= 1
+        let read = refreshReads
+        let result = await withTimeout(seconds: Self.refreshSeconds, deadline: refreshDeadline) {
+            CloudStatusAnswer(value: try await tools.cloudTool("cloud_status", [:]))
+        }
+        guard read >= refreshShownRead else { return }
+        switch result {
+        case .success(let answer):
+            refreshShownRead = read
+            status = answer.value
+        case .failure(let error):
+            if !(error is TimeoutError) {
+                refreshShownRead = read
+                status = nil
+            }
         }
     }
 

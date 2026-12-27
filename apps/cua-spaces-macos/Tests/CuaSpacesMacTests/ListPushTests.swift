@@ -105,7 +105,7 @@ struct ListPushTests {
         let harness = PushHarness()
         // In-memory fixture reads never hang; avoid firing a wall-clock timeout
         // if another suite blocks the main actor across a read.
-        m.listDeadline = { _, _ in }
+        m.withTestDeadline()
         m.onListPush = { harness.delivered.increment() }
         m.listPushSettle = { await harness.settle($0) }
         return (m, harness, dir)

@@ -17,6 +17,7 @@ use core_graphics::{
 use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::{desktop_state::Dispatch, pacing, security_prompt::PromptInput};
 use foreign_types::ForeignType;
+use std::sync::{Mutex, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,36 @@ use super::strict_timer;
 const WARP_SETTLE_CAP: Duration = Duration::from_millis(40);
 const WARP_POLL: Duration = Duration::from_millis(2);
 const WARP_TOLERANCE: f64 = 0.5;
+/// Display-point tolerance for deciding whether the user moved the physical
+/// mouse away from an injected action's target (matching Windows' ±2px check).
+const CURSOR_RESTORE_TOLERANCE: f64 = 2.0;
+/// Delay after a successful desktop click or scroll before restoring the
+/// cursor so AppKit consumes the queued event first.
+const CURSOR_RESTORE_SETTLE: Duration = Duration::from_millis(40);
+
+/// What becomes of the hardware cursor after a click's events are posted. It is
+/// never restored once the user has moved the physical mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorReturn {
+    /// Leave it at the target.
+    Leave,
+    /// Restore it before returning, for a caller that keeps the target in
+    /// front until then.
+    Inline,
+    /// Return at once and restore it [`CURSOR_RESTORE_SETTLE`] later.
+    Deferred,
+}
+
+impl CursorReturn {
+    /// `Deferred` on an isolated desktop, `Leave` in `--foreground` host mode.
+    pub fn for_desktop() -> Self {
+        if cua_driver_core::desktop_state::DesktopMode::foreground() {
+            Self::Leave
+        } else {
+            Self::Deferred
+        }
+    }
+}
 
 /// The button a tool argument names.
 pub fn button_named(name: &str) -> Option<PointerButton> {
@@ -187,16 +218,16 @@ pub(super) fn mouse_event(
 /// modifier transitions. The caller must guard the exact foreground window,
 /// because this transport has no pid addressing.
 ///
-/// `restore_cursor` puts the user's hardware cursor back after the events have
-/// been queued. `before_down` runs after the cursor warp settles, immediately
-/// before the first mouse-down; an error from it cancels the click.
+/// `cursor_return` says whether and when the user's hardware cursor goes back.
+/// `before_down` runs after the cursor warp settles, immediately before the
+/// first mouse-down; an error from it cancels the click.
 pub fn click_desktop(
     prompt: PromptInput,
     (x, y): (f64, f64),
     button: PointerButton,
     count: usize,
     modifiers: &[&str],
-    restore_cursor: bool,
+    cursor_return: CursorReturn,
     before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     click_desktop_with_windows(
@@ -205,7 +236,7 @@ pub fn click_desktop(
         button,
         count,
         modifiers,
-        restore_cursor,
+        cursor_return,
         before_down,
         None,
     )
@@ -222,7 +253,7 @@ pub(crate) fn click_desktop_with_windows(
     button: PointerButton,
     count: usize,
     modifiers: &[&str],
-    restore_cursor: bool,
+    cursor_return: CursorReturn,
     before_down: &dyn Fn() -> anyhow::Result<()>,
     prechecked_windows: Option<&[crate::windows::WindowDescription]>,
 ) -> anyhow::Result<()> {
@@ -232,18 +263,19 @@ pub(crate) fn click_desktop_with_windows(
     }
     let point = CGPoint::new(x, y);
     let source = agent_event_source()?;
-    let cursor = || CGEvent::new(source.clone()).map(|event| event.location());
-    let prior = restore_cursor
-        .then(cursor)
-        .transpose()
-        .map_err(|_| anyhow::anyhow!("CGEvent::new failed"))?;
     // Warp the REAL cursor to the point first (the macOS peer of Linux XTest's
     // pointer warp). A synthetic MouseMoved event does not relocate the hardware
     // cursor, and AppKit hit-tests some clicks against the actual cursor
     // position, so without the warp the down/up can miss the target. Desktop
     // scope is the foreground modality, so moving the visible cursor is expected.
     Dispatch::current().admit()?;
-    let _ = warp_cursor(point);
+    let (prior, _) = warp_for_action(point, || {
+        (cursor_return != CursorReturn::Leave)
+            .then(|| {
+                cursor_location_with(&source).ok_or_else(|| anyhow::anyhow!("CGEvent::new failed"))
+            })
+            .transpose()
+    })?;
     // An isolated foreground step may need to restore another pointer.
     // A direct HID gesture uses the coordinates stamped on its own events.
     if !cua_driver_core::desktop_state::DesktopMode::foreground() {
@@ -255,7 +287,7 @@ pub(crate) fn click_desktop_with_windows(
             WARP_SETTLE_CAP,
             WARP_POLL,
             Duration::ZERO,
-            || cursor().is_ok_and(|location| cursor_at(location, point)),
+            || cursor_location_with(&source).is_some_and(|location| cursor_at(location, point)),
             || started.elapsed(),
             sleep,
         );
@@ -299,13 +331,155 @@ pub(crate) fn click_desktop_with_windows(
         Ok(())
     });
 
-    // Let AppKit consume the up event before the pointer is restored. The
-    // exact foreground guard remains active around this entire helper.
     if let Some(prior) = prior {
-        sleep(Duration::from_millis(40));
-        let _ = warp_cursor(prior);
+        hand_back_cursor(prior, point, cursor_return, result.is_ok());
     }
     result
+}
+
+/// A cursor left at `injected` that goes back to `prior` at `due`, which also
+/// identifies it.
+struct PendingHandback {
+    prior: CGPoint,
+    injected: CGPoint,
+    due: Instant,
+}
+
+/// Run `f` on the one pending handback. Its lock also covers every warp that
+/// restores the cursor or starts an action, so those never interleave.
+fn with_pending_handback<T>(f: impl FnOnce(&mut Option<PendingHandback>) -> T) -> T {
+    static PENDING: Mutex<Option<PendingHandback>> = Mutex::new(None);
+    #[cfg(test)]
+    if post_sink::is_active() {
+        return post_sink::with_pending_handback(f);
+    }
+    f(&mut PENDING.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Where the user had the cursor that is now at `current`: an action that starts
+/// before the last one's handback inherits its prior position.
+fn user_cursor(pending: &Option<PendingHandback>, current: CGPoint) -> CGPoint {
+    match pending {
+        Some(last) if cursor_still_at_injected_point(current, last.injected) => last.prior,
+        _ => current,
+    }
+}
+
+/// Warp the cursor to `point` for a new action, superseding a pending handback.
+/// `current` reads the cursor if this action will hand it back; the position to
+/// hand it back to is returned with the warp's result.
+fn warp_for_action(
+    point: CGPoint,
+    current: impl FnOnce() -> anyhow::Result<Option<CGPoint>>,
+) -> anyhow::Result<(Option<CGPoint>, Result<(), core_graphics::base::CGError>)> {
+    with_pending_handback(|pending| {
+        let prior = current()?.map(|current| user_cursor(pending, current));
+        let warped = warp_cursor(point);
+        if warped.is_ok() {
+            *pending = None;
+        }
+        Ok((prior, warped))
+    })
+}
+
+/// Hand the cursor back once the target has had time to consume the events
+/// `posted` at `injected`. A cursor that was already there needs no handback.
+fn hand_back_cursor(prior: CGPoint, injected: CGPoint, how: CursorReturn, posted: bool) {
+    if cursor_at(prior, injected) {
+        return;
+    }
+    if !posted {
+        restore_cursor_if_unmoved(prior, injected);
+        return;
+    }
+    let due = Instant::now() + CURSOR_RESTORE_SETTLE;
+    with_pending_handback(|pending| {
+        *pending = Some(PendingHandback {
+            prior,
+            injected,
+            due,
+        });
+    });
+    if how == CursorReturn::Deferred {
+        // A capture belongs to its thread: another one would warp the real
+        // cursor, so the test finishes the handback itself.
+        #[cfg(test)]
+        if post_sink::is_active() {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || finish_handback(due));
+            return;
+        }
+    }
+    finish_handback(due);
+}
+
+/// Wait until `due`, then restore the cursor unless that handback was superseded
+/// or already finished.
+fn finish_handback(due: Instant) {
+    sleep(due.saturating_duration_since(Instant::now()));
+    with_pending_handback(|pending| {
+        if let Some(handback) = pending.take_if(|handback| handback.due == due) {
+            restore_cursor_if_unmoved(handback.prior, handback.injected);
+        }
+    });
+}
+
+/// Finish a pending handback, if any, so the cursor reads where the user had it.
+pub(crate) fn await_cursor_handback() {
+    if let Some(due) = with_pending_handback(|pending| pending.as_ref().map(|last| last.due)) {
+        finish_handback(due);
+    }
+}
+
+fn cursor_location_with(source: &CGEventSource) -> Option<CGPoint> {
+    #[cfg(test)]
+    if let Some(simulated) = post_sink::cursor_override() {
+        return simulated;
+    }
+    CGEvent::new(source.clone())
+        .map(|event| event.location())
+        .ok()
+}
+
+fn current_cursor_location() -> Option<CGPoint> {
+    #[cfg(test)]
+    if let Some(simulated) = post_sink::cursor_override() {
+        return simulated;
+    }
+    let source = agent_event_source().ok()?;
+    cursor_location_with(&source)
+}
+
+/// Capture the hardware cursor position on an isolated desktop so a
+/// foreground/fallback pointer action can restore it afterwards. Returns
+/// `None` in `--foreground` host mode.
+fn saved_cursor() -> Option<CGPoint> {
+    cua_driver_core::desktop_state::DesktopMode::prior(current_cursor_location)
+}
+
+fn cursor_still_at_injected_point(current: CGPoint, injected: CGPoint) -> bool {
+    current.x.is_finite()
+        && current.y.is_finite()
+        && (current.x - injected.x).abs() <= CURSOR_RESTORE_TOLERANCE
+        && (current.y - injected.y).abs() <= CURSOR_RESTORE_TOLERANCE
+}
+
+/// Restore the hardware cursor to `prior` when it is still near `injected`
+/// (yielding if the user moved the physical mouse) and not already at `prior`.
+fn restore_cursor_if_unmoved(prior: CGPoint, injected: CGPoint) -> bool {
+    let Some(current) = current_cursor_location() else {
+        return false;
+    };
+    if !cursor_still_at_injected_point(current, injected) {
+        return false;
+    }
+    if cursor_at(current, prior) {
+        return false;
+    }
+    let _ = warp_cursor(prior);
+    true
 }
 
 fn cursor_at(location: CGPoint, target: CGPoint) -> bool {
@@ -323,8 +497,16 @@ fn cursor_at(location: CGPoint, target: CGPoint) -> bool {
 pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     let point = CGPoint::new(x, y);
     Dispatch::current().admit()?;
-    warp_cursor(point)
-        .map_err(|error| anyhow::anyhow!("CGWarpMouseCursorPosition failed: {error:?}"))?;
+    let (_, warped) = warp_for_action(point, || Ok(None))?;
+    announce_warp(point, warped)
+}
+
+/// Post the `MouseMoved` events that follow a successful warp to `point`.
+fn announce_warp(
+    point: CGPoint,
+    warped: Result<(), core_graphics::base::CGError>,
+) -> anyhow::Result<()> {
+    warped.map_err(|error| anyhow::anyhow!("CGWarpMouseCursorPosition failed: {error:?}"))?;
     // Let WindowServer settle the warp first: a move posted in the same
     // instant was occasionally dropped (1 of 5 in the VM check). A second
     // move a moment later is harmless when the first one landed.
@@ -360,34 +542,43 @@ pub fn scroll_wheel_desktop(
     ticks: usize,
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
-    move_cursor_desktop(x, y)?;
-    sleep(Duration::from_millis(40));
-    for tick in 0..ticks.max(1) {
-        if tick != 0 {
-            sleep(Duration::from_millis(30));
+    let point = CGPoint::new(x, y);
+    Dispatch::current().admit()?;
+    let (prior, warped) = warp_for_action(point, || Ok(saved_cursor()))?;
+    let result = (|| {
+        announce_warp(point, warped)?;
+        sleep(CURSOR_RESTORE_SETTLE);
+        for tick in 0..ticks.max(1) {
+            if tick != 0 {
+                sleep(Duration::from_millis(30));
+            }
+            Dispatch::current().admit()?;
+            // AppKit does not reliably consume synthetic LINE-unit events posted
+            // through the global HID queue. pynput's proven macOS desktop path uses
+            // PIXEL units, a null source, and scales each logical wheel notch to ten
+            // pixels. Keep that exact controller convention instead of attaching
+            // synthetic source state unrelated to the physical pointer we warped.
+            let [wheel_y, wheel_x] =
+                [delta_y_per_tick, delta_x_per_tick].map(|delta| (delta / 12).clamp(-100, 100));
+            let event = agent_event(unsafe {
+                CGEventCreateScrollWheelEvent2(
+                    std::ptr::null_mut(),
+                    ScrollEventUnit::PIXEL,
+                    2,
+                    wheel_y,
+                    wheel_x,
+                    0,
+                )
+            })
+            .ok_or_else(|| anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"))?;
+            dispatch_mouse_event(PostRoute::Hid, 0, &event);
         }
-        Dispatch::current().admit()?;
-        // AppKit does not reliably consume synthetic LINE-unit events posted
-        // through the global HID queue. pynput's proven macOS desktop path uses
-        // PIXEL units, a null source, and scales each logical wheel notch to ten
-        // pixels. Keep that exact controller convention instead of attaching
-        // synthetic source state unrelated to the physical pointer we warped.
-        let [wheel_y, wheel_x] =
-            [delta_y_per_tick, delta_x_per_tick].map(|delta| (delta / 12).clamp(-100, 100));
-        let event = agent_event(unsafe {
-            CGEventCreateScrollWheelEvent2(
-                std::ptr::null_mut(),
-                ScrollEventUnit::PIXEL,
-                2,
-                wheel_y,
-                wheel_x,
-                0,
-            )
-        })
-        .ok_or_else(|| anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"))?;
-        dispatch_mouse_event(PostRoute::Hid, 0, &event);
+        Ok(())
+    })();
+    if let Some(prior) = prior {
+        hand_back_cursor(prior, point, CursorReturn::Deferred, result.is_ok());
     }
-    Ok(())
+    result
 }
 
 /// Own a created event and mark it as the driver's.
@@ -1119,6 +1310,39 @@ pub fn drag_foreground(
     Ok(())
 }
 
+/// [`drag_foreground`] that, on an isolated desktop, hands the hardware pointer
+/// back unless the user moved it. `await_drop` runs after a completed gesture
+/// while the pointer is still on the drop point, and is told whether the
+/// pointer will be handed back.
+pub(crate) fn drag_foreground_restoring_cursor(
+    prompt: PromptInput,
+    pid: i32,
+    drag: Drag<'_>,
+    mut observe: impl FnMut(f64, f64),
+    await_drop: impl FnOnce(bool),
+) -> anyhow::Result<()> {
+    let cursor = with_pending_handback(|pending| {
+        let cursor = saved_cursor().map(|start| (user_cursor(pending, start), start));
+        *pending = None;
+        cursor
+    });
+    let mut last = drag.from.screen;
+    let result = drag_foreground(prompt, pid, drag, |x, y| {
+        last = (x, y);
+        observe(x, y);
+    });
+    if result.is_ok() {
+        await_drop(cursor.is_some());
+    }
+    if let Some((prior, start)) = cursor {
+        // A drag refused before it moved leaves the cursor at `start`, where a
+        // superseded handback may have found it.
+        let _ = restore_cursor_if_unmoved(prior, CGPoint::new(last.0, last.1))
+            || restore_cursor_if_unmoved(prior, start);
+    }
+    result
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ForegroundDragEvent {
     kind: PointerKind,
@@ -1332,7 +1556,9 @@ mod post_sink {
         /// Target pid argument handed to `dispatch_mouse_event`, parallel to `posted`.
         pids: Vec<i32>,
         /// Hardware cursor warps, which a capture also swallows.
-        warps: usize,
+        warp_points: Vec<(f64, f64)>,
+        /// Optional simulated cursor position (`Some(None)` simulates read failure).
+        simulated_cursor: Option<Option<core_graphics::geometry::CGPoint>>,
         /// Modifier flags carried by each posted event, parallel to `posted`.
         modifiers: Vec<u64>,
         window_routing: Vec<[i64; 4]>,
@@ -1343,6 +1569,7 @@ mod post_sink {
         /// `(MOUSE_EVENT_DELTA_X, MOUSE_EVENT_DELTA_Y)`, parallel to `posted`.
         deltas: Vec<(i64, i64)>,
         locations: Vec<(f64, f64)>,
+        pending_handback: Option<super::PendingHandback>,
     }
 
     thread_local! {
@@ -1355,21 +1582,48 @@ mod post_sink {
         /// Start capturing on this thread, with the SkyLight SPI reported as
         /// present or absent.
         pub(super) fn start(skylight_available: bool) -> Self {
+            Self::init(skylight_available, None)
+        }
+
+        /// Start capturing on this thread with a simulated hardware cursor
+        /// position (`None` simulates a failed location read).
+        pub(super) fn with_cursor(skylight_available: bool, cursor: Option<(f64, f64)>) -> Self {
+            Self::init(
+                skylight_available,
+                Some(cursor.map(|(x, y)| core_graphics::geometry::CGPoint::new(x, y))),
+            )
+        }
+
+        fn init(
+            skylight_available: bool,
+            simulated_cursor: Option<Option<core_graphics::geometry::CGPoint>>,
+        ) -> Self {
             STATE.with(|state| {
                 *state.borrow_mut() = Some(State {
                     skylight_available,
                     posted: Vec::new(),
                     pids: Vec::new(),
-                    warps: 0,
+                    warp_points: Vec::new(),
+                    simulated_cursor,
                     modifiers: Vec::new(),
                     window_routing: Vec::new(),
                     target_pids: Vec::new(),
                     click_states: Vec::new(),
                     deltas: Vec::new(),
                     locations: Vec::new(),
+                    pending_handback: None,
                 });
             });
             Self
+        }
+
+        pub(super) fn set_cursor(&self, cursor: Option<(f64, f64)>) {
+            STATE.with(|state| {
+                if let Some(state) = state.borrow_mut().as_mut() {
+                    state.simulated_cursor =
+                        Some(cursor.map(|(x, y)| core_graphics::geometry::CGPoint::new(x, y)));
+                }
+            });
         }
 
         /// Shift/control/option/command flags of each posted event. The rest of
@@ -1427,21 +1681,65 @@ mod post_sink {
         }
     }
 
+    pub(super) fn is_active() -> bool {
+        STATE.with(|state| state.borrow().is_some())
+    }
+
+    /// The active capture's own handback slot. `f` may warp the cursor, so the
+    /// state is not borrowed while it runs.
+    pub(super) fn with_pending_handback<T>(
+        f: impl FnOnce(&mut Option<super::PendingHandback>) -> T,
+    ) -> T {
+        let swap = |slot: &mut Option<super::PendingHandback>| {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                std::mem::swap(&mut state.as_mut().unwrap().pending_handback, slot);
+            });
+        };
+        let mut slot = None;
+        swap(&mut slot);
+        let result = f(&mut slot);
+        swap(&mut slot);
+        result
+    }
+
     /// Record a cursor warp when a capture is active; returns whether it did.
-    pub(super) fn record_warp(_point: core_graphics::geometry::CGPoint) -> bool {
+    pub(super) fn record_warp(point: core_graphics::geometry::CGPoint) -> bool {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             let Some(state) = state.as_mut() else {
                 return false;
             };
-            state.warps += 1;
+            state.warp_points.push((point.x, point.y));
+            if state.simulated_cursor.is_some() {
+                state.simulated_cursor = Some(Some(point));
+            }
             true
         })
     }
 
+    pub(super) fn cursor_override() -> Option<Option<core_graphics::geometry::CGPoint>> {
+        STATE.with(|state| state.borrow().as_ref().and_then(|s| s.simulated_cursor))
+    }
+
     impl Capture {
         pub(super) fn warps(&self) -> usize {
-            STATE.with(|state| state.borrow().as_ref().map_or(0, |state| state.warps))
+            STATE.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |state| state.warp_points.len())
+            })
+        }
+
+        pub(super) fn warp_points(&self) -> Vec<(f64, f64)> {
+            STATE.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map(|state| state.warp_points.clone())
+                    .unwrap_or_default()
+            })
         }
     }
 
@@ -1543,7 +1841,7 @@ mod tests {
                         PointerButton::Left,
                         1,
                         &[],
-                        false,
+                        CursorReturn::Leave,
                         &|| Ok(()),
                     )
                     .unwrap();
@@ -2304,12 +2602,12 @@ mod tests {
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 5] = [
             ("click_desktop", |prompt| {
-                let right = PointerButton::Right;
-                click_desktop(prompt, (5.0, 5.0), right, 1, &[], false, &|| Ok(()))
+                let (right, leave) = (PointerButton::Right, CursorReturn::Leave);
+                click_desktop(prompt, (5.0, 5.0), right, 1, &[], leave, &|| Ok(()))
             }),
             ("click_desktop (restoring the cursor)", |prompt| {
-                let middle = PointerButton::Middle;
-                click_desktop(prompt, (5.0, 5.0), middle, 1, &[], true, &|| Ok(()))
+                let (middle, inline) = (PointerButton::Middle, CursorReturn::Inline);
+                click_desktop(prompt, (5.0, 5.0), middle, 1, &[], inline, &|| Ok(()))
             }),
             ("scroll_wheel_desktop", |prompt| {
                 scroll_wheel_desktop(prompt, 5.0, 5.0, -12, 0, 1)
@@ -2409,6 +2707,321 @@ mod tests {
         assert!(!cursor_at(CGPoint::new(101.0, 200.75), target));
         assert!(!cursor_at(CGPoint::new(100.25, 199.0), target));
         assert!(!cursor_at(CGPoint::new(0.0, 0.0), target));
+    }
+
+    #[test]
+    fn cursor_still_at_injected_point_respects_tolerance_and_finiteness() {
+        let injected = CGPoint::new(-100.0, 200.0);
+        assert!(cursor_still_at_injected_point(injected, injected));
+        assert!(cursor_still_at_injected_point(
+            CGPoint::new(-98.0, 198.0),
+            injected
+        ));
+        assert!(cursor_still_at_injected_point(
+            CGPoint::new(-102.0, 202.0),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(-97.9, 200.0),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(-100.0, 202.1),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(f64::NAN, 200.0),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(-100.0, f64::INFINITY),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(f64::NEG_INFINITY, 200.0),
+            injected
+        ));
+    }
+
+    #[test]
+    fn restore_cursor_if_unmoved_skips_when_location_is_unavailable() {
+        let capture = Capture::with_cursor(true, None);
+        assert!(!restore_cursor_if_unmoved(
+            CGPoint::new(10.0, 20.0),
+            CGPoint::new(300.0, 400.0)
+        ));
+        assert_eq!(capture.warps(), 0);
+    }
+
+    fn left_click(
+        target: (f64, f64),
+        cursor_return: CursorReturn,
+        before_down: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let left = PointerButton::Left;
+        click_desktop(
+            PromptInput::Allow,
+            target,
+            left,
+            1,
+            &[],
+            cursor_return,
+            before_down,
+        )
+    }
+
+    const PRIOR: (f64, f64) = (10.0, 20.0);
+    const TARGET: (f64, f64) = (300.0, 400.0);
+
+    fn deferred_click(target: (f64, f64)) {
+        left_click(target, CursorReturn::Deferred, &|| Ok(())).unwrap();
+    }
+
+    fn pending_due() -> Option<Instant> {
+        with_pending_handback(|pending| pending.as_ref().map(|last| last.due))
+    }
+
+    #[test]
+    fn a_deferred_click_returns_before_the_cursor_goes_back() {
+        let capture = Capture::with_cursor(true, Some(PRIOR));
+        let started = Instant::now();
+        deferred_click(TARGET);
+        assert_eq!(capture.warp_points(), [TARGET]);
+        let due = pending_due().unwrap();
+        assert!(due >= started + CURSOR_RESTORE_SETTLE);
+        await_cursor_handback();
+        assert!(Instant::now() >= due);
+        assert_eq!(capture.warp_points(), [TARGET, PRIOR]);
+        // The background task then finds nothing left to do.
+        finish_handback(due);
+        assert_eq!(capture.warps(), 2);
+        drop(capture);
+
+        // The user moves the mouse during the wait.
+        let capture = Capture::with_cursor(true, Some(PRIOR));
+        deferred_click(TARGET);
+        capture.set_cursor(Some((500.0, 600.0)));
+        await_cursor_handback();
+        assert_eq!(capture.warp_points(), [TARGET]);
+        drop(capture);
+
+        // Nothing to hand back.
+        let _capture = Capture::with_cursor(true, Some(TARGET));
+        deferred_click(TARGET);
+        assert!(pending_due().is_none());
+    }
+
+    #[test]
+    fn a_burst_of_clicks_ends_where_the_user_had_the_cursor() {
+        let second = (50.0, 60.0);
+        let capture = Capture::with_cursor(true, Some(PRIOR));
+        deferred_click(TARGET);
+        let first_due = pending_due().unwrap();
+        deferred_click(second);
+        // The first click's task wakes up during the second one's wait.
+        finish_handback(first_due);
+        assert_eq!(capture.warp_points(), [TARGET, second]);
+        await_cursor_handback();
+        assert_eq!(capture.warp_points(), [TARGET, second, PRIOR]);
+        drop(capture);
+
+        // A cancelled second click hands the cursor back at once.
+        let capture = Capture::with_cursor(true, Some(PRIOR));
+        deferred_click(TARGET);
+        let cancel = || anyhow::bail!("cancelled");
+        left_click(second, CursorReturn::Deferred, &cancel).unwrap_err();
+        assert_eq!(capture.warp_points(), [TARGET, second, PRIOR]);
+        assert!(pending_due().is_none());
+        drop(capture);
+
+        // The user moved the mouse between the clicks.
+        let moved = (500.0, 600.0);
+        let capture = Capture::with_cursor(true, Some(PRIOR));
+        deferred_click(TARGET);
+        capture.set_cursor(Some(moved));
+        deferred_click(second);
+        await_cursor_handback();
+        assert_eq!(capture.warp_points(), [TARGET, second, moved]);
+    }
+
+    #[test]
+    fn an_action_that_leaves_the_cursor_cancels_a_pending_handback() {
+        let actions: [(&str, fn()); 2] = [
+            ("hover", || move_cursor_desktop(TARGET.0, TARGET.1).unwrap()),
+            ("click", || {
+                left_click(TARGET, CursorReturn::Leave, &|| Ok(())).unwrap()
+            }),
+        ];
+        for (name, action) in actions {
+            let capture = Capture::with_cursor(true, Some(PRIOR));
+            deferred_click(TARGET);
+            let due = pending_due().unwrap();
+            action();
+            finish_handback(due);
+            assert_eq!(capture.warp_points(), [TARGET, TARGET], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_drag_takes_over_a_pending_handback() {
+        use crate::security_prompt::fixture::PromptShown;
+        let path = || drag(Aim::desktop(5.0, 5.0), Aim::desktop(6.0, 6.0));
+        let capture = Capture::with_cursor(true, Some(PRIOR));
+        deferred_click(TARGET);
+        let dropped = |_| capture.set_cursor(Some((6.0, 6.0)));
+        let allow = PromptInput::Allow;
+        drag_foreground_restoring_cursor(allow, 0, path(), |_, _| {}, dropped).unwrap();
+        assert_eq!(capture.warp_points(), [TARGET, PRIOR]);
+        assert!(pending_due().is_none());
+        drop(capture);
+
+        // A refused drag never moved the cursor off the click's target.
+        let capture = Capture::with_cursor(true, Some(PRIOR));
+        deferred_click(TARGET);
+        let _prompt = PromptShown::start();
+        let refuse = PromptInput::Refuse;
+        drag_foreground_restoring_cursor(refuse, 0, path(), |_, _| {}, |_| {}).unwrap_err();
+        assert_eq!(capture.warp_points(), [TARGET, PRIOR]);
+    }
+
+    #[test]
+    fn click_desktop_restores_cursor_only_when_asked_and_unmoved() {
+        let prior = (10.0, 20.0);
+        let target = (300.0, 400.0);
+        let click = |cursor_return, before_down: &dyn Fn() -> anyhow::Result<()>| {
+            left_click(target, cursor_return, before_down)
+        };
+
+        let capture = Capture::with_cursor(true, Some(prior));
+        click(CursorReturn::Inline, &|| Ok(())).unwrap();
+        assert_eq!(capture.warp_points(), vec![target, prior]);
+        drop(capture);
+
+        let capture = Capture::with_cursor(true, Some(prior));
+        click(CursorReturn::Leave, &|| Ok(())).unwrap();
+        assert_eq!(capture.warp_points(), vec![target]);
+        drop(capture);
+
+        // The user moves the mouse during the click.
+        let capture = Capture::with_cursor(true, Some(prior));
+        click(CursorReturn::Inline, &|| {
+            capture.set_cursor(Some((500.0, 600.0)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(capture.warp_points(), vec![target]);
+        drop(capture);
+
+        // A click cancelled after the warp still hands the pointer back.
+        let capture = Capture::with_cursor(true, Some(prior));
+        let err = click(CursorReturn::Inline, &|| anyhow::bail!("cancelled")).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(capture.warp_points(), vec![target, prior]);
+        drop(capture);
+
+        // The pointer already was at the target.
+        let capture = Capture::with_cursor(true, Some(target));
+        click(CursorReturn::Inline, &|| Ok(())).unwrap();
+        assert_eq!(capture.warp_points(), vec![target]);
+    }
+
+    #[tokio::test]
+    async fn foreground_drag_restores_cursor_after_the_drop_only_when_isolated_and_unmoved() {
+        use cua_driver_core::desktop_state::DesktopMode::{self, Background, Foreground};
+        let (prior, from, to) = ((10.0, 20.0), (100.0, 100.0), (300.0, 400.0));
+        // Runs one drag; `at_drop` is where the pointer is when the drop ends.
+        let drag = |mode: DesktopMode, at_drop| {
+            mode.scope(async move {
+                let capture = Capture::with_cursor(true, Some(prior));
+                let mut told = None;
+                let path = window_drag(from, to, 1);
+                let allow = PromptInput::Allow;
+                drag_foreground_restoring_cursor(
+                    allow,
+                    1,
+                    path,
+                    |_, _| {},
+                    |restoring| {
+                        assert_eq!(capture.warps(), 0, "the pointer left before the drop ended");
+                        capture.set_cursor(Some(at_drop));
+                        told = Some(restoring);
+                    },
+                )
+                .unwrap();
+                (told, capture.warp_points())
+            })
+        };
+        assert_eq!(drag(Background, to).await, (Some(true), vec![prior]));
+        assert_eq!(drag(Background, (500.0, 600.0)).await, (Some(true), vec![]));
+        assert_eq!(drag(Foreground, to).await, (Some(false), vec![]));
+    }
+
+    /// The caller decides: a modified element click restores in `--foreground` host
+    /// mode too.
+    #[tokio::test]
+    async fn click_desktop_restore_does_not_depend_on_host_mode() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        DesktopMode::Foreground
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some((10.0, 20.0)));
+                let target = (300.0, 400.0);
+                left_click(target, CursorReturn::Inline, &|| Ok(())).unwrap();
+                assert_eq!(capture.warp_points(), vec![target, (10.0, 20.0)]);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn scroll_wheel_desktop_restores_cursor_only_when_isolated_and_unmoved() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        let prior = (15.0, 25.0);
+        let target = (250.0, 350.0);
+
+        // Background mode, cursor stays at target: restores to prior.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                scroll_wheel_desktop(PromptInput::Allow, target.0, target.1, -12, 0, 1).unwrap();
+                assert_eq!(capture.warp_points(), vec![target]);
+                await_cursor_handback();
+                assert_eq!(capture.warp_points(), vec![target, prior]);
+            })
+            .await;
+
+        // Background mode, cursor unavailable: skips restore.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, None);
+                scroll_wheel_desktop(PromptInput::Allow, target.0, target.1, -12, 0, 1).unwrap();
+                assert_eq!(capture.warp_points(), vec![target]);
+                assert!(pending_due().is_none());
+            })
+            .await;
+
+        // Foreground host mode: never restores.
+        DesktopMode::Foreground
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                scroll_wheel_desktop(PromptInput::Allow, target.0, target.1, -12, 0, 1).unwrap();
+                assert_eq!(capture.warp_points(), vec![target]);
+                assert!(pending_due().is_none());
+            })
+            .await;
+
+        // Background mode, cursor moved after warp: skips restore.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                // Calling restore_cursor_if_unmoved directly after a move verifies the
+                // shared guard used by scroll_wheel_desktop.
+                capture.set_cursor(Some((400.0, 500.0)));
+                assert!(!restore_cursor_if_unmoved(
+                    CGPoint::new(prior.0, prior.1),
+                    CGPoint::new(target.0, target.1)
+                ));
+                assert_eq!(capture.warps(), 0);
+            })
+            .await;
     }
 
     #[test]

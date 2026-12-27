@@ -11,7 +11,7 @@
 
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 use cua_driver_core::delivery::DeliveryMode;
-use cua_driver_core::desktop_state::{desktop, spawn_blocking};
+use cua_driver_core::desktop_state::{desktop, spawn_blocking, DesktopMode};
 use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
 use cua_driver_core::protocol::Content;
@@ -24,7 +24,8 @@ use super::action_common::{input_refusal, run_input, BackgroundPixelFocus, Known
 use super::ToolState;
 use crate::apps;
 use crate::input::mouse::{
-    button_named, drag_background, drag_foreground, Aim, BackgroundDragOutcome, Drag,
+    button_named, drag_background, drag_foreground_restoring_cursor, Aim, BackgroundDragOutcome,
+    Drag,
 };
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
@@ -77,7 +78,13 @@ impl super::backend::Native {
                     modifiers: &modifiers,
                     button,
                 };
-                drag_foreground(prompt, 0, drag, observe)
+                drag_foreground_restoring_cursor(prompt, 0, drag, observe, |restoring| {
+                    // An open drag-and-drop session follows the pointer.
+                    let windows = restoring.then(crate::windows::on_screen_descriptions_shared);
+                    if let Some(pid) = windows.and_then(|windows| drag_image_owner(&windows)) {
+                        await_drag_session_end(pid);
+                    }
+                })
             })
             .await;
             apps::invalidate_frontmost_pid_cache();
@@ -239,12 +246,16 @@ impl super::backend::Native {
                                 pid as libc::pid_t,
                                 wid,
                                 || {
-                                    drag_foreground(prompt, pid, drag, observe)?;
                                     // Hold the front until AppKit finishes the
                                     // drop: restoring the previous app while the
                                     // session is still open cancels it.
-                                    await_drag_session_end(pid);
-                                    Ok(())
+                                    drag_foreground_restoring_cursor(
+                                        prompt,
+                                        pid,
+                                        drag,
+                                        observe,
+                                        |_| await_drag_session_end(pid),
+                                    )
                                 },
                             )
                             .map(|()| BackgroundDrag::Gesture);
@@ -367,7 +378,7 @@ impl super::backend::Native {
         wid: u32,
         prior_front: Option<i32>,
     ) -> Result<DeliveryOutcome, Refusal> {
-        let pointer_before = spawn_blocking(super::cursor_tools::pointer_location)
+        let pointer_before = spawn_blocking(super::cursor_tools::settled_pointer_location)
             .await
             .ok()
             .flatten();
@@ -380,10 +391,10 @@ impl super::backend::Native {
         );
         let result = cua_driver_core::os_backend::OsBackend::drag(self, drag).await;
 
-        // The foreground drag leaves the pointer on the drop point (after the
-        // drop has finished, see `await_drag_session_end`); this step promised
-        // to hand it back, so put it where the user left it.
-        if let Some((x, y)) = pointer_before {
+        // On an isolated desktop the foreground drag hands the pointer back
+        // itself. In `--foreground` host mode it leaves the pointer on the drop
+        // point, but this step promised to hand it back.
+        if let Some((x, y)) = pointer_before.filter(|_| DesktopMode::foreground()) {
             let _ = spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y)).await;
         }
         let pointer_after = spawn_blocking(super::cursor_tools::pointer_location)
@@ -526,22 +537,38 @@ fn observe(cursors: Arc<CursorRegistry>, cursor_key: String) -> impl FnMut(f64, 
     move |x, y| cursors.follow(&cursor_key, x, y)
 }
 
+/// The app showing a drag image, for a drag not addressed to one.
+fn drag_image_owner(windows: &[crate::windows::WindowDescription]) -> Option<i32> {
+    windows
+        .iter()
+        .find(|window| window.layer == DRAGGING_WINDOW_LEVEL)
+        .map(|window| window.pid)
+}
+
 /// Wait (up to 2 s) until `pid` shows no drag image, so a drag-and-drop
 /// session started by a foreground drag has finished dropping, then let its
 /// main thread end the session. A drag that started no session returns almost at once.
 fn await_drag_session_end(pid: i32) {
     // The HID release has already had its own 100 ms to drain.
     // Only a visible drag image needs the additional drop settle.
-    if drag_image_windows(pid).is_empty() {
+    if !await_drag_image_gone(|| !drag_image_windows(pid).is_empty()) {
         return;
+    }
+    // AppKit takes the image away as the drop ends, on the thread that then
+    // ends the session.
+    crate::ax::bindings::main_thread_turn(pid, std::time::Duration::from_millis(150));
+}
+
+/// Wait (up to 2 s) while a drag image is `showing`. Returns whether one was.
+fn await_drag_image_gone(mut showing: impl FnMut() -> bool) -> bool {
+    if !showing() {
+        return false;
     }
     let ms = std::time::Duration::from_millis;
     desktop().poll(std::time::Instant::now() + ms(2000), ms(25), || {
-        drag_image_windows(pid).is_empty().then_some(())
+        (!showing()).then_some(())
     });
-    // AppKit takes the image away as the drop ends, on the thread that then
-    // ends the session.
-    crate::ax::bindings::main_thread_turn(pid, ms(150));
+    true
 }
 
 /// Structured record of a brief foreground step, for the agent and the log.
@@ -639,6 +666,43 @@ fn window_id_required(foreground: bool) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_drag_finds_the_app_showing_a_drag_image() {
+        let window = |pid, layer| crate::windows::WindowDescription {
+            window_id: pid as u32,
+            pid,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let normal = [window(1, 0), window(2, 101)];
+        assert_eq!(drag_image_owner(&normal), None);
+        let dragging = [window(1, 0), window(3, DRAGGING_WINDOW_LEVEL)];
+        assert_eq!(drag_image_owner(&dragging), Some(3));
+    }
+
+    #[test]
+    fn a_drag_session_is_awaited_until_its_image_goes_away() {
+        let mut reads = [true, true, true, false].into_iter();
+        assert!(await_drag_image_gone(|| reads.next().unwrap()));
+        assert_eq!(reads.next(), None, "returned while the image was showing");
+
+        let mut reads = 0;
+        assert!(!await_drag_image_gone(|| {
+            reads += 1;
+            false
+        }));
+        assert_eq!(reads, 1);
+    }
     use cua_driver_core::tool::Tool as _;
 
     #[tokio::test]

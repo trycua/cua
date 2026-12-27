@@ -143,6 +143,12 @@ pub(crate) fn pointer_location() -> Option<(f64, f64)> {
     Some((location.x, location.y))
 }
 
+/// [`pointer_location`] after a pending handback of the pointer has finished.
+pub(super) fn settled_pointer_location() -> Option<(f64, f64)> {
+    crate::input::mouse::await_cursor_handback();
+    pointer_location()
+}
+
 pub(super) fn controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
     cursor_overlay::tools::SessionCursors {
         disabled: state.cursor_overlay_unavailable_reason,

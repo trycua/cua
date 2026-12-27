@@ -24,7 +24,10 @@ use crate::input::pointer_toolkit::{PointerReadingToolkit, ProcessToolkitInfo};
 pub(crate) enum PixelClickRoute {
     /// Explicit foreground rung with an exact window: activate that window,
     /// move the hardware pointer to the mapped global point, and post through
-    /// the global HID event tap. The pointer stays at the target.
+    /// the global HID event tap. On isolated desktops, the pointer is restored
+    /// to its prior position after the target consumes the event unless the
+    /// user moved the physical mouse during the action; `--foreground` host
+    /// mode leaves the pointer at the target.
     ForegroundHid,
     /// Background delivery routed to the target pid, preceded by the off-screen
     /// activation primer so an unfocused window does not swallow the first
@@ -143,7 +146,8 @@ pub(crate) fn pointer_reading_background_refusal(
 pub(crate) fn delivery_note(route: PixelClickRoute) -> &'static str {
     match route {
         PixelClickRoute::ForegroundHid => {
-            "foreground: exact window activated, hardware pointer moved to the target, \
+            "foreground: exact window activated, hardware pointer moved to the target \
+             (restored afterwards on isolated desktops unless the user moved it), \
              HID event tap; not driver-verified — confirm via screenshot"
         }
         PixelClickRoute::BackgroundAppKitActivated => {

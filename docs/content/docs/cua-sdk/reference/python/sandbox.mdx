@@ -1025,6 +1025,9 @@ def apk_install(*apk_paths: str) -> Image
 
 Install APK files via adb (Android only).
 
+URLs must be https. `CUA_ALLOW_LOCALHOST_HTTP_APK=1` also allows http
+from a server on this machine.
+
 #### Image.pwa_install
 
 ```python

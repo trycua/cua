@@ -709,6 +709,10 @@ Creates an AVD and launches the Android emulator, following the
 docker-android pattern. Uses ADB for boot detection, APK install,
 and shell commands.
 
+The emulator's gRPC service listens on loopback only and requires the token
+it generates at launch. `grpc_port` asks for a fixed port; by default the
+emulator picks a free one from console port + 3000 up.
+
 | Attribute | Type | Description |
 | --- | --- | --- |
 | `api_level` | `int` |  |
@@ -749,6 +753,8 @@ List known Android emulator sandboxes from state files, checking if alive.
 ```python
 async def stop(name: str) -> None
 ```
+
+Stop the emulator of sandbox `name`; raise if it keeps running.
 
 #### AndroidEmulatorRuntime.take_screenshot
 

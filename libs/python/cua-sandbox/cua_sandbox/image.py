@@ -488,7 +488,11 @@ class Image:
         return self._add_layer({"type": "winget_install", "packages": list(packages)})
 
     def apk_install(self, *apk_paths: str) -> Image:
-        """Install APK files via adb (Android only)."""
+        """Install APK files via adb (Android only).
+
+        URLs must be https. ``CUA_ALLOW_LOCALHOST_HTTP_APK=1`` also allows http
+        from a server on this machine.
+        """
         self._check_os("apk_install")
         return self._add_layer({"type": "apk_install", "packages": list(apk_paths)})
 
@@ -645,9 +649,11 @@ class Image:
                         f"adb install /tmp/pwa.apk"
                     )
                 else:
+                    from cua_sandbox.runtime._twa_manifest import BUBBLEWRAP_VERSION
+
                     lines.append(
                         f"# bubblewrap: Chrome TWA APK\n"
-                        f"npm install -g @bubblewrap/cli 2>/dev/null || true\n"
+                        f"npm install -g @bubblewrap/cli@{BUBBLEWRAP_VERSION} 2>/dev/null || true\n"
                         f"_BWW_DIR=$(mktemp -d)\n"
                         f"(cd \"$_BWW_DIR\" && bubblewrap init --manifest '{manifest_url}' --directory . --skipPwaValidation && bubblewrap build --skipSigning)\n"
                         f'adb install "$_BWW_DIR/app-release-unsigned.apk"'

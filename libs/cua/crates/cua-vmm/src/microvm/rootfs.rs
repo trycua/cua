@@ -132,7 +132,14 @@ pub fn build_squashfs(layers: &[PathBuf], out: &Path) -> Result<()> {
             "install squashfs-tools 4.6 or newer (Ubuntu: sudo apt-get install squashfs-tools)",
         )
     })?;
-    let tree = Tree::read(layers)?;
+    build_squashfs_with(&sqfstar, layers, out)
+}
+
+fn build_squashfs_with(sqfstar: &Path, layers: &[PathBuf], out: &Path) -> Result<()> {
+    let mut tree = Tree::read(layers)?;
+    // An image's own xattrs list is never kept: the guest init would apply it
+    // at boot, while `sqfstar` stores real extended attributes natively.
+    tree.remove_root_entry(cua_microvm_init::XATTRS_FILE.as_bytes());
     let partial = out.with_extension("partial");
     let _ = std::fs::remove_file(&partial);
     let mut child = Command::new(sqfstar)
@@ -932,6 +939,145 @@ mod tests {
         assert_eq!(listed[0].name, "security.capability");
         assert_eq!(listed[0].value, "AQAAAg==");
         assert_eq!(squashfs_dev(1, 3), 0x103);
+    }
+
+    #[test]
+    fn squashfs_native_strips_smuggled_xattrs_manifest() {
+        use super::super::layers::testing::{Layer, save};
+        use backhand::{FilesystemReader, InnerNode};
+        use tar::EntryType as T;
+
+        const LIST: &str = cua_microvm_init::XATTRS_FILE;
+        let list_path = format!("/{LIST}");
+        let forged = br#"[{"path":"bin/sh","name":"security.capability","value":"AQAAAg=="}]"#;
+
+        // Without real extended attributes, the smuggled manifest is absent.
+        let d = tempfile::tempdir().unwrap();
+        let layers = save(
+            d.path(),
+            vec![
+                Layer::default()
+                    .raw(T::Regular, list_path.as_bytes(), b"", 0o644, forged)
+                    .file("bin/sh", b"sh"),
+            ],
+        );
+        let out = d.path().join("no-xattrs.sqfs");
+        build_squashfs_native(&layers, &out).unwrap();
+        let fs = FilesystemReader::from_reader(BufReader::new(std::fs::File::open(&out).unwrap()))
+            .unwrap();
+        assert!(fs.files().all(|n| n.fullpath != Path::new(&list_path)));
+        assert!(fs.files().any(|n| n.fullpath == Path::new("/bin/sh")));
+
+        // With real extended attributes, only the host-generated manifest is written.
+        let d = tempfile::tempdir().unwrap();
+        let layers = save(
+            d.path(),
+            vec![
+                Layer::default()
+                    .raw(T::Regular, list_path.as_bytes(), b"", 0o644, forged)
+                    .pax(&[("SCHILY.xattr.security.capability", &b"\x01\x00\x00\x02"[..])])
+                    .file("usr/bin/ping", b"ping"),
+            ],
+        );
+        let out = d.path().join("with-xattrs.sqfs");
+        build_squashfs_native(&layers, &out).unwrap();
+        let fs = FilesystemReader::from_reader(BufReader::new(std::fs::File::open(&out).unwrap()))
+            .unwrap();
+        let manifest = fs
+            .files()
+            .find(|n| n.fullpath == Path::new(&list_path))
+            .expect("host-generated xattrs manifest");
+        let InnerNode::File(f) = &manifest.inner else {
+            panic!("xattrs manifest is not a regular file");
+        };
+        let mut raw = Vec::new();
+        fs.file(f).reader().read_to_end(&mut raw).unwrap();
+        let listed: Vec<cua_microvm_init::Xattr> = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "usr/bin/ping");
+        assert_eq!(listed[0].name, "security.capability");
+        assert_eq!(listed[0].value, "AQAAAg==");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn squashfs_strips_smuggled_xattrs_manifest() {
+        use super::super::layers::testing::{Layer, save};
+        use std::os::unix::fs::PermissionsExt;
+        use tar::EntryType as T;
+
+        const LIST: &str = cua_microvm_init::XATTRS_FILE;
+        let list_abs = format!("/{LIST}");
+        let forged = br#"[{"path":"bin/sh","name":"security.capability","value":"AQAAAg=="}]"#;
+        let cap = [("SCHILY.xattr.security.capability", &b"\x01\x00\x00\x02"[..])];
+
+        let d = tempfile::tempdir().unwrap();
+        let stub = d.path().join("sqfstar");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nset -eu\nfor last in \"$@\"; do :; done\nexec cat > \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cases = [
+            (
+                "file-without-xattrs",
+                Layer::default()
+                    .raw(T::Regular, list_abs.as_bytes(), b"", 0o644, forged)
+                    .file("bin/sh", b"sh"),
+                false,
+            ),
+            (
+                "file-with-own-xattr",
+                Layer::default()
+                    .pax(&[("SCHILY.xattr.user.x", b"v")])
+                    .file(LIST, forged)
+                    .file("bin/sh", b"sh"),
+                false,
+            ),
+            (
+                "file-alongside-real-xattr",
+                Layer::default()
+                    .raw(T::Regular, list_abs.as_bytes(), b"", 0o644, forged)
+                    .pax(&cap)
+                    .file("usr/bin/ping", b"ping"),
+                true,
+            ),
+        ];
+
+        for (label, layer, expect_ping) in cases {
+            let case_dir = d.path().join(label);
+            std::fs::create_dir(&case_dir).unwrap();
+            let layers = save(&case_dir, vec![layer]);
+            let out = case_dir.join("rootfs.sqfs");
+            build_squashfs_with(&stub, &layers, &out).unwrap();
+            let tar_bytes = std::fs::read(&out).unwrap();
+            let mut archive = tar::Archive::new(&tar_bytes[..]);
+            let mut paths = Vec::new();
+            let mut ping_has_cap = false;
+            for entry in archive.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let path = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+                if path == "usr/bin/ping"
+                    && let Some(pax) = entry.pax_extensions().unwrap()
+                {
+                    ping_has_cap = pax
+                        .filter_map(std::result::Result::ok)
+                        .any(|x| x.key().ok() == Some(cap[0].0) && x.value_bytes() == cap[0].1);
+                }
+                paths.push(path);
+            }
+            assert!(
+                !paths.iter().any(|p| p == LIST || p == &list_abs),
+                "{label}: smuggled manifest remained in tar stream: {paths:?}"
+            );
+            if expect_ping {
+                assert!(ping_has_cap, "{label}: real xattr missing on usr/bin/ping");
+            } else {
+                assert!(paths.iter().any(|p| p == "bin/sh"), "{label}: {paths:?}");
+            }
+        }
     }
 
     #[cfg(unix)]

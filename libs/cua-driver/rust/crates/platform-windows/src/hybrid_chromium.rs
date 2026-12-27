@@ -25,7 +25,16 @@
 //!
 //! Kept free of Win32 types so the classification tests run on every host.
 
-use cua_driver_core::os_backend::Event;
+/// A kind of input, as the toolkits tell them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Event {
+    Click,
+    Scroll,
+    Drag,
+    Key,
+    KeyCombo,
+    Text,
+}
 
 /// Maximum child-to-parent hops when verifying whether an HWND sits beneath a
 /// Chromium ancestor before reaching its owning top-level frame.
@@ -222,7 +231,7 @@ pub(crate) fn chromium_delivery_decision(
     }
     match kind {
         Event::Drag | Event::Scroll => HybridEventDecision::Drop,
-        Event::Click | Event::Move | Event::Key | Event::Text => HybridEventDecision::Allow,
+        Event::Click | Event::Key | Event::Text => HybridEventDecision::Allow,
         Event::KeyCombo => match probe_focus() {
             HybridFocus::Native => HybridEventDecision::DeferToHost,
             HybridFocus::Chromium | HybridFocus::None | HybridFocus::Unknown => {

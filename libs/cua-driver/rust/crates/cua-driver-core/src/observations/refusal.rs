@@ -21,6 +21,29 @@ pub struct ObservationRefusal {
 }
 
 impl ObservationRefusal {
+    /// The published code.
+    pub fn code(&self) -> &str {
+        let code = self.structured["code"].as_str();
+        code.or_else(|| self.structured["refusal"]["code"].as_str())
+            .unwrap_or_default()
+    }
+
+    /// A capture that can't admit the action that names it.
+    pub(crate) fn capture(code: &str, message: String, hint: Option<&str>) -> Self {
+        let mut refusal = Self::token(code, message);
+        refusal.structured["code"] = json!(code);
+        refusal.structured["effect"] = json!("refused");
+        if let Some(hint) = hint {
+            refusal.structured["hint"] = json!(hint);
+        }
+        refusal
+    }
+
+    pub(crate) fn because(mut self, reason: &str) -> Self {
+        self.structured["reason"] = json!(reason);
+        self
+    }
+
     fn token(code: &str, message: String) -> Self {
         let structured =
             json!({"status": "refused", "refusal": {"code": code, "message": message}});

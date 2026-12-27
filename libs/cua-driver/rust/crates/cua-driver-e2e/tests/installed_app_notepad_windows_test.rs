@@ -100,7 +100,6 @@ fn background_key_chord_is_refused_without_typing_the_bare_key() {
         "{}",
         chord.text()
     );
-    assert_eq!(chord.structured()["event_kind"].as_str(), Some("key_combo"));
 
     save(&mut driver, pid, hwnd, "cua7711");
     assert_eq!(read_saved(&path, hwnd), "abc", "{}", note(hwnd));

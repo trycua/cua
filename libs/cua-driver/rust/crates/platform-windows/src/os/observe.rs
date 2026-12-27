@@ -16,9 +16,9 @@ use crate::{
 use cua_driver_core::{
     accessibility::{Frame, Node},
     os_backend::{
-        windows_target::is_chromium, Extent, IntegrityBar, NativeFacts, NativeTree, Pid,
-        RawCapture, RawTree, Renderer, ShotFault, TreeSource, TreeWalk, Verified, WindowFacts,
-        WindowFault, WindowId, WindowShot, WindowTarget,
+        windows_target::is_chromium, Extent, NativeFacts, NativeTree, RawCapture, RawTree, Refusal,
+        RefusalCode, Renderer, TreeSource, TreeWalk, Verified, WindowFacts, WindowId, WindowShot,
+        WindowTarget,
     },
     walk_defaults::WalkLimits,
 };
@@ -44,18 +44,32 @@ impl Verified for Window {
 
 /// The HWND is looked up through Win32 first; the desktop-wide UIA union (2 s
 /// deadline) is consulted only on a miss (#4416).
-pub(crate) fn verify(target: WindowTarget) -> Result<Window, WindowFault> {
+pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
     let pid = target.pid.0;
     match win32::lookup_window_for_pid(pid, target.window.0) {
         PidWindowLookup::Found(info) => Ok(Window { target, info }),
-        PidWindowLookup::OtherPid(owner) => Err(WindowFault::OwnedBy {
-            pid: Pid(owner),
-            app: None,
-        }),
-        PidWindowLookup::Missing => Err(WindowFault::NotFound {
-            pid_alive: win32::apps::process_name_and_path(pid).is_some(),
-        }),
+        PidWindowLookup::OtherPid(owner) => Err(not_of(pid, target.window.0, Some(owner))),
+        PidWindowLookup::Missing => Err(not_of(pid, target.window.0, None)),
     }
+}
+
+/// The window belongs to `owner`, or to nobody any more.
+pub(super) fn not_of(pid: u32, window: u64, owner: Option<u32>) -> Refusal {
+    let (code, detail) = match owner {
+        Some(owner) => (
+            RefusalCode::WindowPidMismatch,
+            format!("window_id {window} belongs to pid {owner}, not to pid {pid}"),
+        ),
+        None if win32::apps::process_name_and_path(pid).is_none() => (
+            RefusalCode::WindowNotFound,
+            format!("pid {pid} is not running"),
+        ),
+        None => (
+            RefusalCode::WindowNotFound,
+            format!("pid {pid} has no window_id {window}"),
+        ),
+    };
+    Refusal::new(code, detail).target(pid, window)
 }
 
 struct Rows(Vec<UiaNode>);
@@ -80,27 +94,18 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
     } else {
         SnapshotKind::Uia
     };
-    let refused = tree.nodes.is_empty() && input::is_uia_walk_refusal(&tree.tree_markdown);
-    let barred = refused.then(|| {
-        let why = tree.tree_markdown.clone();
-        if why.starts_with(input::UIA_UIPI_BLOCKED) {
-            IntegrityBar::Higher(why)
-        } else {
-            IntegrityBar::Unknown(why)
-        }
-    });
     let minimized = minimized || input::window_is_iconic(hwnd);
     RawTree {
         snapshot: Some(
             UiaSnapshot::from_nodes(&mut tree.nodes, kind).with_read_while_minimized(minimized),
         ),
-        markdown: tree.tree_markdown,
+        text: tree.text,
         walk: budget.outcome(),
         complete: tree.elements_complete,
         page_pending: false,
-        source: TreeSource::Uia {
-            barred,
-            msaa,
+        source: TreeSource::Window {
+            barred: tree.barred,
+            legacy: msaa,
             occluded,
         },
         nodes: Box::new(Rows(tree.nodes)),
@@ -109,9 +114,17 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
 
 /// A minimized window has nothing to capture, and the error says so: the
 /// caller restores it instead of retrying (#1973).
-pub(crate) fn capture(window: &Window) -> Result<WindowShot, ShotFault> {
+pub(crate) fn capture(window: &Window) -> Result<WindowShot, Refusal> {
     let hwnd = window.target.window.0;
-    let (image, source, crop) = capture::screenshot_window_image_with_source(hwnd)?;
+    let read = capture::screenshot_window_image_with_source(hwnd);
+    let (image, source, crop) = read.map_err(|error| {
+        let code = if input::window_is_iconic(hwnd) {
+            RefusalCode::WindowMinimized
+        } else {
+            RefusalCode::CaptureUnavailable
+        };
+        Refusal::new(code, error.to_string()).target(window.target.pid.0, hwnd)
+    })?;
     let native = image.dimensions()?;
     // The exact crop of the source: DWM can inset both edges, and another
     // read of the window can race a resize.
@@ -143,7 +156,7 @@ pub(crate) fn facts(window: &Window) -> WindowFacts {
         )),
         scale: win32::window_display_scale(hwnd),
         renderer: if is_chromium(&app) {
-            Renderer::Chromium
+            Renderer::Web
         } else {
             Renderer::System
         },

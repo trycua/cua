@@ -8,10 +8,7 @@ use crate::{
 };
 use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, UndoWatch},
-    os_backend::{
-        is_protected_host, Launch, LaunchDetail, LaunchFault, LaunchStep, Launched, Refusal,
-        WindowRecord,
-    },
+    os_backend::{is_protected_host, Launch, Launched, Refusal, RefusalCode, WindowRecord},
 };
 use std::{
     collections::HashMap,
@@ -27,9 +24,7 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
     // Opening files can trigger a second activation after startup.
     let slow = !request.is_plain();
 
-    // Guard synchronous activations before LaunchServices reports the pid.
-    // Finder has to activate for a moment to open a folder: the guard after
-    // the launch gives the front back.
+    // Guards activations before LaunchServices reports the pid; Finder needs one to open a folder.
     let prior = KEY_FOCUS.prior();
     let finder = bundle_id
         .as_deref()
@@ -48,12 +43,10 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
     .map_err(Refusal::task)?
     .map_err(|error| failed(&error))?;
 
-    let self_activation_suppressed = match prior {
-        Some(prior) if pid != prior && watch.is_armed() => {
-            Some(keep_in_background(pid, prior, watch, early, slow).await)
-        }
-        _ => None,
-    };
+    if let Some(prior) = prior.filter(|prior| pid != *prior && watch.is_armed()) {
+        keep_in_background(pid, prior, watch, early, slow).await;
+    }
+    let inspector = |port| format!("WebKit inspector available on port {port}.");
     let (name, bundle_id) = identity(app.as_ref(), bundle_id.as_deref(), launch.name.as_deref());
     Ok(Launched {
         name,
@@ -62,24 +55,51 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
         // It can exit while its windows or the focus are waited for.
         running: Some(apps::process_exists(pid).is_ok()),
         windows,
-        native: LaunchDetail::Macos {
-            inspector_port: launch.webkit_inspector_port,
-            self_activation_suppressed,
-        },
+        app_pid: None,
+        notes: launch
+            .webkit_inspector_port
+            .map(inspector)
+            .into_iter()
+            .collect(),
     })
 }
 
-fn locate(launch: &Launch) -> Result<(AppLocator, Option<String>), LaunchFault> {
+fn locate(launch: &Launch) -> Result<(AppLocator, Option<String>), Refusal> {
+    let refused =
+        |reason, detail| Refusal::new(RefusalCode::OperationFailed, detail).reason(reason);
     if let Some(id) = &launch.bundle_id {
-        let app = apps::resolve_bundle_id_to_locator(id)
-            .ok_or_else(|| LaunchFault::NotInstalled(id.clone()))?;
+        let app = apps::resolve_bundle_id_to_locator(id).ok_or_else(|| {
+            refused(
+                "app_not_installed",
+                format!("no app with bundle_id '{id}' is installed"),
+            )
+        })?;
         return Ok((app, Some(id.clone())));
     }
     let name = launch.name.clone().unwrap_or_default();
-    let app = apps::locate_by_name(&name).map_err(|miss| LaunchFault::NameMissed { name, miss })?;
+    let app = apps::locate_by_name(&name).map_err(|miss| {
+        let near = miss.suggestions.join(", ");
+        match miss.ambiguous {
+            true => refused(
+                "app_name_ambiguous",
+                format!("'{name}' names several apps: {near}"),
+            ),
+            false if near.is_empty() => refused(
+                "app_not_installed",
+                format!("no app named '{name}' is installed"),
+            ),
+            false => refused(
+                "app_not_installed",
+                format!("no app named '{name}' is installed; the closest are {near}"),
+            ),
+        }
+    })?;
     let id = app.bundle_id();
     match id.as_deref().is_some_and(is_protected_host) {
-        true => Err(LaunchFault::ProtectedHost),
+        true => Err(refused(
+            "protected_host",
+            "the driver's own host app can't be launched through it".into(),
+        )),
         false => Ok((app, id)),
     }
 }
@@ -106,7 +126,7 @@ async fn keep_in_background(
     watch: UndoWatch,
     early: Option<SuppressionLease>,
     slow: bool,
-) -> bool {
+) {
     let lease = |why| KEY_FOCUS.suppress(Some(pid), None, prior, why, watch.clone());
     let in_front = || apps::frontmost_pid_fresh() == Some(pid);
     // Overlap the leases so no notification slips between them.
@@ -135,7 +155,6 @@ async fn keep_in_background(
             desktop().changed_since(before, tick).await;
         }
     }
-    let suppressed = !in_front();
     if slow && watch.is_armed() {
         tokio::spawn(async move {
             let _lease =
@@ -156,7 +175,6 @@ async fn keep_in_background(
                 .await;
         });
     }
-    suppressed
 }
 
 /// LaunchServices answers before WindowServer has the new windows. Those with
@@ -198,19 +216,18 @@ fn identity(app: Option<&AppInfo>, id: Option<&str>, name: Option<&str>) -> (Str
     )
 }
 
-fn failed(error: &anyhow::Error) -> LaunchFault {
-    let step = match error.downcast_ref() {
-        Some(LaunchError::Cocoa(_)) => LaunchStep::Rejected,
-        Some(LaunchError::NoApp) => LaunchStep::NoApp,
-        Some(LaunchError::Timeout) => LaunchStep::TimedOut,
-        Some(LaunchError::BadUrl(_)) => LaunchStep::BadUrl,
-        Some(LaunchError::Helper(_)) => LaunchStep::Helper,
-        None => LaunchStep::Other,
+/// LaunchServices may still start an app it did not answer for in time.
+fn failed(error: &anyhow::Error) -> Refusal {
+    let detail = format!("the launch failed: {error:#}");
+    let (refusal, reason) = match error.downcast_ref() {
+        Some(LaunchError::Cocoa(_)) => (Refusal::failed(detail), "launch_rejected"),
+        Some(LaunchError::NoApp) => (Refusal::uncertain(detail), "launch_result_missing"),
+        Some(LaunchError::Timeout) => (Refusal::uncertain(detail), "launch_callback_timeout"),
+        Some(LaunchError::BadUrl(_)) => (Refusal::failed(detail), "app_url_invalid"),
+        Some(LaunchError::Helper(_)) => (Refusal::failed(detail), "launch_helper_failed"),
+        None => (Refusal::failed(detail), "launch_failed"),
     };
-    LaunchFault::LaunchServices {
-        step,
-        error: format!("{error:#}"),
-    }
+    refusal.reason(reason)
 }
 
 #[cfg(test)]
@@ -237,10 +254,9 @@ mod tests {
     #[test]
     fn a_launch_services_error_keeps_its_step_under_context() {
         let error = anyhow::Error::new(LaunchError::Timeout).context("Failed to launch a.b");
-        let LaunchFault::LaunchServices { step, error } = failed(&error) else {
-            panic!("not a LaunchServices fault");
-        };
-        assert_eq!(step, LaunchStep::TimedOut);
-        assert!(error.starts_with("Failed to launch a.b: "), "{error}");
+        let refusal = failed(&error);
+        let fault = refusal.fault().unwrap();
+        assert_eq!(fault.reason, Some("launch_callback_timeout"));
+        assert!(fault.detail.contains("Failed to launch a.b: "), "{refusal}");
     }
 }

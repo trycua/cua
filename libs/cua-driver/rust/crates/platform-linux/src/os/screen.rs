@@ -105,7 +105,7 @@ fn capture() -> anyhow::Result<RawDesktop> {
                     by: format!("KWin {}", distorted.kwin_version),
                     outputs: distorted.outputs,
                 }),
-            x11_windows_only: coverage == DisplayCoverage::X11WindowsOnly,
+            legacy_windows_only: coverage == DisplayCoverage::X11WindowsOnly,
         },
     })
 }

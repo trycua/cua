@@ -37,7 +37,7 @@
 
 use crate::{
     authorization::{ModeBehavior, PermissionMode},
-    os_backend::{Desktop, DesktopTool, Refusal, Withheld},
+    os_backend::{Desktop, DesktopTool, Refusal, RefusalCode},
     protocol::ToolResult,
     recording::DispatchClick,
     tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
@@ -321,10 +321,12 @@ pub fn is_consent_alert(content: Option<&AlertContent>, consent_labels: &[String
 /// The refusal for input aimed at a prompt of `owner` (its process name), in
 /// the authorization refusal shape.
 pub fn refusal(owner: &str) -> Refusal {
-    Withheld::SecurityPrompt {
-        owner: owner.to_owned(),
-    }
-    .into()
+    Refusal::new(
+        RefusalCode::SecurityPromptProtected,
+        format!(
+            "a system prompt of {owner} asks the user for access, so only the user may answer it"
+        ),
+    )
 }
 
 /// A tool the guard can stop. Only well-formed commands need the display-wide
@@ -703,7 +705,7 @@ mod tests {
         let structured = result.fields();
         assert_eq!(structured["status"], "refused");
         assert_eq!(structured["refusal"]["code"], SECURITY_PROMPT_PROTECTED);
-        assert_eq!(structured["refusal"]["owner"], "SecurityAgent");
+        assert!(result.to_string().contains("SecurityAgent"));
     }
 
     #[tokio::test]

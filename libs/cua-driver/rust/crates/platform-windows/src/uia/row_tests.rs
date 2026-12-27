@@ -3,7 +3,7 @@
 
 //! How a UIA element reaches a published row and a line of the text tree.
 
-use super::{format_node_line, redact_password_value, text_entry_is_password, UiaNode};
+use super::{redact_password_value, text_entry_is_password, UiaNode, PLATFORM};
 use serde_json::json;
 
 fn node(actions: Vec<String>) -> UiaNode {
@@ -11,21 +11,9 @@ fn node(actions: Vec<String>) -> UiaNode {
         element_index: Some(1),
         control_type: "Button".to_owned(),
         name: Some("OK".to_owned()),
-        value: None,
-        automation_id: None,
-        help_text: None,
         actions,
         enabled: Some(true),
-        selected: None,
-        is_password: None,
-        element_ptr: 0,
-        center_x: 0,
-        center_y: 0,
-        rect: None,
-        msaa_role: None,
-        depth: 0,
-        parent_element_index: None,
-        in_web_content: false,
+        ..Default::default()
     }
 }
 
@@ -99,26 +87,35 @@ fn is_password_false_is_kept_only_for_edit_controls() {
 }
 
 #[test]
-fn markdown_line_marks_password_fields_only() {
+fn a_text_row_marks_password_fields_only() {
     let mut n = node(vec!["set_value".to_owned()]);
     n.control_type = "Edit".to_owned();
     n.name = Some("Password".to_owned());
     n.is_password = Some(true);
     assert_eq!(
-        format_node_line(&n),
+        &*n.row().text(PLATFORM),
         "- [1] Edit \"Password\" [password actions=[set_value]]"
     );
     n.is_password = Some(false);
     assert_eq!(
-        format_node_line(&n),
+        &*n.row().text(PLATFORM),
         "- [1] Edit \"Password\" [actions=[set_value]]"
     );
 
     n.element_index = None;
     n.is_password = Some(true);
-    assert_eq!(format_node_line(&n), "- Edit \"Password\" [password]");
+    assert_eq!(&*n.row().text(PLATFORM), "- Edit \"Password\" [password]");
     n.is_password = Some(false);
-    assert_eq!(format_node_line(&n), "- Edit \"Password\"");
+    assert_eq!(&*n.row().text(PLATFORM), "- Edit \"Password\"");
+
+    // An automation id tells a state apart without matching the label (#6385).
+    n.automation_id = Some("lock".to_owned());
+    n.selected = Some(false);
+    n.enabled = Some(false);
+    assert_eq!(
+        &*n.row().text(PLATFORM),
+        "- Edit \"Password\" [id=lock enabled=false selected=false]"
+    );
 }
 
 #[test]

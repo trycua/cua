@@ -472,21 +472,9 @@ fn walker_node(element_index: Option<usize>, element_ptr: usize) -> crate::uia::
         element_index,
         control_type: "Text".to_owned(),
         name: Some("row".to_owned()),
-        value: None,
-        automation_id: None,
-        help_text: None,
-        actions: Vec::new(),
         enabled: Some(true),
-        selected: None,
-        is_password: None,
         element_ptr,
-        center_x: 0,
-        center_y: 0,
-        rect: None,
-        msaa_role: None,
-        depth: 0,
-        parent_element_index: None,
-        in_web_content: false,
+        ..Default::default()
     }
 }
 

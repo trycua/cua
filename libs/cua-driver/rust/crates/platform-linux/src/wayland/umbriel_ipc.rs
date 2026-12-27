@@ -11,7 +11,7 @@
 //! PID matches `WAYLAND_DISPLAY`, and finishes by its deadline.
 
 use super::capture::{exact_toplevel, screencopy_output};
-use super::compositor::{focused_pid, tree_transaction, Body, Focused, Listing, WaylandCompositor};
+use super::compositor::{focus_in_tree, focused_pid, Focused, Listing, WaylandCompositor};
 use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
 use super::geometry::Rect;
 use super::identity::windows as ids;
@@ -442,17 +442,16 @@ impl WaylandCompositor for Adapter {
         Outcome::when(is_session(), || activate(id, pid))
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         if !is_session() {
             return Outcome::NotApplicable;
         }
         let windows = list_windows().unwrap_or_default();
-        tree_transaction(req, target, &windows, focused, focus, body)
+        focus_in_tree(req, target, &windows, focused, focus)
     }
 
     /// Copy the toplevel through its ext-foreign-toplevel-list identifier,

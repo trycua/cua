@@ -1,90 +1,89 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The refusals that native errors stand for.
+//! What a refusal of one window's input says beside its cause.
 
 use crate::{
-    apps,
-    ax::snapshot::RetainedElement,
-    input::{
-        ax_actions::{ensure_ax_action_enabled, ElementDisabled, KeyFocusUnconfirmed},
-        skylight,
-    },
-    security_prompt,
+    apps, ax::snapshot::RetainedElement, input::ax_actions::ensure_ax_action_enabled,
+    input::skylight,
 };
-use cua_driver_core::os_backend::{Disabled, InputFault, NoBackground, Refusal};
+use cua_driver_core::{
+    action_record::EscalationKind,
+    os_backend::{Refusal, RefusalCode},
+};
 
-/// The refusal an input error stands for, or `None` for a plain failure.
-pub(crate) fn input_refusal(error: &anyhow::Error) -> Option<Refusal> {
-    security_prompt::refusal(error)
-        .or_else(|| skylight::foreground_target_refusal(error))
-        .or_else(|| focus_unconfirmed(error))
+/// A call whose own arguments can't be used.
+pub(crate) fn bad_argument(detail: impl Into<std::borrow::Cow<'static, str>>) -> Refusal {
+    Refusal::new(RefusalCode::InvalidArguments, detail)
 }
 
-fn focus_unconfirmed(error: &anyhow::Error) -> Option<Refusal> {
-    let unconfirmed = error.downcast_ref::<KeyFocusUnconfirmed>()?;
-    let detail = unconfirmed.to_string();
-    Some(InputFault::FocusUnconfirmed { detail }.into())
+pub(crate) fn needs_window() -> Refusal {
+    bad_argument("this input is addressed to one exact window").reason("window_id_required")
 }
 
-/// The refusal for a control that reported `AXEnabled=false` right before the
-/// dispatch, or `None` for any other error. Nothing was sent.
-///
-/// Some controls (menu and toolbar items) are disabled only while their app is
-/// in the background, so a background call into an app that is not frontmost
-/// is told about the foreground. Otherwise fronting cannot help.
-pub(crate) fn element_disabled(
-    tool: &'static str,
-    (pid, window_id): (i32, u32),
-    error: &anyhow::Error,
+/// A script another app did not run, or may have run.
+pub(crate) fn script_refused(code: &'static str, detail: String) -> Refusal {
+    match code {
+        "automation_consent_required" => Refusal::new(RefusalCode::PermissionDenied, detail),
+        "automation_timeout" | "save_unconfirmed" | "rename_unconfirmed" => {
+            Refusal::uncertain(detail)
+        }
+        _ => Refusal::failed(detail),
+    }
+    .reason(code)
+}
+
+/// The refusal `error` stands for, with its target. Some controls are disabled only while their app
+/// is behind, so only then the foreground is recommended.
+pub(crate) fn input_failed(
+    (pid, window): (i32, Option<u32>),
     foreground: bool,
-) -> Option<Refusal> {
-    error.downcast_ref::<ElementDisabled>()?;
-    let behind = !foreground && apps::frontmost_pid() != Some(pid);
-    let fault = InputFault::Disabled {
-        tool,
-        pid: pid as u32,
-        window: Some(window_id.into()),
-        why: if behind {
-            Disabled::WhileInBackground
+    error: impl Into<Refusal>,
+) -> Refusal {
+    let refusal: Refusal = error.into();
+    if refusal.is(RefusalCode::ElementDisabled) {
+        let refusal = refusal.target(pid as u32, window.map(u64::from));
+        return if !foreground && apps::frontmost_pid() != Some(pid) {
+            refusal.escalate(EscalationKind::RetryWithForegroundDelivery)
         } else {
-            Disabled::Element
-        },
-    };
-    Some(fault.into())
+            refusal
+        };
+    }
+    refusal
 }
 
-/// Read `AXEnabled` of a token's element again and refuse a disabled one before
-/// any cursor or input work: the snapshot's value can be stale. A foreground
-/// call into an app that is not frontmost skips the read, because activation
-/// can enable the control. Such a caller must read it after the activation,
-/// right before the input.
+/// Refuse a disabled element before any input: the snapshot can be stale. Activation can enable the
+/// control of an app that is behind, so a foreground call reads it after that.
 pub(crate) async fn refuse_if_disabled(
-    tool: &'static str,
-    target: (i32, u32),
+    (pid, window): (i32, u32),
     element: &RetainedElement,
     action: &'static str,
     foreground: bool,
 ) -> Result<(), Refusal> {
-    if foreground && apps::frontmost_pid() != Some(target.0) {
+    if foreground && apps::frontmost_pid() != Some(pid) {
         return Ok(());
     }
     let element = element.clone();
     let read = move || ensure_ax_action_enabled(element.as_ptr(), action);
-    let refusal = match tokio::task::spawn_blocking(read).await {
-        Ok(Err(error)) => element_disabled(tool, target, &error, foreground),
-        _ => None,
+    let Ok(Err(error)) = tokio::task::spawn_blocking(read).await else {
+        return Ok(());
     };
-    refusal.map_or(Ok(()), Err)
+    let refusal = input_failed((pid, Some(window)), foreground, error);
+    // Any other failed read proves nothing about the control.
+    if refusal.is(RefusalCode::ElementDisabled) {
+        Err(refusal)
+    } else {
+        Ok(())
+    }
 }
 
 /// A background step whose focus record got `SLPSPostEventRecordTo` status
 /// 1002 (invalid connection). Nothing was sent to the target.
-pub(crate) fn windowserver_connection_refusal(pid: i32, window_id: Option<u32>) -> Refusal {
-    NoBackground::WindowServerConnection {
-        pid: pid as u32,
-        window: window_id.map(u64::from),
-        status: skylight::WINDOWSERVER_INVALID_CONNECTION,
-    }
-    .into()
+pub(crate) fn windowserver_connection_refusal(pid: i32, window: Option<u32>) -> Refusal {
+    Refusal::background(format!(
+        "WindowServer answered {} (invalid connection) to this process, which must be restarted",
+        skylight::WINDOWSERVER_INVALID_CONNECTION
+    ))
+    .reason("windowserver_connection_invalid")
+    .target(pid as u32, window.map(u64::from))
 }

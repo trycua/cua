@@ -509,14 +509,6 @@ fn await_web_content_until(
     false
 }
 
-/// # Safety
-///
-/// `app_element` must be a valid application `AXUIElementRef` for `pid`.
-pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) {
-    let _ =
-        ensure_chromium_ax_enabled_within(pid, app_element, None, WebContentWaitBudget::FullWindow);
-}
-
 /// Outcome of [`ensure_chromium_ax_enabled_within`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]

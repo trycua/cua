@@ -22,10 +22,10 @@ use cua_driver_core::health_report::{
 };
 
 use crate::input::diagnostics::secure_event_input_enabled;
+use crate::permissions::answer::AccessibilityScope;
 use crate::permissions::status::{
     accessibility_scope, input_monitoring_granted, screen_recording_granted,
 };
-use cua_driver_core::os_backend::AccessibilityScope;
 
 const WINDOWSERVER_INVALID_HINT: &str = "This daemon runs without its own app-bundle identity (a bare `cua-driver serve`), so macOS gives it no valid WindowServer connection and every no-raise focus step fails. Run the app-bundle daemon: `cua-driver permissions grant`.";
 

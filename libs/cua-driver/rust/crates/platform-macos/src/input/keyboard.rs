@@ -8,9 +8,7 @@ use core_graphics::{
     event::{CGEvent, CGEventFlags},
     event_source::CGEventSource,
 };
-use cua_driver_core::{
-    desktop_state::Dispatch, os_backend::KeyForwarder, security_prompt::PromptInput,
-};
+use cua_driver_core::{desktop_state::Dispatch, os_backend::Refusal, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +34,27 @@ fn key_gap_sleep() {
 /// Whether `pid` is Apple's Screen Sharing client.
 pub fn is_screen_sharing_pid(pid: i32) -> bool {
     key_forwarder_for_pid(pid) == Some(KeyForwarder::ScreenSharing)
+}
+
+/// An app that sends physical keycodes on to another system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyForwarder {
+    ScreenSharing,
+    IosSimulator,
+}
+
+impl KeyForwarder {
+    /// Background events carry no physical keycodes.
+    pub(crate) fn refusal(self) -> Refusal {
+        let (app, reason) = match self {
+            Self::ScreenSharing => ("Screen Sharing", "SCREEN_SHARING_REQUIRES_FOREGROUND_HID"),
+            Self::IosSimulator => ("the iOS Simulator", "IOS_SIMULATOR_REQUIRES_FOREGROUND_HID"),
+        };
+        Refusal::background(format!(
+            "{app} forwards physical keycodes, which background events do not carry"
+        ))
+        .reason(reason)
+    }
 }
 
 /// The apps that send physical keycodes on to another system. A Unicode string
@@ -1364,7 +1383,8 @@ mod tests {
     /// named by keycode-free names ("return") so the layout is not consulted.
     #[test]
     fn hid_key_primitives_send_nothing_to_a_security_prompt() {
-        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
+        use crate::security_prompt::fixture::PromptShown;
+        use cua_driver_core::os_backend::{Refusal, RefusalCode};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 4] = [
             ("press_key_global", |prompt| {
@@ -1384,12 +1404,10 @@ mod tests {
         for (name, primitive) in primitives {
             let capture = hid_sink::Capture::start();
             let error = primitive(PromptInput::Refuse).expect_err(name);
-            assert_eq!(
-                error
-                    .downcast_ref::<PromptProtected>()
-                    .map(|p| p.owner.as_str()),
-                Some("SecurityAgent"),
-                "{name}: {error}"
+            let refusal = Refusal::from(error);
+            assert!(
+                refusal.is(RefusalCode::SecurityPromptProtected),
+                "{name}: {refusal}"
             );
             assert_eq!(capture.posted(), 0, "{name} typed into the prompt");
             drop(capture);

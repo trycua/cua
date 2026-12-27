@@ -8,7 +8,7 @@
 //! both the `check_permissions` MCP tool and the startup permissions gate
 //! (`super::gate`).
 
-use cua_driver_core::os_backend::AccessibilityScope;
+use super::answer::AccessibilityScope;
 
 /// Snapshot of which TCC grants are active for the current process.
 ///

@@ -13,13 +13,6 @@ use crate::{
 use cua_driver_contract::Platform;
 use serde_json::json;
 
-pub(crate) fn desktop_failed(platform: Platform, error: &dyn std::fmt::Display) -> String {
-    match platform {
-        Platform::Linux => format!("Capture error: {error}"),
-        _ => format!("Desktop screenshot failed: {error}"),
-    }
-}
-
 /// The image as it was delivered, in `shown` or in `file`.
 pub(crate) fn desktop_image(
     platform: Platform,
@@ -40,6 +33,7 @@ pub(crate) fn desktop_image(
         "screen_width": sw,
         "screen_height": sh,
         "scale_factor": image.scale,
+        "frame_scale": frame_scale,
         "screenshot_mime_type": image.encoding.mime_type(),
         "agent_overlay_capture": image.overlay,
     });
@@ -47,56 +41,42 @@ pub(crate) fn desktop_image(
         data["screenshot_original_width"] = json!(image.original.0);
         data["screenshot_original_height"] = json!(image.original.1);
     }
+    let mut summary = format!("Desktop screenshot {w}x{h}");
     if let Some(path) = &file {
         data["screenshot_file_path"] = json!(path);
+        summary.push_str(&format!(" written to {path}"));
     }
-    if let Some(id) = &capture_id {
-        data["capture_id"] = json!(id);
+    summary.push_str(&format!(" (screen {sw}x{sh}"));
+    if !observation_only && (frame_scale - 1.0).abs() > 0.001 {
+        summary.push_str("; x and y of a desktop action are pixels of this screenshot");
     }
-    let mut note = String::new();
+    wire::append_overlay_note(&mut summary, &image.overlay);
     let mut listed = String::new();
-    wire::append_overlay_note(&mut note, &image.overlay);
     if let DesktopDetail::Session {
         windows,
         distorted,
-        x11_windows_only,
+        legacy_windows_only,
     } = &image.detail
     {
         data["windows"] = wire::window_records(windows);
         listed = wire::desktop_windows(windows, frame_scale);
         if let Some(distorted) = distorted {
-            note.push_str(&wire::distorted(distorted));
             data["distorted_outputs"] = json!(distorted.outputs);
+            summary.push_str(&format!(
+                "; {} captures rotated output {} distorted, and desktop input there is refused",
+                distorted.by,
+                distorted.outputs.join(", ")
+            ));
         }
-        if *x11_windows_only {
-            note.push_str(&format!("; this frame has {}", wire::X11_WINDOWS_ONLY));
+        if *legacy_windows_only {
             data["capture_coverage"] = json!("x11_windows_only");
+            summary.push_str(&format!("; this frame has {}", wire::X11_WINDOWS_ONLY));
         }
     }
-    let mut summary = match platform {
-        Platform::Linux => {
-            data["frame_scale"] = json!(frame_scale);
-            if !observation_only && (frame_scale - 1.0).abs() > 0.001 {
-                note.insert_str(
-                    0,
-                    &format!(
-                        "; x/y for scope:\"desktop\" actions are pixels of THIS screenshot \
-                         (mapped ×{frame_scale:.2} back to the screen automatically)"
-                    ),
-                );
-            }
-            let output = file.map(|p| format!(" written to {p}")).unwrap_or_default();
-            format!("✅ Desktop screenshot {w}x{h}{output} (screen {sw}x{sh}{note}){listed}")
-        }
-        Platform::Macos => format!(
-            "desktop screenshot {w}x{h} px (screen {sw}x{sh} pts @ {}x){note}",
-            image.scale
-        ),
-        Platform::Windows => {
-            format!("desktop screenshot {w}x{h} px (screen {sw}x{sh} px){note}")
-        }
-    };
+    summary.push(')');
+    summary.push_str(&listed);
     if let Some(id) = &capture_id {
+        data["capture_id"] = json!(id);
         append_capture_id(&mut summary, id);
     }
     let mut content: Vec<_> = shown.into_iter().collect();

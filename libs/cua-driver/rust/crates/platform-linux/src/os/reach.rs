@@ -5,14 +5,17 @@
 //! anything is sent to it.
 
 use crate::{
-    input::{self, delivery::BackgroundUnavailable, delivery::DeliveryMode},
+    input::{
+        self,
+        delivery::{no_background_route, BackgroundUnavailable, DeliveryMode},
+    },
     toolkit,
-    wayland::{self, is_inject_mode, is_wayland},
+    wayland::{self, agent_seat, is_inject_mode, is_wayland},
 };
 use cua_driver_core::{
     background_input::Aimed,
     desktop_state::spawn_blocking,
-    os_backend::{InputFault, Refusal, Setup},
+    os_backend::{Refusal, RefusalCode},
 };
 use std::time::Duration;
 
@@ -158,17 +161,19 @@ pub(crate) fn is_modifier(key: &str) -> bool {
 /// The refusal of background keys that no route can carry, with what the
 /// host can set up to get one.
 pub(crate) fn no_background_keyboard() -> Refusal {
-    let probe = std::thread::spawn(crate::health_report::probe_a11y_bus);
-    let mut setup = Vec::new();
+    let mut detail = "background keys reach this app only from the agent's own keyboard".to_owned();
     if !is_wayland() {
         if !input::uinput_accessible() {
-            setup.push(Setup::Uinput);
+            detail += "; the driver can't write to /dev/uinput";
         }
-        if !probe.join().unwrap_or(false) {
-            setup.push(Setup::AccessibilityBus);
+        // It blocks on the session bus, which an async worker must not.
+        let bus = std::thread::spawn(crate::health_report::probe_a11y_bus);
+        if !bus.join().unwrap_or(false) {
+            detail += "; the accessibility bus is not running";
         }
     }
-    BackgroundUnavailable::FocusedInputOnly.refusal_with(setup)
+    let foreground = agent_seat::foreground_input_available();
+    no_background_route("focused_input_only", detail, foreground)
 }
 
 /// How long a key waits for the app's last element action to return. Most
@@ -226,11 +231,17 @@ async fn admit_keys_of(pid: Option<u32>) -> Result<(), Refusal> {
             running.first().copied()
         }
     };
-    let focus_unread = pid.is_none();
-    match running {
-        Some(pid) => Err(InputFault::ActionRunning { pid, focus_unread }.into()),
-        None => Ok(()),
-    }
+    let Some(running) = running else {
+        return Ok(());
+    };
+    let detail = match pid {
+        Some(_) => "the app still runs its last element action, and a key now could hang it",
+        None => "an app still runs its last element action, and nobody can say who has the focus",
+    };
+    let refusal = Refusal::new(RefusalCode::AppUnresponsive, detail);
+    Err(refusal
+        .reason("app_running_element_action")
+        .target(running, None))
 }
 
 #[cfg(test)]

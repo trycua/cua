@@ -7,14 +7,15 @@ use super::{
     backend::Native,
     budget::foreground_budget,
     cursor,
-    element::{screen_point, screenshot_scale},
-    refuse::{desktop_refusal, input_refusal, worked},
+    element::{rounded, screen_point, screenshot_scale},
+    refuse::worked,
 };
 use crate::{
     input::{
         action::spawn_blocking_bounded, clamp_hover_dwell, focus_guard::guarded,
         send_real_pointer_hover, send_virtual_pointer_hover, HoverObservation, VirtualPointerHover,
     },
+    interaction::Front,
     wayland::{
         agent_seat::{self, Action, DeliveryRoute::Background},
         is_wayland, seat_input, window_local_to_output, DesktopInputSpace,
@@ -24,10 +25,10 @@ use async_trait::async_trait;
 use cua_driver_core::{
     action_record::{ActionTransport, EvidenceKind},
     desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, Hover, Input, Note, Perform, Refusal},
+    os_backend::{notes, Aimed, DeliveryOutcome, Hover, Hovers, Input, Perform, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 pub(crate) enum Aim {
     /// Only the drawn cursor moves, to this place on the screen.
@@ -44,8 +45,7 @@ impl Perform<Hover> for Native {
     type Aim = Aim;
 
     async fn on_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
-        let (x, y) = input.point.unwrap_or_default();
-        let at = (x.round() as i32, y.round() as i32);
+        let at = rounded(input.point.unwrap_or_default());
         let wayland = is_wayland();
         // X11 with dwell_ms: move the user's real pointer, wait, and return
         // what the hover caused (the only way to see a GTK3 tooltip).
@@ -65,9 +65,7 @@ impl Perform<Hover> for Native {
             };
             crate::desktop::desktop().move_cursor_desktop(req, &space, at)
         });
-        let sent = sent.await.map_err(Refusal::task)?;
-        sent.map(DeliveryOutcome::untargeted)
-            .map_err(desktop_refusal)
+        worked(sent.await).map(DeliveryOutcome::untargeted)
     }
 
     async fn aim(&self, input: &Input<Self, Hover>) -> Result<Aim, Refusal> {
@@ -78,9 +76,9 @@ impl Perform<Hover> for Native {
         let scale = screenshot_scale(&self.state, &input.call, input.pid, Some(xid))?;
         let local = (x * scale, y * scale);
         let screen = if is_wayland() {
-            let (x, y) = (local.0.round() as i32, local.1.round() as i32);
+            let (x, y) = rounded(local);
             let aimed = spawn_blocking(move || window_local_to_output(xid, x, y)).await;
-            let (x, y) = aimed.map_err(Refusal::task)?.map_err(input_refusal)?.point;
+            let (x, y) = worked(aimed)?.point;
             Some((f64::from(x), f64::from(y)))
         } else {
             screen_point(xid, local).await
@@ -88,9 +86,9 @@ impl Perform<Hover> for Native {
         Ok(Aim::Window { xid, local, screen })
     }
 
-    async fn show(&self, input: &Input<Self, Hover>, aim: &Aim) {
-        let id = cursor::key(&input.call);
-        let screen = match aim {
+    async fn show(&self, act: &Aimed<Self, Hover>) {
+        let id = cursor::key(&act.input.call);
+        let screen = match &act.aim {
             Aim::Cursor(screen) => {
                 OVERLAY.send(&id, OverlayCommand::Unpin);
                 Some(*screen)
@@ -105,14 +103,19 @@ impl Perform<Hover> for Native {
         }
     }
 
+    /// No hover needs the foreground.
+    fn front(&self, _act: &Aimed<Self, Hover>) -> Option<Front> {
+        None
+    }
+}
+
+#[async_trait]
+impl Hovers for Native {
     /// X11 hovers through a second pointer of the agent's own, and Hyprland
     /// through the lane's agent seat. Neither touches the user's pointer,
     /// focus or stacking. Other desktops have no hover route.
-    async fn behind(
-        &self,
-        input: Input<Self, Hover>,
-        aim: Aim,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_hover(&self, act: Aimed<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
+        let Aimed { input, aim } = act;
         let Aim::Window { xid, local, screen } = aim else {
             return Ok(DeliveryOutcome::untargeted(
                 ActionTransport::AgentCursorOverlay,
@@ -120,7 +123,7 @@ impl Perform<Hover> for Native {
         };
         if let Some(screen) = screen.filter(|_| !is_wayland()) {
             let id = cursor::key(&input.call);
-            return hover_x11(id, input.pid, xid, screen, input.action.dwell_ms).await;
+            return hover_x11(id, input.pid, xid, rounded(screen), input.action.dwell_ms).await;
         }
         if seat_input::route(input.call.delivery) != Some(Background) {
             return Ok(unseen());
@@ -144,21 +147,13 @@ impl Perform<Hover> for Native {
                 .lost(error.to_string())),
         }
     }
-
-    async fn in_front(
-        &self,
-        input: Input<Self, Hover>,
-        aim: Aim,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        self.behind(input, aim).await
-    }
 }
 
 /// Only the drawn cursor moved. An app that saw no hover must be named as
 /// such: agents trusted an overlay-only move and clicked without the hover
 /// the task needed.
 fn unseen() -> DeliveryOutcome {
-    DeliveryOutcome::untargeted(ActionTransport::AgentCursorOverlay).note(Note::HoverNeedsDesktop)
+    DeliveryOutcome::untargeted(ActionTransport::AgentCursorOverlay).note(notes::CURSOR_ONLY)
 }
 
 fn dwell(target_window: u64, (x, y): (i32, i32), dwell_ms: Option<u64>) -> VirtualPointerHover {
@@ -180,10 +175,10 @@ async fn hover_x11(
     cursor_id: String,
     pid: u32,
     xid: u64,
-    (x, y): (f64, f64),
+    at: (i32, i32),
     dwell_ms: Option<u64>,
 ) -> Result<DeliveryOutcome, Refusal> {
-    let hover = dwell(xid, (x.round() as i32, y.round() as i32), dwell_ms);
+    let hover = dwell(xid, at, dwell_ms);
     let sent = spawn_blocking_bounded("hover", budget(&hover), move |req| {
         guarded(req, Some(pid), || {
             send_virtual_pointer_hover(req, &cursor_id, &hover)
@@ -202,6 +197,11 @@ async fn hover_x11(
     Ok(observed(seen, &texts))
 }
 
+/// GTK 3 shows a tooltip only to the core pointer.
+const TOOLTIP_NEEDS_DESKTOP: &str =
+    "Nothing visible changed. A tooltip may need the real pointer: \
+     hover with scope:\"desktop\" and dwell_ms if the user agrees.";
+
 /// What an X11 hover showed: one atomic observation, so no later call has to
 /// assume where a pointer was left.
 fn observed(seen: HoverObservation, tooltips: &[String]) -> DeliveryOutcome {
@@ -213,12 +213,12 @@ fn observed(seen: HoverObservation, tooltips: &[String]) -> DeliveryOutcome {
         let quoted = tooltips.iter().map(|text| format!("tooltip \"{text}\""));
         quoted.collect()
     };
-    let note = if !appeared.is_empty() {
-        Note::Appeared(appeared.join(", "))
+    let note: Cow<str> = if !appeared.is_empty() {
+        format!("This appeared: {}.", appeared.join(", ")).into()
     } else if own_pointer {
-        Note::TooltipNeedsDesktop
+        TOOLTIP_NEEDS_DESKTOP.into()
     } else {
-        Note::NothingChanged
+        notes::NOTHING_CHANGED.into()
     };
     let transport = if own_pointer {
         ActionTransport::LinuxX11MpxUinput
@@ -258,12 +258,12 @@ fn a_hover_reports_what_it_showed_and_which_pointer_moved() {
     };
     let shown = observed(seen(true, true), &["AB-1234".to_owned()]);
     assert_eq!(shown.record.transport, ActionTransport::LinuxX11MpxUinput);
-    assert_eq!(shown.notes, [Note::Appeared("tooltip \"AB-1234\"".into())]);
+    assert_eq!(shown.notes, ["This appeared: tooltip \"AB-1234\"."]);
     assert_eq!(shown.image, Some(vec![1, 2, 3]));
 
     let none = observed(seen(true, false), &[]);
-    assert_eq!(none.notes, [Note::TooltipNeedsDesktop]);
+    assert_eq!(none.notes, [TOOLTIP_NEEDS_DESKTOP]);
     let real = observed(seen(false, false), &[]);
     assert_eq!(real.record.transport, ActionTransport::LinuxXTest);
-    assert_eq!(real.notes, [Note::NothingChanged]);
+    assert_eq!(real.notes, [notes::NOTHING_CHANGED]);
 }

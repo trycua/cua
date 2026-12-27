@@ -269,7 +269,7 @@ fn tk_window_pixel_click_background_is_refused_without_delivery() {
         "{}",
         click.raw
     );
-    assert_eq!(structured["toolkit"], "tk", "{}", click.raw);
+    assert!(click.text().contains("tk: "), "{}", click.raw);
     assert_eq!(
         structured["escalation"]["recommended"], "foreground",
         "{}",

@@ -7,7 +7,7 @@ use core_graphics::display::{
     CGMainDisplayID,
 };
 use cua_driver_core::os_backend::{
-    DesktopDetail, Display, Pointer, PointerSource, RawDesktop, Refusal, Withheld,
+    DesktopDetail, Display, Pointer, PointerSource, RawDesktop, Refusal, RefusalCode,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -96,7 +96,7 @@ fn backing_scale_from_widths(points: u64, pixels: u64) -> f64 {
 
 pub(crate) fn display() -> Result<Display, Refusal> {
     let (width, height, scale) =
-        main_screen_size().ok_or_else(|| Refusal::failed("No main display detected."))?;
+        main_screen_size().ok_or_else(|| Refusal::failed("no main display detected"))?;
     Ok(Display {
         width,
         height,
@@ -108,7 +108,7 @@ pub(crate) fn display() -> Result<Display, Refusal> {
 
 pub(crate) fn pointer() -> Result<Option<Pointer>, Refusal> {
     let (x, y) = super::cursor::pointer_location()
-        .ok_or_else(|| Refusal::failed("Failed to get cursor position"))?;
+        .ok_or_else(|| Refusal::failed("the pointer position could not be read"))?;
     Ok(Some(Pointer {
         x: x as i64,
         y: y as i64,
@@ -118,13 +118,12 @@ pub(crate) fn pointer() -> Result<Option<Pointer>, Refusal> {
 
 pub(crate) fn capture_display(cap: u32) -> Result<RawDesktop, Refusal> {
     let (width, height, scale) =
-        main_screen_size().ok_or_else(|| Refusal::failed("No main display detected."))?;
+        main_screen_size().ok_or_else(|| Refusal::failed("no main display detected"))?;
     let (capture, overlay) = crate::capture::display_without_overlay(cap).map_err(|error| {
-        let said = error.to_string();
         if error.is::<DisplayAsleep>() {
-            Withheld::DisplayAsleep(said).into()
+            Refusal::new(RefusalCode::DisplayAsleep, error.to_string())
         } else {
-            Refusal::failed(said)
+            Refusal::from(error)
         }
     })?;
     Ok(RawDesktop {

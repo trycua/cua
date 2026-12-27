@@ -8,46 +8,28 @@
 use crate::{
     accessibility::Frame,
     os_backend::{
-        AppList, CursorAnswer, Display, Distorted, KillFault, Monitor, Pid, Pointer, PointerSource,
-        Terminated, WindowDetail, WindowInventory, WindowRecord,
+        AppList, CursorAnswer, Display, Monitor, Pid, Pointer, PointerSource, Terminated,
+        WindowDetail, WindowInventory, WindowRecord,
     },
     protocol::ToolResult,
 };
-use cua_driver_contract::{AgentOverlayCapture, Platform, WindowKind};
+use cua_driver_contract::{AgentOverlayCapture, WindowKind};
 use serde_json::{json, Value};
 
 mod activate;
 mod delivered;
-mod focus_guard;
-mod frame;
-mod input_fault;
 mod launch;
-mod observe;
-mod permissions;
-pub(crate) use activate::{activate_fault, activation};
+pub(crate) mod observe;
+pub(crate) use activate::activation;
 pub(crate) use delivered::delivered;
-pub use focus_guard::{FocusGuardReport, SameAppWindow};
-pub(crate) use frame::frame_fault;
-pub(crate) use input_fault::{blocked, input_fault, withheld};
-pub(crate) use launch::{launch_fault, launch_refused, launched};
-pub use observe::non_ax_escalation;
-#[cfg(test)]
-pub(crate) use observe::page_pending;
+pub(crate) use launch::launched;
 pub(crate) use observe::{
-    closing, desktop_failed, desktop_image, focused_row, nothing_read, pixel_frame_fault,
-    shot_failure, silent_tree, unanswered_walk, window_facts, window_fault, FrameFailure,
-    ResponseParts, Shortfall, Timings,
+    closing, desktop_image, focused_row, shot_code, silent_tree, window_facts, ResponseParts,
+    Shortfall, Timings, TIMED_OUT,
 };
 
-pub use permissions::permissions;
-
 fn answer(text: impl Into<String>, facts: Value) -> ToolResult {
-    let result = ToolResult::text(text);
-    if facts.is_null() {
-        result
-    } else {
-        result.with_structured(facts)
-    }
+    ToolResult::text(text).with_structured(facts)
 }
 
 /// The window's browser took no DevTools connection in the background.
@@ -192,16 +174,7 @@ pub(crate) fn no_window_of(pid: u32, front: Option<(Pid, String)>) -> String {
     )
 }
 
-fn window_line(platform: Platform, window: &WindowRecord) -> String {
-    let (id, app, pid) = (window.id.0, &window.app, pid_text(window.pid));
-    if platform == Platform::Linux {
-        let [x, y, w, h] = whole(&window.frame);
-        return format!(
-            "  window_id={id} pid={pid} \"{}\" {w}x{h}+{x}+{y}{}",
-            window.title,
-            named_app(app)
-        );
-    }
+fn window_line(window: &WindowRecord) -> String {
     let shown = if window.on_screen {
         ""
     } else {
@@ -218,52 +191,29 @@ fn window_line(platform: Platform, window: &WindowRecord) -> String {
         } => " [passive popup]",
         _ => "",
     };
-    let title = quoted_title(&window.title);
-    format!("- {app} (pid {pid}) {title} [window_id: {id}]{shown}{kind}")
+    let [x, y, w, h] = whole(&window.frame);
+    format!(
+        "- {} (pid {}) {} [window_id: {}] {w}x{h}+{x}+{y}{shown}{kind}",
+        window.app,
+        pid_text(window.pid),
+        quoted_title(&window.title),
+        window.id.0
+    )
 }
 
-pub(crate) fn window_list(platform: Platform, inventory: WindowInventory) -> ToolResult {
+pub(crate) fn window_list(inventory: WindowInventory) -> ToolResult {
     let WindowInventory {
         windows,
         current_space,
         mut notes,
     } = inventory;
-    let total = windows.len();
-    let mut lines = vec![match platform {
-        Platform::Linux => format!("Found {total} windows:"),
-        Platform::Macos => format!("Found {total} window(s)."),
-        Platform::Windows => {
-            let pids: std::collections::HashSet<_> = windows.iter().map(|w| w.pid).collect();
-            let shown = windows.iter().filter(|w| w.on_screen).count();
-            format!(
-                "✅ Found {total} window(s) across {} app(s); {shown} on-screen. (SkyLight Space \
-                 SPIs unavailable — on_current_space / space_ids omitted.)",
-                pids.len()
-            )
-        }
-    }];
-    if platform == Platform::Windows {
-        lines.append(&mut notes);
-    }
-    lines.extend(windows.iter().map(|window| window_line(platform, window)));
+    let mut lines = vec![format!("Found {} window(s).", windows.len())];
+    lines.extend(windows.iter().map(window_line));
     lines.append(&mut notes);
-    let mut facts = json!({"windows": window_records(&windows)});
-    if platform != Platform::Linux {
-        facts["current_space_id"] = json!(current_space);
-    }
-    if platform == Platform::Windows {
-        facts["_legacy_windows"] = windows
-            .iter()
-            .map(|listed| {
-                let record = window(listed);
-                let mut flat = record["bounds"].clone();
-                for key in ["window_id", "pid", "title", "is_on_screen", "minimized"] {
-                    flat[key] = record[key].clone();
-                }
-                flat
-            })
-            .collect();
-    }
+    let facts = json!({
+        "windows": window_records(&windows),
+        "current_space_id": current_space,
+    });
     ToolResult::text(lines.join("\n")).with_structured(facts)
 }
 
@@ -293,57 +243,45 @@ pub(crate) fn desktop_windows(windows: &[WindowRecord], frame_scale: f64) -> Str
     text
 }
 
-pub(crate) fn app_list(platform: Platform, apps: AppList) -> ToolResult {
+pub(crate) fn app_list(apps: AppList) -> ToolResult {
     let total = apps.len();
-    let mac = platform == Platform::Macos;
     let mut lines = Vec::new();
     let mut processes = Vec::new();
     let mut rows = Vec::with_capacity(total);
     for (app, windows) in apps {
         if app.running {
-            let bundle = app
-                .bundle_id
-                .as_deref()
-                .filter(|_| mac)
-                .map(|b| format!(" [{b}]"))
-                .unwrap_or_default();
+            let bundle = app.bundle_id.as_ref();
+            let bundle = bundle.map(|id| format!(" [{id}]")).unwrap_or_default();
             lines.push(format!("- {} (pid {}){bundle}", app.name, app.pid));
-            if !mac {
-                processes.push(json!({"pid":app.pid,"name":app.name}));
-            }
+            processes.push(json!({"pid": app.pid, "name": app.name}));
         }
         let mut row = json!(app);
-        if !mac {
-            // Earlier clients expect explicit nulls and a window array.
-            for field in ["bundle_id", "kind", "last_used", "launch_path"] {
-                if row.get(field).is_none() {
-                    row[field] = Value::Null;
-                }
+        // Clients expect explicit nulls.
+        for field in ["bundle_id", "kind", "last_used", "launch_path"] {
+            if row.get(field).is_none() {
+                row[field] = Value::Null;
             }
+        }
+        if let Some(windows) = windows {
             row["windows"] = window_records(&windows);
         }
         rows.push(row);
     }
     let count = lines.len();
+    let installed = total - count;
     lines.insert(
         0,
-        format!(
-            "✅ Found {total} app(s): {count} running, {} installed-not-running.",
-            total - count
-        ),
+        format!("✅ Found {total} app(s): {count} running, {installed} installed-not-running."),
     );
-    let mut data = json!({"apps": rows});
-    if !mac {
-        data["processes"] = Value::Array(processes);
-    }
-    ToolResult::text(lines.join("\n")).with_structured(data)
+    ToolResult::text(lines.join("\n"))
+        .with_structured(json!({"apps": rows, "processes": processes}))
 }
 
-pub(crate) fn pointer(platform: Platform, pointer: Option<Pointer>) -> ToolResult {
+pub(crate) fn pointer(pointer: Option<Pointer>) -> ToolResult {
     let Some(Pointer { x, y, source }) = pointer else {
         return answer(
-            "Cursor position unknown on Wayland — no pointer move has been issued in this process \
-             yet.",
+            "The pointer's position is unknown: this session does not report it, and this \
+             process has not moved it yet.",
             json!({"source": "synthetic", "available": false}),
         );
     };
@@ -351,21 +289,13 @@ pub(crate) fn pointer(platform: Platform, pointer: Option<Pointer>) -> ToolResul
         PointerSource::Os => ("", None),
         PointerSource::X11 => ("", Some("x11")),
         PointerSource::Compositor => (" in the desktop frame", Some("compositor")),
-        PointerSource::LastSent => (
-            " (synthetic — last pointer move in this process)",
-            Some("synthetic"),
-        ),
-    };
-    let mark = if platform == Platform::Macos {
-        ""
-    } else {
-        "✅ "
+        PointerSource::LastSent => (", where this process last put it", Some("synthetic")),
     };
     let mut facts = json!({"x": x, "y": y});
     if let Some(source) = source {
         facts["source"] = source.into();
     }
-    answer(format!("{mark}Cursor at ({x}, {y}){said}"), facts)
+    answer(format!("✅ Cursor at ({x}, {y}){said}"), facts)
 }
 
 pub(crate) fn display(display: Display) -> ToolResult {
@@ -416,77 +346,31 @@ pub(crate) fn display(display: Display) -> ToolResult {
 }
 
 pub(crate) fn terminated(pid: u32, how: Terminated) -> ToolResult {
-    match how {
-        Terminated::Requested => answer(format!("✅ Sent SIGKILL to pid {pid}."), Value::Null),
-        Terminated::Ended => answer(format!("✅ Terminated pid {pid}."), Value::Null),
-        Terminated::Observed(sign) => answer(
-            format!("✅ Terminated pid {pid} with SIGKILL (confirmed: {sign})."),
-            json!({
-                "status": "terminated",
-                "effect": "confirmed",
-                "pid": pid,
-                "terminated": true,
-                "observation": sign,
-            }),
-        ),
-    }
-}
-
-pub(crate) fn kill_fault(pid: u32, fault: &KillFault) -> (String, Value) {
-    let (code, message) = match fault {
-        KillFault::NotFound => (
-            "process_not_found",
-            format!("kill_app: pid {pid} does not exist; no signal was sent."),
-        ),
-        KillFault::Unverifiable(error) => (
-            "process_identity_unavailable",
-            format!(
-                "kill_app: cannot read the identity of pid {pid} to verify termination: {error}; \
-                 no signal was sent."
-            ),
-        ),
-        KillFault::Rejected(error) => (
-            "signal_failed",
-            format!(
-                "kill_app: ending pid {pid} failed: {error}. The process may not exist, or the \
-                 daemon lacks permission to end it (another user's and protected processes)."
-            ),
-        ),
-        KillFault::StillRunning(waited) => (
-            "termination_unconfirmed",
-            format!(
-                "kill_app: SIGKILL was accepted for pid {pid}, but the same process was still \
-                 alive {} ms later.",
-                waited.as_millis()
-            ),
-        ),
+    let (did, seen) = match how {
+        Terminated::Requested => ("Asked the system to end", None),
+        Terminated::Ended => ("Ended", None),
+        Terminated::Observed(sign) => ("Ended", Some(sign)),
     };
-    let mut fields = json!({
-        "code": code,
-        "status": "failed",
-        "pid": pid,
-        "terminated": false,
-        "message": message,
-    });
-    if matches!(fault, KillFault::StillRunning(_)) {
-        fields["effect"] = json!("suspected_noop");
-    }
-    (message, fields)
+    let effect = seen.map_or("unverifiable", |_| "confirmed");
+    let seen_text = seen
+        .map(|sign| format!(" (seen: {sign})"))
+        .unwrap_or_default();
+    answer(
+        format!("✅ {did} pid {pid}{seen_text}."),
+        json!({
+            "status": "terminated",
+            "effect": effect,
+            "pid": pid,
+            "terminated": how != Terminated::Requested,
+            "observation": seen,
+        }),
+    )
 }
 
 /// What a capture of a session shows when only its X11 clients can be read.
 pub const X11_WINDOWS_ONLY: &str = "X11 windows only: the X server cannot read its root window \
      (rootless Xwayland) and no compositor capture route answered, so native Wayland windows are \
      missing from it and X11 windows under them show through";
-
-pub(crate) fn distorted(distorted: &Distorted) -> String {
-    format!(
-        "; {} captures rotated output {} distorted: this screenshot does not match the screen \
-         there, and desktop input there is refused",
-        distorted.by,
-        distorted.outputs.join(", ")
-    )
-}
 
 /// Append the one-line caveat an agent reading only the text content needs:
 /// nothing for a clean capture, the reason when overlay pixels may be present.
@@ -505,7 +389,7 @@ pub fn append_overlay_note(summary: &mut String, report: &AgentOverlayCapture) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::os_backend::{Monitors, Refusal, WindowId};
+    use crate::os_backend::{Monitors, WindowId};
 
     fn listed(native: WindowDetail) -> WindowRecord {
         WindowRecord {
@@ -560,9 +444,9 @@ mod tests {
             notes: vec![no_window_of(7, Some((Pid(9), "Notepad.exe".into())))],
             ..Default::default()
         };
-        let (text, facts) = wire(window_list(Platform::Windows, inventory));
+        let (text, facts) = wire(window_list(inventory));
         assert!(text.contains("pid 7") && text.contains("\"Notepad.exe\" (pid 9)"));
-        assert_eq!(facts["_legacy_windows"], json!([]));
+        assert_eq!(facts["windows"], json!([]));
     }
 
     #[test]
@@ -609,49 +493,14 @@ mod tests {
     #[test]
     fn a_pointer_nobody_reports_is_not_a_position() {
         let at = |source| Some(Pointer { x: 4, y: 5, source });
-        let (text, facts) = wire(pointer(Platform::Macos, at(PointerSource::Os)));
+        let (text, facts) = wire(pointer(at(PointerSource::Os)));
         assert_eq!(
             (text.as_str(), facts),
-            ("Cursor at (4, 5)", json!({"x": 4, "y": 5}))
+            ("✅ Cursor at (4, 5)", json!({"x": 4, "y": 5}))
         );
-        let (_, facts) = wire(pointer(Platform::Linux, at(PointerSource::LastSent)));
+        let (_, facts) = wire(pointer(at(PointerSource::LastSent)));
         assert_eq!(facts["source"], "synthetic");
-        assert_eq!(wire(pointer(Platform::Linux, None)).1["available"], false);
-    }
-
-    #[test]
-    fn a_process_that_did_not_end_is_a_failure_with_its_code() {
-        let failed = |fault| wire(Refusal::Kill { pid: 7, fault }).1;
-        for (fault, code) in [
-            (KillFault::NotFound, "process_not_found"),
-            (KillFault::Rejected("EPERM".into()), "signal_failed"),
-            (
-                KillFault::Unverifiable("EIO".into()),
-                "process_identity_unavailable",
-            ),
-        ] {
-            let facts = failed(fault);
-            assert_eq!(
-                (&facts["code"], &facts["terminated"]),
-                (&json!(code), &json!(false))
-            );
-            assert!(facts.get("effect").is_none());
-        }
-        let survived = failed(KillFault::StillRunning(std::time::Duration::from_secs(2)));
-        assert_eq!(survived["code"], "termination_unconfirmed");
-        assert_eq!(survived["effect"], "suspected_noop");
-    }
-
-    #[test]
-    fn a_display_that_stays_off_is_a_typed_refusal() {
-        let (text, facts) = wire(Refusal::Withheld(
-            crate::os_backend::Withheld::DisplayAsleep("display_asleep: off".into()),
-        ));
-        assert_eq!(
-            (&facts["code"], &facts["status"]),
-            (&json!("display_asleep"), &json!("refused"))
-        );
-        assert_eq!(facts["refusal"]["message"], text);
+        assert_eq!(wire(pointer(None)).1["available"], false);
     }
 
     #[test]

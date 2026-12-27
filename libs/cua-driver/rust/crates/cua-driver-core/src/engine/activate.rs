@@ -7,12 +7,12 @@
 //! X11, Wayland and Windows confirm an activation in one native transaction.
 //! macOS cannot: an accepted request is a receipt, activation leaves a
 //! minimized window in the Dock, and AppKit, WindowServer and Accessibility
-//! can each name another front window. [`bring_window`] and [`bring_app`] are
-//! that workflow, over the steps an [`AppFront`] offers.
+//! can each name another front window. [`bring_window`] is that workflow, over
+//! the steps an [`AppFront`] offers.
 
 use crate::{
     desktop_state::{desktop, DesktopSnapshot, Window},
-    os_backend::{ActivateWindow, Foreground, OsBackend, Refusal, WindowTarget},
+    os_backend::{ActivateWindow, OsBackend, Refusal, WindowTarget},
     protocol::ToolResult,
     wire,
 };
@@ -23,56 +23,33 @@ pub(crate) async fn bring_to_front<B: OsBackend>(
     target: ActivateWindow,
 ) -> Result<ToolResult, Refusal> {
     desktop().note_activation();
-    let held = os.acquire_foreground(&target).await?;
-    Ok(wire::activation(&target, held.activation()))
+    Ok(wire::activation(os.bring_forward(&target).await?))
 }
 
-/// Why an activation was not even asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ActivateFault {
-    /// The process is not running.
-    ProcessNotFound,
-    /// It runs, and the OS never listed it as an application.
-    NotAnApplication,
-    WindowNotFound,
-    /// The window is of this process, not of the one the call names.
-    WindowOwnedBy(u32),
-    /// Its layer is above or below that of ordinary windows.
-    NotOrdinary(i32),
-    /// The call names only the app, which has no window.
-    NoWindow,
+/// What asking for the front did, and what was seen of it afterwards.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Activation {
+    pub pid: u32,
+    /// `None` when a whole app was asked for.
+    pub window: Option<u64>,
+    /// The native route that was taken.
+    pub path: &'static str,
+    /// A native request was accepted, which alone proves nothing.
+    pub accepted: bool,
+    /// The target was seen in front.
+    pub landed: bool,
+    /// Its window was minimized, and no longer is.
+    pub restored: bool,
+    /// The windows in front before and after, where the OS says.
+    pub previous: Option<u64>,
+    pub now: Option<u64>,
+    /// Which facts kept it from being seen in front.
+    pub unmet: Vec<&'static str>,
+    /// What else the caller should know, as a whole sentence.
+    pub note: Option<String>,
 }
 
-/// What an activation did, and what was seen of it afterwards.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Activation {
-    /// The X11 window manager made the window active.
-    X11 {
-        window: u64,
-        prior: Option<u64>,
-    },
-    /// The Wayland compositor did.
-    Wayland {
-        window: u64,
-    },
-    /// The compositor's agent seat did. `by_user`: the app was admitted by the
-    /// user's own list, not qualified by Cua.
-    Seat {
-        by_user: bool,
-    },
-    /// Windows was asked for the foreground and gave it to `now`.
-    Win32 {
-        window: u64,
-        before: u64,
-        now: u64,
-        raised: bool,
-        restored: bool,
-    },
-    MacWindow(WindowActivation),
-    MacApp(AppActivation),
-}
-
-/// The native steps of a macOS activation. `window` is a CGWindowID.
+/// The native steps of an activation that names the app and the window apart.
 pub trait AppFront {
     /// The front process and window as every native source reports them.
     fn observe(&mut self, window: u64) -> FrontView;
@@ -88,93 +65,47 @@ pub trait AppFront {
     fn make_key(&mut self, window: u64) -> bool;
     /// Ask for the app and exactly this window in front.
     fn request_window(&mut self, window: u64) -> Requested;
-    /// Ask for the app and all its windows in front.
-    fn request_app(&mut self) -> bool;
+    /// The published name of the way the window came to the front.
+    fn path(requested: Requested, raised: bool) -> &'static str;
     /// Raise the window among those of its app.
     fn raise(&mut self, window: u64) -> bool;
-    /// How many windows of the app a user can see.
-    fn visible(&mut self) -> usize;
-    /// The ordinary windows of the app that are not on screen.
-    fn off_screen(&mut self) -> Vec<OffScreenWindow>;
-    fn scan_dock(&mut self) -> DockScan;
 }
 
 /// Which of the native requests for an exact window were accepted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Requested {
-    /// SkyLight took the process to the front.
+    /// The window server took the process to the front.
     pub process: bool,
-    /// SkyLight made the window key.
+    /// The window server made the window key.
     pub key: bool,
-    /// Cocoa activated the app.
-    pub cocoa: bool,
-}
-
-impl Requested {
-    fn path(self, raised: bool) -> &'static str {
-        match (self.process, self.key, self.cocoa, raised) {
-            (true, true, true, true) => "skylight_process_exact_cocoa_ax",
-            (true, true, _, _) => "skylight_process_exact",
-            (true, false, _, true) => "skylight_process_ax",
-            (true, false, _, false) => "skylight_process",
-            (false, true, true, true) => "skylight_exact_cocoa_ax",
-            (false, true, _, _) => "skylight_exact",
-            (false, false, true, true) => "cocoa_ax",
-            (false, false, true, false) => "cocoa",
-            (false, false, false, true) => "ax",
-            (false, false, false, false) => "none",
-        }
-    }
-}
-
-/// What came of asking for one exact window in front.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowActivation {
-    pub target: WindowTarget,
-    /// The native route that was taken.
-    pub(crate) path: &'static str,
-    /// A native request was accepted, which alone proves nothing.
-    pub(crate) accepted: bool,
-    pub(crate) seen: FrontView,
-    pub(crate) minimized: Minimized,
-    pub(crate) timed_out: bool,
-}
-
-impl WindowActivation {
-    pub(crate) fn front(&self) -> Front {
-        self.seen.front(self.target, self.minimized)
-    }
-
-    pub(crate) fn outcome(&self) -> Outcome {
-        self.front().outcome(self.accepted, self.timed_out)
-    }
-
-    /// The window was seen in front.
-    pub fn landed(&self) -> bool {
-        self.outcome() == Outcome::Activated
-    }
-
-    /// Which facts kept the window from being verified.
-    pub(crate) fn failing(&self) -> Vec<&'static str> {
-        let mut failing = self.front().failing(self.timed_out);
-        if self.minimized.now == Some(true) {
-            failing.push("not_minimized");
-        }
-        failing
-    }
+    /// The app activated itself.
+    pub app: bool,
 }
 
 /// Bring one exact window to the front. A window that already is there is not
 /// activated again: that would move the focus inside it.
-pub fn bring_window(app: &mut impl AppFront, target: WindowTarget) -> WindowActivation {
+pub fn bring_window<A: AppFront>(app: &mut A, target: WindowTarget) -> Activation {
     let window = target.window.0;
-    let done = |path, accepted, seen, minimized, timed_out| WindowActivation {
-        target,
-        path,
-        accepted,
-        seen,
-        minimized,
-        timed_out,
+    let done = |path, accepted, seen: FrontView, minimized: Minimized, timed_out| {
+        let mut unmet = seen.front(target, minimized).failing(timed_out);
+        if minimized.now == Some(true) {
+            unmet.push("not_minimized");
+        }
+        Activation {
+            pid: target.pid.0,
+            window: Some(window),
+            path,
+            accepted,
+            landed: unmet.is_empty(),
+            restored: minimized.restored,
+            previous: None,
+            now: seen.frontmost,
+            note: seen.occluder.filter(|_| unmet.is_empty()).map(|over| {
+                let (pid, window) = over.key();
+                format!("Window {window} of pid {pid} lies over part of it.")
+            }),
+            unmet,
+        }
     };
     if let Some((accepted, (seen, minimized))) = remains_front(
         app,
@@ -200,21 +131,27 @@ pub fn bring_window(app: &mut impl AppFront, target: WindowTarget) -> WindowActi
         app.unhide();
     }
     // Activation leaves a minimized window in the Dock.
-    let minimized = restore(app, window, RESTORE_TIMEOUT, RESTORE_POLL);
+    let minimized = restore(app, window);
     let before = desktop().snapshot();
     let requested = app.request_window(window);
     // An app that ignored the restore while it was hidden or inactive gets it
     // once more when it is active.
     let minimized = minimized.unless_stuck(|| {
         await_process(|| app.frontmost());
-        restore(app, window, RESTORE_TIMEOUT, RESTORE_POLL).now
+        restore(app, window).now
     });
     let raised = app.raise(window);
-    let accepted = requested.process || requested.key || requested.cocoa || raised;
+    let accepted = requested.process || requested.key || requested.app || raised;
     let (seen, timed_out) = await_window(app, target, before);
     // A slow app may have restored it in the meantime.
     let minimized = minimized.unless_stuck(|| app.minimized(window));
-    done(requested.path(raised), accepted, seen, minimized, timed_out)
+    done(
+        A::path(requested, raised),
+        accepted,
+        seen,
+        minimized,
+        timed_out,
+    )
 }
 
 /// Take the front for one action on an exact window, and say whether it was
@@ -244,91 +181,20 @@ fn await_window(
     )
 }
 
-/// What came of asking for a whole app in front.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AppActivation {
-    pub(crate) accepted: bool,
-    /// The app was frontmost at the end.
-    pub(crate) frontmost: bool,
-    /// `None` when it never became frontmost, so nobody looked.
-    pub(crate) windows: Option<AppWindows>,
-}
-
-/// Bring an app to the front and make sure it shows a window, out of the Dock
-/// when it would show none.
-pub fn bring_app(app: &mut impl AppFront) -> AppActivation {
-    // Which windows activation has to bring is only told apart before it.
-    let hidden = app.hidden();
-    let off_screen = match app.visible() {
-        0 => app.off_screen(),
-        _ => Vec::new(),
-    };
-    let accepted = app.request_app();
-    if !await_process(|| app.frontmost()) {
-        return AppActivation {
-            accepted,
-            frontmost: false,
-            windows: None,
-        };
-    }
-    let grace = if hidden { UNHIDE_GRACE } else { Duration::ZERO };
-    let windows = reveal(app, &off_screen, grace, RESTORE_TIMEOUT, RESTORE_POLL);
-    // Another app can take the front while this one is waited for.
-    let waited = windows.restored.is_some() || windows.stuck || windows.awaited;
-    AppActivation {
-        accepted,
-        frontmost: !waited || await_process(|| app.frontmost()),
-        windows: Some(windows),
-    }
-}
-
 // ── Windows in the Dock ──────────────────────────────────────────────────────
 
 /// How long a window may take to reach the screen, out of the Dock or with a
 /// switch to its Space.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a hidden app may take to show a window before its minimized ones
-/// are looked at.
-const UNHIDE_GRACE: Duration = Duration::from_millis(300);
 const RESTORE_POLL: Duration = Duration::from_millis(20);
-
-/// A window its application reports as minimized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DockedWindow {
-    /// `None` when the window did not give its id, so it cannot be addressed.
-    pub window: Option<u64>,
-    /// The application's main window.
-    pub main: bool,
-    /// A standard window, not a dialog or a panel.
-    pub standard: bool,
-}
-
-/// The windows an application lists, by whether they sit in the Dock.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DockScan {
-    /// The minimized windows, in the order the application lists them.
-    pub minimized: Vec<DockedWindow>,
-    /// The windows that are not minimized.
-    pub open: Vec<u64>,
-    /// The list and the state of every window in it could be read.
-    pub complete: bool,
-}
-
-/// A window that was not on screen before its app was activated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OffScreenWindow {
-    pub window: u64,
-    /// It sits on a Space that no display shows.
-    pub on_other_space: bool,
-}
 
 /// What became of a window that may sit in the Dock.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Minimized {
     /// The last reading; `None` when it was not or could not be read.
-    pub(crate) now: Option<bool>,
+    now: Option<bool>,
     /// It read minimized before the request and not minimized after it.
-    pub(crate) restored: bool,
+    restored: bool,
 }
 
 impl Minimized {
@@ -358,7 +224,7 @@ fn on_desktop_change<T>(
 /// Take a minimized window out of the Dock. Only a reading decides whether it
 /// left, never the app's answer to the request. A window that does not read
 /// minimized gets no request.
-fn restore(app: &mut impl AppFront, window: u64, timeout: Duration, poll: Duration) -> Minimized {
+fn restore(app: &mut impl AppFront, window: u64) -> Minimized {
     let mut now = app.minimized(window);
     if now != Some(true) {
         return Minimized {
@@ -367,128 +233,12 @@ fn restore(app: &mut impl AppFront, window: u64, timeout: Duration, poll: Durati
         };
     }
     app.unminimize(window);
-    let restored = on_desktop_change(timeout, poll, || {
+    let restored = on_desktop_change(RESTORE_TIMEOUT, RESTORE_POLL, || {
         now = app.minimized(window);
         (now == Some(false)).then_some(())
     })
     .is_some();
     Minimized { now, restored }
-}
-
-/// The window to restore for an app that shows none: its main window, else
-/// the first standard window, else the first one listed.
-fn primary_minimized(windows: &[DockedWindow]) -> Option<u64> {
-    windows
-        .iter()
-        .filter(|docked| docked.window.is_some())
-        .min_by_key(|docked| (!docked.main, !docked.standard))
-        .and_then(|docked| docked.window)
-}
-
-/// Look into the Dock, windows on other Spaces included: the application can
-/// leave those out of its list, so each one it does not list is asked for its
-/// own state. One that does not read minimized counts as open.
-fn scan(app: &mut impl AppFront, off_screen: &[OffScreenWindow], budget: Duration) -> DockScan {
-    let mut scan = app.scan_dock();
-    let started = Instant::now();
-    for &OffScreenWindow { window, .. } in off_screen.iter().filter(|w| w.on_other_space) {
-        let docked = |seen: &DockedWindow| seen.window == Some(window);
-        if scan.open.contains(&window) || scan.minimized.iter().any(docked) {
-            continue;
-        }
-        // An app that did not answer the scan does not answer this either.
-        let readable = scan.complete && started.elapsed() < budget;
-        scan.complete = readable;
-        if readable && app.minimized(window) == Some(true) {
-            scan.minimized.push(DockedWindow {
-                window: Some(window),
-                main: false,
-                standard: true,
-            });
-        } else {
-            scan.open.push(window);
-        }
-    }
-    scan
-}
-
-/// What an activated app shows on screen.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AppWindows {
-    pub(crate) visible: usize,
-    /// How many read minimized; `None` when that was not or could not be
-    /// read. It is read only when no window is visible at first.
-    pub(crate) minimized: Option<usize>,
-    /// The window restored from the Dock.
-    pub(crate) restored: Option<u64>,
-    /// A window was asked to leave the Dock and was not seen to.
-    pub(crate) stuck: bool,
-    /// The app has a window that is not minimized, on another Space or
-    /// hidden, and was given time to show it.
-    pub(crate) awaited: bool,
-}
-
-/// Make sure an activated app shows a window. One that shows none gets its
-/// primary minimized window restored, unless it has another window on its way
-/// to the screen.
-fn reveal(
-    app: &mut impl AppFront,
-    off_screen: &[OffScreenWindow],
-    grace: Duration,
-    timeout: Duration,
-    poll: Duration,
-) -> AppWindows {
-    let shown = |app: &mut _, wait| {
-        let app: &mut _ = app;
-        on_desktop_change(wait, poll, || {
-            Some(AppFront::visible(app)).filter(|n| *n > 0)
-        })
-        .unwrap_or(0)
-    };
-    // What was read counts even when other windows did not answer.
-    let count = |scan: &DockScan| {
-        (scan.complete || !scan.minimized.is_empty()).then_some(scan.minimized.len())
-    };
-    let at_once = shown(app, grace);
-    if at_once > 0 {
-        return AppWindows {
-            visible: at_once,
-            ..Default::default()
-        };
-    }
-    let found = scan(app, off_screen, timeout);
-    if off_screen
-        .iter()
-        .any(|hidden| found.open.contains(&hidden.window))
-    {
-        return AppWindows {
-            visible: shown(app, timeout),
-            minimized: count(&found),
-            awaited: true,
-            ..Default::default()
-        };
-    }
-    let Some(window) = primary_minimized(&found.minimized) else {
-        return AppWindows {
-            // One can have opened during the scan.
-            visible: shown(app, Duration::ZERO),
-            minimized: count(&found),
-            ..Default::default()
-        };
-    };
-    let restored = restore(app, window, timeout, poll).restored;
-    if restored {
-        app.raise(window);
-    }
-    // A slow app can show the window without having answered in time.
-    let visible = shown(app, if restored { timeout } else { Duration::ZERO });
-    AppWindows {
-        visible,
-        minimized: count(&scan(app, off_screen, timeout)),
-        restored: restored.then_some(window),
-        stuck: !restored,
-        awaited: false,
-    }
 }
 
 // ── Whether an exact window came to the front ────────────────────────────────
@@ -514,7 +264,7 @@ pub struct FrontView {
 
 impl FrontView {
     /// The process in front, unless WindowServer says that it is not `pid`.
-    pub(crate) fn front_pid(&self, pid: u32) -> Option<u32> {
+    fn front_pid(&self, pid: u32) -> Option<u32> {
         match self.owner_in_front {
             Some(true) => Some(pid),
             Some(false) => None,
@@ -523,7 +273,7 @@ impl FrontView {
     }
 
     /// The target is the frontmost ordinary window of the desktop.
-    pub(crate) fn is_frontmost(&self, window: u64) -> bool {
+    fn is_frontmost(&self, window: u64) -> bool {
         self.visible && self.frontmost == Some(window)
     }
 
@@ -561,54 +311,22 @@ const FRONT_STABLE: Duration = Duration::from_millis(100);
 
 /// What one native observation shows about the window asked to the front.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Front {
+struct Front {
     /// Its process is the active one.
-    pub(crate) process_activated: bool,
+    process_activated: bool,
     /// The exact window has the keyboard focus.
-    pub(crate) focused: bool,
+    focused: bool,
     /// It is visible and first among its process's windows on its display.
-    pub(crate) front_in_process: bool,
+    front_in_process: bool,
     /// Every native source of the front process and window names it. Only
     /// this can shorten the stability window.
     unanimous: bool,
-}
-
-/// What the request and the observation after it add up to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Activated,
-    Partial,
-    Failed,
-}
-
-impl Outcome {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Activated => "activated",
-            Self::Partial => "partial",
-            Self::Failed => "failed",
-        }
-    }
 }
 
 impl Front {
     /// Every fact that makes the exact window front holds.
     fn exact(self) -> bool {
         self.process_activated && self.focused && self.front_in_process
-    }
-
-    fn outcome(self, request_accepted: bool, timed_out: bool) -> Outcome {
-        if self.exact() && !timed_out {
-            Outcome::Activated
-        } else if request_accepted
-            || self.process_activated
-            || self.focused
-            || self.front_in_process
-        {
-            Outcome::Partial
-        } else {
-            Outcome::Failed
-        }
     }
 
     /// Which facts kept the window from being verified.
@@ -647,7 +365,7 @@ fn remains_front<A, T>(
 }
 
 /// Wait until `pid` is the active process by the adapter's own reading.
-fn await_process(mut active: impl FnMut() -> bool) -> bool {
+pub fn await_process(mut active: impl FnMut() -> bool) -> bool {
     desktop()
         .poll(Instant::now() + FRONT_TIMEOUT, FRONT_POLL, || {
             active().then_some(())
@@ -910,12 +628,10 @@ mod tests {
         assert!(!state.sample(TARGET, before, bounce, EXACT, t + FRONT_POLL));
         assert!(!state.sample(TARGET, before, bounce, sibling, t + FRONT_POLL * 2));
         assert!(!state.sample(TARGET, before, bounce, EXACT, t + FRONT_STABLE));
-        assert_eq!(EXACT.outcome(true, true), Outcome::Partial);
     }
 
     #[test]
-    fn only_every_fact_together_activates_and_nothing_at_all_fails() {
-        assert_eq!(EXACT.outcome(false, false), Outcome::Activated);
+    fn only_every_fact_together_activates() {
         assert!(EXACT.failing(false).is_empty());
         assert_eq!(EXACT.failing(true), ["stability_confirmed"]);
         for (partial, failing) in [
@@ -942,12 +658,9 @@ mod tests {
             ),
         ] {
             for timed_out in [false, true] {
-                assert_eq!(partial.outcome(false, timed_out), Outcome::Partial);
                 assert_eq!(partial.failing(timed_out), [failing]);
             }
         }
-        assert_eq!(ELSEWHERE.outcome(true, true), Outcome::Partial);
-        assert_eq!(ELSEWHERE.outcome(false, true), Outcome::Failed);
     }
 
     #[test]

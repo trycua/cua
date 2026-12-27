@@ -4,16 +4,17 @@
 //! The answer of `get_window_state`: its parts, in the order hosts of each OS
 //! rely on.
 
-use super::{append_overlay_note, page_pending, preamble, walk, FrameFailure};
+use super::{append_overlay_note, preamble, walk, PAGE_PENDING};
 use crate::{
-    accessibility::{Frame, Node, Projection},
+    accessibility::{Frame, Node, Projection, TreeText},
     engine::observe::{
         place,
         window::{ImageSize, Walked, WindowImage, WindowView},
     },
     observations::SnapshotUpdate,
     os_backend::{
-        backing_scale, AxScope, Extent, NativeTree, RawTree, TreeSource, WindowFacts, WindowTarget,
+        backing_scale, Extent, NativeTree, RawTree, Refusal, TreeScope, TreeSource, WindowFacts,
+        WindowTarget,
     },
     protocol::Content,
     walk_budget::{WalkOutcome, WalkStop},
@@ -41,8 +42,8 @@ pub(crate) fn silent_tree<S>(
     let (stop, source) = match platform {
         Platform::Macos => (
             WalkStop::AppUnresponsive,
-            TreeSource::Ax {
-                scope: AxScope::Unresolved {
+            TreeSource::App {
+                scope: TreeScope::Unresolved {
                     windows: 0,
                     error: None,
                     seen: None,
@@ -52,18 +53,18 @@ pub(crate) fn silent_tree<S>(
         ),
         Platform::Windows => (
             WalkStop::Timeout,
-            TreeSource::Uia {
+            TreeSource::Window {
                 barred: None,
-                msaa: false,
+                legacy: false,
                 occluded: false,
             },
         ),
-        Platform::Linux => (WalkStop::Timeout, TreeSource::Atspi(Default::default())),
+        Platform::Linux => (WalkStop::Timeout, TreeSource::Process(Default::default())),
     };
     RawTree {
         nodes: Box::new(NoRows),
         snapshot: None,
-        markdown: super::no_tree(platform, window),
+        text: TreeText::unanswered(window),
         walk: WalkOutcome {
             stop: Some(stop),
             ..WalkOutcome::timed_out(timeout_ms, waited)
@@ -74,24 +75,16 @@ pub(crate) fn silent_tree<S>(
     }
 }
 
-/// What follows the parts. The macOS error has never described a frame it does
-/// not have, and only macOS says how long each step took.
+/// What follows the parts.
 pub(crate) fn closing(
-    platform: Platform,
-    failed: bool,
     display_only: bool,
     structured: &mut Value,
     timings: impl FnOnce(&mut Value),
 ) {
-    let macos = platform == Platform::Macos;
-    if macos {
-        timings(structured);
-    }
-    if !(macos && failed) {
-        crate::element_frame::publish_window_coordinate_frame(structured);
-        if display_only {
-            window_state_view::mark_display_only(structured);
-        }
+    timings(structured);
+    crate::element_frame::publish_window_coordinate_frame(structured);
+    if display_only {
+        window_state_view::mark_display_only(structured);
     }
 }
 
@@ -114,7 +107,6 @@ impl ResponseParts<'_> {
         query: Option<&str>,
         mut image: Option<&mut WindowImage>,
         facts: Option<&WindowFacts>,
-        nothing_read: bool,
     ) -> Option<Box<dyn NativeTree>> {
         let (pid, window_id) = self.window.key();
         let mut summary = format!("window_id={window_id} pid={pid}");
@@ -130,19 +122,15 @@ impl ResponseParts<'_> {
             }
         }
         let Some(walked) = walked else {
-            // macOS names the window and publishes an empty tree for a
-            // screenshot-only read too.
-            if self.platform == Platform::Macos && !nothing_read {
-                let mut rows = Projection::new([], snapshot, query, "");
-                rows.observations = None;
-                rows.publish(self.structured, self.platform, String::new(), false);
+            // macOS names the window for a screenshot-only read too.
+            if self.platform == Platform::Macos {
                 self.content.push(Content::text(summary));
             }
             return None;
         };
-        walk(self.window, &walked, size.is_some(), facts, self.structured);
+        walk(&walked, facts, self.structured);
         let mut tree = walked.tree;
-        let mut markdown = std::mem::take(&mut tree.markdown);
+        let mut markdown = std::mem::take(&mut tree.text).into_string();
         let mut rows = Projection::new(tree.nodes.rows(), snapshot, query, &markdown);
         if !walked.bound {
             // The rows may be of another window of the app.
@@ -161,9 +149,8 @@ impl ResponseParts<'_> {
         summary.push_str(&markdown);
         self.content.push(Content::text(summary));
         if tree.page_pending {
-            let note = page_pending(self.platform);
-            self.structured["web_content_pending"] = json!(note);
-            self.content.push(Content::text(note));
+            self.structured["web_content_pending"] = json!(PAGE_PENDING);
+            self.content.push(Content::text(PAGE_PENDING));
         }
         rows.publish(self.structured, self.platform, markdown, tree.complete);
         Some(tree.nodes)
@@ -175,16 +162,15 @@ impl ResponseParts<'_> {
         &mut self,
         update: SnapshotUpdate,
         image: Option<WindowImage>,
-        failure: Option<&FrameFailure>,
+        failure: Option<&Refusal>,
         view: &WindowView,
     ) {
         let mut failure_note = None;
         if let Some(failure) = failure {
-            if self.platform != Platform::Windows {
-                self.structured["screenshot_frame_valid"] = json!(false);
-            }
-            self.structured["screenshot_error"] = failure.error.clone();
-            failure_note = failure.note.clone().map(Content::text);
+            self.structured["screenshot_frame_valid"] = json!(false);
+            self.structured["screenshot_error"] = failure.fields();
+            let note = format!("Screenshot unavailable: {failure}");
+            failure_note = Some(Content::text(note));
         }
         if self.platform == Platform::Macos {
             self.content.extend(failure_note.take());

@@ -3,12 +3,18 @@
 
 //! Chords that the window manager acts on, not the app.
 
-use super::reach::is_modifier;
-use crate::{input::delivery::DeliveryMode, x11::WindowInfo};
+use super::{reach::is_modifier, sent::behind};
+use crate::{
+    input::{
+        delivery::DeliveryMode,
+        focus_report::{opened, SameAppWindow},
+    },
+    x11::WindowInfo,
+};
 use cua_driver_core::{
-    action_record::{ActionTransport, ActualDelivery, EvidenceKind},
+    action_record::{ActionTransport, EvidenceKind},
     desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, InputFault, Note, Refusal, SameAppWindow},
+    os_backend::{notes, DeliveryOutcome, Refusal},
 };
 use std::time::Duration;
 
@@ -40,35 +46,22 @@ fn wm_chord_kind(key: &str, modifiers: &[String]) -> Option<WmChord> {
         "super", "super_l", "super_r", "meta", "win", "cmd", "command", "hyper",
     ]);
     let key_lower = key.trim().to_ascii_lowercase();
-    if super_ {
-        return Some(WmChord::Unavailable);
+    let wm_key = matches!(
+        key_lower.as_str(),
+        "f5" | "f7" | "f8" | "f10" | "space" | "escape" | "esc"
+    );
+    match key_lower.as_str() {
+        _ if super_ || (alt && ctrl) => Some(WmChord::Unavailable),
+        "f4" if alt => Some(WmChord::CloseWindow),
+        "tab" if alt => Some(WmChord::Unavailable),
+        _ if alt && !shift && wm_key => Some(WmChord::Unavailable),
+        _ => None,
     }
-    if alt && ctrl {
-        return Some(WmChord::Unavailable);
-    }
-    if alt && !ctrl && key_lower == "f4" {
-        return Some(WmChord::CloseWindow);
-    }
-    if alt
-        && !ctrl
-        && !shift
-        && matches!(
-            key_lower.as_str(),
-            "tab" | "f5" | "f7" | "f8" | "f10" | "space" | "escape" | "esc"
-        )
-    {
-        return Some(WmChord::Unavailable);
-    }
-    if alt && shift && key_lower == "tab" {
-        return Some(WmChord::Unavailable);
-    }
-    None
 }
 
 /// Whether a background chord asks the window manager to close the window
 /// ([`close_window`]). Its other chords are refused.
 pub(crate) fn closes_window(
-    pid: u32,
     key: &str,
     modifiers: &[String],
     delivery: DeliveryMode,
@@ -81,34 +74,22 @@ pub(crate) fn closes_window(
         None => Ok(false),
         Some(WmChord::CloseWindow) => Ok(true),
         Some(WmChord::Unavailable) => {
-            let keys = chord_name(key, modifiers);
-            Err(InputFault::WmChord { keys, pid }.into())
+            let detail =
+                "the window manager handles this chord, and it hears only the user's keyboard";
+            Err(Refusal::background(detail).reason("wm_chord_unavailable"))
         }
     }
 }
 
-pub(crate) fn chord_name(key: &str, modifiers: &[String]) -> String {
-    format!("{}+{}", modifiers.join("+"), key)
-}
-
 /// Alt+F4 in background mode: ask the WM to close the window
 /// (`_NET_CLOSE_WINDOW` -> `WM_DELETE_WINDOW`) and watch it go.
-pub(crate) async fn close_window(
-    pid: u32,
-    xid: u64,
-    keys: String,
-) -> Result<DeliveryOutcome, Refusal> {
+pub(crate) async fn close_window(pid: u32, xid: u64) -> Result<DeliveryOutcome, Refusal> {
     let windows = move || spawn_blocking(move || crate::x11::list_windows(Some(pid)));
     let before: Vec<WindowInfo> = windows().await.unwrap_or_default();
     spawn_blocking(move || crate::x11::close_window(xid, pid))
         .await
         .map_err(Refusal::task)?
-        .map_err(|error| InputFault::CloseWindow {
-            keys,
-            pid,
-            window: xid,
-            detail: format!("{error:#}"),
-        })?;
+        .map_err(|error| Refusal::failed(format!("{error:#}")).reason("close_window_failed"))?;
     let ms = Duration::from_millis;
     let closed = cua_driver_core::pacing::poll_after(ms(2000), ms(20), || async move {
         let viewable = spawn_blocking(move || crate::x11::window_is_viewable(xid)).await;
@@ -116,23 +97,23 @@ pub(crate) async fn close_window(
     })
     .await;
     let after = windows().await.unwrap_or_default();
-    let opened = after
+    let dialog = after
         .into_iter()
         .find(|window| window.is_on_screen && before.iter().all(|old| old.xid != window.xid));
     // The close request is an XSendEvent client message to the root. A window
     // it opened instead is most likely a save or confirm dialog.
-    let sent = DeliveryOutcome::sent(ActionTransport::LinuxXSendEvent, ActualDelivery::Background);
+    let sent = behind(ActionTransport::LinuxXSendEvent);
     let sent = if closed {
         let change = format!("window {xid} of pid {pid} closed after _NET_CLOSE_WINDOW");
         sent.verified(EvidenceKind::WindowChange, change)
-    } else if let Some(window) = &opened {
+    } else if let Some(window) = &dialog {
         let change = format!("window {} opened after the close request", window.xid);
         sent.evidence(EvidenceKind::WindowChange, change)
     } else {
-        sent.note(Note::NothingChanged)
+        sent.note(notes::NOTHING_CHANGED)
     };
-    Ok(sent.noted(opened.map(|window| {
-        Note::OpenedWindow(SameAppWindow {
+    Ok(sent.noted(dialog.map(|window| {
+        opened(&SameAppWindow {
             window: window.xid,
             title: window.title,
             focused: false,
@@ -167,60 +148,40 @@ mod background_keyboard_route_tests {
 
     #[test]
     fn key_combos_split_into_modifiers_and_key() {
-        assert_eq!(
-            split_key_combo("alt+F4"),
-            (vec!["alt".to_owned()], "F4".to_owned())
-        );
-        assert_eq!(
-            split_key_combo("ctrl+shift+t"),
-            (vec!["ctrl".to_owned(), "shift".to_owned()], "t".to_owned())
-        );
-        assert_eq!(split_key_combo("+"), (vec![], "+".to_owned()));
-        assert_eq!(
-            split_key_combo("ctrl++"),
-            (vec!["ctrl".to_owned()], "+".to_owned())
-        );
-        assert_eq!(split_key_combo("Return"), (vec![], "Return".to_owned()));
-        // Not a modifier prefix: left untouched for the keysym resolver.
-        assert_eq!(split_key_combo("a+b"), (vec![], "a+b".to_owned()));
+        for (combo, held, key) in [
+            ("alt+F4", &["alt"][..], "F4"),
+            ("ctrl+shift+t", &["ctrl", "shift"], "t"),
+            ("+", &[], "+"),
+            ("ctrl++", &["ctrl"], "+"),
+            ("Return", &[], "Return"),
+            // Not a modifier prefix: left untouched for the keysym resolver.
+            ("a+b", &[], "a+b"),
+        ] {
+            let held: Vec<_> = held.iter().map(|key| key.to_string()).collect();
+            assert_eq!(split_key_combo(combo), (held, key.to_owned()));
+        }
     }
 
     #[test]
     fn wm_chords_are_recognised() {
-        let m = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            wm_chord_kind("F4", &m(&["alt"])),
-            Some(WmChord::CloseWindow)
-        );
-        assert_eq!(
-            wm_chord_kind("f4", &m(&["Alt_L"])),
-            Some(WmChord::CloseWindow)
-        );
-        assert_eq!(
-            wm_chord_kind("Tab", &m(&["alt"])),
-            Some(WmChord::Unavailable)
-        );
-        assert_eq!(
-            wm_chord_kind("Tab", &m(&["alt", "shift"])),
-            Some(WmChord::Unavailable)
-        );
-        assert_eq!(
-            wm_chord_kind("a", &m(&["super"])),
-            Some(WmChord::Unavailable)
-        );
-        assert_eq!(
-            wm_chord_kind("t", &m(&["ctrl", "alt"])),
-            Some(WmChord::Unavailable)
-        );
-        assert_eq!(
-            wm_chord_kind("F4", &m(&["ctrl", "alt"])),
-            Some(WmChord::Unavailable)
-        );
-        // Application chords stay with the application.
-        assert_eq!(wm_chord_kind("c", &m(&["ctrl"])), None);
-        assert_eq!(wm_chord_kind("F4", &m(&["ctrl"])), None);
-        assert_eq!(wm_chord_kind("f", &m(&["alt"])), None);
-        assert_eq!(wm_chord_kind("F4", &m(&[])), None);
-        assert_eq!(wm_chord_kind("s", &m(&["ctrl", "shift"])), None);
+        use WmChord::{CloseWindow, Unavailable};
+        for (key, held, expected) in [
+            ("F4", &["alt"][..], Some(CloseWindow)),
+            ("f4", &["Alt_L"], Some(CloseWindow)),
+            ("Tab", &["alt"], Some(Unavailable)),
+            ("Tab", &["alt", "shift"], Some(Unavailable)),
+            ("a", &["super"], Some(Unavailable)),
+            ("t", &["ctrl", "alt"], Some(Unavailable)),
+            ("F4", &["ctrl", "alt"], Some(Unavailable)),
+            // Application chords stay with the application.
+            ("c", &["ctrl"], None),
+            ("F4", &["ctrl"], None),
+            ("f", &["alt"], None),
+            ("F4", &[], None),
+            ("s", &["ctrl", "shift"], None),
+        ] {
+            let held: Vec<_> = held.iter().map(|key| key.to_string()).collect();
+            assert_eq!(wm_chord_kind(key, &held), expected, "{held:?}+{key}");
+        }
     }
 }

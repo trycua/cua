@@ -29,9 +29,8 @@ impl Line {
 }
 
 impl Node<'_> {
-    /// Use the native name here. The structured label may fall back to the
-    /// value, an identifier or help and would print the same text twice.
-    pub fn markdown(&self, platform: Platform, name: Option<&str>, help: Option<&str>) -> String {
+    pub(super) fn line(&self, platform: Platform) -> String {
+        let (name, help) = (self.name, self.native_help);
         let mut row = Line::default();
         let text = &mut row.text;
         let indexed = self.index.is_some();

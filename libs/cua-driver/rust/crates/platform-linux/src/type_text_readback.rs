@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
-    os_backend::{DeliveryOutcome, Note},
+    os_backend::{notes, DeliveryOutcome},
     typed_text::ReadbackVerdict,
 };
 
@@ -88,10 +88,12 @@ pub(crate) fn type_text_verdict_result(
     if ctx.chromium_embedder {
         // The a11y bridge can accept and echo the write while the renderer
         // never observes it, so a matching read-back proves nothing here.
-        return sent.note(Note::WebEcho).escalate(
-            EscalationKind::RetryWithPixelTarget,
-            "Electron/web surface: the renderer may not have observed the AX write",
-        );
+        return sent
+            .note("The page may show text that its own code never saw.")
+            .escalate(
+                EscalationKind::RetryWithPixelTarget,
+                "Electron/web surface: the renderer may not have observed the AX write",
+            );
     }
     let target = match ctx.element_index {
         Some(idx) => format!("element [{idx}]"),
@@ -128,14 +130,14 @@ fn judged(
                 EvidenceKind::ValueReadback,
                 format!("{target} reads back the typed text"),
             )
-            .note(Note::ReadsBack(snippet(&seen))),
+            .note(notes::reads_back(&snippet(&seen))),
         ReadbackVerdict::Mismatch { seen, unchanged } => sent
             .effect(ActionEffect::SuspectedNoop)
             .evidence(
                 EvidenceKind::ValueReadback,
                 mismatch(target, &seen, unchanged, after),
             )
-            .note(Note::ReadsBack(snippet(&seen))),
+            .note(notes::reads_back(&snippet(&seen))),
         ReadbackVerdict::Unverifiable => sent,
     }
 }
@@ -260,7 +262,7 @@ mod tests {
     #[test]
     fn a_read_back_confirms_a_native_write_and_no_web_one() {
         let confirmed = type_text_verdict_result(ctx(Some(3), false), seen("-40.0"));
-        assert_eq!(confirmed.notes, [Note::ReadsBack("-40.0".into())]);
+        assert_eq!(confirmed.notes, [notes::reads_back("-40.0")]);
         assert_eq!(
             published(&confirmed),
             json!({

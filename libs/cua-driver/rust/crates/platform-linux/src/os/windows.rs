@@ -48,103 +48,39 @@ pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use cua_driver_core::tool::Tool;
+    use crate::{test_env, wayland::ENABLE_WAYLAND_ENV};
+    use cua_driver_core::{os_backend::Operation, tool::Tool};
     use serde_json::json;
 
     #[tokio::test]
-    async fn reports_error_when_no_display_is_configured() {
-        const CHILD: &str = "CUA_TEST_LIST_WINDOWS_NO_DISPLAY";
-        if std::env::var_os(CHILD).is_some() {
-            let result = crate::registry::ToolState::new()
-                .tool(cua_driver_core::os_backend::Operation::ListWindows)
-                .invoke(json!({}))
-                .await;
+    async fn an_unreachable_display_is_an_error_that_names_it() {
+        const SAID: &str = "CUA_TEST_LIST_WINDOWS_SAID";
+        if let Ok(said) = std::env::var(SAID) {
+            let tool = crate::registry::ToolState::new().tool(Operation::ListWindows);
+            let result = tool.invoke(json!({})).await;
             assert_eq!(result.is_error, Some(true), "{result:?}");
             assert!(result.structured_content.is_none());
-            let text = serde_json::to_value(result).unwrap()["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            assert!(
-                text.contains("X11 window enumeration unavailable"),
-                "{text}"
-            );
+            let result = serde_json::to_value(result).unwrap();
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(said.split('|').all(|part| text.contains(part)), "{text}");
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "os::windows::tests::reports_error_when_no_display_is_configured",
-            ])
-            .env_clear()
-            .env("HOME", dir.path())
-            .env(CHILD, "1");
-        if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-            child.env("LD_LIBRARY_PATH", ld_library_path);
-        }
-        let result = child.output().unwrap();
-        assert!(result.status.success(), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-            "{result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn reports_wayland_display_error_when_hyprland_has_no_wayland_display() {
-        const CHILD: &str = "CUA_TEST_LIST_WINDOWS_HYPRLAND_NO_WAYLAND";
-        if std::env::var_os(CHILD).is_some() {
-            let result = crate::registry::ToolState::new()
-                .tool(cua_driver_core::os_backend::Operation::ListWindows)
-                .invoke(json!({}))
-                .await;
-            assert_eq!(result.is_error, Some(true), "{result:?}");
-            assert!(result.structured_content.is_none());
-            let text = serde_json::to_value(result).unwrap()["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            if crate::desktop::wayland_choice() == Some(false) {
-                assert!(
-                    text.contains("X11 window enumeration unavailable"),
-                    "{text}"
-                );
-                return;
-            }
-            assert!(
-                text.contains("Hyprland window enumeration unavailable")
-                    && text.contains("WAYLAND_DISPLAY"),
-                "{text}"
-            );
-            return;
-        }
+        let x11 = "X11 window enumeration unavailable";
+        let hyprland = "Hyprland window enumeration unavailable|WAYLAND_DISPLAY";
+        let signature = ("HYPRLAND_INSTANCE_SIGNATURE", "test_sig");
+        let switch = |value| (ENABLE_WAYLAND_ENV, value);
         // By default and opted in, the missing variable is named; opted out,
         // the X11 route answers for itself.
-        for choice in ["", "1", "0"] {
+        for (session, said) in [
+            (&[][..], x11),
+            (&[signature, switch("")], hyprland),
+            (&[signature, switch("1")], hyprland),
+            (&[signature, switch("0")], x11),
+        ] {
             let dir = tempfile::tempdir().unwrap();
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child
-            .args([
-                "--exact",
-                "os::windows::tests::reports_wayland_display_error_when_hyprland_has_no_wayland_display",
-            ])
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("XDG_RUNTIME_DIR", dir.path())
-            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", choice)
-            .env("HYPRLAND_INSTANCE_SIGNATURE", "test_sig")
-            .env(CHILD, "1");
-            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-                child.env("LD_LIBRARY_PATH", ld_library_path);
-            }
-            let result = child.output().unwrap();
-            assert!(result.status.success(), "{choice:?}: {result:?}");
-            assert!(
-                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "{result:?}"
-            );
+            let test = "os::windows::tests::an_unreachable_display_is_an_error_that_names_it";
+            let mut child = test_env::child(test, dir.path());
+            test_env::assert_passes(child.envs(session.iter().copied()).env(SAID, said));
         }
     }
 }

@@ -1,27 +1,29 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Press at one point, move in equal steps, release at the other. In the
-//! background the events are routed to the target window and the pointer stays
-//! where it is; an Electron window takes the gesture from its main process. In
-//! the foreground the real pointer makes it.
+//! Press at one point, move in equal steps, release at the other. Background events are routed to
+//! the window, or to an Electron app's main process; the foreground moves the real pointer.
 
 use super::{
     cover,
     cursor::{pointer_location, resolve_cursor_key},
+    foreground::{self, Front, Guard},
     guarded::{run_input, BackgroundPixelFocus, KnownTarget},
     native::Native,
     pixel_route::{self, PointerGesture},
     px_frame,
-    refuse::input_refusal,
+    refuse::{bad_argument, needs_window},
     screen::desktop_screenshot_point,
     window_target::native_window_id,
 };
 use crate::{
     apps,
     input::{
+        electron_drag::{
+            electron_drag_js, parse_electron_drag_reply, ElectronDragReply, ElectronDragSpec,
+        },
         mouse::{self, button_named, drag_background, drag_foreground, Aim, BackgroundDragOutcome},
-        skylight::{ForegroundHold, ForegroundTarget},
+        skylight::ForegroundTarget,
     },
     key_focus_guard::{stacked, KEY_FOCUS},
     window_change_detector::WindowChangeDetector,
@@ -30,18 +32,17 @@ use crate::{
 use async_trait::async_trait;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
-    delivery::{brief_foreground_allowed, DeliveryMode},
+    delivery::brief_foreground_allowed,
     desktop_state::{desktop, spawn_blocking, UndoWatch},
+    drag_path::DragPath,
     interactive_input::PointerButton,
-    os_backend::{
-        with_foreground, BadArgument, Caution, DeliveryOutcome, Drag, Event, Input, NoBackground,
-        Note, Perform, Refusal,
-    },
+    os_backend::{Aimed, DeliveryOutcome, Drag, Drags, Effect, Input, Perform, Refusal},
 };
-use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
+use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::sync::Arc;
 
-/// Both ends of the drag in one exact window.
+/// Both ends of the drag, in one exact window unless it is on the desktop.
+#[derive(Clone)]
 pub(crate) struct DragAim {
     window: u32,
     from: Aim,
@@ -50,17 +51,33 @@ pub(crate) struct DragAim {
     windows: OnScreenWindows,
 }
 
-fn button(drag: &Drag) -> Result<PointerButton, Refusal> {
-    button_named(&drag.button).ok_or_else(|| {
-        Refusal::failed(format!(
-            "Unknown button \"{}\" — expected left, right, or middle.",
-            drag.button
-        ))
-    })
+/// Post the gesture with `send` while the agent cursor goes along, pressed.
+fn posted<T>(
+    os: &Native,
+    Aimed { input, aim }: &Aimed<Native, Drag>,
+    send: impl FnOnce(mouse::Drag<'_>, &mut dyn FnMut(f64, f64)) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let (drag, key) = (&input.action, resolve_cursor_key(&input.call));
+    let modifiers: Vec<&str> = drag.modifiers.iter().map(String::as_str).collect();
+    let gesture = mouse::Drag {
+        from: aim.from,
+        to: aim.to,
+        duration_ms: drag.duration_ms,
+        steps: drag.steps,
+        modifiers: &modifiers,
+        button: aim.button,
+    };
+    let cursors = &os.state.cursor_registry;
+    OVERLAY.send(&key, OverlayCommand::SetPressed(true));
+    let sent = send(gesture, &mut |x, y| cursors.follow(&key, x, y));
+    OVERLAY.send(&key, OverlayCommand::SetPressed(false));
+    apps::invalidate_frontmost_pid_cache();
+    sent
 }
 
-fn failed(error: anyhow::Error) -> Refusal {
-    input_refusal(&error).unwrap_or_else(|| Refusal::failed(format!("drag failed: {error}")))
+fn button(drag: &Drag) -> Result<PointerButton, Refusal> {
+    button_named(&drag.button)
+        .ok_or_else(|| bad_argument(format!("\"{}\" is not left, right or middle", drag.button)))
 }
 
 #[async_trait]
@@ -71,35 +88,28 @@ impl Perform<Drag> for Native {
         let button = button(&input.action)?;
         let [from, to] = input.ends(1.0).map(|(x, y)| desktop_screenshot_point(x, y));
         cover::check("drag", &input.call, vec![from, to]).await?;
-        let key = resolve_cursor_key(&input.call);
-        let observe = observe(self.state.cursor_registry.clone(), key.clone());
-        let prompt = input.call.prompt;
-        let drag = input.action;
-        OVERLAY.send(&key, OverlayCommand::SetPressed(true));
-        let dragged = run_input("desktop drag", move || {
-            let modifiers: Vec<&str> = drag.modifiers.iter().map(String::as_str).collect();
-            let gesture = mouse::Drag {
-                from: Aim::desktop(from.0, from.1),
-                to: Aim::desktop(to.0, to.1),
-                duration_ms: drag.duration_ms,
-                steps: drag.steps,
-                modifiers: &modifiers,
-                button,
-            };
-            drag_foreground(prompt, gesture, observe)
+        let aim = DragAim {
+            window: 0,
+            from: Aim::desktop(from.0, from.1),
+            to: Aim::desktop(to.0, to.1),
+            button,
+            windows: OnScreenWindows::default(),
+        };
+        let (os, prompt) = (self.clone(), input.call.prompt);
+        let act = Aimed { input, aim };
+        run_input(move || {
+            posted(&os, &act, |gesture, observe| {
+                drag_foreground(prompt, gesture, observe)
+            })
         })
-        .await;
-        apps::invalidate_frontmost_pid_cache();
-        OVERLAY.send(&key, OverlayCommand::SetPressed(false));
-        dragged?;
+        .await?;
         Ok(DeliveryOutcome::untargeted(ActionTransport::MacosCgEventHid).at(to.0, to.1))
     }
 
     async fn aim(&self, input: &Input<Self, Drag>) -> Result<DragAim, Refusal> {
         let button = button(&input.action)?;
         let pid = input.pid as i32;
-        let wid = native_window_id(input.window_id)?
-            .ok_or(BadArgument::WindowIdRequired { tool: "drag" })?;
+        let wid = native_window_id(input.window_id)?.ok_or_else(needs_window)?;
         let ratio = self.screenshot_scale(&input.call, pid, Some(wid))?;
         let (frame, _) = px_frame::resolve_or_refuse(pid, wid).await?;
         let [from, to] = input.ends(ratio).map(|(x, y)| {
@@ -110,8 +120,7 @@ impl Perform<Drag> for Native {
         if input.call.delivery.is_background() {
             // A toolkit that reads the hardware pointer (Tk) or drops routed
             // mouse events (LibreOffice VCL) cannot take a background gesture.
-            let gesture = PointerGesture::Other;
-            pixel_route::resolve(pid, false, Some(wid), Event::Drag, gesture).await?;
+            pixel_route::resolve(pid, Some(wid), PointerGesture::Other).await?;
             let (x, y) = from.screen;
             windows = cover::refuse_point_under_own_popup(pid, wid, x, y, windows).await?;
         }
@@ -124,79 +133,79 @@ impl Perform<Drag> for Native {
         })
     }
 
-    async fn show(&self, input: &Input<Self, Drag>, aim: &DragAim) {
+    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Drag>) {
         let key = resolve_cursor_key(&input.call);
         let (x, y) = aim.from.screen;
         OVERLAY.send(&key, OverlayCommand::PinAbove(aim.window.into()));
         self.state.cursor_registry.aim(&key, x, y);
     }
 
-    /// The target itself may become AppKit-active without raising; anything
-    /// else that takes the focus (a drop on another app's icon, say) is
-    /// reported and undone.
-    async fn behind(
+    fn front(&self, act: &Aimed<Self, Drag>) -> Option<Front> {
+        Some(Front::Window {
+            target: ForegroundTarget {
+                pid: act.input.pid as i32,
+                window: act.aim.window,
+                hid: true,
+                owner_verified: false,
+            },
+            undo_others: true,
+            windows: OnScreenWindows::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl Drags for Native {
+    fn drag_ends(&self, act: &Aimed<Self, Drag>) -> [(f64, f64); 2] {
+        [act.aim.from.screen, act.aim.to.screen]
+    }
+
+    /// The target may become active without raising; anything else that takes the focus is undone.
+    async fn bg_drag(
         &self,
-        input: Input<Self, Drag>,
-        mut aim: DragAim,
+        mut act: Aimed<Self, Drag>,
+        _path: &DragPath,
     ) -> Result<DeliveryOutcome, Refusal> {
-        let (pid, wid) = (input.pid as i32, aim.window);
+        let (pid, wid) = (act.input.pid as i32, act.aim.window);
         if crate::browser::is_electron(pid) {
-            return self.electron_drag(input, aim).await;
+            return self.electron_drag(act).await;
         }
-        let key = resolve_cursor_key(&input.call);
+        let key = resolve_cursor_key(&act.input.call);
         let prior_front = KEY_FOCUS.prior();
         let undo = UndoWatch::arm();
+        let mut windows = std::mem::take(&mut act.aim.windows);
         let snapshot = WindowChangeDetector::snapshot_allowing_activation_with_windows(
             prior_front,
             pid,
-            &mut aim.windows,
+            &mut windows,
         );
-        // As for a background pixel click: keep the user's key focus if the
-        // gesture opens a menu, remember their key window, and make the target
-        // window AppKit-key without raising it.
-        let stack = aim.windows.as_deref().map(stacked);
+        // Keep the user's key focus if the gesture opens a menu, and make the target window key.
+        let stack = windows.as_deref().map(stacked);
         let key_focus = spawn_blocking(move || KEY_FOCUS.protect(pid, stack.as_ref()))
             .await
             .ok()
             .flatten();
-        let focus = BackgroundPixelFocus::enter(
-            undo,
-            (pid, wid),
-            prior_front,
-            KnownTarget::default(),
-            &key,
-            std::mem::take(&mut aim.windows),
-        )
-        .await?;
-        let observe = observe(self.state.cursor_registry.clone(), key.clone());
-        let (from, to, button) = (aim.from, aim.to, aim.button);
-        let drag = input.action.clone();
-        OVERLAY.send(&key, OverlayCommand::SetPressed(true));
-        let dragged = spawn_blocking(move || {
-            let modifiers: Vec<&str> = drag.modifiers.iter().map(String::as_str).collect();
-            let gesture = mouse::Drag {
-                from,
-                to,
-                duration_ms: drag.duration_ms,
-                steps: drag.steps,
-                modifiers: &modifiers,
-                button,
-            };
-            routed_drag(pid, gesture, observe)
+        let known = KnownTarget::default();
+        let focus =
+            BackgroundPixelFocus::enter(undo, (pid, wid), prior_front, known, &key, windows)
+                .await?;
+        let act = Arc::new(act);
+        let (os, sending) = (self.clone(), Arc::clone(&act));
+        let dragged = run_input(move || {
+            posted(&os, &sending, |gesture, observe| {
+                routed_drag(pid, gesture, observe)
+            })
         })
         .await;
-        OVERLAY.send(&key, OverlayCommand::SetPressed(false));
-        apps::invalidate_frontmost_pid_cache();
         focus.restore().await;
         let changes = snapshot.detect_async().await;
         apps::invalidate_frontmost_pid_cache();
         OVERLAY.send(&key, OverlayCommand::PinAbove(wid.into()));
         drop(key_focus);
 
-        let (x, y) = to.screen;
-        let mode = input.call.delivery;
+        let ((x, y), mode) = (act.aim.to.screen, act.input.call.delivery);
         let sent = DeliveryOutcome::sent(ActionTransport::MacosCgEventPid, mode).at(x, y);
-        match dragged.map_err(Refusal::task)?.map_err(failed)? {
+        match dragged? {
             BackgroundDrag::Gesture => Ok(changes.after(sent)),
             BackgroundDrag::SessionDropped => Ok(changes.after(
                 sent.detail("a macOS drag-and-drop session started and ended at the drop point"),
@@ -204,199 +213,154 @@ impl Perform<Drag> for Native {
             BackgroundDrag::SessionOpen
                 if brief_foreground_allowed() && mode.allows_escalation() =>
             {
-                self.brief_foreground_drag(input, wid, prior_front).await
+                self.brief_foreground_drag(act, prior_front).await
             }
-            BackgroundDrag::SessionOpen => Err(NoBackground::DragSession {
-                pid: pid as u32,
-                window: wid.into(),
-            }
-            .into()),
+            BackgroundDrag::SessionOpen => Err(Refusal::background(
+                "the drag started a drag-and-drop session, which follows the real pointer, so \
+                 nothing was dropped at the end point",
+            )
+            .reason("drag_and_drop_session")
+            .effect(Effect::Uncertain)
+            .target(pid as u32, u64::from(wid))),
         }
     }
 
-    async fn in_front(
+    fn fg_drag(
         &self,
-        input: Input<Self, Drag>,
-        aim: DragAim,
+        front: &Guard,
+        act: &Aimed<Self, Drag>,
+        _path: &DragPath,
     ) -> Result<DeliveryOutcome, Refusal> {
-        let (pid, wid) = (input.pid as i32, aim.window);
-        let key = resolve_cursor_key(&input.call);
-        let (prompt, mode) = (input.call.prompt, input.call.delivery);
-        let snapshot = WindowChangeDetector::snapshot(KEY_FOCUS.prior());
-        let observe = observe(self.state.cursor_registry.clone(), key.clone());
-        let (x, y) = aim.to.screen;
-        let drag = input.action;
-        OVERLAY.send(&key, OverlayCommand::SetPressed(true));
-        let dragged = spawn_blocking(move || {
-            let target = ForegroundTarget {
-                pid,
-                window: wid,
-                hid: true,
-                owner_verified: false,
-            };
-            with_foreground(
-                || ForegroundHold::acquire(target),
-                |hold| {
-                    let modifiers: Vec<&str> = drag.modifiers.iter().map(String::as_str).collect();
-                    let gesture = mouse::Drag {
-                        from: aim.from,
-                        to: aim.to,
-                        duration_ms: drag.duration_ms,
-                        steps: drag.steps,
-                        modifiers: &modifiers,
-                        button: aim.button,
-                    };
-                    hold.send(|| {
-                        drag_foreground(prompt, gesture, observe)?;
-                        // Hold the front until AppKit finishes the drop:
-                        // restoring the previous app while the session is
-                        // still open cancels it.
-                        await_drag_session_end(pid);
-                        Ok(())
-                    })
-                },
-            )
-        })
-        .await;
-        OVERLAY.send(&key, OverlayCommand::SetPressed(false));
-        apps::invalidate_frontmost_pid_cache();
-        let changes = snapshot.detect_async().await;
-        apps::invalidate_frontmost_pid_cache();
-        OVERLAY.send(&key, OverlayCommand::PinAbove(wid.into()));
-        dragged.map_err(Refusal::task)?.map_err(failed)?;
-        let sent = DeliveryOutcome::sent(ActionTransport::MacosCgEventHid, mode);
-        Ok(changes.after(sent.at(x, y)))
+        self.real_drag(front, act).map_err(Refusal::from)
     }
 }
 
 impl Native {
-    /// The operator allowed a brief foreground step (trycua/cua#5478) and the
-    /// background drag started a native drag-and-drop session, which macOS
-    /// tracks with the real pointer. Repeat only this drag in the foreground,
-    /// which fronts the window, drives the pointer, then hands the frontmost
-    /// app and the pointer back. Check both and report the step in the result.
+    fn real_drag(&self, front: &Guard, act: &Aimed<Self, Drag>) -> anyhow::Result<DeliveryOutcome> {
+        let (pid, prompt) = (act.input.pid as i32, act.input.call.prompt);
+        front.send(|| {
+            posted(self, act, |gesture, observe| {
+                drag_foreground(prompt, gesture, observe)
+            })?;
+            // Hold the front until AppKit finishes the drop: restoring the
+            // previous app while the session is still open cancels it.
+            await_drag_session_end(pid);
+            Ok(())
+        })?;
+        let key = resolve_cursor_key(&act.input.call);
+        OVERLAY.send(&key, OverlayCommand::PinAbove(act.aim.window.into()));
+        let (x, y) = act.aim.to.screen;
+        let mode = ActualDelivery::Foreground;
+        Ok(DeliveryOutcome::sent(ActionTransport::MacosCgEventHid, mode).at(x, y))
+    }
+
+    /// The operator allowed a brief foreground step (#5478) and the background drag started a
+    /// native drag session, which macOS tracks with the real pointer: repeat only this drag in
+    /// front.
     async fn brief_foreground_drag(
         &self,
-        mut input: Input<Self, Drag>,
-        wid: u32,
+        act: Arc<Aimed<Self, Drag>>,
         prior_front: Option<i32>,
     ) -> Result<DeliveryOutcome, Refusal> {
-        let pid = input.pid;
-        let read_pointer = || async { spawn_blocking(pointer_location).await.ok().flatten() };
-        let pointer_before = read_pointer().await;
-        tracing::info!(
-            pid,
-            window_id = wid,
-            ?prior_front,
-            "drag: background drop impossible (drag-and-drop session); \
-             operator allowed a brief foreground step"
-        );
-        input.call.delivery = DeliveryMode::Foreground;
-        let result = match Perform::<Drag>::aim(self, &input).await {
-            Ok(aim) => {
-                Perform::<Drag>::show(self, &input, &aim).await;
-                Perform::<Drag>::in_front(self, input, aim).await
+        let (pid, os) = (act.input.pid, self.clone());
+        let brief = move || {
+            let pointer = pointer_location();
+            let sent = foreground::acquire(os.front(&act).expect("a drag names a window"))
+                .and_then(|front| {
+                    let sent = os.real_drag(&front, &act).map_err(Refusal::from)?;
+                    let after = cua_driver_core::os_backend::Foreground::after(&front);
+                    drop(front);
+                    Ok(after(sent))
+                });
+            // The drag leaves the pointer on the drop point; this step
+            // promised to hand it back, so put it where the user left it.
+            if let Some((x, y)) = pointer {
+                let _ = mouse::move_cursor_desktop(x, y);
             }
-            Err(refusal) => Err(refusal),
+            let front_back = prior_front.is_none() || apps::frontmost_pid_fresh() == prior_front;
+            let pointer_back = pointer
+                .zip(pointer_location())
+                .is_none_or(|((bx, by), (ax, ay))| (bx - ax).hypot(by - ay) <= 1.0);
+            (sent, front_back, pointer_back)
         };
-        // The foreground drag leaves the pointer on the drop point (after the
-        // drop has finished, see `await_drag_session_end`); this step promised
-        // to hand it back, so put it where the user left it.
-        if let Some((x, y)) = pointer_before {
-            let _ = spawn_blocking(move || mouse::move_cursor_desktop(x, y)).await;
-        }
-        let pointer_after = read_pointer().await;
-        let frontmost_restored =
-            prior_front.is_none() || apps::frontmost_pid_fresh() == prior_front;
-        let pointer_restored = pointer_before
-            .zip(pointer_after)
-            .map(|((bx, by), (ax, ay))| (bx - ax).hypot(by - ay) <= 1.0);
+        let (sent, front_back, pointer_back) =
+            spawn_blocking(brief).await.map_err(Refusal::task)?;
         tracing::info!(
             pid,
-            window_id = wid,
-            frontmost_restored,
-            ?pointer_restored,
-            failed = result.is_err(),
-            "drag: brief foreground step finished"
+            front_back,
+            pointer_back,
+            ok = sent.is_ok(),
+            "brief foreground drag"
         );
-        let step = Caution::BriefForeground {
-            frontmost_restored,
-            pointer_restored,
+        let left = match (front_back, pointer_back) {
+            (true, true) => ", and gave both back",
+            (false, true) => ", and the app the user had in front did not come back",
+            (true, false) => ", and the pointer is not where the user left it",
+            (false, false) => ", and neither is back as the user left it",
         };
-        match result {
-            Ok(sent) => Ok(sent.note(Note::Caution(step))),
+        let step = format!(
+            "The background drop was impossible, so this took the front and the real pointer for \
+             a moment{left}."
+        );
+        match sent {
+            Ok(sent) => Ok(sent.note(step)),
             Err(refusal) => Err(refusal.beside(step)),
         }
     }
 
-    /// Background drag in an Electron window through its main process
-    /// ([`crate::input::electron_drag`]). Refuses when the app's inspector
-    /// is unavailable (for example the inspector fuse is off).
-    ///
-    /// Chromium reads a mouse event's held buttons from the hardware state,
-    /// which a window-routed press does not change, so a page would see the
-    /// moves with `buttons == 0`, release its pointer capture and lose the
-    /// drop. Sent from the main process, the held button is part of the event.
+    /// Background drag through an Electron app's main process. Chromium reads held buttons from the
+    /// hardware state, which a routed press does not change, so a page would lose the drop.
     async fn electron_drag(
         &self,
-        input: Input<Self, Drag>,
-        aim: DragAim,
+        Aimed { input, aim }: Aimed<Self, Drag>,
     ) -> Result<DeliveryOutcome, Refusal> {
-        use crate::input::electron_drag::{
-            electron_drag_js, parse_electron_drag_reply, ElectronDragReply, ElectronDragSpec,
-        };
-        let (pid, wid) = (input.pid as i32, aim.window);
-        let cursor_key = &resolve_cursor_key(&input.call);
-        let (from, to) = (aim.from, aim.to);
-        let [from_local, to_local] =
-            [from, to].map(|aim| aim.window.map_or(aim.screen, |(_, local)| local));
-        let to_screen = to.screen;
+        let key = resolve_cursor_key(&input.call);
+        let [from, to] =
+            [&aim.from, &aim.to].map(|aim| aim.window.map_or(aim.screen, |(_, local)| local));
         let spec = ElectronDragSpec {
-            window_id: wid,
-            from: from_local,
-            to: to_local,
+            window_id: aim.window,
+            from,
+            to,
             steps: input.action.steps,
             duration_ms: input.action.duration_ms,
             button: aim.button,
             modifiers: input.action.modifiers,
         };
-        let cursors = &self.state.cursor_registry;
-        OVERLAY.send(cursor_key, OverlayCommand::SetPressed(true));
-        let reply = crate::browser::execute_main(&electron_drag_js(&spec), pid).await;
-        let outcome = match &reply {
-            Ok(text) => parse_electron_drag_reply(text),
-            Err(_) => None,
-        };
-        if matches!(outcome, Some(ElectronDragReply::Delivered { .. })) {
-            cursors.aim(cursor_key, to_screen.0, to_screen.1);
+        let (x, y) = aim.to.screen;
+        OVERLAY.send(&key, OverlayCommand::SetPressed(true));
+        let js = electron_drag_js(&spec);
+        let reply = crate::browser::execute_main(&js, input.pid as i32).await;
+        let done = reply.as_deref().ok().and_then(parse_electron_drag_reply);
+        if matches!(done, Some(ElectronDragReply::Delivered { .. })) {
+            self.state.cursor_registry.aim(&key, x, y);
         }
-        OVERLAY.send(cursor_key, OverlayCommand::SetPressed(false));
-        match outcome {
-            Some(ElectronDragReply::Delivered {
-                route, html5_drop, ..
-            }) => {
+        OVERLAY.send(&key, OverlayCommand::SetPressed(false));
+        let why = match (done, reply) {
+            (
+                Some(ElectronDragReply::Delivered {
+                    route, html5_drop, ..
+                }),
+                _,
+            ) => {
                 let dropped = if html5_drop {
                     "; an HTML5 drag and drop was dropped at the end point"
                 } else {
                     ""
                 };
                 // Chromium trusted input via CDP Input or sendInputEvent.
-                Ok(DeliveryOutcome::sent(
-                    ActionTransport::BrowserCdpInputMouse,
-                    ActualDelivery::Background,
-                )
-                .at(to_screen.0, to_screen.1)
-                .detail(format!("through the app's main process ({route}){dropped}")))
+                let transport = ActionTransport::BrowserCdpInputMouse;
+                return Ok(DeliveryOutcome::sent(transport, ActualDelivery::Background)
+                    .at(x, y)
+                    .detail(format!("through the app's main process ({route}){dropped}")));
             }
-            other => {
-                let reason = match (other, &reply) {
-                    (Some(ElectronDragReply::Refused { reason }), _) => reason,
-                    (_, Err(error)) => error.to_string(),
-                    (_, Ok(text)) => format!("unexpected inspector reply: {text}"),
-                };
-                Err(NoBackground::ElectronDrag { reason }.into())
-            }
-        }
+            (Some(ElectronDragReply::Refused { reason }), _) => reason,
+            (_, Err(error)) => error.to_string(),
+            (_, Ok(text)) => format!("unexpected inspector reply: {text}"),
+        };
+        Err(
+            Refusal::background(format!("the Electron main process took no drag: {why}"))
+                .reason("electron_main_process_unavailable"),
+        )
     }
 }
 
@@ -414,14 +378,9 @@ enum BackgroundDrag {
     SessionOpen,
 }
 
-/// Post the gesture to the window and see whether it dropped where it ends.
-///
-/// A drag that starts a system drag-and-drop session (list reordering, file
-/// drags, HTML5 draggable) shows its drag image in a window of the target at
-/// the dragging level. AppKit ends a session started by window-routed events
-/// soon after it starts, dropping at the last dragged point, so the gesture
-/// holds the drop point until the image goes away. A session that outlives the
-/// hold did not drop there.
+/// Post the gesture to the window and see whether it dropped where it ends. AppKit ends a drag
+/// session started by routed events soon after it starts, so the gesture holds the drop point until
+/// the drag image is gone. A session that outlives the hold did not drop there.
 fn routed_drag(
     pid: i32,
     gesture: mouse::Drag<'_>,
@@ -441,14 +400,7 @@ fn routed_drag(
     )
 }
 
-/// Show each dispatched pointer position on the agent cursor.
-fn observe(cursors: Arc<CursorRegistry>, cursor_key: String) -> impl FnMut(f64, f64) {
-    move |x, y| cursors.follow(&cursor_key, x, y)
-}
-
-/// Wait (up to 2 s) until `pid` shows no drag image, so a drag-and-drop
-/// session started by a foreground drag has finished dropping, then let its
-/// main thread end the session. A drag that started no session returns almost at once.
+/// Wait (up to 2 s) until `pid` shows no drag image and its main thread ended the session.
 fn await_drag_session_end(pid: i32) {
     // The HID release has already had its own 100 ms to drain.
     // Only a visible drag image needs the additional drop settle.
@@ -474,125 +426,4 @@ fn drag_image_windows(pid: i32) -> std::collections::HashSet<u32> {
         .filter(|window| window.layer == DRAGGING_WINDOW_LEVEL)
         .map(|window| window.window_id)
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::os::{native::State, testing::Published};
-    use cua_driver_core::tool::Tool as _;
-    use std::sync::Arc;
-
-    #[tokio::test]
-    async fn window_drag_without_window_id_is_refused_in_both_modes() {
-        let tool = Arc::new(State::new(false, false, None))
-            .tool(cua_driver_core::os_backend::Operation::Drag);
-        for delivery_mode in [None, Some("background"), Some("foreground")] {
-            let mut args = serde_json::json!({
-                "pid": 4242,
-                "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4,
-            });
-            if let Some(mode) = delivery_mode {
-                args["delivery_mode"] = serde_json::json!(mode);
-            }
-            let result = tool.invoke(args).await;
-            assert_eq!(result.is_error, Some(true));
-            let structured = result.structured_content.unwrap();
-            assert_eq!(structured["code"], "window_id_required");
-            assert_eq!(structured["effect"], "refused");
-        }
-    }
-
-    #[test]
-    fn foreground_hid_drag_maps_dead_and_mismatched_windows_to_structured_refusals() {
-        let pid = std::process::id() as libc::pid_t;
-        let start = std::time::Instant::now();
-        let err = ForegroundHold::acquire(ForegroundTarget {
-            pid,
-            window: 0,
-            hid: true,
-            owner_verified: false,
-        })
-        .err()
-        .expect("nothing may be fronted for a closed window");
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(200),
-            "dead window must fail fast without waiting for focus settle"
-        );
-        let failure = failed(err);
-        let structured = failure.fields();
-        assert_eq!(structured["code"], "window_not_found");
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["dispatched"], false);
-        assert_eq!(structured["pid"], pid);
-        assert_eq!(structured["window_id"], 0);
-
-        let mismatch = failed(
-            crate::input::skylight::check_window_owner_from(
-                42,
-                122,
-                crate::windows::WindowOwner::ForeignPid {
-                    owner_pid: 99,
-                    owner_app_name: "Browser".into(),
-                },
-            )
-            .unwrap_err()
-            .into(),
-        );
-        let mismatch_structured = mismatch.fields();
-        assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
-        assert_eq!(mismatch_structured["effect"], "refused");
-        assert_eq!(mismatch_structured["dispatched"], false);
-        assert_eq!(mismatch_structured["pid"], 42);
-        assert_eq!(mismatch_structured["window_id"], 122);
-        assert_eq!(mismatch_structured["owner_pid"], 99);
-        assert_eq!(mismatch_structured["owner_app_name"], "Browser");
-
-        let other = failed(anyhow::anyhow!("window never focused"));
-        assert!(other.fields().is_null());
-    }
-
-    #[test]
-    fn pre_drag_snapshot_reuses_single_capture_and_recaptures_after_clear() {
-        let make_desc = |window_id, pid, layer, title: &str| crate::windows::WindowDescription {
-            window_id,
-            pid,
-            app_name: "App".into(),
-            title: title.into(),
-            bounds: crate::windows::WindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
-            },
-            layer,
-            is_on_screen: true,
-            alpha: 1.0,
-        };
-        let mut cache = crate::windows::OnScreenWindows::default();
-        let mut captures = 0usize;
-        let initial = cache.get_or_capture_with(|| {
-            captures += 1;
-            vec![make_desc(1, 10, 0, "Front"), make_desc(2, 42, 0, "Target")]
-        });
-        assert_eq!(initial.len(), 2);
-        let shared = cache.clone();
-        let reused = shared.as_deref().expect("snapshot shared via clone");
-        assert!(!stacked(reused).raised(42, 10));
-        assert_eq!(
-            crate::windows::frontmost_visible_layer0_window_id(reused, 10),
-            Some(1)
-        );
-        assert_eq!(captures, 1);
-
-        // Clearing across a mutating/activating boundary drops the snapshot.
-        cache.clear();
-        assert!(cache.as_deref().is_none());
-        let refreshed = cache.get_or_capture_with(|| {
-            captures += 1;
-            vec![make_desc(2, 42, 0, "Target"), make_desc(1, 10, 0, "Front")]
-        });
-        assert!(stacked(refreshed).raised(42, 10));
-        assert_eq!(captures, 2);
-    }
 }

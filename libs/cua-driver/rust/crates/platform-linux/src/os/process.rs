@@ -2,16 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::proc_fs::{process_exit_observation, read_process_stat};
-use cua_driver_core::os_backend::{wait_for_effect, KillFault, SignalToken, Terminated};
+use cua_driver_core::os_backend::{wait_for_effect, Refusal, SignalToken, Terminated};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
-pub(crate) fn terminate(pid: u32) -> Result<Terminated, KillFault> {
+pub(crate) fn terminate(pid: u32) -> Result<Terminated, Refusal> {
     // The instance as it was before the signal tells its exit from a later
     // process that reused the pid.
     let before = read_process_stat(pid)
-        .map_err(|error| KillFault::Unverifiable(error.to_string()))?
-        .ok_or(KillFault::NotFound)?;
+        .map_err(|error| Refusal::failed(error.to_string()).reason("process_identity_unavailable"))?
+        .ok_or_else(|| Refusal::failed("no such process").reason("process_not_found"))?;
     // An accepted signal is not an exit: a sandbox (gVisor) can accept
     // SIGKILL for a process that keeps running.
     wait_for_effect(
@@ -19,15 +19,19 @@ pub(crate) fn terminate(pid: u32) -> Result<Terminated, KillFault> {
         // SAFETY: thin syscall wrapper.
         |_| match unsafe { libc::kill(pid as i32, libc::SIGKILL) } {
             0 => Ok(()),
-            _ => Err(KillFault::Rejected(
-                std::io::Error::last_os_error().to_string(),
-            )),
+            _ => {
+                let error = std::io::Error::last_os_error();
+                Err(Refusal::failed(format!("SIGKILL: {error}")).reason("signal_failed"))
+            }
         },
         |_| process_exit_observation(before, read_process_stat(pid).ok()?),
         CONFIRM,
     )?
     .map(Terminated::Observed)
-    .ok_or(KillFault::StillRunning(CONFIRM))
+    .ok_or_else(|| {
+        let detail = format!("the process still ran {CONFIRM:?} after SIGKILL");
+        Refusal::uncertain(detail).reason("termination_unconfirmed")
+    })
 }
 
 const CONFIRM: Duration = Duration::from_secs(2);
@@ -97,9 +101,10 @@ mod tests {
             .arg("600")
             .spawn()
             .unwrap();
-        let ended = terminate(child.id());
-        assert_eq!(ended, Ok(Terminated::Observed("zombie")));
+        let ended = terminate(child.id()).unwrap();
+        assert_eq!(ended, Terminated::Observed("zombie"));
         child.wait().unwrap();
-        assert_eq!(terminate(child.id()), Err(KillFault::NotFound));
+        let gone = terminate(child.id()).unwrap_err();
+        assert_eq!(gone.fault().unwrap().reason, Some("process_not_found"));
     }
 }

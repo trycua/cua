@@ -4,7 +4,8 @@
 //! A background click on a button of a dialog that never took the focus.
 
 use super::target::native_parent;
-use crate::input::{delivery::read_class_name, keyboard::gui_thread_active_and_focus};
+use crate::focus::gui_thread_active_and_focus;
+use crate::input::delivery::read_class_name;
 use crate::uia::snapshot::RetainedElement;
 use crate::win32::{window_owner, window_owner_pid};
 use cua_driver_core::desktop_state::desktop;

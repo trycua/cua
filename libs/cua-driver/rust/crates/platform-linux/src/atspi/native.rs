@@ -9,13 +9,13 @@
 //! small shared Tokio runtime via `block_on` (callers already invoke these
 //! from `tokio::task::spawn_blocking`, so blocking here is safe).
 //!
-//! Element indices match the markdown produced by [`walk_tree`]: a depth-first,
+//! Element indices match the text produced by [`walk_tree`]: a depth-first,
 //! pre-order traversal of the target application's windows, numbering the
 //! nodes accepted by the shared [`is_indexable`] capability predicate.
 //! `perform_action` and `set_value` index into that same ordered set.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -40,7 +40,10 @@ use crate::type_text_readback::{
 use cua_driver_core::accessibility::Node;
 use cua_driver_core::typed_text::{poll_readback, ReadbackValue, ReadbackVerdict};
 use cua_driver_core::{
-    accessibility::walk::{anonymous_wrapper, child_depths, render_lines, ParentChain},
+    accessibility::{
+        walk::{anonymous_wrapper, child_depths, ParentChain},
+        RowNote, RowText,
+    },
     walk_budget::RowBudget,
 };
 
@@ -273,13 +276,10 @@ async fn shared_connection() -> Result<&'static AccessibilityConnection> {
             {
                 dlog!("AT-SPI active-descendant subscription failed: {error}");
             }
+            spawn_focus_tracker(conn.clone());
             Ok(conn)
         })
         .await
-        .inspect(|conn| {
-            static TRACKER: OnceLock<()> = OnceLock::new();
-            TRACKER.get_or_init(|| spawn_focus_tracker(conn));
-        })
 }
 
 /// Join the accessibility bus the session's applications registered on.
@@ -322,36 +322,41 @@ mod session_accessibility_bus_tests {
     }
 }
 
-/// Object path of the accessible that most recently reported `focused=true`,
-/// keyed by the emitting application's bus name. Maintained by
-/// [`spawn_focus_tracker`]; consulted by the focus-aware typing paths.
-fn focus_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    static MAP: OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-        OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// What the events of one application's bus said of its focus last.
+#[derive(Default)]
+struct FocusLog {
+    /// Object path of the accessible that reported `focused=true`.
+    focused: Option<String>,
+    /// The active descendant (`object:active-descendant-changed`): the current
+    /// cell of a focused grid.
+    active: Option<String>,
 }
 
-/// Object path of the active descendant most recently reported per bus
-/// (`object:active-descendant-changed`): the current cell of a focused grid.
-fn active_descendant_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    static MAP: OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-        OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// The focus log of each bus. Maintained by [`spawn_focus_tracker`]; consulted
+/// by the focus-aware typing paths.
+fn focus_logs() -> std::sync::MutexGuard<'static, HashMap<String, FocusLog>> {
+    static LOGS: LazyLock<Mutex<HashMap<String, FocusLog>>> = LazyLock::new(Default::default);
+    LOGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The object on `bus` that reported the focus last.
+fn logged_focus(bus: &str) -> Option<String> {
+    focus_logs().get(bus)?.focused.clone()
 }
 
 /// Record the focused-object path for `bus` from one `object:state-changed:focused` event.
 fn note_focus_event(bus: &str, path: &str, enabled: bool) {
-    let mut map = focus_map().lock().unwrap();
+    let mut logs = focus_logs();
     if enabled {
-        map.insert(bus.to_owned(), path.to_owned());
-    } else if map.get(bus).is_some_and(|current| current == path) {
-        map.remove(bus);
+        logs.entry(bus.to_owned()).or_default().focused = Some(path.to_owned());
+    } else if let Some(log) = logs.get_mut(bus) {
+        log.focused.take_if(|current| current == path);
     }
 }
 
 /// Consume the shared connection's event stream for the daemon lifetime,
 /// remembering the last focused accessible per application bus.
-fn spawn_focus_tracker(conn: &'static AccessibilityConnection) {
+fn spawn_focus_tracker(conn: AccessibilityConnection) {
     runtime().spawn(async move {
         use futures_util::StreamExt;
         let stream = conn.event_stream();
@@ -361,10 +366,8 @@ fn spawn_focus_tracker(conn: &'static AccessibilityConnection) {
                 &event
             {
                 if let Some(bus) = active.item.name_as_str() {
-                    active_descendant_map()
-                        .lock()
-                        .unwrap()
-                        .insert(bus.to_owned(), active.descendant.path_as_str().to_owned());
+                    let path = active.descendant.path_as_str().to_owned();
+                    focus_logs().entry(bus.to_owned()).or_default().active = Some(path);
                 }
                 continue;
             }
@@ -393,7 +396,7 @@ async fn focused_accessible_via_events<'a>(
 ) -> Option<(AccessibleProxy<'a>, ObjectRef)> {
     let app = app_for_pid(conn, pid).await.ok()??;
     let bus = app.inner().destination().to_string();
-    let path = focus_map().lock().unwrap().get(&bus).cloned()?;
+    let path = logged_focus(&bus)?;
     let oref = RawObjectRef {
         name: bus.clone(),
         path: path.clone(),
@@ -5198,17 +5201,17 @@ fn sibling_ordinal(
 /// (`perform_action`, `focus_element`, `set_value`, …), and those resolve an
 /// index against the whole application. Renumbering per window would make a
 /// window-scoped snapshot's indices name different elements at actuation time.
-/// One walk rendered three ways: the Markdown tree, the indexed nodes, and
+/// One walk rendered three ways: the text of the tree, the indexed nodes, and
 /// the display-only rows the tree shows without an index.
 struct Rendered {
     /// Render only after the caller has selected the walk and applied its query.
-    rows: Vec<(usize, String)>,
+    rows: Vec<(usize, RowText)>,
     nodes: Vec<AtspiNode>,
     observations: Vec<cua_driver_contract::WindowObservation>,
 }
 
 fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
-    let mut rows: Vec<(usize, String)> = Vec::new();
+    let mut rows: Vec<(usize, RowText)> = Vec::new();
     let mut nodes = Vec::new();
     let mut observations = Vec::new();
     let mut idx = 0usize;
@@ -5306,17 +5309,18 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
     }
 }
 
-fn display_row(role: &str, name: &str) -> String {
+fn display_row(role: &str, name: &str) -> RowText {
     Node {
         role,
+        name: Some(name),
         ..Default::default()
     }
-    .markdown(cua_driver_contract::Platform::Linux, Some(name), None)
+    .text(cua_driver_contract::Platform::Linux)
 }
 
 /// An indexed row as [`render`] prints it, without its indent.
 struct IndexedRow {
-    line: String,
+    line: RowText,
     /// The name the row shows (borrowed from a label when it has none).
     name: String,
     unlabelled_note: Option<String>,
@@ -5358,49 +5362,33 @@ fn indexed_row(
             ));
         }
     }
-    let mut line = indexed_row_line(
-        Node {
-            index: Some(idx),
-            role: &v.role,
-            description: Some(&v.description),
-            value: v.value.as_deref(),
-            checked: v.checked,
-            expanded: v.expanded,
-            enabled: v.enabled,
-            actions: &v.actions,
-            ..Default::default()
-        },
-        &name,
-        v.collapsed_children,
-        unlabelled_note.as_deref(),
-    );
-    if !complete && unlabelled_note.is_some() {
-        // End at the ordinal: the walk's row is then a prefix of the one
-        // `render` prints, so any text it matches the response matches too.
-        line.pop();
+    let menu = v.collapsed_children;
+    let notes = menu.map(|items| RowNote::ClosedMenu { items });
+    let unlabelled = unlabelled_note.as_deref();
+    let unlabelled = unlabelled.map(|note| RowNote::Unlabelled {
+        note,
+        whole: complete,
+    });
+    let notes: Vec<_> = notes.into_iter().chain(unlabelled).collect();
+    let line = Node {
+        index: Some(idx),
+        role: &v.role,
+        name: Some(&name),
+        description: Some(&v.description),
+        value: v.value.as_deref(),
+        checked: v.checked,
+        expanded: v.expanded,
+        enabled: v.enabled,
+        actions: &v.actions,
+        notes: &notes,
+        ..Default::default()
     }
+    .text(cua_driver_contract::Platform::Linux);
     IndexedRow {
         line,
         name,
         unlabelled_note,
     }
-}
-
-fn indexed_row_line(
-    node: Node<'_>,
-    name: &str,
-    collapsed_children: Option<usize>,
-    unlabelled_note: Option<&str>,
-) -> String {
-    use std::fmt::Write;
-    let mut line = node.markdown(cua_driver_contract::Platform::Linux, Some(name), None);
-    if let Some(n) = collapsed_children {
-        write!(line, " (closed menu, {n} items; click it to open)").unwrap();
-    }
-    if let Some(note) = unlabelled_note {
-        write!(line, " ({note})").unwrap();
-    }
-    line
 }
 
 /// A generic container AT-SPI reports with nothing of its own: no name,
@@ -5819,18 +5807,13 @@ fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<Settle> {
     )
 }
 
-pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
-    walk_tree_bounded(pid, 0, None, None)
-        .map(|snapshot| snapshot.map(|walked| (render_lines(&walked.rows), walked.nodes)))
-}
-
 /// One accessibility snapshot, plus whether it was provably narrowed to the
 /// caller's window.
 pub struct WalkedTree {
     /// The visited rows, `(depth, row)`, before applying the query.
-    pub rows: Vec<(usize, String)>,
+    pub rows: Vec<(usize, RowText)>,
     pub nodes: Vec<AtspiNode>,
-    /// Display-only rows of the walk (shown in `markdown` without an index).
+    /// Display-only rows of the walk (shown in the tree without an index).
     pub observations: Vec<cua_driver_contract::WindowObservation>,
     pub bounds: Vec<(usize, i32, i32, u32, u32)>,
     /// True when a non-zero `xid` was resolved to exactly one application
@@ -6528,42 +6511,6 @@ async fn toolkit_of(acc: &AccessibleProxy<'_>) -> Option<String> {
     call(application.toolkit_name()).await?.ok()
 }
 
-/// Write into the best editable exposed by the current AT-SPI tree without
-/// falling through to synthetic X11 input.
-pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
-    type_into_editable_target(crate::input::Request::default(), pid, text).map(drop)
-}
-
-/// Like [`type_into_editable`], returning the exact accessible written and its
-/// pre-write snapshot so callers can verify read-back.
-pub(crate) fn type_into_editable_target(
-    req: crate::input::Request<'_>,
-    pid: u32,
-    text: &str,
-) -> Result<WrittenEditable> {
-    bounded_for(
-        INPUT_QUERY_BUDGET,
-        async {
-            let conn = shared_connection().await?;
-            // Focused editable known from the event log: write there directly.
-            if let Some(written) = write_into_focused_editable(req, conn, pid, text).await? {
-                return Ok(written);
-            }
-            let Collected {
-                visited,
-                truncation,
-                ..
-            } = walk_before_write(collect_visited_bounded(conn, pid, 0, None, None))
-                .await?
-                .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            write_into_editable(req, conn, &visited, truncation.is_none(), text)
-                .await?
-                .ok_or_else(|| anyhow!("no writable AT-SPI element found for pid {pid}"))
-        },
-        || Err(anyhow!("AT-SPI editable lookup timed out for pid {pid}")),
-    )
-}
-
 pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
     insert_text_target(crate::input::Request::default(), pid, text).map(|written| written.is_some())
 }
@@ -6760,12 +6707,10 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
             // cell is its active descendant (event log), else its selected
             // child.
             if role.eq_ignore_ascii_case("table") {
-                let active = active_descendant_map()
-                    .lock()
-                    .unwrap()
+                let active = focus_logs()
                     .get(&focused_ref.bus)
-                    .cloned();
-                if let Some(path) = active {
+                    .map(|log| log.active.clone());
+                if let Some(path) = active.flatten() {
                     let raw = RawObjectRef {
                         name: focused_ref.bus.clone(),
                         path,
@@ -11516,7 +11461,7 @@ pub(crate) fn verify_typed_ref(
 ///
 /// Calling this before activation also initializes the shared AT-SPI connection
 /// and focus tracker so subsequent `object:state-changed:focused` events are
-/// recorded in [`focus_map`]. Returns `None` for popups, absent AT-SPI buses,
+/// recorded in [`logged_focus`]. Returns `None` for popups, absent AT-SPI buses,
 /// unregistered processes, timeouts, or ambiguous window titles.
 pub(crate) fn resolve_kwin_frame_ref(pid: u32, xid: u64, budget: Duration) -> Option<ObjectRef> {
     if pid == 0
@@ -11613,7 +11558,7 @@ async fn has_focused_descendant(
 /// Probe whether `frame` currently reports `State::Active` (or `State::Focused`),
 /// or whether a verified descendant inside `frame` reports `State::Focused`.
 ///
-/// Checks [`focus_map`] first (O(1)). When [`focus_map`] has no entry for the
+/// Checks [`logged_focus`] first (O(1)). When [`logged_focus`] has no entry for the
 /// application's bus (for example on cold start before `spawn_focus_tracker`
 /// observes a focus transition), falls back to a tightly bounded BFS inside
 /// `frame` so a live focused descendant does not report `Pending`.
@@ -11677,7 +11622,7 @@ fn probe_kwin_frame_focus_inner(
             if !check_descendants {
                 return Ok(ClientFocus::Pending);
             }
-            let focused_path = focus_map().lock().unwrap().get(&frame.bus).cloned();
+            let focused_path = logged_focus(&frame.bus);
             if let Some(path) = focused_path {
                 let node_raw = RawObjectRef {
                     name: frame.bus.clone(),
@@ -11778,7 +11723,7 @@ pub(crate) fn snapshot_editable_ref(
 
 /// Snapshot the focused writable editable inside `frame` before sending keys.
 ///
-/// Checks [`focus_map`] first (O(1)) and falls back to a tightly bounded BFS
+/// Checks [`logged_focus`] first (O(1)) and falls back to a tightly bounded BFS
 /// strictly inside `frame` (at most 256 nodes within `budget`) when the focus
 /// event log has no live entry. Never picks an unfocused editable.
 pub(crate) fn snapshot_focused_editable_in_frame(
@@ -11799,7 +11744,7 @@ pub(crate) fn snapshot_focused_editable_in_frame(
                 return Ok(None);
             };
             let frame_raw = raw_ref(&frame);
-            let logged = focus_map().lock().unwrap().get(&frame.bus).cloned();
+            let logged = logged_focus(&frame.bus);
             if let Some(path) = logged {
                 let node_raw = RawObjectRef {
                     name: frame.bus.clone(),
@@ -14435,11 +14380,11 @@ mod coord_tests {
     use super::{
         activation_index, atspi_state_flags, before_snapshot_deadline, bounded_blocking,
         combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
-        hyprland_document_top_inset, indexed_row_line, is_activation_action, is_anonymous_wrapper,
+        hyprland_document_top_inset, is_activation_action, is_anonymous_wrapper,
         is_indexable_capabilities, listing_state, project_screen_extents,
         rebase_renderer_window_offset, scoped_component_nodes, screen_extent_rebase,
         select_click_target, select_web_document, wayland_window_origin, ApplicationSelection,
-        Node, ParentChain,
+        Node, ParentChain, RowNote,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -14679,18 +14624,15 @@ mod coord_tests {
     #[test]
     fn a_disabled_control_row_says_so() {
         let row = |enabled, actions: &[String]| {
-            indexed_row_line(
-                Node {
-                    index: Some(1),
-                    role: "button",
-                    enabled,
-                    actions,
-                    ..Default::default()
-                },
-                "Save",
-                None,
-                None,
-            )
+            Node {
+                index: Some(1),
+                role: "button",
+                enabled,
+                actions,
+                name: Some("Save"),
+                ..Default::default()
+            }
+            .text(cua_driver_contract::Platform::Linux)
         };
         let click = vec!["click".to_owned()];
         assert!(row(Some(false), &click).ends_with("[enabled=false actions=[click]]"));
@@ -14703,18 +14645,15 @@ mod coord_tests {
         use cua_driver_contract::CheckedState;
 
         let row = |checked, expanded| {
-            indexed_row_line(
-                Node {
-                    index: Some(1),
-                    role: "check box",
-                    checked,
-                    expanded,
-                    ..Default::default()
-                },
-                "Save",
-                None,
-                None,
-            )
+            Node {
+                index: Some(1),
+                role: "check box",
+                checked,
+                expanded,
+                name: Some("Save"),
+                ..Default::default()
+            }
+            .text(cua_driver_contract::Platform::Linux)
         };
         assert!(row(Some(CheckedState::Checked), None).contains(" checked=true [actions="));
         assert!(row(Some(CheckedState::Unchecked), None).contains(" checked=false [actions="));
@@ -14806,21 +14745,19 @@ mod coord_tests {
     #[test]
     fn a_query_walk_counts_the_rendered_row() {
         let click = vec!["click".to_owned()];
-        let row = indexed_row_line(
-            Node {
-                index: Some(4),
-                role: "menu",
-                description: Some("Apply the changes"),
-                enabled: Some(true),
-                actions: &click,
-                ..Default::default()
-            },
-            "File",
-            Some(7),
-            None,
-        );
+        let row = Node {
+            index: Some(4),
+            role: "menu",
+            name: Some("File"),
+            description: Some("Apply the changes"),
+            enabled: Some(true),
+            actions: &click,
+            notes: &[RowNote::ClosedMenu { items: 7 }],
+            ..Default::default()
+        }
+        .text(cua_driver_contract::Platform::Linux);
         assert_eq!(
-            row,
+            &*row,
             "- [4] menu \"File\" (description \"Apply the changes\") [actions=[click]] \
              (closed menu, 7 items; click it to open)"
         );
@@ -14828,7 +14765,7 @@ mod coord_tests {
             let query = cua_driver_core::element_query::Query::parse(query);
             assert!(query.matches(&row));
         }
-        assert_eq!(display_row("label", "Status"), "- label = \"Status\"");
+        assert_eq!(&*display_row("label", "Status"), "- label = \"Status\"");
     }
 
     /// The walk's parents, one node at a time, are `true_parents`'.
@@ -15664,23 +15601,14 @@ mod budget_tests {
     fn focus_log_tracks_latest_focused_object_per_bus_and_clears_on_blur() {
         let bus = ":9.test-focus-log";
         note_focus_event(bus, "/a", true);
-        assert_eq!(
-            focus_map().lock().unwrap().get(bus).map(String::as_str),
-            Some("/a")
-        );
+        assert_eq!(logged_focus(bus).as_deref(), Some("/a"));
         note_focus_event(bus, "/b", true);
-        assert_eq!(
-            focus_map().lock().unwrap().get(bus).map(String::as_str),
-            Some("/b")
-        );
+        assert_eq!(logged_focus(bus).as_deref(), Some("/b"));
         // A blur for a stale object must not erase the newer focus.
         note_focus_event(bus, "/a", false);
-        assert_eq!(
-            focus_map().lock().unwrap().get(bus).map(String::as_str),
-            Some("/b")
-        );
+        assert_eq!(logged_focus(bus).as_deref(), Some("/b"));
         note_focus_event(bus, "/b", false);
-        assert!(focus_map().lock().unwrap().get(bus).is_none());
+        assert_eq!(logged_focus(bus), None);
     }
 
     #[test]

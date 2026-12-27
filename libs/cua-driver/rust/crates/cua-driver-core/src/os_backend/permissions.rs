@@ -3,14 +3,8 @@
 
 //! What the OS lets the driver do, as each OS can say it.
 
-mod linux;
-mod macos;
-mod windows;
-pub use linux::*;
-pub use macos::*;
-pub use windows::*;
-
-use crate::tool_args::ArgsExt;
+use crate::{protocol::ToolResult, tool_args::ArgsExt};
+use serde::Serialize;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,9 +24,23 @@ impl PermissionRequest {
     }
 }
 
+/// What was found. Each OS has permissions of its own, so its adapter words
+/// them, and publishes a record of its own.
 #[derive(Debug)]
-pub enum PermissionReport {
-    Linux(Box<LinuxPermissions>),
-    Macos(Box<MacPermissions>),
-    Windows(Box<WindowsPermissions>),
+pub struct PermissionReport {
+    text: String,
+    facts: serde_json::Result<Value>,
+}
+
+impl PermissionReport {
+    pub fn new(text: String, facts: impl Serialize) -> Self {
+        let facts = serde_json::to_value(facts);
+        Self { text, facts }
+    }
+}
+
+impl From<PermissionReport> for ToolResult {
+    fn from(report: PermissionReport) -> Self {
+        Self::text(report.text).with_structured(report.facts.unwrap_or_default())
+    }
 }

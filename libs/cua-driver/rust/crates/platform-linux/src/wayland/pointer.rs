@@ -439,14 +439,18 @@ pub(super) fn event_time_ms() -> u32 {
     ((monotonic_us() / 1000) as u32).max(1)
 }
 
-/// Click through a foreground target already guarded by
-/// [`crate::interaction::with_target_foreground`]. wlroots keeps its native
-/// virtual-pointer path.
+/// Click in the window a [`crate::interaction::ForegroundGuard`] holds in front. wlroots keeps its
+/// native virtual-pointer path.
 /// If that path is unavailable and libei needs a potentially blocking portal
-/// readiness wait, re-enter the exact foreground guard *after* readiness so
+/// readiness wait, take the exact target to the front again *after* readiness so
 /// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
 /// the actual libei dispatch.
-fn click_focused(req: Request<'_>, at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
+pub(crate) fn click_focused(
+    req: Request<'_>,
+    at: AimedPoint,
+    count: u32,
+    button: u8,
+) -> anyhow::Result<()> {
     with_libei_fallback(
         || click_vptr(req, None, at, count, button, None),
         #[cfg(feature = "portal-input")]
@@ -454,46 +458,14 @@ fn click_focused(req: Request<'_>, at: AimedPoint, count: u32, button: u8) -> an
             let (x, y) = at.point;
             libei::wait_pointer_ready()?;
             if let Some(target) = req.target {
-                return crate::interaction::with_target_foreground(
-                    req,
-                    target.pid,
-                    target.id,
-                    crate::interaction::session_policy().click_of(button),
-                    |req| libei_click(req, x, y, count, button),
-                );
+                let mode = crate::interaction::session_policy().click_of(button);
+                let options = crate::input::ForegroundOptions::pointer();
+                return crate::interaction::ForegroundGuard::acquire(req, target, options, mode)?
+                    .run(|req| libei_click(req, x, y, count, button));
             }
             libei_click(req, x, y, count, button)
         },
     )
-}
-
-/// Click `at`, a window-local point, with the session's own Wayland pointer and
-/// name the route. No X11 event ever stands in. The nested compositor reaches
-/// the window's surface without focus; elsewhere the window takes the focus
-/// for the click, after `aim` has mapped the point to the output, and keeps it
-/// after a right click, whose menu would close with it.
-pub(crate) fn click_window(
-    req: Request<'_>,
-    pid: u32,
-    window_id: u64,
-    at: (f64, f64),
-    aim: impl FnOnce() -> anyhow::Result<AimedPoint>,
-    count: u32,
-    button: u8,
-) -> anyhow::Result<ActionTransport> {
-    if super::is_inject_mode() {
-        super::inject_click(req, pid, at.0, at.1, count, button)?;
-        return Ok(ActionTransport::LinuxCuaCompositorInject);
-    }
-    let aimed = aim()?;
-    crate::interaction::with_target_foreground(
-        req,
-        pid,
-        window_id,
-        crate::interaction::session_policy().click_of(button),
-        |req| click_focused(req, aimed, count, button),
-    )?;
-    Ok(ActionTransport::LinuxLibei)
 }
 
 /// Why no pointer route may click an element of `window_id`, asked before the

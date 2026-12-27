@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use super::blocking;
 use crate::{
     launch_uwp::{self, AppsFolderLaunchTarget, AppsFolderLookupError},
     packaged_launch::{
@@ -12,10 +13,7 @@ use crate::{
 };
 use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, DesktopMode, UndoWatch},
-    os_backend::{
-        windows_target, Launch, LaunchDetail, LaunchFault, Launched, Refusal, ShellLookupFault,
-        WindowRecord,
-    },
+    os_backend::{windows_target, Launch, Launched, Refusal, RefusalCode, WindowRecord},
     window_target::z_index_from_front_to_back,
 };
 use std::{
@@ -52,8 +50,6 @@ const SHELL_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// The helper that launches for an elevated driver stops within that, so none
 /// is left behind on a dialog.
 const STANDARD_USER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
-/// How long `shell:AppsFolder` may take to look a name up.
-const APP_LOOKUP_SECS: u64 = 4;
 /// The least time between two scans of all windows, however many events come.
 const MIN_REPOLL: Duration = Duration::from_millis(15);
 
@@ -95,9 +91,12 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
         } => {
             // A broker activates packaged apps, so only here can Windows be
             // kept from activating the new process.
-            let lock = minimized.then(crate::input::hold_foreground).flatten();
+            let lock = minimized.then(crate::focus::hold_foreground).flatten();
             if minimized && lock.is_none() {
-                return Err(LaunchFault::ForegroundLockDenied.into());
+                let detail = "Windows refused the foreground lock that keeps the new process \
+                              from activating; only a launch without start_minimized works";
+                return Err(Refusal::new(RefusalCode::BackgroundUnavailable, detail)
+                    .reason("foreground_lock_denied"));
             }
             let asked = Command {
                 file,
@@ -150,7 +149,8 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
         pid: Some(pid),
         running: Some(running),
         windows: records(windows),
-        native: LaunchDetail::Windows { app_pid },
+        app_pid,
+        notes: Vec::new(),
     })
 }
 
@@ -172,7 +172,7 @@ enum Target {
 /// The most explicit field wins. `launch_path` round-trips from `list_apps`
 /// and a `path` names an executable, so neither is looked up; a `bundle_id`
 /// with a `!` can only be an AUMID.
-async fn resolve(launch: &Launch) -> Result<Target, LaunchFault> {
+async fn resolve(launch: &Launch) -> Result<Target, Refusal> {
     let explicit = launch.launch_path.as_ref().or(launch.path.as_ref());
     let aumid = launch.aumid.clone().or_else(|| {
         launch
@@ -228,17 +228,19 @@ fn arguments(launch: &Launch) -> String {
     crate::cmdline_quote::join_windows_args(&arguments)
 }
 
-async fn look_up(name: &str) -> Result<Option<AppsFolderLaunchTarget>, LaunchFault> {
+async fn look_up(name: &str) -> Result<Option<AppsFolderLaunchTarget>, Refusal> {
     let found = launch_uwp::resolve_apps_folder_target_by_name_bounded(name.to_owned()).await;
-    found.map_err(|error| LaunchFault::ShellLookup {
-        name: name.to_owned(),
-        fault: match error {
-            AppsFolderLookupError::Timeout => ShellLookupFault::TimedOut {
-                secs: APP_LOOKUP_SECS,
-            },
-            AppsFolderLookupError::Busy => ShellLookupFault::Busy,
-            AppsFolderLookupError::Unavailable => ShellLookupFault::Broken,
-        },
+    found.map_err(|error| {
+        let why = match error {
+            AppsFolderLookupError::Timeout => "Windows did not answer in time",
+            AppsFolderLookupError::Busy => "an earlier lookup still blocks it",
+            AppsFolderLookupError::Unavailable => "its worker failed",
+        };
+        let detail = format!(
+            "{name:?} could not be looked up in shell:AppsFolder ({why}); a path or an aumid \
+             needs no lookup"
+        );
+        Refusal::new(RefusalCode::FacilityUnavailable, detail).reason("app_lookup_unavailable")
     })
 }
 
@@ -274,15 +276,11 @@ async fn activate_packaged(
     let (id, arguments) = (aumid.clone(), arguments(launch));
     // One that runs already is used again when nothing says otherwise:
     // Calculator would open a window per call (#9430).
-    let activated =
-        spawn_blocking(move || win32::launch_or_reuse_packaged_app(&id, &arguments, policy))
-            .await
-            .map_err(Refusal::task)?
-            .map_err(|error| {
-                LaunchFault::Failed(format!(
-                    "Failed to activate packaged app {aumid:?}: {error}"
-                ))
-            })?;
+    let activated = blocking(move || win32::launch_or_reuse_packaged_app(&id, &arguments, policy))
+        .await?
+        .map_err(|error| {
+            Refusal::failed(format!("packaged app {aumid:?} did not activate: {error}"))
+        })?;
     // Only a file name opens by URL, not an activated package.
     if !launch.urls.is_empty() {
         let urls = launch.urls.clone();
@@ -387,19 +385,21 @@ async fn shell_launch(
     // Nothing can cancel the call. It ends when someone closes the dialog.
     let done = tokio::time::timeout(SHELL_LAUNCH_TIMEOUT, launch)
         .await
-        .map_err(|_| LaunchFault::ShellTimedOut {
-            target,
-            waited_secs: SHELL_LAUNCH_TIMEOUT.as_secs(),
+        .map_err(|_| {
+            let detail = format!(
+                "opening {target:?} took over {} s; a shell dialog may be open, as when nothing \
+                 is registered for it",
+                SHELL_LAUNCH_TIMEOUT.as_secs()
+            );
+            Refusal::uncertain(detail).reason("launch_timeout")
         })?;
-    Ok(done.map_err(Refusal::task)?.map_err(|error| {
-        LaunchFault::Failed(match missed {
-            Some(name) => format!(
-                "App {name:?} was not found in shell:AppsFolder or by Windows PATH/association \
-                 lookup: {error}"
-            ),
-            None => format!("Failed to launch: {error}"),
-        })
-    })?)
+    done.map_err(Refusal::task)?.map_err(|error| match missed {
+        Some(name) => {
+            let detail = format!("no app or program is named {name:?}: {error}");
+            Refusal::failed(detail).reason("app_not_installed")
+        }
+        None => Refusal::failed(format!("the launch failed: {error}")),
+    })
 }
 
 fn open_in_default_apps(token: &AppLaunchToken, urls: &[String], show: SHOW_WINDOW_CMD) {

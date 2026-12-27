@@ -1,233 +1,322 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+//! The native steps of `set_value`: the AT-SPI write, a pick from the popup of
+//! a combo box, and the keys of a field that takes nothing else.
+
 use super::{
     backend::Native,
     budget::foreground_budget,
     cursor,
     element::{
-        prove_token_element, refuse_if_disabled, resolve_element_local_coords,
+        element_local_center, prove_token_element, refuse_if_disabled, rounded,
         window_local_to_screen,
     },
     reach::admit_keys,
-    refuse::{atspi_write, cautioned, element_refusal, input_refusal},
-    sent::{
-        background_virtual_key, background_virtual_text, with_focus_guard,
-        x11_pixel_click_no_focus_steal,
-    },
+    refuse::{atspi_write, cautioned, element_refusal, input_refusal, invalid, worked},
+    sent::{background_click, typed, Keystrokes},
 };
 use crate::{
     atspi::{
-        native::{is_no_such_option, is_no_value_route, OptionPick, OptionPickSent},
-        TokenElement,
+        native::{
+            is_no_such_option, is_no_value_route, OptionPick, OptionPickSent, QtLineEditSetsText,
+        },
+        Changes, TokenElement,
     },
     input::{
-        action::spawn_blocking_bounded, focus_guard::guarded, ForegroundOptions, Request,
-        TypePacing,
+        action::{spawn_blocking_bounded, Action},
+        focus_guard::guarded,
+        focus_report::{with_focus_guard, FocusGuardReport},
+        send_click_xtest_desktop, settle_client, ForegroundOptions, Request, TypePacing,
     },
-    interaction::{session_policy, with_x11_foreground},
+    interaction::{session_policy, ForegroundGuard, Front},
     wayland::is_wayland,
 };
 use anyhow::Error;
+use async_trait::async_trait;
 use cua_driver_core::{
-    action_record::{ActionEffect, ActionTransport, EvidenceKind},
-    desktop_state::spawn_blocking,
+    action_record::{ActionTransport, EvidenceKind},
+    desktop_state::{spawn_blocking, Window},
     os_backend::{
-        non_ax_escalation, BadArgument, Caution, DeliveryOutcome, FocusGuardReport, Input,
-        InputFault, Note, Refusal,
+        notes, Aimed, Committed, DeliveryOutcome, Held, Input, Perform, Refusal, RefusalCode,
+        SignalToken, Values, Written,
     },
     typed_text::values_agree,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-/// Write the value of the element the token names, and say what it reads back.
-pub(super) async fn write(
-    os: &Native,
-    input: Input<Native, String>,
-) -> Result<DeliveryOutcome, Refusal> {
-    let (call, pid, value) = (input.call, input.pid, input.action);
-    let xid = input.window_id.unwrap_or_default();
-    let delivery = call.delivery;
-    admit_keys(pid, xid).await?;
-    let token = prove_token_element(pid, &input.element, "set_value").await?;
-    refuse_if_disabled(pid, input.window_id, token.as_ref(), "set_value").await?;
-    let Some(token) = token else {
-        let tool = "set_value";
-        return Err(BadArgument::ElementRequired { tool }.into());
-    };
-    let index = token.index;
-    let shown = Some(token.clone());
-    cursor::reveal_keyboard(&os.state, &call, pid, xid, shown, None, true).await;
+pub(crate) struct Aim {
+    window: Window,
+    token: TokenElement,
+}
 
-    // 1. Focus-free accessibility write on the exact snapshot object.
-    let (target, wanted) = (token.clone(), value.clone());
-    let write = move |_: Request<'_>| crate::atspi::write_token_value(&target, &wanted);
-    let budget = foreground_budget(0);
-    let (written, guard) = atspi_write("set_value", budget, delivery, pid, xid, write).await?;
-    let sent = DeliveryOutcome::sent(ActionTransport::LinuxAtSpiValue, delivery);
-    let no_route = match written {
-        Ok(option) => {
-            let value = option.as_deref().unwrap_or(&value);
-            let outcome = judged(sent, value, read_back(token).await);
-            return Ok(with_focus_guard(outcome, guard.as_ref()));
-        }
-        Err(error) if error.is::<OptionPickSent>() => {
-            let outcome = judged(sent, &value, read_back(token).await);
-            return Ok(pick_sent(outcome, &error));
-        }
-        Err(error) if is_no_such_option(&error) => {
-            return Err(no_such_option(index, &value, &error))
-        }
-        Err(error)
-            if is_no_value_route(&error)
-                || error.is::<crate::atspi::native::QtLineEditSetsText>() =>
-        {
-            error
-        }
-        Err(error) => return Err(element_refusal("set_value", Some(index), error)),
-    };
+#[async_trait]
+impl Perform<String> for Native {
+    type Aim = Aim;
 
-    // 2. No accessibility write route. A combo box is opened with a click
-    //    and the option picked from its popup (whose items only exist and
-    //    act while it is open), then the popup is closed. Anything else is
-    //    typed like a user would: click the field (real pointer), select
-    //    all, type, commit with Tab.
-    let foreground = delivery.is_foreground();
-    let real_input = foreground
-        || (crate::input::real_pointer_input_available()
-            && crate::input::real_keyboard_input_available());
-    if is_wayland() || !real_input {
-        return Err(no_write_route(index, &no_route));
+    async fn aim(&self, input: &Input<Self, String>) -> Result<Aim, Refusal> {
+        let (pid, xid) = (input.pid, input.window_id.unwrap_or_default());
+        admit_keys(pid, xid).await?;
+        let token = prove_token_element(pid, &input.element).await?;
+        refuse_if_disabled(pid, input.window_id, token.as_ref()).await?;
+        Ok(Aim {
+            window: Window { pid, id: xid },
+            token: token.ok_or_else(|| invalid("set_value needs an element_token"))?,
+        })
     }
-    let keys = Keys {
-        cursor_id: cursor::key(&call),
-        pid,
-        xid,
-        token: token.clone(),
-        value: value.clone(),
-        foreground,
-    };
-    let combo = token.observed.role.eq_ignore_ascii_case("combo box");
-    let budget = foreground_budget(value.len());
-    let entered = spawn_blocking_bounded("set_value keyboard fallback", budget, move |req| {
-        if combo {
-            keys.pick(req)
-        } else {
-            keys.type_over(req).map(|guard| (guard, None))
+
+    async fn show(&self, act: &Aimed<Self, String>) {
+        let (call, Window { pid, id: xid }) = (&act.input.call, act.aim.window);
+        let token = Some(act.aim.token.clone());
+        cursor::reveal_keyboard(&self.state, call, pid, xid, token, None, true).await;
+    }
+
+    fn front(&self, act: &Aimed<Self, String>) -> Option<Front> {
+        let budget = foreground_budget(act.input.action.len());
+        let (options, mode) = (ForegroundOptions::keyboard(), session_policy().menu);
+        Some(Front::new(act.aim.window, options, mode, budget))
+    }
+}
+
+/// The agent's own keyboard, on a window that stays behind.
+pub(crate) struct KeyHold {
+    action: Option<Arc<Action>>,
+    cursor_id: String,
+}
+
+impl KeyHold {
+    fn request(&self) -> Request<'_> {
+        Request {
+            action: self.action.as_ref(),
+            ..Request::default()
         }
-    });
-    let transport = if foreground {
+    }
+}
+
+/// Ends a wait when the field says that something in it changed.
+struct ValueSignal(Option<Changes>);
+
+impl SignalToken for ValueSignal {
+    fn wait(&mut self, limit: Duration) {
+        match &mut self.0 {
+            Some(changes) => changes.pause(READ_GAP, limit),
+            None => std::thread::sleep(READ_GAP.min(limit)),
+        }
+    }
+}
+
+type Act = Aimed<Native, String>;
+
+fn strike(held: &Held<'_, Native>, act: &Act, keys: Keystrokes<'_>) -> Result<(), Refusal> {
+    match (held, keys) {
+        (Held::Front(front), keys) => front.run(|req| keys.by_xtest(req)).map_err(input_refusal),
+        (Held::Behind(hold), keys) => {
+            let sent = keys.to_window_behind(hold.request(), &hold.cursor_id, act.aim.window);
+            let report = sent.map_err(input_refusal)?;
+            let chars = match keys {
+                Keystrokes::Text(text, _) => text.chars().count(),
+                Keystrokes::Chord(..) => 1,
+            };
+            typed(&report, None, chars).map(drop)
+        }
+    }
+}
+
+#[async_trait]
+impl Values for Native {
+    /// A focus-free accessibility write on the exact snapshot object, or, for
+    /// a combo box, an option picked from its popup.
+    async fn control_set_value(&self, act: &mut Act) -> Result<Written, Refusal> {
+        let (delivery, value) = (act.input.call.delivery, &act.input.action);
+        let (window, token) = (act.aim.window, &act.aim.token);
+        let Window { pid, id: xid } = window;
+        let (target, wanted) = (token.clone(), value.clone());
+        let write = move |_: Request<'_>| crate::atspi::write_token_value(&target, &wanted);
+        let budget = foreground_budget(0);
+        let (written, guard) = atspi_write("set_value", budget, delivery, pid, xid, write).await?;
+        let sent = DeliveryOutcome::sent(ActionTransport::LinuxAtSpiValue, delivery);
+        let no_route = match written {
+            Ok(None) => return Ok(Written::Accepted(with_focus_guard(sent, guard.as_ref()))),
+            Ok(Some(option)) => {
+                let sent = with_focus_guard(sent, guard.as_ref());
+                return Ok(Written::Done(picked(sent, &option, token).await));
+            }
+            Err(error) if is_no_value_route(&error) || error.is::<QtLineEditSetsText>() => error,
+            Err(error) => return failed_pick(sent, value, token, error).await,
+        };
+
+        // Without a write route the field is clicked and typed over like a
+        // user would, which X11 alone carries.
+        let foreground = delivery.is_foreground();
+        let real_input = foreground
+            || (crate::input::real_pointer_input_available()
+                && crate::input::real_keyboard_input_available());
+        if is_wayland() || !real_input {
+            return Err(no_write_route(&no_route));
+        }
+        if !token.observed.role.eq_ignore_ascii_case("combo box") {
+            return Ok(Written::NeedsTyping);
+        }
+        let (cursor_id, budget) = (cursor::key(&act.input.call), foreground_budget(value.len()));
+        let (target, option) = (token.clone(), value.clone());
+        let entered = spawn_blocking_bounded("set_value popup", budget, move |req| {
+            let hold = KeyHold {
+                action: req.action.cloned(),
+                cursor_id,
+            };
+            pick_from_popup(&hold, window, &target, &option, foreground)
+        });
+        let sent = DeliveryOutcome::sent(typed_by(foreground), delivery);
+        match entered.await.map_err(Refusal::task)? {
+            Ok((guard, warning)) => {
+                let sent = with_focus_guard(sent, guard.as_ref());
+                let sent = picked(sent, value, token).await;
+                cautioned(Ok(sent), warning).map(Written::Done)
+            }
+            Err(error) => failed_pick(sent, value, token, error).await,
+        }
+    }
+
+    type KeyHold = KeyHold;
+
+    /// Whatever the keys open may take the focus: guard and restore.
+    async fn hold_keys<J>(&self, act: Act, job: J) -> Result<DeliveryOutcome, Refusal>
+    where
+        J: FnOnce(&KeyHold, &Act) -> Result<DeliveryOutcome, Refusal> + Send + 'static,
+    {
+        let (pid, cursor_id) = (act.input.pid, cursor::key(&act.input.call));
+        let budget = foreground_budget(act.input.action.len());
+        let typed = spawn_blocking_bounded("set_value keys", budget, move |req| {
+            let hold = KeyHold {
+                action: req.action.cloned(),
+                cursor_id,
+            };
+            guarded(req, Some(pid), || Ok(job(&hold, &act)))
+        });
+        let (sent, guard) = worked(typed.await)?;
+        sent.map(|sent| with_focus_guard(sent, guard.as_ref()))
+    }
+
+    fn typed_by(&self, held: &Held<'_, Self>) -> ActionTransport {
+        typed_by(matches!(held, Held::Front(_)))
+    }
+
+    /// Click into the field.
+    fn control_focus(&self, held: &Held<'_, Self>, act: &Act) -> Result<(), Refusal> {
+        let Aim { window, token } = &act.aim;
+        let xid = window.id;
+        let at = element_local_center(window.pid, token, xid).map_err(input_refusal)?;
+        let clicked = match held {
+            Held::Front(front) => front.run(|req| {
+                let (x, y) = rounded(window_local_to_screen(xid, at.0, at.1)?);
+                send_click_xtest_desktop(req, x, y, 1, 1)
+            }),
+            Held::Behind(hold) => {
+                let at = (at.0 as i32, at.1 as i32);
+                background_click(hold.request(), &hold.cursor_id, xid, at, 1, 1).map(drop)
+            }
+        };
+        clicked.map_err(input_refusal)?;
+        settle_client(xid, CLICK_SETTLE);
+        Ok(())
+    }
+
+    fn control_read_value(&self, act: &Act) -> Option<String> {
+        let shown = crate::atspi::read_value_token(&act.aim.token)?;
+        let value = &act.input.action;
+        let same = path_normalised_to_basename(value, &shown);
+        Some(if same { value.clone() } else { shown })
+    }
+
+    fn watch_value(&self, act: &Act) -> impl SignalToken {
+        ValueSignal(act.aim.token.object().ok().map(Changes::of))
+    }
+
+    fn select_value(&self, held: &Held<'_, Self>, act: &Act) -> Result<(), Refusal> {
+        strike(held, act, Keystrokes::Chord("a", &["ctrl"]))
+    }
+
+    fn send_text_chunk(&self, held: &Held<'_, Self>, act: &Act, text: &str) -> Result<(), Refusal> {
+        strike(held, act, Keystrokes::Text(text, TypePacing::default()))
+    }
+
+    fn delete_selection(&self, held: &Held<'_, Self>, act: &Act) -> Result<(), Refusal> {
+        strike(held, act, Keystrokes::Chord("Delete", &[]))
+    }
+
+    /// Toolkits commit a typed value as the focus leaves the field.
+    fn commit_value(&self, held: &Held<'_, Self>, act: &Act) -> Result<Committed, Refusal> {
+        strike(held, act, Keystrokes::Chord("Tab", &[]))?;
+        settle_client(act.aim.window.id, COMMIT_SETTLE);
+        Ok(Committed::default())
+    }
+}
+
+fn typed_by(foreground: bool) -> ActionTransport {
+    if foreground {
         ActionTransport::LinuxXTest
     } else {
         ActionTransport::LinuxX11MpxUinput
-    };
-    let sent = DeliveryOutcome::sent(transport, delivery);
-    let sent = sent.noted((!combo).then_some(Note::EnteredByKeys));
-    match entered.await.map_err(Refusal::task)? {
-        Ok((guard, warning)) => {
-            let read = spawn_blocking(move || {
-                crate::input::settle_client(xid, COMMIT_SETTLE);
-                crate::atspi::read_value_token(&token)
-            });
-            let outcome = judged(sent, &value, read.await.ok().flatten());
-            let outcome = with_focus_guard(outcome, guard.as_ref());
-            cautioned(Ok(outcome), warning.map(Caution::Cleanup))
-        }
-        Err(error) if is_no_such_option(&error) => Err(no_such_option(index, &value, &error)),
-        Err(error) if error.is::<OptionPickSent>() => {
-            let outcome = judged(sent, &value, read_back(token).await);
-            Ok(pick_sent(outcome, &error))
-        }
-        Err(error) => Err(input_refusal(error)),
     }
 }
 
-fn no_write_route(index: usize, error: &Error) -> Refusal {
+fn no_write_route(error: &Error) -> Refusal {
     let needs = if is_wayland() {
-        "an X11 session"
+        "typing it needs an X11 session"
     } else {
-        "the focus-free real-input route (a writable /dev/uinput), or delivery_mode:\"foreground\""
+        "typing it needs a writable /dev/uinput, or delivery_mode:\"foreground\""
     };
-    let detail = format!("{error}; the keyboard fallback needs {needs}");
-    InputFault::NoWriteRoute { index, detail }.into()
+    Refusal::new(
+        RefusalCode::SetValueUnavailable,
+        format!("{error}; {needs}"),
+    )
+}
+
+/// What the control shows after an option was picked. Its name is the value,
+/// so a readback of anything else leaves the pick open.
+async fn picked(sent: DeliveryOutcome, option: &str, token: &TokenElement) -> DeliveryOutcome {
+    let token = token.clone();
+    let read = spawn_blocking(move || crate::atspi::read_value_token(&token)).await;
+    judged(sent, option, read.ok().flatten())
+}
+
+fn judged(sent: DeliveryOutcome, option: &str, shown: Option<String>) -> DeliveryOutcome {
+    match shown {
+        Some(shown) if values_agree(option, &shown) => {
+            sent.verified(EvidenceKind::AccessibilityReadback, "it shows the option")
+        }
+        shown => sent.noted(shown.map(|shown| notes::reads_back(&shown))),
+    }
+}
+
+/// A pick that was sent but not answered ([`OptionPickSent`]) may have set the
+/// option: it is reported with its readback, never as a failure that invites
+/// picking again.
+async fn failed_pick(
+    sent: DeliveryOutcome,
+    value: &str,
+    token: &TokenElement,
+    error: Error,
+) -> Result<Written, Refusal> {
+    if error.is::<OptionPickSent>() {
+        let sent = sent.detail(format!("the option pick was sent, but {error}"));
+        let sent = picked(sent.note(notes::STILL_RUNNING), value, token).await;
+        return Ok(Written::Done(sent));
+    }
+    if is_no_such_option(&error) {
+        return Err(no_such_option(&error));
+    }
+    Err(element_refusal(Some(token.index), error))
 }
 
 /// `set_value` named an option the combo box or list does not have.
-fn no_such_option(index: usize, value: &str, error: &Error) -> Refusal {
+fn no_such_option(error: &Error) -> Refusal {
     let detail = error.to_string();
     let detail = detail
         .strip_prefix(crate::atspi::native::NO_SUCH_OPTION)
         .map_or(&*detail, |rest| rest.trim_start_matches(':').trim());
-    InputFault::OptionNotFound {
-        index,
-        value: value.to_owned(),
-        options: Vec::new(),
-        detail: Some(detail.to_owned()),
-    }
-    .into()
+    Refusal::new(RefusalCode::InvalidArguments, detail.to_owned()).reason("option_not_found")
 }
-
-/// A value entered with a click and keys on X11.
-struct Keys {
-    cursor_id: String,
-    pid: u32,
-    xid: u64,
-    token: TokenElement,
-    value: String,
-    foreground: bool,
-}
-
-impl Keys {
-    fn place(&self) -> anyhow::Result<(u64, f64, f64)> {
-        resolve_element_local_coords(self.pid, &self.token, Some(self.xid))
-    }
-
-    fn pick(&self, req: Request<'_>) -> anyhow::Result<FallbackReport> {
-        let place = self.place()?;
-        let (cursor_id, value) = (&self.cursor_id, &self.value);
-        pick_from_popup(
-            req,
-            cursor_id,
-            self.pid,
-            &self.token,
-            place,
-            value,
-            self.foreground,
-        )
-    }
-
-    fn type_over(&self, req: Request<'_>) -> anyhow::Result<Option<FocusGuardReport>> {
-        use crate::input::{send_click_xtest_desktop, send_key_xtest, send_type_text_xtest};
-        let (win, x, y) = self.place()?;
-        let (cursor_id, pid) = (&self.cursor_id, self.pid);
-        if self.foreground {
-            let (x, y) = window_local_to_screen(win, x, y)?;
-            let (x, y) = (x.round() as i32, y.round() as i32);
-            let (opts, mode) = (ForegroundOptions::keyboard(), session_policy().menu);
-            with_x11_foreground(req, win, opts, mode, |req| {
-                send_click_xtest_desktop(req, x, y, 1, 1)?;
-                crate::input::settle_client(win, CLICK_SETTLE);
-                send_key_xtest(req, "a", &["ctrl"])?;
-                send_type_text_xtest(req, &self.value)?;
-                send_key_xtest(req, "Tab", &[])
-            })?;
-            return Ok(None);
-        }
-        let ((), guard) = guarded(req, Some(pid), || {
-            let pacing = TypePacing::default();
-            x11_pixel_click_no_focus_steal(req, cursor_id, win, (x as i32, y as i32), 1, 1)?;
-            crate::input::settle_client(win, CLICK_SETTLE);
-            background_virtual_key(req, cursor_id, pid, win, "a", &["ctrl"])?;
-            background_virtual_text(req, cursor_id, pid, win, &self.value, pacing)?;
-            background_virtual_key(req, cursor_id, pid, win, "Tab", &[])?;
-            Ok(())
-        })?;
-        Ok(guard)
-    }
-}
-
-/// The focus guard's report and a warning about the fallback's cleanup.
-type FallbackReport = (Option<FocusGuardReport>, Option<String>);
 
 /// The longest wait for the field to handle the click that focuses it, before
 /// keys are sent to it.
@@ -240,77 +329,64 @@ const COMMIT_SETTLE: Duration = Duration::from_millis(150);
 /// How long `set_value` waits for an opened combo box popup to list its
 /// options.
 const POPUP_OPTIONS_WAIT: Duration = Duration::from_millis(1500);
-/// Pause between two reads of a popup whose AT-SPI signals cannot be watched.
-const POPUP_POLL: Duration = Duration::from_millis(25);
+/// Pause between two reads of a value or a popup whose AT-SPI signals cannot
+/// be watched.
+const READ_GAP: Duration = Duration::from_millis(25);
 
-/// Keyboard-fallback `set_value` on a combo box whose options cannot be
-/// selected while it is closed: click it open (the real pointer: XTest in
-/// the foreground, the session's MPX pointer in the background), activate
-/// the option `value` names from the popup, and press Escape if the popup
-/// is still open afterwards (an unknown option, or a toolkit that keeps it
-/// open), so no popup is left behind. Returns the focus guard report and a
-/// warning when the popup could not be closed after the pick.
+/// A combo box whose options cannot be selected while it is closed: click it
+/// open (the real pointer: XTest in the foreground, the session's own pointer
+/// in the background), activate the option `value` names from the popup, and
+/// press Escape if the popup is still open afterwards (an unknown option, or a
+/// toolkit that keeps it open), so no popup is left behind. Returns the focus
+/// guard report and a warning when the popup could not be closed.
 fn pick_from_popup(
-    req: Request<'_>,
-    cursor_id: &str,
-    pid: u32,
+    hold: &KeyHold,
+    window: Window,
     token: &TokenElement,
-    (win, lx, ly): (u64, f64, f64),
     value: &str,
     foreground: bool,
-) -> anyhow::Result<FallbackReport> {
+) -> anyhow::Result<(Option<FocusGuardReport>, Option<String>)> {
+    let (req, xid) = (hold.request(), window.id);
+    let (lx, ly) = element_local_center(window.pid, token, xid)?;
     let popup_open = || crate::atspi::options_showing_token(token);
-    let close_popup = || -> anyhow::Result<()> {
+    let escape = Keystrokes::Chord("Escape", &[]);
+    let close_popup = |req: Request<'_>| -> anyhow::Result<()> {
         if !popup_open() {
             return Ok(());
         }
         if foreground {
-            // Inside the click's transaction: the target still has the focus.
-            crate::input::send_key_xtest(req, "Escape", &[])
-        } else {
-            background_virtual_key(req, cursor_id, pid, win, "Escape", &[]).map(|_| ())
+            return escape.by_xtest(req);
         }
+        escape
+            .to_window_behind(req, &hold.cursor_id, window)
+            .map(drop)
     };
     // Toolkits put the popup's rows in objects of their own, so any change in
     // the application is a reason to look again.
-    let changes = token.object().ok().map(crate::atspi::Changes::of_app);
-    let changes = std::cell::RefCell::new(changes);
-    let pause = |left: Duration| match &mut *changes.borrow_mut() {
-        Some(changes) => changes.pause(POPUP_POLL, left),
-        None => std::thread::sleep(POPUP_POLL.min(left)),
-    };
+    let changes = std::cell::RefCell::new(ValueSignal(token.object().ok().map(Changes::of_app)));
+    let pause = |left: Duration| changes.borrow_mut().wait(left);
     let pick = || {
         pick_listed_option(value, POPUP_OPTIONS_WAIT, pause, || {
             crate::atspi::activate_option_token(token, value)
         })
     };
-    let open_and_pick = || pick_then_close(pick, pause, popup_open, close_popup);
+    let open_and_pick =
+        |req: Request<'_>| pick_then_close(pick, pause, popup_open, || close_popup(req));
     if foreground {
-        // Open, pick and close in one transaction, so the restore runs once
-        // the popup is gone instead of closing it before the pick.
-        let (sx, sy) = window_local_to_screen(win, lx, ly)?;
-        let (warning, _report) = with_x11_foreground(
-            req,
-            win,
-            ForegroundOptions::pointer(),
-            session_policy().menu,
-            |req| {
-                crate::input::send_click_xtest_desktop(
-                    req,
-                    sx.round() as i32,
-                    sy.round() as i32,
-                    1,
-                    1,
-                )?;
-                open_and_pick()
-            },
-        )?;
+        // Open, pick and close in one hold, so the focus goes back once the
+        // popup is gone instead of closing it before the pick.
+        let (x, y) = rounded(window_local_to_screen(xid, lx, ly)?);
+        let (options, mode) = (ForegroundOptions::pointer(), session_policy().menu);
+        let front = ForegroundGuard::acquire(req, window, options, mode)?;
+        let warning = front.run(|req| {
+            send_click_xtest_desktop(req, x, y, 1, 1)?;
+            open_and_pick(req)
+        })?;
         return Ok((None, warning));
     }
-    let (warning, guard) = guarded(req, Some(pid), || {
-        let at = (lx as i32, ly as i32);
-        x11_pixel_click_no_focus_steal(req, cursor_id, win, at, 1, 1)?;
-        open_and_pick()
+    let (warning, guard) = guarded(req, Some(window.pid), || {
+        background_click(req, &hold.cursor_id, xid, (lx as i32, ly as i32), 1, 1)?;
+        open_and_pick(req)
     })?;
     Ok((guard, warning))
 }
@@ -330,7 +406,7 @@ fn pick_then_close(
     let closed = close();
     picked?;
     Ok(closed.err().map(|error| {
-        format!("closing the combo box popup after the pick failed ({error:#}), so it may still be open")
+        format!("The combo box popup may still be open: closing it failed ({error:#}).")
     }))
 }
 
@@ -382,13 +458,12 @@ fn a_pick_waits_for_its_popup_to_close_and_no_longer() {
     assert!(started.elapsed() >= COMMIT_SETTLE);
 }
 
-/// Retry `activate` until the opened popup answers with its options or
-/// `wait` runs out, with a `pause` between two tries that gets the time left
-/// and ends early when the application changed. Then pick the option `value` names. A popup whose every
-/// read answered and that still lists no options has no option `value`
-/// names: the same `no_such_option` refusal as an unknown option. One whose
-/// options could not be read stays an error, since a populated popup can be
-/// unreadable too.
+/// Retry `activate` until the opened popup answers with its options or `wait`
+/// runs out, with a `pause` between two tries that gets the time left and ends
+/// early when the application changed. A popup whose every read answered and
+/// that still lists no options has no option `value` names: the same
+/// `no_such_option` refusal as an unknown option. One whose options could not
+/// be read stays an error, since a populated popup can be unreadable too.
 fn pick_listed_option(
     value: &str,
     wait: Duration,
@@ -413,44 +488,6 @@ fn pick_listed_option(
     }
 }
 
-async fn read_back(token: TokenElement) -> Option<String> {
-    spawn_blocking(move || crate::atspi::read_value_token(&token))
-        .await
-        .ok()
-        .flatten()
-}
-
-/// A combo box pick that was sent but not answered ([`OptionPickSent`]): the
-/// option may be set, so it is reported like a write with its readback, never
-/// as a failure that invites picking again. Without a matching readback the
-/// effect is unknown, not a no-op, and no escalation is offered.
-fn pick_sent(mut outcome: DeliveryOutcome, error: &Error) -> DeliveryOutcome {
-    if outcome.record.effect != ActionEffect::Confirmed {
-        outcome.record.effect = ActionEffect::Unverifiable;
-        outcome.record.escalation = None;
-    }
-    let detail = format!("the option pick was sent, but {error}");
-    outcome.detail(detail).note(Note::StillRunning)
-}
-
-/// What a write did: confirmed only when the element read back the requested
-/// value.
-fn judged(sent: DeliveryOutcome, value: &str, readback: Option<String>) -> DeliveryOutcome {
-    let Some(seen) = readback else {
-        return sent;
-    };
-    let landed = path_normalised_to_basename(value, &seen) || values_agree(value, &seen);
-    let sent = if landed {
-        sent.verified(EvidenceKind::AccessibilityReadback, "")
-    } else {
-        let (kind, reason) = non_ax_escalation(is_wayland());
-        sent.effect(ActionEffect::SuspectedNoop)
-            .escalate(kind, reason)
-    };
-    let differs = seen != value;
-    sent.noted(differs.then_some(Note::ReadsBack(seen)))
-}
-
 /// A Qt/GTK file chooser given an absolute path in its "File name" field
 /// moves to that directory and shows only the final component: the readback
 /// is the basename, and the write committed.
@@ -468,43 +505,28 @@ fn path_normalised_to_basename(value: &str, seen: &str) -> bool {
 #[cfg(test)]
 mod set_value_tests {
     use super::*;
-    use cua_driver_core::action_record::ActualDelivery;
-
-    fn outcome(value: &str, readback: Option<&str>) -> DeliveryOutcome {
-        let mode = ActualDelivery::Background;
-        let sent = DeliveryOutcome::sent(ActionTransport::LinuxAtSpiValue, mode);
-        judged(sent, value, readback.map(str::to_owned))
-    }
-
-    fn effect_of(value: &str, readback: Option<&str>) -> ActionEffect {
-        outcome(value, readback).record.effect
-    }
+    use cua_driver_core::action_record::ActionEffect;
 
     #[test]
     fn a_file_chooser_keeping_the_basename_counts_as_committed() {
-        assert!(path_normalised_to_basename(
-            "/home/user/Desktop/tone.wav",
-            "tone.wav"
-        ));
-        assert!(!path_normalised_to_basename(
-            "/home/user/Desktop/tone.wav",
-            "other.wav"
-        ));
+        let path = "/home/user/Desktop/tone.wav";
+        assert!(path_normalised_to_basename(path, "tone.wav"));
+        assert!(!path_normalised_to_basename(path, "other.wav"));
         assert!(!path_normalised_to_basename("tone.wav", "tone.wav"));
-        let value = "/home/user/Desktop/tone.wav";
-        let committed = effect_of(value, Some("tone.wav"));
-        assert_eq!(committed, ActionEffect::Confirmed);
     }
 
     #[test]
-    fn a_write_is_confirmed_only_by_a_matching_readback() {
-        let confirmed = effect_of("40", Some("40.0"));
+    fn a_pick_is_confirmed_only_by_the_option_showing() {
+        let judge = |shown: Option<&str>| {
+            let sent = super::super::sent::behind(ActionTransport::LinuxAtSpiValue);
+            judged(sent, "Medium", shown.map(str::to_owned))
+        };
+        let confirmed = judge(Some("Medium")).record.effect;
         assert_eq!(confirmed, ActionEffect::Confirmed);
-        let noop = outcome("40", Some("10.0"));
-        assert_eq!(noop.record.effect, ActionEffect::SuspectedNoop);
-        assert!(noop.record.escalation.is_some());
-        assert_eq!(noop.notes, [Note::ReadsBack("10.0".into())]);
-        assert_eq!(effect_of("40", None), ActionEffect::Unverifiable);
+        let old = judge(Some("Small"));
+        assert_eq!(old.record.effect, ActionEffect::Unverifiable);
+        assert_eq!(old.notes, [notes::reads_back("Small")]);
+        assert_eq!(judge(None).record.effect, ActionEffect::Unverifiable);
     }
 
     #[test]
@@ -516,13 +538,11 @@ mod set_value_tests {
         })
         .unwrap_err();
         assert_eq!(attempts, 1);
-        assert!(crate::atspi::native::is_no_such_option(&error), "{error}");
-        let refused = no_such_option(3, "Blue", &error);
-        let Some(InputFault::OptionNotFound { detail, .. }) = refused.fault() else {
-            panic!("{refused:?}");
-        };
-        let detail = detail.as_deref();
-        assert_eq!(detail, Some("no option \"Blue\"; it lists no options"));
+        assert!(is_no_such_option(&error), "{error}");
+        let refused = no_such_option(&error);
+        let fault = refused.fault().unwrap();
+        assert_eq!(fault.reason, Some("option_not_found"));
+        assert_eq!(fault.detail, "no option \"Blue\"; it lists no options");
     }
 
     #[test]
@@ -531,7 +551,7 @@ mod set_value_tests {
             Ok(OptionPick::Unavailable)
         })
         .unwrap_err();
-        assert!(!crate::atspi::native::is_no_such_option(&error), "{error}");
+        assert!(!is_no_such_option(&error), "{error}");
     }
 
     #[test]
@@ -556,21 +576,5 @@ mod set_value_tests {
         // Every notice led to one read, and each pause could use all the time.
         assert_eq!(offered.len(), 2);
         assert!(offered[1] <= offered[0] && offered[0] <= limit);
-    }
-
-    #[test]
-    fn a_sent_pick_is_never_reported_as_failed_or_a_noop() {
-        let sent = anyhow::Error::new(OptionPickSent("the option's action did not answer".into()));
-        // The combo box already shows the option: the pick landed.
-        let landed = pick_sent(outcome("Medium", Some("Medium")), &sent);
-        assert_eq!(landed.record.effect, ActionEffect::Confirmed);
-        // It shows the old option, or nothing: unknown, with no escalation
-        // that would send the pick again.
-        for readback in [Some("Small"), None] {
-            let unknown = pick_sent(outcome("Medium", readback), &sent);
-            assert_eq!(unknown.record.effect, ActionEffect::Unverifiable);
-            assert!(unknown.record.escalation.is_none());
-            assert!(unknown.notes.contains(&Note::StillRunning));
-        }
     }
 }

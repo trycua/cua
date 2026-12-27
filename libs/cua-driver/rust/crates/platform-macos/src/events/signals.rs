@@ -15,6 +15,7 @@
 //! app that sends no notice (no AX observer, a toolkit that posts none) costs
 //! the caller its bounded cap.
 
+use cua_driver_core::os_backend::SignalToken;
 use std::{
     sync::{Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -173,6 +174,26 @@ impl AxWait<'_> {
         self.noticed_in(&slots) != 0
     }
 
+    /// Park until a notice beyond `noticed`, or for `left`.
+    fn park(&self, noticed: u64, left: Duration) {
+        // The first notice wakes at once. Later ones share a read.
+        let earliest = Instant::now()
+            + if noticed == 0 {
+                Duration::ZERO
+            } else {
+                left.min(NOTICE_GAP)
+            };
+        let slots = self
+            .hub
+            .changed
+            .wait_timeout_while(self.hub.lock(), left, |slots| {
+                self.noticed_in(slots) == noticed
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        drop(slots);
+        std::thread::sleep(earliest.saturating_duration_since(Instant::now()));
+    }
+
     /// Ask `read`, with the number of notices since arming, now, on every
     /// further notice and a last time at `cap`, until it answers. `Again` may
     /// name the longest time until the next read.
@@ -190,28 +211,12 @@ impl AxWait<'_> {
             if expired {
                 return None;
             }
-            let now = Instant::now();
             let left = deadline
-                .saturating_duration_since(now)
+                .saturating_duration_since(Instant::now())
                 .min(reread)
                 .min(within);
             reread = (reread * 2).min(LAST_REREAD);
-            // The first notice wakes at once. Later ones share a read.
-            let earliest = now
-                + if noticed == 0 {
-                    Duration::ZERO
-                } else {
-                    left.min(NOTICE_GAP)
-                };
-            let slots = self
-                .hub
-                .changed
-                .wait_timeout_while(self.hub.lock(), left, |slots| {
-                    self.noticed_in(slots) == noticed
-                })
-                .unwrap_or_else(|e| e.into_inner());
-            drop(slots);
-            std::thread::sleep(earliest.saturating_duration_since(Instant::now()));
+            self.park(noticed, left);
         }
     }
 
@@ -289,6 +294,32 @@ impl AxWait<'_> {
             held = Some((value, since));
             Look::Again(left)
         })
+    }
+}
+
+/// An [`AxWait`] as core waits on one: each further notice ends a wait, and so
+/// does the time after which an app that sends none is read again.
+pub(crate) struct AxNotices {
+    wait: AxWait<'static>,
+    seen: u64,
+    reread: Duration,
+}
+
+impl AxNotices {
+    pub(crate) fn arm(pid: i32, signals: &'static [AxSignal]) -> Self {
+        Self {
+            wait: AxWait::arm(pid, signals),
+            seen: 0,
+            reread: FIRST_REREAD,
+        }
+    }
+}
+
+impl SignalToken for AxNotices {
+    fn wait(&mut self, limit: Duration) {
+        self.wait.park(self.seen, limit.min(self.reread));
+        self.reread = (self.reread * 2).min(LAST_REREAD);
+        self.seen = self.wait.noticed_in(&self.wait.hub.lock());
     }
 }
 

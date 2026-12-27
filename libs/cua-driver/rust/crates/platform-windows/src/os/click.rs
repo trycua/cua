@@ -5,60 +5,50 @@
 
 use super::{
     backend::Native,
-    dialog,
-    target::{
-        background_guard, input_window, pin_overlay_above, refuse_blocked_window,
-        refuse_covered_control, refuse_enabled_read, refuse_if_disabled, refuse_minimized,
-        resolve_cursor_key, resolve_onscreen_point_with_scroll, scrolled_into_view, silent,
-        PixelTarget,
-    },
+    blocking, dialog, on_desktop,
+    target::{bitmap_to_screen, PixelTarget, Target},
 };
 use crate::capture_admission::{round_action_point, WindowsCaptureTarget};
-use crate::foreground_error::foreground_input_error;
-use crate::input::{delivery, inject_click_screen, mouse, NoActivateGuard};
+use crate::focus::{Front, Fronted, Purpose};
+use crate::input::{
+    delivery::{self, Event},
+    inject,
+    mouse::{self, Press},
+    NoActivateGuard,
+};
 use crate::uia::{
     click::{
         action_needs_uia, click_control, click_pattern_order, click_uses_patterns,
         explicit_action_pattern, multi_invoke, ClickPattern, PatternAction,
     },
-    snapshot::{RetainedElement, SnapshotKind},
-    windows_enum::{self, PointInvokeOutcome, PATTERN_ACTION_TIMEOUT},
+    snapshot::SnapshotKind,
+    windows_enum::{self, PointInvokeOutcome},
 };
 use async_trait::async_trait;
 use cua_driver_core::{
     action_record::{ActionAttempt, ActionFallback, ActionTransport, ActualDelivery},
     desktop_state::spawn_blocking,
-    element_token::ResolvedElement,
     os_backend::{
-        BadArgument, Click, DeliveryOutcome, Event, Input, InputFault, NoBackground, Note, Perform,
-        Refusal, Silent, Unreachable,
+        notes, Aimed, Attempt, Click, Clicks, DeliveryOutcome, Effect, Input, Perform, Refusal,
+        RefusalCode,
     },
 };
 use windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId;
 
 pub(crate) struct Aim {
-    hwnd: u64,
-    at: At,
-    /// Keeps the window from activating until a background click is done.
-    _guard: Option<NoActivateGuard>,
-}
-
-enum At {
-    Pixel(PixelTarget),
-    /// An element, and where on the screen it was observed.
-    Element(On, (i32, i32)),
-}
-
-/// An element and the window it is in.
-#[derive(Clone)]
-struct On {
-    pid: u32,
-    hwnd: u64,
-    index: usize,
-    element: RetainedElement,
+    target: Target,
+    /// Where on the screen the input goes. An element's point moves when it
+    /// scrolls into view.
+    at: (i32, i32),
+    /// Without an element, the control that was at that point.
+    pixel: Option<PixelTarget>,
     /// An opening dialog can finish animating after the snapshot. This
     /// button's enabled state and center are read together after the glide.
     live: bool,
+    /// The UIA calls that failed, any of which may still have clicked.
+    failed: Vec<ActionTransport>,
+    /// Keeps the window from activating until a background click is done.
+    _still: Option<NoActivateGuard>,
 }
 
 #[async_trait]
@@ -68,212 +58,163 @@ impl Perform<Click> for Native {
     async fn on_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
         let admitted = self.admit(&input, WindowsCaptureTarget::PrimaryDesktop)?;
-        let at @ (sx, sy) = admitted.unwrap_or((x as i32, y as i32));
+        let at = admitted.unwrap_or((x as i32, y as i32));
 
         // Resolve the application window before moving the agent cursor.
         // WindowFromPoint can return a transparent layered overlay, and the
         // cursor overlay is about to occupy this exact screen point.
-        let hwnd = mouse::window_root_at_point(sx, sy)?;
-
-        // Animate the agent cursor to the screen point, then click.
-        let cursor = resolve_cursor_key(&input.call);
-        self.state
-            .cursor_registry
-            .aim(&cursor, sx.into(), sy.into());
-        self.pulse(&input, at);
-
-        // Click the HWND that owned the pixel before the driver overlay
-        // moved there. The desktop SendInput path keeps the UIPI check but
-        // does not activate or restack the window: Windows routes the point
-        // and owns any focus change, as it does for a physical click.
-        send_input(
-            hwnd,
-            at,
-            input.action,
-            mouse::send_click_synthesized_desktop_mods,
-        )
-        .await?;
-        let closed = crate::win32::window_closed_or_hidden(hwnd).then_some(Note::ClosedWindow);
-        let sent = DeliveryOutcome::untargeted(ActionTransport::WindowsSendInput);
-        Ok(sent.at(sx.into(), sy.into()).noted(closed))
+        let hwnd = mouse::window_root_at_point(at.0, at.1)?;
+        self.glide(&input.call, at);
+        self.pulse(&input.call, at);
+        let action = input.action;
+        blocking(move || mouse::click_desktop(hwnd, at, Press::from(&action))).await??;
+        let closed = crate::win32::window_closed_or_hidden(hwnd);
+        let sent = on_desktop();
+        Ok(sent
+            .at(at.0.into(), at.1.into())
+            .noted(closed.then_some("The window at the point closed.")))
     }
 
     async fn aim(&self, input: &Input<Self, Click>) -> Result<Aim, Refusal> {
         let background = input.call.delivery.is_background();
-        let element = match &input.element {
-            ResolvedElement::Element { element, .. } => Some(element),
-            ResolvedElement::None => None,
-        };
-        let live = element.is_some_and(|element| {
+        let target = Target::of(input).await?;
+        let hwnd = target.hwnd;
+        let live = target.element().is_some_and(|element| {
             background
                 && plain(&input.action)
                 && explicit(&input.action).is_none()
                 && !element.read_while_minimized
                 && element.cached_control_type() == Some(UIA_ButtonControlTypeId)
-                && input
-                    .window_id
-                    .is_some_and(crate::input::is_chromium_target_window)
+                && crate::input::is_chromium_target_window(hwnd)
         });
         if !live {
-            refuse_if_disabled(input.pid, input.window_id, element, "click").await?;
+            target.refuse_unready(true).await?;
         }
         if background && !input.action.modifiers.is_empty() {
-            let event = Event::Click;
-            return Err(NoBackground::Modifiers { event }.into());
+            return Err(Refusal::background(
+                "background clicks carry no modifier keys",
+            ));
         }
-        let hwnd = input_window(input.pid, input.window_id).await?;
         let admitted = if input.call.capture_id.is_none() {
             None
-        } else if element.is_some() || input.point.is_none() || input.window_id.is_none() {
-            return Err(capture_refused(anyhow::anyhow!(
+        } else if target.element.is_some() || input.point.is_none() || input.window_id.is_none() {
+            return Err(Refusal::capture(&anyhow::anyhow!(
                 "capture_id requires x, y, and an exact window_id; element actions are not \
                  capture-bound"
             )));
         } else {
-            let (pid, window_id) = (input.pid, hwnd);
+            let (pid, window_id) = (target.pid, hwnd);
             self.admit(input, WindowsCaptureTarget::Window { pid, window_id })?
         };
-
         // Arm this only after capture admission so stale or mismatched IDs have
         // no native side effect before the click is refused.
-        let guard = background_guard(input.window_id, background).await?;
-        let at = match input.index().zip(element) {
-            Some((index, element)) => {
-                let on = On {
-                    pid: input.pid,
-                    hwnd,
-                    index,
-                    element: element.clone(),
-                    live,
-                };
-                let point = on.point(&input.action)?;
-                At::Element(on, point)
-            }
-            None => {
-                let point = match admitted {
-                    Some((x, y)) => super::target::bitmap_to_screen(hwnd, x, y),
-                    None => {
-                        let point = input.point.unwrap_or_default();
-                        self.window_point(&input.call, input.pid, hwnd, point)?
-                    }
-                };
-                At::Pixel(PixelTarget::bind(input.pid, hwnd, point)?)
-            }
+        let still = if background {
+            Some(target.hold_inactive().await?)
+        } else {
+            None
+        };
+        let (at, pixel) = if target.element.is_some() {
+            (element_point(&target, &input.action)?, None)
+        } else {
+            let at = match admitted {
+                Some((x, y)) => bitmap_to_screen(hwnd, x, y),
+                None => self.window_point(input, hwnd)?,
+            };
+            (at, Some(PixelTarget::bind(&target, at)?))
         };
         Ok(Aim {
-            hwnd,
+            target,
             at,
-            _guard: guard,
+            pixel,
+            live,
+            failed: Vec::new(),
+            _still: still,
         })
     }
 
-    async fn show(&self, input: &Input<Self, Click>, aim: &Aim) {
-        let (x, y) = match &aim.at {
-            At::Pixel(target) => target.at,
-            At::Element(_, point) => *point,
-        };
-        let cursor = resolve_cursor_key(&input.call);
-        pin_overlay_above(&cursor, aim.hwnd);
-        self.state.cursor_registry.aim(&cursor, x.into(), y.into());
+    async fn show(&self, act: &Aimed<Self, Click>) {
+        self.pin(&act.input.call, act.aim.target.hwnd);
+        self.glide(&act.input.call, act.aim.at);
     }
 
-    async fn behind(
-        &self,
-        input: Input<Self, Click>,
-        aim: Aim,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        let hwnd = aim.hwnd;
-        let (on, point) = match aim.at {
-            At::Pixel(target) => {
-                target.recheck(input.pid, hwnd)?;
-                self.pulse(&input, target.at);
-                return click_pixel(hwnd, target.at, input.action).await;
-            }
-            At::Element(on, point) => (on, point),
-        };
-        on.refuse_blocked()?;
-        if on.element.kind == SnapshotKind::Msaa {
-            self.pulse(&input, point);
-            let send = mouse::send_click_synthesized_mods;
-            send_input(hwnd, point, input.action, send).await?;
-            return Ok(msaa(ActualDelivery::Background, point));
+    fn front(&self, act: &Aimed<Self, Click>) -> Option<Front> {
+        act.aim.target.front(Purpose::Pointer)
+    }
+}
+
+#[async_trait]
+impl Clicks for Native {
+    /// What UI Automation can do itself. An explicit `action` is a semantic
+    /// request, not a pixel gesture hint, and goes through the element's
+    /// pattern in both modes: this reliably opens WPF/WinUI menus and tree
+    /// nodes whose visual target is transient or scroll-adjusted. Any other
+    /// foreground click is real input, which the caller chose.
+    async fn control_press(&self, act: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+        let Aimed { input, aim } = act;
+        let action = &input.action;
+        let background = input.call.delivery.is_background();
+        aim.recheck()?;
+        if aim.live {
+            // Use the live center for both the pulse and the post.
+            aim.read_live_center(action).await?;
         }
-        // Use the live center for both the pulse and the post.
-        let point = if on.live {
-            on.live_center(point, &input.action).await?
+        self.pulse(&input.call, aim.at);
+        if aim.pixel.is_some() {
+            return if background {
+                aim.press_at_pixel(action).await
+            } else {
+                Ok(Attempt::Fallback)
+            };
+        }
+        if aim.is_msaa() {
+            return Ok(Attempt::Fallback);
+        }
+        if let done @ Attempt::Done(_) = aim.run_explicit(action, input.call.delivery).await? {
+            return Ok(done);
+        }
+        if background {
+            return aim.press_element(action).await;
+        }
+        // Some WPF ScrollViewers report a clipped item as on-screen, because
+        // its stale rectangle is still inside the window. A modified selection
+        // has to hit the item, so ask it to scroll first.
+        aim.come_onscreen(!action.modifiers.is_empty(), action)
+            .await?;
+        Ok(Attempt::Fallback)
+    }
+
+    /// Injected or posted, without a foreground swap; the caller must verify
+    /// the resulting state.
+    async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+        let Aimed { input, mut aim } = act;
+        let transport = match aim.send_behind(input.action).await {
+            Ok(transport) => transport,
+            Err(refusal) => return Err(after_failed_calls(refusal, &aim.failed)),
+        };
+        let sent = background_click(transport, &aim.failed);
+        Ok(sent.at(aim.at.0.into(), aim.at.1.into()))
+    }
+
+    fn fg_pointer(
+        &self,
+        front: &Fronted,
+        act: &Aimed<Self, Click>,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        let Aimed { input, aim } = act;
+        aim.recheck()?;
+        let transport = if aim.is_msaa() {
+            ActionTransport::WindowsMsaaAction
         } else {
-            point
+            aim.target.refuse_covered(aim.at)?;
+            ActionTransport::WindowsSendInput
         };
-        self.pulse(&input, point);
-        let mode = ActualDelivery::Background;
-        if let Some(done) = on.run_explicit(&input.action, point, mode).await? {
-            return Ok(done);
-        }
-        click_element(on, point, input.action).await
-    }
-
-    /// Real input at the element or the pixel. The caller explicitly chose
-    /// foreground delivery; UIA Invoke would be background-safe (which they
-    /// rejected) and might fail on elements that don't support InvokePattern
-    /// anyway.
-    async fn in_front(
-        &self,
-        input: Input<Self, Click>,
-        aim: Aim,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        let hwnd = aim.hwnd;
-        let mode = ActualDelivery::Foreground;
-        let send = mouse::send_click_synthesized_active_mods;
-        let sent = |(x, y): (i32, i32)| {
-            DeliveryOutcome::sent(ActionTransport::WindowsSendInput, mode).at(x.into(), y.into())
-        };
-        let (on, point) = match aim.at {
-            At::Pixel(target) => {
-                target.recheck(input.pid, hwnd)?;
-                self.pulse(&input, target.at);
-                send_input(hwnd, target.at, input.action, send).await?;
-                return Ok(sent(target.at));
-            }
-            At::Element(on, point) => (on, point),
-        };
-        on.refuse_blocked()?;
-        self.pulse(&input, point);
-        if on.element.kind == SnapshotKind::Msaa {
-            send_input(hwnd, point, input.action, send).await?;
-            return Ok(msaa(mode, point));
-        }
-        if let Some(done) = on.run_explicit(&input.action, point, mode).await? {
-            return Ok(done);
-        }
-        // If the element is off-screen, scroll it into view and re-resolve so the
-        // tap doesn't land on the taskbar, else keep the clean failure.
-        // Modified selection needs one stronger preflight: some WPF
-        // ScrollViewers report a clipped item as on-screen because its
-        // stale rectangle is still inside the outer HWND. Ask the item
-        // to scroll itself into view before trusting that rectangle.
-        let mut aimed = point;
-        if !input.action.modifiers.is_empty() {
-            let scrolled = windows_enum::scroll_into_view_bounded(hwnd, &on.element);
-            aimed = scrolled_into_view(scrolled, on.index, "click")?.unwrap_or(point);
-        }
-        let aimed = on.onscreen(aimed, "a foreground click")?;
-        if aimed != point {
-            on.record_moved_aim(&input.action, aimed);
-        }
-        refuse_covered_control(hwnd, on.index, Some(&on.element), aimed)?;
-        send_input(hwnd, aimed, input.action, send).await?;
-        Ok(sent(aimed))
+        mouse::click(front, aim.at, Press::from(&input.action))?;
+        let sent = DeliveryOutcome::sent(transport, ActualDelivery::Foreground);
+        Ok(sent.at(aim.at.0.into(), aim.at.1.into()))
     }
 }
 
 impl Native {
-    fn pulse(&self, input: &Input<Self, Click>, (x, y): (i32, i32)) {
-        let cursor = resolve_cursor_key(&input.call);
-        self.state
-            .cursor_registry
-            .click(&cursor, x.into(), y.into());
-    }
-
     /// The point in the frame of the live target, for a call that names the
     /// capture it was read from.
     fn admit(
@@ -281,24 +222,17 @@ impl Native {
         input: &Input<Self, Click>,
         target: WindowsCaptureTarget,
     ) -> Result<Option<(i32, i32)>, Refusal> {
+        if input.call.capture_id.is_none() {
+            return Ok(None);
+        }
         let (x, y) = input.point.unwrap_or_default();
-        let Some(bridge) = self.state.capture_bridge.as_ref() else {
-            if input.call.capture_id.is_none() {
-                return Ok(None);
-            }
-            return Err(capture_refused(anyhow::anyhow!(
-                "capture service is unavailable"
-            )));
-        };
+        let bridge = self.state.capture_bridge.as_ref();
         bridge
-            .admit_click(&input.call, target, x, y)
+            .ok_or_else(|| anyhow::anyhow!("capture service is unavailable"))
+            .and_then(|bridge| bridge.admit_click(&input.call, target, x, y))
             .and_then(|admitted| admitted.map(|(x, y)| round_action_point(x, y)).transpose())
-            .map_err(capture_refused)
+            .map_err(|error| Refusal::capture(&error))
     }
-}
-
-fn capture_refused(error: anyhow::Error) -> Refusal {
-    InputFault::capture(&error).into()
 }
 
 fn plain(action: &Click) -> bool {
@@ -312,206 +246,161 @@ fn explicit(action: &Click) -> Option<ClickPattern> {
     explicit_action_pattern(&action.action, plain(action))
 }
 
-/// A click at a screen point: window, x, y, count, button and modifiers.
-type Send = fn(u64, i32, i32, usize, &str, &[&str]) -> anyhow::Result<()>;
-
-/// Send real input to `hwnd` off the async runtime.
-async fn send_input(
-    hwnd: u64,
-    (x, y): (i32, i32),
-    action: Click,
-    send: Send,
-) -> Result<(), Refusal> {
-    let sent = spawn_blocking(move || {
-        let modifiers: Vec<&str> = action.modifiers.iter().map(String::as_str).collect();
-        send(hwnd, x, y, action.count, &action.button, &modifiers)
-    });
-    sent.await
-        .map_err(Refusal::task)?
-        .map_err(|error| foreground_input_error(error, hwnd))
+fn unavailable(target: &Target, action: &Click, why: impl std::fmt::Display) -> Refusal {
+    let detail = format!("the element has no action {:?}: {why}", action.action);
+    target.refusal(RefusalCode::InvalidArguments, detail)
 }
 
-/// Real input on an MSAA element, for SAL/VCL targets. We DO NOT call
-/// `accDoDefaultAction` here because LO's MSAA impl applies the change
-/// asynchronously and returns S_OK either way, so the visible behavior is the
-/// same as a center click.
-fn msaa(mode: ActualDelivery, (x, y): (i32, i32)) -> DeliveryOutcome {
-    DeliveryOutcome::sent(ActionTransport::WindowsMsaaAction, mode).at(x.into(), y.into())
-}
-
-fn did_not_answer(index: usize, what: &str) -> Refusal {
-    let within = PATTERN_ACTION_TIMEOUT.as_secs();
-    let detail = format!("the UIA provider of element [{index}] did not {what} within {within}s");
-    silent("click", Silent::Read { detail })
-}
-
-impl On {
-    /// Where to click: the center captured at walk time (no COM call needed).
-    ///
-    /// NB: the off-screen guard is applied per-delivery-path (the
-    /// foreground SendInput tap and the background coordinate injection),
-    /// NOT here — a background UIA Invoke fires the element's handler
-    /// regardless of whether the element is scrolled into view, so a broad
-    /// guard would wrongly block legitimate actions like opening a modal
-    /// from an off-screen button.
-    ///
-    /// For MSAA elements, by role:
-    ///   - `action:"expand"` on BUTTONDROPDOWN → the cached rect's right-edge
-    ///     (the dropdown arrow half). Opens the picker (e.g. LO Writer Font
-    ///     Color → SALTMPSUBFRAME).
-    ///   - default action / `"invoke"` → the center (matches
-    ///     `accDoDefaultAction` semantics for VCL controls and works through
-    ///     delivery_mode:"foreground").
-    fn point(&self, action: &Click) -> Result<(i32, i32), Refusal> {
-        const ROLE_BUTTONDROPDOWN: i32 = 0x38;
-        const ROLE_BUTTONMENU: i32 = 0x39;
-        const ROLE_BUTTONDROPDOWNGRID: i32 = 0x3A;
-        const ROLE_SPLITBUTTON: i32 = 0x3E;
-        let element = &self.element;
-        if element.kind != SnapshotKind::Msaa {
-            return Ok(element.center);
-        }
-        let unavailable = |why: String| BadArgument::ElementAction {
-            index: self.index,
-            action: action.action.clone(),
-            why,
-        };
-        if action_needs_uia(&action.action, plain(action)) {
-            return Err(unavailable("it needs a UIA element, and this one is MSAA".into()).into());
-        }
-        let point = if action.action != "expand" {
-            element.center
-        } else if !matches!(
+/// Where to click an element: the center captured at walk time.
+///
+/// It is not checked against the screen here: a background UIA Invoke fires
+/// the element's handler whether or not it is scrolled into view, so that
+/// would wrongly block opening a modal from an off-screen button.
+///
+/// `action:"expand"` on an MSAA dropdown button goes to its right edge, the
+/// arrow half (e.g. LO Writer Font Color → SALTMPSUBFRAME).
+fn element_point(target: &Target, action: &Click) -> Result<(i32, i32), Refusal> {
+    const ROLE_BUTTONDROPDOWN: i32 = 0x38;
+    const ROLE_BUTTONMENU: i32 = 0x39;
+    const ROLE_BUTTONDROPDOWNGRID: i32 = 0x3A;
+    const ROLE_SPLITBUTTON: i32 = 0x3E;
+    let element = target.element().expect("the call names an element");
+    if element.kind != SnapshotKind::Msaa {
+        return Ok(element.center);
+    }
+    if action_needs_uia(&action.action, plain(action)) {
+        return Err(unavailable(target, action, "it is an MSAA element"));
+    }
+    let mut point = element.center;
+    if action.action == "expand" {
+        if !matches!(
             element.msaa_role,
             Some(
                 ROLE_BUTTONDROPDOWN | ROLE_BUTTONMENU | ROLE_BUTTONDROPDOWNGRID | ROLE_SPLITBUTTON
             )
         ) {
-            let role = element.msaa_role;
-            return Err(unavailable(format!(
-                "its MSAA role ({role:?}) is not a dropdown button; use action:\"invoke\" or omit \
-                 the action"
-            ))
-            .into());
-        } else if let Some((_, top, right, bottom)) = element.rect {
-            // Right-edge of the SplitButton — the dropdown arrow half.
-            // -4 puts the click safely inside the arrow region for the
-            // typical ~12-16 px arrow width VCL uses.
-            (right - 4, (top + bottom) / 2)
-        } else {
-            return Err(unavailable(
-                "its MSAA element has no known bounds; read the window again".into(),
-            )
-            .into());
-        };
-        if element.read_while_minimized {
-            self.onscreen(point, "clicking")?;
+            let why = format!("MSAA role {:?} is no dropdown button", element.msaa_role);
+            return Err(unavailable(target, action, why));
         }
-        Ok(point)
+        let Some((_, top, right, bottom)) = element.rect else {
+            return Err(unavailable(target, action, "its bounds are not known"));
+        };
+        // -4 puts the click safely inside the arrow region for the typical
+        // ~12-16 px arrow width VCL uses.
+        point = (right - 4, (top + bottom) / 2);
+    }
+    if element.read_while_minimized {
+        target.onscreen(point)?;
+    }
+    Ok(point)
+}
+
+impl Aim {
+    fn is_msaa(&self) -> bool {
+        let element = self.target.element();
+        element.is_some_and(|element| element.kind == SnapshotKind::Msaa)
     }
 
-    fn refuse_blocked(&self) -> Result<(), Refusal> {
-        refuse_blocked_window(self.pid, self.hwnd, Some(&self.element), "click")
+    fn recheck(&self) -> Result<(), Refusal> {
+        match self.pixel {
+            Some(pixel) => pixel.recheck(&self.target),
+            None => self.target.refuse_blocked(),
+        }
     }
 
-    fn onscreen(&self, point: (i32, i32), verb: &'static str) -> Result<(i32, i32), Refusal> {
-        let element = Some(&self.element);
-        resolve_onscreen_point_with_scroll(element, self.hwnd, self.index, point, "click", verb)
-    }
-
-    /// The recorder already photographed the point the call named. When
-    /// scrolling moved it, show where the input lands instead.
-    fn record_moved_aim(&self, action: &Click, (x, y): (i32, i32)) {
+    /// The recorder already photographed the point the call named. When the
+    /// element moved, show where the input lands instead.
+    fn move_to(&mut self, at: (i32, i32), action: &Click) {
+        if at == self.at {
+            return;
+        }
+        self.at = at;
         if let Some(recorded) = &action.recorded {
-            recorded.capture(self.hwnd, i64::from(self.pid), || {
-                crate::capture::screenshot_window_click_target(self.hwnd, x, y)
+            recorded.capture(self.target.hwnd, i64::from(self.target.pid), || {
+                crate::capture::screenshot_window_click_target(self.target.hwnd, at.0, at.1)
             });
         }
     }
 
-    async fn live_center(
-        &self,
-        observed: (i32, i32),
-        action: &Click,
-    ) -> Result<(i32, i32), Refusal> {
-        let on = self.clone();
+    /// Resolve the point of an element that a coordinate has to hit.
+    async fn come_onscreen(&mut self, scroll: bool, action: &Click) -> Result<(), Refusal> {
+        let (target, at) = (self.target.clone(), self.at);
+        let resolve = move || {
+            let scrolled = if scroll {
+                target.scroll_into_view()?
+            } else {
+                None
+            };
+            target.onscreen(scrolled.unwrap_or(at))
+        };
+        let at = blocking(resolve).await??;
+        self.move_to(at, action);
+        Ok(())
+    }
+
+    async fn read_live_center(&mut self, action: &Click) -> Result<(), Refusal> {
+        let target = self.target.clone();
         let read = spawn_blocking(move || {
-            windows_enum::enabled_center_bounded(on.pid, on.hwnd, &on.element)
+            let element = target.element().expect("a live button is an element");
+            windows_enum::enabled_center_bounded(target.pid, target.hwnd, element)
         });
         let read = read.await.unwrap_or(Err(()));
         let center = read.as_ref().ok().and_then(|(_, center)| *center);
-        let target = (self.pid, Some(self.hwnd));
-        refuse_enabled_read(read.map(|(enabled, _)| enabled), true, target, "click")?;
-        let Some(live) = center else {
-            let why = Unreachable::OutOfView {
-                index: self.index,
-                at: observed,
-                verb: "clicking",
-            };
-            return Err(InputFault::Element { tool: "click", why }.into());
-        };
-        if live != observed {
-            self.record_moved_aim(action, live);
-        }
-        Ok(live)
+        self.target
+            .refuse_enabled_read(read.map(|(enabled, _)| enabled), true)?;
+        let live = center.ok_or_else(|| self.target.out_of_view(self.at))?;
+        self.move_to(live, action);
+        Ok(())
     }
 
-    /// An explicit accessibility action is a semantic request, not a
-    /// pixel gesture hint. Route it through the element's UIA pattern
-    /// even when foreground delivery was allowed; this reliably opens
-    /// WPF/WinUI menus and tree nodes whose visual click target is
-    /// transient or scroll-adjusted. `None` when the action is an ordinary
-    /// click.
+    /// Run the pattern an explicit `action` names. [`Attempt::Fallback`] when
+    /// the action is an ordinary click.
     async fn run_explicit(
         &self,
         action: &Click,
-        (x, y): (i32, i32),
-        mode: ActualDelivery,
-    ) -> Result<Option<DeliveryOutcome>, Refusal> {
+        mode: impl Into<ActualDelivery>,
+    ) -> Result<Attempt, Refusal> {
         let Some(pattern) = explicit(action) else {
-            return Ok(None);
+            return Ok(Attempt::Fallback);
         };
-        let (element, hwnd) = (self.element.clone(), self.hwnd);
-        let (name, transport, outcome) = spawn_blocking(move || pattern.run(element, hwnd))
-            .await
-            .map_err(Refusal::task)?;
-        let index = self.index;
-        let still_running = match outcome {
+        let target = self.target.clone();
+        let element = target.element().expect("a pixel has no pattern").clone();
+        let (name, transport, outcome) =
+            blocking(move || pattern.run(element, target.hwnd)).await?;
+        let running = match outcome {
             PatternAction::Done => None,
-            PatternAction::HandlerRunning => Some(Note::StillRunning),
+            PatternAction::HandlerRunning => Some(notes::STILL_RUNNING),
             // `win32_fallback_action` advertises select on native radio
             // buttons without the pattern; the click selects them.
             PatternAction::Unsupported if action.action == "select" && self.is_native_radio() => {
                 // The UIA call can outlive the original owner state.
-                refuse_blocked_window(self.pid, self.hwnd, None, "click")?;
-                return Ok(None);
+                self.target.refuse_blocked_window()?;
+                return Ok(Attempt::Fallback);
             }
             PatternAction::Unsupported => {
-                return Err(BadArgument::ElementAction {
-                    index,
-                    action: action.action.clone(),
-                    why: format!("it does not support UIA {name}, or no longer exists"),
-                }
-                .into());
+                return Err(unavailable(&self.target, action, format!("no UIA {name}")));
             }
             PatternAction::Failed(error) => {
-                return Err(Refusal::failed(format!(
-                    "UIA {name} on [{index}] failed: {error}"
-                )));
+                return Err(Refusal::uncertain(format!("UIA {name} failed: {error}")));
             }
-            PatternAction::NoResponse => {
-                return Err(did_not_answer(index, &format!("answer a {name} request")));
-            }
+            PatternAction::NoResponse => return Err(self.no_answer(name)),
         };
-        let done = DeliveryOutcome::sent(transport, mode)
-            .by(format!("UIA {name}"))
-            .at(x.into(), y.into());
-        Ok(Some(done.noted(still_running)))
+        Ok(Attempt::Done(
+            DeliveryOutcome::sent(transport, mode)
+                .by(format!("UIA {name}"))
+                .at(self.at.0.into(), self.at.1.into())
+                .noted(running),
+        ))
+    }
+
+    fn no_answer(&self, pattern: &str) -> Refusal {
+        self.target.silent(&format!("answer the UIA {pattern}"))
     }
 
     fn is_native_radio(&self) -> bool {
-        self.element
-            .cached_native_window_handle()
+        let element = self.target.element();
+        element
+            .and_then(|element| element.cached_native_window_handle())
             .is_some_and(|handle| {
                 !crate::win32::windows::window_closed_or_hidden(handle)
                     && crate::uia::inspect_win32_control_role(handle as isize)
@@ -519,89 +408,253 @@ impl On {
             })
     }
 
-    /// Click through the first UIA pattern that succeeds, in
-    /// `click_pattern_order` for the control type. `None` means no pattern
-    /// performed the click.
-    ///
-    /// Each call is wrapped in the UWP foreground-steal bypass. PR #1699's WinUI3
-    /// control parity tests surfaced these pattern-dispatch gaps: PostMessage does
-    /// not reach WinUI3 CheckBox / RadioButton / ComboBox handlers (CoreInput
-    /// dispatcher).
-    ///
-    /// Each call runs on its own thread with a deadline. Invoke runs the app's
-    /// handler before it returns, so a button that opens a modal dialog would
-    /// otherwise hold the click until the dialog closed. Each worker holds its own
-    /// retained reference, so the element outlives a call still running when the
-    /// click returns.
-    fn run_patterns(
-        &self,
-        (x, y): (i32, i32),
-        dialog: bool,
-        failed_calls: &mut Vec<ActionTransport>,
-    ) -> Result<Option<DeliveryOutcome>, Refusal> {
-        let (control_type, button) = click_control(self.element.clone(), dialog)
-            .ok_or_else(|| did_not_answer(self.index, "report its control type"))?;
-        if let Some(target) = button {
-            dialog::prepare_button(&self.element, self.hwnd, self.pid, target).map_err(
-                |error| NoBackground::DialogButton {
-                    reason: error.to_string(),
-                },
-            )?;
+    /// A background click on a UIA element through its patterns: they work for
+    /// UWP / modern XAML / web content where PostMessage(WM_LBUTTONDOWN) hits
+    /// the outer HWND but never reaches the inner XAML/composition element.
+    async fn press_element(&mut self, action: &Click) -> Result<Attempt, Refusal> {
+        // UIA and posted-message routes can report success without a
+        // user-visible effect on an iconic target.
+        self.target.refuse_minimized()?;
+        if let Some(done) = self.winui3_gesture(action).await {
+            return done.map(Attempt::Done);
         }
-        for pattern in click_pattern_order(control_type) {
-            let (name, transport, outcome) = pattern.run(self.element.clone(), self.hwnd);
-            let still_running = match outcome {
-                PatternAction::Unsupported => continue,
-                PatternAction::Failed(error) => {
-                    let index = self.index;
-                    tracing::debug!(target: "click", "UIA {name} on [{index}]: {error}, trying the next pattern");
-                    failed_calls.push(transport);
-                    continue;
-                }
-                PatternAction::NoResponse => {
-                    let refusal = did_not_answer(self.index, &format!("answer a {name} request"));
-                    return Err(after_failed_calls(refusal, failed_calls, self.index, false));
-                }
-                PatternAction::Done => None,
-                PatternAction::HandlerRunning => Some(Note::StillRunning),
+        if crate::input::is_chromium_target_window(self.target.hwnd) {
+            return self.select_tab(action).await;
+        }
+        if !click_uses_patterns(&action.action, &action.button, action.count, plain(action)) {
+            return Ok(Attempt::Fallback);
+        }
+        let dialog =
+            action.button == "left" && delivery::read_class_name(self.target.hwnd) == "#32770";
+        let (target, at) = (self.target.clone(), self.at);
+        let (done, failed) = blocking(move || run_patterns(&target, at, dialog)).await?;
+        self.failed = failed;
+        done
+    }
+
+    /// Direct Chromium UIA Invoke can return S_OK without firing a DOM event
+    /// while occluded, and raises a fully occluded renderer. It gets the honest
+    /// coordinate actuator. But a posted click may not activate a background
+    /// browser tab; Select does. Other host items stay on the posted click:
+    /// Select may only highlight an address-bar suggestion.
+    async fn select_tab(&mut self, action: &Click) -> Result<Attempt, Refusal> {
+        let tab = self
+            .target
+            .element()
+            .filter(|e| e.is_browser_tab())
+            .cloned();
+        let Some(tab) = tab.filter(|_| action.button == "left" && action.count == 1) else {
+            return Ok(Attempt::Fallback);
+        };
+        self.refuse_stale_center()?;
+        let hwnd = self.target.hwnd;
+        let (name, transport, outcome) =
+            blocking(move || ClickPattern::SelectionItem.run(tab, hwnd)).await?;
+        let running = match outcome {
+            PatternAction::Done => None,
+            PatternAction::HandlerRunning => Some(notes::STILL_RUNNING),
+            PatternAction::Failed(_) => {
+                self.failed.push(transport);
+                return Ok(Attempt::Fallback);
+            }
+            PatternAction::Unsupported | PatternAction::NoResponse => return Ok(Attempt::Fallback),
+        };
+        let done = background_click(transport, &[]).by(format!("UIA {name}"));
+        let done = done.at(self.at.0.into(), self.at.1.into());
+        Ok(Attempt::Done(done.noted(running)))
+    }
+
+    /// A background click at a pixel hits the deepest element with an
+    /// InvokePattern in the window's UIA subtree first. That works occluded,
+    /// without a focus steal, and is the only path that lands on UWP / WebView2
+    /// / DirectComposition surfaces, which route input through
+    /// `Windows.UI.Input`, not WM_LBUTTONDOWN. A completed miss leaves plain
+    /// Win32 controls to the posted message.
+    ///
+    /// UIA has no by-coordinate `ShowContextMenu`, and `Invoke()` is
+    /// single-fire, so other clicks skip it. So does Chromium, whose Invoke is
+    /// a false positive.
+    async fn press_at_pixel(&self, action: &Click) -> Result<Attempt, Refusal> {
+        if let Some(done) = self.winui3_gesture(action).await {
+            return done.map(Attempt::Done);
+        }
+        let hwnd = self.target.hwnd;
+        if !matches!(action.button.as_str(), "left" | "middle")
+            || action.count != 1
+            || crate::input::is_chromium_target_window(hwnd)
+        {
+            return Ok(Attempt::Fallback);
+        }
+        let (x, y) = self.at;
+        let invoke = move || windows_enum::try_invoke_in_window_at_point(hwnd as isize, x, y);
+        let invoked = spawn_blocking(invoke).await;
+        finish_pixel_uia_attempt(invoked.unwrap_or(PointInvokeOutcome::Unavailable), self.at)
+    }
+
+    /// Clicks that can't reach a WinUI3 window (`WinUIDesktopWin32WindowClass`)
+    /// in the background, except one: a left double-click on an InvokePattern
+    /// element is a double UIA Invoke (see [`multi_invoke`]).
+    ///
+    /// UIA has no right-click analogue, the content island ignores posted
+    /// `WM_*BUTTON`, and the pointer injector click-activates the frame, so
+    /// everything else is refused instead of being a silent no-op.
+    ///
+    /// `None` for a single left click, which UIA Invoke already drives, and for
+    /// other windows.
+    async fn winui3_gesture(&self, action: &Click) -> Option<Result<DeliveryOutcome, Refusal>> {
+        let (hwnd, count) = (self.target.hwnd, action.count);
+        let single = count <= 1 && !matches!(action.button.as_str(), "right" | "middle");
+        if single || !delivery::is_winui3_target_window(hwnd) {
+            return None;
+        }
+        let left = count >= 2 && action.button == "left";
+        if let Some(element) = self.target.element().filter(|_| left).cloned() {
+            let invoked = spawn_blocking(move || multi_invoke(&element, hwnd, count));
+            if let Some(Ok(())) = invoked.await.ok().flatten() {
+                let route = ActionTransport::WindowsTargetedInjection;
+                let done = DeliveryOutcome::sent(route, ActualDelivery::Unknown);
+                return Some(Ok(done.by("UIA Invoke")));
+            }
+        }
+        Some(Err(delivery::dropped(hwnd, Event::Click)))
+    }
+
+    /// The click no accessibility call made.
+    async fn send_behind(&mut self, action: Click) -> Result<ActionTransport, Refusal> {
+        let hwnd = self.target.hwnd;
+        let chromium = crate::input::is_chromium_target_window(hwnd);
+        let single = action.button == "left" && action.count == 1;
+        let msaa = self.is_msaa();
+        // A posted single left click reaches a fully occluded Chromium renderer
+        // without changing foreground, z-order, or the real cursor. Every other
+        // click on a surface known to drop posted ones is injected, which lands
+        // while the point is visible and is refused while it is covered.
+        let inject = !msaa
+            && if chromium {
+                !single
+            } else {
+                !delivery::posted_input_reaches(hwnd, Event::Click)
             };
-            let done = background_click(transport, failed_calls)
-                .by(format!("UIA {name}"))
-                .at(x.into(), y.into());
-            return Ok(Some(done.noted(still_running)));
+        let page = chromium && single && !msaa;
+        if page {
+            // Posted at the center as it is, so check it here.
+            self.refuse_stale_center()?;
+            if self.live {
+                self.target.refuse_blocked()?;
+                self.target.refuse_covered(self.at)?;
+            }
+        } else if let Some(element) = self.target.element().filter(|_| !msaa) {
+            if inject || element.read_while_minimized {
+                self.come_onscreen(false, &action).await?;
+            }
+            // A failed pattern or a scroll can outlive the original owner state.
+            self.target.refuse_blocked_window()?;
         }
-        Ok(None)
+        let ((x, y), pid) = (self.at, self.target.pid);
+        let sent = blocking(move || {
+            let Click { button, count, .. } = &action;
+            if msaa {
+                // NOT `accDoDefaultAction`: LO's MSAA impl applies the change
+                // asynchronously and returns S_OK either way.
+                return mouse::click_raised(hwnd, (x, y), Press::from(&action));
+            }
+            if inject {
+                return inject::inject_click(hwnd, (x, y), *count, button);
+            }
+            anyhow::ensure!(
+                !page || crate::win32::window_owner_pid(hwnd) == Some(pid),
+                "the window closed before the click"
+            );
+            mouse::post_click_screen(hwnd, x, y, *count, button)
+        });
+        let sent = sent.await?;
+        if inject {
+            sent.map_err(delivery::undelivered)?;
+            return Ok(ActionTransport::WindowsTargetedInjection);
+        }
+        sent?;
+        Ok(if msaa {
+            ActionTransport::WindowsMsaaAction
+        } else {
+            ActionTransport::WindowsPostMessage
+        })
+    }
+
+    fn refuse_stale_center(&self) -> Result<(), Refusal> {
+        let element = self.target.element();
+        if element.is_some_and(|element| element.read_while_minimized) {
+            return Err(self.target.out_of_view(self.at));
+        }
+        Ok(())
     }
 }
 
-/// What to say when `refusal` ends an element click after `failed_calls` to its
-/// UIA patterns, any of which may still have clicked it: the effect is unknown,
-/// and no other rung is offered. `sending`: the fallback input itself failed.
-fn after_failed_calls(
-    refusal: Refusal,
-    failed_calls: &[ActionTransport],
-    index: usize,
-    sending: bool,
-) -> Refusal {
-    if failed_calls.is_empty() {
+/// Click through the first UIA pattern that succeeds, in
+/// `click_pattern_order` for the control type, and list the calls that failed
+/// before it.
+///
+/// Each call is wrapped in the UWP foreground-steal bypass, and runs on its own
+/// thread with a deadline: Invoke runs the app's handler before it returns, so
+/// a button that opens a modal dialog would otherwise hold the click until the
+/// dialog closed. Each worker holds its own retained reference, so the element
+/// outlives a call still running when the click returns.
+fn run_patterns(
+    target: &Target,
+    (x, y): (i32, i32),
+    dialog: bool,
+) -> (Result<Attempt, Refusal>, Vec<ActionTransport>) {
+    let mut failed = Vec::new();
+    let element = target.element().expect("a pixel has no pattern");
+    let Some((control_type, button)) = click_control(element.clone(), dialog) else {
+        return (Err(target.silent("report its control type")), failed);
+    };
+    if let Some(button) = button {
+        if let Err(cause) = dialog::prepare_button(element, target.hwnd, target.pid, button) {
+            return (Err(Refusal::background(cause.to_string())), failed);
+        }
+    }
+    for pattern in click_pattern_order(control_type) {
+        let (name, transport, outcome) = pattern.run(element.clone(), target.hwnd);
+        let running = match outcome {
+            PatternAction::Unsupported => continue,
+            PatternAction::Failed(error) => {
+                tracing::debug!(target: "click", "UIA {name}: {error}, trying the next pattern");
+                failed.push(transport);
+                continue;
+            }
+            PatternAction::NoResponse => {
+                let refusal = target.silent(&format!("answer the UIA {name}"));
+                return (Err(after_failed_calls(refusal, &failed)), failed);
+            }
+            PatternAction::Done => None,
+            PatternAction::HandlerRunning => Some(notes::STILL_RUNNING),
+        };
+        let done = background_click(transport, &failed)
+            .by(format!("UIA {name}"))
+            .at(x.into(), y.into())
+            .noted(running);
+        return (Ok(Attempt::Done(done)), failed);
+    }
+    (Ok(Attempt::Fallback), failed)
+}
+
+/// What to say when `refusal` ends an element click after `failed` UIA calls,
+/// any of which may still have clicked it.
+fn after_failed_calls(refusal: Refusal, failed: &[ActionTransport]) -> Refusal {
+    if failed.is_empty() {
         return refusal;
     }
-    NoBackground::EarlierCallFailed {
-        index,
-        calls: failed_calls.to_vec(),
-        cause: refusal.code(),
-        sending,
-    }
-    .into()
+    let detail = format!(
+        "{failed:?} returned an error and may have clicked, and the fallback ended with {}",
+        refusal.code()
+    );
+    Refusal::uncertain(detail).reason("earlier_call_failed")
 }
 
 /// A background element click, with the pattern calls that failed before it.
-fn background_click(
-    transport: ActionTransport,
-    failed_calls: &[ActionTransport],
-) -> DeliveryOutcome {
+fn background_click(transport: ActionTransport, failed: &[ActionTransport]) -> DeliveryOutcome {
     let mut sent = DeliveryOutcome::sent(transport, ActualDelivery::Background);
-    for (index, attempted) in failed_calls.iter().copied().enumerate() {
+    for (index, attempted) in failed.iter().copied().enumerate() {
         sent.record.attempts.push(ActionAttempt {
             transport: attempted,
             delivery: ActualDelivery::Background,
@@ -609,359 +662,59 @@ fn background_click(
         });
         sent.record.fallbacks.push(ActionFallback {
             from: attempted,
-            to: failed_calls.get(index + 1).copied().unwrap_or(transport),
+            to: failed.get(index + 1).copied().unwrap_or(transport),
             reason: "Previous UIA provider action failed".into(),
         });
     }
     sent
 }
 
-/// Clicks that can't reach a WinUI3 window (`WinUIDesktopWin32WindowClass`) in
-/// the background, except one: a double-click (left) on an InvokePattern
-/// element is a double UIA Invoke (lands + holds the no-foreground contract;
-/// see [`multi_invoke`]).
-///
-/// Everything else — right/middle click, double-click without an
-/// invokable element — cannot both land AND hold the
-/// contract on WinUI3: UIA has no right-click analogue, the content
-/// island ignores posted `WM_*BUTTON`, and the pointer injector
-/// click-activates the frame. So we return the structured
-/// `background_unavailable` error (the honest result — the caller can retry
-/// that action with `delivery_mode:"foreground"`) instead of a silent
-/// no-op that reports false success.
-///
-/// `None` for a single left click, which UIA Invoke already drives, and for
-/// other windows.
-async fn winui3_gesture(
-    hwnd: u64,
-    element: Option<&RetainedElement>,
-    action: &Click,
-) -> Option<Result<DeliveryOutcome, Refusal>> {
-    let count = action.count;
-    let single = count <= 1 && !matches!(action.button.as_str(), "right" | "middle");
-    if single || !delivery::is_winui3_target_window(hwnd) {
-        return None;
-    }
-    if let Some(element) = element.filter(|_| count >= 2 && action.button == "left") {
-        let element = element.clone();
-        let invoked = spawn_blocking(move || multi_invoke(&element, hwnd, count));
-        if let Some(Ok(())) = invoked.await.ok().flatten() {
-            return Some(Ok(DeliveryOutcome::sent(
-                ActionTransport::WindowsTargetedInjection,
-                ActualDelivery::Unknown,
-            )
-            .by("UIA Invoke")));
-        }
-    }
-    Some(Err(delivery::dropped(hwnd, Event::Click)))
-}
-
-enum Plan {
-    Sent(Box<DeliveryOutcome>),
-    /// No pattern did it: click this point, by injection or a posted message.
-    Fallback {
-        point: (i32, i32),
-        inject: bool,
-        failed_calls: Vec<ActionTransport>,
-    },
-}
-
-/// A background click on a UIA element.
-async fn click_element(
-    on: On,
-    point: (i32, i32),
-    action: Click,
-) -> Result<DeliveryOutcome, Refusal> {
-    let On {
-        pid, hwnd, index, ..
-    } = on;
-    // UIA and posted-message routes can report success without a
-    // user-visible effect on an iconic target. Refuse before any
-    // background route selects or dispatches its transport.
-    refuse_minimized(hwnd, index, "click", "clicking")?;
-    if let Some(done) = winui3_gesture(hwnd, Some(&on.element), &action).await {
-        return done;
-    }
-    let chromium = crate::input::is_chromium_target_window(hwnd);
-    // Chromium's UIA Invoke raises a fully occluded renderer, while a
-    // targeted PostMessage left click reaches the renderer without
-    // changing foreground, z-order, or the real cursor. Keep AX for
-    // target resolution and use the posted-message transport only for
-    // the empirically verified single-left-click shape.
-    if chromium && action.button == "left" && action.count == 1 {
-        return click_page(on, point, action).await;
-    }
-    // Try UIA Invoke first (it works for UWP / modern XAML / web
-    // content where PostMessage(WM_LBUTTONDOWN) hits the outer
-    // HWND but never reaches the inner XAML/composition element).
-    // Fall through to PostMessage when:
-    //   - element doesn't support InvokePattern (most text inputs,
-    //     non-interactive elements)
-    //   - right-click (UIA's ExpandCollapse / ShowContextMenu are
-    //     different patterns; keep PostMessage for now)
-    //   - count > 1 (double-click semantics aren't an Invoke
-    //     concept — PostMessage produces the actual WM_LBUTTONDBLCLK)
-    //   - `select` with a middle button, which stays a real click
-    //
-    // Direct Chromium UIA Invoke can return S_OK without firing a DOM
-    // event while occluded. It gets the honest coordinate actuator at
-    // once: that lands while visible and reports occlusion without
-    // raising the window when hidden.
-    let patterns = !chromium
-        && click_uses_patterns(&action.action, &action.button, action.count, plain(&action));
-    let left = action.button == "left";
-    let planned = on.clone();
-    let plan = spawn_blocking(move || -> Result<Plan, Refusal> {
-        let mut failed_calls = Vec::new();
-        if patterns {
-            let dialog = left && delivery::read_class_name(hwnd) == "#32770";
-            if let Some(sent) = planned.run_patterns(point, dialog, &mut failed_calls)? {
-                return Ok(Plan::Sent(Box::new(sent)));
-            }
-        }
-        let inject = chromium || !delivery::posted_input_reaches(hwnd, Event::Click);
-        let point = if inject || planned.element.read_while_minimized {
-            planned
-                .onscreen(point, "clicking")
-                .map_err(|refusal| after_failed_calls(refusal, &failed_calls, index, false))?
-        } else {
-            point
-        };
-        Ok(Plan::Fallback {
-            point,
-            inject,
-            failed_calls,
-        })
-    });
-    let (moved, inject, failed_calls) = match plan.await.map_err(Refusal::task)?? {
-        Plan::Sent(sent) => return Ok(*sent),
-        Plan::Fallback {
-            point,
-            inject,
-            failed_calls,
-        } => (point, inject, failed_calls),
-    };
-    if moved != point {
-        on.record_moved_aim(&action, moved);
-    }
-    // A failed pattern or a scroll can also outlive the original owner state.
-    refuse_blocked_window(pid, hwnd, None, "click")
-        .map_err(|refusal| after_failed_calls(refusal, &failed_calls, index, false))?;
-    let transport = inject_or_post(hwnd, moved, action, inject)
-        .await
-        .map_err(|refusal| after_failed_calls(refusal, &failed_calls, index, true))?;
-    let (x, y) = moved;
-    Ok(background_click(transport, &failed_calls).at(x.into(), y.into()))
-}
-
-/// Injected or posted, without a foreground swap; the caller must verify the
-/// resulting state. The point is in screen pixels, so `post_click_screen`
-/// doesn't double-ClientToScreen.
-async fn inject_or_post(
-    hwnd: u64,
-    (x, y): (i32, i32),
-    action: Click,
-    inject: bool,
-) -> Result<ActionTransport, Refusal> {
-    let Click { button, count, .. } = action;
-    let sent = spawn_blocking(move || {
-        if inject {
-            inject_click_screen(hwnd, x, y, count, &button)
-        } else {
-            mouse::post_click_screen(hwnd, x, y, count, &button)
-        }
-    });
-    match sent.await.map_err(Refusal::task)? {
-        Ok(()) if inject => Ok(ActionTransport::WindowsTargetedInjection),
-        Ok(()) => Ok(ActionTransport::WindowsPostMessage),
-        Err(error) if inject => Err(delivery::injection_failed(hwnd, Event::Click, &error)),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// A single left click on an element of a Chromium window.
-async fn click_page(on: On, point: (i32, i32), action: Click) -> Result<DeliveryOutcome, Refusal> {
-    let On {
-        pid, hwnd, index, ..
-    } = on;
-    // This route posts at the element center without
-    // `resolve_onscreen_point_with_scroll`, so check it here.
-    if on.element.read_while_minimized {
-        let why = Unreachable::ReadWhileMinimized { index, at: point };
-        return Err(InputFault::Element { tool: "click", why }.into());
-    }
-    let (x, y) = point;
-    let mut failed_calls = Vec::new();
-    // A posted click may not activate a background browser tab;
-    // Select does. Other host items stay on the posted click:
-    // Select may only highlight an address-bar suggestion.
-    if on.element.is_browser_tab() {
-        let tab = on.element.clone();
-        let (name, transport, outcome) =
-            spawn_blocking(move || ClickPattern::SelectionItem.run(tab, hwnd))
-                .await
-                .map_err(Refusal::task)?;
-        let still_running = match outcome {
-            PatternAction::Done => Some(None),
-            PatternAction::HandlerRunning => Some(Some(Note::StillRunning)),
-            PatternAction::Failed(_) => {
-                failed_calls.push(transport);
-                None
-            }
-            PatternAction::Unsupported | PatternAction::NoResponse => None,
-        };
-        if let Some(note) = still_running {
-            let done = background_click(transport, &[]).by(format!("UIA {name}"));
-            return Ok(done.at(x.into(), y.into()).noted(note));
-        }
-        // The UIA call can outlive the original owner state.
-        refuse_blocked_window(pid, hwnd, None, "click")
-            .map_err(|refusal| after_failed_calls(refusal, &failed_calls, index, false))?;
-    }
-    if on.live {
-        on.refuse_blocked()?;
-        refuse_covered_control(hwnd, index, Some(&on.element), point)?;
-    }
-    let Click { button, count, .. } = action;
-    spawn_blocking(move || {
-        anyhow::ensure!(
-            crate::win32::window_owner_pid(hwnd) == Some(pid),
-            "Click target changed. No click was sent."
-        );
-        mouse::post_click_screen(hwnd, x, y, count, &button)
-    })
-    .await
-    .map_err(Refusal::task)?
-    .map_err(|error| after_failed_calls(error.into(), &failed_calls, index, true))?;
-    let done = background_click(ActionTransport::WindowsPostMessage, &failed_calls);
-    Ok(done.at(x.into(), y.into()))
-}
-
 /// Only a completed miss permits another transport. A provider may finish an
 /// activation after the deadline, so errors must not replay the click.
 fn finish_pixel_uia_attempt(
     outcome: PointInvokeOutcome,
-) -> Result<Option<DeliveryOutcome>, Refusal> {
+    (x, y): (i32, i32),
+) -> Result<Attempt, Refusal> {
     let status = match outcome {
-        PointInvokeOutcome::Miss => return Ok(None),
+        PointInvokeOutcome::Miss => return Ok(Attempt::Fallback),
         PointInvokeOutcome::Invoked => {
-            return Ok(Some(
-                DeliveryOutcome::sent(
-                    ActionTransport::WindowsUiaInvoke,
-                    ActualDelivery::Background,
-                )
-                .by("UIA Invoke"),
-            ));
+            let done = background_click(ActionTransport::WindowsUiaInvoke, &[]);
+            let done = done.by("UIA Invoke").at(x.into(), y.into());
+            return Ok(Attempt::Done(done));
         }
         PointInvokeOutcome::Busy => "busy",
         PointInvokeOutcome::Timeout => "timeout",
         PointInvokeOutcome::Unavailable => "unavailable",
     };
-    let status = status.into();
-    Err(NoBackground::ClickUnanswered { status }.into())
-}
-
-/// A background click at a pixel is **layered**:
-///
-///   1. UIA hit-test in the target HWND's subtree. If the
-///      deepest InvokePattern-bearing element at the point is
-///      found, fire `Invoke()`. Works occluded, no focus
-///      steal, and is the **only** path that lands on UWP /
-///      WebView2 / DirectComposition surfaces — those route
-///      input through `Windows.UI.Input`, not WM_LBUTTONDOWN.
-///
-///   2. If UIA completes with a miss (no Invokable element under the
-///      pixel inside `hwnd`, or `hwnd` has no useful UIA
-///      tree at all), fall through to
-///      `PostMessage(WM_LBUTTONDOWN/UP)` against the deepest
-///      child HWND at the screen point. Covers plain Win32
-///      controls without UIA InvokePattern (most edit
-///      fields, custom-drawn widgets, native containers) and
-///      apps that don't expose UIA at all.
-///
-/// The combination closes the gap macOS gets for free from
-/// `CGEventPostToPSN` (per-pid event routing): UIA covers
-/// UWP-style targets without z-order tricks, PostMessage
-/// covers plain Win32 without z-order tricks. Neither path
-/// moves the OS cursor or activates the receiver.
-///
-/// UIA path runs only for single left/middle clicks —
-/// right-click (UIA has no by-coord `ShowContextMenu`) and
-/// multi-click (`Invoke()` is single-fire by definition)
-/// skip directly to PostMessage.
-async fn click_pixel(
-    hwnd: u64,
-    (x, y): (i32, i32),
-    action: Click,
-) -> Result<DeliveryOutcome, Refusal> {
-    if let Some(done) = winui3_gesture(hwnd, None, &action).await {
-        return done;
-    }
-    // Bypass Chromium's false-positive UIA Invoke. As on the
-    // element-addressed route above, a single left click is posted, the
-    // background-safe path proven against the fully occluded fixture.
-    // Any other click takes the coordinate actuator, which tells visible
-    // delivery from a fully occluded structured refusal.
-    let single = action.count == 1;
-    let inject = if crate::input::is_chromium_target_window(hwnd) {
-        action.button != "left" || !single
-    } else {
-        if matches!(action.button.as_str(), "left" | "middle") && single {
-            let outcome = spawn_blocking(move || {
-                windows_enum::try_invoke_in_window_at_point(hwnd as isize, x, y)
-            })
-            .await
-            .unwrap_or(PointInvokeOutcome::Unavailable);
-            if let Some(done) = finish_pixel_uia_attempt(outcome)? {
-                return Ok(done.at(x.into(), y.into()));
-            }
-        }
-        // UIA completed with a miss or was not applicable. A surface
-        // known to drop posted clicks gets one targeted injection.
-        !delivery::posted_input_reaches(hwnd, Event::Click)
-    };
-    let transport = inject_or_post(hwnd, (x, y), action, inject).await?;
-    let sent = DeliveryOutcome::sent(transport, ActualDelivery::Background);
-    Ok(sent.at(x.into(), y.into()))
+    let detail = format!("UI Automation did not say whether it clicked ({status})");
+    Err(Refusal::new(RefusalCode::AppUnresponsive, detail).effect(Effect::Uncertain))
 }
 
 #[cfg(test)]
-mod pixel_uia_attempt_tests {
-    use super::{finish_pixel_uia_attempt, InputFault, NoBackground, PointInvokeOutcome};
+mod tests {
+    use super::*;
 
     #[test]
     fn only_a_completed_miss_permits_another_transport() {
-        let finish = finish_pixel_uia_attempt;
-        assert!(finish(PointInvokeOutcome::Miss).unwrap().is_none());
-        assert!(finish(PointInvokeOutcome::Invoked).unwrap().is_some());
-        for (outcome, expected) in [
-            (PointInvokeOutcome::Busy, "busy"),
-            (PointInvokeOutcome::Timeout, "timeout"),
-            (PointInvokeOutcome::Unavailable, "unavailable"),
+        let finish = |outcome| finish_pixel_uia_attempt(outcome, (1, 2));
+        assert!(matches!(
+            finish(PointInvokeOutcome::Miss),
+            Ok(Attempt::Fallback)
+        ));
+        assert!(matches!(
+            finish(PointInvokeOutcome::Invoked),
+            Ok(Attempt::Done(_))
+        ));
+        for outcome in [
+            PointInvokeOutcome::Busy,
+            PointInvokeOutcome::Timeout,
+            PointInvokeOutcome::Unavailable,
         ] {
-            let refusal = finish(outcome).unwrap_err();
-            assert!(matches!(
-                refusal.fault(),
-                Some(InputFault::Background(NoBackground::ClickUnanswered { status }))
-                    if status == expected
-            ));
-        }
-    }
-}
-
-#[cfg(test)]
-mod after_failed_calls_tests {
-    use super::{
-        after_failed_calls, background_click, ActionTransport, InputFault, NoBackground, Refusal,
-    };
-
-    #[test]
-    fn a_refusal_before_any_pattern_call_reaches_the_caller_unchanged() {
-        for sending in [false, true] {
-            let refusal = super::did_not_answer(4, "answer");
-            let said = refusal.to_string();
-            let carried = after_failed_calls(refusal, &[], 4, sending);
-            assert_eq!(carried.to_string(), said);
+            let Err(refusal) = finish(outcome) else {
+                panic!("an unanswered call must not be replayed");
+            };
+            assert_eq!(refusal.code(), "app_unresponsive");
+            assert_eq!(refusal.fault().unwrap().effect, Effect::Uncertain);
         }
     }
 
@@ -969,24 +722,15 @@ mod after_failed_calls_tests {
     /// failed call may have clicked.
     #[test]
     fn a_refusal_after_a_failed_pattern_call_has_an_unknown_effect() {
-        let failed = [
-            ActionTransport::WindowsUiaInvoke,
-            ActionTransport::WindowsUiaToggle,
-        ];
-        for (refusal, code) in [
-            (super::did_not_answer(4, "answer"), Some("app_unresponsive")),
-            (Refusal::failed("lost"), None),
-        ] {
-            let carried = after_failed_calls(refusal, &failed, 4, true);
-            let Some(InputFault::Background(NoBackground::EarlierCallFailed {
-                calls, cause, ..
-            })) = carried.fault()
-            else {
-                panic!("{carried}");
-            };
-            assert_eq!(calls, &failed);
-            assert_eq!(cause.as_deref(), code);
-        }
+        let refusal = || Refusal::background("the surface drops it");
+        let unchanged = after_failed_calls(refusal(), &[]);
+        assert_eq!(unchanged.to_string(), refusal().to_string());
+        let carried = after_failed_calls(refusal(), &[ActionTransport::WindowsUiaInvoke]);
+        let fault = carried.fault().unwrap();
+        assert_eq!(fault.effect, Effect::Uncertain);
+        assert_eq!(fault.reason, Some("earlier_call_failed"));
+        assert!(fault.escalation.is_none());
+        assert!(fault.detail.contains("background_unavailable"));
     }
 
     /// Point-free recording requires an empty fallback journal.

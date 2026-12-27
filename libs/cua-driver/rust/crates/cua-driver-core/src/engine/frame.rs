@@ -9,36 +9,13 @@ use crate::{
         ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
         EvidenceKind, RequestedDelivery,
     },
-    os_backend::{OsBackend, Pid, Refusal, WindowFault, WindowId, WindowTarget},
+    os_backend::{OsBackend, Pid, Refusal, RefusalCode, WindowId, WindowTarget},
     protocol::ToolResult,
 };
 use cua_driver_contract::SetWindowFrameInput;
 
 /// `[x, y, width, height]` in the units `list_windows` reports.
 pub type Rect = [f64; 4];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FramePart {
-    Position,
-    Size,
-}
-
-/// Why a window's rectangle was not written.
-#[derive(Debug, PartialEq, Eq)]
-pub enum FrameFault {
-    Window(WindowFault),
-    /// No protocol of the session lets one client place another's window.
-    Unsupported,
-    /// A value that the window system's coordinates can't hold.
-    OutOfRange(&'static str),
-    /// The driver's own window: its main thread alone may write it.
-    OwnWindow,
-    Minimized,
-    Maximized,
-    /// The app does not let anyone set this part.
-    Fixed(FramePart),
-    Failed(String),
-}
 
 /// What the window system reported around the write.
 #[derive(Debug)]
@@ -97,12 +74,14 @@ impl FrameReadback {
 }
 
 /// `frame` in whole pixels, for window systems that take nothing finer.
-pub fn whole_pixels([x, y, width, height]: Rect) -> Result<[i32; 4], FrameFault> {
+pub fn whole_pixels([x, y, width, height]: Rect) -> Result<[i32; 4], Refusal> {
     let whole = |name, value: f64, least: i32| {
         let rounded = value.round();
         let fits = (f64::from(least)..=f64::from(i32::MAX)).contains(&rounded);
-        fits.then_some(rounded as i32)
-            .ok_or(FrameFault::OutOfRange(name))
+        fits.then_some(rounded as i32).ok_or_else(|| {
+            let detail = format!("{name} is outside the range of the window system");
+            Refusal::new(RefusalCode::InvalidArguments, detail)
+        })
     };
     Ok([
         whole("x", x, i32::MIN)?,
@@ -118,8 +97,9 @@ pub(crate) async fn set_frame<B: OsBackend>(
 ) -> Result<ToolResult, Refusal> {
     let frame = [input.x, input.y, input.width, input.height];
     if !frame.iter().all(|value| value.is_finite()) || input.width <= 0.0 || input.height <= 0.0 {
-        return Err(Refusal::failed(
-            "set_window_frame: x/y must be finite and width/height must be finite positive numbers",
+        return Err(Refusal::new(
+            RefusalCode::InvalidArguments,
+            "x and y must be finite, and width and height finite and positive",
         ));
     }
     let target = WindowTarget {
@@ -128,16 +108,13 @@ pub(crate) async fn set_frame<B: OsBackend>(
     };
     let os = os.clone();
     let write = move || {
-        let window = os.verify_window(target).map_err(FrameFault::Window)?;
+        let window = os.verify_window(target)?;
         os.set_frame(&window, frame)
     };
     let readback = crate::desktop_state::spawn_blocking(write)
         .await
         .map_err(Refusal::task)?
-        .map_err(|fault| Refusal::Frame {
-            target: (input.pid, Some(input.window_id)),
-            fault,
-        })?;
+        .map_err(|refusal| refusal.target(input.pid, input.window_id))?;
     let text = match (readback.effect(), readback.after) {
         (ActionEffect::Confirmed, _) => "Set and verified the requested window frame.",
         (_, None) => {
@@ -183,14 +160,21 @@ mod tests {
 
     #[test]
     fn whole_pixels_round_and_name_the_value_that_does_not_fit() {
-        assert_eq!(whole_pixels([-0.4, 7.5, 1.4, 600.0]), Ok([0, 8, 1, 600]));
+        assert_eq!(
+            whole_pixels([-0.4, 7.5, 1.4, 600.0]).unwrap(),
+            [0, 8, 1, 600]
+        );
         for (frame, name) in [
             ([1e10, 0.0, 9.0, 9.0], "x"),
             ([0.0, -1e10, 9.0, 9.0], "y"),
             ([0.0, 0.0, 0.4, 9.0], "width"),
             ([0.0, 0.0, 9.0, 1e10], "height"),
         ] {
-            assert_eq!(whole_pixels(frame), Err(FrameFault::OutOfRange(name)));
+            let refused = whole_pixels(frame).unwrap_err().to_string();
+            assert!(
+                refused.contains(&format!(": {name} is outside")),
+                "{refused}"
+            );
         }
     }
 }

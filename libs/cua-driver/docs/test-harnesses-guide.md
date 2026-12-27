@@ -509,7 +509,8 @@ Unsupported background routes require an explicit refusal contract with an
 allowed structured code and desktop-side-effect oracles. A desktop-scope
 gesture that the platform's pointer route cannot carry uses the same contract
 with the fixture under the gesture as its oracle; today that is only a modified
-drag on native Wayland (`modified_pointer_unavailable`). A refusal fails a
+drag on native Wayland (`foreground_unavailable` with the reason
+`modified_pointer_unavailable`). A refusal fails a
 cell that requires delivery. There should not be a separate "delivery" family
 whose only purpose is to repeat those same actions in the background.
 

@@ -303,12 +303,11 @@ impl OverlayUnavailableReason {
             (InitializationFailed,Windows)=>"the Windows overlay thread could not initialize its layered window or render timer",
             (InitializationFailed | UnsupportedCompositor,Macos)=>"the macOS overlay renderer failed to initialize",
         };
-        crate::os_backend::Withheld::Overlay {
-            facility,
-            reason: self.as_str(),
-            message: format!("{system} agent cursor overlay is unavailable: {detail}"),
-        }
-        .into()
+        crate::os_backend::Refusal::new(
+            crate::os_backend::RefusalCode::FacilityUnavailable,
+            format!("{system} agent cursor overlay is unavailable ({facility}): {detail}"),
+        )
+        .reason(self.as_str())
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -610,21 +609,12 @@ mod tests {
         let unique: std::collections::HashSet<&str> = reasons.iter().map(|r| r.as_str()).collect();
         assert_eq!(unique.len(), reasons.len());
 
-        let refusal = crate::os_backend::Refusal::from(crate::os_backend::Withheld::Overlay {
-            facility: "windows_cursor_overlay",
-            reason: OverlayUnavailableReason::NoDisplay.as_str(),
-            message: "no active display".into(),
-        });
+        let refusal =
+            OverlayUnavailableReason::NoDisplay.refusal(cua_driver_contract::Platform::Windows);
         let result = crate::protocol::ToolResult::from(refusal);
         let structured = result.structured_content.clone().unwrap();
         assert_eq!(structured["status"], "refused");
-        assert_eq!(
-            structured["refusal"]["code"],
-            OVERLAY_FACILITY_UNAVAILABLE_CODE
-        );
-        assert_eq!(structured["refusal"]["facility"], "windows_cursor_overlay");
-        assert_eq!(structured["refusal"]["reason"], "no_display");
-        assert_eq!(structured["refusal"]["message"], "no active display");
+        assert_eq!(structured["reason"], "no_display");
         assert!(cua_driver_contract::is_refusal_envelope(&structured));
         for tool in ["set_agent_cursor", "get_agent_cursor_state"] {
             let wire = serde_json::to_value(&result).unwrap();
@@ -634,10 +624,7 @@ mod tests {
                 checked["structuredContent"]["refusal"]["code"],
                 OVERLAY_FACILITY_UNAVAILABLE_CODE
             );
-            assert_eq!(
-                checked["structuredContent"]["refusal"]["reason"],
-                "no_display"
-            );
+            assert_eq!(checked["structuredContent"]["reason"], "no_display");
         }
     }
 }

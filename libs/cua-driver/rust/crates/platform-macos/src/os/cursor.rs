@@ -44,14 +44,8 @@ pub(super) async fn position_element_cursor(
     state.cursor_registry.aim(&key, x, y);
 }
 
-/// Place and reveal a named session's cursor before keyboard or text input.
-///
-/// Use the targeted element's screen centre when the action has
-/// one. Without it the cursor reuses its remembered position, then falls back
-/// to the target window's centre, so the first keyboard action of a session
-/// is visible, and last to the hardware pointer. Anonymous calls keep their
-/// existing behavior. Geometry and overlay failures are observational and
-/// never affect the input result.
+/// Place and reveal a named session's cursor before keyboard input: at the element's centre, else
+/// where it was, else at the window's centre. Never affects the input.
 pub(crate) async fn position_keyboard_cursor(
     state: &State,
     call: &cua_driver_core::call::Call,
@@ -61,9 +55,7 @@ pub(crate) async fn position_keyboard_cursor(
     position_keyboard_cursor_with_bounds(state, call, window_id, element, None).await;
 }
 
-/// Like [`position_keyboard_cursor`], reusing `known_bounds` from a
-/// request-scoped snapshot when available so the first keyboard action does not
-/// repeat `describe_window`.
+/// Like [`position_keyboard_cursor`], with bounds that are already known.
 pub(crate) async fn position_keyboard_cursor_with_bounds(
     state: &State,
     call: &cua_driver_core::call::Call,
@@ -114,9 +106,7 @@ pub(crate) async fn position_keyboard_cursor_with_bounds(
     state.cursor_registry.aim(cursor_key, x, y);
 }
 
-/// Place a named session's cursor before a desktop-scope keyboard action
-/// (no pid or window_id): the input goes to the frontmost app, so the cursor
-/// goes to that app's focused window.
+/// Place a named session's cursor before desktop-scope keys: at the frontmost app's focused window.
 pub(crate) async fn position_desktop_keyboard_cursor(
     state: &State,
     call: &cua_driver_core::call::Call,
@@ -175,9 +165,8 @@ mod tests {
         forget_input_origin(session);
 
         assert_eq!(query.is_error, Some(true));
-        let refusal = &query.structured_content.as_ref().unwrap()["refusal"];
+        let refusal = query.structured_content.as_ref().unwrap();
         assert_eq!(refusal["code"], "facility_unavailable");
-        assert_eq!(refusal["facility"], "macos_cursor_overlay");
         assert_eq!(refusal["reason"], "suppressed_for_session");
         assert_eq!(query.structured_content, enable.structured_content);
         assert!(state.cursor_registry.get(session).is_none());

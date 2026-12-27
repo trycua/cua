@@ -6,18 +6,17 @@ use super::{
     budget::foreground_budget,
     cursor,
     element::{
-        focus_by_pixel, focus_nested_inject_target, grab_focus, keyboard_window,
-        prove_token_element,
+        focus_element, focus_nested_point, grab_focus, keyboard_window, prove_token_element,
     },
     reach,
     refuse::{element_refusal, worked},
-    sent::{background_key_route, KeyRoute},
-    wm_chord::{chord_name, close_window, closes_window, split_key_combo},
+    sent::{background_key, held, in_front, on_focused, terminal, Keystrokes},
+    wm_chord::{close_window, closes_window, split_key_combo},
 };
 use crate::{
     atspi::TokenElement,
-    input::{action::spawn_blocking_bounded, delivery::DeliveryMode, ForegroundOptions, Request},
-    interaction::{session_policy, with_target_foreground, with_x11_foreground},
+    input::{action::spawn_blocking_bounded, ForegroundOptions, Request},
+    interaction::{session_policy, ForegroundGuard, Front},
     tty::inject_terminal_input,
     wayland::{
         agent_seat::{
@@ -29,10 +28,10 @@ use crate::{
 };
 use async_trait::async_trait;
 use cua_driver_core::{
-    action_record::{ActionTransport, ActualDelivery},
+    action_record::ActionTransport,
     call::Call,
     desktop_state::{spawn_blocking, Window},
-    os_backend::{DeliveryOutcome, Input, Key, Perform, Refusal},
+    os_backend::{Aimed, Attempt, DeliveryOutcome, Input, Key, Keys, Perform, Refusal},
 };
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
@@ -73,28 +72,50 @@ fn press_key_chord(mods: &[String], key: &str) -> Option<Vec<String>> {
 /// The window and the widget that take the keys.
 #[derive(Clone)]
 pub(crate) struct Keyboard {
-    pub(crate) pid: u32,
-    pub(crate) xid: u64,
+    pub(crate) window: Window,
     pub(crate) element: Option<TokenElement>,
     pub(crate) seat: Option<DeliveryRoute>,
 }
 
 impl Keyboard {
-    /// Give the focus to the widget at a point of the window.
+    pub(crate) fn index(&self) -> Option<usize> {
+        self.element.as_ref().map(|element| element.index)
+    }
+
+    /// Give the focus to the widget at a point of the nested compositor's
+    /// window. Everywhere else that takes a click.
     pub(crate) async fn focus_at(
         &self,
         os: &Native,
         call: &Call,
-        point: (f64, f64),
-    ) -> Result<(), Refusal> {
-        let (pid, xid) = (self.pid, self.xid);
-        if self.seat == Some(Foreground) {
-            seat_input::focus(os, call, pid, xid, None, Some(point)).await
-        } else if is_inject_mode() {
-            focus_nested_inject_target(&os.state, call, pid, xid, None, Some(point)).await
-        } else {
-            focus_by_pixel(os, pid, xid, point, call).await
+        point: Option<(f64, f64)>,
+    ) -> Result<bool, Refusal> {
+        let Window { pid, id: xid } = self.window;
+        if let Some(point) = point.filter(|_| self.seat.is_none() && is_inject_mode()) {
+            focus_nested_point(&os.state, call, pid, xid, point).await?;
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    /// A click for the focus may have started an action that is still running.
+    pub(crate) async fn admit_after_click(&self, point: Option<(f64, f64)>) -> Result<(), Refusal> {
+        match point {
+            Some(_) => reach::admit_keys(self.window.pid, self.window.id).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The window to take to the front, unless a seat or the nested compositor
+    /// addresses it where it is.
+    pub(crate) fn front(
+        &self,
+        mode: crate::interaction::RestoreMode,
+        budget: std::time::Duration,
+    ) -> Option<Front> {
+        let direct = self.seat.is_some() || is_inject_mode();
+        let options = ForegroundOptions::keyboard();
+        (!direct).then(|| Front::new(self.window, options, mode, budget))
     }
 
     /// Show the cursor at the element or the point, else over the window.
@@ -105,12 +126,40 @@ impl Keyboard {
         point: Option<(f64, f64)>,
         element_visual: bool,
     ) {
-        let (pid, xid, element) = (self.pid, self.xid, self.element.clone());
+        // The primary seat's click shows itself.
+        if self.seat == Some(Foreground) && point.is_some() {
+            return;
+        }
+        let (Window { pid, id: xid }, element) = (self.window, self.element.clone());
         cursor::reveal_keyboard(&os.state, call, pid, xid, element, point, element_visual).await;
     }
 
-    pub(crate) fn index(&self) -> Option<usize> {
-        self.element.as_ref().map(|element| element.index)
+    /// Send to the primary seat, with the element's widget focused.
+    pub(crate) async fn by_primary_seat(
+        self,
+        call: &Call,
+        input: impl Into<crate::wayland::agent_seat::Input> + Send + 'static,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        let Window { pid, id: xid } = self.window;
+        if let Some(element) = self.element {
+            seat_input::focus(call, pid, xid, element).await?;
+        }
+        seat_input::send(call, pid, xid, Foreground, input).await
+    }
+
+    /// The nested cua-compositor addresses the owning Wayland client. The
+    /// widget takes the focus first, and the focused toplevel stays.
+    pub(crate) async fn by_injection(
+        self,
+        call: &Call,
+        send: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        if let Some(element) = self.element {
+            focus_element(element).await?;
+        }
+        worked(spawn_blocking(send).await)?;
+        let transport = ActionTransport::LinuxCuaCompositorInject;
+        Ok(DeliveryOutcome::sent(transport, call.delivery))
     }
 }
 
@@ -118,16 +167,8 @@ pub(crate) struct Aim {
     keyboard: Keyboard,
     key: String,
     modifiers: Vec<String>,
-    /// What the primary seat presses, with the chord taken apart.
-    seat_chord: Option<Action>,
     /// The window manager closes the window for it.
     closes_window: bool,
-}
-
-impl Aim {
-    fn modifiers(&self) -> Vec<&str> {
-        self.modifiers.iter().map(String::as_str).collect()
-    }
 }
 
 #[async_trait]
@@ -138,21 +179,15 @@ impl Perform<Key> for Native {
         let Key { key, modifiers, .. } = input.action;
         reach::admit_desktop_keys().await?;
         cursor::reveal_keyboard(&self.state, &input.call, 0, 0, None, None, false).await;
-        let wayland = is_wayland();
         let budget = foreground_budget(1);
         let sent = spawn_blocking_bounded("desktop press_key", budget, move |req| {
-            if wayland {
-                return press_focused(req, &key, press_key_chord(&modifiers, &key)).map(drop);
+            if is_wayland() {
+                return press_focused(req, &key, &modifiers).map(drop);
             }
-            let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-            crate::input::send_key_xtest(req, &key, &modifiers)
+            Keystrokes::Chord(&key, &held(&modifiers)).by_xtest(req)
         });
         worked(sent.await)?;
-        Ok(DeliveryOutcome::untargeted(if wayland {
-            ActionTransport::LinuxLibei
-        } else {
-            ActionTransport::LinuxXTest
-        }))
+        Ok(on_focused())
     }
 
     async fn aim(&self, input: &Input<Self, Key>) -> Result<Aim, Refusal> {
@@ -160,114 +195,67 @@ impl Perform<Key> for Native {
         let (combo, key) = split_key_combo(&input.action.key);
         let mut modifiers = input.action.modifiers.clone();
         modifiers.extend(combo);
-        let (pid, xid) = keyboard_window(input.pid, input.window_id).await?;
-        let element = prove_token_element(pid, &input.element, "press_key").await?;
+        let window = keyboard_window(input.pid, input.window_id).await?;
+        let Window { pid, id: xid } = window;
+        let element = prove_token_element(pid, &input.element).await?;
         let seat = seat_input::route(delivery);
-        let refused = |detail| Err(seat_input::refusal(seat.unwrap_or(Background), detail));
-        let (mut closes, mut seat_chord) = (false, None);
-        if seat == Some(Background) {
+        if let Some(route) = seat {
             if input.window_id.is_none() {
-                return refused("an exact window_id is required for isolated keys");
+                return Err(seat_input::refusal(route, "keys need an exact window_id"));
             }
-            if element.is_some() || input.point.is_some() {
-                return refused(
-                    "isolated keys address the exact top-level; first click the child explicitly",
-                );
+            if route == Background && (element.is_some() || input.point.is_some()) {
+                let detail = "background keys go to the whole window; click the child first";
+                return Err(seat_input::refusal(route, detail));
             }
-        } else {
+            if key.len() > 1 && key.contains('+') {
+                return Err(seat_input::refusal(route, "invalid modified key chord"));
+            }
+        }
+        let mut closes = false;
+        if seat != Some(Background) {
             reach::admit_chromium(pid, delivery)?;
             reach::admit_webkit_keys(pid, delivery)?;
             reach::admit_gtk_keys(pid, delivery)?;
             reach::admit_wayland_focus(delivery, true)?;
-            closes = closes_window(pid, &key, &modifiers, delivery)?;
+            closes = closes_window(&key, &modifiers, delivery)?;
             if !closes {
                 reach::admit_qt_shortcut(pid, xid, &modifiers, delivery)?;
             }
         }
         if seat == Some(Foreground) {
-            if input.window_id.is_none() {
-                return refused("an exact window_id is required");
-            }
-            seat_chord = Some(seat_input::chord(key.clone(), modifiers.clone())?);
+            seat_input::foreground_available()?;
         }
         Ok(Aim {
             keyboard: Keyboard {
-                pid,
-                xid,
+                window,
                 element,
                 seat,
             },
             key,
             modifiers,
-            seat_chord,
             closes_window: closes,
         })
     }
 
-    async fn show(&self, input: &Input<Self, Key>, aim: &Aim) {
-        // The primary seat's click shows itself.
-        if aim.closes_window || (aim.seat_chord.is_some() && input.point.is_some()) {
+    async fn show(&self, act: &Aimed<Self, Key>) {
+        let (point, keyboard) = (act.input.point, &act.aim.keyboard);
+        if act.aim.closes_window {
             return;
         }
-        let point = input.point;
-        aim.keyboard.reveal(self, &input.call, point, false).await;
+        keyboard.reveal(self, &act.input.call, point, false).await;
     }
 
-    async fn focus_at(&self, input: &Input<Self, Key>, aim: &mut Aim) -> Result<bool, Refusal> {
-        if let Some(point) = input.point.filter(|_| !aim.closes_window) {
-            aim.keyboard.focus_at(self, &input.call, point).await?;
+    async fn focus_at(&self, act: &mut Aimed<Self, Key>) -> Result<bool, Refusal> {
+        if act.aim.closes_window {
+            return Ok(true);
         }
-        Ok(true)
+        let (call, point) = (&act.input.call, act.input.point);
+        act.aim.keyboard.focus_at(self, call, point).await
     }
 
-    async fn behind(&self, input: Input<Self, Key>, aim: Aim) -> Result<DeliveryOutcome, Refusal> {
-        let (call, delivery) = (&input.call, input.call.delivery);
-        let Window { pid, id: xid } = aim.window();
-        if aim.keyboard.seat == Some(Background) {
-            let Aim { key, modifiers, .. } = aim;
-            let press = Action::Key { key, modifiers };
-            return seat_input::send_action(call, pid, xid, Background, press).await;
-        }
-        if aim.closes_window {
-            return close_window(pid, xid, chord_name(&aim.key, &aim.modifiers)).await;
-        }
-        if is_inject_mode() {
-            return self.inject_key(call, aim).await;
-        }
-        let cursor_id = cursor::key(call);
-        let point = input.point;
-        let point = point.map(|(x, y)| (x.round() as i32, y.round() as i32));
-        let sent = spawn_blocking_bounded("press_key", foreground_budget(1), move |req| {
-            if aim.enters_terminal()? {
-                return Ok(KeyRoute::Terminal);
-            }
-            let (key, modifiers) = (&aim.key, aim.modifiers());
-            let element = aim.keyboard.element.as_ref();
-            let window = aim.window();
-            background_key_route(req, &cursor_id, window, point, key, &modifiers, element)
-        });
-        Ok(worked(sent.await)?.outcome(delivery))
-    }
-
-    async fn in_front(
-        &self,
-        input: Input<Self, Key>,
-        mut aim: Aim,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        let call = &input.call;
-        let Window { pid, id: xid } = aim.window();
-        if let Some(press) = aim.seat_chord.take() {
-            let element = aim.keyboard.element;
-            seat_input::focus(self, call, pid, xid, element, None).await?;
-            return seat_input::send_action(call, pid, xid, Foreground, press).await;
-        }
-        if is_inject_mode() {
-            return self.inject_key(call, aim).await;
-        }
-        if is_wayland() {
-            return wayland_key(aim).await;
-        }
-        x11_foreground_key(aim).await
+    fn front(&self, act: &Aimed<Self, Key>) -> Option<Front> {
+        let budget = foreground_budget(1);
+        act.aim.keyboard.front(session_policy().key, budget)
     }
 }
 
@@ -278,106 +266,98 @@ impl Perform<Key> for Native {
 fn press_focused(
     req: Request<'_>,
     key: &str,
-    chord: Option<Vec<String>>,
+    modifiers: &[String],
 ) -> anyhow::Result<keyboard_route::KeyboardVia> {
-    match chord {
+    match press_key_chord(modifiers, key) {
         Some(keys) => crate::wayland::hotkey_focused(req, &keys),
         None => crate::wayland::press_key_focused(req, key),
     }
 }
 
-impl Aim {
-    fn window(&self) -> Window {
-        Window {
-            pid: self.keyboard.pid,
-            id: self.keyboard.xid,
+#[async_trait]
+impl Keys for Native {
+    async fn control_key(&self, act: &mut Aimed<Self, Key>) -> Result<Attempt, Refusal> {
+        let aim = &act.aim;
+        if aim.closes_window {
+            return Ok(Attempt::Fallback);
         }
+        aim.keyboard.admit_after_click(act.input.point).await?;
+        if aim.keyboard.seat.is_some() || is_inject_mode() || is_wayland() {
+            return Ok(Attempt::Fallback);
+        }
+        let Window { pid, id: xid } = aim.keyboard.window;
+        let delivery = act.input.call.delivery;
+        if let Some(element) = aim.keyboard.element.clone() {
+            // GTK presents the toplevel on GrabFocus, and that restack while
+            // the foreground is held would revoke its own proof.
+            if delivery.is_foreground() {
+                focus_element(element).await?;
+            }
+        } else if aim.modifiers.is_empty() && is_enter_key(&aim.key) {
+            let enter = move |_: Request<'_>| inject_terminal_input(pid, xid, "\n");
+            let sent = spawn_blocking_bounded("press_key", foreground_budget(1), enter);
+            if worked(sent.await)? {
+                return Ok(Attempt::Done(terminal(delivery)));
+            }
+        }
+        Ok(Attempt::Fallback)
     }
 
-    /// Whether the key was Enter for a terminal, and is in its pty.
-    fn enters_terminal(&self) -> anyhow::Result<bool> {
-        let Keyboard {
-            pid, xid, element, ..
-        } = &self.keyboard;
-        Ok(element.is_none()
-            && self.modifiers.is_empty()
-            && is_enter_key(&self.key)
-            && inject_terminal_input(*pid, *xid, "\n")?)
-    }
-}
-
-impl Native {
-    /// The nested cua-compositor addresses the owning Wayland client directly.
-    async fn inject_key(&self, call: &Call, aim: Aim) -> Result<DeliveryOutcome, Refusal> {
-        let chord = press_key_chord(&aim.modifiers, &aim.key);
-        let (
-            Keyboard {
-                pid, xid, element, ..
-            },
-            key,
-        ) = (aim.keyboard, aim.key);
-        focus_nested_inject_target(&self.state, call, pid, xid, element, None).await?;
-        let sent = spawn_blocking(move || match chord {
-            None => crate::wayland::inject_press_key(Request::default(), pid, &key),
-            Some(chord) => crate::wayland::inject_hotkey(Request::default(), pid, &chord),
+    async fn bg_key(&self, act: Aimed<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
+        let (call, aim) = (&act.input.call, act.aim);
+        let (window, seat) = (aim.keyboard.window, aim.keyboard.seat);
+        let Window { pid, id: xid } = window;
+        let (key, modifiers) = (aim.key, aim.modifiers);
+        if let Some(route) = seat {
+            let modifiers = modifiers.iter().map(|key| key.to_lowercase()).collect();
+            let press = Action::Key { key, modifiers };
+            return match route {
+                Foreground => aim.keyboard.by_primary_seat(call, press).await,
+                Background => seat_input::send(call, pid, xid, route, press).await,
+            };
+        }
+        if aim.closes_window {
+            return close_window(pid, xid).await;
+        }
+        if is_inject_mode() {
+            let chord = press_key_chord(&modifiers, &key);
+            let send = move || match chord {
+                None => crate::wayland::inject_press_key(Request::default(), pid, &key),
+                Some(chord) => crate::wayland::inject_hotkey(Request::default(), pid, &chord),
+            };
+            return aim.keyboard.by_injection(call, send).await;
+        }
+        let cursor_id = cursor::key(call);
+        let point = act.input.point;
+        let point = point.map(|(x, y)| (x.round() as i32, y.round() as i32));
+        let sent = spawn_blocking_bounded("press_key", foreground_budget(1), move |req| {
+            let element = aim.keyboard.element.as_ref();
+            background_key(req, &cursor_id, window, point, &key, &modifiers, element)
         });
-        worked(sent.await)?;
-        let mode = if call.delivery.is_foreground() {
-            ActualDelivery::Foreground
-        } else {
-            ActualDelivery::Unknown
-        };
-        Ok(DeliveryOutcome::sent(
-            ActionTransport::LinuxXSendEvent,
-            mode,
-        ))
+        worked(sent.await)
     }
-}
 
-async fn wayland_key(aim: Aim) -> Result<DeliveryOutcome, Refusal> {
-    let index = aim.keyboard.index();
-    let sent = spawn_blocking_bounded("press_key", foreground_budget(1), move |req| {
-        let Window { pid, id: xid } = aim.window();
-        with_target_foreground(req, pid, xid, session_policy().key, |req| {
+    /// Synthetic XSendEvent keys are dropped by GTK/Qt/Chromium/Firefox, so
+    /// X11 uses XTest. The toolkit keeps the widget focus an earlier click or
+    /// GrabFocus set.
+    fn fg_key(
+        &self,
+        front: &ForegroundGuard,
+        act: &Aimed<Self, Key>,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        let aim = &act.aim;
+        let sent = front.run(|req| {
+            if !is_wayland() {
+                Keystrokes::Chord(&aim.key, &held(&aim.modifiers)).by_xtest(req)?;
+                return Ok(in_front(ActionTransport::LinuxXTest));
+            }
             if let Some(element) = &aim.keyboard.element {
                 grab_focus(req, element)?;
             }
-            press_focused(req, &aim.key, press_key_chord(&aim.modifiers, &aim.key))
-        })
-    });
-    let via = sent.await.map_err(Refusal::task)?;
-    let via = via.map_err(|error| element_refusal("press_key", index, error))?;
-    let mode = ActualDelivery::Foreground;
-    let sent = DeliveryOutcome::sent(ActionTransport::LinuxXSendEvent, mode);
-    Ok(keyboard_route::noted(sent, Some(via)))
-}
-
-/// Foreground delivery is one atomic activate-and-XTest transaction. A
-/// preceding PX click establishes internal widget focus and gives the prior
-/// top-level back; this transaction activates the target again, and the
-/// toolkit keeps the widget focus it set. Synthetic XSendEvent keys are
-/// dropped by GTK/Qt/Chromium/Firefox, so the foreground rung uses XTest.
-async fn x11_foreground_key(aim: Aim) -> Result<DeliveryOutcome, Refusal> {
-    // GrabFocus the addressed element before the activation transaction. GTK
-    // presents the toplevel on GrabFocus, and that restack inside the
-    // transaction would revoke its own proof.
-    if let Some(element) = aim.keyboard.element.clone() {
-        let index = Some(element.index);
-        let focused = spawn_blocking_bounded("press_key", foreground_budget(1), move |req| {
-            grab_focus(req, &element)
+            let via = press_focused(req, &aim.key, &aim.modifiers)?;
+            let sent = in_front(ActionTransport::LinuxLibei);
+            Ok(keyboard_route::noted(sent, Some(via)))
         });
-        let focused = focused.await.map_err(Refusal::task)?;
-        focused.map_err(|error| element_refusal("press_key", index, error))?;
+        sent.map_err(|error| element_refusal(aim.keyboard.index(), error))
     }
-    let sent = spawn_blocking_bounded("press_key", foreground_budget(1), move |req| {
-        if aim.enters_terminal()? {
-            return Ok(KeyRoute::Terminal);
-        }
-        let (opts, mode) = (ForegroundOptions::keyboard(), session_policy().key);
-        with_x11_foreground(req, aim.keyboard.xid, opts, mode, |req| {
-            crate::input::send_key_xtest(req, &aim.key, &aim.modifiers())
-        })
-        .map(|((), report)| KeyRoute::Foreground(report))
-    });
-    Ok(worked(sent.await)?.outcome(DeliveryMode::Foreground))
 }

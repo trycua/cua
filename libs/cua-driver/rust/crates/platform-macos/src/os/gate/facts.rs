@@ -128,9 +128,8 @@ impl LiveFacts {
     }
 }
 
-/// Whether a retry can keep the window's description: the desktop's feed
-/// stayed connected and reported neither a move nor a window since, and the
-/// window was the target's.
+/// Whether a retry can keep the window's description: nothing moved, and the window was the
+/// target's.
 fn still_described(same_pid: bool, before: &DesktopSnapshot, now: &DesktopSnapshot) -> bool {
     same_pid
         && before.connected

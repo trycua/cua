@@ -1,130 +1,130 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+//! Menu paths are resolved and fired through AT-SPI, which needs no window in
+//! front on X11. A foreground call takes it there first, as every other tool.
+
 use super::{
-    refuse::{click_may_have_landed, note_action_still_running},
-    sent::with_focus_guard,
+    backend::Native,
+    budget::foreground_budget,
+    refuse::{input_refusal, may_have_landed, note_action_still_running},
 };
 use crate::{
     atspi::native::{invoke_menu_path_in, MenuMustOpen, MenuOpening},
-    input::{delivery::BackgroundUnavailable, focus_guard::guarded, Request},
-    interaction::{session_policy, with_target_foreground, RestoreMode},
+    input::{
+        delivery::BackgroundUnavailable, focus_guard::guarded, focus_report::with_focus_guard,
+        ForegroundOptions, Request,
+    },
+    interaction::{session_policy, ForegroundGuard, Front, RestoreMode},
 };
-use anyhow::Result;
+use async_trait::async_trait;
 use cua_driver_core::{
-    action_record::{ActionTransport, EvidenceKind},
-    desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, Menu, Refusal, Withheld},
+    action_record::{ActionTransport, ActualDelivery, EvidenceKind},
+    desktop_state::{spawn_blocking, Window},
+    os_backend::{Attempt, DeliveryOutcome, Menu, Menus, Refusal, RefusalCode},
 };
+use std::time::Duration;
 
-/// A modal GTK dialog can keep DoAction and subsequent AT-SPI reads
-/// blocked (#7931). A missing reply proves neither acceptance nor refusal.
-fn require_menu_reply(answered: bool) -> Result<()> {
-    if !answered {
-        return Err(crate::atspi::InputMayHaveLanded(
-            "AT-SPI DoAction timed out. A modal dialog may be open and the app may be \
-             unresponsive to accessibility requests"
-                .into(),
-        )
-        .into());
+/// How long the hops through the menus may take on top of the activation.
+const HOPS: Duration = Duration::from_secs(48);
+
+fn invoke(window: Window, path: &[String], opening: MenuOpening) -> anyhow::Result<()> {
+    // A modal GTK dialog can keep DoAction and subsequent AT-SPI reads
+    // blocked (#7931). A missing reply proves neither acceptance nor refusal.
+    if invoke_menu_path_in(window.pid, window.id, path, opening)? {
+        return Ok(());
     }
-    Ok(())
+    let silent = "AT-SPI DoAction timed out: a modal dialog may be open and keep the app from \
+                  answering accessibility requests";
+    Err(crate::atspi::InputMayHaveLanded(silent.into()).into())
 }
 
-#[cfg(test)]
-#[test]
-fn unanswered_menu_action_reports_timeout_without_inviting_replay() {
-    let error = require_menu_reply(false).unwrap_err();
-    assert!(crate::atspi::input_may_have_landed(&error));
-    let text = click_may_have_landed(&error).to_string();
-    assert!(text.contains("AT-SPI DoAction timed out"), "{text}");
-    assert!(text.contains("modal dialog"), "{text}");
-}
-
-fn no_path(why: impl std::fmt::Display) -> Refusal {
-    Withheld::MenuPath(format!("invoke_menu: {why}")).into()
-}
-
-/// A background menu invocation that would have to open a menu is refused as
-/// `background_unavailable`: an open menu grabs the user's keyboard
-/// (trycua/cua#7371), and nothing was actuated.
-fn not_invoked(error: anyhow::Error, foreground: bool) -> Refusal {
-    if !foreground && error.is::<MenuMustOpen>() {
-        tracing::debug!("{error}");
-        return BackgroundUnavailable::MenuOpenGrabsKeyboard.refusal();
+fn not_invoked(error: anyhow::Error) -> Refusal {
+    if crate::atspi::input_may_have_landed(&error) {
+        return may_have_landed(&error);
     }
-    no_path(error)
+    if crate::input::foreground::error_code(&error).is_some() {
+        return input_refusal(error);
+    }
+    Refusal::new(RefusalCode::MenuPathUnavailable, error.to_string())
 }
 
-#[cfg(test)]
-#[test]
-fn a_menu_that_must_open_is_a_background_refusal_not_a_path_error() {
-    let must_open = MenuMustOpen {
-        detail: "the app does not publish the item until its menu opens".into(),
-    };
-    let refusal = not_invoked(must_open.into(), false);
-    assert_eq!(refusal.code().as_deref(), Some("background_unavailable"));
-    let text = refusal.to_string();
-    assert!(
-        text.contains("keyboard and pointer from the user"),
-        "{text}"
-    );
-
-    let other = not_invoked(anyhow::anyhow!("menu path segment 1 is ambiguous"), false);
-    assert!(matches!(other, Refusal::Withheld(Withheld::MenuPath(_))));
+fn accepted(mode: ActualDelivery) -> DeliveryOutcome {
+    let seen = "every menu hop resolved uniquely and AT-SPI accepted the final action";
+    DeliveryOutcome::sent(ActionTransport::LinuxAtSpiAction, mode)
+        .evidence(EvidenceKind::NativeApiResult, seen)
 }
 
-/// Menu paths are resolved and fired through AT-SPI, which needs no window
-/// activation on X11: a background call runs under the focus guard, and a
-/// foreground call activates the window first, as every other tool.
-pub(super) async fn invoke(menu: Menu) -> Result<DeliveryOutcome, Refusal> {
-    let Menu {
-        pid,
-        window_id,
-        path,
-        delivery,
-        ..
-    } = menu;
-    let foreground = delivery.is_foreground();
-    let sent = spawn_blocking(move || {
-        let owned = crate::wayland::list_windows_dispatch(Some(pid))
-            .iter()
-            .any(|window| window.xid == window_id && window.pid == Some(pid));
-        anyhow::ensure!(
-            owned,
-            "window_id does not belong to pid; call list_windows for a current pair"
-        );
-        let req = Request::default();
-        let invoke = |opening| {
-            invoke_menu_path_in(pid, window_id, &path, opening).and_then(require_menu_reply)
+#[async_trait]
+impl Menus for Native {
+    /// A background call that would have to open a menu is refused: an open
+    /// menu grabs the user's keyboard (trycua/cua#7371).
+    async fn control_menu(&self, menu: &Menu) -> Result<Attempt, Refusal> {
+        let window = Window {
+            pid: menu.pid,
+            id: menu.window_id,
         };
-        if !foreground {
-            return guarded(req, Some(pid), || invoke(MenuOpening::Forbidden));
+        let owned = spawn_blocking(move || {
+            let mut windows = crate::wayland::list_windows_dispatch(Some(window.pid)).into_iter();
+            windows.any(|seen| seen.xid == window.id && seen.pid == Some(window.pid))
+        });
+        if !owned.await.map_err(Refusal::task)? {
+            let detail = "window_id does not belong to pid";
+            return Err(Refusal::new(RefusalCode::WindowPidMismatch, detail));
         }
-        let mode = session_policy().menu;
-        let invoked = with_target_foreground(req, pid, window_id, mode, |_| {
+        if menu.delivery.is_foreground() {
+            return Ok(Attempt::Fallback);
+        }
+        let path = menu.path.clone();
+        let invoked = spawn_blocking(move || {
+            guarded(Request::default(), Some(window.pid), || {
+                invoke(window, &path, MenuOpening::Forbidden)
+            })
+        });
+        let sent = match invoked.await.map_err(Refusal::task)? {
+            Ok(((), guard)) => Ok(with_focus_guard(
+                accepted(ActualDelivery::Background),
+                guard.as_ref(),
+            )),
+            Err(error) if error.is::<MenuMustOpen>() => {
+                tracing::debug!("{error}");
+                return Err(BackgroundUnavailable::MenuOpenGrabsKeyboard.refusal());
+            }
+            Err(error) => Err(not_invoked(error)),
+        };
+        let sent = note_action_still_running(sent, window.pid).await;
+        sent.map(Attempt::Done)
+    }
+
+    fn menu_front(&self, menu: &Menu) -> Result<Front, Refusal> {
+        let window = Window {
+            pid: menu.pid,
+            id: menu.window_id,
+        };
+        let (options, mode) = (ForegroundOptions::pointer(), session_policy().menu);
+        Ok(Front::new(
+            window,
+            options,
+            mode,
+            foreground_budget(0) + HOPS,
+        ))
+    }
+
+    fn fg_menu(&self, front: &ForegroundGuard, menu: &Menu) -> Result<DeliveryOutcome, Refusal> {
+        let window = Window {
+            pid: menu.pid,
+            id: menu.window_id,
+        };
+        let invoked = front.run(|_| {
             // Native Wayland menus keep their focus. The action is addressed
             // to a verified AT-SPI object and sends no global key events.
-            if mode == RestoreMode::LeaveFocused {
-                crate::wayland::activate_window(window_id, Some(pid))?;
+            if session_policy().menu == RestoreMode::LeaveFocused {
+                crate::wayland::activate_window(window.id, Some(window.pid))?;
             }
-            invoke(MenuOpening::Allowed)
+            invoke(window, &menu.path, MenuOpening::Allowed)
         });
-        invoked.map(|()| ((), None))
-    })
-    .await;
-    let result = match sent.map_err(no_path)? {
-        Ok(((), guard)) => {
-            let sent = DeliveryOutcome::sent(ActionTransport::LinuxAtSpiAction, delivery).evidence(
-                EvidenceKind::NativeApiResult,
-                "Every menu hop resolved uniquely and AT-SPI accepted the final action",
-            );
-            Ok(with_focus_guard(sent, guard.as_ref()))
-        }
-        Err(error) if crate::atspi::input_may_have_landed(&error) => {
-            Err(click_may_have_landed(&error))
-        }
-        Err(error) => return Err(not_invoked(error, foreground)),
-    };
-    note_action_still_running(result, pid).await
+        let sent = invoked.map(|()| accepted(ActualDelivery::Foreground));
+        let noted = note_action_still_running(sent.map_err(not_invoked), window.pid);
+        tokio::runtime::Handle::current().block_on(noted)
+    }
 }

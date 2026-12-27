@@ -964,6 +964,7 @@ pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::{UnixDatagram, UnixListener};
     use std::process::{Child, Command, Stdio};
@@ -2267,27 +2268,11 @@ mod tests {
     /// `test` run again in a child process, as `case` of the session in
     /// `runtime` and without the host's session variables.
     fn session_child(test: &str, case: &str, runtime: &Path) -> Command {
-        let mut child = Command::new(std::env::current_exe().unwrap());
+        let mut child = test_env::child(test, runtime);
         child
-            .args(["--exact", test, "--nocapture"])
-            .env_clear()
-            .env("HOME", runtime)
             .env(CASE_ENV, case)
-            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
-            .env("XDG_RUNTIME_DIR", runtime);
-        if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-            child.env("LD_LIBRARY_PATH", ld_library_path);
-        }
+            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1");
         child
-    }
-
-    fn assert_child_passed(case: &str, child: &mut Command) {
-        let result = child.output().unwrap();
-        assert!(result.status.success(), "case={case}: {result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-            "case={case}: {result:?}"
-        );
     }
 
     struct ChildGuard(Child);
@@ -2395,7 +2380,7 @@ mod tests {
             if let Some(socket) = socket {
                 child.env("CUA_TEST_HYPRLAND_SOCKET", socket);
             }
-            assert_child_passed(case, &mut child);
+            test_env::assert_passes(&mut child);
         };
 
         run(
@@ -2531,8 +2516,7 @@ mod tests {
             (dir, display, sockets)
         };
         let run = |case: &str, runtime: &Path, expected: &str, vars: &[(&str, &str)]| {
-            assert_child_passed(
-                &format!("{case} {expected} {vars:?}"),
+            test_env::assert_passes(
                 session_child(RECOVERY_TEST, case, runtime)
                     .env("WAYLAND_DISPLAY", runtime.join("wayland-7"))
                     .env(EXPECTED_ENV, expected)
@@ -2602,7 +2586,6 @@ mod tests {
     #[test]
     fn hyprland_list_windows_requires_valid_wayland_display_and_keeps_empty_desktop() {
         use std::os::unix::net::UnixListener;
-        use std::process::Command;
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
@@ -2661,32 +2644,12 @@ mod tests {
         let _live = UnixListener::bind(live_dir.join(".socket.sock")).unwrap();
 
         let run = |case: &str, display: Option<&str>, sig: &str, extra: &[(&str, &str)]| {
-            let mut child = Command::new(std::env::current_exe().unwrap());
-            child
-                .args(["--exact", TEST_PATH, "--nocapture"])
-                .env_clear()
-                .env("HOME", runtime)
-                .env(CASE_ENV, case)
-                .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
-                .env("XDG_RUNTIME_DIR", runtime)
-                .env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+            let mut child = session_child(TEST_PATH, case, runtime);
+            child.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
             if let Some(display) = display {
                 child.env("WAYLAND_DISPLAY", display);
             }
-            for (key, value) in extra {
-                child.env(key, value);
-            }
-            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-                child.env("LD_LIBRARY_PATH", ld_library_path);
-            }
-            child.output().unwrap()
-        };
-        let assert_passed = |case: &str, result: std::process::Output| {
-            assert!(result.status.success(), "case={case}: {result:?}");
-            assert!(
-                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "case={case}: {result:?}"
-            );
+            test_env::assert_passes(child.envs(extra.iter().copied()));
         };
 
         for (case, display, sig, extra) in [
@@ -2714,7 +2677,7 @@ mod tests {
                 &[("DISPLAY", ":9999999"), ("XDG_CURRENT_DESKTOP", "XFCE")][..],
             ),
         ] {
-            assert_passed(case, run(case, display, sig, extra));
+            run(case, display, sig, extra);
         }
 
         let empty_dir = runtime.join("hypr").join("empty");
@@ -2758,11 +2721,10 @@ mod tests {
                 }
             }
         });
-        let output = run("valid_empty_desktop", Some("wayland-7"), "empty", &[]);
+        run("valid_empty_desktop", Some("wayland-7"), "empty", &[]);
         done.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&empty_socket);
         server.join().unwrap();
-        assert_passed("valid_empty_desktop", output);
     }
 
     #[test]

@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! `set_value` on a LibreOffice Calc cell or its Name Box.
-//!
-//! Calc accepts an accessibility value write on a cell and ignores it, and
-//! drops background pointer input. Keys posted to its window do land, so the
-//! cell is reached the way a keyboard user reaches it: Cmd+Shift+F5 focuses
-//! the Name Box, the address is typed key by key (a Unicode payload garbles
-//! the Name Box), Return goes to the cell, then the value is typed and
-//! committed with Return. Each step is read back before the next one.
+//! `set_value` on a LibreOffice Calc cell or its Name Box. Calc accepts an AX value write and
+//! ignores it, but takes keys posted to its window: Cmd+Shift+F5, the address key by key (a Unicode
+//! payload garbles the Name Box), Return, then the value and Return, each step read back.
 
+use super::refuse::bad_argument;
 use crate::ax::bindings::{
     ancestry, copy_element_attr, copy_string_attr, focused_element_of_pid, AXUIElementRef, Ax,
 };
 use crate::events::{AxSignal, AxWait};
 use crate::input::pointer_toolkit::PointerReadingToolkit;
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery, EvidenceKind},
+    os_backend::{notes, DeliveryOutcome, Refusal},
+};
 use std::time::Duration;
 
 /// The Name Box's accessibility identifier.
@@ -33,7 +33,7 @@ pub(super) enum CalcTarget {
 
 /// A single-cell address such as `H9` or `ab120`, upper-cased: one to three
 /// column letters, then a row number without a leading zero.
-pub(super) fn cell_address(text: &str) -> Option<String> {
+fn cell_address(text: &str) -> Option<String> {
     let text = text.trim();
     let letters = text.chars().take_while(char::is_ascii_alphabetic).count();
     let row = &text[letters..];
@@ -46,14 +46,50 @@ pub(super) fn cell_address(text: &str) -> Option<String> {
 
 /// Text a cell takes as one entry: Tab and Return would commit it and move
 /// on, so a value carrying them is not a single cell's value.
-pub(super) fn single_entry(value: &str) -> bool {
+fn single_entry(value: &str) -> bool {
     !value.chars().any(|c| matches!(c, '\n' | '\r' | '\t'))
 }
 
-/// Classify `element` from its accessibility attributes. Pure so it is
-/// testable: `role`, `parent_role`, the identifier, and the title and
-/// description (Calc names a cell by its address in one of them).
-pub(super) fn classify(
+/// Set `target`, `element` being its cell. The caller holds the window as the
+/// app's key window.
+pub(super) fn set(
+    pid: i32,
+    element: AXUIElementRef,
+    target: CalcTarget,
+    value: &str,
+) -> Result<DeliveryOutcome, Refusal> {
+    let (address, text) = match target {
+        CalcTarget::NameBox => match cell_address(value) {
+            Some(address) => (address, None),
+            None => return Err(bad_argument("the Name Box takes one cell address, like H9")),
+        },
+        CalcTarget::Cell { .. } if !single_entry(value) => {
+            return Err(bad_argument(
+                "a cell takes one entry, without Tab or Return",
+            ))
+        }
+        CalcTarget::Cell { address } => (address, Some(value)),
+    };
+    go_to_and_type(pid, &address, text)
+        .map_err(|error| Refusal::uncertain(format!("{error} (cell {address})")))?;
+    let sent = DeliveryOutcome::sent(ActionTransport::MacosCgEventPid, ActualDelivery::Background)
+        .by("the Name Box and keys");
+    let proof = EvidenceKind::AccessibilityReadback;
+    let Some(text) = text else {
+        return Ok(sent.verified(proof, format!("the Name Box shows {address}")));
+    };
+    Ok(match unsafe { read_back(pid, element, text) } {
+        Some(shown) if shown == text => sent.verified(
+            proof,
+            format!("the Name Box shows {address} and the cell reads the value"),
+        ),
+        shown => sent.noted(shown.map(|shown| notes::reads_back(&shown))),
+    })
+}
+
+/// Classify an element from its attributes. Calc names a cell by its address in title or
+/// description.
+fn classify(
     role: &str,
     parent_role: Option<&str>,
     identifier: Option<&str>,
@@ -71,10 +107,6 @@ pub(super) fn classify(
 }
 
 /// [`classify`] on a live element. Only LibreOffice (VCL) targets qualify.
-///
-/// # Safety
-///
-/// `element` must be a live `AXUIElementRef`.
 pub(super) unsafe fn target_of(pid: i32, element: AXUIElementRef) -> Option<CalcTarget> {
     let role = copy_string_attr(element, "AXRole")?;
     if role != "AXTextField" && role != "AXComboBox" {
@@ -105,10 +137,9 @@ fn focused_name_box(pid: i32) -> Option<Ax> {
     }
 }
 
-/// Go to `address` through the Name Box, then type `text` into the cell and
-/// commit it with Return when given. Keys go to `pid`; the caller holds the
-/// window as the app's key window. Errors name the step that did not take.
-pub(super) fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> anyhow::Result<()> {
+/// Go to `address` through the Name Box, then type `text` into the cell and commit it. The caller
+/// holds the window key. Errors name the step that did not take.
+fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> anyhow::Result<()> {
     use crate::input::keyboard::{press_key, type_text_with_delay};
     let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
     press_key(pid, "f5", &["cmd", "shift"])?;
@@ -143,19 +174,9 @@ pub(super) fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> any
     Ok(())
 }
 
-/// Wait for `element`'s value to read `expected`; returns the last value read,
-/// or `None` when the cell could not be read at all. An empty cell publishes
-/// no value, so a missing value reads as empty only while the element still
-/// answers (a stale element answers nothing, not even its role).
-///
-/// # Safety
-///
-/// `element` must be a live `AXUIElementRef`.
-pub(super) unsafe fn read_back(
-    pid: i32,
-    element: AXUIElementRef,
-    expected: &str,
-) -> Option<String> {
+/// Wait for `element`'s value to read `expected`; returns the last value read. A missing value
+/// reads as empty only while the element still answers.
+unsafe fn read_back(pid: i32, element: AXUIElementRef, expected: &str) -> Option<String> {
     let mut last = None;
     AxWait::arm(pid, &[AxSignal::ValueChanged]).until(STEP_WAIT, |_| {
         last = cell_text(
@@ -168,7 +189,7 @@ pub(super) unsafe fn read_back(
 }
 
 /// A cell's text from its value and whether the element still answers.
-pub(super) fn cell_text(value: Option<String>, answers: bool) -> Option<String> {
+fn cell_text(value: Option<String>, answers: bool) -> Option<String> {
     value.or_else(|| answers.then(String::new))
 }
 

@@ -198,9 +198,6 @@ pub struct KeyboardDeliveryReport {
     /// Characters that have no keycode in the current keymap and could not be
     /// hosted on a spare keycode either.
     pub skipped_characters: Vec<char>,
-    /// What the background focus guard observed and restored around the
-    /// delivery (attached by the caller; `None` when it did not run).
-    pub focus_guard: Option<super::FocusGuardReport>,
     /// The popup whose grab chose the core-keyboard route.
     pub grab_popup: Option<super::PopupWindow>,
 }
@@ -759,7 +756,6 @@ fn deliver(
             virtual_focus_held,
             delivery_confirmed,
             skipped_characters: Vec::new(),
-            focus_guard: None,
             grab_popup: None,
         })
     });

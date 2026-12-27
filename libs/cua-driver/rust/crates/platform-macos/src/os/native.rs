@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::{agent_display, cursor, frame, front, launch, menu, observe, process, screen, value};
+use super::{agent_display, cursor, foreground, frame, front, launch, observe, process, screen};
 use super::{window_target, windows};
 use crate::{
     ax::snapshot::{RetainedElement, Snapshots},
@@ -21,11 +21,10 @@ use cua_driver_core::{
     delivery::DeliveryMode,
     element_token::ResolvedElement,
     os_backend::{
-        ActivateWindow, Activation, AppList, AppNames, CursorAnswer, CursorCommand,
-        DeliveryOutcome, Display, Extra, ExtraAnswer, FrameFault, FrameReadback, Input, KillFault,
-        Launch, Launched, Menu, Operation, OsBackend, OsCapabilities, PermissionReport,
-        PermissionRequest, Pointer, RawDesktop, RawTree, Rect, Refusal, ShotRead, ShotRequest,
-        Terminated, TreeWalk, WindowFacts, WindowFault, WindowId, WindowInventory, WindowScope,
+        ActivateWindow, Activation, AppList, AppNames, CursorAnswer, CursorCommand, Display, Extra,
+        ExtraAnswer, FrameReadback, Input, Launch, Launched, Operation, OsBackend, OsCapabilities,
+        PermissionReport, PermissionRequest, Pointer, RawDesktop, RawTree, Rect, Refusal, ShotRead,
+        ShotRequest, Terminated, TreeWalk, WindowFacts, WindowId, WindowInventory, WindowScope,
         WindowTarget,
     },
     walk_defaults::WalkLimits,
@@ -44,10 +43,8 @@ pub(crate) struct State {
     pub config: Arc<std::sync::RwLock<DriverConfig>>,
     /// Per-MCP-session in-memory config overrides layered over `config`.
     pub session_config: Arc<SessionConfigRegistry>,
-    /// Whether the runtime owner installed the AppKit main-thread cursor
-    /// overlay facility. Imported SDK runtimes deliberately leave this false;
-    /// explicit cursor-overlay methods must refuse instead of reporting a
-    /// successful no-op.
+    /// Whether the host installed the main-thread cursor overlay. Imported SDK runtimes leave this
+    /// false.
     pub cursor_overlay_available: bool,
     /// Why `cursor_overlay_available` was computed as `false` at registration.
     pub(crate) cursor_overlay_unavailable_reason: Option<OverlayUnavailableReason>,
@@ -192,9 +189,6 @@ impl OsBackend for Native {
     }
     /// The focus click already read the focused element back.
     async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {}
-    async fn write_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
-        value::write(self, input).await
-    }
     fn capabilities(&self) -> OsCapabilities {
         OsCapabilities {
             prompts_for_permissions: report::should_prompt_permissions(
@@ -215,12 +209,12 @@ impl OsBackend for Native {
             Extra::AgentDisplay(command) => agent_display::run(command)
                 .await
                 .map(ExtraAnswer::AgentDisplay),
-            _ => Err(Refusal::failed("This OS has no such tool.")),
+            _ => Err(Refusal::failed("this OS has no such tool")),
         }
     }
     const WALK_LIMITS: WalkLimits = observe::WALK_LIMITS;
     type VerifiedWindow = observe::Window;
-    fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, WindowFault> {
+    fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, Refusal> {
         observe::verify(target)
     }
     fn walk_tree(&self, window: &observe::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot> {
@@ -229,14 +223,14 @@ impl OsBackend for Native {
     fn capture_window(&self, window: &observe::Window, request: ShotRequest) -> ShotRead {
         observe::capture(window, request)
     }
-    fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, WindowFault> {
+    fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         observe::facts(window)
     }
     const FRAME_ROUTE: ActionTransport = ActionTransport::MacosAxWindowFrame;
-    fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+    fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
         frame::set(window, to)
     }
-    fn is_chromium(&self, window: &observe::Window) -> bool {
+    fn has_web_renderer(&self, window: &observe::Window) -> bool {
         observe::window_is_chromium(window)
     }
     fn host_window(&self, window: &observe::Window) -> Option<WindowId> {
@@ -279,9 +273,13 @@ impl OsBackend for Native {
     fn app_names(&self, pid: u32) -> AppNames {
         windows::app_names(pid)
     }
-    type ForegroundGuard = Activation;
-    async fn acquire_foreground(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
-        front::acquire(target).await
+    async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
+        front::bring_forward(target).await
+    }
+    type Front = foreground::Front;
+    type ForegroundGuard = foreground::Guard;
+    fn acquire_foreground(&self, front: Self::Front) -> Result<Self::ForegroundGuard, Refusal> {
+        foreground::acquire(front)
     }
     fn applications(&self) -> AppList {
         crate::apps::list_all_apps()
@@ -298,7 +296,7 @@ impl OsBackend for Native {
                         kind: app.kind,
                         last_used: app.last_used,
                     },
-                    Vec::new(),
+                    None,
                 )
             })
             .collect()
@@ -306,11 +304,8 @@ impl OsBackend for Native {
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
         launch::launch(launch).await
     }
-    fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
+    fn terminate(&self, pid: u32) -> Result<Terminated, Refusal> {
         process::terminate(pid)
-    }
-    async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal> {
-        menu::choose(menu).await
     }
     fn default_window(&self, pid: u32) -> Option<u64> {
         window_target::default_window_for_pid(i32::try_from(pid).ok()?).map(u64::from)

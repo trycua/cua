@@ -6,208 +6,343 @@
 //! is drawn.
 
 use super::backend::{Native, ToolState};
-use crate::uia::snapshot::RetainedElement;
-use cua_driver_core::os_backend::{
-    BadArgument, Disabled, InputFault, NoBackground, Refusal, Silent, Unreachable,
+use super::blocking;
+use crate::{
+    focus::{foreground_refused, Front, Fronted, Purpose},
+    input::{
+        self,
+        keyboard::{post_target_answers, POST_TARGET_ANSWER_MS},
+        mouse, NoActivateGuard,
+    },
+    uia::{snapshot::RetainedElement, windows_enum},
+};
+use cua_driver_core::{
+    call::Call,
+    desktop_state::{desktop, spawn_blocking},
+    element_token::ResolvedElement,
+    os_backend::{Effect, Input, Refusal, RefusalCode},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{
+            GetAncestor, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsChild, GA_PARENT,
+            GA_ROOT,
+        },
+    },
+};
 
-/// Pin the agent-cursor overlay above `hwnd` in the z-order, normalising to
-/// the **root** ancestor so the pin lands on the window that actually appears
-/// in the global z-stack.
-///
-/// For UWP / packaged apps the inner `Windows.UI.Core.CoreWindow` is hosted
-/// inside `ApplicationFrameHost.exe` — UIA targets the inner window but only
-/// the host appears in the z-order. `GA_ROOT` normalises both inputs to the
-/// host so the overlay sits at z+1 of whatever is actually painted on screen.
-///
-/// No-op when the overlay is disabled or `key` is empty (a direct platform
-/// call without lifecycle metadata).
-pub(crate) fn pin_overlay_above(key: &str, hwnd: u64) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
-    let root = unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOT) };
-    let wid = if !root.0.is_null() {
-        root.0 as u64
-    } else {
-        hwnd
-    };
-    OVERLAY.send(key, OverlayCommand::PinAbove(wid));
-}
+/// Why input that nothing confirmed offers the foreground.
+pub(super) const UNCONFIRMED: &str = "retry with delivery_mode:\"foreground\" once a fresh read \
+                                      shows that the input did not land";
 
-/// Place and reveal a named session's cursor before keyboard or text input.
-///
-/// `explicit` is the targeted element's screen centre when the action has
-/// one. Without it the cursor reuses its remembered position, then falls back
-/// to the target window's centre, so the first keyboard action of a session
-/// is visible, and last to the hardware pointer. Anonymous calls keep their
-/// existing behavior. Geometry and overlay failures are observational and
-/// never affect the input result.
-pub(crate) async fn position_keyboard_cursor(
-    state: &ToolState,
-    call: &cua_driver_core::call::Call,
-    hwnd: u64,
-    explicit: Option<(f64, f64)>,
-) {
-    let Some(cursor_key) = call.named_cursor() else {
-        return;
-    };
-    let remembered = state.cursor_registry.position(cursor_key);
-    let (window_center, pointer) =
-        if cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None).is_none() {
-            let center = (hwnd != 0).then(|| keyboard_window_center(hwnd)).flatten();
-            (center, center.is_none().then(pointer_position).flatten())
-        } else {
-            (None, None)
-        };
-    let Some((x, y)) =
-        cursor_overlay::keyboard_cursor_target(explicit, remembered, window_center, pointer)
-    else {
-        return;
-    };
-    if hwnd != 0 {
-        pin_overlay_above(cursor_key, hwnd);
+/// The window a call names, or else the front one of its process.
+pub(super) async fn window_of(pid: u32, named: Option<u64>) -> Result<u64, Refusal> {
+    if let Some(window) = named {
+        return Ok(window);
     }
-    state.cursor_registry.aim(cursor_key, x, y);
-}
-
-fn pointer_position() -> Option<(f64, f64)> {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut point = POINT::default();
-    unsafe { GetCursorPos(&mut point) }.ok()?;
-    Some((f64::from(point.x), f64::from(point.y)))
-}
-
-fn keyboard_window_center(hwnd: u64) -> Option<(f64, f64)> {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.ok()?;
-    (rect.right > rect.left && rect.bottom > rect.top).then(|| {
-        (
-            f64::from(rect.left + rect.right) / 2.0,
-            f64::from(rect.top + rect.bottom) / 2.0,
-        )
+    let windows = spawn_blocking(move || crate::win32::list_windows(Some(pid))).await;
+    let front = windows
+        .unwrap_or_default()
+        .first()
+        .map(|window| window.hwnd);
+    front.ok_or_else(|| {
+        let detail = format!("pid {pid} has no window");
+        Refusal::new(RefusalCode::WindowNotFound, detail).target(pid, None)
     })
 }
 
-/// Resolve the screen point a coordinate action should actuate at, scrolling
-/// the target element into view first when its cached center lands off-screen.
-///
-/// The element cache captures each element's center at walk time. On a short
-/// display a tall window reflows so some controls sit below the visible area;
-/// their cached center then falls outside the window rect and a raw tap would
-/// land on the taskbar / another window instead of the control. Before failing,
-/// we ask the control to scroll itself visible via UIA
-/// `ScrollItemPattern::ScrollIntoView` (the control drives its own
-/// ScrollViewer), then re-read its *live* bounding-rect center.
-///
-/// Returns:
-/// - `Ok((cx,cy))` unchanged when already in bounds — fast path, no COM call;
-/// - `Ok((nx,ny))` with the post-scroll center when scrolling brought it in;
-/// - `Err(refusal)` when minimized or still off-screen — a
-///   clear error beats a misfire onto the taskbar.
-///
-/// Background-safe: ScrollIntoView is delivered over the accessibility channel
-/// (wrapped in the UWP fg-steal bypass) and does not raise or activate the
-/// window. MSAA-walked elements are skipped (no ScrollItemPattern) and keep the
-/// existing failure.
-pub(crate) fn resolve_onscreen_point_with_scroll(
-    admitted: Option<&RetainedElement>,
-    hwnd: u64,
-    idx: usize,
-    (cx, cy): (i32, i32),
-    tool: &'static str,
-    verb: &'static str,
-) -> Result<(i32, i32), Refusal> {
-    let out_of_view = || {
-        unreachable(
-            tool,
-            Unreachable::OutOfView {
-                index: idx,
-                at: (cx, cy),
-                verb,
-            },
-        )
-    };
-    // Issue #2015: refuse the iconic sentinel BEFORE the containment check
-    // below, which structurally cannot catch it. A minimized window's
-    // `GetWindowRect` is the off-screen iconic position
-    // `(-32000, -32000)-(-31840, -31972)`, and UIA mirrors that same sentinel
-    // into every element's `BoundingRectangle`. Both sides of
-    // `point_in_window_bounds` are then poisoned identically, so a sentinel
-    // center tests as *inside* its sentinel window rect, the guard passes, and
-    // the click is posted to coordinates no monitor covers — the tool reports
-    // success and nothing happens. `capture.rs` already refuses iconic windows
-    // outright; the input path must refuse them too rather than silently no-op.
-    refuse_minimized(hwnd, idx, tool, verb)?;
-    let cached_center_in_window = crate::input::point_in_window_bounds(hwnd, cx, cy);
-    if cached_center_in_window && !crate::input::point_on_virtual_desktop(cx, cy) {
-        return Err(out_of_view());
+/// The window a call names, and the element in it if it names one.
+#[derive(Clone)]
+pub(super) struct Target {
+    pub pid: u32,
+    pub hwnd: u64,
+    /// The element, by its index in the snapshot.
+    pub element: Option<(usize, RetainedElement)>,
+}
+
+impl Target {
+    pub(super) async fn of<T>(input: &Input<Native, T>) -> Result<Self, Refusal> {
+        let pid = input.pid;
+        let hwnd = window_of(pid, input.window_id).await?;
+        let element = match &input.element {
+            ResolvedElement::Element {
+                element,
+                element_index,
+                ..
+            } => Some((*element_index, element.clone())),
+            ResolvedElement::None => None,
+        };
+        Ok(Self { pid, hwnd, element })
     }
-    // A center can still be clipped by a ScrollViewer or a docked sibling while
-    // remaining inside the outer HWND rectangle. UIA's IsOffscreen property is
-    // authoritative for that case; without it a foreground tap can land on the
-    // visible control covering the stale point (for example a bottom toolbar).
-    if let Some(retained) = admitted {
+
+    pub(super) fn element(&self) -> Option<&RetainedElement> {
+        self.element.as_ref().map(|(_, element)| element)
+    }
+
+    /// This window in front, to send input to.
+    pub(super) fn front(&self, purpose: Purpose) -> Option<Front> {
+        Some(Front {
+            window: self.hwnd,
+            purpose,
+        })
+    }
+
+    pub(super) fn refusal(
+        &self,
+        code: RefusalCode,
+        detail: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> Refusal {
+        Refusal::new(code, detail).target(self.pid, self.hwnd)
+    }
+
+    fn name(&self) -> String {
+        match self.element {
+            Some((index, _)) => format!("element [{index}]"),
+            None => "the window".to_owned(),
+        }
+    }
+
+    pub(super) fn silent(&self, what: &str) -> Refusal {
+        let detail = format!("{} did not {what} in time", self.name());
+        self.refusal(RefusalCode::AppUnresponsive, detail)
+    }
+
+    /// Re-read `IsEnabled` before any cursor or input work: the snapshot's
+    /// `enabled` can be stale. An element whose state cannot be read is left
+    /// to the action; one whose app does not answer in time is refused.
+    pub(super) async fn refuse_unready(&self, disabled_too: bool) -> Result<(), Refusal> {
+        let Some(element) = self.element().cloned() else {
+            return Ok(());
+        };
+        let pid = self.pid;
+        let read = move || windows_enum::element_is_enabled_bounded(pid, &element);
+        let read = spawn_blocking(read).await.unwrap_or(Ok(None));
+        self.refuse_enabled_read(read, disabled_too)
+    }
+
+    pub(super) fn refuse_enabled_read(
+        &self,
+        read: Result<Option<bool>, ()>,
+        disabled_too: bool,
+    ) -> Result<(), Refusal> {
+        match read {
+            Err(()) => Err(self.silent("say whether it is enabled")),
+            Ok(Some(false)) if disabled_too => Err(self.disabled()),
+            Ok(_) => Ok(()),
+        }
+    }
+
+    fn disabled(&self) -> Refusal {
+        self.refusal(
+            RefusalCode::ElementDisabled,
+            "the element or its window is disabled",
+        )
+    }
+
+    /// The app can disable the owner during a cursor glide. UIA may still
+    /// report its child enabled, and a window message can still mutate it.
+    /// An admitted native control on an enabled owned dialog remains valid.
+    pub(super) fn refuse_blocked(&self) -> Result<(), Refusal> {
+        let control = self
+            .element()
+            .and_then(RetainedElement::cached_native_window_handle);
+        let in_dialog =
+            |control| crate::win32::windows::in_enabled_owned_dialog(self.pid, self.hwnd, control);
+        self.refuse_blocked_window()
+            .or_else(|refusal| match control {
+                Some(control) if in_dialog(control) => Ok(()),
+                _ => Err(refusal),
+            })
+    }
+
+    /// The same for the window alone, once an earlier call to the app may have
+    /// outlived the state its element was admitted in.
+    pub(super) fn refuse_blocked_window(&self) -> Result<(), Refusal> {
+        if unsafe { IsWindowEnabled(HWND(self.hwnd as *mut _)) }.as_bool() {
+            return Ok(());
+        }
+        Err(self.disabled())
+    }
+
+    /// A minimized window's elements all report the iconic position
+    /// `(-32000, -32000)`, which no display covers. `GetWindowRect` mirrors it,
+    /// so a containment check can't catch it (#2015).
+    pub(super) fn refuse_minimized(&self) -> Result<(), Refusal> {
+        if !input::window_is_iconic(self.hwnd) {
+            return Ok(());
+        }
+        let detail = format!("{} is in a minimized window", self.name());
+        Err(self.refusal(RefusalCode::WindowMinimized, detail))
+    }
+
+    pub(super) fn out_of_view(&self, (x, y): (i32, i32)) -> Refusal {
+        let detail = format!("{} is not visible at ({x}, {y})", self.name());
+        self.refusal(RefusalCode::ElementNotVisible, detail)
+    }
+
+    /// UIA IsOffscreen does not detect a sibling covering a native control.
+    /// Check after the cursor glide, immediately before a foreground gesture.
+    /// Semantic Invoke and windowless provider elements have no such hit test.
+    pub(super) fn refuse_covered(&self, at @ (x, y): (i32, i32)) -> Result<(), Refusal> {
+        let control = self
+            .element()
+            .and_then(RetainedElement::cached_native_window_handle);
+        if control.is_none_or(|control| mouse::hits_control(self.hwnd, control, x, y)) {
+            return Ok(());
+        }
+        Err(self.out_of_view(at))
+    }
+
+    /// The new center of the element once it scrolled itself into view, which
+    /// `ScrollItemPattern` does without raising or activating the window.
+    pub(super) fn scroll_into_view(&self) -> Result<Option<(i32, i32)>, Refusal> {
+        let Some(element) = self.element().filter(|element| element.is_uia()) else {
+            return Ok(None);
+        };
+        windows_enum::scroll_into_view_bounded(self.hwnd, element)
+            .map_err(|()| self.silent("scroll into view"))
+    }
+
+    /// The point a coordinate action on the element uses, scrolling it into
+    /// view first when its center from the snapshot is off-screen: on a short
+    /// display a raw tap there would land on the taskbar or another window.
+    pub(super) fn onscreen(&self, at: (i32, i32)) -> Result<(i32, i32), Refusal> {
+        self.refuse_minimized()?;
+        let hwnd = self.hwnd;
+        let inside = input::point_in_window_bounds(hwnd, at.0, at.1);
+        if inside && !input::point_on_virtual_desktop(at.0, at.1) {
+            return Err(self.out_of_view(at));
+        }
+        let element = self.element();
         // Geometry read while minimized is stale even when it happens to land
         // inside the restored window rect.
-        let trust_cached = cached_center_in_window && !retained.read_while_minimized;
-        if retained.is_uia() {
-            let Ok(is_offscreen) =
-                crate::uia::windows_enum::element_is_offscreen_bounded(hwnd, retained)
-            else {
-                let detail = format!("Element [{idx}] did not answer whether it is on screen");
-                return Err(silent(tool, Silent::Read { detail }));
-            };
-            if trust_cached && is_offscreen != Some(true) {
-                return Ok((cx, cy));
-            }
-            let scrolled = crate::uia::windows_enum::scroll_into_view_bounded(hwnd, retained);
-            if let Some((nx, ny)) = scrolled_into_view(scrolled, idx, tool)? {
-                if crate::input::point_in_window_bounds(hwnd, nx, ny) {
-                    return Ok((nx, ny));
-                }
-            }
-        } else if trust_cached {
-            return Ok((cx, cy));
+        let trusted = inside && !element.is_some_and(|element| element.read_while_minimized);
+        let Some(element) = element.filter(|element| element.is_uia()) else {
+            return trusted.then_some(at).ok_or_else(|| self.out_of_view(at));
+        };
+        // A center can be clipped by a ScrollViewer or a docked sibling while
+        // it is inside the window. UIA's IsOffscreen is authoritative there.
+        let offscreen = windows_enum::element_is_offscreen_bounded(hwnd, element)
+            .map_err(|()| self.silent("say whether it is on screen"))?;
+        if trusted && offscreen != Some(true) {
+            return Ok(at);
         }
-        // `retained` drops here → COM Release.
-    } else if cached_center_in_window {
-        return Ok((cx, cy));
+        self.scroll_into_view()?
+            .filter(|&(x, y)| input::point_in_window_bounds(hwnd, x, y))
+            .ok_or_else(|| self.out_of_view(at))
     }
-    Err(out_of_view())
+
+    /// Give the element the keyboard focus, in a window that is in front.
+    /// Chromium providers sometimes reject UIA `SetFocus`, and then a real
+    /// click at `click` is the bounded fallback. Both need the focus read back
+    /// before any key may leave the Driver.
+    ///
+    /// `fg_bypass` is for background calls alone: it disables the window, which
+    /// would make a foreground one lose the front.
+    pub(super) fn focus(&self, front: &Fronted, click: Option<(i32, i32)>) -> Result<(), Refusal> {
+        let Some(element) = self.element() else {
+            return Ok(());
+        };
+        let press = mouse::Press {
+            button: "left",
+            count: 1,
+            modifiers: &[],
+        };
+        focus_with(
+            || element.element_has_keyboard_focus(),
+            || element.focus_element(),
+            |timeout| {
+                let ms = Duration::from_millis;
+                let focused = || element.element_has_keyboard_focus()?.then_some(());
+                desktop()
+                    .await_fact(Instant::now() + timeout, ms(10), ms(50), focused)
+                    .is_some()
+            },
+            click.map(|at| move || mouse::click(front, at, press)),
+            |detail| {
+                let detail = format!("{} did not take the keyboard focus{detail}", self.name());
+                foreground_refused(front.hwnd, detail)
+            },
+        )
+    }
+
+    /// Keep the window from activating while background input is sent to it.
+    /// Waits only for a pending Task View registration.
+    pub(super) async fn hold_inactive(&self) -> Result<NoActivateGuard, Refusal> {
+        NoActivateGuard::for_action(self.hwnd)
+            .await
+            .map_err(|cause| Refusal::background(cause.to_string()).target(self.pid, self.hwnd))
+    }
+
+    pub(super) async fn refuse_if_window_unanswered(&self) -> Result<(), Refusal> {
+        let hwnd = self.hwnd;
+        let answers = blocking(move || post_target_answers(hwnd));
+        if answers.await?? {
+            return Ok(());
+        }
+        let detail = format!("the window did not answer within {POST_TARGET_ANSWER_MS} ms");
+        Err(self.refusal(RefusalCode::AppUnresponsive, detail))
+    }
+
+    /// Whether `native` is this window or one of its children, in its process.
+    pub(super) fn holds(&self, native: u64) -> bool {
+        let handle = HWND(native as *mut _);
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(handle, Some(&mut pid)) };
+        let owner = HWND(self.hwnd as *mut _);
+        thread != 0
+            && pid == self.pid
+            && (native == self.hwnd || unsafe { IsChild(owner, handle) }.as_bool())
+    }
+
+    /// Whether an element whose nearest HWND is `native` is web content.
+    pub(super) fn in_embedded_webview(&self, native: Option<u64>) -> bool {
+        element_in_embedded_webview(
+            native,
+            self.hwnd,
+            input::is_chromium_target_window,
+            native_parent,
+        )
+    }
 }
 
-fn unreachable(tool: &'static str, why: Unreachable) -> Refusal {
-    InputFault::Element { tool, why }.into()
-}
-
-pub(super) fn silent(tool: &'static str, why: Silent) -> Refusal {
-    InputFault::Silent { tool, why }.into()
-}
-
-/// UIA IsOffscreen does not detect a sibling covering a native control.
-/// Check after the cursor glide, immediately before a foreground gesture.
-/// Semantic Invoke and windowless provider elements have no such hit test.
-pub(super) fn refuse_covered_control(
-    hwnd: u64,
-    index: usize,
-    admitted: Option<&RetainedElement>,
-    (x, y): (i32, i32),
+/// The focus decision behind [`Target::focus`], with the UIA read-back,
+/// `SetFocus`, focus wait, fallback click and refusal passed in. An element
+/// that already has the focus is left alone: in Chromium/CEF apps a repeated
+/// `SetFocus` on the focused control can collapse transient UI such as an
+/// expanding search box (#8722).
+fn focus_with(
+    has_focus: impl FnOnce() -> Option<bool>,
+    set_focus: impl FnOnce() -> anyhow::Result<()>,
+    wait_for_focus: impl Fn(Duration) -> bool,
+    click: Option<impl FnOnce() -> anyhow::Result<()>>,
+    refused: impl FnOnce(String) -> Refusal,
 ) -> Result<(), Refusal> {
-    let control = admitted.and_then(RetainedElement::cached_native_window_handle);
-    if control.is_none_or(|control| crate::input::mouse::hits_control(hwnd, control, x, y)) {
+    if has_focus() == Some(true) {
         return Ok(());
     }
-    let why = Unreachable::OutOfView {
-        index,
-        at: (x, y),
-        verb: "clicking",
-    };
-    Err(unreachable("click", why))
+    let set = set_focus();
+    if set.is_ok() && wait_for_focus(Duration::from_millis(180)) {
+        return Ok(());
+    }
+    let clicked = click.is_some();
+    if let Some(click) = click {
+        click()?;
+        if wait_for_focus(Duration::from_millis(500)) {
+            return Ok(());
+        }
+    }
+    let cause = set.err().map(|error| format!(" (UIA SetFocus: {error})"));
+    let refusal = refused(cause.unwrap_or_default());
+    Err(if clicked {
+        refusal.effect(Effect::Uncertain)
+    } else {
+        refusal
+    })
 }
 
 /// The control that takes a click at a screen point.
@@ -221,235 +356,142 @@ impl PixelTarget {
     /// A coordinate has no retained element. Bind it to the native recipient
     /// before gliding, so a new child window that appears during motion cannot
     /// silently receive the click. This does not identify windowless controls.
-    pub(super) fn bind(pid: u32, hwnd: u64, at: (i32, i32)) -> Result<Self, Refusal> {
-        let receiver = crate::input::mouse::child_at(hwnd, at.0, at.1);
-        if !crate::input::mouse::ClickAnchor::matches(pid, hwnd, at, receiver) {
-            refuse_blocked_window(pid, hwnd, None, "click")?;
-            return Err(unreachable("click", Unreachable::PointChanged { at }));
+    pub(super) fn bind(target: &Target, at: (i32, i32)) -> Result<Self, Refusal> {
+        let receiver = mouse::child_at(target.hwnd, at.0, at.1);
+        if !mouse::ClickAnchor::matches(target.pid, target.hwnd, at, receiver) {
+            target.refuse_blocked_window()?;
+            return Err(replaced(target, at));
         }
         Ok(Self { at, receiver })
     }
 
     /// The same control is still there, and its window takes input.
-    pub(super) fn recheck(self, pid: u32, hwnd: u64) -> Result<(), Refusal> {
-        refuse_blocked_window(pid, hwnd, None, "click")?;
+    pub(super) fn recheck(self, target: &Target) -> Result<(), Refusal> {
+        target.refuse_blocked_window()?;
         let Self { at, receiver } = self;
-        if crate::input::mouse::child_at(hwnd, at.0, at.1) != receiver {
-            return Err(unreachable("click", Unreachable::PointChanged { at }));
+        if mouse::child_at(target.hwnd, at.0, at.1) != receiver {
+            return Err(replaced(target, at));
         }
         Ok(())
     }
 }
 
-/// The new center of an element that was asked to scroll itself into view.
-pub(super) fn scrolled_into_view(
-    scrolled: Result<Option<(i32, i32)>, ()>,
-    index: usize,
-    tool: &'static str,
-) -> Result<Option<(i32, i32)>, Refusal> {
-    scrolled.map_err(|()| silent(tool, Silent::ScrollIntoView { index }))
+fn replaced(target: &Target, (x, y): (i32, i32)) -> Refusal {
+    let detail = format!("another control took the place of the one at ({x}, {y})");
+    target.refusal(RefusalCode::ElementNotVisible, detail)
 }
 
-pub(super) async fn refuse_if_window_unanswered(
-    hwnd: u64,
-    tool: &'static str,
-) -> Result<(), Refusal> {
-    use crate::input::keyboard::{post_target_answers, POST_TARGET_ANSWER_MS};
-    let answers = tokio::task::spawn_blocking(move || post_target_answers(hwnd))
-        .await
-        .map_err(Refusal::task)??;
-    if answers {
-        return Ok(());
-    }
-    let within = Duration::from_millis(POST_TARGET_ANSWER_MS.into());
-    let why = Silent::Window {
-        window: hwnd,
-        within,
-    };
-    Err(silent(tool, why))
-}
-
-/// Re-read `IsEnabled` on an admitted token target and refuse a disabled one
-/// before any cursor or input work, as macOS does (`element_disabled`). The
-/// snapshot's `enabled` can be stale. An element whose state cannot be read
-/// is left to the tool; one whose app does not answer in time is refused.
-pub(super) async fn refuse_if_disabled(
-    pid: u32,
-    window: Option<u64>,
-    admitted: Option<&RetainedElement>,
-    tool: &'static str,
-) -> Result<(), Refusal> {
-    let read = read_is_enabled(pid, admitted).await;
-    refuse_enabled_read(read, true, (pid, window), tool)
-}
-
-pub(super) async fn refuse_if_unanswered(
-    pid: u32,
-    window: Option<u64>,
-    admitted: Option<&RetainedElement>,
-    tool: &'static str,
-) -> Result<(), Refusal> {
-    let read = read_is_enabled(pid, admitted).await;
-    refuse_enabled_read(read, false, (pid, window), tool)
-}
-
-async fn read_is_enabled(pid: u32, admitted: Option<&RetainedElement>) -> Result<Option<bool>, ()> {
-    let Some(element) = admitted.cloned() else {
-        return Ok(None);
-    };
-    tokio::task::spawn_blocking(move || {
-        crate::uia::windows_enum::element_is_enabled_bounded(pid, &element)
-    })
-    .await
-    .unwrap_or(Ok(None))
-}
-
-pub(super) fn refuse_enabled_read(
-    read: Result<Option<bool>, ()>,
-    refuse_disabled: bool,
-    target: (u32, Option<u64>),
-    tool: &'static str,
-) -> Result<(), Refusal> {
-    match read {
-        Err(()) => Err(silent(tool, Silent::Enabled)),
-        Ok(Some(false)) if refuse_disabled => Err(disabled(target, tool)),
-        Ok(_) => Ok(()),
-    }
-}
-
-/// Wait only for a pending Task View registration, before dispatching any
-/// input. The caller still owns the guard across the whole background action.
-pub(super) async fn background_guard(
-    window: Option<u64>,
-    protect: bool,
-) -> Result<Option<crate::input::NoActivateGuard>, Refusal> {
-    let Some(window) = window.filter(|_| protect) else {
-        return Ok(None);
-    };
-    crate::input::NoActivateGuard::for_action(window)
-        .await
-        .map(Some)
-        .map_err(|cause| {
-            NoBackground::ActivationGuard {
-                cause: cause.to_string(),
-            }
-            .into()
-        })
-}
-
-/// The app can disable the owner during a cursor glide. UIA may still
-/// report its child enabled, and a window message can still mutate it.
-/// An admitted native control on an enabled owned dialog remains valid.
-pub(super) fn refuse_blocked_window(
-    pid: u32,
-    hwnd: u64,
-    admitted: Option<&RetainedElement>,
-    tool: &'static str,
-) -> Result<(), Refusal> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-    if unsafe { IsWindowEnabled(HWND(hwnd as *mut _)) }.as_bool() {
-        return Ok(());
-    }
-    let control = admitted.and_then(|e| e.cached_native_window_handle());
-    if control.is_some_and(|h| crate::win32::windows::in_enabled_owned_dialog(pid, hwnd, h)) {
-        return Ok(());
-    }
-    Err(disabled((pid, Some(hwnd)), tool))
-}
-
-fn disabled((pid, window): (u32, Option<u64>), tool: &'static str) -> Refusal {
-    let why = Disabled::ElementOrWindow;
-    InputFault::Disabled {
-        tool,
-        pid,
-        window,
-        why,
-    }
-    .into()
-}
-
-/// A minimized window's elements all report the iconic position, which no
-/// display covers.
-pub(super) fn refuse_minimized(
-    hwnd: u64,
-    index: usize,
-    tool: &'static str,
-    verb: &'static str,
-) -> Result<(), Refusal> {
-    if crate::input::window_is_iconic(hwnd) {
-        return Err(unreachable(
-            tool,
-            Unreachable::WindowMinimized { index, verb },
-        ));
-    }
-    Ok(())
-}
-
-/// Convert (px, py) — "window-local screenshot pixels, top-left origin
-/// of the PNG returned by `get_window_state`" — to screen coordinates.
+/// Convert a pixel of the captured window bitmap to screen coordinates.
 ///
 /// The capture path (`crate::capture::screenshot_window`) takes the
 /// PrintWindow buffer (sized to `GetWindowRect`) and crops it to
 /// `DWMWA_EXTENDED_FRAME_BOUNDS` with a 1-pixel inset on each side
 /// (`DWM_CROP_INSET_PX`). So the bitmap's top-left in screen coords is
-/// `(dwm_frame.left + 1, dwm_frame.top + 1)` — and CALLER coordinates
-/// `(px, py)` are offsets relative to that origin.
-///
-/// Pre-PR-#1697 the click / right_click / double_click / drag impls
-/// called `ClientToScreen(px, py)`, which interprets the offsets as
-/// CLIENT-area relative — so the screen click landed ~30 px BELOW the
-/// bitmap location the agent intended (the title-bar height got added).
-/// This helper aligns the screen mapping with what the screenshot
-/// actually shows.
-///
-/// Fallbacks: if the DWM call fails (very old Windows / shell-extension
-/// hook) we degrade to `GetWindowRect.top-left + (px, py)` — matches
-/// the capture fallback which also keeps the full PrintWindow bitmap
-/// without crop.
-pub(crate) fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
+/// `(dwm_frame.left + 1, dwm_frame.top + 1)`, not the client area's: with
+/// `ClientToScreen` a click landed about a title bar too low (#1697).
+pub(super) fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
     let (left, top) = crate::capture::window_capture_origin(hwnd).unwrap_or((0, 0));
     (left + px, top + py)
 }
 
 impl Native {
     /// Button presses and overlay-only hovers share the capture bitmap frame.
-    pub(super) fn window_point(
+    pub(super) fn window_point<T>(
         &self,
-        call: &cua_driver_core::call::Call,
-        pid: u32,
+        input: &Input<Self, T>,
         hwnd: u64,
-        point: (f64, f64),
     ) -> Result<(i32, i32), Refusal> {
-        let (x, y) = self.bitmap_point(call, pid, hwnd, point)?;
+        let (x, y) = self.bitmap_point(input, hwnd)?;
         Ok(bitmap_to_screen(hwnd, x, y))
     }
 
-    /// A pixel of the caller's screenshot in the native window bitmap.
-    pub(super) fn bitmap_point(
+    /// The pixel of the caller's screenshot in the native window bitmap.
+    pub(super) fn bitmap_point<T>(
         &self,
-        call: &cua_driver_core::call::Call,
-        pid: u32,
+        input: &Input<Self, T>,
         hwnd: u64,
-        (x, y): (f64, f64),
     ) -> Result<(i32, i32), Refusal> {
-        let ratio = self.screenshot_scale(call, pid, Some(hwnd))?;
+        let (x, y) = input.point.unwrap_or_default();
+        let ratio = self.screenshot_scale(input, Some(hwnd))?;
         Ok(((x * ratio) as i32, (y * ratio) as i32))
     }
 
-    pub(super) fn screenshot_scale(
+    pub(super) fn screenshot_scale<T>(
         &self,
-        call: &cua_driver_core::call::Call,
-        pid: u32,
+        input: &Input<Self, T>,
         window: Option<u64>,
     ) -> Result<f64, Refusal> {
         let snapshots = &self.state.snapshots;
-        Ok(snapshots.screenshot_scale(pid as i32, window, call)?)
+        Ok(snapshots.screenshot_scale(input.pid as i32, window, &input.call)?)
+    }
+
+    /// Pin the agent-cursor overlay above `hwnd` in the z-order.
+    ///
+    /// For UWP / packaged apps the inner `Windows.UI.Core.CoreWindow` is hosted
+    /// inside `ApplicationFrameHost.exe` — UIA targets the inner window but only
+    /// the host appears in the z-order. `GA_ROOT` normalises both to the host,
+    /// so the overlay sits at z+1 of whatever is actually painted on screen.
+    /// The 80 ms z-order tick keeps it there for the rest of the action.
+    pub(super) fn pin(&self, call: &Call, hwnd: u64) {
+        let root = unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOT) }.0 as u64;
+        let above = if root == 0 { hwnd } else { root };
+        OVERLAY.send(&cursor_key(call), OverlayCommand::PinAbove(above));
+    }
+
+    pub(super) fn glide(&self, call: &Call, (x, y): (i32, i32)) {
+        let cursors = &self.state.cursor_registry;
+        cursors.aim(&cursor_key(call), x.into(), y.into());
+    }
+
+    pub(super) fn pulse(&self, call: &Call, (x, y): (i32, i32)) {
+        let cursors = &self.state.cursor_registry;
+        cursors.click(&cursor_key(call), x.into(), y.into());
+    }
+
+    /// Place and reveal a named session's cursor before keyboard or text input.
+    ///
+    /// `explicit` is the targeted element's screen centre when the action has
+    /// one. Without it the cursor reuses its remembered position, then falls back
+    /// to the target window's centre, so the first keyboard action of a session
+    /// is visible, and last to the hardware pointer. Geometry and overlay
+    /// failures never affect the input result.
+    pub(super) fn show_keys(&self, call: &Call, hwnd: u64, explicit: Option<(i32, i32)>) {
+        let Some(key) = call.named_cursor() else {
+            return;
+        };
+        let explicit = explicit.map(|(x, y)| (x.into(), y.into()));
+        let remembered = self.state.cursor_registry.position(key);
+        let known = cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None);
+        let Some((x, y)) = known
+            .or_else(|| window_center(hwnd))
+            .or_else(pointer_position)
+        else {
+            return;
+        };
+        self.pin(call, hwnd);
+        self.state.cursor_registry.aim(key, x, y);
     }
 }
 
-/// The cursor this call moves. A call without a lifecycle session has none.
-pub(crate) fn resolve_cursor_key(call: &cua_driver_core::call::Call) -> String {
+fn pointer_position() -> Option<(f64, f64)> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.ok()?;
+    Some((f64::from(point.x), f64::from(point.y)))
+}
+
+fn window_center(hwnd: u64) -> Option<(f64, f64)> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.ok()?;
+    (rect.right > rect.left && rect.bottom > rect.top).then(|| {
+        (
+            f64::from(rect.left + rect.right) / 2.0,
+            f64::from(rect.top + rect.bottom) / 2.0,
+        )
+    })
+}
+
+/// The cursor this call moves.
+pub(crate) fn cursor_key(call: &Call) -> String {
     call.cursor_key(cua_driver_contract::Platform::Windows)
 }
 
@@ -462,27 +504,13 @@ pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::Sessi
     }
 }
 
-/// Whether `target` is the admitted window `owner` or one of its children,
-/// owned by `pid`.
-pub(super) fn native_target_in_window(target: u64, owner: u64, pid: u32) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsChild};
-
-    let native = HWND(target as *mut _);
-    let mut target_pid = 0;
-    let thread = unsafe { GetWindowThreadProcessId(native, Some(&mut target_pid)) };
-    thread != 0
-        && target_pid == pid
-        && (target == owner || unsafe { IsChild(HWND(owner as *mut _), native).as_bool() })
-}
-
 /// Whether a background element key belongs to an embedded WebView rather
 /// than a native control beside it. `native` is the element's nearest HWND:
 /// its own, or a windowless element's nearest windowed ancestor. Only an HWND
 /// inside a Chromium window proves WebView content; anything else, including
 /// no HWND at all, keeps the exact-HWND route, which refuses what it cannot
 /// address instead of focus-clicking a native control.
-pub(super) fn element_in_embedded_webview(
+fn element_in_embedded_webview(
     native: Option<u64>,
     owner: u64,
     is_chromium: impl Fn(u64) -> bool,
@@ -507,424 +535,226 @@ pub(super) fn element_in_embedded_webview(
 }
 
 pub(super) fn native_parent(hwnd: u64) -> u64 {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_PARENT};
     unsafe { GetAncestor(HWND(hwnd as *mut _), GA_PARENT) }.0 as usize as u64
 }
 
-/// The window a call names, or the front one of its process.
-pub(crate) async fn input_window(pid: u32, hwnd_opt: Option<u64>) -> Result<u64, Refusal> {
-    if let Some(hwnd) = hwnd_opt {
-        return Ok(hwnd);
-    }
-    cua_driver_core::desktop_state::spawn_blocking(move || crate::win32::list_windows(Some(pid)))
-        .await
-        .unwrap_or_default()
-        .first()
-        .map(|w| w.hwnd)
-        .ok_or_else(|| BadArgument::NoWindow { pid }.into())
-}
-
-fn wait_for_cached_element_keyboard_focus(
-    admitted: Option<&RetainedElement>,
-    timeout: std::time::Duration,
-) -> bool {
-    let ms = std::time::Duration::from_millis;
-    let deadline = std::time::Instant::now() + timeout;
-    let focused = || {
-        let element = admitted?;
-        element.element_has_keyboard_focus()?.then_some(())
-    };
-    cua_driver_core::desktop_state::desktop()
-        .await_fact(deadline, ms(10), ms(50), focused)
-        .is_some()
-}
-
-/// Establish exact UIA child focus after the owning top-level HWND is already
-/// confirmed foreground. Chromium providers sometimes reject UIA `SetFocus`;
-/// in that case a real click at the accessibility-derived center is the
-/// bounded fallback. Both routes require `CurrentHasKeyboardFocus` read-back
-/// before any keyboard input is allowed to leave the driver.
-///
-/// An element that already reports keyboard focus is left alone: in
-/// Chromium/CEF apps a repeated `SetFocus` on the focused control is not a
-/// no-op and can collapse transient UI such as an expanding search box
-/// (#8722). `false` or an unreadable focus state keeps the `SetFocus` path.
-pub(crate) fn focus_cached_element_for_foreground(
-    admitted: Option<&RetainedElement>,
-    hwnd: u64,
-    element_index: usize,
-    click_point: Option<(i32, i32)>,
-) -> anyhow::Result<()> {
-    // `fg_bypass` is a background-only shield: for Chromium it disables the
-    // top-level HWND while UIA runs so the provider cannot self-activate. A
-    // disabled foreground window immediately loses foreground on Windows,
-    // which would make the enclosing verify-before-SendInput transaction
-    // fail closed. The foreground route has already activated the exact HWND,
-    // so focus the cached element directly and verify it below.
-    focus_element_for_foreground_with(
-        || admitted.and_then(RetainedElement::element_has_keyboard_focus),
-        || {
-            admitted
-                .ok_or_else(|| anyhow::anyhow!("missing admitted element"))
-                .and_then(|element| element.focus_element())
-        },
-        |timeout| wait_for_cached_element_keyboard_focus(admitted, timeout),
-        click_point.map(|(x, y)| {
-            move || crate::input::send_click_synthesized_active_mods(hwnd, x, y, 1, "left", &[])
-        }),
-        hwnd,
-        element_index,
-    )
-}
-
-/// The focus decision behind [`focus_cached_element_for_foreground`], with
-/// the UIA read-back, `SetFocus`, focus wait, and fallback click passed in.
-fn focus_element_for_foreground_with<Click>(
-    has_keyboard_focus: impl FnOnce() -> Option<bool>,
-    set_focus: impl FnOnce() -> anyhow::Result<()>,
-    wait_for_focus: impl Fn(std::time::Duration) -> bool,
-    click: Option<Click>,
-    hwnd: u64,
-    element_index: usize,
-) -> anyhow::Result<()>
-where
-    Click: FnOnce() -> anyhow::Result<()>,
-{
-    if has_keyboard_focus() == Some(true) {
-        return Ok(());
-    }
-
-    let set_focus = set_focus();
-    // the idle clock pauses while this worker is busy. The 2 s borrow cap
-    // still bounds this wait and the fallback click.
-    if set_focus.is_ok() && wait_for_focus(std::time::Duration::from_millis(180)) {
-        return Ok(());
-    }
-
-    if let Some(click) = click {
-        click()?;
-        if wait_for_focus(std::time::Duration::from_millis(500)) {
-            return Ok(());
+#[cfg(test)]
+impl Target {
+    fn own(hwnd: u64) -> Self {
+        Self {
+            pid: std::process::id(),
+            hwnd,
+            element: None,
         }
     }
-
-    let detail = set_focus
-        .err()
-        .map(|error| format!("; UIA SetFocus failed: {error}"))
-        .unwrap_or_default();
-    crate::foreground_error::refuse_foreground!(
-        "Windows did not confirm keyboard focus on exact UIA element \
-         [{element_index}] in HWND 0x{hwnd:x}{detail}; no keyboard input was sent"
-    )
 }
 
 #[cfg(test)]
-mod is_enabled_refusal_tests {
-    use super::{refuse_enabled_read, scrolled_into_view, Refusal};
-    use cua_driver_core::observations::SnapshotPayload;
-
-    fn code<T>(result: Result<T, Refusal>) -> Option<String> {
-        result.err().and_then(|refusal| refusal.code())
-    }
+mod tests {
+    use super::*;
+    use cua_driver_core::{
+        observations::SnapshotPayload, os_backend::Operation, protocol::ToolResult, tool::Tool,
+    };
+    use serde_json::{json, Value};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use windows::core::w;
+    use windows::Win32::{
+        Foundation::ERROR_INVALID_WINDOW_HANDLE,
+        UI::{
+            Input::KeyboardAndMouse::EnableWindow,
+            WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, DispatchMessageW, MoveWindow, PeekMessageW, MSG,
+                PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN,
+                WS_CHILD, WS_POPUP, WS_VISIBLE,
+            },
+        },
+    };
 
     #[test]
-    fn the_element_tools_refuse_an_unanswered_read_and_only_some_refuse_a_disabled_one() {
-        let refused = |read, refuse_disabled| {
-            code(refuse_enabled_read(
-                read,
-                refuse_disabled,
-                (1, None),
-                "click",
-            ))
+    fn an_unanswered_read_is_refused_and_a_disabled_one_only_where_it_matters() {
+        let read = |read, disabled_too| {
+            let refused = Target::own(1).refuse_enabled_read(read, disabled_too).err();
+            refused.map(|refusal| refusal.code().to_owned())
         };
-        for refuse_disabled in [true, false] {
-            assert_eq!(
-                refused(Err(()), refuse_disabled).as_deref(),
-                Some("app_unresponsive")
-            );
-            assert_eq!(refused(Ok(None), refuse_disabled), None);
-            assert_eq!(refused(Ok(Some(true)), refuse_disabled), None);
+        for disabled_too in [true, false] {
+            assert_eq!(read(Err(()), disabled_too).unwrap(), "app_unresponsive");
+            assert_eq!(read(Ok(None), disabled_too), None);
+            assert_eq!(read(Ok(Some(true)), disabled_too), None);
         }
-        assert_eq!(
-            refused(Ok(Some(false)), true).as_deref(),
-            Some("element_disabled")
-        );
-        assert_eq!(refused(Ok(Some(false)), false), None);
-    }
-
-    #[test]
-    fn only_an_unanswered_scroll_into_view_refuses_with_app_unresponsive() {
-        let refused = |scrolled| code(scrolled_into_view(scrolled, 3, "click"));
-        assert_eq!(refused(Err(())).as_deref(), Some("app_unresponsive"));
-        assert_eq!(refused(Ok(None)), None);
-        assert_eq!(refused(Ok(Some((1, 2)))), None);
+        assert_eq!(read(Ok(Some(false)), true).unwrap(), "element_disabled");
+        assert_eq!(read(Ok(Some(false)), false), None);
     }
 
     #[tokio::test]
     #[ignore = "needs a live UIA root (interactive desktop); drives the per-process gate"]
     async fn a_busy_is_enabled_read_refuses_before_any_input() {
-        let pid = u32::MAX - 4;
         let element = super::super::backend::live_uia_root_snapshot().retain(0);
-        assert!(element.is_some());
-
-        let release = crate::uia::windows_enum::hold_process_gate(pid);
-        let refusal = super::refuse_if_disabled(pid, None, element.as_ref(), "click").await;
+        let target = Target {
+            pid: u32::MAX - 4,
+            hwnd: 1,
+            element: Some((0, element.unwrap())),
+        };
+        let release = windows_enum::hold_process_gate(target.pid);
+        let refused = target.refuse_unready(true).await.unwrap_err();
         release.send(()).unwrap();
-        assert_eq!(
-            code(refusal).as_deref(),
-            Some("app_unresponsive"),
-            "a busy IsEnabled read refuses the action"
-        );
-    }
-}
-
-#[cfg(test)]
-mod embedded_webview_tests {
-    use super::element_in_embedded_webview;
-
-    const OWNER: u64 = 0x100;
-    const EDIT: u64 = 0x200;
-    const WEBVIEW_HOST: u64 = 0x300;
-    const RENDERER: u64 = 0x400;
-
-    fn is_chromium(hwnd: u64) -> bool {
-        hwnd == WEBVIEW_HOST
-    }
-
-    fn parent(hwnd: u64) -> u64 {
-        match hwnd {
-            EDIT | WEBVIEW_HOST => OWNER,
-            RENDERER => WEBVIEW_HOST,
-            _ => 0,
-        }
+        assert!(refused.is(RefusalCode::AppUnresponsive), "{refused}");
     }
 
     #[test]
-    fn native_control_beside_a_webview_keeps_its_exact_hwnd() {
-        assert!(!element_in_embedded_webview(
-            Some(EDIT),
-            OWNER,
-            is_chromium,
-            parent
-        ));
+    fn only_an_element_in_a_chromium_window_is_webview_content() {
+        const OWNER: u64 = 0x100;
+        const EDIT: u64 = 0x200;
+        const WEBVIEW_HOST: u64 = 0x300;
+        const RENDERER: u64 = 0x400;
+        let web = |native, chromium: u64| {
+            element_in_embedded_webview(
+                native,
+                OWNER,
+                |hwnd| hwnd == chromium,
+                |hwnd| match hwnd {
+                    EDIT | WEBVIEW_HOST => OWNER,
+                    RENDERER => WEBVIEW_HOST,
+                    _ => 0,
+                },
+            )
+        };
+        assert!(!web(Some(EDIT), WEBVIEW_HOST));
         // A windowless native control's nearest HWND is the owner itself.
-        assert!(!element_in_embedded_webview(
-            Some(OWNER),
-            OWNER,
-            is_chromium,
-            parent
-        ));
+        assert!(!web(Some(OWNER), WEBVIEW_HOST));
+        assert!(!web(None, WEBVIEW_HOST));
+        assert!(web(Some(OWNER), OWNER));
+        assert!(web(Some(WEBVIEW_HOST), WEBVIEW_HOST));
+        assert!(web(Some(RENDERER), WEBVIEW_HOST));
     }
 
+    /// #8722: an element that already has the focus must not be focused again,
+    /// because Chromium/CEF treats the repeated `SetFocus` as a real focus
+    /// change and collapses transient UI.
     #[test]
-    fn element_without_a_windowed_ancestor_is_not_webview_content() {
-        assert!(!element_in_embedded_webview(
-            None,
-            OWNER,
-            is_chromium,
-            parent
-        ));
-    }
-
-    #[test]
-    fn webview_elements_take_the_focus_click_route() {
-        assert!(element_in_embedded_webview(
-            Some(OWNER),
-            OWNER,
-            |hwnd| hwnd == OWNER,
-            parent
-        ));
-        assert!(element_in_embedded_webview(
-            Some(WEBVIEW_HOST),
-            OWNER,
-            is_chromium,
-            parent
-        ));
-        assert!(element_in_embedded_webview(
-            Some(RENDERER),
-            OWNER,
-            is_chromium,
-            parent
-        ));
-    }
-}
-
-#[cfg(test)]
-mod foreground_element_focus_tests {
-    use super::focus_element_for_foreground_with;
-    use std::cell::Cell;
-
-    type Click = fn() -> anyhow::Result<()>;
-
-    /// #8722: an element that already has keyboard focus must not be
-    /// re-focused, because Chromium/CEF treats the repeated `SetFocus` as a
-    /// real focus change and collapses transient UI.
-    #[test]
-    fn already_focused_element_is_not_refocused() {
-        let set_focus_calls = Cell::new(0);
-        let result = focus_element_for_foreground_with(
-            || Some(true),
-            || {
-                set_focus_calls.set(set_focus_calls.get() + 1);
-                Ok(())
-            },
-            |_| panic!("an already focused element needs no focus wait"),
-            Some(|| -> anyhow::Result<()> {
-                panic!("an already focused element must not be clicked")
-            }),
-            0x10,
-            3,
-        );
-        assert!(result.is_ok());
-        assert_eq!(set_focus_calls.get(), 0);
-    }
-
-    #[test]
-    fn unfocused_or_unknown_element_still_gets_set_focus() {
-        for focused in [Some(false), None] {
-            let set_focus_calls = Cell::new(0);
-            let result = focus_element_for_foreground_with(
-                || focused,
+    fn only_an_element_without_the_focus_is_focused_and_clicked_as_a_last_resort() {
+        for (has, set_ok, lands, click, sets, clicks, refused) in [
+            (Some(true), true, false, true, 0, 0, None),
+            (Some(false), true, true, true, 1, 0, None),
+            (None, true, true, false, 1, 0, None),
+            (
+                Some(false),
+                false,
+                false,
+                false,
+                1,
+                0,
+                Some(Effect::Refused),
+            ),
+            (
+                Some(false),
+                false,
+                false,
+                true,
+                1,
+                1,
+                Some(Effect::Uncertain),
+            ),
+        ] {
+            let (set, clicked) = (Cell::new(0), Cell::new(0));
+            let result = focus_with(
+                || has,
                 || {
-                    set_focus_calls.set(set_focus_calls.get() + 1);
+                    set.set(set.get() + 1);
+                    anyhow::ensure!(set_ok, "provider refused");
                     Ok(())
                 },
-                |_| true,
-                None::<Click>,
-                0x10,
-                3,
+                |_| lands,
+                click.then_some(|| -> anyhow::Result<()> {
+                    clicked.set(clicked.get() + 1);
+                    Ok(())
+                }),
+                |cause| Refusal::new(RefusalCode::ForegroundUnavailable, cause),
             );
-            assert!(result.is_ok(), "{focused:?}");
-            assert_eq!(set_focus_calls.get(), 1, "{focused:?}");
+            assert_eq!((set.get(), clicked.get()), (sets, clicks), "{has:?}");
+            let refusal = result.err();
+            let fault = refusal.as_ref().and_then(Refusal::fault);
+            assert_eq!(fault.map(|fault| fault.effect), refused);
+            assert!(fault.is_none_or(|fault| fault.detail.contains("provider refused")));
         }
     }
 
-    #[test]
-    fn unconfirmed_focus_refuses_with_foreground_unavailable() {
-        let clicks = Cell::new(0);
-        let error = focus_element_for_foreground_with(
-            || Some(false),
-            || anyhow::bail!("provider refused"),
-            |_| false,
-            Some(|| -> anyhow::Result<()> {
-                clicks.set(clicks.get() + 1);
-                Ok(())
-            }),
-            0x10,
-            3,
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(clicks.get(), 1);
-        assert_eq!(
-            error,
-            "foreground_unavailable: Windows did not confirm keyboard focus on exact UIA \
-             element [3] in HWND 0x10; UIA SetFocus failed: provider refused; no keyboard \
-             input was sent"
-        );
-    }
-}
-
-#[cfg(test)]
-mod modal_glide_tests {
-    use super::{refuse_blocked_window, PixelTarget};
-    use windows::core::w;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_POPUP,
-        WS_VISIBLE,
-    };
-
-    // Keep the top-level windows hidden. No focus change or input is required.
+    // Hidden windows: no focus change or input is needed.
     fn window(parent: Option<HWND>, style: WINDOW_STYLE, size: i32) -> HWND {
+        let ex = WINDOW_EX_STYLE(0);
+        let class = w!("STATIC");
         unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!(""),
-                style,
-                0,
-                0,
-                size,
-                size,
-                parent,
-                None,
-                None,
-                None,
+                ex, class, None, style, 0, 0, size, size, parent, None, None, None,
             )
-            .unwrap()
         }
+        .unwrap()
+    }
+
+    async fn call(native: &Native, operation: Operation, args: Value) -> (ToolResult, Duration) {
+        let started = Instant::now();
+        let mut args = args;
+        args["pid"] = json!(std::process::id());
+        (native.tool(operation).invoke(args).await, started.elapsed())
     }
 
     #[tokio::test]
     async fn window_hover_uses_the_same_bitmap_origin_as_a_click() {
-        use cua_driver_core::tool::Tool;
-        use windows::Win32::UI::WindowsAndMessaging::MoveWindow;
         let window = window(None, WS_POPUP, 100);
         unsafe { MoveWindow(window, 120, 80, 100, 100, false).unwrap() };
         let hwnd = window.0 as u64;
-        let expected = super::bitmap_to_screen(hwnd, 12, 15);
-        let native = super::Native::for_test();
-        let result = native
-            .tool(cua_driver_core::os_backend::Operation::Hover)
-            .invoke(serde_json::json!({
-                "pid":std::process::id(), "window_id":hwnd, "session":"hover-test",
-                "x":12, "y":15, "_native_window_pixels":true
-            }))
-            .await;
+        let (x, y) = bitmap_to_screen(hwnd, 12, 15);
+        let native = Native::for_test();
+        let args = json!({
+            "window_id": hwnd, "session": "hover-test",
+            "x": 12, "y": 15, "_native_window_pixels": true
+        });
+        let (result, _) = call(&native, Operation::Hover, args).await;
         unsafe { DestroyWindow(window).unwrap() };
-        assert_ne!(expected, (12, 15));
+        assert_ne!((x, y), (12, 15));
         assert_ne!(result.is_error, Some(true));
-        assert_eq!(
-            native.state.cursor_registry.position("hover-test"),
-            Some((f64::from(expected.0), f64::from(expected.1)))
-        );
+        let cursor = native.state.cursor_registry.position("hover-test");
+        assert_eq!(cursor, Some((x.into(), y.into())));
     }
 
     #[test]
     fn a_new_child_at_the_click_point_refuses_only_the_covered_point() {
         let parent = window(None, WS_POPUP, 100);
-        let hwnd = parent.0 as u64;
-        let pid = std::process::id();
-        let covered = PixelTarget::bind(pid, hwnd, (5, 5)).unwrap();
-        let clear = PixelTarget::bind(pid, hwnd, (50, 50)).unwrap();
-        assert_eq!(covered.receiver, hwnd);
-        assert!(covered.recheck(pid, hwnd).is_ok());
+        let target = Target::own(parent.0 as u64);
+        let covered = PixelTarget::bind(&target, (5, 5)).unwrap();
+        let clear = PixelTarget::bind(&target, (50, 50)).unwrap();
+        assert_eq!(covered.receiver, target.hwnd);
+        assert!(covered.recheck(&target).is_ok());
         let child = window(Some(parent), WS_CHILD | WS_VISIBLE, 30);
-        let refusal = covered.recheck(pid, hwnd).unwrap_err();
-        assert_eq!(refusal.code().as_deref(), Some("element_not_visible"));
-        assert!(clear.recheck(pid, hwnd).is_ok());
+        let refusal = covered.recheck(&target).unwrap_err();
+        assert!(refusal.is(RefusalCode::ElementNotVisible), "{refusal}");
+        assert!(clear.recheck(&target).is_ok());
         unsafe { DestroyWindow(child) }.unwrap();
-        assert!(covered.recheck(pid, hwnd).is_ok());
+        assert!(covered.recheck(&target).is_ok());
         unsafe { DestroyWindow(parent) }.unwrap();
     }
 
     #[tokio::test]
     async fn a_planned_point_cannot_follow_a_replacement_before_the_glide() {
-        use crate::input::mouse::ClickAnchor;
+        use mouse::ClickAnchor;
         let parent = window(None, WS_POPUP, 100);
-        let hwnd = parent.0 as u64;
-        let pid = std::process::id();
+        let target = Target::own(parent.0 as u64);
         let bounds = cua_driver_contract::WindowBounds {
             x: -2.0,
             y: -2.0,
             width: 150.0,
             height: 150.0,
         };
-        let bind = |pid| ClickAnchor::bind(pid, hwnd, &bounds, 100, [5, 5]);
-        assert_eq!(
-            bind(pid + 1).err().unwrap().to_string(),
-            "click target window changed"
-        );
-        let anchor = bind(pid).unwrap();
-        let check = || async { PixelTarget::bind(pid, hwnd, (5, 5)) };
+        let bind = |pid| ClickAnchor::bind(pid, target.hwnd, &bounds, 100, [5, 5]);
+        let changed = bind(target.pid + 1).err().unwrap();
+        assert_eq!(changed.to_string(), "click target window changed");
+        let anchor = bind(target.pid).unwrap();
+        let check = || async { PixelTarget::bind(&target, (5, 5)) };
         assert!(ClickAnchor::scope(Some(anchor), check()).await.is_ok());
         let child = window(Some(parent), WS_CHILD | WS_VISIBLE, 30);
         let refused = ClickAnchor::scope(Some(anchor), check()).await;
-        let refusal = refused.err().unwrap();
-        assert_eq!(refusal.code().as_deref(), Some("element_not_visible"));
+        assert!(refused.err().unwrap().is(RefusalCode::ElementNotVisible));
         // A subsequent dispatch is independent of the earlier plan.
         assert!(check().await.is_ok());
         unsafe { DestroyWindow(child) }.unwrap();
@@ -933,137 +763,78 @@ mod modal_glide_tests {
 
     #[test]
     fn disabling_the_owner_during_motion_refuses_only_the_owner() {
-        unsafe {
-            let owner = window(None, WS_POPUP, 10);
-            let dialog = window(Some(owner), WS_POPUP, 10);
-            let pid = std::process::id();
-            let check = |window| refuse_blocked_window(pid, window, None, "click");
-            assert!(check(owner.0 as u64).is_ok());
-            let _ = EnableWindow(owner, false);
-            let refusal = check(owner.0 as u64).unwrap_err();
-            assert_eq!(refusal.code().as_deref(), Some("element_disabled"));
-            assert!(check(dialog.0 as u64).is_ok());
-            let _ = EnableWindow(owner, true);
-            assert!(check(owner.0 as u64).is_ok());
-            DestroyWindow(owner).unwrap();
-        }
-    }
-}
-
-#[cfg(test)]
-mod unanswered_window_tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{mpsc, Arc};
-    use std::time::{Duration, Instant};
-
-    use cua_driver_core::{protocol::ToolResult, tool::Tool};
-    use serde_json::{json, Value};
-    use windows::core::w;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
-        WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN, WS_POPUP,
-    };
-
-    use super::Native;
-
-    const HANG: Duration = Duration::from_secs(10);
-
-    async fn timed(tool: &dyn Tool, args: Value) -> (ToolResult, Duration) {
-        let started = Instant::now();
-        let result = tool.invoke(args).await;
-        (result, started.elapsed())
+        let owner = window(None, WS_POPUP, 10);
+        let dialog = window(Some(owner), WS_POPUP, 10);
+        let check = |window: HWND| Target::own(window.0 as u64).refuse_blocked_window();
+        assert!(check(owner).is_ok());
+        let _ = unsafe { EnableWindow(owner, false) };
+        let refusal = check(owner).unwrap_err();
+        assert!(refusal.is(RefusalCode::ElementDisabled), "{refusal}");
+        assert!(check(dialog).is_ok());
+        let _ = unsafe { EnableWindow(owner, true) };
+        assert!(check(owner).is_ok());
+        unsafe { DestroyWindow(owner) }.unwrap();
     }
 
-    fn wait_until(deadline: Duration, done: impl Fn() -> bool) {
-        let started = Instant::now();
-        while !done() && started.elapsed() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    /// Every route that posts keys, to a window by itself.
+    async fn post_keys(native: &Native, hwnd: u64) -> [(ToolResult, Duration); 3] {
+        let args = |name: &str, value: &str| json!({ "window_id": hwnd, name: value });
+        [
+            call(native, Operation::PressKey, args("key", "a")).await,
+            call(native, Operation::PressKey, args("key", "f5")).await,
+            call(native, Operation::TypeText, args("text", "hi")).await,
+        ]
     }
 
     #[tokio::test]
-    async fn a_hung_window_target_refuses_every_posted_key_route_and_receives_nothing() {
+    async fn a_hung_window_refuses_every_posted_key_and_receives_nothing() {
+        const HANG: Duration = Duration::from_secs(10);
+        let wait_until = |deadline: Duration, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() && started.elapsed() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
         let keys = Arc::new(AtomicUsize::new(0));
         let awake = Arc::new(AtomicBool::new(false));
         let (hwnd_tx, hwnd_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let target = std::thread::spawn({
-            let (keys, awake) = (keys.clone(), awake.clone());
-            move || unsafe {
-                let instance = GetModuleHandleW(None).expect("module handle");
-                let hwnd = CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("STATIC"),
-                    w!(""),
-                    WS_POPUP,
-                    0,
-                    0,
-                    10,
-                    10,
-                    None,
-                    None,
-                    Some(instance.into()),
-                    None,
-                )
-                .expect("create popup");
-                hwnd_tx.send(hwnd.0 as usize as u64).expect("send hwnd");
-                std::thread::sleep(HANG);
-                while matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    let mut msg = MSG::default();
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) {
-                            keys.fetch_add(1, Ordering::SeqCst);
-                        }
-                        DispatchMessageW(&msg);
+        let (read, woke) = (keys.clone(), awake.clone());
+        let target = std::thread::spawn(move || {
+            let hwnd = window(None, WS_POPUP, 10);
+            hwnd_tx.send(hwnd.0 as u64).unwrap();
+            std::thread::sleep(HANG);
+            while matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                let mut msg = MSG::default();
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) {
+                        read.fetch_add(1, Ordering::SeqCst);
                     }
-                    awake.store(true, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(5));
+                    unsafe { DispatchMessageW(&msg) };
                 }
-                let _ = DestroyWindow(hwnd);
+                woke.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
             }
+            let _ = unsafe { DestroyWindow(hwnd) };
         });
-        let hwnd = hwnd_rx.recv().expect("target hwnd");
+        let hwnd = hwnd_rx.recv().unwrap();
         let native = Native::for_test();
-        let pid = std::process::id();
 
-        let hung = [
-            timed(
-                &native.tool(cua_driver_core::os_backend::Operation::PressKey),
-                json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
-            )
-            .await,
-            timed(
-                &native.tool(cua_driver_core::os_backend::Operation::PressKey),
-                json!({ "pid": pid, "window_id": hwnd, "key": "f5" }),
-            )
-            .await,
-            timed(
-                &native.tool(cua_driver_core::os_backend::Operation::TypeText),
-                json!({ "pid": pid, "window_id": hwnd, "text": "hi" }),
-            )
-            .await,
-        ];
-        wait_until(HANG * 2, || awake.load(Ordering::SeqCst));
+        let hung = post_keys(&native, hwnd).await;
+        wait_until(HANG * 2, &|| awake.load(Ordering::SeqCst));
         let received_while_hung = keys.load(Ordering::SeqCst);
-        let (answered, _) = timed(
-            &native.tool(cua_driver_core::os_backend::Operation::PressKey),
-            json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
-        )
-        .await;
-        wait_until(Duration::from_secs(2), || keys.load(Ordering::SeqCst) > 0);
+        let key = json!({ "window_id": hwnd, "key": "a" });
+        let (answered, _) = call(&native, Operation::PressKey, key).await;
+        wait_until(Duration::from_secs(2), &|| keys.load(Ordering::SeqCst) > 0);
         let received_after_wake = keys.load(Ordering::SeqCst);
         let _ = stop_tx.send(());
-        target.join().expect("target thread");
+        target.join().unwrap();
 
         for (result, elapsed) in &hung {
             let structured = result.structured_content.as_ref().expect("refusal");
             assert_eq!(structured["code"], "app_unresponsive", "{result:?}");
             assert_eq!(structured["effect"], "refused", "{result:?}");
-            assert!(
-                elapsed < &Duration::from_secs(3),
-                "refused after {elapsed:?}"
-            );
+            assert!(elapsed < &Duration::from_secs(3), "after {elapsed:?}");
         }
         assert_eq!(received_while_hung, 0, "a refused call posted input");
         assert_ne!(answered.is_error, Some(true), "{answered:?}");
@@ -1071,58 +842,14 @@ mod unanswered_window_tests {
     }
 
     #[tokio::test]
-    async fn a_destroyed_window_target_is_not_refused_as_unresponsive() {
-        let hwnd = unsafe {
-            let instance = GetModuleHandleW(None).expect("module handle");
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                10,
-                10,
-                None,
-                None,
-                Some(instance.into()),
-                None,
-            )
-            .expect("create popup");
-            DestroyWindow(hwnd).expect("destroy popup");
-            hwnd.0 as usize as u64
-        };
-        let native = Native::for_test();
-        let pid = std::process::id();
-
-        for (result, _) in [
-            timed(
-                &native.tool(cua_driver_core::os_backend::Operation::PressKey),
-                json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
-            )
-            .await,
-            timed(
-                &native.tool(cua_driver_core::os_backend::Operation::PressKey),
-                json!({ "pid": pid, "window_id": hwnd, "key": "f5" }),
-            )
-            .await,
-            timed(
-                &native.tool(cua_driver_core::os_backend::Operation::TypeText),
-                json!({ "pid": pid, "window_id": hwnd, "text": "hi" }),
-            )
-            .await,
-        ] {
-            let expected = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
-                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
-            ));
+    async fn a_destroyed_window_is_not_refused_as_unresponsive() {
+        let window = window(None, WS_POPUP, 10);
+        unsafe { DestroyWindow(window) }.unwrap();
+        let expected = windows::core::Error::from(ERROR_INVALID_WINDOW_HANDLE);
+        for (result, _) in post_keys(&Native::for_test(), window.0 as u64).await {
             assert_eq!(result.is_error, Some(true), "{result:?}");
-            assert!(
-                matches!(
-                    result.content.as_slice(),
-                    [cua_driver_core::protocol::Content::Text { text, .. }] if text == &expected.to_string()
-                ),
-                "{result:?}"
-            );
+            let said = serde_json::to_string(&result).unwrap();
+            assert!(said.contains(&expected.message()), "{said}");
         }
     }
 }

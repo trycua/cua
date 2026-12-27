@@ -1,19 +1,169 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{
-    os_backend::{
-        AccessibilityScope, DirectCapture, EvidenceFault, MacPermissions, TccIdentity, TccSource,
-    },
-    protocol::ToolResult,
-};
-use serde_json::{json, Value};
+//! What `check_permissions` says of the grants macOS reports.
+
+use cua_driver_core::os_backend::PermissionReport;
+use serde::{Deserialize, Serialize};
 
 const PER_APP: &str = "\nℹ️  Accessibility is scoped to selected apps only \
     (Choose Apps under System & App Protection Override). Unselected apps will refuse \
     accessibility requests, and selected apps set to Ask First still require your approval.";
 
-pub(super) fn report(found: MacPermissions) -> ToolResult {
+/// Which applications the process may control through Accessibility.
+///
+/// Before macOS 27.3 trust is binary: [`Self::AllApps`] or [`Self::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessibilityScope {
+    /// Trusted to control all applications (or macOS < 27.3 where trust is global).
+    AllApps,
+    /// macOS 27.3+: `AXIsProcessTrusted()` is `true`, but the process is not
+    /// trusted for all applications (`kAXTrustedCheckTargetAllApplications` is
+    /// `false`). Only user-selected applications are allowed; unapproved apps
+    /// refuse requests with `kAXErrorAPIDisabled` or prompt under "Ask First".
+    PerApp,
+    /// Not trusted for any application.
+    None,
+}
+
+impl AccessibilityScope {
+    /// True when at least some Accessibility trust is active (`AllApps` or `PerApp`).
+    pub const fn is_granted(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Stable wire string matching serde's `snake_case` representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AllApps => "all_apps",
+            Self::PerApp => "per_app",
+            Self::None => "none",
+        }
+    }
+}
+
+/// What a live capture showed. Only a trusted setup call takes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectCapture {
+    NotChecked,
+    BlockedByScreenRecording,
+    Ready,
+    Unavailable,
+    TimedOut,
+    Failed,
+}
+
+/// A past probe that captured as this bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DirectCaptureVerification {
+    pub source: String,
+    pub verified_at: String,
+    pub bundle_id: String,
+}
+
+/// Why that evidence could not be kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvidenceFault {
+    /// The product identity or the home directory is unknown.
+    NoStore,
+    Store(String),
+}
+
+/// Whose TCC grants the process uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TccIdentity {
+    /// The app that embeds the driver, or the SDK host it runs in.
+    Host { bundle_id: String, embedded: bool },
+    /// Its own responsible process, running from a CuaDriver app bundle.
+    DriverDaemon(&'static str),
+    /// Its own responsible process, running outside any CuaDriver bundle.
+    OwnExecutable,
+    /// macOS charges another process: the app that started this one.
+    ResponsibleApp(i32),
+    /// macOS did not report the responsible process.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TccSource {
+    pub identity: TccIdentity,
+    pub pid: i32,
+    pub parent_pid: i32,
+    pub responsible_pid: Option<i32>,
+    pub responsible_executable: Option<String>,
+    pub responsible_bundle_id: Option<String>,
+    pub executable: String,
+    /// The CuaDriver bundle the executable is in.
+    pub bundle_id: Option<&'static str>,
+    pub disclaimed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacPermissions {
+    pub accessibility: AccessibilityScope,
+    pub screen_recording: bool,
+    pub input_monitoring: bool,
+    /// `None` when macOS does not say.
+    pub secure_event_input: Option<bool>,
+    pub direct_capture: DirectCapture,
+    pub verification: Result<Option<DirectCaptureVerification>, EvidenceFault>,
+    pub source: TccSource,
+}
+
+/// The object a client reads beside the message.
+#[derive(Serialize)]
+struct Facts<'a> {
+    accessibility: bool,
+    accessibility_scope: AccessibilityScope,
+    screen_recording: bool,
+    input_monitoring: bool,
+    secure_event_input_enabled: Option<bool>,
+    screen_recording_capturable: Option<bool>,
+    direct_capture_status: &'static str,
+    direct_capture_error: Option<CodedError<'a>>,
+    source: SourceFacts<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_capture_verification: Option<&'a DirectCaptureVerification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_capture_verification_error: Option<CodedError<'a>>,
+}
+
+#[derive(Serialize)]
+struct CodedError<'a> {
+    code: &'static str,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct SourceFacts<'a> {
+    attribution: &'static str,
+    pid: i32,
+    parent_pid: i32,
+    responsible_pid: Option<i32>,
+    responsible_executable: Option<&'a str>,
+    responsible_bundle_id: Option<&'a str>,
+    executable: &'a str,
+    disclaim_env: bool,
+    note: String,
+    #[serde(flatten)]
+    bundle: BundleFacts<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BundleFacts<'a> {
+    Host {
+        host_bundle_id: &'a str,
+        embedded: bool,
+        direct_runtime: bool,
+    },
+    Driver {
+        bundle_id: Option<&'static str>,
+    },
+}
+
+pub(super) fn report(found: MacPermissions) -> PermissionReport {
     let mut text = format!(
         "{}\n{} Screen Recording: {}granted.",
         match found.accessibility {
@@ -75,38 +225,36 @@ pub(super) fn report(found: MacPermissions) -> ToolResult {
         }
     });
     let (capturable, status, error) = direct_capture(found.direct_capture);
-    let mut facts = json!({
-        "accessibility": found.accessibility.is_granted(),
-        "accessibility_scope": found.accessibility.as_str(),
-        "screen_recording": found.screen_recording,
-        "input_monitoring": found.input_monitoring,
-        "secure_event_input_enabled": found.secure_event_input,
-        "screen_recording_capturable": capturable,
-        "direct_capture_status": status,
-        "direct_capture_error": error,
-        "source": source(&found.source),
+    let verification_error = found.verification.as_ref().err().map(|fault| match fault {
+        EvidenceFault::NoStore => CodedError {
+            code: "direct_capture_verification_store_unavailable",
+            message: "the installed product identity or user home directory is unavailable",
+        },
+        EvidenceFault::Store(why) => CodedError {
+            code: "direct_capture_verification_store_failed",
+            message: why,
+        },
     });
-    match &found.verification {
-        Ok(Some(verification)) => facts["direct_capture_verification"] = json!(verification),
-        Ok(None) => {}
-        Err(fault) => {
-            let (code, message) = match fault {
-                EvidenceFault::NoStore => (
-                    "direct_capture_verification_store_unavailable",
-                    "the installed product identity or user home directory is unavailable",
-                ),
-                EvidenceFault::Store(why) => {
-                    ("direct_capture_verification_store_failed", why.as_str())
-                }
-            };
-            facts["direct_capture_verification_error"] = json!({"code": code, "message": message});
-        }
-    }
-    ToolResult::text(text).with_structured(facts)
+    let facts = Facts {
+        accessibility: found.accessibility.is_granted(),
+        accessibility_scope: found.accessibility,
+        screen_recording: found.screen_recording,
+        input_monitoring: found.input_monitoring,
+        secure_event_input_enabled: found.secure_event_input,
+        screen_recording_capturable: capturable,
+        direct_capture_status: status,
+        direct_capture_error: error,
+        source: source(&found.source),
+        direct_capture_verification: found.verification.as_ref().ok().and_then(Option::as_ref),
+        direct_capture_verification_error: verification_error,
+    };
+    PermissionReport::new(text, facts)
 }
 
-fn direct_capture(found: DirectCapture) -> (Option<bool>, &'static str, Option<Value>) {
-    let error = |code: &str, message: &str| Some(json!({"code": code, "message": message}));
+fn direct_capture(
+    found: DirectCapture,
+) -> (Option<bool>, &'static str, Option<CodedError<'static>>) {
+    let error = |code, message| Some(CodedError { code, message });
     match found {
         DirectCapture::NotChecked => (None, "not_checked", None),
         DirectCapture::BlockedByScreenRecording => (None, "blocked_by_screen_recording", None),
@@ -131,34 +279,35 @@ fn direct_capture(found: DirectCapture) -> (Option<bool>, &'static str, Option<V
     }
 }
 
-fn source(found: &TccSource) -> Value {
-    let mut facts = json!({
-        "attribution": match found.identity {
+fn source(found: &TccSource) -> SourceFacts<'_> {
+    SourceFacts {
+        attribution: match found.identity {
             TccIdentity::Host { .. } => "host",
             TccIdentity::DriverDaemon(_) => "driver-daemon",
             _ => "caller",
         },
-        "pid": found.pid,
-        "parent_pid": found.parent_pid,
-        "responsible_pid": found.responsible_pid,
-        "responsible_executable": found.responsible_executable,
-        "responsible_bundle_id": found.responsible_bundle_id,
-        "executable": found.executable,
-        "disclaim_env": found.disclaimed,
-        "note": note(found),
-    });
-    if let TccIdentity::Host {
-        bundle_id,
-        embedded,
-    } = &found.identity
-    {
-        facts["host_bundle_id"] = json!(bundle_id);
-        facts["embedded"] = json!(embedded);
-        facts["direct_runtime"] = json!(!embedded);
-    } else {
-        facts["bundle_id"] = json!(found.bundle_id);
+        pid: found.pid,
+        parent_pid: found.parent_pid,
+        responsible_pid: found.responsible_pid,
+        responsible_executable: found.responsible_executable.as_deref(),
+        responsible_bundle_id: found.responsible_bundle_id.as_deref(),
+        executable: &found.executable,
+        disclaim_env: found.disclaimed,
+        note: note(found),
+        bundle: match &found.identity {
+            TccIdentity::Host {
+                bundle_id,
+                embedded,
+            } => BundleFacts::Host {
+                host_bundle_id: bundle_id,
+                embedded: *embedded,
+                direct_runtime: !embedded,
+            },
+            _ => BundleFacts::Driver {
+                bundle_id: found.bundle_id,
+            },
+        },
     }
-    facts
 }
 
 fn note(found: &TccSource) -> String {
@@ -199,6 +348,8 @@ fn note(found: &TccSource) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::protocol::ToolResult;
+    use serde_json::Value;
 
     fn found(identity: TccIdentity) -> MacPermissions {
         MacPermissions {
@@ -223,7 +374,7 @@ mod tests {
     }
 
     fn published(found: MacPermissions) -> (String, Value) {
-        let shown = serde_json::to_value(report(found)).unwrap();
+        let shown = serde_json::to_value(ToolResult::from(report(found))).unwrap();
         let text = shown["content"][0]["text"].as_str().unwrap().to_owned();
         (text, shown["structuredContent"].clone())
     }

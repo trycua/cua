@@ -37,6 +37,8 @@ pub mod display_awake;
 #[cfg(target_os = "macos")]
 pub mod document_edit;
 #[cfg(target_os = "macos")]
+mod event_cache;
+#[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod events;
 // Asks the system for nothing, so its tests run on every host.

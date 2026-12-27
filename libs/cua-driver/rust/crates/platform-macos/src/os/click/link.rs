@@ -8,11 +8,11 @@ use crate::{
     ax::bindings::{ancestry, copy_string_attr, AXUIElementRef},
     ax::snapshot::RetainedElement,
     input::mouse::Aim,
-    os::px_frame,
 };
-use cua_driver_core::os_backend::{Refusal, ShotFault};
+use cua_driver_core::os_backend::{Refusal, RefusalCode};
 
 /// The link that a pixel click was resolved from.
+#[derive(Clone)]
 pub(super) struct PixelElementOrigin {
     pub(super) element: RetainedElement,
     pub(super) role: String,
@@ -20,12 +20,8 @@ pub(super) struct PixelElementOrigin {
     pub(super) label: String,
 }
 
-/// Whether a token click targets an `AXLink` whose action list is confirmed and
-/// omits `AXPress`, so it should delegate to the coordinate-click path at the
-/// link's center. Inline SwiftUI links expose no AX actions and fail `AXPress`
-/// with `-25200` (`kAXErrorFailure`), while a real click at the link's center
-/// opens them. Links that advertise `AXPress` stay on the semantic AX path, and
-/// unreadable action reads fail closed.
+/// Whether a click on a link goes to its centre instead. Inline SwiftUI links offer no AXPress and
+/// fail one with -25200. An unread action list keeps the AX path.
 pub(super) fn should_route_link_click_to_pixel(
     action: &str,
     button: &str,
@@ -40,11 +36,8 @@ pub(super) fn should_route_link_click_to_pixel(
         && !advertised.iter().any(|name| name == "AXPress")
 }
 
-/// The window id to stamp and focus for a coordinate click at an element's
-/// center. When a snapshot of a parent window indexed a control inside an
-/// attached sheet, `element_window.own` is the sheet's own `CGWindowID` and
-/// `is(requested_wid)` holds; targeting `own` computes sheet-local coordinates
-/// and routes events to the sheet rather than the parent window behind it.
+/// The window a click at an element's centre goes to: the sheet that holds the element, when the
+/// snapshot was of its parent.
 pub(super) fn pixel_target_window_id(
     requested_wid: u32,
     element_window: Option<crate::ax::exact_target::AxWindowId>,
@@ -54,43 +47,8 @@ pub(super) fn pixel_target_window_id(
         .map_or(requested_wid, |window| window.own)
 }
 
-/// Why the centre of a link that takes no AXPress cannot be clicked now.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum LinkPointRefusal {
-    WindowNotFound {
-        window_id: u32,
-    },
-    /// The centre is unknown or not visible. Says where it is and what to do.
-    NotVisible(String),
-}
-
-impl std::fmt::Display for LinkPointRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::WindowNotFound { window_id } => {
-                write!(
-                    f,
-                    "click: window {window_id} has no live frame to click in."
-                )
-            }
-            Self::NotVisible(reason) => f.write_str(reason),
-        }
-    }
-}
-
-impl std::error::Error for LinkPointRefusal {}
-
-impl LinkPointRefusal {
-    pub(super) fn refusal(&self) -> Refusal {
-        match *self {
-            Self::WindowNotFound { window_id } => px_frame::refusal(window_id, ShotFault::Gone),
-            Self::NotVisible(_) => Refusal::failed(self.to_string()),
-        }
-    }
-}
-
 /// Whether `[x, y, width, height]` is a real rectangle that holds `point`.
-pub(super) fn holds([x, y, width, height]: [f64; 4], (px, py): (f64, f64)) -> bool {
+pub(in crate::os) fn holds([x, y, width, height]: [f64; 4], (px, py): (f64, f64)) -> bool {
     let within = |start: f64, size: f64, at: f64| {
         [start, size, at].iter().all(|value| value.is_finite())
             && size > 0.0
@@ -99,9 +57,7 @@ pub(super) fn holds([x, y, width, height]: [f64; 4], (px, py): (f64, f64)) -> bo
     within(x, width, px) && within(y, height, py)
 }
 
-/// The first `AXScrollArea` or `AXWebArea` among `ancestors`, up to their
-/// window, sheet or application, with a frame that does not hold `point`, and
-/// that frame.
+/// The first scroll area or web area among `ancestors` whose frame does not hold `point`.
 pub(super) fn find_clipping_viewport<E>(
     ancestors: impl Iterator<Item = E>,
     point: (f64, f64),
@@ -124,31 +80,30 @@ pub(super) fn find_clipping_viewport<E>(
     None
 }
 
+fn hidden(detail: String) -> Refusal {
+    Refusal::new(RefusalCode::ElementNotVisible, detail)
+}
+
 pub(super) fn resolve_link_point_with(
     label: &str,
     window_id: u32,
     center: Option<(f64, f64)>,
     bounds: Option<crate::windows::WindowBounds>,
     clipping_viewport: impl FnOnce((f64, f64)) -> Option<(String, [f64; 4])>,
-) -> Result<Aim, LinkPointRefusal> {
+) -> Result<Aim, Refusal> {
     let Some(center) = center.filter(|(x, y)| x.is_finite() && y.is_finite()) else {
-        return Err(LinkPointRefusal::NotVisible(format!(
-            "click: {label} advertises no AXPress and has no resolvable on-screen center for a \
-             coordinate click. Scroll it into view or pass x, y from a fresh get_window_state \
-             screenshot."
-        )));
+        return Err(hidden(format!("{label} has no on-screen centre to click")));
     };
-    let bounds = bounds.ok_or(LinkPointRefusal::WindowNotFound { window_id })?;
+    let bounds = bounds.ok_or_else(|| crate::windows::gone(window_id))?;
     let window = [bounds.x, bounds.y, bounds.width, bounds.height];
     if !holds(window, (bounds.x, bounds.y)) {
-        return Err(LinkPointRefusal::WindowNotFound { window_id });
+        return Err(crate::windows::gone(window_id));
     }
     let outside = |owner: String, area: &str, [x, y, width, height]: [f64; 4]| {
         let (local_x, local_y) = (center.0 - x, center.1 - y);
-        Err(LinkPointRefusal::NotVisible(format!(
-            "click: {label} center ({local_x:.1}, {local_y:.1}) pt lies outside {owner}'s \
-             {width:.0}×{height:.0} pt {area}; coordinate click refused. Scroll it into view or \
-             re-snapshot with get_window_state."
+        Err(hidden(format!(
+            "the centre ({local_x:.1}, {local_y:.1}) pt of {label} lies outside {owner}'s \
+             {width:.0}×{height:.0} pt {area}"
         )))
     };
     if !holds(window, center) {
@@ -165,7 +120,7 @@ pub(super) unsafe fn resolve_live_link_point(
     label: &str,
     window_id: u32,
     center: Option<(f64, f64)>,
-) -> Result<Aim, LinkPointRefusal> {
+) -> Result<Aim, Refusal> {
     let bounds = crate::windows::window_bounds_by_id(window_id);
     resolve_link_point_with(label, window_id, center, bounds, |point| {
         find_clipping_viewport(

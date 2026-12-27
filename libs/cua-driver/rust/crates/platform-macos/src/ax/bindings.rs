@@ -23,7 +23,6 @@ use core_foundation::{
     number::CFNumber,
     string::{CFString as CFStr, CFStringGetCharacters, CFStringRef},
 };
-use cua_driver_core::os_backend::{DockScan, DockedWindow};
 use std::os::raw::{c_int, c_void};
 
 // ── AXUIElement opaque type ──────────────────────────────────────────────────
@@ -234,7 +233,6 @@ pub fn element_at_screen_position(pid: i32, x: f64, y: f64) -> Option<Ax> {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXValueCreate(the_type: AXValueType, value_ptr: *const c_void) -> AXValueRef;
-    pub fn AXValueGetType(value: AXValueRef) -> AXValueType;
     pub fn AXValueGetTypeID() -> CFTypeID;
     pub fn AXValueGetValue(
         value: AXValueRef,
@@ -478,7 +476,7 @@ pub(super) fn stringish_of(value: &CFType) -> Option<StringishAttrValue> {
 /// Copy an attribute that may be a `CFString`, `CFNumber`, or `CFBoolean`.
 ///
 /// The returned pair lets the tree walker preserve its historical CFString-only
-/// markdown while using the same single AX read for structured control state.
+/// text while using the same single AX read for structured control state.
 /// Numbers render without a trailing `.0` when integral (`8`, not `8.0`), and
 /// booleans render as `1`/`0` to match AppKit's two-state controls.
 ///
@@ -813,6 +811,25 @@ unsafe fn read_minimized(window: AXUIElementRef) -> Result<Option<bool>, AXError
     Ok(read_optional_attr(window, "AXMinimized")?.and_then(|value| bool_of(&value)))
 }
 
+/// What a window in the Dock is to its app, the one to restore first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DockRank {
+    Main,
+    Standard,
+    /// A dialog or a panel.
+    Other,
+}
+
+/// The windows an app lists, by whether they sit in the Dock.
+#[derive(Debug, Default)]
+pub(crate) struct DockScan {
+    /// In the order the app lists them. One without an id can't be addressed.
+    pub(crate) minimized: Vec<(Option<u64>, DockRank)>,
+    pub(crate) open: Vec<u64>,
+    /// The list and the state of every window in it could be read.
+    pub(crate) complete: bool,
+}
+
 /// Which windows of `pid` sit in the Dock, as `AXWindows` lists them.
 pub(crate) fn scan_dock_windows(pid: i32) -> DockScan {
     let Some(app) = Ax::app_within(pid, MINIMIZED_TIMEOUT_SECONDS) else {
@@ -837,12 +854,15 @@ pub(crate) fn scan_dock_windows(pid: i32) -> DockScan {
                         Err(kAXErrorInvalidUIElement) => return None,
                         answer => answer.ok().flatten(),
                     };
-                    Some(DockedWindow {
-                        window: window_id.map(u64::from),
-                        main: main.as_ref() == Some(window),
-                        standard: copy_string_attr(**window, "AXSubrole").as_deref()
-                            == Some("AXStandardWindow"),
-                    })
+                    let subrole = copy_string_attr(**window, "AXSubrole");
+                    let rank = if main.as_ref() == Some(window) {
+                        DockRank::Main
+                    } else if subrole.as_deref() == Some("AXStandardWindow") {
+                        DockRank::Standard
+                    } else {
+                        DockRank::Other
+                    };
+                    Some((window_id.map(u64::from), rank))
                 })
                 .collect(),
             open: open
@@ -1225,32 +1245,6 @@ pub enum AccessibilityOptIn {
     /// The app rejected both attributes.
     Refused,
     NotAccepted,
-}
-
-/// Signal to a Chromium/Electron application root that a real assistive client
-/// is present so it materializes its full web-content accessibility tree.
-///
-/// Checks `is_chromium_family` before issuing any AX IPC so native AppKit,
-/// Catalyst, and WebKit applications never pay an opt-in round trip (or a full
-/// messaging timeout when busy) and never receive `AXEnhancedUserInterface`.
-///
-/// `AXManualAccessibility` is the modern opt-in with no screen-reader side
-/// effects; `AXEnhancedUserInterface` is the legacy fallback some Electron
-/// builds expose instead (the modern attribute returns
-/// `kAXErrorAttributeUnsupported` on those builds).
-///
-/// # Safety
-///
-/// `app_element` must be a valid, live application `AXUIElementRef`.
-pub unsafe fn enable_chromium_accessibility(
-    app_element: AXUIElementRef,
-    is_chromium_family: impl FnOnce() -> bool,
-) -> AccessibilityOptIn {
-    choose_accessibility_opt_in(
-        |attr| set_bool_attr_true(app_element, attr),
-        is_chromium_family,
-        |attr| copy_bool_attr(app_element, attr) == Some(true),
-    )
 }
 
 /// [`enable_chromium_accessibility`] with every AX IPC clamped to `deadline`.

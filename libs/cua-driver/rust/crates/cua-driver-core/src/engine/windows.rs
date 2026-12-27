@@ -6,8 +6,7 @@ use crate::{
     delivery::DeliveryMode,
     engine::apps::WindowFilter,
     os_backend::{
-        ActivateFault, OsBackend, OsCapabilities, Refusal, WindowInventory, WindowRecord,
-        WindowScope, Withheld,
+        OsBackend, OsCapabilities, Refusal, RefusalCode, WindowInventory, WindowRecord, WindowScope,
     },
     protocol::ToolResult,
     security_prompt::PromptInput,
@@ -15,7 +14,7 @@ use crate::{
     wire,
 };
 use cua_driver_contract::InvokeMenuInput;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{cell::RefCell, collections::HashMap};
 
 pub struct Menu {
@@ -71,7 +70,7 @@ impl Menu {
 }
 
 fn menu_path(message: impl Into<String>) -> ToolResult {
-    Refusal::from(Withheld::MenuPath(message.into())).into()
+    Refusal::new(RefusalCode::MenuPathUnavailable, message.into()).into()
 }
 
 pub struct ActivateWindow {
@@ -81,25 +80,17 @@ pub struct ActivateWindow {
 }
 
 impl ActivateWindow {
-    /// Why it was not activated.
-    pub fn refused(&self, fault: ActivateFault) -> Refusal {
-        Refusal::Activate {
-            target: (self.pid, self.window_id),
-            fault,
-        }
-    }
-
     pub(crate) fn parse(args: &Value, os: &OsCapabilities) -> Result<Self, ToolResult> {
         use crate::tool_args::ArgsExt;
         let pid = match args.get("pid").and_then(Value::as_i64) {
-            Some(pid) if (1..=i64::from(u32::MAX)).contains(&pid) && os.addresses(pid as u32, 0) => {
+            Some(pid)
+                if (1..=i64::from(u32::MAX)).contains(&pid) && os.addresses(pid as u32, 0) =>
+            {
                 pid as u32
             }
             Some(pid) => {
-                return Err(ToolResult::error(format!(
-                    "bring_to_front: `pid` {pid} is out of range for a process identifier. Use a pid from list_windows."
-                ))
-                .with_structured(json!({"code":"bring_to_front_pid_out_of_range","pid":pid})))
+                let detail = format!("pid {pid} is out of range");
+                return Err(Refusal::new(RefusalCode::InvalidArguments, detail).into());
             }
             None if os.windows_without_pid && args.get("pid").is_none() => 0,
             None => return Err(ToolResult::error("Missing required integer field: pid")),
@@ -107,9 +98,8 @@ impl ActivateWindow {
         let window_id = args.opt_u64("window_id");
         if let Some(value) = args.get("window_id") {
             if window_id.is_none_or(|id| id == 0 || !os.addresses(0, id)) {
-                return Err(ToolResult::error("bring_to_front: window_id is out of range. Use a window_id from list_windows.").with_structured(json!({
-                    "code":"bring_to_front_window_id_out_of_range","pid":pid,"window_id":value,"activated":false,"request_accepted":false
-                })));
+                let detail = format!("window_id {value} is out of range");
+                return Err(Refusal::new(RefusalCode::InvalidArguments, detail).into());
             }
         }
         Ok(Self {
@@ -128,7 +118,7 @@ pub(crate) async fn list<B: OsBackend>(
     let inventory = crate::desktop_state::spawn_blocking(move || inventory(&os, &filter))
         .await
         .map_err(Refusal::task)??;
-    Ok(wire::window_list(B::PLATFORM, inventory))
+    Ok(wire::window_list(inventory))
 }
 
 fn inventory<B: OsBackend>(os: &B, filter: &WindowFilter) -> Result<WindowInventory, Refusal> {
@@ -183,6 +173,7 @@ pub(crate) fn dense_z(windows: &mut [WindowRecord]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn menu_trims_labels_and_rejects_empty_or_unbounded_paths() {

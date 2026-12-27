@@ -206,7 +206,7 @@ pub struct WindowScope<'a> {
 }
 
 /// Each app with the windows it owns.
-pub type AppList = Vec<(AppInfo, Vec<WindowRecord>)>;
+pub type AppList = Vec<(AppInfo, Option<Vec<WindowRecord>>)>;
 
 /// A process as a caller may name it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -245,19 +245,6 @@ pub enum Terminated {
     Ended,
     /// The process was seen to be gone, by this sign.
     Observed(&'static str),
-}
-
-/// Why a process was not ended, or not seen to end.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KillFault {
-    NotFound,
-    /// Nothing was sent: a later process that reused the pid could not be told
-    /// from this one.
-    Unverifiable(String),
-    /// The OS refused the request, and says why.
-    Rejected(String),
-    /// The request was accepted, and the process was still there this long after.
-    StillRunning(Duration),
 }
 
 /// The desktop a `scope:"desktop"` action aims at.
@@ -312,7 +299,7 @@ pub enum DesktopDetail {
         distorted: Option<Distorted>,
         /// The windows of X11 clients only: nothing in this session captures
         /// the others.
-        x11_windows_only: bool,
+        legacy_windows_only: bool,
     },
 }
 

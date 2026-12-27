@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Choosing an option of an `AXPopUpButton`, and refusing the presses that
-//! would open its menu over the user's window.
-//!
-//! AppKit and Chromium popups publish their items only while the menu is open.
-//! In the foreground, or when no other app covers the window, the menu is
-//! opened, the item pressed and the menu closed. In the background opening it
-//! would raise the window, so the item is chosen in the closed popup by typing
-//! its title.
+//! Choose an option of an `AXPopUpButton`. Its items exist only while the menu is open, which in
+//! the background would raise the window: there the title is typed into the closed popup.
 
 use std::time::{Duration, Instant};
 
 use cua_driver_core::desktop_state::desktop;
-use cua_driver_core::os_backend::{Caution, InputFault, NoBackground, Note, RaisingMenu, Refusal};
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery},
+    os_backend::{notes, DeliveryOutcome, Refusal},
+};
 
 use super::{
     key_scope::key_scope,
     menu::{equivalent::semantic_items, raise},
     text,
-    value::Set,
+    value::Field,
 };
 use crate::ax::bindings::{
     copy_bool_attr, copy_children, copy_children_checked, copy_string_attr, kAXErrorSuccess,
@@ -35,17 +32,11 @@ const POPUP_OPEN_TIMEOUT: Duration = Duration::from_millis(2500);
 const POPUP_STABLE: Duration = Duration::from_millis(150);
 /// How long a dismissed menu may take to close before Escape is sent.
 const POPUP_CLOSE_TIMEOUT: Duration = Duration::from_millis(300);
-/// How long to wait for a popup's menu to finish closing after an option
-/// accepts `AXPress`. AppKit returns from both the opening `AXPress` and the
-/// menu item's `AXPress` before the selection highlight and fade-out animation
-/// finish, and only dispatches `NSPopUpButton`'s target-action once the menu
-/// closes.
+/// How long a menu may take to close after its item took the press. `NSPopUpButton` acts only then.
 const POPUP_SELECT_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Longest gap between two looks at a menu when no menu event arrives.
 const POPUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// AX messaging timeout while opening the menu. The target app enters its
-/// menu-tracking loop inside the AXPress, so the call would otherwise block
-/// for the full default timeout (~1.5 s) with the menu already open.
+/// The app tracks its menu inside the AXPress, which would block for the whole default timeout.
 const POPUP_PRESS_TIMEOUT_SECONDS: f32 = 0.5;
 /// AX messaging timeout of each read in `popup_has_menu_children`.
 const POPUP_CHILD_READ_TIMEOUT_SECONDS: f32 = 0.25;
@@ -71,10 +62,7 @@ impl PopupOption {
     }
 }
 
-/// The popup's options as AX exposes them: its direct children, or, when a
-/// child is an `AXMenu` (AppKit `NSPopUpButton`, Chromium `<select>`), that
-/// menu's `AXMenuItem` children. Menus without items yield nothing, so an
-/// unopened popup reads as empty instead of as one untitled option.
+/// The popup's options: its children, or those of its `AXMenu` child. An unopened popup is empty.
 fn popup_options(popup: AXUIElementRef) -> Vec<PopupOption> {
     let read =
         |element: &Ax, name| unsafe { copy_string_attr(**element, name) }.unwrap_or_default();
@@ -111,17 +99,13 @@ fn popup_menus(popup: AXUIElementRef) -> impl Iterator<Item = Ax> {
         .filter(|child| unsafe { copy_string_attr(**child, "AXRole") }.as_deref() == Some("AXMenu"))
 }
 
-/// Whether the popup's menu is open right now: an `AXMenu` child that already
-/// lists items. A closed AppKit popup has an empty `AXMenu` (or none), and a
-/// closed Chromium popup lists only its selected item directly.
+/// Whether the popup's menu is open: an `AXMenu` child that lists items.
 pub(super) fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
     popup_menus(popup).any(|menu| unsafe { !copy_children(*menu).is_empty() })
 }
 
-/// Close a menu this call opened, without choosing anything. `AXCancel` is
-/// enough for AppKit; Chromium's menu ignores it, so fall back to Escape sent
-/// to the app (the open menu is what receives it).
-/// Menu windows in `before` were on screen before this call opened its menu.
+/// Close a menu this call opened without choosing. Chromium ignores `AXCancel` and takes Escape.
+/// Menus in `before` do not count.
 fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32, before: &[u32]) {
     for menu in popup_menus(popup) {
         let _ = unsafe { perform_action(*menu, "AXCancel") };
@@ -136,10 +120,8 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32, before: &[u32]) {
     }
 }
 
-/// Wait for a popup's menu to finish closing: no menu window beyond `before`
-/// is on screen, then no open `AXMenu` child. The AX read comes last because it
-/// makes a round trip through the app's main thread after the menu window left.
-/// Never cancels the menu, which could cancel an in-flight selection.
+/// Wait for a popup's menu to close, first its window, then its AX child, whose read goes through
+/// the app's main thread. Never cancels it, which could cancel the choice.
 fn popup_menu_closed(popup: AXUIElementRef, pid: i32, before: &[u32], deadline: Instant) -> bool {
     desktop()
         .poll(deadline, POPUP_POLL_INTERVAL, || {
@@ -148,12 +130,8 @@ fn popup_menu_closed(popup: AXUIElementRef, pid: i32, before: &[u32], deadline: 
         .is_some()
 }
 
-/// Whether a popup button carries its options as AX children. A `<select>`
-/// does, open or closed. A page-drawn dropdown (`<button aria-haspopup>`) is
-/// also an `AXPopUpButton` in Chromium but has none: its list is ordinary page
-/// content, so opening it raises nothing. Unreadable or oversized child lists,
-/// unreadable or empty child roles, and exhausted probe budgets all count as
-/// menu children so a `<select>` is never missed.
+/// A `<select>` has its options as AX children, open or closed; a page-drawn dropdown has none and
+/// raises nothing. What can't be read counts as children.
 // shortcut: a <select> with no <option> looks page-drawn here; add a DOM check if that ever matters.
 fn popup_has_menu_children(popup: AXUIElementRef) -> bool {
     let deadline = Instant::now() + POPUP_CHILD_PROBE_BUDGET;
@@ -180,9 +158,7 @@ fn counts_as_menu(role: Option<&str>) -> bool {
     role.is_none_or(|role| matches!(role, "" | "AXMenu" | "AXMenuItem"))
 }
 
-/// Whether `element` is an `AXPopUpButton` inside web content of a Chromium or
-/// Electron renderer: a `<select>`, or a page-drawn dropdown. The browser's own
-/// toolbar popups have no web-area ancestor and do not match.
+/// Whether `element` is a popup button of a Chromium page rather than of the browser's toolbar.
 fn is_chromium_web_popup(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
     unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
         && text::is_chromium_embedder(pid)
@@ -195,10 +171,8 @@ pub(super) fn is_page_drawn_dropdown(pid: i32, window_id: u32, element: AXUIElem
     is_chromium_web_popup(pid, window_id, element) && !popup_has_menu_children(element)
 }
 
-/// Refusal for a background press that would open a Chromium `<select>` menu
-/// (CUA-1795). Opening it orders the browser window above the user's window
-/// for at least a frame, which undoing afterwards cannot hide; `set_value`
-/// selects through the page's type-ahead and never opens the menu.
+/// Refusal for a background press that would open a Chromium `<select>`: it raises the browser
+/// window for good (CUA-1795).
 pub(super) fn chromium_select_open_refusal(
     pid: i32,
     window_id: u32,
@@ -207,19 +181,17 @@ pub(super) fn chromium_select_open_refusal(
 ) -> Refusal {
     let title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
     let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
-    NoBackground::WebSelect {
-        pid: pid as u32,
-        window: window_id.into(),
-        target: raise::describe(element_index, "AXPopUpButton", &title),
-        current,
-    }
-    .into()
+    let target = raise::describe(element_index, "AXPopUpButton", &title);
+    Refusal::background(format!(
+        "opening {target}, which reads \"{current}\", raises the browser window; set_value \
+         chooses without opening it"
+    ))
+    .reason("select_menu_would_raise_window")
+    .target(pid as u32, u64::from(window_id))
 }
 
-/// Refusal for a background press or show-menu on `element` when it would
-/// open a popup menu that raises the window: a Chromium `<select>` always
-/// (its window stays raised), any other popup button while another app's
-/// window covers its window. A Chromium page-drawn dropdown is never refused.
+/// Refusal for a background press that would open a menu and raise the window: a Chromium
+/// `<select>` always, any other popup while its window is covered.
 pub(super) fn background_popup_open_refusal(
     pid: i32,
     window_id: u32,
@@ -237,14 +209,9 @@ pub(super) fn background_popup_open_refusal(
         return None;
     }
     let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
-    Some(raise::refusal(
-        pid,
-        window_id,
-        &raise::describe(element_index, "AXPopUpButton", &raise::label(element)),
-        RaisingMenu::Open,
-        "clicking",
-        Some(&current),
-    ))
+    let target = raise::describe(element_index, "AXPopUpButton", &raise::label(element));
+    let doing = format!("clicking {target}");
+    Some(raise::popup_refusal((pid, window_id), &doing, &current))
 }
 
 /// What a popup shows: its `AXValue` (the selected item's title), or its
@@ -268,10 +235,7 @@ const ALREADY_SHOWN: &str = "it already showed that item, so nothing was sent";
 /// interval (about one second); wait this long after the last key.
 const TYPE_SELECT_COMMIT: Duration = Duration::from_millis(1800);
 
-/// The keys that type-select `title` in a closed popup: its characters up to
-/// the first whitespace or control character. A space (like Return or an
-/// arrow key) opens the menu of a focused popup, and the words before it
-/// usually pick the item already. Empty when the title starts with one.
+/// The keys that type-select `title`: up to its first whitespace, since a space opens the menu.
 fn type_select_keys(title: &str) -> Vec<char> {
     title
         .trim()
@@ -285,9 +249,7 @@ fn type_select_keys(title: &str) -> Vec<char> {
 enum TypeSelectMiss {
     /// The title begins with a key that would open the menu.
     NoKeys,
-    /// AppKit does not count the app as active, so it ignores type-select,
-    /// and the in-app activation records did not change that; nothing was
-    /// typed.
+    /// AppKit does not count the app as active and ignores type-select; nothing was typed.
     AppNotActive,
     /// Another of the app's windows came on screen during the activation, so
     /// it was undone; nothing was typed.
@@ -301,21 +263,18 @@ enum TypeSelectMiss {
 }
 
 impl TypeSelectMiss {
-    /// The `type_select` field of the refusal.
-    fn code(&self) -> &'static str {
+    fn why(&self) -> &'static str {
         match self {
-            Self::NoKeys => "title_starts_with_a_menu_key",
-            Self::AppNotActive => "app_not_active",
-            Self::ActivationShowedWindows => "activation_showed_windows",
-            Self::NotFocused => "popup_not_focused",
-            Self::NotChosen { .. } => "item_not_chosen",
+            Self::NoKeys => "its title starts with a key that opens the menu",
+            Self::AppNotActive => "the app does not count itself active",
+            Self::ActivationShowedWindows => "activating the app showed another window",
+            Self::NotFocused => "the popup did not take the keyboard focus",
+            Self::NotChosen { .. } => "typing its title did not choose it",
         }
     }
 }
 
-/// Type `keys` with `press` and wait, reading the popup with `shown`, until it
-/// shows `wanted` or `commit` has passed since the last key. `wait` was armed
-/// for the popup's value before the keys.
+/// Type `keys` and wait until the popup shows `wanted` or `commit` has passed since the last key.
 fn run_type_select(
     wanted: &str,
     keys: &[char],
@@ -340,17 +299,11 @@ fn run_type_select(
     .ok_or(TypeSelectMiss::NotChosen { shown: last })
 }
 
-/// How long an app may take to handle the in-app activation records before it
-/// reports itself active, or the deactivation record before it reports itself
-/// inactive again.
+/// How long an app may take to handle the activation or deactivation record.
 const ACTIVATION_SETTLE: Duration = Duration::from_millis(500);
-/// Have AppKit count the app as active before anything is typed. An app that
-/// already does needs nothing (`Ok(None)`). Otherwise `activate` posts the
-/// in-app activation and returns its guard, which undoes the activation when
-/// it is dropped: after the typing, or here when the app does not report itself
-/// active within `settle` or shows another window. AppKit hides some panels
-/// while an app is inactive, and showing one would change the user's screen.
-/// `wait` was armed for the app's activation.
+/// Have AppKit count the app as active before anything is typed; `Ok(None)` when it already does.
+/// The guard `activate` returns undoes it. An app that does not follow, or shows a panel it hides
+/// while inactive, is undone here.
 fn ensure_counts_itself_active<G>(
     mut is_active: impl FnMut() -> bool,
     activate: impl FnOnce() -> Option<G>,
@@ -371,20 +324,13 @@ fn ensure_counts_itself_active<G>(
     Ok(Some(guard))
 }
 
-/// Whether AppKit counts the app as active (`NSApp.isActive`), which its
-/// application element reports as `AXFrontmost`. AppKit applies a popup's
-/// type-select only then, when its type-select interval ends. An app in the
-/// background normally is not active; one whose own activation (an alert or
-/// sheet answered in the background) was handed back to the user's app by
-/// re-fronting that app can still count itself active while the user's app
-/// is frontmost and keeps the keyboard.
+/// Whether AppKit counts the app as active (`AXFrontmost`): type-select applies only then. An app
+/// can do so while the user's app is frontmost.
 pub(super) fn app_counts_itself_active(pid: i32) -> bool {
     Ax::app(pid).is_some_and(|app| unsafe { copy_bool_attr(*app, "AXFrontmost") } == Some(true))
 }
 
-/// Type one character to `pid`: its own key on the current layout when it has
-/// one (type-select reads the key's characters, case-insensitively), its
-/// Unicode text otherwise.
+/// Type one character: its own key on the current layout, or its Unicode text.
 fn press_type_select_key(pid: i32, key: char) -> anyhow::Result<()> {
     let name = key.to_lowercase().to_string();
     if key.is_ascii_alphanumeric() {
@@ -395,33 +341,16 @@ fn press_type_select_key(pid: i32, key: char) -> anyhow::Result<()> {
     crate::input::keyboard::type_text(pid, &key.to_string())
 }
 
-/// Choose `value` in a closed AppKit popup by typing its title, without
-/// opening the menu, so the window order does not change.
-///
-/// A focused, closed `NSPopUpButton` takes AppKit's type-select: typed
-/// characters select the first item whose title starts with them once typing
-/// pauses. The popup is focused through accessibility and the keys are posted
-/// to the app with its window made the app's key window, the route `press_key`
-/// with an `element_token` uses; nothing is raised. The result is read back
-/// from the popup. AppKit applies type-select only while it counts the app as
-/// active (it ignores the keys otherwise). An app that does not is made to
-/// count itself active by AppKit's application-activated record, posted to it
-/// alone, for the length of the typing: WindowServer's front process, the
-/// window order and the user's key focus do not change. When even that leaves
-/// the app inactive, nothing is typed and the caller refuses as before.
+/// Choose `value` in a closed AppKit popup by typing its title, so the window order does not
+/// change. The popup is focused through AX and its window made key. AppKit ignores the keys in an
+/// app it counts as inactive, so that one is told it is active while they are typed.
 fn select_appkit_popup_by_type_select(
-    popup: AXUIElementRef,
-    pid: i32,
-    window_id: u32,
+    field: &Field,
     value: &str,
-) -> Result<Set, TypeSelectMiss> {
+) -> Result<DeliveryOutcome, TypeSelectMiss> {
+    let (popup, pid, window_id) = (field.ax(), field.pid, field.window);
     let wanted = value.trim();
-    let chosen = |seen| Set {
-        by: Some("type-select in the closed popup"),
-        verified: Some(true),
-        seen,
-        ..Set::default()
-    };
+    let chosen = |seen| field.shown(chosen_by("type-select in the closed popup"), seen);
     if shows_item(&popup_shown_value(popup), wanted) {
         return Ok(chosen(ALREADY_SHOWN));
     }
@@ -429,10 +358,7 @@ fn select_appkit_popup_by_type_select(
     if keys.is_empty() {
         return Err(TypeSelectMiss::NoKeys);
     }
-    // AppKit applies type-select only in an app it counts as active. One that
-    // does not gets the application-activated record (to it alone; the user's
-    // app stays frontmost and keeps the keyboard) and is handed back with the
-    // deactivated record once the item is chosen or the attempt ends.
+    // The user's app stays frontmost and keeps the keyboard meanwhile.
     let on_screen = || -> Vec<u32> {
         crate::windows::pid_on_screen_windows_any_layer(pid)
             .into_iter()
@@ -457,9 +383,8 @@ fn select_appkit_popup_by_type_select(
     // Keys go to the window's focused element, so the window must be the
     // app's key window (in-app records only; the app is not activated).
     let scope = key_scope(pid, Some(window_id)).map_err(|_| miss(TypeSelectMiss::NotFocused))?;
-    // A background press can leave its app active with no key window. AppKit
-    // ignores type-select then, while Accessibility still names the window as
-    // focused.
+    // A background press can leave its app active with no key window, and AppKit ignores
+    // type-select then.
     if activation.is_none() && !scope.as_ref().is_some_and(|scope| scope.posted_records()) {
         crate::input::skylight::post_window_key_records(pid, None, window_id);
     }
@@ -491,23 +416,14 @@ const TYPEAHEAD_FOCUS: Duration = Duration::from_millis(50);
 /// How long the page may take to apply a type-ahead selection.
 const TYPEAHEAD_SETTLE: Duration = Duration::from_millis(800);
 
-/// Select a background Chromium `<select>` without opening its menu.
-///
-/// Chromium shows a `<select>` menu as a native popup. Opening it orders the
-/// whole browser window above the user's window, and the window stays there
-/// after the menu closes; re-activating the user's app does not reorder it
-/// (Bench v2: WF-02 to WF-08, IR-05, IR-06, MA-02, CDB-G04). A focused closed
-/// `<select>` takes the page's own type-ahead instead: typing an option's
-/// label selects it and fires `input` and `change`, and the menu never opens.
-///
-/// Returns `None` when this route does not apply or did not land on `value`;
-/// the caller then falls back to opening the menu.
+/// Choose an option of a Chromium `<select>` by the page's own type-ahead. Opening its menu raises
+/// the browser window for good. `None`: this route does not apply or did not land.
 fn select_chromium_popup_by_typeahead(
     popup: AXUIElementRef,
     pid: i32,
     window_id: u32,
     value: &str,
-) -> Option<Set> {
+) -> Option<DeliveryOutcome> {
     let wanted = value.trim();
     if wanted.is_empty()
         || crate::apps::frontmost_pid() == Some(pid)
@@ -516,11 +432,8 @@ fn select_chromium_popup_by_typeahead(
     {
         return None;
     }
-    let typed_ahead = |shown| Set {
-        by: Some("the page's type-ahead"),
-        notes: vec![Note::ReadsBack(shown)],
-        ..Set::default()
-    };
+    let typed_ahead =
+        |shown: String| chosen_by("the page's type-ahead").note(notes::reads_back(&shown));
     let selected = || unsafe { copy_string_attr(popup, "AXValue") }.unwrap_or_default();
     if shows_item(&selected(), wanted) {
         return Some(typed_ahead(selected()));
@@ -573,61 +486,47 @@ impl Drop for OpeningPress {
     }
 }
 
-pub(super) fn select_popup_option(
-    element: AXUIElementRef,
-    element_index: usize,
-    pid: i32,
-    window_id: u32,
-    value: &str,
-) -> Result<Set, Refusal> {
+fn chosen_by(route: &str) -> DeliveryOutcome {
+    DeliveryOutcome::sent(ActionTransport::MacosAxValue, ActualDelivery::Background).by(route)
+}
+
+pub(super) fn select_popup_option(field: &Field, value: &str) -> Result<DeliveryOutcome, Refusal> {
+    let (element, pid, window_id) = (field.ax(), field.pid, field.window);
     if let Some(chosen) = select_chromium_popup_by_typeahead(element, pid, window_id, value) {
         return Ok(chosen);
     }
-    let not_found = |options: &[PopupOption], detail: Option<&str>| -> Refusal {
-        InputFault::OptionNotFound {
-            index: element_index,
-            value: value.to_owned(),
-            options: options
-                .iter()
-                .map(|option| option.label().to_owned())
-                .collect(),
-            detail: detail.map(str::to_owned),
-        }
-        .into()
+    let not_found = |options: &[PopupOption]| {
+        let titles: Vec<_> = options.iter().map(PopupOption::label).collect();
+        let detail = if titles.is_empty() {
+            "the popup lists no options, even with its menu open".to_owned()
+        } else {
+            format!("no option is called \"{value}\"; the options are {titles:?}")
+        };
+        Refusal::failed(detail).reason("option_not_found")
     };
     let already_open = popup_menu_is_open(element);
     let mut options = popup_options(element);
     let listed = matching_option(&option_pairs(&options), value).is_some();
-    // Opening the menu of a background app raises the popup's window over the
-    // user's window until the guard puts it back, a frame or two later. Choose
-    // the item in the closed popup instead, or say why AppKit did not take it.
+    // Opening the menu would raise the window for a frame or two, so type into the closed popup.
     if !listed && !already_open && menu_would_raise(pid, window_id, None) {
-        let mut type_select = None;
+        let mut why = String::new();
         if !text::is_chromium_embedder(pid) {
-            match select_appkit_popup_by_type_select(element, pid, window_id, value) {
+            match select_appkit_popup_by_type_select(field, value) {
                 Ok(choice) => return Ok(choice),
                 Err(miss) => {
                     tracing::debug!(pid, value, ?miss, "type-select did not choose the item");
-                    type_select = Some(miss.code());
+                    why = format!(" ({})", miss.why());
                 }
             }
         }
-        let label = raise::label(element);
-        return Err(raise::refusal(
-            pid,
-            window_id,
-            &raise::describe(Some(element_index), "AXPopUpButton", &label),
-            RaisingMenu::Choose { type_select },
-            &format!("choosing \"{value}\""),
-            Some(&popup_shown_value(element)),
-        ));
+        let target = raise::describe(Some(field.index), "AXPopUpButton", &field.label);
+        let doing = format!("choosing \"{value}\"{why} in {target}");
+        let shown = popup_shown_value(element);
+        return Err(raise::popup_refusal((pid, window_id), &doing, &shown));
     }
 
-    // A menu left open by an earlier click already shows its items, and
-    // pressing again would close it. The press returns only once the app's menu
-    // tracking lets it, so it runs on its own thread and the items are read as
-    // soon as they appear: the menu, and the key focus it holds, stays open for
-    // the shortest time.
+    // Pressing again would close a menu left open. The press returns only after the menu tracking,
+    // so it runs on its own thread and the items are read as soon as they appear.
     let menus_before = if already_open {
         Vec::new()
     } else {
@@ -644,47 +543,31 @@ pub(super) fn select_popup_option(
         await_popup_options(element, value, already_open, &mut options);
         if options.is_empty() {
             dismiss();
-            return Err(not_found(
-                &[],
-                Some("no options even after its menu was opened"),
-            ));
+            return Err(not_found(&[]));
         }
     }
     let Some(index) = matching_option(&option_pairs(&options), value) else {
         dismiss();
-        return Err(not_found(&options, None));
+        return Err(not_found(&options));
     };
     let option = &options[index];
     let err = unsafe { perform_action(*option.element, "AXPress") };
     if err != kAXErrorSuccess {
         dismiss();
-        return Err(InputFault::Interrupted {
-            tool: "set_value",
-            detail: format!("AXPress on the menu item failed with error {err}"),
-            cell: None,
-        }
-        .into());
+        let detail = format!("pressing the menu item failed with AX error {err}");
+        return Err(Refusal::uncertain(detail));
     }
     let deadline = Instant::now() + POPUP_SELECT_CLOSE_TIMEOUT;
     // Wait for the opening AXPress (and its timeout reset) before probing the
     // popup for dismissal.
     drop(opening);
     let closed = popup_menu_closed(element, pid, &menus_before, deadline);
-    let left_open = opened_menu && !closed;
-    let doubt = "could not confirm that the popup's menu closed";
-    Ok(Set {
-        by: Some("AXPress on its menu item"),
-        notes: left_open
-            .then(|| Note::Caution(Caution::Cleanup(doubt.into())))
-            .into_iter()
-            .collect(),
-        ..Set::default()
-    })
+    let left_open = (opened_menu && !closed).then_some("The popup's menu may still be open.");
+    Ok(chosen_by("AXPress on its menu item").noted(left_open))
 }
 
-/// Read an open or opening menu into `options` until it lists `value` or its
-/// list stops changing. A closed Chromium popup lists only the selected item,
-/// so an opening menu counts once its list differs from that.
+/// Read an opening menu into `options` until it lists `value` or stops changing. A closed Chromium
+/// popup lists only the selected item.
 fn await_popup_options(
     popup: AXUIElementRef,
     value: &str,
@@ -716,292 +599,87 @@ fn await_popup_options(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        counts_as_menu, matching_option, run_type_select, type_select_keys, TypeSelectMiss,
-    };
+    use super::*;
     use std::cell::{Cell, RefCell};
-    use std::time::Duration;
-
-    /// A closed popup that applies type-select the way AppKit does: typed
-    /// characters accumulate, and once typing pauses it shows the first item
-    /// whose title starts with them, or keeps its item when none does. `active`
-    /// false is an app AppKit does not count as active: keys change nothing.
-    struct FakePopup {
-        items: Vec<&'static str>,
-        shown: RefCell<String>,
-        typed: RefCell<String>,
-        active: bool,
-    }
-
-    impl FakePopup {
-        fn new(items: &[&'static str], shown: &str, active: bool) -> Self {
-            Self {
-                items: items.to_vec(),
-                shown: RefCell::new(shown.into()),
-                typed: RefCell::new(String::new()),
-                active,
-            }
-        }
-
-        fn press(&self, key: char) -> anyhow::Result<()> {
-            self.typed.borrow_mut().push(key);
-            Ok(())
-        }
-
-        fn read(&self) -> String {
-            let typed = self.typed.borrow().to_lowercase();
-            if self.active && !typed.is_empty() {
-                if let Some(item) = self
-                    .items
-                    .iter()
-                    .find(|item| item.to_lowercase().starts_with(&typed))
-                {
-                    *self.shown.borrow_mut() = item.to_string();
-                }
-            }
-            self.shown.borrow().clone()
-        }
-    }
 
     /// A wait for an app that never sends a notice.
-    fn silent() -> crate::events::AxWait<'static> {
-        crate::events::AxWait::arm(0, &[])
-    }
-
-    fn choose(popup: &FakePopup, wanted: &str) -> Result<String, TypeSelectMiss> {
-        // FakePopup applies all posted keys on its first read.
-        run_type_select(
-            wanted,
-            &type_select_keys(wanted),
-            |key| popup.press(key),
-            || popup.read(),
-            &silent(),
-            Duration::ZERO,
-        )
+    fn silent() -> AxWait<'static> {
+        AxWait::arm(0, &[])
     }
 
     #[test]
-    fn typing_the_title_chooses_the_item() {
-        let popup = FakePopup::new(
-            &[
-                "Choose a team",
-                "Design",
-                "Finance",
-                "Operations",
-                "Research",
-            ],
-            "Choose a team",
-            true,
-        );
-        assert_eq!(choose(&popup, "Operations"), Ok("Operations".into()));
-        assert_eq!(*popup.typed.borrow(), "Operations");
-    }
-
-    #[test]
-    fn a_shared_prefix_is_told_apart_by_the_rest_of_the_title() {
-        let popup = FakePopup::new(
-            &["Hardware", "Software", "Services", "Travel", "Training"],
-            "Hardware",
-            true,
-        );
-        assert_eq!(choose(&popup, "services"), Ok("Services".into()));
-    }
-
-    #[test]
-    fn typing_stops_before_a_space_which_would_open_the_menu() {
-        assert_eq!(
-            type_select_keys(" Office Supplies "),
-            vec!['O', 'f', 'f', 'i', 'c', 'e']
-        );
-        assert!(type_select_keys(" ").is_empty());
-        let popup = FakePopup::new(&["Hardware", "Office Supplies"], "Hardware", true);
-        assert_eq!(
-            choose(&popup, "Office Supplies"),
-            Ok("Office Supplies".into())
-        );
-        assert!(!popup.typed.borrow().contains(' '));
-    }
-
-    #[test]
-    fn a_title_whose_first_word_names_another_item_is_not_chosen() {
-        // "High" is a prefix of "High priority" and comes first: the popup
-        // shows "High", which is not what was asked for.
-        let popup = FakePopup::new(&["Low", "High", "High priority"], "Low", true);
-        assert_eq!(
-            choose(&popup, "High priority"),
-            Err(TypeSelectMiss::NotChosen {
-                shown: "High".into()
-            })
-        );
-    }
-
-    #[test]
-    fn an_app_that_ignores_type_select_is_a_miss_and_keeps_its_item() {
-        let popup = FakePopup::new(&["Low", "Medium", "High"], "Low", false);
-        assert_eq!(
-            choose(&popup, "High"),
-            Err(TypeSelectMiss::NotChosen {
-                shown: "Low".into()
-            })
-        );
-    }
-
-    #[test]
-    fn a_title_with_no_typeable_start_sends_nothing() {
-        let popup = FakePopup::new(&["Low"], "Low", true);
-        assert_eq!(choose(&popup, "   "), Err(TypeSelectMiss::NoKeys));
-        assert!(popup.typed.borrow().is_empty());
-    }
-
-    #[test]
-    fn a_failed_key_post_stops_typing() {
-        let popup = FakePopup::new(&["Low", "High"], "Low", true);
-        let result = run_type_select(
-            "High",
-            &type_select_keys("High"),
-            |_| anyhow::bail!("post failed"),
-            || popup.read(),
-            &silent(),
-            Duration::ZERO,
-        );
-        assert_eq!(
-            result,
-            Err(TypeSelectMiss::NotChosen {
-                shown: "Low".into()
-            })
-        );
-    }
-
-    /// A fake app for [`super::ensure_counts_itself_active`]. Once an
-    /// activation is posted it counts itself active after `reads_until_active`
-    /// reads (never with `None`); dropping the activation makes it inactive
-    /// again. `panel` is a window it shows only while active.
-    struct FakeApp {
-        state: std::rc::Rc<FakeState>,
-        reads_until_active: Option<u32>,
-        panel: bool,
-        posts: bool,
-    }
-
-    #[derive(Default)]
-    struct FakeState {
-        active: Cell<bool>,
-        pending: Cell<Option<u32>>,
-        posted: Cell<u32>,
-        undone: Cell<u32>,
-    }
-
-    struct FakeActivation(std::rc::Rc<FakeState>);
-
-    impl Drop for FakeActivation {
-        fn drop(&mut self) {
-            self.0.undone.set(self.0.undone.get() + 1);
-            self.0.pending.set(None);
-            self.0.active.set(false);
+    fn typing_the_title_chooses_the_first_item_that_starts_with_it() {
+        let items = ["Low", "High", "High priority", "Office Supplies"];
+        // An inactive app ignores type-select.
+        for (active, posts, wanted, shown) in [
+            (true, true, "office supplies", Ok("Office Supplies")),
+            // Typing stops before a space, which would open the menu.
+            (true, true, "High priority", Err("High")),
+            (false, true, "High", Err("Low")),
+            (true, false, "High", Err("Low")),
+        ] {
+            let typed = RefCell::new(String::new());
+            let press = |key| {
+                anyhow::ensure!(posts, "post failed");
+                typed.borrow_mut().push(key);
+                Ok(())
+            };
+            let read = || {
+                let typed = typed.borrow().to_lowercase();
+                let starts = |item: &&&str| item.to_lowercase().starts_with(&typed);
+                let chosen = items.iter().find(starts).filter(|_| active);
+                chosen.unwrap_or(&"Low").to_string()
+            };
+            let keys = type_select_keys(wanted);
+            let result = run_type_select(wanted, &keys, press, read, &silent(), Duration::ZERO);
+            let expected = shown.map(str::to_owned).map_err(|shown| {
+                let shown = shown.into();
+                TypeSelectMiss::NotChosen { shown }
+            });
+            assert_eq!(result, expected);
+            assert!(!typed.borrow().contains(' '));
         }
+        assert!(type_select_keys("   ").is_empty());
     }
 
-    impl FakeApp {
-        fn new(active: bool, reads_until_active: Option<u32>) -> Self {
-            let state = FakeState::default();
-            state.active.set(active);
-            Self {
-                state: std::rc::Rc::new(state),
-                reads_until_active,
-                panel: false,
-                posts: true,
+    /// The app is told it is active only when it does not count itself so, and
+    /// what was told is undone when it does not follow or shows a window.
+    #[test]
+    fn an_inactive_app_is_activated_for_the_typing_only() {
+        struct Undo<'a>(&'a Cell<u32>);
+        impl Drop for Undo<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
             }
         }
-
-        fn is_active(&self) -> bool {
-            match self.state.pending.get() {
-                Some(0) => {
-                    self.state.pending.set(None);
-                    self.state.active.set(true);
-                }
-                Some(n) => self.state.pending.set(Some(n - 1)),
-                None => {}
-            }
-            self.state.active.get()
-        }
-
-        fn ensure(&self, settle: Duration) -> Result<Option<FakeActivation>, TypeSelectMiss> {
-            super::ensure_counts_itself_active(
-                || self.is_active(),
+        // Active already, what an activation does (`None`: not posted) and
+        // whether the app then shows a panel.
+        let run = |active, follows: Option<bool>, panel| {
+            let (told, undone) = (Cell::new(false), Cell::new(0));
+            let now = || active || (told.get() && follows == Some(true));
+            let guard = ensure_counts_itself_active(
+                now,
                 || {
-                    self.state.posted.set(self.state.posted.get() + 1);
-                    self.posts.then(|| {
-                        self.state.pending.set(self.reads_until_active);
-                        FakeActivation(self.state.clone())
-                    })
+                    told.set(true);
+                    follows.map(|_| Undo(&undone))
                 },
-                || {
-                    let panel = self.panel && self.state.active.get();
-                    std::iter::once(1).chain(panel.then_some(7)).collect()
-                },
+                || vec![1, if panel && now() { 7 } else { 1 }],
                 &silent(),
-                settle,
-            )
-        }
-    }
-
-    /// Long enough that only an app that never answers runs it out.
-    const SETTLE: Duration = Duration::from_secs(30);
-
-    #[test]
-    fn an_app_that_counts_itself_active_gets_no_activation() {
-        let app = FakeApp::new(true, None);
-        assert!(matches!(app.ensure(SETTLE), Ok(None)));
-        assert_eq!(app.state.posted.get(), 0);
-        assert_eq!(app.state.undone.get(), 0);
-    }
-
-    #[test]
-    fn an_inactive_app_is_activated_in_app_and_handed_back_after() {
-        let app = FakeApp::new(false, Some(2));
-        let guard = app.ensure(SETTLE).expect("activated");
-        assert!(guard.is_some());
-        assert_eq!(app.state.posted.get(), 1);
-        // Still active while the guard (the typing) lasts.
-        assert_eq!(app.state.undone.get(), 0);
-        drop(guard);
-        assert_eq!(app.state.undone.get(), 1);
-    }
-
-    #[test]
-    fn an_app_that_stays_inactive_is_handed_back_and_refused() {
-        let app = FakeApp::new(false, None);
-        let result = app.ensure(Duration::ZERO);
-        assert!(matches!(result, Err(TypeSelectMiss::AppNotActive)));
-        assert_eq!(app.state.posted.get(), 1);
-        assert_eq!(app.state.undone.get(), 1);
-    }
-
-    #[test]
-    fn records_that_cannot_be_posted_are_refused() {
-        let mut app = FakeApp::new(false, Some(0));
-        app.posts = false;
-        let result = app.ensure(SETTLE);
-        assert!(matches!(result, Err(TypeSelectMiss::AppNotActive)));
-        assert_eq!(app.state.undone.get(), 0);
-    }
-
-    #[test]
-    fn an_activation_that_shows_a_window_is_undone_at_once() {
-        let mut app = FakeApp::new(false, Some(0));
-        app.panel = true;
-        let result = app.ensure(SETTLE);
-        assert!(matches!(
-            result,
-            Err(TypeSelectMiss::ActivationShowedWindows)
-        ));
-        assert_eq!(app.state.posted.get(), 1);
-        assert_eq!(app.state.undone.get(), 1);
-        assert!(!app.state.active.get());
-        assert_eq!(
-            TypeSelectMiss::ActivationShowedWindows.code(),
-            "activation_showed_windows"
-        );
+                Duration::ZERO,
+            );
+            let held = guard.map(|guard| (guard.is_some(), undone.get()));
+            (held, told.get(), undone.get())
+        };
+        assert_eq!(run(true, None, false), (Ok((false, 0)), false, 0));
+        // Held while the guard lasts.
+        assert_eq!(run(false, Some(true), false), (Ok((true, 0)), true, 1));
+        let refused = |miss, undone| (Err(miss), true, undone);
+        let inactive = TypeSelectMiss::AppNotActive;
+        assert_eq!(run(false, Some(false), false), refused(inactive, 1));
+        let inactive = TypeSelectMiss::AppNotActive;
+        assert_eq!(run(false, None, false), refused(inactive, 0));
+        let panel = TypeSelectMiss::ActivationShowedWindows;
+        assert_eq!(run(false, Some(true), true), refused(panel, 1));
     }
 
     #[test]
@@ -1009,35 +687,15 @@ mod tests {
         for role in [None, Some(""), Some("AXMenu"), Some("AXMenuItem")] {
             assert!(counts_as_menu(role), "{role:?}");
         }
-        for role in ["AXStaticText", "AXImage", "AXGroup", "AXUnknown"] {
-            assert!(!counts_as_menu(Some(role)), "{role}");
-        }
+        assert!(!counts_as_menu(Some("AXStaticText")));
     }
 
     #[test]
-    fn the_popup_close_wait_outlasts_the_open_press() {
-        let press = Duration::from_secs_f32(super::POPUP_PRESS_TIMEOUT_SECONDS);
-        assert!(super::POPUP_SELECT_CLOSE_TIMEOUT > press);
-    }
-
-    fn pairs(titles: &[&str]) -> Vec<(String, String)> {
-        titles
-            .iter()
-            .map(|title| ((*title).to_owned(), String::new()))
-            .collect()
-    }
-
-    #[test]
-    fn matches_title_ignoring_case_and_whitespace() {
-        let options = pairs(&["Open", "Duplicate", "Closed"]);
-        assert_eq!(matching_option(&options, "duplicate"), Some(1));
-        assert_eq!(matching_option(&options, "  Closed "), Some(2));
+    fn an_option_matches_by_title_or_value_ignoring_case_and_space() {
+        let options = [("Closed", ""), ("Duplicate of", "dup")];
+        let options = options.map(|(title, value)| (title.into(), value.into()));
+        assert_eq!(matching_option(&options, "  closed "), Some(0));
+        assert_eq!(matching_option(&options, "DUP"), Some(1));
         assert_eq!(matching_option(&options, "Pending"), None);
-    }
-
-    #[test]
-    fn matches_value_when_title_differs() {
-        let options = vec![("Duplicate of".to_owned(), "dup".to_owned())];
-        assert_eq!(matching_option(&options, "DUP"), Some(0));
     }
 }

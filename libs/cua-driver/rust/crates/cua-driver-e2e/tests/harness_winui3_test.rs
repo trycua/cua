@@ -958,12 +958,6 @@ fn harness_winui3_text_drag_select() {
             refused.text()
         );
         assert_eq!(
-            refused.structured()["event_kind"],
-            "mouse_drag",
-            "WinUI3 background drag refusal names the wrong event kind: {}",
-            refused.structured()
-        );
-        assert_eq!(
             stable_text(&state_path, "txt-selectable-selection"),
             "",
             "refused background drag changed the selection"

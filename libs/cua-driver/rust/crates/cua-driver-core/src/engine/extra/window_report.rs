@@ -16,7 +16,7 @@ pub struct WindowReport {
     pub exe_path: Option<String>,
     pub exe_basename: Option<String>,
     pub exe_xaml_match: bool,
-    pub exe_xaml_evidence: XamlEvidence,
+    pub exe_xaml_evidence: ToolkitEvidence,
     pub windows: Vec<ReportedWindow>,
     pub focused_element: Option<ReportedFocus>,
     /// The exe verdict also covers a process with no visible window.
@@ -24,7 +24,7 @@ pub struct WindowReport {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct XamlEvidence {
+pub struct ToolkitEvidence {
     pub packaged_path: bool,
     pub xaml_descendant_class: bool,
 }

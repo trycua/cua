@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The native steps behind [`cua_driver_core::os_backend::OsBackend`]. Each
-//! asks the desktop one thing and returns what it said; the order of the
-//! steps, their state and the answer a client reads belong to core.
+//! The native steps behind [`cua_driver_core::os_backend::OsBackend`]. Their order, state and
+//! answers belong to core.
 
 pub(crate) mod agent_display;
 pub(crate) mod calc_cell;
@@ -11,6 +10,7 @@ pub(crate) mod click;
 pub(crate) mod cover;
 pub(crate) mod cursor;
 pub(crate) mod drag;
+pub(crate) mod foreground;
 pub(crate) mod frame;
 pub(crate) mod front;
 pub(crate) mod gate;
@@ -31,6 +31,7 @@ pub(crate) mod refuse;
 pub(crate) mod screen;
 pub(crate) mod scroll;
 pub(crate) mod text;
+pub(crate) mod timing;
 pub(crate) mod value;
 pub(crate) mod window_target;
 pub(crate) mod windows;

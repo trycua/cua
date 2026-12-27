@@ -25,6 +25,10 @@ impl Route {
         &self,
         answers: &[(ShotBackend, u64, AttemptOutcome)],
     ) -> (Option<ShotBackend>, Vec<(ShotBackend, AttemptOutcome)>) {
+        let backend = |name| {
+            let known = [Screencapturekit, Screencapture, Skylight];
+            known.into_iter().find(|b| b.name() == name).unwrap()
+        };
         let start = Instant::now();
         let clock = Cell::new(start);
         let deadline = start + Duration::from_millis(self.budget);
@@ -43,7 +47,10 @@ impl Route {
             }
         };
         let (image, attempts) = route(self.off_space, self.tool_off, deadline, || clock.get(), ask);
-        let attempts = attempts.iter().map(|a| (a.backend, a.outcome)).collect();
+        let attempts = attempts
+            .iter()
+            .map(|a| (backend(a.backend), a.outcome))
+            .collect();
         (image, attempts)
     }
 }
@@ -125,8 +132,8 @@ fn the_tool_runs_only_when_the_host_allows_it_and_there_is_time() {
 
 #[test]
 fn a_failure_names_every_backend_unless_the_time_ran_out() {
-    let attempt = |backend, outcome, detail: &str| ShotAttempt {
-        backend,
+    let attempt = |backend: ShotBackend, outcome, detail: &str| ShotAttempt {
+        backend: backend.name(),
         ms: 1,
         outcome,
         retake: false,
@@ -137,15 +144,14 @@ fn a_failure_names_every_backend_unless_the_time_ran_out() {
         attempt(Skylight, Error, "blank"),
     ];
     let took = Duration::from_millis(70);
+    let failed = failure(7, true, &attempts, took);
+    let failed = failed.fault().unwrap();
     assert_eq!(
-        failure(7, true, &attempts, took),
-        ShotFault::Failed(
-            "window 7 is on another Space; native: not listed; SkyLight capture: blank".to_owned()
-        )
+        failed.detail,
+        "window 7 is on another Space; screencapturekit: not listed; skylight: blank"
     );
+    assert_eq!(failed.reason, None);
     attempts.push(attempt(Screencapture, SkippedBudget, "late"));
-    assert_eq!(
-        failure(7, false, &attempts, took),
-        ShotFault::TimedOut(took)
-    );
+    let late = failure(7, false, &attempts, took);
+    assert_eq!(late.fault().unwrap().reason, Some("timed_out"));
 }

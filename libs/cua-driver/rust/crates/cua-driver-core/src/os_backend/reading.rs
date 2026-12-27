@@ -6,9 +6,9 @@
 //! the window system says of the window. [`crate::engine`] asks for them, and
 //! [`crate::wire`] words them.
 
-use super::{Pid, RawCapture, WindowId};
+use super::{RawCapture, Refusal, RefusalCode, WindowId};
 use crate::{
-    accessibility::{Frame, Node},
+    accessibility::{Frame, Node, TreeText},
     walk_budget::{WalkBudget, WalkOutcome},
     window_target::WindowTargetCandidate,
 };
@@ -27,26 +27,6 @@ pub enum PidWindow {
         /// Why a window of it can be missing.
         note: Option<String>,
     },
-}
-
-/// Why a window can't be read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WindowFault {
-    NotFound {
-        pid_alive: bool,
-    },
-    OwnedBy {
-        pid: Pid,
-        app: Option<String>,
-    },
-    /// The window system does not say whose it is.
-    Unattributed(String),
-    /// The call named only a process, and it has several windows.
-    Ambiguous(Vec<WindowTargetCandidate>),
-    /// The call named only a process, and it has no window.
-    NoWindow(Option<String>),
-    /// The window system did not answer for this long.
-    Unanswered(Duration),
 }
 
 /// How to walk a tree.
@@ -88,7 +68,7 @@ pub struct RawTree<S> {
     /// The rows element tokens resolve to; `None` when nothing proves that
     /// the walk read this window.
     pub snapshot: Option<S>,
-    pub markdown: String,
+    pub text: TreeText,
     pub walk: WalkOutcome,
     /// Whether every row of the window is in the tree.
     pub complete: bool,
@@ -97,41 +77,43 @@ pub struct RawTree<S> {
     pub source: TreeSource,
 }
 
-/// What each accessibility API says about the tree it gave.
+/// What the tree covers, and what is known of how it was read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TreeSource {
-    Ax {
-        scope: AxScope,
+    /// The tree of an app, in which the window was looked up.
+    App {
+        scope: TreeScope,
         /// Spent waiting for an app that was still launching.
         launch_wait: Duration,
     },
-    Uia {
+    /// The tree of the window itself.
+    Window {
         /// Why the provider was not asked.
         barred: Option<IntegrityBar>,
-        /// Read through the older MSAA, which cannot prove a state.
-        msaa: bool,
-        /// Chromium stops updating the tree of a window nobody can see.
+        /// Read through an older interface, which cannot prove a state.
+        legacy: bool,
+        /// A web engine stops updating the tree of a window nobody can see.
         occluded: bool,
     },
-    Atspi(AtspiSource),
+    Process(ProcessTree),
 }
 
 /// Whether an app's accessibility tree has the window a call named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AxScope {
+pub enum TreeScope {
     Matched,
     /// The window exists, and no accessibility window claims it.
     Unresolved {
         windows: usize,
         /// The code and name of the error that reading the windows gave.
         error: Option<(i32, &'static str)>,
-        seen: Option<AxEnumeration>,
+        seen: Option<TreeCount>,
     },
 }
 
 /// What an app's accessibility element listed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct AxEnumeration {
+pub struct TreeCount {
     pub children_count: usize,
     pub windows_count: usize,
     pub union_count: usize,
@@ -139,18 +121,18 @@ pub struct AxEnumeration {
     pub mapped_window_count: usize,
 }
 
-/// A process this one may not read or control.
+/// Why this process may not read or control another.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum IntegrityBar {
-    /// It runs at a higher integrity level.
-    Higher(String),
-    Unknown(String),
+pub struct IntegrityBar {
+    /// It runs at a higher integrity level, else its level is not known.
+    pub higher: bool,
+    pub why: String,
 }
 
-/// AT-SPI publishes one tree per process, and a session can have no bridge.
+/// One tree per process, which a session can lack.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct AtspiSource {
-    /// Read from AT-SPI. The X11 property fallback proves nothing.
+pub struct ProcessTree {
+    /// Read from the accessibility service. A fallback proves nothing.
     pub trusted: bool,
     /// The rows were proven to be of one top-level window.
     pub window_scoped: bool,
@@ -193,42 +175,14 @@ pub enum Extent {
     Unmatched,
 }
 
-/// Why a window has no image.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ShotFault {
-    Gone,
-    /// The image and the window's rectangle are not of one surface.
-    Mismatch(FrameMismatch),
-    Minimized(String),
-    /// Nothing proves which window the pixels are of.
-    Unidentified(String),
-    Locked(String),
-    TimedOut(Duration),
-    Failed(String),
-}
-
-impl From<anyhow::Error> for ShotFault {
-    fn from(error: anyhow::Error) -> Self {
-        if crate::screen_lock::is_screen_locked_error(&error) {
-            Self::Locked(error.to_string())
-        } else {
-            Self::Failed(error.to_string())
-        }
-    }
-}
-
-/// An image that is not a coherent 1x or 2x picture of a window's rectangle.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FrameMismatch {
-    pub window: (f64, f64),
-    pub image: (u32, u32),
-    pub scale: (f64, f64),
-}
+/// The reason of an image that is not a coherent 1x or 2x picture of its
+/// window's rectangle.
+pub const FRAME_MISMATCH: &str = "px_frame_mismatch";
 
 /// The capture pixels per point of an image of a `window` this many points
 /// large. Displays are 1x or 2x: any other ratio means that the image is of
 /// another surface, and a point mapped with it lands on the wrong one (#2237).
-pub fn backing_scale(window: (f64, f64), image: (u32, u32)) -> Result<f64, FrameMismatch> {
+pub fn backing_scale(window: (f64, f64), image: (u32, u32)) -> Result<f64, Refusal> {
     const ROUNDING: f64 = 0.03;
     let scale = (f64::from(image.0) / window.0, f64::from(image.1) / window.1);
     let nearest = if (scale.0 - 1.0).abs() <= (scale.0 - 2.0).abs() {
@@ -245,23 +199,26 @@ pub fn backing_scale(window: (f64, f64), image: (u32, u32)) -> Result<f64, Frame
     {
         Ok(nearest)
     } else {
-        Err(FrameMismatch {
-            window,
-            image,
-            scale,
-        })
+        Err(Refusal::new(
+            RefusalCode::CaptureUnavailable,
+            format!(
+                "the image is {}x{} and the window {:.0}x{:.0}, so it is of another surface",
+                image.0, image.1, window.0, window.1
+            ),
+        )
+        .reason(FRAME_MISMATCH))
     }
 }
 
 /// One capture, and every backend that was tried for it.
 pub struct ShotRead {
-    pub shot: Result<WindowShot, ShotFault>,
+    pub shot: Result<WindowShot, Refusal>,
     /// Empty where the OS has one way to capture.
     pub attempts: Vec<ShotAttempt>,
 }
 
-impl From<Result<WindowShot, ShotFault>> for ShotRead {
-    fn from(shot: Result<WindowShot, ShotFault>) -> Self {
+impl From<Result<WindowShot, Refusal>> for ShotRead {
+    fn from(shot: Result<WindowShot, Refusal>) -> Self {
         let attempts = Vec::new();
         Self { shot, attempts }
     }
@@ -269,22 +226,14 @@ impl From<Result<WindowShot, ShotFault>> for ShotRead {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ShotAttempt {
-    pub backend: ShotBackend,
+    /// Its published name.
+    pub backend: &'static str,
     pub ms: u64,
     pub outcome: AttemptOutcome,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub retake: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShotBackend {
-    Screencapturekit,
-    Screencapture,
-    Skylight,
-    Consent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -320,7 +269,7 @@ pub enum Renderer {
     #[default]
     System,
     Own,
-    Chromium,
+    Web,
 }
 
 /// What only one OS says about a window it reads.
@@ -365,9 +314,10 @@ mod tests {
 
     #[test]
     fn an_image_scales_to_its_window_only_at_one_or_two_pixels_per_point() {
-        assert_eq!(backing_scale((500., 400.), (500, 400)), Ok(1.0));
-        assert_eq!(backing_scale((500., 400.), (1000, 800)), Ok(2.0));
-        assert_eq!(backing_scale((333.4, 200.), (667, 400)), Ok(2.0));
+        let scale = |window, image| backing_scale(window, image).ok();
+        assert_eq!(scale((500., 400.), (500, 400)), Some(1.0));
+        assert_eq!(scale((500., 400.), (1000, 800)), Some(2.0));
+        assert_eq!(scale((333.4, 200.), (667, 400)), Some(2.0));
         // The parent of a panel, its shadow, and a window without a size.
         for (window, image) in [
             ((500., 400.), (1100, 880)),
@@ -375,7 +325,7 @@ mod tests {
             ((0., 0.), (500, 400)),
         ] {
             let wrong = backing_scale(window, image).unwrap_err();
-            assert_eq!((wrong.window, wrong.image), (window, image));
+            assert_eq!(wrong.fault().unwrap().reason, Some(FRAME_MISMATCH));
         }
     }
 }

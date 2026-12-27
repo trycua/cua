@@ -149,7 +149,6 @@ pub mod tool_args;
 pub mod tool_schema;
 pub mod typed_text;
 pub mod ui_tree_revision;
-pub mod unfocused_text;
 pub mod unsupported_platform;
 pub mod user_activity;
 pub mod walk_budget;

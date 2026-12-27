@@ -3,7 +3,8 @@
 
 //! Whose Windows token the driver uses, and at which integrity level.
 
-use cua_driver_core::os_backend::{PermissionReport, TokenOwner, WindowsPermissions};
+use cua_driver_core::os_backend::PermissionReport;
+use serde::Serialize;
 
 /// The process that runs the driver, as it was configured.
 #[derive(Clone, Default)]
@@ -12,6 +13,35 @@ pub(crate) struct Host {
     /// worker or an in-process SDK host, not the standalone daemon.
     pub(crate) owns_permission_ux: bool,
     pub(crate) bundle_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Facts {
+    elevated: bool,
+    integrity_level: &'static str,
+    integrity_level_rid: Option<u32>,
+    uia: bool,
+    post_message: bool,
+    source: Source,
+}
+
+/// The process whose token this is.
+#[derive(Default, Serialize)]
+struct Source {
+    attribution: &'static str,
+    /// The environment can claim this, which is why it only ever lowers what
+    /// the answer says.
+    embedded: bool,
+    /// Bare `cua-driver mcp`, a private worker, or an in-process SDK host.
+    direct_runtime: bool,
+    pid: u32,
+    parent_pid: Option<u32>,
+    session_id: Option<u32>,
+    executable: String,
+    note: &'static str,
+    /// Of a host that is not the standalone daemon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_bundle_id: Option<String>,
 }
 
 pub(super) async fn read(host: Host) -> PermissionReport {
@@ -23,23 +53,99 @@ pub(super) async fn read(host: Host) -> PermissionReport {
     let (integrity, parent_pid, executable) = native.await.unwrap_or_default();
     // Embedded mode only ever downgrades attribution, so a caller-controlled
     // env var can never claim standalone `driver-daemon` identity.
-    let owner = if cua_driver_core::embedded_mode() {
-        TokenOwner::Embedded
-    } else if host.owns_permission_ux {
-        TokenOwner::DirectRuntime
-    } else {
-        TokenOwner::Daemon
-    };
-    let from_environment = || std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok();
-    PermissionReport::Windows(Box::new(WindowsPermissions {
-        integrity,
-        owner,
-        host_bundle_id: host.bundle_id.or_else(from_environment),
+    let embedded = cua_driver_core::embedded_mode();
+    let direct_runtime = !embedded && host.owns_permission_ux;
+    let host_bundle_id = (embedded || direct_runtime).then(|| {
+        let from_environment = || std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok();
+        host.bundle_id.or_else(from_environment).unwrap_or_default()
+    });
+    let source = Source {
+        embedded,
+        direct_runtime,
         pid,
         parent_pid,
         session_id: crate::diagnostics::current_session_id(),
         executable,
-    }))
+        host_bundle_id,
+        ..Source::default()
+    };
+    let (text, facts) = report(integrity, source);
+    PermissionReport::new(text, facts)
+}
+
+fn integrity(rid: Option<u32>) -> (bool, &'static str) {
+    let name = match rid {
+        Some(0x0000) => "Untrusted",
+        Some(0x1000) => "Low",
+        Some(0x2000) => "Medium",
+        Some(0x2100) => "Medium+",
+        Some(0x3000) => "High",
+        Some(0x4000) => "System",
+        Some(_) => "Unknown",
+        None => "Unavailable",
+    };
+    (rid.is_some_and(|rid| rid >= 0x3000), name)
+}
+
+fn report(rid: Option<u32>, mut source: Source) -> (String, Facts) {
+    let (elevated, level) = integrity(rid);
+    let measured = match rid {
+        Some(rid) if elevated => format!("RID 0x{rid:04X}, elevated"),
+        Some(rid) => format!("RID 0x{rid:04X}, non-elevated"),
+        None => "token query failed".into(),
+    };
+    let mode;
+    (source.attribution, mode, source.note) = if source.embedded {
+        (
+            "host",
+            "embedded, ",
+            "Embedded mode: this integrity level belongs to the embedding host's driver process \
+             and reflects its Windows token, not a standalone `cua-driver serve` daemon.",
+        )
+    } else if source.direct_runtime {
+        (
+            "host",
+            "direct runtime, ",
+            "Direct runtime: this integrity level belongs to this process (for example bare \
+             `cua-driver mcp`, `--direct`, or an in-process SDK host), which inherits its \
+             launching process's Windows token without dropping privileges. One-shot `cua-driver \
+             call` commands route to the `cua-driver serve` daemon instead, so their integrity \
+             level can differ. Pass `--socket \\\\.\\pipe\\cua-driver` (or the local daemon's \
+             named pipe) to share the running daemon's token, or launch the MCP host elevated.",
+        )
+    } else {
+        (
+            "driver-daemon",
+            "",
+            "Standalone daemon: this integrity level belongs to the `cua-driver serve` process \
+             answering `cua-driver call` and `--socket` clients. Its elevation is set when the \
+             daemon starts (`RunLevel=Highest` under `cua-driver autostart`, or the launching \
+             shell's token when started manually). Bare `cua-driver mcp` in an interactive \
+             session owns a direct runtime and inherits its launcher's token instead.",
+        )
+    };
+    let session = source.session_id.map(|id| format!(", session {id}"));
+    let mut text = format!(
+        "Process integrity level: {level} ({measured})\n\
+         UIA accessibility: available (no special permission needed)\n\
+         PostMessage injection: available\n\
+         Answering process: {} ({mode}pid {}{})",
+        source.attribution,
+        source.pid,
+        session.unwrap_or_default(),
+    );
+    if source.host_bundle_id.is_some() {
+        text += &format!("\nNote: {}", source.note);
+    }
+    let facts = Facts {
+        elevated,
+        integrity_level: level,
+        integrity_level_rid: rid,
+        uia: true,
+        post_message: true,
+        source,
+    };
+    (text, facts)
 }
 
 fn current_parent_pid(pid: u32) -> Option<u32> {
@@ -60,57 +166,16 @@ fn current_executable(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-// `elevated` reports the answering process's actual token integrity
-// level, NOT the legacy `TokenIsElevated` UAC-elevation flag. The two
-// diverge in two important cases that matter to cua-driver:
-//
-//   1. RID-500 built-in Administrator — runs at High IL all the time
-//      because RID 500 has no UAC split token (FilterAdministratorToken=0
-//      default). `TokenIsElevated` returns false (never UAC-prompted)
-//      but the IL is High and admin-level access works fine.
-//
-//   2. Task-Scheduler-spawned processes registered at RunLevel=Highest
-//      and triggered by AtLogon — Task Scheduler hands out the user's
-//      full admin token without going through the UAC prompt path, so
-//      `TokenIsElevated` returns false while IL is High. This is the
-//      common case for cua-driver's autostart task on non-RID-500
-//      admin users — the daemon IS at High IL (cross-AppContainer UIA
-//      works, Calculator-class UWP apps drive cleanly) but the legacy
-//      flag reports it as a "standard user", which confused everyone
-//      tracking #1602 / #1601. See issue #1640.
-//
-// #1646 / dogfood-iteration-3: PR #1647's in-process windows-rs
-// implementation of TokenIntegrityLevel STILL misreported the IL.
-// Verified externally on the cuademo dogfood VM: a daemon at
-// demonstrably High IL (RID 0x3000 by direct PowerShell-C# Win32
-// read against the daemon's pid) was reported by the daemon's own
-// check_permissions as Medium IL (RID 0x2000). Both code paths used
-// identical Win32 APIs (OpenProcess + OpenProcessToken +
-// GetTokenInformation(TokenIntegrityLevel=25)), yet they disagreed.
-// Root cause unclear — possibly a subtle interaction between the
-// windows-rs crate's bindings and the named-pipe server's thread
-// security context, possibly a Vec-buffer alignment issue that
-// doesn't reproduce in standalone testing. RevertToSelf +
-// OpenProcess(GetCurrentProcessId()) didn't help.
-//
-// Pragmatic workaround: shell out to PowerShell and run the same
-// C# Win32 helper that's verified to return the correct IL. Cost
-// is one PowerShell spawn (~100-200ms) per check_permissions call,
-// which is acceptable — check_permissions is a low-frequency,
-// user-initiated diagnostic, not a hot path.
-
-/// Read the given process's token integrity level (RID) by shelling out
-/// to PowerShell and running a P/Invoke-based C# helper.
+/// The integrity level (RID) of the process's token, such as `0x3000` for
+/// High. `None` when PowerShell can't say.
 ///
-/// Returns `Some(rid)` on success (e.g. `0x3000` for High), `None` if
-/// PowerShell exits non-zero or stdout isn't a u32. Spawns one short-lived
-/// `powershell.exe` process per call; only used from `check_permissions`,
-/// which is a low-frequency, user-initiated diagnostic.
+/// Not the UAC flag `TokenIsElevated`: that is false for the built-in
+/// Administrator and for a task that runs at `RunLevel=Highest`, whose level is
+/// High all the same (#1640). And not the same three Win32 calls in process:
+/// on a daemon at High they answered Medium, for a reason never found, while
+/// this helper answered High (#1646). It costs a PowerShell start of 100-200
+/// ms, which only a diagnostic that a user asks for pays.
 fn read_self_integrity_level_via_powershell(pid: u32) -> Option<u32> {
-    // Inline the same C# helper we verified externally on the dogfood VM.
-    // Heredoc-wrap (`@" ... "@`) avoids shell-escape acrobatics around the
-    // C# braces / double-quotes. The `Write-Output` at the end is parsed
-    // as a plain integer.
     let script = format!(
         r#"
 $ErrorActionPreference = 'Stop'
@@ -156,9 +221,58 @@ if ($null -ne $rid) {{ Write-Output ([int]$rid) }}
         ])
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    let said = String::from_utf8_lossy(&out.stdout);
+    said.trim().parse().ok().filter(|_| out.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrity_levels_are_named_and_elevated_from_high() {
+        for (rid, elevated, label) in [
+            (Some(0x0000), false, "Untrusted"),
+            (Some(0x2100), false, "Medium+"),
+            (Some(0x3000), true, "High"),
+            (Some(0x4000), true, "System"),
+            (Some(0x2500), false, "Unknown"),
+            (Some(0x3500), true, "Unknown"),
+            (None, false, "Unavailable"),
+        ] {
+            assert_eq!(integrity(rid), (elevated, label), "{rid:?}");
+        }
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.trim().parse::<u32>().ok()
+
+    #[test]
+    fn the_report_says_whose_token_this_is() {
+        let said = |rid, source| {
+            let (text, facts) = report(rid, source);
+            (text, serde_json::to_value(facts).unwrap()["source"].take())
+        };
+        let source = || Source {
+            pid: 100,
+            session_id: Some(1),
+            ..Source::default()
+        };
+        let (text, facts) = said(Some(0x3000), source());
+        assert!(text.contains("High (RID 0x3000, elevated)"), "{text}");
+        assert!(
+            text.ends_with("driver-daemon (pid 100, session 1)"),
+            "{text}"
+        );
+        assert!(facts.get("host_bundle_id").is_none());
+        let host = Source {
+            direct_runtime: true,
+            host_bundle_id: Some(String::new()),
+            ..source()
+        };
+        let (text, facts) = said(Some(0x2000), host);
+        assert!(
+            text.contains("host (direct runtime, pid 100, session 1)"),
+            "{text}"
+        );
+        assert!(text.contains(r"--socket \\.\pipe\cua-driver"), "{text}");
+        assert_eq!(facts["host_bundle_id"], "");
+    }
 }

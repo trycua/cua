@@ -44,7 +44,7 @@ mod native {
     use crate::os::{
         backend::{Native, ToolState},
         permissions::Host,
-        target::resolve_cursor_key,
+        target::cursor_key,
     };
     use cua_driver_core::{
         tool::Tool,
@@ -160,7 +160,7 @@ mod native {
             cursor_overlay::settings::SavedCursorDefaults,
             |args| {
                 let call = cua_driver_core::call::Call::parse(args);
-                cursor_overlay::OVERLAY.is_enabled(&resolve_cursor_key(&call))
+                cursor_overlay::OVERLAY.is_enabled(&cursor_key(&call))
             },
         );
         let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(

@@ -392,7 +392,7 @@ pub fn run_permissions_host_request_if_requested() -> Option<i32> {
             probe_direct_capture,
         ),
     );
-    let result = cua_driver_core::wire::permissions(result);
+    let result = cua_driver_core::protocol::ToolResult::from(result);
     let payload = match serde_json::to_vec(&result) {
         Ok(payload) => payload,
         Err(error) => {

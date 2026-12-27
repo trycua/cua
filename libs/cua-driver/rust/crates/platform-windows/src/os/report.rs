@@ -9,9 +9,10 @@
 //! Session 0 see nothing (cross-session HWNDs return empty class names); this
 //! gives the same view from inside the daemon process.
 
-use crate::input;
+use super::blocking;
+use crate::input::{self, keyboard};
 use cua_driver_core::os_backend::{
-    ExtraAnswer, Refusal, ReportedWindow, WindowReport, XamlEvidence,
+    ExtraAnswer, Refusal, ReportedWindow, ToolkitEvidence, WindowReport,
 };
 use windows::{
     core::BOOL,
@@ -26,10 +27,8 @@ use windows::{
 };
 
 pub(super) async fn read(pid: u32) -> Result<ExtraAnswer, Refusal> {
-    let report = tokio::task::spawn_blocking(move || report(pid)).await;
-    Ok(ExtraAnswer::WindowReport(Box::new(
-        report.map_err(Refusal::task)?,
-    )))
+    let report = blocking(move || report(pid)).await;
+    Ok(ExtraAnswer::WindowReport(Box::new(report?)))
 }
 
 fn report(pid: u32) -> WindowReport {
@@ -42,13 +41,15 @@ fn report(pid: u32) -> WindowReport {
     // Use the router's own helpers so this report matches its routing.
     let owned = top_level_windows(pid);
     let windows: Vec<ReportedWindow> = owned.iter().map(|&hwnd| window(hwnd)).collect();
-    let packaged_path = exe_path.as_deref().is_some_and(input::is_packaged_exe_path);
+    let packaged_path = exe_path
+        .as_deref()
+        .is_some_and(keyboard::is_packaged_exe_path);
     let xaml_descendant_class = windows.iter().any(|window| window.xaml_descendant_match);
     // An unambiguous UWP basename decides alone; an ambiguous one
     // (`notepad.exe`) needs corroboration — see `AMBIGUOUS_XAML_HOST_EXES`.
     let exe_xaml_match = exe_path
         .as_deref()
-        .is_some_and(|path| input::exe_path_routes_as_xaml(path, || xaml_descendant_class));
+        .is_some_and(|path| keyboard::exe_path_routes_as_xaml(path, || xaml_descendant_class));
     let daemon_pid = std::process::id();
     WindowReport {
         pid,
@@ -58,7 +59,7 @@ fn report(pid: u32) -> WindowReport {
         exe_path,
         exe_basename,
         exe_xaml_match,
-        exe_xaml_evidence: XamlEvidence {
+        exe_xaml_evidence: ToolkitEvidence {
             packaged_path,
             xaml_descendant_class,
         },
@@ -89,7 +90,9 @@ fn window(hwnd: u64) -> ReportedWindow {
     ReportedWindow {
         hwnd: hwnd as i64,
         title: text(&title, length),
-        xaml_class_match: class_name.as_deref().is_some_and(input::is_xaml_host_class),
+        xaml_class_match: class_name
+            .as_deref()
+            .is_some_and(keyboard::is_xaml_host_class),
         xaml_descendant_match: input::has_xaml_descendant_window(hwnd),
         class_name,
     }

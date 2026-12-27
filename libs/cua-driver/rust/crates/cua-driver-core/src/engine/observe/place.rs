@@ -35,7 +35,7 @@ pub(crate) fn rows(
     facts: Option<&WindowFacts>,
 ) -> bool {
     let elements = std::mem::take(&mut rows.elements);
-    let TreeSource::Atspi(source) = source else {
+    let TreeSource::Process(source) = source else {
         rows.elements = match shown {
             Some(shown) => {
                 let ([x, y, ..], _) = shown;

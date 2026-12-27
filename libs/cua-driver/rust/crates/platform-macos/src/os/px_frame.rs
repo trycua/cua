@@ -1,22 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The one place that turns window-local screenshot pixels into screen
-//! coordinates for the pixel rungs (`click`, `drag`, `scroll`).
-//!
-//! Issue #2237: each of those tools carried a byte-identical copy of this
-//! translation, and every copy silently reinterpreted window-local pixels as
-//! screen-absolute when `window_bounds_by_id` returned `None`. A dismissed
-//! Open/Save panel's coordinates then landed on whatever was behind it — a
-//! misclick reported as success. There is no safe fallback here: without the
-//! window's origin there is nothing to add the local point to, so a missing or
-//! stale window is a refusal.
+//! The one place that turns window screenshot pixels into screen points. A missing window is a
+//! refusal, never a guess (#2237).
 
 use crate::{
     capture,
-    windows::{describe_window, WindowBounds, WindowDescription},
+    windows::{self, describe_window, WindowBounds, WindowDescription},
 };
-use cua_driver_core::os_backend::{backing_scale, InputFault, Refusal, ShotFault};
+use cua_driver_core::os_backend::{backing_scale, PixelPoint, Refusal, RefusalCode};
 
 /// A window's screen origin plus the physical-pixels-per-logical-point scale
 /// of its `screencapture` output.
@@ -29,9 +21,7 @@ pub struct WindowPxFrame {
 }
 
 impl WindowPxFrame {
-    /// The screen point and the window-local point of a window-local capture
-    /// pixel. Routed clicks post the first as the event location and stamp the
-    /// second as its window location, as a real click carries them.
+    /// The screen point and the window-local point of a capture pixel.
     pub fn to_screen(&self, cx: f64, cy: f64) -> ((f64, f64), (f64, f64)) {
         let (lx, ly) = (cx / self.scale, cy / self.scale);
         ((self.bounds.x + lx, self.bounds.y + ly), (lx, ly))
@@ -47,37 +37,43 @@ pub fn refuse_outside(
     if lx >= 0.0 && ly >= 0.0 && lx <= bounds.width && ly <= bounds.height {
         return Ok(());
     }
-    let whole = |value: f64| value.round() as i32;
-    Err(InputFault::PointOutside {
-        window: wid.into(),
-        screen: (whole(bounds.x + lx), whole(bounds.y + ly)),
-        at: (whole(lx), whole(ly)),
-        bounds: [bounds.x, bounds.y, bounds.width, bounds.height].map(whole),
-    }
-    .into())
+    Err(outside(wid, (lx, ly), bounds))
 }
 
-/// Where `window_id` is and how large its capture pixels are. Sheets, panels
-/// and every other window whose capture can disagree with its bounds (#2237,
-/// #9254) are measured with a capture. Blocks.
-pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, ShotFault> {
+pub(crate) fn outside(wid: u32, (lx, ly): (f64, f64), bounds: &WindowBounds) -> Refusal {
+    let whole = |value: f64| value.round() as i32;
+    let (width, height) = (whole(bounds.width), whole(bounds.height));
+    Refusal::new(
+        RefusalCode::InvalidArguments,
+        format!("the point is outside window {wid}, which is {width}x{height} points"),
+    )
+    .reason("point_outside_window")
+    .target(None, u64::from(wid))
+    .at(PixelPoint {
+        window: (whole(lx), whole(ly)),
+        screen: Some((whole(bounds.x + lx), whole(bounds.y + ly))),
+    })
+}
+
+/// Where `window_id` is and how large its capture pixels are. A sheet or panel is measured with a
+/// capture (#2237, #9254). Blocks.
+pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, Refusal> {
     resolve(None, window_id).map(|(frame, _)| frame)
 }
 
 fn resolve(
     pid: Option<i32>,
     window_id: u32,
-) -> Result<(WindowPxFrame, WindowDescription), ShotFault> {
+) -> Result<(WindowPxFrame, WindowDescription), Refusal> {
     let window = describe_window(window_id)
         .filter(|window| framed(window, pid))
-        .ok_or(ShotFault::Gone)?;
+        .ok_or_else(|| windows::gone(window_id))?;
     let bounds = window.bounds.clone();
     let (native_size, scale) = match capture::computed_window_size(&window) {
         Some(computed) => computed,
         None => {
             let size = capture::native_image(&window)?.dimensions()?;
-            let scale = backing_scale((bounds.width, bounds.height), size);
-            (size, scale.map_err(ShotFault::Mismatch)?)
+            (size, backing_scale((bounds.width, bounds.height), size)?)
         }
     };
     let frame = WindowPxFrame {
@@ -88,9 +84,7 @@ fn resolve(
     Ok((frame, window))
 }
 
-/// Whether `window` is `pid`'s and has a rectangle. WindowServer rows without
-/// `kCGWindowBounds` read as 0×0, which would put the window at the screen's
-/// origin.
+/// Whether `window` is `pid`'s and has a rectangle: rows without bounds read as 0×0.
 fn framed(window: &WindowDescription, pid: Option<i32>) -> bool {
     let WindowBounds {
         x,
@@ -104,14 +98,6 @@ fn framed(window: &WindowDescription, pid: Option<i32>) -> bool {
         && height > 0.0
 }
 
-/// The shared refusal for a pixel action whose window cannot be framed.
-pub fn refusal(window_id: u32, fault: ShotFault) -> Refusal {
-    Refusal::PixelFrame {
-        window: window_id.into(),
-        fault,
-    }
-}
-
 /// `window_id`'s frame, and the facts it was read from, so that the caller's
 /// gate need not read them again.
 pub(crate) async fn resolve_or_refuse(
@@ -119,12 +105,8 @@ pub(crate) async fn resolve_or_refuse(
     window_id: u32,
 ) -> Result<(WindowPxFrame, WindowDescription), Refusal> {
     let lookup = move || resolve(Some(pid), window_id);
-    match cua_driver_core::desktop_state::spawn_blocking(lookup).await {
-        Ok(resolved) => resolved.map_err(|fault| refusal(window_id, fault)),
-        Err(e) => Err(Refusal::failed(format!(
-            "window frame lookup for window_id {window_id} failed: {e}. Not dispatching."
-        ))),
-    }
+    let resolved = cua_driver_core::desktop_state::spawn_blocking(lookup).await;
+    resolved.map_err(Refusal::task)?
 }
 
 #[cfg(test)]

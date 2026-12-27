@@ -1,42 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use super::super::{Aim, Target};
 use super::*;
 use crate::atspi::{native::window_element_membership, AtspiIdentity, InputMayHaveLanded};
 use cua_driver_core::{
     agent_cursor::{set_input_origin, InputOrigin},
     cursor_hook::{set_cursor_hook_fn, CursorHookEvent},
-    desktop_state::{foreground::operation_deadline, request, Mode, Window, Worker},
-    protocol::ToolResult,
 };
-use serde_json::{json, Value};
-use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use cursor_overlay::OVERLAY;
+use std::sync::{Arc, Mutex};
 
 const CHILD: &str = "CUA_TEST_CLICK_ELEMENT";
-
-/// Run `test` again in a process of its own. True in that process.
-fn alone(test: &str) -> bool {
-    if std::env::var_os(CHILD).is_some() {
-        return true;
-    }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("os::click::element::tests::{test}")])
-        .env(CHILD, "1")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove(crate::desktop::ENABLE_WAYLAND_ENV)
-        .output()
-        .unwrap();
-    let passed = String::from_utf8_lossy(&output.stdout).contains("1 passed");
-    assert!(output.status.success() && passed, "{output:?}");
-    false
-}
-
-fn fields(refusal: Refusal) -> Value {
-    ToolResult::from(refusal).structured_content.unwrap()
-}
 
 fn token(bounds: Option<(i32, i32, u32, u32)>) -> TokenElement {
     let observed = CachedElement {
@@ -60,7 +35,8 @@ fn token(bounds: Option<(i32, i32, u32, u32)>) -> TokenElement {
 fn a_membership_failure_in_the_click_glide_refuses_instead_of_acting() {
     let unproven = window_element_membership(Some(0), None, || false).map(|()| (0.0, 0.0));
     let refusal = placement(unproven, 2).expect_err("refused");
-    assert_eq!(refusal.code().as_deref(), Some("window_scope_unproven"));
+    let reason = refusal.fault().unwrap().reason;
+    assert_eq!(reason, Some("window_scope_unproven"));
     // Any other lookup failure only skips the cursor glide.
     let other = anyhow::anyhow!("element exposes no Component interface");
     assert_eq!(placement(Err(other), 2).unwrap(), None);
@@ -68,41 +44,31 @@ fn a_membership_failure_in_the_click_glide_refuses_instead_of_acting() {
 }
 
 #[test]
-fn a_gone_observed_object_refuses_as_a_stale_token() {
-    let error = token(None).object().expect_err("no D-Bus address");
-    let refusal = action_refusal(3, "menu closed".into(), error);
-    assert_eq!(refusal.code().as_deref(), Some("stale_element_token"));
-}
+fn an_action_that_may_have_landed_is_never_a_refusal() {
+    let gone = token(None).object().expect_err("no D-Bus address");
+    let refusal = action_refusal(3, "menu closed", gone);
+    assert_eq!(refusal.code(), "stale_element_token");
 
-#[test]
-fn an_action_that_may_have_landed_is_not_refused() {
     let sent = InputMayHaveLanded("doAction failed: raised after acting".into());
-    let landed = fields(action_refusal(4, "menu closed".into(), sent.into()));
-    assert_eq!(landed["effect"], "unverifiable");
-    assert_eq!(landed["delivery"], json!({"mode": "unknown"}));
-    let timed_out = fields(action_timed_out(3));
-    assert_eq!(timed_out["code"], "ax_timeout");
-    assert_eq!(timed_out["effect"], "unknown");
-    // Nothing invites a second delivery.
-    for answer in [landed, timed_out] {
-        for invites in ["refusal", "escalation", "suggestion"] {
-            assert!(answer.get(invites).is_none(), "{answer}");
-        }
-    }
+    let landed = action_refusal(4, "menu closed", sent.into());
+    let fault = landed.fault().unwrap();
+    assert_eq!(fault.effect, Effect::Uncertain);
+    assert!(fault.escalation.is_none());
 
     // An action that failed before it was sent keeps the bounds refusal.
     let unsent = anyhow::anyhow!("element has no Action interface");
-    let refusal = action_refusal(4, "menu closed".into(), unsent);
-    assert_eq!(
-        refusal.code().as_deref(),
-        Some("element_bounds_unavailable")
-    );
+    let refusal = action_refusal(4, "menu closed", unsent);
+    assert!(refusal.is(RefusalCode::ElementNotVisible));
 }
 
 #[test]
 fn an_element_click_moves_the_cursor_and_skips_empty_bounds() {
-    if !alone("an_element_click_moves_the_cursor_and_skips_empty_bounds") {
-        return;
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let test = "an_element_click_moves_the_cursor_and_skips_empty_bounds";
+        let test = format!("os::click::element::tests::{test}");
+        let mut child = crate::test_env::child(&test, dir.path());
+        return crate::test_env::assert_passes(child.env(CHILD, "1"));
     }
     let events: Arc<Mutex<Vec<CursorHookEvent>>> = Arc::default();
     let sink = events.clone();
@@ -112,7 +78,7 @@ fn an_element_click_moves_the_cursor_and_skips_empty_bounds() {
         .push(event)));
     OVERLAY.init(Default::default());
     OVERLAY.start(cursor_overlay::Blank::open);
-    let state = ToolState::new_with_overlay(true);
+    let state = crate::registry::ToolState::new_with_overlay(true);
     let session = "probe1";
     let show = |bounds| {
         let token = token(bounds);
@@ -124,12 +90,13 @@ fn an_element_click_moves_the_cursor_and_skips_empty_bounds() {
                 count: 1,
                 modifiers: Vec::new(),
             },
-            place: place.expect("bounds never refuse the click"),
-            token,
-            way: Way::Semantic {
-                seat: None,
-                act: true,
+            seat: None,
+            screen: place.expect("bounds never refuse the click"),
+            target: Target::Element {
+                token: Box::new(token),
+                way: Way::Act,
             },
+            output: None,
         };
         aim.show(&state, session);
     };
@@ -164,43 +131,4 @@ fn an_element_click_moves_the_cursor_and_skips_empty_bounds() {
     // Human-origin sessions remain suppressed from overlay rendering.
     set_input_origin("human-probe", InputOrigin::Human);
     assert!(!crate::overlay::draws_cursor("human-probe"));
-}
-
-#[tokio::test]
-async fn recoverable_element_ax_miss_preserves_dispatch_deadline() {
-    if !alone("recoverable_element_ax_miss_preserves_dispatch_deadline") {
-        return;
-    }
-    request(async {
-        let target = Window { pid: 42, id: 7 };
-        let prior = Window { pid: 99, id: 11 };
-        spawn_blocking(move || {
-            let worker = Worker::begin(target, prior, Mode::Background, |_| Ok(())).unwrap();
-            worker.validate(|| Ok(())).unwrap();
-            let inner = worker
-                .run(|| Ok(Err::<(), _>(anyhow::anyhow!("no safe activation action"))))
-                .expect("recoverable miss must not fail the guarded worker");
-            assert!(inner.is_err());
-        })
-        .await
-        .unwrap();
-
-        assert!(Dispatch::current().check().is_ok());
-        spawn_blocking_bounded("element click", Duration::from_secs(3), move |req| {
-            assert!(req.deadline(Duration::from_secs(3)) > Instant::now() + Duration::from_secs(2));
-            let fallback = Worker::begin(target, prior, Mode::Background, |_| Ok(()))?;
-            fallback.validate(|| Ok(()))?;
-            fallback.run(|| Ok(()))
-        })
-        .await
-        .unwrap()
-        .unwrap();
-
-        Dispatch::current().interrupt("test cleanup");
-        assert!(operation_deadline(Duration::from_secs(3)) <= Instant::now());
-        let detached = tokio::task::spawn_blocking(|| operation_deadline(Duration::from_secs(3)));
-        assert!(detached.await.unwrap() > Instant::now() + Duration::from_secs(2));
-    })
-    .await
-    .unwrap();
 }

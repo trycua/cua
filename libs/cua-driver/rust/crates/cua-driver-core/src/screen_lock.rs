@@ -7,7 +7,7 @@
 
 use crate::{
     background_input::refusal_codes,
-    os_backend::{Refusal, Withheld},
+    os_backend::{Refusal, RefusalCode},
     protocol::ToolResult,
     tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
 };
@@ -16,9 +16,6 @@ use serde_json::Value;
 
 pub(crate) const SCREEN_LOCKED_CODE: &str = refusal_codes::SCREEN_LOCKED;
 const LOCK_UNKNOWN_PREFIX: &str = "foreground_unavailable: the lock state is unknown";
-pub(crate) const CAPTURE_SCREEN_LOCKED_SUGGESTION: &str =
-    "Unlock the session and retry to capture a fresh \
-    screenshot, or read the accessibility tree with include_screenshot:false.";
 
 /// Typed error returned when an operation is refused because the Linux session
 /// screen is locked or its screensaver is active.
@@ -160,19 +157,15 @@ pub fn capture_with_lock_preserving_fallback<T>(
 /// The refusal a lock-refusal error string stands for, or `None` if `text` is
 /// not one.
 pub fn refusal_from_message(text: &str) -> Option<Refusal> {
-    let withheld = if is_screen_locked_message(text) {
-        Withheld::ScreenLocked
+    let code = if is_screen_locked_message(text) {
+        RefusalCode::ScreenLocked
     } else if text.starts_with(LOCK_UNKNOWN_PREFIX) {
-        Withheld::LockUnknown
+        RefusalCode::ForegroundUnavailable
     } else {
         return None;
     };
-    Some(withheld(text.to_owned()).into())
-}
-
-/// The refusal a lock error stands for; any other error keeps its message.
-pub fn refusal_from_error(error: anyhow::Error) -> Refusal {
-    refusal_from_message(&error.to_string()).unwrap_or(Refusal::Failed(error))
+    let detail = text.split_once(": ").map_or(text, |(_, detail)| detail);
+    Some(Refusal::new(code, detail.to_owned()))
 }
 
 /// Guard isolated input at tool entry, including nested script calls. `probe`
@@ -244,7 +237,7 @@ impl<T: Tool> Tool for ScreenLockGuardTool<T> {
                     LockState::Unknown(format!("lock check task failed: {error}"))
                 });
             if let Err(error) = admit(scope, &locked, None) {
-                return refusal_from_error(error).into();
+                return Refusal::from(error).into();
             }
         }
         self.inner.invoke_recorded(args, click).await
@@ -341,7 +334,7 @@ mod tests {
         let unknown =
             refusal_from_message("foreground_unavailable: the lock state is unknown (timeout)")
                 .unwrap();
-        assert_eq!(unknown.code().as_deref(), Some("foreground_unavailable"));
+        assert_eq!(unknown.code(), "foreground_unavailable");
 
         assert!(refusal_from_message("screen_locked_other: nope").is_none());
         assert!(refusal_from_message("foreground_unavailable: window lost focus").is_none());

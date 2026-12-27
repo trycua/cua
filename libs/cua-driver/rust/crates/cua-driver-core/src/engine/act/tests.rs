@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! The order of the native steps, on the desktop that isn't there.
+
+use super::*;
+use crate::{
+    action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
+    call::Call,
+    delivery::DeliveryMode,
+    element_token::ResolvedElement,
+    engine::observe::window::tests::{Desktop as Screen, Fake},
+    os_backend::*,
+};
+use async_trait::async_trait;
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+
+type Os = Fake<'l'>;
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// What the fake desktop does with input.
+#[derive(Default)]
+pub(crate) struct Acts {
+    log: Log,
+    /// Accessibility does it by itself.
+    a11y: bool,
+    /// Even a foreground call reaches the target from behind.
+    behind: bool,
+    /// The input itself fails.
+    fails: bool,
+    field: Mutex<TextField>,
+}
+
+/// A text field that shows what it is typed.
+#[derive(Default)]
+struct TextField {
+    text: String,
+    selected: bool,
+    /// How many of the characters it takes.
+    takes: usize,
+    /// It does not say what it holds.
+    silent: bool,
+    /// Its value can be written after all.
+    written: bool,
+    /// It accepts a written value and keeps its own.
+    stubborn: bool,
+}
+
+pub(crate) struct Guard(Log);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("give back".to_owned());
+    }
+}
+
+impl Foreground for Guard {
+    fn after(&self) -> AfterRelease {
+        let log = self.0.clone();
+        Box::new(move |sent| {
+            log.lock().unwrap().push("look".to_owned());
+            sent.note("A window opened.")
+        })
+    }
+}
+
+impl Acts {
+    fn say(&self, step: impl Into<String>) {
+        self.log.lock().unwrap().push(step.into());
+    }
+
+    pub fn acquire(&self, front: &str) -> Result<Guard, Refusal> {
+        self.say(format!("take {front}"));
+        Ok(Guard(self.log.clone()))
+    }
+
+    fn send(&self, step: impl Into<String>, mode: ActualDelivery) -> Sent {
+        self.say(step);
+        let sent = DeliveryOutcome::sent(ActionTransport::LinuxXTest, mode);
+        (!self.fails)
+            .then_some(sent)
+            .ok_or_else(|| Refusal::failed("no pointer"))
+    }
+
+    fn attempt(&self) -> Result<Attempt, Refusal> {
+        if self.a11y {
+            return self
+                .send("a11y", ActualDelivery::Background)
+                .map(Attempt::Done);
+        }
+        self.say("a11y can't");
+        Ok(Attempt::Fallback)
+    }
+}
+
+use ActualDelivery::{Background as Behind, Foreground as Front};
+
+#[async_trait]
+impl<const OS: char, T: Send + Sync + 'static> Perform<T> for Fake<OS> {
+    type Aim = ();
+    async fn aim(&self, _: &Input<Self, T>) -> Result<(), Refusal> {
+        self.0.acts.say("aim");
+        Ok(())
+    }
+    async fn show(&self, _: &Aimed<Self, T>) {
+        self.0.acts.say("show");
+    }
+    fn front(&self, _: &Aimed<Self, T>) -> Option<&'static str> {
+        (!self.0.acts.behind).then_some("window")
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Clicks for Fake<OS> {
+    async fn control_press(&self, _: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+        self.0.acts.attempt()
+    }
+    async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Sent {
+        let step = format!("{} behind", act.input.action.action);
+        self.0.acts.send(step, Behind)
+    }
+    fn fg_pointer(&self, _: &Guard, _: &Aimed<Self, Click>) -> Sent {
+        self.0.acts.send("press in front", Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Hovers for Fake<OS> {
+    async fn bg_hover(&self, _: Aimed<Self, Hover>) -> Sent {
+        self.0.acts.send("hover behind", Behind)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Drags for Fake<OS> {
+    fn drag_ends(&self, act: &Aimed<Self, Drag>) -> [(f64, f64); 2] {
+        act.input.ends(2.0)
+    }
+    async fn bg_drag(&self, _: Aimed<Self, Drag>, path: &DragPath) -> Sent {
+        let points: Vec<_> = path.points().collect();
+        self.0.acts.send(format!("drag behind {points:?}"), Behind)
+    }
+    fn fg_drag(&self, _: &Guard, _: &Aimed<Self, Drag>, path: &DragPath) -> Sent {
+        let points: Vec<_> = path.points().collect();
+        self.0.acts.send(format!("drag in front {points:?}"), Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Scrolls for Fake<OS> {
+    async fn bg_scroll(&self, _: Aimed<Self, Scroll>) -> Sent {
+        self.0.acts.send("scroll behind", Behind)
+    }
+    fn fg_scroll(&self, _: &Guard, _: &Aimed<Self, Scroll>) -> Sent {
+        self.0.acts.send("scroll in front", Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Keys for Fake<OS> {
+    async fn bg_key(&self, _: Aimed<Self, Key>) -> Sent {
+        self.0.acts.send("key behind", Behind)
+    }
+    fn fg_key(&self, _: &Guard, _: &Aimed<Self, Key>) -> Sent {
+        self.0.acts.send("key in front", Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Types for Fake<OS> {
+    async fn control_insert_text(&self, _: &mut Aimed<Self, Text>) -> Result<Attempt, Refusal> {
+        self.0.acts.attempt()
+    }
+    async fn bg_text(&self, _: Aimed<Self, Text>) -> Sent {
+        self.0.acts.send("text behind", Behind)
+    }
+    fn fg_text(&self, _: &Guard, _: &Aimed<Self, Text>) -> Sent {
+        self.0.acts.send("text in front", Front)
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Menus for Fake<OS> {
+    async fn control_menu(&self, _: &Menu) -> Result<Attempt, Refusal> {
+        self.0.acts.attempt()
+    }
+    fn menu_front(&self, _: &Menu) -> Result<&'static str, Refusal> {
+        Ok("menu")
+    }
+    fn fg_menu(&self, _: &Guard, _: &Menu) -> Sent {
+        self.0.acts.send("menu in front", Front)
+    }
+}
+
+/// Announces at once, so that nothing here waits for a silent field.
+struct Now(u32);
+impl SignalToken for Now {
+    fn wait(&mut self, limit: std::time::Duration) {
+        self.0 += 1;
+        if self.0 > 2 {
+            std::thread::sleep(limit);
+        }
+    }
+}
+
+#[async_trait]
+impl<const OS: char> Values for Fake<OS> {
+    async fn control_set_value(&self, act: &mut Aimed<Self, String>) -> Result<Written, Refusal> {
+        let acts = &self.0.acts;
+        if !acts.a11y {
+            return Ok(Written::NeedsTyping);
+        }
+        let mut field = acts.field.lock().unwrap();
+        if !field.stubborn {
+            field.text = act.input.action.clone();
+        }
+        drop(field);
+        acts.send("a11y", Behind).map(Written::Accepted)
+    }
+    type KeyHold = Guard;
+    async fn hold_keys<J>(&self, act: Aimed<Self, String>, job: J) -> Sent
+    where
+        J: FnOnce(&Guard, &Aimed<Self, String>) -> Sent + Send + 'static,
+    {
+        self.0.acts.say("hold keys");
+        job(&Guard(self.0.acts.log.clone()), &act)
+    }
+    fn typed_by(&self, _: &Held<'_, Self>) -> ActionTransport {
+        ActionTransport::LinuxXTest
+    }
+    fn control_focus(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+        self.0.acts.say("focus");
+        Ok(())
+    }
+    fn control_read_value(&self, _: &Aimed<Self, String>) -> Option<String> {
+        let field = self.0.acts.field.lock().unwrap();
+        (!field.silent).then(|| field.text.clone())
+    }
+    fn watch_value(&self, _: &Aimed<Self, String>) -> impl SignalToken {
+        Now(0)
+    }
+    fn select_value(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+        self.0.acts.say("select");
+        self.0.acts.field.lock().unwrap().selected = true;
+        Ok(())
+    }
+    fn send_text_chunk(
+        &self,
+        _: &Held<'_, Self>,
+        _: &Aimed<Self, String>,
+        text: &str,
+    ) -> Result<(), Refusal> {
+        self.0.acts.say(format!("type {text}"));
+        let mut field = self.0.acts.field.lock().unwrap();
+        for char in text.chars().take(field.takes) {
+            if std::mem::take(&mut field.selected) {
+                field.text.clear();
+            }
+            field.text.push(char);
+        }
+        field.takes = field.takes.saturating_sub(text.chars().count());
+        Ok(())
+    }
+    fn delete_selection(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+        self.0.acts.say("delete");
+        self.0.acts.field.lock().unwrap().text.clear();
+        Ok(())
+    }
+    fn commit_value(
+        &self,
+        _: &Held<'_, Self>,
+        _: &Aimed<Self, String>,
+    ) -> Result<Committed, Refusal> {
+        self.0.acts.say("commit");
+        Ok(Committed::default())
+    }
+    fn without_keys(&self, _: &Aimed<Self, String>) -> Option<Sent> {
+        let written = self.0.acts.field.lock().unwrap().written;
+        written.then(|| self.0.acts.send("write instead", Behind))
+    }
+}
+
+fn os(acts: Acts) -> Os {
+    let mut screen = Screen::default();
+    screen.acts = acts;
+    Fake(Arc::new(screen))
+}
+
+fn input<T>(action: T, delivery: DeliveryMode) -> Input<Os, T> {
+    let mut call = Call::parse(&json!({}));
+    call.delivery = delivery;
+    Input {
+        call,
+        action,
+        desktop: false,
+        pid: 4,
+        window_id: Some(9),
+        element: ResolvedElement::None,
+        point: None,
+    }
+}
+
+fn press() -> Click {
+    Click {
+        button: "left".into(),
+        count: 1,
+        modifiers: Vec::new(),
+        action: "press".into(),
+        debug_image_out: None,
+        recorded: None,
+    }
+}
+
+fn steps(os: &Os) -> Vec<String> {
+    std::mem::take(&mut *os.0.acts.log.lock().unwrap())
+}
+
+const FRONT: DeliveryMode = DeliveryMode::Foreground;
+const BEHIND: DeliveryMode = DeliveryMode::BackgroundStrict;
+
+#[tokio::test]
+async fn the_foreground_is_taken_once_after_the_target_is_proven_and_given_back() {
+    let desk = os(Acts::default());
+    let sent = click(&desk, input(press(), FRONT)).await.unwrap();
+    let held = [
+        "aim",
+        "show",
+        "a11y can't",
+        "take window",
+        "press in front",
+        "give back",
+        "look",
+    ];
+    assert_eq!(steps(&desk), held);
+    assert_eq!(sent.notes, ["A window opened."]);
+    // It is given back when the input fails, too.
+    let broken = os(Acts {
+        fails: true,
+        ..Acts::default()
+    });
+    assert!(click(&broken, input(press(), FRONT)).await.is_err());
+    assert_eq!(steps(&broken), held[..6]);
+}
+
+#[tokio::test]
+async fn the_foreground_is_left_alone_when_the_target_is_reached_without_it() {
+    let desk = os(Acts::default());
+    click(&desk, input(press(), BEHIND)).await.unwrap();
+    assert_eq!(steps(&desk), ["aim", "show", "a11y can't", "press behind"]);
+    let anyway = os(Acts {
+        behind: true,
+        ..Acts::default()
+    });
+    click(&anyway, input(press(), FRONT)).await.unwrap();
+    assert_eq!(steps(&anyway).last().unwrap(), "press behind");
+    let accessible = os(Acts {
+        a11y: true,
+        ..Acts::default()
+    });
+    click(&accessible, input(press(), FRONT)).await.unwrap();
+    assert_eq!(steps(&accessible), ["aim", "show", "a11y"]);
+}
+
+#[tokio::test]
+async fn both_kinds_of_drag_take_the_same_path() {
+    for (delivery, step) in [(FRONT, "drag in front"), (BEHIND, "drag behind")] {
+        let desk = os(Acts::default());
+        let drag_to = Drag {
+            to: (5.0, 0.0),
+            button: "left".into(),
+            modifiers: Vec::new(),
+            duration_ms: 0,
+            steps: 2,
+        };
+        let mut call = input(drag_to, delivery);
+        call.point = Some((1.0, 0.0));
+        drag(&desk, call).await.unwrap();
+        let sent = format!("{step} [(6.0, 0.0), (10.0, 0.0)]");
+        assert!(steps(&desk).contains(&sent));
+    }
+}
+
+/// The click that places the focus is a whole action of its own, and ends
+/// before the keys take the foreground.
+#[tokio::test]
+async fn keys_at_a_point_follow_a_click_there() {
+    let desk = os(Acts::default());
+    let text = Text {
+        text: "hi".into(),
+        delay_ms: None,
+        locked: false,
+    };
+    let mut call = input(text, FRONT);
+    call.point = Some((1.0, 2.0));
+    type_text(&desk, call).await.unwrap();
+    let steps = steps(&desk).join(", ");
+    let place = "aim, show, aim, show, a11y can't, take window, press in front, give back, look";
+    let keys = "a11y can't, take window, text in front, give back, look";
+    assert_eq!(steps, format!("{place}, {keys}"));
+}
+
+#[tokio::test]
+async fn a_menu_goes_to_the_front_only_when_accessibility_can_t_choose() {
+    let choose = || Menu {
+        pid: 4,
+        window_id: 9,
+        path: vec!["File".into()],
+        delivery: BEHIND,
+        prompt: crate::security_prompt::PromptInput::Refuse,
+    };
+    let desk = os(Acts::default());
+    menu(&desk, choose()).await.unwrap();
+    let held = [
+        "a11y can't",
+        "take menu",
+        "menu in front",
+        "give back",
+        "look",
+    ];
+    assert_eq!(steps(&desk), held);
+    let accessible = os(Acts {
+        a11y: true,
+        ..Acts::default()
+    });
+    menu(&accessible, choose()).await.unwrap();
+    assert_eq!(steps(&accessible), ["a11y"]);
+}
+
+fn field(text: &str, takes: usize) -> TextField {
+    TextField {
+        text: text.to_owned(),
+        takes,
+        ..TextField::default()
+    }
+}
+
+async fn typed(field: TextField, value: &str, delivery: DeliveryMode) -> (Sent, Vec<String>) {
+    let desk = os(Acts {
+        field: Mutex::new(field),
+        ..Acts::default()
+    });
+    let sent = set_value(&desk, input(value.to_owned(), delivery)).await;
+    (sent, steps(&desk).split_off(2))
+}
+
+#[tokio::test]
+async fn an_accepted_write_counts_once_the_control_shows_it() {
+    let desk = os(Acts {
+        a11y: true,
+        ..Acts::default()
+    });
+    let sent = set_value(&desk, input("40".to_owned(), BEHIND))
+        .await
+        .unwrap();
+    assert_eq!(steps(&desk), ["aim", "show", "a11y"]);
+    assert_eq!(
+        sent.record.evidence[0].kind,
+        EvidenceKind::AccessibilityReadback
+    );
+
+    let field = TextField {
+        text: "10".into(),
+        stubborn: true,
+        ..TextField::default()
+    };
+    let desk = os(Acts {
+        a11y: true,
+        field: Mutex::new(field),
+        ..Acts::default()
+    });
+    let sent = set_value(&desk, input("40".to_owned(), BEHIND)).await;
+    let sent = sent.unwrap();
+    assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
+    assert_eq!(sent.notes, [notes::reads_back("10")]);
+}
+
+#[tokio::test]
+async fn a_value_is_typed_over_the_old_one_after_its_first_key_showed() {
+    for (delivery, hold) in [(BEHIND, "hold keys"), (FRONT, "take window")] {
+        let (sent, steps) = typed(field("old", 9), "new", delivery).await;
+        let sent = sent.unwrap();
+        let all = [
+            hold,
+            "focus",
+            "select",
+            "type n",
+            "type ew",
+            "commit",
+            "give back",
+        ];
+        assert_eq!(steps[..7], all);
+        assert_eq!(sent.record.delivered_count, Some(3));
+        assert_eq!(sent.record.evidence.len(), 1);
+    }
+}
+
+/// Seeing "a" proves no key when "a" was there before.
+#[tokio::test]
+async fn old_text_that_looks_like_the_first_key_is_deleted_first() {
+    let (sent, steps) = typed(field("a", 9), "ab", BEHIND).await;
+    assert!(sent.is_ok());
+    assert_eq!(steps[2..6], ["select", "delete", "type a", "type b"]);
+    let (sent, steps) = typed(field("old", 9), "", BEHIND).await;
+    assert!(sent.is_ok());
+    assert_eq!(steps[2..5], ["select", "delete", "commit"]);
+    assert!(!needs_clear("", "a") && !needs_clear("ab", "a") && needs_clear("a", "ab"));
+}
+
+fn needs_clear(current: &str, value: &str) -> bool {
+    value::needs_clear_first(current, value)
+}
+
+#[tokio::test]
+async fn typing_stops_when_the_first_key_never_shows() {
+    let (sent, steps) = typed(field("old", 0), "new", BEHIND).await;
+    let refusal = sent.unwrap_err();
+    assert_eq!(refusal.fault().unwrap().reason, Some("keys_not_received"));
+    assert_eq!(refusal.fault().unwrap().effect, Effect::Failed);
+    assert_eq!(steps[2..], ["select", "type n", "give back"]);
+    let writable = TextField {
+        written: true,
+        ..field("old", 0)
+    };
+    let (sent, steps) = typed(writable, "new", BEHIND).await;
+    assert!(sent.is_ok());
+    assert_eq!(steps[3..], ["type n", "write instead", "give back"]);
+}
+
+#[tokio::test]
+async fn text_that_did_not_all_show_is_never_called_a_success() {
+    let (sent, _) = typed(field("", 1), "ab", BEHIND).await;
+    let refusal = sent.unwrap_err();
+    assert_eq!(refusal.fault().unwrap().effect, Effect::Uncertain);
+}
+
+#[tokio::test]
+async fn a_field_that_never_says_what_it_holds_takes_the_value_unseen() {
+    let silent = TextField {
+        silent: true,
+        ..field("", 9)
+    };
+    let (sent, steps) = typed(silent, "secret", BEHIND).await;
+    assert!(sent.unwrap().record.evidence.is_empty());
+    assert_eq!(steps[2..5], ["select", "type secret", "commit"]);
+}

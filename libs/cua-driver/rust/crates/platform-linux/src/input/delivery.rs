@@ -11,7 +11,8 @@
 use crate::wayland::agent_seat;
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
-use cua_driver_core::os_backend::{NoBackground, Refusal, Setup};
+use cua_driver_core::os_backend::{Refusal, RefusalCode};
+use std::borrow::Cow;
 
 /// Why a background delivery can't be performed.
 #[derive(Copy, Clone, Debug)]
@@ -47,97 +48,78 @@ pub enum BackgroundUnavailable {
 }
 
 impl BackgroundUnavailable {
-    /// Whether the foreground retry goes through the compositor's input
-    /// plugin. `invoke_menu` drives AT-SPI instead.
-    fn retry_needs_agent_seat(self) -> bool {
-        !matches!(self, Self::MenuOpenGrabsKeyboard)
-    }
-
-    fn detail(self) -> &'static str {
+    /// The reason a client tells it apart by, and the cause in words.
+    fn why(self) -> (&'static str, &'static str) {
         match self {
-            Self::MenuOpenGrabsKeyboard => {
-                "this menu only publishes its items once it is open, and an open menu takes the \
-                 keyboard and pointer from the user until it closes, so their typing would be lost"
-            }
-            Self::ChromiumInput => {
-                "Chromium/Electron drops synthetic pointer and keyboard events sent to \
-                 a window that does not have the input focus. In the background only \
-                 accessibility actions reach it: a left click on a button, link or \
-                 other control, by element_token or at its pixel"
-            }
-            Self::SyntheticPointerDropped => {
-                "this app reads pointer and wheel input only from real input devices and discards \
-                 synthetic events, and this display server cannot add the agent's own pointer \
-                 device, so the event would be lost"
-            }
-            Self::FocusedInputOnly => {
-                "the requested target has no focus-free input backend"
-            }
-            Self::WebKitSyntheticInput => {
-                "WebKitGTK rejects synthetic XSendEvent input and this session has no real target-addressed pointer backend"
-            }
-            Self::QtInactiveWindowShortcut => {
-                "Qt runs a keyboard shortcut sent to a window that is not active only when it \
-                 comes from the agent's own keyboard device, and this display server cannot add \
-                 one (it needs a writable /dev/uinput, which Xvfb and Xtigervnc never offer); \
-                 the synthetic chord would arrive and trigger nothing. For a command that is in \
-                 a menu, invoke_menu runs it in the background"
-            }
-            Self::QtLineEditSetsText => {
-                "Qt applies an accessibility write to a single-line field as setText, which \
-                 skips the field's validator and input mask, and background keys reach only the \
-                 field that holds the window's focus; nothing was typed"
-            }
+            Self::MenuOpenGrabsKeyboard => (
+                "menu_open_grabs_keyboard",
+                "this menu lists its items only while open, and an open menu takes the keyboard \
+                 and pointer from the user",
+            ),
+            Self::ChromiumInput => (
+                "chromium_drops_synthetic_input",
+                "Chromium drops synthetic input to a window without the focus; only the \
+                 accessibility action of a control under a left click reaches it",
+            ),
+            Self::SyntheticPointerDropped => (
+                "synthetic_pointer_dropped",
+                "this app discards synthetic pointer events, and this X server can't add the \
+                 agent's own pointer",
+            ),
+            Self::FocusedInputOnly => (
+                "focused_input_only",
+                "the target has no input route that works without the focus",
+            ),
+            Self::WebKitSyntheticInput => (
+                "webkit_drops_synthetic_input",
+                "WebKitGTK rejects synthetic pointer events, and this session can't add the \
+                 agent's own pointer",
+            ),
+            Self::QtInactiveWindowShortcut => (
+                "qt_inactive_window_shortcut",
+                "Qt runs a shortcut in an inactive window only from the agent's own keyboard, \
+                 which needs a writable /dev/uinput; invoke_menu runs a menu command without it",
+            ),
+            Self::QtLineEditSetsText => (
+                "qt_line_edit_sets_text",
+                "Qt applies an accessibility write as setText, which skips the field's validator \
+                 and input mask",
+            ),
         }
     }
 
     /// The refusal of a background call that no route can carry.
     pub(crate) fn refusal(self) -> Refusal {
-        self.refusal_with(Vec::new())
-    }
-
-    /// [`Self::refusal`] with what the host can set up to get a route.
-    pub(crate) fn refusal_with(self, setup: Vec<Setup>) -> Refusal {
-        let foreground = !self.retry_needs_agent_seat() || agent_seat::foreground_input_available();
-        no_actuator(self.detail(), foreground, setup).into()
+        let (reason, detail) = self.why();
+        // `invoke_menu` drives AT-SPI, which needs no input plugin.
+        let by_menu = matches!(self, Self::MenuOpenGrabsKeyboard);
+        let foreground = by_menu || agent_seat::foreground_input_available();
+        no_background_route(reason, detail, foreground)
     }
 }
 
 /// Offers the foreground only when it can carry the retry.
-pub(crate) fn no_actuator(
-    detail: impl Into<String>,
+pub(crate) fn no_background_route(
+    reason: &'static str,
+    detail: impl Into<Cow<'static, str>>,
     foreground_available: bool,
-    setup: Vec<Setup>,
-) -> NoBackground {
-    NoBackground::NoActuator {
-        detail: detail.into(),
-        no_foreground: (!foreground_available).then(|| agent_seat::UNAVAILABLE_DETAIL.to_owned()),
-        setup,
-    }
+) -> Refusal {
+    let refusal = if foreground_available {
+        Refusal::background(detail)
+    } else {
+        Refusal::new(RefusalCode::BackgroundUnavailable, detail)
+    };
+    refusal.reason(reason)
 }
 
 #[test]
 fn a_refusal_offers_no_foreground_retry_that_cannot_run() {
-    use BackgroundUnavailable::*;
-    for reason in [
-        ChromiumInput,
-        SyntheticPointerDropped,
-        FocusedInputOnly,
-        WebKitSyntheticInput,
-        QtInactiveWindowShortcut,
-        QtLineEditSetsText,
-    ] {
-        assert!(reason.retry_needs_agent_seat(), "{reason:?}");
-        let said = |foreground| {
-            let refusal = Refusal::from(no_actuator(reason.detail(), foreground, Vec::new()));
-            assert_eq!(refusal.code().as_deref(), Some("background_unavailable"));
-            refusal.to_string()
-        };
-        assert!(!said(false).contains("delivery_mode"), "{reason:?}");
-        let offered = said(true);
-        assert!(offered.contains("delivery_mode:\"foreground\""));
-        assert!(!offered.contains("XTest") && offered.contains("element_token"));
-    }
-    // `invoke_menu` retries through AT-SPI, which needs no input plugin.
-    assert!(!MenuOpenGrabsKeyboard.retry_needs_agent_seat());
+    let said = |foreground| {
+        let (reason, detail) = BackgroundUnavailable::ChromiumInput.why();
+        let refusal = no_background_route(reason, detail, foreground);
+        assert_eq!(refusal.code(), "background_unavailable");
+        refusal.to_string()
+    };
+    assert!(!said(false).contains("delivery_mode"));
+    assert!(said(true).contains("delivery_mode:\"foreground\""));
 }

@@ -112,12 +112,9 @@ fn assert_no_capture(response: &cua_driver_testkit::ToolResponse, code: &str) {
         .all(|item| item["type"] != "image"));
 }
 
-/// A refusal with exactly this code: some routes report it as a structured
-/// field, others as the prefix of a generic tool failure.
+/// A refusal with exactly this code.
 fn refused_with(response: &cua_driver_testkit::ToolResponse, code: &str) -> bool {
-    response.is_error()
-        && (response.structured()["code"] == code
-            || response.text().starts_with(&format!("{code}:")))
+    response.is_error() && response.structured()["code"] == code
 }
 
 #[test]
@@ -234,10 +231,7 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
         "pid": std::process::id(), "window_id": windows[0]["window_id"], "include_accessibility_tree": false,
     }));
     assert!(
-        wrong_owner.is_error()
-            && wrong_owner
-                .text()
-                .contains("is stale or no longer running; refresh list_windows"),
+        refused_with(&wrong_owner, "window_not_found"),
         "{}",
         wrong_owner.text()
     );
@@ -381,13 +375,13 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
         "bring_to_front",
         json!({"pid": std::process::id(), "window_id": covered["window_id"]}),
     );
-    assert!(response.is_error(), "{}", response.text());
-    assert_eq!(
-        response.text(),
-        format!(
-            "foreground_unavailable: window {} no longer exists or belongs to another process",
-            covered["window_id"]
-        )
+    assert!(
+        refused_with(&response, "foreground_unavailable")
+            && response
+                .text()
+                .contains("no longer exists or belongs to another process"),
+        "{}",
+        response.text()
     );
     assert_eq!(
         z_index(&mut driver),

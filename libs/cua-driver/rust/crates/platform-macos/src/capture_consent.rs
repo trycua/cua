@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn a_verified_grant_counts_as_consent_without_an_approvals_entry() {
-        use cua_driver_core::os_backend::TccIdentity;
+        use crate::permissions::answer::TccIdentity;
         let home = tempfile::tempdir().expect("tempdir");
         let file = home.path().join("ScreenCaptureApprovals.plist");
         let bundle = Path::new("/Applications/CuaDriver.app");

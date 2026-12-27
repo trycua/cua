@@ -242,7 +242,9 @@ impl ToolErrorClass {
     /// `None` so the caller picks the generic fallback for its shape.
     pub fn from_wire_code(code: &str) -> Option<Self> {
         Some(match code {
-            "background_unavailable" | "background_occluded" => Self::BackgroundUnavailable,
+            "background_unavailable" | "background_uipi_blocked" | "target_occluded" => {
+                Self::BackgroundUnavailable
+            }
             "permission_denied"
             | "accessibility_permission_denied"
             | "screen_recording_permission_denied"
@@ -266,8 +268,8 @@ impl ToolErrorClass {
             | "target_changed"
             | "desktop_changed"
             | "browser_binding_stale" => Self::TargetStale,
-            "window_target_not_found"
-            | "window_id_not_found"
+            "window_not_found"
+            | "window_pid_mismatch"
             | "window_target_resolution_failed"
             | "ambiguous_window_target" => Self::WindowNotFound,
             "session_not_started"
@@ -1511,7 +1513,7 @@ mod observation_tests {
                 ToolErrorClass::AuthorizationRequired,
             ),
             ("stale_element_token", ToolErrorClass::TargetStale),
-            ("window_target_not_found", ToolErrorClass::WindowNotFound),
+            ("window_not_found", ToolErrorClass::WindowNotFound),
             ("session_ended", ToolErrorClass::SessionError),
         ] {
             assert_eq!(

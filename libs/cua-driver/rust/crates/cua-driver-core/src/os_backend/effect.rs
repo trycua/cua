@@ -7,7 +7,7 @@
 
 use crate::{
     desktop_state::{desktop, DesktopSnapshot},
-    engine::activate::Activation,
+    os_backend::DeliveryOutcome,
 };
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,20 @@ pub trait SignalToken {
     /// Block until the announcement or for at most `limit`. An early return is
     /// harmless: only a read-back says that the effect is there.
     fn wait(&mut self, limit: Duration);
+}
+
+/// For an effect nothing announces: it is read again only when the time is up.
+pub struct NothingToWaitFor;
+impl SignalToken for NothingToWaitFor {
+    fn wait(&mut self, limit: Duration) {
+        std::thread::sleep(limit);
+    }
+}
+
+impl<S: SignalToken> SignalToken for &mut S {
+    fn wait(&mut self, limit: Duration) {
+        (**self).wait(limit);
+    }
 }
 
 /// The desktop event feed as a signal: any structural change ends the wait. A
@@ -75,22 +89,20 @@ pub fn wait_for_effect<S: SignalToken, T, E>(
 }
 
 /// The foreground, held by one call. Dropping it gives back whatever was
-/// borrowed to get it. `bring_to_front` borrows nothing: its window stays.
-pub trait Foreground: Send {
-    /// What getting it did, and what was seen of it.
-    fn activation(&self) -> Activation;
-}
-
-/// Nothing was borrowed.
-impl Foreground for Activation {
-    fn activation(&self) -> Activation {
-        self.clone()
+/// borrowed to get it.
+pub trait Foreground {
+    /// Asked for while it is still held, and applied to the outcome once it
+    /// was given back: what the call saw happen to the desktop.
+    fn after(&self) -> AfterRelease {
+        Box::new(|sent| sent)
     }
 }
 
+pub type AfterRelease = Box<dyn FnOnce(DeliveryOutcome) -> DeliveryOutcome + Send>;
+
 /// Run `body` while `acquire`'s guard holds the foreground. The guard is
 /// dropped on every way out of `body`.
-pub fn with_foreground<G, T, E>(
+pub(crate) fn with_foreground<G, T, E>(
     acquire: impl FnOnce() -> Result<G, E>,
     body: impl FnOnce(&G) -> Result<T, E>,
 ) -> Result<T, E> {

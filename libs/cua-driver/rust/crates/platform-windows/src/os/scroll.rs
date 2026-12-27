@@ -4,28 +4,28 @@
 //! `scroll`: a UIA scroll of the element, a wheel at the point, or scrollbar
 //! messages to the window.
 
-use super::{
-    backend::Native,
-    target::{
-        background_guard, input_window, position_keyboard_cursor, refuse_if_unanswered,
-        refuse_if_window_unanswered,
-    },
+use super::{backend::Native, blocking, in_front, on_desktop, posted, target::Target};
+use crate::focus::{self, Front, Fronted, Purpose};
+use crate::input::{
+    delivery::{self, Event},
+    mouse, NoActivateGuard,
 };
-use crate::input::{delivery, inject, mouse, NoActivateGuard};
-use crate::uia::snapshot::RetainedElement;
 use async_trait::async_trait;
 use cua_driver_contract::{ScrollBy, ScrollDirection};
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
     desktop_state::spawn_blocking,
-    element_token::ResolvedElement,
-    os_backend::{DeliveryOutcome, Event, Input, Perform, Refusal, Scroll},
+    os_backend::{
+        Aimed, Attempt, DeliveryOutcome, Input, Perform, Refusal, RefusalCode, Scroll, Scrolls,
+    },
 };
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
 
 pub(crate) struct Aim {
-    hwnd: u64,
+    target: Target,
+    /// The point on the screen, if the call names one.
+    at: Option<(i32, i32)>,
     /// A background wheel for the panel under the point.
     wheel: Option<Wheel>,
 }
@@ -35,25 +35,7 @@ struct Wheel {
     at: (i32, i32),
     /// Where the window's bitmap began when the point was resolved.
     origin: (i32, i32),
-    _guard: Option<NoActivateGuard>,
-}
-
-// An indexed action may already have reached the UIA provider. Never
-// substitute a posted wheel for it, even when a point was also supplied.
-fn explicit_wheel_point(indexed: bool, window: Option<u64>, hwnd: u64, (x, y): (f64, f64)) -> bool {
-    !indexed && window == Some(hwnd) && x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0
-}
-
-#[test]
-fn background_wheel_never_replays_an_indexed_scroll_or_guesses_a_window() {
-    assert!(explicit_wheel_point(false, Some(7), 7, (0.0, 1.5)));
-    assert!(!explicit_wheel_point(true, Some(7), 7, (0.0, 1.5)));
-    assert!(!explicit_wheel_point(false, None, 7, (0.0, 1.5)));
-    assert!(!explicit_wheel_point(false, Some(8), 7, (0.0, 1.5)));
-    for invalid in [-0.1, f64::NAN, f64::INFINITY] {
-        assert!(!explicit_wheel_point(false, Some(7), 7, (invalid, 1.5)));
-        assert!(!explicit_wheel_point(false, Some(7), 7, (0.0, invalid)));
-    }
+    _still: NoActivateGuard,
 }
 
 /// The wheel detents of about one page.
@@ -77,52 +59,101 @@ impl Perform<Scroll> for Native {
 
     async fn on_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
-        let (sx, sy) = (x as i32, y as i32);
         // On the desktop a page is one detent too.
         let (ticks, horizontal) = detents(&input.action, 1);
-        spawn_blocking(move || mouse::send_wheel_synthesized(sx, sy, ticks, horizontal))
-            .await
-            .map_err(Refusal::task)??;
-        Ok(DeliveryOutcome::untargeted(
-            ActionTransport::WindowsSendInput,
-        ))
+        blocking(move || mouse::wheel((x as i32, y as i32), ticks, horizontal)).await??;
+        Ok(on_desktop())
     }
 
     async fn aim(&self, input: &Input<Self, Scroll>) -> Result<Aim, Refusal> {
-        refuse_if_unanswered(input.pid, input.window_id, element(input), "scroll").await?;
-        let hwnd = input_window(input.pid, input.window_id).await?;
-        let wheel = match input.point {
-            Some(point) if input.call.delivery.is_background() && input.index().is_none() => {
-                Some(self.wheel(input, hwnd, point).await?)
+        let target = Target::of(input).await?;
+        target.refuse_unready(false).await?;
+        let (mut at, mut wheel) = (None, None);
+        if input.point.is_some() {
+            // An indexed action may already have reached the UIA provider.
+            // Never substitute a posted wheel for it, even when a point was
+            // also supplied.
+            if input.call.delivery.is_foreground() {
+                at = Some(self.window_point(input, target.hwnd)?);
+            } else if target.element.is_none() {
+                wheel = Some(self.wheel(input, &target).await?);
             }
-            _ => None,
-        };
-        Ok(Aim { hwnd, wheel })
+        }
+        Ok(Aim { target, at, wheel })
     }
 
     /// Only a wheel has a place the user could look at.
-    async fn show(&self, input: &Input<Self, Scroll>, aim: &Aim) {
-        if let Some(Wheel { at: (x, y), .. }) = aim.wheel {
-            let at = Some((x.into(), y.into()));
-            position_keyboard_cursor(&self.state, &input.call, aim.hwnd, at).await;
+    async fn show(&self, act: &Aimed<Self, Scroll>) {
+        if let Some(Wheel { at, .. }) = act.aim.wheel {
+            self.show_keys(&act.input.call, act.aim.target.hwnd, Some(at));
         }
     }
 
-    async fn behind(
-        &self,
-        input: Input<Self, Scroll>,
-        Aim { hwnd, wheel }: Aim,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        if let Some(wheel) = wheel {
-            return turn_wheel(&input, hwnd, wheel).await;
+    fn front(&self, act: &Aimed<Self, Scroll>) -> Option<Front> {
+        act.aim.target.front(Purpose::Pointer)
+    }
+}
+
+#[async_trait]
+impl Scrolls for Native {
+    /// WebView2/Tauri hosts can expose the indexed scroll container through
+    /// UIA while their top-level HWND ignores WM_VSCROLL. The message path
+    /// remains the fallback for native Win32 scrollbars. A Chromium top
+    /// level is refused only after this route fails, never before it.
+    async fn control_scroll(&self, act: &mut Aimed<Self, Scroll>) -> Result<Attempt, Refusal> {
+        let target = &act.aim.target;
+        let Some(element) = target.element().filter(|element| element.is_uia()).cloned() else {
+            return Ok(Attempt::Fallback);
+        };
+        let background = act.input.call.delivery.is_background();
+        let still = if background {
+            Some(target.hold_inactive().await?)
+        } else {
+            None
+        };
+        let (hwnd, action) = (target.hwnd, &act.input.action);
+        let (direction, amount) = (action.direction.as_str(), action.amount as u32);
+        let scrolled = spawn_blocking(move || {
+            let _still = still;
+            // Its release gives the front back if the host took it all the same.
+            let front = background.then(|| focus::behind(HWND(hwnd as *mut _)));
+            let front = front.transpose()?;
+            // Shield the host from self-activating while the scroll is handled
+            // (same mechanism as the UIA Invoke path). Skipped when the target
+            // already is the foreground window: nothing can be stolen then, and
+            // disabling the window the user is in would swallow their input.
+            let own = root(HWND(hwnd as *mut _));
+            let shielded = front.as_ref().is_some_and(|(_, front)| root(*front) != own);
+            let shield = if shielded { hwnd as isize } else { 0 };
+            let settle = std::time::Duration::from_millis(if background { 50 } else { 0 });
+            unsafe {
+                crate::uia::scroll::scroll_element(
+                    element.as_ptr(),
+                    direction,
+                    amount,
+                    shield,
+                    settle,
+                )
+            }
+        });
+        if !matches!(scrolled.await, Ok(Ok(()))) {
+            return Ok(Attempt::Fallback);
         }
-        if let Some(done) = scroll_element(&input, hwnd).await? {
-            return Ok(done);
+        let done = DeliveryOutcome::sent(
+            ActionTransport::WindowsUiaScroll,
+            ActualDelivery::Background,
+        );
+        Ok(Attempt::Done(done.by("UIA Scroll")))
+    }
+
+    async fn bg_scroll(&self, act: Aimed<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+        let Aimed { input, aim } = act;
+        let hwnd = aim.target.hwnd;
+        if let Some(wheel) = aim.wheel {
+            return turn_wheel(&input.action, aim.target, wheel).await;
         }
         // WM_VSCROLL/HSCROLL addresses the window's own scrollbar, not a point.
-        // It is silently dropped by Chromium and may be by GTK. The refusal
-        // names a real recovery: the foreground wheel below reaches the
-        // Chromium/GTK targets PostMessage can't.
+        // It is silently dropped by Chromium and may be by GTK.
         if input.point.is_some() || !delivery::posted_input_reaches(hwnd, Event::Scroll) {
             return Err(delivery::dropped(hwnd, Event::Scroll));
         }
@@ -131,96 +162,66 @@ impl Perform<Scroll> for Native {
             by,
             amount,
         } = input.action;
-        spawn_blocking(move || post_scrollbar(hwnd, direction, by, amount))
-            .await
-            .map_err(Refusal::task)??;
+        blocking(move || post_scrollbar(hwnd, direction, by, amount)).await??;
         Ok(DeliveryOutcome::sent(
             ActionTransport::WindowsTargetedInjection,
             ActualDelivery::Unknown,
         ))
     }
 
-    /// SendInput MOUSEEVENTF_WHEEL at the point, or at the target window's
-    /// screen center. The wheel routes to the window under the cursor —
-    /// queue-origin input Chromium/GTK accept — so it lands where PostMessage
-    /// WM_*SCROLL is dropped.
-    async fn in_front(
+    /// A wheel at the point, or at the window's center. It is routed to the
+    /// window under the pointer as queue-origin input, which Chromium and GTK
+    /// accept.
+    fn fg_scroll(
         &self,
-        input: Input<Self, Scroll>,
-        Aim { hwnd, .. }: Aim,
+        _front: &Fronted,
+        act: &Aimed<Self, Scroll>,
     ) -> Result<DeliveryOutcome, Refusal> {
-        if let Some(done) = scroll_element(&input, hwnd).await? {
-            return Ok(done);
-        }
-        let pid = input.pid;
-        let (x, y) = match input.point {
-            Some(point) => self.window_point(&input.call, pid, hwnd, point)?,
-            None => spawn_blocking(move || window_center(pid, hwnd))
-                .await
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    Refusal::failed(format!(
-                        "scroll: could not resolve on-screen bounds for window {hwnd:#x} \
-                         (pid {pid}) to target the wheel. The window may be minimized or \
-                         off-screen — call bring_to_front first."
-                    ))
-                })?,
-        };
-        let (ticks, horizontal) = detents(&input.action, PAGE);
-        spawn_blocking(move || mouse::send_wheel_synthesized(x, y, ticks, horizontal))
-            .await
-            .map_err(Refusal::task)??;
-        let sent = DeliveryOutcome::sent(ActionTransport::WindowsSendInput, input.call.delivery);
-        Ok(sent.at(x.into(), y.into()))
-    }
-}
-
-fn element(input: &Input<Native, Scroll>) -> Option<&RetainedElement> {
-    match &input.element {
-        ResolvedElement::Element { element, .. } => Some(element),
-        ResolvedElement::None => None,
+        let target = &act.aim.target;
+        let center = || window_center(target.pid, target.hwnd);
+        let at = act.aim.at.or_else(center).ok_or_else(|| {
+            let detail = "the window has no bounds on the screen to turn the wheel in";
+            target.refusal(RefusalCode::ForegroundUnavailable, detail)
+        })?;
+        let (ticks, horizontal) = detents(&act.input.action, PAGE);
+        mouse::wheel(at, ticks, horizontal)?;
+        let sent = in_front();
+        Ok(sent.at(at.0.into(), at.1.into()))
     }
 }
 
 impl Native {
     /// WM_*SCROLL addresses the window's scrollbar. Chromium instead needs a
     /// wheel message for the specific panel under the point.
-    async fn wheel(
-        &self,
-        input: &Input<Self, Scroll>,
-        hwnd: u64,
-        point: (f64, f64),
-    ) -> Result<Wheel, Refusal> {
-        if !explicit_wheel_point(false, input.window_id, hwnd, point)
+    async fn wheel(&self, input: &Input<Self, Scroll>, target: &Target) -> Result<Wheel, Refusal> {
+        let hwnd = target.hwnd;
+        let inside = |(x, y): (f64, f64)| x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0;
+        if input.window_id.is_none()
+            || !input.point.is_some_and(inside)
             || !crate::input::is_chromium_target_window(hwnd)
         {
             return Err(delivery::dropped(hwnd, Event::Scroll));
         }
-        let (px, py) = self.bitmap_point(&input.call, input.pid, hwnd, point)?;
-        let refuse = |cause| delivery::injection_failed(hwnd, Event::Scroll, &cause);
+        let (px, py) = self.bitmap_point(input, hwnd)?;
         let origin = crate::capture::window_capture_origin(hwnd)
-            .ok_or_else(|| refuse(anyhow::anyhow!("Window origin unavailable. No wheel sent.")))?;
-        let at = origin
-            .0
-            .checked_add(px)
-            .zip(origin.1.checked_add(py))
-            .ok_or_else(|| refuse(anyhow::anyhow!("Invalid wheel point. No input sent.")))?;
-        refuse_if_window_unanswered(hwnd, "scroll").await?;
-        let guard = background_guard(Some(hwnd), true).await?;
-        let receiver = mouse::wheel_receiver(hwnd, input.pid, at.0, at.1).map_err(refuse)?;
+            .ok_or_else(|| Refusal::background("the window's position could not be read"))?;
+        let at = (origin.0.checked_add(px)).zip(origin.1.checked_add(py));
+        let at = at.ok_or_else(|| Refusal::background("the point is outside the screen"))?;
+        target.refuse_if_window_unanswered().await?;
+        let still = target.hold_inactive().await?;
+        let receiver = mouse::wheel_receiver(hwnd, target.pid, at.0, at.1);
         Ok(Wheel {
-            receiver,
+            receiver: receiver.map_err(delivery::undelivered)?,
             at,
             origin,
-            _guard: guard,
+            _still: still,
         })
     }
 }
 
 async fn turn_wheel(
-    input: &Input<Native, Scroll>,
-    hwnd: u64,
+    action: &Scroll,
+    Target { pid, hwnd, .. }: Target,
     wheel: Wheel,
 ) -> Result<DeliveryOutcome, Refusal> {
     // A covered Chromium page ignores the posted wheel. Check after the
@@ -228,103 +229,25 @@ async fn turn_wheel(
     if delivery::chromium_window_is_occluded(hwnd) {
         return Err(delivery::chromium_occluded(hwnd));
     }
-    let (ticks, horizontal) = detents(&input.action, PAGE);
-    let Wheel {
-        receiver,
-        at,
-        origin,
-        ..
-    } = wheel;
-    let pid = input.pid;
-    let posted = spawn_blocking(move || {
+    let (ticks, horizontal) = detents(action, PAGE);
+    let at = wheel.at;
+    let turned = spawn_blocking(move || {
         anyhow::ensure!(
-            crate::capture::window_capture_origin(hwnd) == Some(origin),
-            "Window moved. No wheel sent."
+            crate::capture::window_capture_origin(hwnd) == Some(wheel.origin),
+            "the window moved"
         );
-        mouse::post_wheel(hwnd, pid, receiver, at, ticks, horizontal)
+        mouse::post_wheel(hwnd, pid, wheel.receiver, at, ticks, horizontal)
     });
-    posted
+    turned
         .await
-        .unwrap_or_else(|error| {
-            Err(inject::StrokeInterrupted(format!(
-                "the wheel outcome is unknown ({error}); check the scroll position first"
-            ))
-            .into())
-        })
-        .map_err(|error| delivery::injection_failed(hwnd, Event::Scroll, &error))?;
-    let sent = DeliveryOutcome::sent(
-        ActionTransport::WindowsPostMessage,
-        ActualDelivery::Background,
-    );
+        .map_err(|error| Refusal::uncertain(format!("the wheel task failed: {error}")))?
+        .map_err(delivery::undelivered)?;
+    let sent = posted();
     Ok(sent.at(at.0.into(), at.1.into()))
 }
 
-/// WebView2/Tauri hosts can expose the indexed scroll container through
-/// UIA while their top-level HWND ignores WM_VSCROLL. Prefer the
-/// accessibility channel for an indexed target; the message path
-/// remains the fallback for native Win32 scrollbars. A Chromium top
-/// level is refused only after this route fails, never before it.
-async fn scroll_element(
-    input: &Input<Native, Scroll>,
-    hwnd: u64,
-) -> Result<Option<DeliveryOutcome>, Refusal> {
-    let Some(element) = element(input).filter(|element| element.is_uia()).cloned() else {
-        return Ok(None);
-    };
-    let background = input.call.delivery.is_background();
-    let previous = background.then(|| unsafe { GetForegroundWindow() }.0 as isize);
-    let _guard = background_guard(Some(hwnd), background).await?;
-    // Shield the host from self-activating while the scroll is handled
-    // (same mechanism as the UIA Invoke path). Skipped when the target
-    // already is the foreground window: nothing can be stolen then, and
-    // disabling the window the user is in would swallow their input.
-    let shield = previous.map_or(0, |previous| {
-        let target = root(hwnd as isize);
-        if target.0.is_null() || target == root(previous) {
-            0
-        } else {
-            hwnd as isize
-        }
-    });
-    let settle = std::time::Duration::from_millis(if background { 50 } else { 0 });
-    let (direction, amount) = (input.action.direction.as_str(), input.action.amount as u32);
-    let scrolled = spawn_blocking(move || unsafe {
-        crate::uia::scroll::scroll_element(element.as_ptr(), direction, amount, shield, settle)
-    })
-    .await;
-    if !matches!(scrolled, Ok(Ok(()))) {
-        return Ok(None);
-    }
-    if let Some(previous) = previous {
-        // The shield and WS_EX_NOACTIVATE stayed armed through the
-        // settle inside the UIA call; this only repairs a host that
-        // still got activated (never expected, kept as a fail-safe).
-        let front = HWND(previous as *mut _);
-        let current = unsafe { GetForegroundWindow() };
-        let target = root(hwnd as isize);
-        if !front.0.is_null()
-            && current != front
-            && !target.0.is_null()
-            && root(current.0 as isize) == target
-        {
-            unsafe {
-                crate::input::force_foreground_attached(front);
-                std::thread::sleep(std::time::Duration::from_millis(12));
-                crate::input::force_foreground_attached(front);
-            }
-        }
-    }
-    Ok(Some(
-        DeliveryOutcome::sent(
-            ActionTransport::WindowsUiaScroll,
-            ActualDelivery::Background,
-        )
-        .by("UIA Scroll"),
-    ))
-}
-
-fn root(hwnd: isize) -> HWND {
-    unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOT) }
+fn root(hwnd: HWND) -> HWND {
+    unsafe { GetAncestor(hwnd, GA_ROOT) }
 }
 
 fn window_center(pid: u32, hwnd: u64) -> Option<(i32, i32)> {

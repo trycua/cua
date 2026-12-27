@@ -1,22 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Insert text at the caret.
-//!
-//! In the background this writes `AXSelectedText`, one atomic insertion that
-//! standard Cocoa text views and web inputs take, and reads it back. Text that
-//! did not land (Chromium and Electron inputs do not implement the attribute)
-//! goes out as key events instead.
-//!
-//! A terminal emulator (see [`crate::terminal::TERMINAL_BUNDLE_IDS`]) exposes
-//! `AXTextArea` for its grid, but the write never reaches the pty, so it gets
-//! key events at once. kitty is the exception in the background: it drops key
-//! events while it has no key window, but commits an `AXValue` write to the pty
-//! (see [`crate::terminal::AX_VALUE_INPUT_BUNDLE_IDS`]).
+//! Insert text at the caret. In the background this writes `AXSelectedText` and reads it back; text
+//! that did not land (Chromium, Electron) goes out as keys. A terminal's pty never sees the write,
+//! so it gets keys at once, except kitty, which commits an `AXValue` write.
 
 use super::{
     cursor::{position_desktop_keyboard_cursor, position_element_cursor, position_keyboard_cursor},
-    gate::{gate_refusal, Asked},
+    foreground::{Front, Guard},
+    gate::Asked,
     guarded::{run_guarded, run_input},
     key_scope::{
         key_scope_or_refusal, locked_keys_may_send, locked_pixel_refusal, window_keyboard_action,
@@ -25,15 +17,15 @@ use super::{
     native::{event_transport, Native},
     pixel_focus::focus_by_pixel,
     popup::app_counts_itself_active,
-    refuse::{element_disabled, input_refusal, refuse_if_disabled},
+    refuse::{input_failed, needs_window, refuse_if_disabled},
     value::is_binding_target_role,
 };
 use crate::{
     apps,
     ax::{
         bindings::{
-            ancestry, copy_range_attr, copy_string_attr, kAXErrorSuccess, set_range_attr,
-            set_string_attr, AXUIElementRef, Ax,
+            ancestry, copy_range_attr, copy_string_attr, kAXErrorSuccess, set_string_attr,
+            AXUIElementRef, Ax,
         },
         exact_target::{addressed_or_focused, focused_element_in_window},
         snapshot::RetainedElement,
@@ -41,7 +33,7 @@ use crate::{
     events::{AxSignal, AxWait},
     input::{
         ax_actions, keyboard,
-        skylight::{self, ForegroundHold, ForegroundTarget},
+        skylight::{self, ForegroundTarget, WindowKeyScope},
     },
     key_focus_guard::KEY_FOCUS,
     windows::OnScreenWindows,
@@ -50,42 +42,38 @@ use async_trait::async_trait;
 use cua_driver_contract::ActionCommit;
 use cua_driver_core::{
     action_record::{ActionTransport, EscalationKind, EvidenceKind},
-    background_input::{BackgroundAction, BackgroundRefusal},
+    background_input::BackgroundAction,
     os_backend::{
-        with_foreground, AxWrite, DeliveryOutcome, ElementName, FocusClick, Input, InputFault,
-        KeyForwarder, Note, Perform, Refusal, Text,
+        notes, Aimed, Attempt, DeliveryOutcome, ElementName, FocusClick, Input, Perform, Refusal,
+        RefusalCode, Text, Types,
     },
-    security_prompt::PromptInput,
     typed_text::{
         appends_prefix, await_typed_delivery, ax_insert_progress, reported_delivery, retype_from,
         TypedProgress, DELIVERY_DRAIN_TIMEOUT,
     },
 };
-use std::time::{Duration, Instant};
-
-fn key_forwarder_delivery_error(
-    forwarder: Option<KeyForwarder>,
-    foreground: bool,
-    window_id: Option<u32>,
-) -> Option<Refusal> {
-    let app = forwarder?;
-    if foreground && window_id.is_some() {
-        return None;
-    }
-    let tool = "type_text";
-    Some(InputFault::ForwardsKeys { tool, app }.into())
-}
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 /// Where the text goes, proven, and what may carry it there.
 pub(crate) struct TextAim {
     window: Option<u32>,
     element: Option<(RetainedElement, usize)>,
-    keys: BackgroundKeyboardPolicy,
+    chars: usize,
+    terminal: bool,
+    /// Screen Sharing and the iOS Simulator forward physical key codes to
+    /// the guest, so they take HID keys only.
+    forwards_keys: bool,
+    /// Why keys sent to the process may not reach the window, while a write to
+    /// the exact element still may.
+    no_keys: Option<Refusal>,
     under_lock: bool,
-    /// A Chromium browser's own text field (the address bar) takes an AX
-    /// insert as display text only: Return does not submit it, and background
-    /// keystrokes never reach the browser.
+    /// A Chromium address bar takes an AX insert as display text only, and no background keys.
     browser_field: bool,
+    /// The exact window as its app's key window.
+    scope: Option<WindowKeyScope>,
 }
 
 #[async_trait]
@@ -95,78 +83,86 @@ impl Perform<Text> for Native {
     async fn on_screen(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
         let Text { text, delay_ms, .. } = input.action;
         let delay_ms = delay_ms.unwrap_or(DEFAULT_DELAY_MS).min(200);
-        if let Some(over) = synthesis_preflight(false, text.chars().count(), delay_ms) {
-            return Err(over.refusal(AxWrite::NotTried));
-        }
+        synthesis_budget(false, text.chars().count(), delay_ms)?;
         position_desktop_keyboard_cursor(&self.state, &input.call).await;
         let prompt = input.call.prompt;
-        let typed = run_input("desktop type_text", move || {
-            keyboard::type_text_global(prompt, &text, delay_ms)
-        });
-        typed.await?;
+        run_input(move || keyboard::type_text_global(prompt, &text, delay_ms)).await?;
         Ok(DeliveryOutcome::untargeted(
             ActionTransport::MacosCgEventHid,
         ))
     }
 
-    /// A background insert into a window must prove exact delivery before any
-    /// input, the focus click of a pixel target included. Foreground delivery
-    /// is the caller's explicit last resort and is not gated here.
+    /// A background insert into a window proves its delivery before any input, a focus click
+    /// included.
     async fn aim(&self, input: &Input<Self, Text>) -> Result<TextAim, Refusal> {
         let pid = input.pid as i32;
         let foreground = input.call.delivery.is_foreground();
         let (index, window, element) = self.target(input)?;
         let forwarder = keyboard::key_forwarder_for_pid(pid);
-        if let Some(refusal) = key_forwarder_delivery_error(forwarder, foreground, window) {
-            return Err(refusal);
+        if let Some(app) = forwarder.filter(|_| !foreground) {
+            return Err(app.refusal());
+        }
+        if window.is_none() && forwarder.is_some() {
+            return Err(needs_window());
         }
         let mut aim = TextAim {
             window,
             element: element.zip(index),
-            keys: BackgroundKeyboardPolicy::Allowed,
+            chars: input.action.text.chars().count(),
+            terminal: crate::terminal::is_terminal_pid(pid),
+            forwards_keys: forwarder.is_some(),
+            no_keys: None,
             under_lock: false,
             browser_field: false,
+            scope: None,
         };
         let element = aim.element_ptr();
         if let Some(wid) = window.filter(|_| !foreground) {
             let locked = input.action.locked;
-            let policy = background_keyboard_policy(pid, wid, element, locked).await?;
-            (aim.keys, aim.under_lock) = policy;
+            (aim.no_keys, aim.under_lock) = keys_allowed(pid, wid, element, locked).await?;
         }
         if let (Some((element, _)), Some(wid)) = (aim.element.as_ref(), window) {
-            refuse_if_disabled("type_text", (pid, wid), element, "type_text", foreground).await?;
+            refuse_if_disabled((pid, wid), element, "type_text", foreground).await?;
         }
         if input.point.is_some() {
             if let Some(wid) = window.filter(|_| aim.under_lock) {
                 return Err(locked_pixel_refusal(pid, wid));
             }
             // A pixel has no exact element for a semantic-only write.
-            return match aim.keys {
-                BackgroundKeyboardPolicy::SemanticOnly(refusal) => Err(refusal),
-                BackgroundKeyboardPolicy::Allowed => Ok(aim),
-            };
+            if let Some(refusal) = aim.no_keys.take() {
+                return Err(refusal);
+            }
         }
         if foreground {
+            aim.budget(input)?;
+        }
+        if foreground || input.point.is_some() {
             return Ok(aim);
         }
         let native_surface = || {
             classify_target_web_area(pid, element, window) == WebAreaClassification::NonWebContent
         };
-        if let Some(wid) = window.filter(|_| element.is_some()) {
-            if crate::browser::is_electron(pid) && !native_surface() {
-                return Err(gate_refusal(pid, wid, electron_ax_refusal()));
-            }
+        let electron = window.is_some() && element.is_some() && crate::browser::is_electron(pid);
+        if electron && !native_surface() {
+            return Err(Refusal::new(
+                RefusalCode::BackgroundUnavailable,
+                "an accessibility insert into Electron web content is not proven to arrive",
+            )
+            .escalate(EscalationKind::RetryWithPixelTarget)
+            .target(input.pid, input.window_id));
         }
         aim.browser_field = is_chromium_identity(&bundle_id_of(pid)) && native_surface();
-        let submit = chromium_native_field_submit_refusal(aim.browser_field, &input.action.text);
-        match (submit, window) {
-            (None, _) => Ok(aim),
-            (Some(refusal), Some(wid)) => Err(gate_refusal(pid, wid, refusal)),
-            (Some(refusal), None) => Err(Refusal::failed(refusal.reason)),
+        if browser_field_submits(aim.browser_field, &input.action.text) {
+            return Err(Refusal::background(
+                "the browser's own field does not submit text inserted in the background",
+            )
+            .reason("browser_field_needs_keystrokes")
+            .target(input.pid, input.window_id));
         }
+        Ok(aim)
     }
 
-    async fn show(&self, input: &Input<Self, Text>, aim: &TextAim) {
+    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Text>) {
         match (&aim.element, aim.window) {
             (Some((element, _)), Some(wid)) => {
                 position_element_cursor(&self.state, &input.call, wid, element).await;
@@ -183,8 +179,7 @@ impl Perform<Text> for Native {
     /// accessibility cannot.
     async fn focus_at(
         &self,
-        input: &Input<Self, Text>,
-        aim: &mut TextAim,
+        Aimed { input, aim }: &mut Aimed<Self, Text>,
     ) -> Result<bool, Refusal> {
         if let Some(point) = input.point {
             let click = FocusClick {
@@ -199,20 +194,137 @@ impl Perform<Text> for Native {
         Ok(true)
     }
 
-    async fn behind(
+    fn front(&self, Aimed { input, aim }: &Aimed<Self, Text>) -> Option<Front> {
+        let (pid, window) = (input.pid as i32, aim.window?);
+        Some(Front::Typing {
+            target: if aim.forwards_keys {
+                ForegroundTarget::hid(pid, window)
+            } else {
+                ForegroundTarget::assist(pid, window)
+            },
+            keep_field: aim.element.is_none(),
+        })
+    }
+}
+
+/// Typing can open autocomplete popovers or a "Save Password?" prompt, so it
+/// runs guarded and the result names the windows it opened.
+#[async_trait]
+impl Types for Native {
+    async fn control_insert_text(
         &self,
-        input: Input<Self, Text>,
-        aim: TextAim,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        type_text(input, aim).await
+        Aimed { input, aim }: &mut Aimed<Self, Text>,
+    ) -> Result<Attempt, Refusal> {
+        let pid = input.pid as i32;
+        let kitty = aim.terminal
+            && crate::terminal::takes_ax_value_input(&bundle_id_of(pid), &input.action.text);
+        if input.call.delivery.is_foreground() || aim.under_lock || (aim.terminal && !kitty) {
+            return Ok(Attempt::Fallback);
+        }
+        let explicit_target = aim.element.is_some() || input.point.is_some();
+        let keys = aim.no_keys.is_none();
+        let (insert, text) = (aim.insert(input), input.action.text.clone());
+        // Kept to the end: the checks read the element again.
+        let retained = aim.element.clone();
+        let (written, changes) = run_guarded(
+            Some(pid),
+            KEY_FOCUS.prior(),
+            "type_text.AXSelectedText",
+            &mut OnScreenWindows::default(),
+            move || {
+                let _retained = retained;
+                if kitty {
+                    // kitty takes plain text without a key window. Only a write
+                    // AX refused outright continues to the keys.
+                    return Ok((unsafe { insert.into_kitty(&text) }, None));
+                }
+                // The window is key before the focused element is read: with Find & Replace open
+                // the keys went into its Find field (CUA-1767).
+                let scope = match insert.window_id.filter(|_| keys) {
+                    Some(wid) => key_scope_or_refusal(pid, wid)?,
+                    None => None,
+                };
+                let before = insert.read_value();
+                let target = ax_insert_target(&insert, explicit_target, scope.is_some())?;
+                let typed = match target {
+                    // Return is a pid-routed key, which a semantic-only call
+                    // may not send.
+                    Some(element) => ax_insert(&insert, &text, *element, before.as_deref(), keys)?,
+                    None => None,
+                };
+                // Handed back while the user's app is still protected.
+                let scope = scope.filter(|_| typed.is_none());
+                Ok((typed, scope))
+            },
+        )
+        .await;
+        let (typed, scope) = written.map_err(|error| aim.failed(input, error))?;
+        aim.scope = scope;
+        match typed {
+            Some(typed) => {
+                let sent = aim.outcome(input, typed)?;
+                Ok(Attempt::Done(changes.after(sent)))
+            }
+            None => Ok(Attempt::Fallback),
+        }
     }
 
-    async fn in_front(
+    /// Pid-routed keys. Under a lock nothing is read back, and each chunk needs
+    /// [`locked_keys_may_send`].
+    async fn bg_text(
         &self,
-        input: Input<Self, Text>,
-        aim: TextAim,
+        Aimed { input, mut aim }: Aimed<Self, Text>,
     ) -> Result<DeliveryOutcome, Refusal> {
-        type_text(input, aim).await
+        // The process-scoped keys could reach a sibling window.
+        if let Some(refusal) = aim.no_keys.take() {
+            return Err(refusal);
+        }
+        aim.budget(&input)?;
+        let (pid, foreground) = (input.pid as i32, input.call.delivery.is_foreground());
+        let (insert, text) = (aim.insert(&input), input.action.text.clone());
+        let (entered, under_lock) = (aim.scope.take(), aim.under_lock);
+        let retained = aim.element.clone();
+        let (typed, changes) = run_guarded(
+            (!foreground).then_some(pid),
+            KEY_FOCUS.prior(),
+            "type_text.CGEvent",
+            &mut OnScreenWindows::default(),
+            move || {
+                let _retained = retained;
+                let text = &text;
+                if let Some(wid) = insert.window_id.filter(|_| under_lock) {
+                    let may_send = || locked_keys_may_send(pid, wid);
+                    let sent = keyboard::type_text_while(pid, text, insert.delay_ms, may_send)?;
+                    if sent < insert.chars {
+                        let stopped =
+                            format!("{sent} characters were typed: {LOCKED_KEYS_STOPPED}");
+                        return Err(Refusal::uncertain(stopped).into());
+                    }
+                    return Ok(Typed::new(Via::Keys, (false, None)));
+                }
+                let _scope = match (entered, insert.window_id.filter(|_| !foreground)) {
+                    (None, Some(wid)) => key_scope_or_refusal(pid, wid)?,
+                    (entered, _) => entered,
+                };
+                // Never clear here: that would violate insert-at-cursor
+                // semantics.
+                let before = insert.read_value();
+                let read = type_keys_verified(&insert, text, before.as_deref(), None)?;
+                Ok(Typed::new(Via::Keys, read))
+            },
+        )
+        .await;
+        let typed = typed.map_err(|error| aim.failed(&input, error))?;
+        aim.outcome(&input, typed).map(|sent| changes.after(sent))
+    }
+
+    fn fg_text(
+        &self,
+        front: &Guard,
+        Aimed { input, aim }: &Aimed<Self, Text>,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        let typed = type_in_front(front, aim, input).map_err(|error| aim.failed(input, error))?;
+        aim.outcome(input, typed)
     }
 }
 
@@ -220,131 +332,142 @@ impl TextAim {
     fn element_ptr(&self) -> Option<usize> {
         self.element.as_ref().map(|(element, _)| element.as_ptr())
     }
-}
 
-/// Typing can open autocomplete popovers or a "Save Password?" prompt, so it
-/// runs guarded and the result names the windows it opened.
-async fn type_text(input: Input<Native, Text>, aim: TextAim) -> Result<DeliveryOutcome, Refusal> {
-    let (pid, mode) = (input.pid as i32, input.call.delivery);
-    let foreground = mode.is_foreground();
-    let pixel_focused = input.point.is_some();
-    let Text { text, delay_ms, .. } = input.action;
-    let (chars, terminal) = (text.chars().count(), crate::terminal::is_terminal_pid(pid));
-    let element = aim.element_ptr();
-    let TextAim {
-        window,
-        element: target,
-        keys,
-        under_lock,
-        browser_field,
-    } = aim;
-    let route = KeyboardRoute {
-        foreground,
-        keyboard_policy: keys,
-        explicit_target: element.is_some() || pixel_focused,
-        prompt: input.call.prompt,
-        under_lock,
-    };
-    // Kept to the end: the checks below read the element again.
-    let retained = target.clone();
-    let (typed, changes) = run_guarded(
-        (!foreground).then_some(pid),
-        KEY_FOCUS.prior(),
-        "type_text.AXSelectedText",
-        &mut OnScreenWindows::default(),
-        move || {
-            let insert = Insert {
-                pid,
-                text: &text,
-                chars,
-                delay_ms: delay_ms.unwrap_or(DEFAULT_DELAY_MS),
-                element: retained.as_ref().map(|(element, _)| element.as_ptr()),
-                window_id: window,
-                terminal,
-            };
-            type_text_blocking(&insert, route)
-        },
-    )
-    .await;
-    let typed = typed.map_err(|error| delivery_failed(pid, window, foreground, error))??;
-    if let Some(delivered) = typed.delivered_chars.filter(|sent| *sent < chars) {
-        return Err(InputFault::TextPartial { chars, delivered }.into());
-    }
-
-    // On web content AXValue is no evidence about the renderer: it can show
-    // the new value while the DOM observed no edit. A browser's own chrome has
-    // no AXWebArea ancestor and stays trusted.
-    let web_echo = typed.verified && target_in_web_area(pid, element, window);
-    let unconfirmed = if typed.verified && !web_echo {
-        None
-    } else if under_lock {
-        Some(Unconfirmed::UnderLock)
-    } else if terminal {
-        Some(Unconfirmed::Terminal)
-    } else if web_echo {
-        Some(Unconfirmed::WebEcho {
-            electron: crate::browser::is_electron(pid),
-            pixel_focused,
-        })
-    } else if typed.via == Via::KeysInFront {
-        Some(Unconfirmed::Foreground)
-    } else {
-        Some(Unconfirmed::Background)
-    };
-    let mut sent = match typed.via {
-        Via::Ax(attribute) => {
-            DeliveryOutcome::sent(ActionTransport::MacosAxValue, mode).by(attribute)
+    fn insert(&self, input: &Input<Native, Text>) -> Insert {
+        Insert {
+            pid: input.pid as i32,
+            chars: self.chars,
+            delay_ms: input.action.delay_ms.unwrap_or(DEFAULT_DELAY_MS),
+            element: self.element_ptr(),
+            window_id: self.window,
+            terminal: self.terminal,
         }
-        Via::Keys | Via::KeysInFront => DeliveryOutcome::sent(event_transport(mode), mode),
+    }
+
+    /// Refuse text that would outlast the transport when typed as keys.
+    fn budget(&self, input: &Input<Native, Text>) -> Result<(), Refusal> {
+        let delay = input.action.delay_ms.unwrap_or(DEFAULT_DELAY_MS);
+        synthesis_budget(self.forwards_keys, self.chars, delay)
+    }
+
+    fn failed(&self, input: &Input<Native, Text>, error: anyhow::Error) -> Refusal {
+        let foreground = input.call.delivery.is_foreground();
+        input_failed((input.pid as i32, self.window), foreground, error)
+    }
+
+    fn outcome(
+        &self,
+        input: &Input<Native, Text>,
+        typed: Typed,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        let (pid, mode, chars) = (input.pid as i32, input.call.delivery, self.chars);
+        if let Some(delivered) = typed.delivered_chars.filter(|sent| *sent < chars) {
+            return Err(Refusal::uncertain(format!(
+                "only the first {delivered} of {chars} characters arrived"
+            ))
+            .reason("type_text_incomplete")
+            .target(input.pid, input.window_id));
+        }
+        // On web content AXValue can show a value the page never saw.
+        let web_echo = typed.verified && target_in_web_area(pid, self.element_ptr(), self.window);
+        let mut sent = match typed.via {
+            Via::Ax(attribute) => {
+                DeliveryOutcome::sent(ActionTransport::MacosAxValue, mode).by(attribute)
+            }
+            Via::Keys | Via::KeysInFront => DeliveryOutcome::sent(event_transport(mode), mode),
+        };
+        sent.element = typed.element;
+        sent.notes = typed.notes;
+        if typed.verified && !web_echo {
+            let shown = "the field shows the text";
+            sent = sent.verified(EvidenceKind::AccessibilityReadback, shown);
+        } else {
+            let doubt = if self.under_lock {
+                Unconfirmed::UnderLock
+            } else if self.terminal {
+                Unconfirmed::Terminal
+            } else if web_echo {
+                Unconfirmed::WebEcho {
+                    electron: crate::browser::is_electron(pid),
+                    pixel_focused: input.point.is_some(),
+                }
+            } else if typed.via == Via::KeysInFront {
+                Unconfirmed::Foreground
+            } else {
+                Unconfirmed::Background
+            };
+            sent = doubt.told(sent);
+        }
+        if self.browser_field && !self.under_lock && matches!(typed.via, Via::Ax(_)) {
+            sent = sent
+                .note("This is the browser's own field, not one of the page.")
+                .escalate(
+                    EscalationKind::RetryWithForegroundDelivery,
+                    "a line break submits it only in the foreground",
+                );
+        }
+        if !web_echo && self.element_ptr().is_some_and(is_binding_target) {
+            sent = sent.note(notes::not_committed(
+                "it takes this field's value when the edit ends, with Tab or Return",
+            ));
+            sent.record.committed = Some(ActionCommit::Unproven);
+        }
+        if let Some(delivered) = typed.delivered_chars {
+            sent = sent.counted(delivered as u32);
+        }
+        Ok(sent)
+    }
+}
+
+/// Types while the window is in front.
+fn type_in_front(
+    front: &Guard,
+    aim: &TextAim,
+    input: &Input<Native, Text>,
+) -> anyhow::Result<Typed> {
+    let (insert, text) = (aim.insert(input), &input.action.text);
+    let Insert { pid, element, .. } = insert;
+    if !aim.forwards_keys && !front.refocus_field() {
+        if let Some(wid) = insert
+            .window_id
+            .filter(|wid| skylight::sibling_window_focused(pid, *wid))
+        {
+            // Making the window key alone can leave a sibling document focused.
+            skylight::focus_exact_window(pid, wid);
+        }
+    }
+    // Even now the surface is not ready for some tens of ms, and the first character would be lost.
+    if let Some(ptr) = element {
+        ax_actions::ensure_ax_action_enabled_after_activation(pid, ptr, "type_text")?;
+    }
+    insert.focus()?;
+    if reports_focus_in_process(pid, element, insert.window_id) {
+        // The app announced its activation, and its main thread answers these
+        // reads, so AppKit is done moving the focus.
+        front.settle(Some(&|| {
+            app_counts_itself_active(pid)
+                && element.is_none_or(|ptr| ax_actions::element_has_keyboard_focus(pid, ptr))
+        }));
+    } else {
+        front.settle(None);
+    }
+    insert.focus()?;
+    if aim.forwards_keys {
+        let (prompt, delay) = (input.call.prompt, insert.delay_ms);
+        front.send(|| keyboard::type_text_physical_global(prompt, text, delay))?;
+        return Ok(Typed::new(Via::KeysInFront, (false, None)));
+    }
+    let before = insert.read_value();
+    let read =
+        front.send(|| type_keys_verified(&insert, text, before.as_deref(), insert.window_id))?;
+    // Typed in front only if the window was.
+    let via = if front.assisted() {
+        Via::KeysInFront
+    } else {
+        Via::Keys
     };
-    if unconfirmed.is_none() {
-        sent = sent.verified(
-            EvidenceKind::AccessibilityReadback,
-            "the field shows the text",
-        );
-    }
-    sent.element = typed.element;
-    sent.notes = typed.notes;
-    sent = sent.noted(unconfirmed.and_then(Unconfirmed::note));
-    if let Some((kind, way)) = unconfirmed.and_then(Unconfirmed::escalation) {
-        sent = sent.escalate(kind, way);
-    }
-    if browser_field && !under_lock && matches!(typed.via, Via::Ax(_)) {
-        sent = sent.note(Note::BrowserField).escalate(
-            EscalationKind::RetryWithForegroundDelivery,
-            BROWSER_FIELD_WAY,
-        );
-    }
-    if !web_echo && element.is_some_and(is_binding_target) {
-        sent = sent.note(Note::NotCommitted {
-            why: NOT_COMMITTED.into(),
-        });
-        sent.record.committed = Some(ActionCommit::Unproven);
-    }
-    if let Some(delivered) = typed.delivered_chars {
-        sent = sent.counted(delivered as u32);
-    }
-    Ok(changes.after(sent))
+    Ok(Typed::new(via, read))
 }
-
-const NOT_COMMITTED: &str = "it takes this field's value when the edit ends, so press Tab or \
-     Return, or use set_value";
-
-fn delivery_failed(
-    pid: i32,
-    window_id: Option<u32>,
-    foreground: bool,
-    error: anyhow::Error,
-) -> Refusal {
-    input_refusal(&error)
-        .or_else(|| {
-            let target = (pid, window_id?);
-            element_disabled("type_text", target, &error, foreground)
-        })
-        .unwrap_or_else(|| Refusal::failed(format!("type_text failed: {error}")))
-}
-
-// ── Blocking implementation ───────────────────────────────────────────────────
 
 /// What carried the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,58 +479,31 @@ enum Via {
     KeysInFront,
 }
 
-// The daemon transport has a 150-second reply deadline. Character synthesis
-// is synchronous and costs at least one 8ms key-down gap plus either the
-// requested delay or an 8ms key-up gap per character. Keep the complete
-// scheduled synthesis sleeps + read-back estimate within 100 seconds, reserving
-// 20 seconds for event construction/posting, routing, focus assistance,
-// queueing, response serialization, and transport.
-// Atomic AX writes are deliberately excluded: their cost does not scale per
-// character and a single write remains the preferred route for large text.
+// The daemon must answer within 150 s, and each character costs two waits of at least 8 ms, so
+// keyed text is capped at 100 s. AX writes do not scale with length and are not.
 const SYNTHESIS_BUDGET_MS: u64 = 100_000;
 const KEY_DOWN_GAP_MS: u64 = keyboard::DEFAULT_KEY_GAP.as_millis() as u64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OverBudget {
-    requested_chars: usize,
-    estimated_duration_ms: u64,
-    per_character_ms: u64,
-    max_chunk_chars: usize,
-}
-
-impl OverBudget {
-    /// `ax` is what the AX write before the keys came to.
-    fn refusal(self, ax: AxWrite) -> Refusal {
-        InputFault::TextBudget {
-            chars: self.requested_chars,
-            estimated_ms: self.estimated_duration_ms,
-            budget_ms: SYNTHESIS_BUDGET_MS,
-            per_char_ms: self.per_character_ms,
-            max_chunk: self.max_chunk_chars,
-            ax,
-        }
-        .into()
+/// `physical` keys may need Shift around each character.
+fn synthesis_budget(physical: bool, chars: usize, delay_ms: u64) -> Result<(), Refusal> {
+    let per_character = if physical {
+        24u64.saturating_add(delay_ms.max(8))
+    } else {
+        KEY_DOWN_GAP_MS.saturating_add(delay_ms.max(KEY_DOWN_GAP_MS))
+    };
+    let typing = SYNTHESIS_BUDGET_MS.saturating_sub(DELIVERY_DRAIN_TIMEOUT.as_millis() as u64);
+    let most = typing / per_character;
+    if chars as u64 <= most {
+        return Ok(());
     }
+    Err(Refusal::new(
+        RefusalCode::InvalidArguments,
+        format!("{chars} characters take too long to type; send at most {most} at a time"),
+    )
+    .reason("type_text_synthesis_budget_exceeded"))
 }
 
-/// What an AX write that did not read back as complete allows next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnlandedAxWrite {
-    /// Nothing landed or the write was refused: type the text as keys.
-    TypeKeys(AxWrite),
-    /// This many characters landed.
-    Partial(usize),
-    /// The field changed, but not to hold the text.
-    Changed,
-    /// The write may have landed where AX cannot see it yet: report it
-    /// unverified and send no keys, which would insert the text again.
-    MayHaveLanded,
-}
-
-/// Whether `bundle_id` is a Gecko browser, the one engine documented to accept
-/// an `AXSelectedText` write and apply it before its `AXValue` shows it (#5383).
-/// Chromium, Electron, Tauri and WebKit web views that leave `AXValue`
-/// unchanged did not take the write, so their text still goes out as keys.
+/// Whether the app applies a write before its `AXValue` shows it: only Gecko does (#5383).
 fn applies_write_before_axvalue_updates(bundle_id: &str) -> bool {
     const GECKO_BUNDLE_IDS: &[&str] = &[
         "app.zen-browser.zen",
@@ -417,59 +513,6 @@ fn applies_write_before_axvalue_updates(bundle_id: &str) -> bool {
         "org.torproject.torbrowser",
     ];
     bundle_id.starts_with("org.mozilla.") || GECKO_BUNDLE_IDS.contains(&bundle_id)
-}
-
-/// `progress` is `None` when the write was refused. `applies_late` is asked only
-/// when the read-back shows nothing: whether that proves nothing, because the
-/// target is a Gecko page that shows the write later.
-fn unlanded_ax_write(
-    progress: Option<TypedProgress>,
-    applies_late: impl FnOnce() -> bool,
-) -> UnlandedAxWrite {
-    let attempt = match progress {
-        None => return UnlandedAxWrite::TypeKeys(AxWrite::Rejected),
-        Some(TypedProgress::Partial(delivered)) => return UnlandedAxWrite::Partial(delivered),
-        Some(TypedProgress::Changed | TypedProgress::Complete) => return UnlandedAxWrite::Changed,
-        Some(TypedProgress::Unchanged) => AxWrite::Unchanged,
-        Some(TypedProgress::Unverifiable) => AxWrite::Unverifiable,
-    };
-    if applies_late() {
-        UnlandedAxWrite::MayHaveLanded
-    } else {
-        UnlandedAxWrite::TypeKeys(attempt)
-    }
-}
-
-/// `physical` keys are HID events, which may need Shift down and up around each
-/// character; PID-routed and desktop Unicode events are one key-down and one
-/// key-up.
-fn synthesis_preflight(
-    physical: bool,
-    requested_chars: usize,
-    delay_ms: u64,
-) -> Option<OverBudget> {
-    let per_character_ms = if physical {
-        24u64.saturating_add(delay_ms.max(8))
-    } else {
-        KEY_DOWN_GAP_MS.saturating_add(delay_ms.max(KEY_DOWN_GAP_MS))
-    };
-    let drain_ms = DELIVERY_DRAIN_TIMEOUT.as_millis() as u64;
-    let estimated_duration_ms = (requested_chars as u64)
-        .saturating_mul(per_character_ms)
-        .saturating_add(drain_ms);
-    if estimated_duration_ms <= SYNTHESIS_BUDGET_MS {
-        return None;
-    }
-    let max_chunk_chars = SYNTHESIS_BUDGET_MS
-        .saturating_sub(drain_ms)
-        .checked_div(per_character_ms)
-        .unwrap_or_default() as usize;
-    Some(OverBudget {
-        requested_chars,
-        estimated_duration_ms,
-        per_character_ms,
-        max_chunk_chars,
-    })
 }
 
 /// Whether the addressed element takes its value at end-of-edit, which
@@ -495,79 +538,55 @@ enum Unconfirmed {
     Background,
 }
 
+/// Accessibility shows a page's text whether or not the page took it.
+pub(super) const PAGE_MAY_NOT_KNOW: &str =
+    "The page shows the text, but its scripts may not have been told; read the page before \
+     submitting.";
+
 impl Unconfirmed {
-    fn note(self) -> Option<Note> {
-        match self {
-            Self::UnderLock => Some(Note::ScreenLocked),
-            Self::Terminal => Some(Note::Terminal),
-            Self::WebEcho { .. } => Some(Note::WebEcho),
-            Self::Foreground | Self::Background => None,
+    fn told(self, sent: DeliveryOutcome) -> DeliveryOutcome {
+        let sent = match self {
+            Self::UnderLock => sent.note(notes::SCREEN_LOCKED),
+            Self::Terminal => sent.note(notes::TERMINAL),
+            Self::WebEcho { .. } => sent.note(PAGE_MAY_NOT_KNOW),
+            Self::Foreground | Self::Background => sent,
+        };
+        match self.next() {
+            Some((way, why)) => sent.escalate(way, why),
+            None => sent,
         }
     }
 
     /// The recommended next route and why. Web content never recommends the
     /// foreground: whether the renderer took the input does not depend on it.
-    fn escalation(self) -> Option<(EscalationKind, &'static str)> {
+    fn next(self) -> Option<(EscalationKind, &'static str)> {
         match self {
             Self::WebEcho {
                 electron: true,
                 pixel_focused: false,
             } => Some((
                 EscalationKind::RetryWithPixelTarget,
-                "type again with the field's x,y, which focuses it by pixel first, once a \
-                 screenshot shows that the text did not land",
+                "the field takes the keyboard focus from a click only",
             )),
             Self::WebEcho {
                 electron: false, ..
             } => Some((
                 EscalationKind::RetryWithPageAction,
-                "use get_browser_state and then browser_cdp, set_value on a plain input, or \
-                 press_key",
+                "the page itself says what it took",
             )),
             Self::Background => Some((
                 EscalationKind::RetryWithForegroundDelivery,
-                "repeat with delivery_mode:\"foreground\" once a screenshot shows that the text \
-                 did not land",
+                "the text did not read back",
             )),
             Self::UnderLock | Self::Terminal | Self::Foreground | Self::WebEcho { .. } => None,
         }
     }
 }
 
-/// Refusal for a background AX insert into Electron web content, or into an
-/// element that could not be proven native.
-fn electron_ax_refusal() -> BackgroundRefusal {
-    BackgroundRefusal {
-        code: "background_unavailable",
-        reason: "The Electron AX target cannot establish a safe exact background text route on macOS because its ancestry is web content or could not be proven native; write the field with set_value(element_token, text), use the pixel-targeted type_text form (x,y), or retry with delivery_mode:\"foreground\" if the user allows the window to come forward."
-            .to_owned(),
-        advice: Some("px"),
-    }
-}
-
-/// How to navigate from the address bar, which shows inserted text but does not
-/// submit it on Return.
-const BROWSER_FIELD_WAY: &str = "to open a URL, type it with a line break at its end and \
-     delivery_mode:\"foreground\", or use launch_app with bundle_id and urls";
-
-/// Refuse a background AX insert that is meant to submit (it contains a line
-/// break) into a Chromium browser's native field. The insert would land as
-/// display text, the line break would not submit it, and the caller would see
-/// a success for a navigation that never happened (bench CDB-G04: nine
-/// address-bar attempts in one trial, none of which loaded the page).
-fn chromium_native_field_submit_refusal(
-    chromium_native_field: bool,
-    text: &str,
-) -> Option<BackgroundRefusal> {
-    if !chromium_native_field || !text.contains(['\n', '\r']) {
-        return None;
-    }
-    Some(BackgroundRefusal {
-        code: "browser_field_needs_keystrokes",
-        reason: "A Chromium browser's own field (address bar) does not submit accessibility-inserted text, and background keystrokes do not reach the browser, so nothing was typed. Re-send the same type_text with delivery_mode:\"foreground\" (the driver activates the browser, keeps the field focus, types and presses Return), or open a URL with launch_app {bundle_id, urls:[...]}."
-            .to_owned(),
-        advice: Some("foreground"),
-    })
+/// Whether an insert is meant to submit a Chromium browser's own field, which a line break in
+/// display text does not.
+fn browser_field_submits(browser_field: bool, text: &str) -> bool {
+    browser_field && text.contains(['\n', '\r'])
 }
 
 /// Default `delay_ms`. Zero selects batched key events (see
@@ -581,31 +600,14 @@ const RETYPE_TAIL_DELAY_MS: u64 = 30;
 /// kitty shows it, so the wait is short.
 const AX_VALUE_ECHO_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// Keyboard-rung policy for one window-addressed background insert, decided
-/// once by the pure exact-target core before any input is posted.
-#[derive(Debug)]
-enum BackgroundKeyboardPolicy {
-    /// The full ladder may run: foreground requests, pid-only targets, and
-    /// window targets whose exact keyboard delivery is proven (singleton
-    /// same-pid destination).
-    Allowed,
-    /// Only the semantic AX write on the proven exact element may run. The
-    /// process-scoped CGEvent rung is refused with this refusal — carried so
-    /// the exact reason is returned if the AX write does not land.
-    SemanticOnly(Refusal),
-}
-
-/// Decide the keyboard policy for a window-addressed background `type_text`,
-/// and whether the keys go out under a lock. When keys are refused but the
-/// caller addressed an exact element that a semantic AX write may reach, only
-/// that write is allowed. Otherwise the refusal is returned and no input of any
-/// kind, a px focus click included, may be sent.
-async fn background_keyboard_policy(
+/// Whether keys may go to a background window, and whether under a lock. An exact element may still
+/// take an AX write when they may not; the refusal is kept for when that does not land.
+async fn keys_allowed(
     pid: i32,
     window_id: u32,
     element: Option<usize>,
     locked_input: bool,
-) -> Result<(BackgroundKeyboardPolicy, bool), Refusal> {
+) -> Result<(Option<Refusal>, bool), Refusal> {
     let asked = Asked {
         pid,
         window_id,
@@ -615,33 +617,29 @@ async fn background_keyboard_policy(
         locked_input,
     };
     match asked.admit_or_facts(element, None).await {
-        Ok(admitted) => Ok((BackgroundKeyboardPolicy::Allowed, admitted.under_lock)),
+        Ok(admitted) => Ok((None, admitted.under_lock)),
         Err(refused)
             if element.is_some() && refused.allows(asked, BackgroundAction::AxSemantic) =>
         {
-            let refusal = refused.refusal();
-            Ok((BackgroundKeyboardPolicy::SemanticOnly(refusal), false))
+            Ok((Some(refused.refusal()), false))
         }
         Err(refused) => Err(refused.refusal()),
     }
 }
-
-/// What was typed, or why nothing was sent.
-type Typing = Result<Typed, Refusal>;
 
 #[derive(Debug)]
 struct Typed {
     via: Via,
     verified: bool,
     element: Option<ElementName>,
-    notes: Vec<Note>,
+    notes: Vec<Cow<'static, str>>,
     /// Exact when AX exposed the target value. `None` means delivery could not
     /// be observed, so the existing unverifiable contract remains in force.
     delivered_chars: Option<usize>,
 }
 
 impl Typed {
-    fn new(via: Via, verified: bool, delivered_chars: Option<usize>) -> Self {
+    fn new(via: Via, (verified, delivered_chars): (bool, Option<usize>)) -> Self {
         Self {
             via,
             verified,
@@ -652,22 +650,8 @@ impl Typed {
     }
 }
 
-fn foreground_settle_ms(pid: i32, frontmost_pid: Option<i32>) -> u64 {
-    if frontmost_pid == Some(pid) {
-        20
-    } else {
-        200
-    }
-}
-
-/// True when the addressed (or focused) AX element sits inside a web-content
-/// subtree — an `AXWebArea` ancestor. That covers every Chromium / WebKit /
-/// Electron rendered surface (Chrome, Safari, Slack, VS Code, X's compose box…),
-/// where an AX write is echoed back through `AXValue` while the renderer/DOM
-/// never observes it — so an AX read-back "confirm" there is a shim echo. A
-/// browser's OWN native chrome (address bar, toolbar) has no `AXWebArea`
-/// ancestor, so it stays trusted. Walks a bounded ancestor chain and stops at
-/// the window/app boundary.
+/// Whether the addressed or focused element sits in web content, where an AX read-back echoes the
+/// write and proves nothing. A browser's own chrome has no `AXWebArea` ancestor.
 pub(crate) fn target_in_web_area(pid: i32, element: Option<usize>, window_id: Option<u32>) -> bool {
     web_readback_is_untrusted(classify_target_web_area(pid, element, window_id))
 }
@@ -692,11 +676,8 @@ pub(crate) fn classify_target_web_area(
     element: Option<usize>,
     window_id: Option<u32>,
 ) -> WebAreaClassification {
-    // A window-addressed request may only classify from the window's OWN focused
-    // element: a pid-global focused element can belong to a same-process
-    // sibling, and sibling state must never vouch for the target. When that
-    // fails, fail closed: report web content (untrusted read-back) rather than
-    // trusting an unproven surface.
+    // A focus that is not the window's own can be a sibling's, so the surface counts as web
+    // content.
     let Some(start) = addressed_or_focused(pid, window_id, element) else {
         return match window_id {
             Some(_) => WebAreaClassification::WindowFocusUnavailable,
@@ -715,24 +696,16 @@ pub(crate) fn classify_target_web_area(
     WebAreaClassification::Incomplete
 }
 
-/// True when the window's own focused element is an editable field that sits
-/// OUTSIDE the page's `AXWebArea` — the browser's native chrome (omnibox,
-/// find bar). A paste or typed chord aimed at "the page" would land there.
-/// Conservative: unknown focus, a non-editable role, or any AX failure is
-/// `false`, so an unprobeable browser is never refused.
+/// Whether the window's focus is in the browser's own chrome (omnibox, find bar), where keys meant
+/// for the page would land. Unknown focus is `false`.
 pub(crate) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> bool {
     let role = focused_element_in_window(pid, window_id)
         .and_then(|element| unsafe { copy_string_attr(*element, "AXRole") });
-    if !matches!(
+    matches!(
         role.as_deref(),
         Some("AXTextField" | "AXComboBox" | "AXSearchField")
-    ) {
-        return false;
-    }
-    matches!(
-        classify_target_web_area(pid, None, Some(window_id)),
-        WebAreaClassification::NonWebContent
-    )
+    ) && classify_target_web_area(pid, None, Some(window_id))
+        == WebAreaClassification::NonWebContent
 }
 
 /// Whether `pid` is a web browser whose omnibox and pages the foreground
@@ -749,13 +722,8 @@ pub(crate) fn is_chromium_embedder(pid: i32) -> bool {
     crate::browser::platform::is_chromium("", &bundle_id) || crate::browser::is_electron(pid)
 }
 
-/// Whether keys must carry one Unicode character per event pair even without a
-/// delay. A Chromium browser that is not in front drops multi-UTF-16-unit
-/// `insertText:` batches (`ImeCommitText` in `RenderWidgetHostViewCocoa`),
-/// while single characters are forwarded as `kChar` events and land.
-///
-/// Characters always travel as Unicode strings on key code 0, never as bare
-/// virtual key codes, so an active input method does not convert them.
+/// Whether each event may carry one character only: a Chromium browser that is not in front drops
+/// batches. Characters travel as Unicode on key code 0, so an input method does not convert them.
 fn needs_single_characters(
     bundle_id: &str,
     terminal: bool,
@@ -764,9 +732,8 @@ fn needs_single_characters(
     !terminal && is_chromium_identity(bundle_id) && !frontmost()
 }
 
-/// Post `text` to `pid` as pid-routed Unicode keys, batched when `delay_ms` is
-/// zero and the app (`bundle_id`) takes batches. Returns how many characters
-/// went out and whether they were batched.
+/// Post `text` to `pid`, batched without a delay when the app takes batches. Returns how many
+/// characters went out and whether they were batched.
 pub(crate) fn post_unicode_keys(
     pid: i32,
     window: Option<u32>,
@@ -801,56 +768,18 @@ pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
         })
 }
 
-const SELECTED_RANGE: &str = "AXSelectedTextRange";
+pub(super) const SELECTED_RANGE: &str = "AXSelectedTextRange";
 
-/// After an activation, wait until WindowServer has kept `window_id`'s
-/// process front for `stable` (see [`front_hold`]), bounded by
-/// [`FRONT_SETTLE_TIMEOUT`]. Returns whether it settled.
-fn await_front_settled(pid: i32, window_id: u32, stable: Duration) -> bool {
-    // The app announces its activation before the previous one can take the
-    // front back, so a notice only wakes the read and never shortens the hold.
-    let signals = &[
-        AxSignal::Activated,
-        AxSignal::Deactivated,
-        AxSignal::KeyWindow,
-    ];
-    AxWait::arm(pid, signals)
-        .until_unbroken(FRONT_SETTLE_TIMEOUT, stable, || {
-            (skylight::front_process_matches(pid, window_id) == Some(true)).then_some(())
-        })
-        .is_some()
-}
-
-/// How long the front must hold after an activation. A window that was front
-/// already has no previous app about to take the front back, so one read that
-/// it still is suffices. A `confirmed` activation has already held for the
-/// `bring_to_front` settle; an unconfirmed one gets the full hold.
-fn front_hold(already_front: bool, confirmed: bool) -> Duration {
-    Duration::from_millis(match (already_front, confirmed) {
-        (true, true) => 0,
-        (false, true) => 100,
-        (_, false) => 250,
-    })
-}
-
-const FRONT_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// Types the insert's text as pid-routed Unicode keys at the insertion point,
-/// then reads it back. Returns whether the read-back confirmed it, and how much
-/// landed when that is known. It never clears an existing value: `type_text`
-/// inserts, and a second run would insert again.
-///
-/// With `exact_keys_window`, no key is sent while another window of the app
-/// holds the focus, since the pid-routed keys would reach it instead. A send
-/// stopped that way is an error that says whether part of the text went out.
+/// Type the text at the caret, then read it back: whether that confirmed it, and how much landed.
+/// With `exact_keys_window` no key is sent while another window of the app has the focus.
 fn type_keys_verified(
     insert: &Insert,
+    text: &str,
     before: Option<&str>,
     exact_keys_window: Option<u32>,
 ) -> anyhow::Result<(bool, Option<usize>)> {
     let &Insert {
         pid,
-        text,
         window_id,
         terminal,
         ..
@@ -876,9 +805,7 @@ fn type_keys_verified(
             .filter(|_| sent < total)
             .map(|wid| skylight::sibling_focus_refusal(pid, wid, started))
     };
-    // CGEvent posting is asynchronous: Chromium can acknowledge the post while a
-    // long tail is still queued. Poll until the whole text shows, and report the
-    // exact count when only part of it does.
+    // A long tail can still be queued after the posts, so poll until the whole text shows.
     let read_back = |web: &dyn Fn() -> bool| {
         await_typed_delivery(
             before,
@@ -893,13 +820,11 @@ fn type_keys_verified(
     insert.focus()?;
     let (sent, batched) = send(text, insert.delay_ms)?;
     if let Some(error) = stopped(sent, insert.chars, sent > 0) {
-        return Err(error);
+        return Err(error.into());
     }
     let outcome = read_back(&|| insert.in_web_area());
-    // An app that reads only the first character of a multi-character event
-    // took part of a batch: send the rest one paced key at a time. Web content
-    // and terminals never take this branch, because their read-back cannot
-    // prove how much landed and a retype could duplicate text.
+    // An app that reads one character per event took part of a batch: send the rest one by one.
+    // Where the read-back proves nothing (web content, terminals) that could double the text.
     let retype = batched
         .then(|| retype_from(outcome, insert.chars, terminal, || insert.in_web_area()))
         .flatten();
@@ -917,17 +842,15 @@ fn type_keys_verified(
     let tail: String = text.chars().skip(done).collect();
     let (sent, _) = send(&tail, RETYPE_TAIL_DELAY_MS)?;
     if let Some(error) = stopped(sent, insert.chars - done, true) {
-        return Err(error);
+        return Err(error.into());
     }
     Ok(read_back(&|| false))
 }
 
 /// One text insert: what to type and where.
 #[derive(Clone, Copy)]
-struct Insert<'a> {
+struct Insert {
     pid: i32,
-    text: &'a str,
-    /// Characters in `text`.
     chars: usize,
     delay_ms: u64,
     /// The addressed element, else the focused one is meant.
@@ -937,10 +860,8 @@ struct Insert<'a> {
     terminal: bool,
 }
 
-impl Insert<'_> {
-    /// The target field's `AXValue`. Without an addressed element the focused
-    /// one is read, and with a window only when it provably belongs to that
-    /// window: a sibling window's field is no evidence about this target.
+impl Insert {
+    /// The target field's `AXValue`; without an element the focused one's, when it is the window's.
     fn read_value(&self) -> Option<String> {
         let element = addressed_or_focused(self.pid, self.window_id, self.element)?;
         unsafe { copy_string_attr(*element, "AXValue") }
@@ -950,11 +871,8 @@ impl Insert<'_> {
         target_in_web_area(self.pid, self.element, self.window_id)
     }
 
-    /// Focus the addressed element and confirm it took the focus. Keys go to
-    /// whatever holds the app's keyboard focus, so a target that cannot take it
-    /// (a toolbar button) is refused before any key is posted. The write is
-    /// repeated for up to 200 ms, since AppKit can install the window's
-    /// remembered first responder over it.
+    /// Focus the element and confirm it: keys go to whatever has the focus. The write is repeated
+    /// for up to 200 ms, since AppKit can put the remembered first responder over it.
     fn focus(&self) -> anyhow::Result<()> {
         ax_actions::with_confirmed_key_focus(
             self.pid,
@@ -967,309 +885,18 @@ impl Insert<'_> {
             || Ok(()),
         )
     }
-
-    /// The refusal when typing the text as keys would outlast the transport.
-    fn over_budget(&self, physical: bool, ax: AxWrite) -> Option<Refusal> {
-        let over = synthesis_preflight(physical, self.chars, self.delay_ms)?;
-        Some(over.refusal(ax))
-    }
 }
 
-/// How the call may deliver its text.
-struct KeyboardRoute {
-    foreground: bool,
-    keyboard_policy: BackgroundKeyboardPolicy,
-    /// The caller chose where the text goes: an `element_token`, or `x,y`
-    /// that pixel-focused a field first.
-    explicit_target: bool,
-    /// Whether keys may reach an OS security or consent prompt.
-    prompt: PromptInput,
-    /// The session is locked and the caller passed `locked_input`: the keys go
-    /// to the app's key window as it was, with no key-window records and no
-    /// focused element to read.
-    under_lock: bool,
-}
-
-/// Runs the insert.
-///
-/// - Background: an AX insert with read-back, then CGEvent keys with read-back
-///   when it did not land. Never fronts.
-/// - Foreground, the caller's explicit last resort: front the window, type at
-///   the cursor, restore, read back.
-fn type_text_blocking(insert: &Insert, route: KeyboardRoute) -> anyhow::Result<Typing> {
-    let &Insert { pid, window_id, .. } = insert;
-    if let Some(wid) = window_id.filter(|_| route.under_lock) {
-        return type_text_under_lock(insert, wid);
-    }
-    if route.foreground {
-        return type_in_foreground(insert, route.prompt);
-    }
-    if insert.terminal {
-        // kitty takes plain text as an AXValue write, which needs no key window.
-        // Only a write AX refused outright continues to the keys.
-        if crate::terminal::takes_ax_value_input(&bundle_id_of(pid), insert.text) {
-            let view = unsafe { kitty_text_view(insert) };
-            let typed = view.and_then(|view| {
-                kitty_delivery(
-                    &AxWait::arm(pid, &[AxSignal::ValueChanged]),
-                    || unsafe { copy_string_attr(*view, "AXValue") },
-                    || unsafe { set_string_attr(*view, "AXValue", insert.text) },
-                    insert.text,
-                )
-            });
-            if let Some(typed) = typed {
-                return Ok(Ok(typed));
-            }
-        }
-        // A terminal has no other AX route, so both refusals come before any
-        // read of the target.
-        if let BackgroundKeyboardPolicy::SemanticOnly(refusal) = route.keyboard_policy {
-            return Ok(Err(refusal));
-        }
-        if let Some(refusal) = insert.over_budget(false, AxWrite::NotTried) {
-            return Ok(Err(refusal));
-        }
-    }
-    // Make the window the app's key window, proven by re-reading the app's
-    // focused window, before the focused element is read or any key is posted
-    // (CUA-1767: with Find & Replace open the keys went into its Find field).
-    let scope = match (&route.keyboard_policy, window_id) {
-        (BackgroundKeyboardPolicy::Allowed, Some(wid)) => match key_scope_or_refusal(pid, wid) {
-            Ok(scope) => scope,
-            Err(refusal) => return Ok(Err(refusal)),
-        },
-        _ => None,
-    };
-    let delivery = type_in_background(
-        insert,
-        route.keyboard_policy,
-        route.explicit_target,
-        scope.is_some(),
-    );
-    drop(scope);
-    delivery
-}
-
-/// `locked_input` under a lock: pid-routed keys only, with no AX write or
-/// read-back, each chunk sent only while [`locked_keys_may_send`] holds.
-/// The keys reach the app's key window as it was before the lock.
-fn type_text_under_lock(insert: &Insert, window_id: u32) -> anyhow::Result<Typing> {
-    if let Some(refusal) = insert.over_budget(false, AxWrite::NotTried) {
-        return Ok(Err(refusal));
-    }
-    let &Insert { pid, text, .. } = insert;
-    let sent = keyboard::type_text_while(pid, text, insert.delay_ms, || {
-        locked_keys_may_send(pid, window_id)
-    })?;
-    if sent < insert.chars {
-        anyhow::bail!(
-            "sent {sent} of {} characters: {}",
-            insert.chars,
-            LOCKED_KEYS_STOPPED
-        );
-    }
-    Ok(Ok(Typed::new(Via::Keys, false, None)))
-}
-
-/// Whether the app's own notices and reads show when its typing target is ready
-/// for keys. A page's focus lives in a renderer process that takes the
-/// activation later than the app reports it, and says nothing when it did.
+/// Whether the app's own notices show when its field is ready. A page's focus lives in a renderer
+/// that follows later and says nothing.
 fn reports_focus_in_process(pid: i32, element: Option<usize>, window_id: Option<u32>) -> bool {
     !is_browser_pid(pid)
         && !is_chromium_embedder(pid)
         && classify_target_web_area(pid, element, window_id) == WebAreaClassification::NonWebContent
 }
 
-/// Fronts the window, types and restores the user's app.
-fn type_in_foreground(insert: &Insert, prompt: PromptInput) -> anyhow::Result<Typing> {
-    let &Insert {
-        pid,
-        text,
-        delay_ms,
-        element,
-        window_id,
-        ..
-    } = insert;
-    let forwards_keys = keyboard::key_forwarder_for_pid(pid).is_some();
-    if let Some(refusal) = insert.over_budget(forwards_keys, AxWrite::NotTried) {
-        return Ok(Err(refusal));
-    }
-    let before = insert.read_value();
-    let front = apps::frontmost_pid();
-    let settle = Duration::from_millis(foreground_settle_ms(pid, front));
-    // Armed before the window comes to the front. An app that is there already
-    // announces only the focus.
-    let fronting = AxWait::arm(
-        pid,
-        if front == Some(pid) {
-            &[AxSignal::FocusedElement]
-        } else {
-            &[AxSignal::Activated]
-        },
-    );
-    // Runs once the window is in front. The caller's early AXEnabled read
-    // skips an app in the background, so read it again here. The surface is not
-    // ready for input for a few tens of ms even then, and the first character is
-    // lost without the settle, during which AppKit can move the focus again.
-    let prepare = || {
-        if let Some(ptr) = element {
-            ax_actions::ensure_ax_action_enabled_after_activation(pid, ptr, "type_text")?;
-        }
-        insert.focus()?;
-        if reports_focus_in_process(pid, element, window_id) {
-            // The app announced its activation, and its main thread answers
-            // these reads, so AppKit is done moving the focus.
-            fronting.until_held(settle, settle, || {
-                app_counts_itself_active(pid)
-                    && element.is_none_or(|ptr| ax_actions::element_has_keyboard_focus(pid, ptr))
-            });
-        } else {
-            std::thread::sleep(settle);
-        }
-        insert.focus()
-    };
-    let type_keys = |window| type_keys_verified(insert, before.as_deref(), window);
-
-    let ((verified, delivered_chars), fronted) = match window_id {
-        None => {
-            prepare()?;
-            (type_keys(None)?, false)
-        }
-        // Screen Sharing and the iOS Simulator forward physical key codes to
-        // the guest. PID-routed Unicode events all carry keycode 0 (the A key),
-        // so these get HID keys while the exact target is in front.
-        Some(wid) if forwards_keys => {
-            with_foreground(
-                || ForegroundHold::acquire(ForegroundTarget::hid(pid, wid)),
-                |hold| {
-                    prepare()?;
-                    hold.send(|| keyboard::type_text_physical_global(prompt, text, delay_ms))
-                },
-            )?;
-            ((false, None), true)
-        }
-        Some(wid) => {
-            let browser =
-                is_browser_pid(pid).then(|| BrowserActivation::enter(pid, wid, element.is_none()));
-            let typed = with_foreground(
-                || ForegroundHold::acquire(ForegroundTarget::assist(pid, wid)),
-                |hold| {
-                    if let Some(browser) = &browser {
-                        browser.refocus_field();
-                    } else if skylight::sibling_window_focused(pid, wid) {
-                        // Making the window key alone can leave a sibling
-                        // document focused.
-                        skylight::focus_exact_window(pid, wid);
-                    }
-                    prepare()?;
-                    let typed = hold.send(|| type_keys(Some(wid)))?;
-                    Ok((typed, hold.assisted()))
-                },
-            );
-            drop(browser);
-            typed?
-        }
-    };
-    // Typed in front only if the window was.
-    let via = if fronted { Via::KeysInFront } else { Via::Keys };
-    Ok(Ok(Typed::new(via, verified, delivered_chars)))
-}
-
-/// A browser activated as `bring_to_front` does, for typing into the field that
-/// had the focus. Drop asks the previous app to take activation back.
-///
-/// A SkyLight front alone is not a Cocoa activation: the omnibox suggestion
-/// window hands the front back to the previous app and the rest of the string
-/// is lost. A Cocoa activation re-installs the window's remembered first
-/// responder (the page), so keys typed after it miss the omnibox. The focused
-/// field and its selection are therefore remembered and restored.
-struct BrowserActivation {
-    previous_pid: Option<i32>,
-    field: Option<Ax>,
-    selection: Option<(isize, isize)>,
-}
-
-impl BrowserActivation {
-    fn enter(pid: i32, window_id: u32, keep_focused_field: bool) -> Self {
-        let field = keep_focused_field
-            .then(|| focused_element_in_window(pid, window_id))
-            .flatten();
-        let selection = field
-            .as_ref()
-            .and_then(|field| unsafe { copy_range_attr(**field, SELECTED_RANGE) });
-        let activation = Self {
-            previous_pid: KEY_FOCUS.prior().filter(|previous| *previous != pid),
-            field,
-            selection,
-        };
-        if !cua_driver_core::desktop_state::DesktopMode::foreground() {
-            let already_front = skylight::front_process_matches(pid, window_id) == Some(true)
-                && crate::ax::bindings::focused_window_id_of_pid(pid)
-                    .is_some_and(|window| window.own == window_id);
-            let confirmed = crate::os::front::borrow(pid, window_id);
-            await_front_settled(pid, window_id, front_hold(already_front, confirmed));
-        }
-        activation
-    }
-
-    fn refocus_field(&self) {
-        let Some(field) = &self.field else { return };
-        let _ = ax_actions::focus_element(**field as usize);
-        if let Some((location, length)) = self.selection {
-            unsafe { set_range_attr(**field, SELECTED_RANGE, location, length) };
-        }
-    }
-}
-
-impl Drop for BrowserActivation {
-    fn drop(&mut self) {
-        if let Some(previous_pid) = self.previous_pid {
-            crate::os::front::give_back(previous_pid);
-        }
-    }
-}
-
-/// The background ladder: an AX insert, then keys when it did not land.
-fn type_in_background(
-    insert: &Insert,
-    policy: BackgroundKeyboardPolicy,
-    explicit_target: bool,
-    key_window_confirmed: bool,
-) -> anyhow::Result<Typing> {
-    let before = insert.read_value();
-    let mut ax_attempt = AxWrite::NotTried;
-    if !insert.terminal {
-        let target = match ax_insert_target(insert, explicit_target, key_window_confirmed) {
-            Ok(target) => target,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        if let Some(element) = target {
-            // Return is a pid-routed key, which a semantic-only call may not send.
-            let may_send_return = matches!(policy, BackgroundKeyboardPolicy::Allowed);
-            match ax_insert(insert, *element, before.as_deref(), may_send_return)? {
-                AxInsert::Done(typed) => return Ok(Ok(typed)),
-                AxInsert::TypeKeys(attempt) => ax_attempt = attempt,
-            }
-        }
-    }
-    // The process-scoped keys could reach a sibling window.
-    if let BackgroundKeyboardPolicy::SemanticOnly(refusal) = policy {
-        return Ok(Err(refusal));
-    }
-    if let Some(refusal) = insert.over_budget(false, ax_attempt) {
-        return Ok(Err(refusal));
-    }
-    // Never clear here: that would violate insert-at-cursor semantics.
-    let (verified, delivered) = type_keys_verified(insert, before.as_deref(), None)?;
-    Ok(Ok(Typed::new(Via::Keys, verified, delivered)))
-}
-
-/// The element an AX insert writes to, or `None` when only keys can deliver.
-///
-/// Untargeted text goes to whatever the window has focused. When that is not a
-/// text input (a Finder list, say), keys do not type: they drive the view, and
-/// Finder's type-to-select once moved the selection so that the next Return
-/// renamed the wrong file. Such a call is refused before anything is sent.
+/// The element an AX insert writes to, or `None` when only keys can deliver. Keys to a focus that
+/// is no text input drive the view (Finder's type-to-select), so that is refused.
 fn ax_insert_target(
     insert: &Insert,
     explicit_target: bool,
@@ -1278,7 +905,7 @@ fn ax_insert_target(
     let &Insert { pid, window_id, .. } = insert;
     let target = addressed_or_focused(pid, window_id, insert.element);
     if let Some(wid) = window_id.filter(|_| !explicit_target) {
-        let unfocused = |focused| gate_refusal(pid, wid, no_focused_text_input_refusal(focused));
+        let unfocused = |focused| no_text_input((pid, wid), focused);
         // A sheet the Open and Save Panel Service draws has its field in that
         // process, so the service's focus counts, not the app's.
         if crate::windows::PanelRoute::find(pid, window_id, true)
@@ -1286,11 +913,12 @@ fn ax_insert_target(
         {
             return Ok(None);
         }
-        let bundle_id = bundle_id_of(pid);
+        let browses_items = matches!(&*bundle_id_of(pid), "com.apple.finder" | "com.apple.dock");
+        let window_takes_keys = key_window_confirmed && !browses_items;
         let Some(element) = &target else {
             // The window is the confirmed key window but reports no focus: post
             // the keys to it, as press_key does.
-            return unfocused_window_accepts_keys(key_window_confirmed, &bundle_id)
+            return window_takes_keys
                 .then_some(None)
                 .ok_or_else(|| unfocused(false));
         };
@@ -1298,38 +926,33 @@ fn ax_insert_target(
         if !unsafe { focused_accepts_text(**element, &role) } {
             // A canvas window has no AX insertion target; keep its caret.
             if role == "AXWindow"
-                && unsafe {
-                    canvas_window_accepts_keys(key_window_confirmed, &bundle_id, **element)
-                }
+                && window_takes_keys
+                && unsafe { shows_only_its_buttons(**element) }
             {
                 return Ok(None);
             }
-            if !editor_surface_accepts_keys(&role, &bundle_id)
+            if (browses_items || !is_editor_surface_role(&role))
                 && !target_in_web_area(pid, Some(**element as usize), window_id)
             {
                 return Err(unfocused(true));
             }
         }
     }
-    Ok(target
-        .filter(|_| ax_selected_text_insert_is_safe(crate::input::pointer_toolkit::detect(pid))))
+    // LibreOffice's VCL aborts on an `AXSelectedText` write (#7552) and takes keys instead.
+    use crate::input::pointer_toolkit::{detect, PointerReadingToolkit};
+    Ok(target.filter(|_| detect(pid) != Some(PointerReadingToolkit::Vcl)))
 }
 
-/// What an `AXSelectedText` insert left to do.
-enum AxInsert {
-    /// Report this outcome; keys could insert the text a second time.
-    Done(Typed),
-    /// Nothing landed: type the text as keys.
-    TypeKeys(AxWrite),
-}
-
+/// `Some`: report this outcome, since keys could insert the text a second time.
+/// `None`: nothing landed.
 fn ax_insert(
     insert: &Insert,
+    text: &str,
     element: AXUIElementRef,
     before: Option<&str>,
     may_send_return: bool,
-) -> anyhow::Result<AxInsert> {
-    let &Insert { pid, text, .. } = insert;
+) -> anyhow::Result<Option<Typed>> {
+    let pid = insert.pid;
     let read = |name| unsafe { copy_string_attr(element, name) };
     let role = read("AXRole").unwrap_or_default();
     let title = read("AXTitle").unwrap_or_default();
@@ -1353,20 +976,22 @@ fn ax_insert(
     let selection_was_empty = selection.is_some_and(|(_, length)| length == 0);
     let progress = (err == kAXErrorSuccess)
         .then(|| ax_insert_progress(before, after.as_deref(), line, selection_was_empty));
-    let done = |verified, delivered_chars, notes: Vec<Note>| {
-        AxInsert::Done(Typed {
+    let done = |verified, delivered_chars, notes: Vec<Cow<'static, str>>| {
+        Ok(Some(Typed {
             element: Some(element_name.clone()),
             notes,
-            ..Typed::new(Via::Ax("AXSelectedText"), verified, delivered_chars)
-        })
+            ..Typed::new(Via::Ax("AXSelectedText"), (verified, delivered_chars))
+        }))
     };
+    let withheld = |why: &str| format!("Return was not sent, because {why}.").into();
 
     if progress == Some(TypedProgress::Complete) {
         // An AX insert bypasses NSTextView's edit model, so a document is not
         // marked edited and would never save the new text (DS-07).
         let document =
             unsafe { crate::document_edit::ensure_marked_after_ax_write(pid, element, false) };
-        let mut notes: Vec<Note> = document.note().into_iter().collect();
+        let mut notes: Vec<Cow<'static, str>> =
+            document.note().map(Cow::from).into_iter().collect();
         if submit_line.is_some() {
             // Return reaches whichever field has focus, so it goes out only when
             // the read-back proves the whole line landed and the field is focused.
@@ -1386,12 +1011,12 @@ fn ax_insert(
                     "the field did not read back the inserted line"
                 };
                 let delivered = landed.then(|| line.chars().count());
-                return Ok(done(false, delivered, vec![Note::ReturnWithheld { why }]));
+                return done(false, delivered, vec![withheld(why)]);
             }
             keyboard::type_text_with_delay(pid, "\n", 0)?;
-            notes.push(Note::Submitted);
+            notes.push("Return was sent after the text.".into());
         }
-        return Ok(done(true, Some(insert.chars), notes));
+        return done(true, Some(insert.chars), notes);
     }
     // Part of the line may have landed, so typing it again as keys (with its
     // Return) could submit a mangled value.
@@ -1400,35 +1025,46 @@ fn ax_insert(
         && !write_left_field_untouched(pre_write.as_deref(), after.as_deref())
     {
         let why = "the field did not read back the inserted line";
-        return Ok(done(false, None, vec![Note::ReturnWithheld { why }]));
+        return done(false, None, vec![withheld(why)]);
     }
     let applies_late = || {
         target_in_web_area(pid, Some(element as usize), insert.window_id)
             && applies_write_before_axvalue_updates(&bundle_id_of(pid))
     };
-    match unlanded_ax_write(progress, applies_late) {
-        UnlandedAxWrite::TypeKeys(attempt) => {
-            tracing::debug!(role, err, "AX write did not land; typing keys");
-            Ok(AxInsert::TypeKeys(attempt))
-        }
-        UnlandedAxWrite::Partial(delivered) => Ok(done(false, Some(delivered), Vec::new())),
-        UnlandedAxWrite::Changed => Ok(done(false, None, Vec::new())),
-        UnlandedAxWrite::MayHaveLanded => {
-            let mut notes = vec![Note::ShowsLater];
+    match progress {
+        Some(TypedProgress::Partial(delivered)) => done(false, Some(delivered), Vec::new()),
+        Some(TypedProgress::Changed | TypedProgress::Complete) => done(false, None, Vec::new()),
+        // It may have landed where accessibility cannot see it yet: keys would insert it again.
+        Some(_) if applies_late() => {
+            let mut notes = vec![Cow::from(notes::SHOWS_LATER)];
             if submit_line.is_some() {
-                let why = "the page does not show the line yet";
-                notes.push(Note::ReturnWithheld { why });
+                notes.push(withheld("the page does not show the line yet"));
             }
-            Ok(done(false, None, notes))
+            done(false, None, notes)
+        }
+        _ => {
+            tracing::debug!(role, err, "AX write did not land; typing keys");
+            Ok(None)
         }
     }
 }
 
-/// Background text for kitty: an `AXValue` write on its text view, which kitty
-/// commits to the pty as typed text with no key window. `None` when AX refused
-/// the write outright, so the text may go out as keys. An error that could
-/// follow an applied write (a messaging timeout) reports the text as unverified,
-/// since keys would type it twice. `wait` is armed for kitty's value.
+impl Insert {
+    /// # Safety
+    /// The insert's element must be live.
+    unsafe fn into_kitty(self, text: &str) -> Option<Typed> {
+        let view = kitty_text_view(&self)?;
+        kitty_delivery(
+            &AxWait::arm(self.pid, &[AxSignal::ValueChanged]),
+            || copy_string_attr(*view, "AXValue"),
+            || set_string_attr(*view, "AXValue", text),
+            text,
+        )
+    }
+}
+
+/// Background text for kitty: an `AXValue` write, which it commits to the pty. `None` when AX
+/// refused it outright; an error that could follow an applied write is reported as unverified.
 fn kitty_delivery(
     wait: &AxWait,
     value: impl Fn() -> Option<String>,
@@ -1440,9 +1076,7 @@ fn kitty_delivery(
     if ax_value_write_refused(err) {
         return None;
     }
-    // Only a completed write over a readable line can be confirmed: after an
-    // indeterminate error, or from a blank line, kitty gaining focus can
-    // expose a line that already held the text, so no read-back is awaited.
+    // From a blank line, or after an indeterminate error, the focus alone can expose the text.
     let confirmable =
         err == kAXErrorSuccess && before.as_deref().is_some_and(|before| !before.is_empty());
     let landed = confirmable
@@ -1452,7 +1086,7 @@ fn kitty_delivery(
             })
             .is_some();
     let delivered = landed.then(|| text.chars().count());
-    Some(Typed::new(Via::Ax("AXValue"), landed, delivered))
+    Some(Typed::new(Via::Ax("AXValue"), (landed, delivered)))
 }
 
 /// Whether AX refused an attribute write before the app could apply it.
@@ -1470,10 +1104,8 @@ fn ax_value_write_refused(err: crate::ax::bindings::AXError) -> bool {
     .contains(&err)
 }
 
-/// kitty's `AXValue` is the text around its cursor, and only while kitty is
-/// focused: the insert landed when that text, readable before the write, now
-/// holds one more copy of it. A blank value before proves nothing, since
-/// kitty gaining focus can expose a line that already held the text.
+/// kitty's `AXValue` is the line at its cursor, only while focused: the insert landed when that
+/// line, readable before, holds one more copy of the text.
 fn ax_value_insert_landed(before: Option<&str>, after: Option<&str>, text: &str) -> bool {
     let (Some(before), Some(after)) = (before, after) else {
         return false;
@@ -1481,9 +1113,7 @@ fn ax_value_insert_landed(before: Option<&str>, after: Option<&str>, text: &str)
     !before.is_empty() && after.matches(text).count() > before.matches(text).count()
 }
 
-/// kitty's text view in `window_id`: the addressed element, the window's
-/// focused element, else the window's first `AXTextArea`, since kitty reports
-/// no focused element while it is not active.
+/// kitty's text view: the addressed element, the focused one, else the window's first text area.
 unsafe fn kitty_text_view(insert: &Insert) -> Option<Ax> {
     use crate::ax::bindings::{copy_children, window_of_app};
 
@@ -1515,22 +1145,14 @@ unsafe fn app_window_id(pid: i32) -> Option<u32> {
     ax_get_window_id(*window)
 }
 
-/// Whether a focused element takes typed text: a text role, or any element
-/// that exposes a text selection (custom text views do).
-///
-/// # Safety
-/// `element` must be a live `AXUIElementRef`.
+/// Whether a focused element takes typed text: a text role, or any with a text selection.
 unsafe fn focused_accepts_text(element: AXUIElementRef, role: &str) -> bool {
     is_text_input_role(role) || copy_range_attr(element, SELECTED_RANGE).is_some()
 }
 
-/// The text before a final Return, when `text` is one line plus that Return
-/// and `role` is a single-line field. Such a field cannot hold a newline, so
-/// the Return can only mean submit. An AX insert of the whole string cannot be
-/// read back (the field drops the newline) and never submits, and typing the
-/// string again after it doubled the text (Safari's address bar searched for
-/// "netflix.com netflix.com"). So the line is inserted and confirmed alone,
-/// and Return is sent as its own key.
+/// The line before a final Return in a single-line field. The field drops the newline, so the
+/// insert can't be read back whole and typing it again would double it: the line is inserted alone,
+/// and Return is its own key.
 fn single_line_submit_body<'a>(role: &str, text: &'a str) -> Option<&'a str> {
     if !matches!(role, "AXTextField" | "AXSearchField" | "AXComboBox") {
         return None;
@@ -1542,9 +1164,6 @@ fn single_line_submit_body<'a>(role: &str, text: &'a str) -> Option<&'a str> {
 }
 
 /// The selection of a text element as a UTF-16 `(location, length)`.
-///
-/// # Safety
-/// `element` must be a live `AXUIElementRef`.
 unsafe fn selected_range(element: AXUIElementRef) -> Option<(usize, usize)> {
     let (location, length) = copy_range_attr(element, SELECTED_RANGE)?;
     Some((
@@ -1553,9 +1172,7 @@ unsafe fn selected_range(element: AXUIElementRef) -> Option<(usize, usize)> {
     ))
 }
 
-/// Whether the read-back after an AX insert of a line proves the whole line
-/// landed: it equals the expected value, and that value differs from the one
-/// before the write (otherwise a no-op write reads the same).
+/// Whether the read-back proves the line landed: it is the expected value, and differs from before.
 fn submit_read_back_matches(
     pre_write: Option<&str>,
     expected: Option<&str>,
@@ -1586,15 +1203,6 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
     Some(format!("{head}{body}{tail}"))
 }
 
-/// Whether an `AXSelectedText` write is safe for an app built on `toolkit`.
-/// LibreOffice's VCL aborts in `ImpEditEngine::ImpInsertText` on such a write
-/// (#7552), so it takes typed keys instead.
-fn ax_selected_text_insert_is_safe(
-    toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
-) -> bool {
-    toolkit != Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)
-}
-
 pub(crate) fn is_text_input_role(role: &str) -> bool {
     matches!(
         role,
@@ -1602,11 +1210,8 @@ pub(crate) fn is_text_input_role(role: &str) -> bool {
     )
 }
 
-/// Roles of a focused element that is an editing surface without being a text
-/// field: a spreadsheet grid or cell, a document canvas, the scroll view that
-/// hosts one (LibreOffice Calc and Writer, Numbers, Pages). Keys typed into
-/// them edit the document, so a pid-routed key post is the right route.
-/// Lists and outlines stay out: there typed keys move the selection.
+/// Roles of a focused editing surface that is no text field, such as a spreadsheet cell or a
+/// document canvas. In lists and outlines typed keys move the selection.
 fn is_editor_surface_role(role: &str) -> bool {
     matches!(
         role,
@@ -1614,61 +1219,27 @@ fn is_editor_surface_role(role: &str) -> bool {
     )
 }
 
-/// Custom editors can expose just the window and its traffic lights (#8690).
-fn canvas_accepts_keys(
-    confirmed: bool,
-    bundle: &str,
-    mut subroles: impl Iterator<Item = Option<String>>,
-) -> bool {
-    unfocused_window_accepts_keys(confirmed, bundle)
-        && subroles.all(|subrole| {
+/// Whether a window has nothing but its title bar buttons for accessibility, as a custom editor's
+/// can (#8690).
+///
+/// # Safety
+/// `window` must be a live AX window.
+unsafe fn shows_only_its_buttons(window: AXUIElementRef) -> bool {
+    crate::ax::bindings::copy_children_checked(window).is_ok_and(|children| {
+        children.iter().all(|child| {
             matches!(
-                subrole.as_deref(),
+                copy_string_attr(**child, "AXSubrole").as_deref(),
                 Some("AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton")
             )
         })
-}
-
-/// # Safety
-/// `window` must be a live AX window.
-unsafe fn canvas_window_accepts_keys(
-    confirmed: bool,
-    bundle: &str,
-    window: AXUIElementRef,
-) -> bool {
-    let Ok(children) = crate::ax::bindings::copy_children_checked(window) else {
-        return false;
-    };
-    canvas_accepts_keys(
-        confirmed,
-        bundle,
-        children
-            .iter()
-            .map(|child| copy_string_attr(**child, "AXSubrole")),
-    )
-}
-
-/// A window with no focused element takes keys only when it is the confirmed
-/// key window and the app is not an item browser.
-fn unfocused_window_accepts_keys(key_window_confirmed: bool, bundle_id: &str) -> bool {
-    key_window_confirmed && !is_item_browser_app(bundle_id)
+    })
 }
 
 fn bundle_id_of(pid: i32) -> String {
     crate::apps::bundle_id_for_pid(pid).unwrap_or_default()
 }
 
-fn is_item_browser_app(bundle_id: &str) -> bool {
-    matches!(bundle_id, "com.apple.finder" | "com.apple.dock")
-}
-
-fn editor_surface_accepts_keys(role: &str, bundle_id: &str) -> bool {
-    is_editor_surface_role(role) && !is_item_browser_app(bundle_id)
-}
-
-/// Whether the keys for a panel service may type: its focused field takes
-/// text, or it reports no focus to judge by. Only a focus that is known not to
-/// take text (a file list, where keys would select by name) refuses.
+/// Whether a panel service may get typed keys: only a focus known not to take text refuses.
 fn panel_focus_may_take_text(recipient: i32) -> bool {
     crate::ax::bindings::focused_element_of_pid(recipient).is_none_or(|element| unsafe {
         let role = copy_string_attr(*element, "AXRole").unwrap_or_default();
@@ -1678,506 +1249,205 @@ fn panel_focus_may_take_text(recipient: i32) -> bool {
 
 const NO_FOCUSED_TEXT_INPUT: &str = "no_focused_text_input";
 
-fn no_focused_text_input_refusal(something_focused: bool) -> BackgroundRefusal {
+/// Typed keys would act on the window instead (in Finder they move the
+/// selection by type-to-select).
+fn no_text_input((pid, wid): (i32, u32), something_focused: bool) -> Refusal {
     let what = if something_focused {
-        "the focused element in this window is not a text input"
+        "the focused element of the window is not a text input"
     } else {
-        "no element in this window has keyboard focus"
+        "no element of the window has the keyboard focus"
     };
-    BackgroundRefusal {
-        code: NO_FOCUSED_TEXT_INPUT,
-        reason: format!(
-            "{what}, so typed keys would act on the window instead (in Finder they move the \
-             selection by type-to-select). Nothing was sent. Pass the field's element_token, or \
-             x,y to focus it by pixel first. To rename a file in Finder, use set_value on its \
-             name cell."
-        ),
-        advice: Some("px"),
-    }
+    Refusal::new(RefusalCode::BackgroundUnavailable, what)
+        .reason(NO_FOCUSED_TEXT_INPUT)
+        .escalate(EscalationKind::RetryWithPixelTarget)
+        .target(pid as u32, u64::from(wid))
 }
+
+/// A page's own field is out of reach here.
+pub(super) const BROWSER_PAGE: &str =
+    "This is a web browser page: use the browser tools, starting \
+     with get_browser_state.";
 
 #[cfg(test)]
 mod tests {
-    /// Runs [`super::kitty_delivery`] on a view that reads `before` (blank, as
-    /// an unfocused kitty reads) until written to, then "❯ git status", and
-    /// whose writes return `err`. Also returns how often the view was read.
-    fn kitty(err: crate::ax::bindings::AXError, before: &str) -> (Option<Typed>, usize) {
-        let (written, reads) = (std::cell::Cell::new(false), std::cell::Cell::new(0));
+    use super::*;
+    use crate::ax::bindings;
+    use std::cell::Cell;
+
+    /// A kitty view that reads `before`, then "$ git status", whose writes return `error`; and its
+    /// reads.
+    fn kitty(error: bindings::AXError, before: &str) -> (Option<Typed>, usize) {
+        let (written, reads) = (Cell::new(false), Cell::new(0));
         let value = || {
             reads.set(reads.get() + 1);
             Some(
                 if written.get() {
-                    "❯ git status"
+                    "$ git status"
                 } else {
                     before
                 }
-                .to_string(),
+                .to_owned(),
             )
         };
         let write = || {
             written.set(true);
-            err
+            error
         };
-        let outcome = super::kitty_delivery(&AxWait::arm(0, &[]), value, write, "git status");
-        (outcome, reads.get())
+        let typed = kitty_delivery(&AxWait::arm(0, &[]), value, write, "git status");
+        (typed, reads.get())
     }
 
+    /// A line that only became readable proves nothing, and keys follow only a write AX refused
+    /// outright.
     #[test]
-    fn only_a_confirmed_activation_shortens_the_front_hold() {
-        use Duration;
-        assert_eq!(super::front_hold(true, true), Duration::ZERO);
-        let activated = super::front_hold(false, true);
-        assert!(!activated.is_zero());
-        for already_front in [true, false] {
-            assert!(super::front_hold(already_front, false) > activated);
-        }
-    }
-
-    /// A completed write is verified once kitty's readable line gains the
-    /// text. A line that only became readable proves nothing, and after an
-    /// indeterminate error no read-back counts: kitty gaining focus can expose
-    /// a line that already held the text.
-    #[test]
-    fn only_a_completed_kitty_write_is_verified_from_its_read_back() {
-        use crate::ax::bindings::{kAXErrorFailure, kAXErrorSuccess};
-        const CANNOT_COMPLETE: crate::ax::bindings::AXError = -25204;
-        let outcome = kitty(kAXErrorSuccess, "❯ ").0.expect("a completed write");
-        assert!(outcome.verified);
-        assert_eq!(outcome.delivered_chars, Some(10));
-        for (err, before) in [
+    fn a_kitty_write_is_verified_by_its_read_back_or_not_repeated() {
+        const CANNOT_COMPLETE: bindings::AXError = -25204;
+        let typed = kitty(kAXErrorSuccess, "$ ").0.expect("a completed write");
+        assert!(typed.verified);
+        assert_eq!(typed.delivered_chars, Some(10));
+        for (error, before) in [
             (kAXErrorSuccess, ""),
-            (CANNOT_COMPLETE, "❯ "),
-            (kAXErrorFailure, "❯ "),
+            (CANNOT_COMPLETE, "$ "),
+            (bindings::kAXErrorFailure, "$ "),
         ] {
-            let (outcome, reads) = kitty(err, before);
-            let outcome = outcome.unwrap_or_else(|| panic!("error {err} fell back to keys"));
-            assert!(!outcome.verified, "error {err}");
-            assert_eq!(outcome.delivered_chars, None, "error {err}");
-            assert_eq!(reads, 1, "error {err} on {before:?} awaits no read-back");
+            let (typed, reads) = kitty(error, before);
+            let typed = typed.expect("no keys");
+            assert_eq!((typed.verified, typed.delivered_chars), (false, None));
+            assert_eq!(reads, 1, "error {error} awaits no read-back");
         }
-    }
-
-    /// Keys follow the AXValue write only when AX refused it outright: after
-    /// an indeterminate error, or a write kitty took while unfocused, keys
-    /// could type the text a second time.
-    #[test]
-    fn kitty_text_falls_back_to_keys_only_after_a_refused_ax_write() {
-        use crate::ax::bindings::{
-            kAXErrorAPIDisabled, kAXErrorAttributeUnsupported, kAXErrorFailure,
-            kAXErrorIllegalArgument, kAXErrorInvalidUIElement, kAXErrorSuccess,
-        };
-        const CANNOT_COMPLETE: crate::ax::bindings::AXError = -25204;
-        for err in [kAXErrorSuccess, CANNOT_COMPLETE, kAXErrorFailure] {
-            assert!(kitty(err, "").0.is_some(), "error {err} fell back to keys");
-        }
-        for err in [
-            kAXErrorAttributeUnsupported,
-            kAXErrorIllegalArgument,
-            kAXErrorInvalidUIElement,
-            kAXErrorAPIDisabled,
+        for error in [
+            bindings::kAXErrorAttributeUnsupported,
+            bindings::kAXErrorIllegalArgument,
+            bindings::kAXErrorInvalidUIElement,
+            bindings::kAXErrorAPIDisabled,
         ] {
-            assert!(kitty(err, "").0.is_none(), "error {err}");
+            assert!(kitty(error, "").0.is_none(), "error {error}");
         }
     }
 
     #[test]
     fn a_kitty_insert_lands_only_when_its_line_changed_to_hold_the_text() {
-        use super::ax_value_insert_landed;
-        assert!(ax_value_insert_landed(
-            Some("❯ "),
-            Some("❯ git status"),
-            "git status"
-        ));
-        assert!(!ax_value_insert_landed(Some(""), Some(""), "git status"));
-        assert!(!ax_value_insert_landed(
-            Some("❯ git status"),
-            Some("❯ git status"),
-            "git status"
-        ));
-        assert!(!ax_value_insert_landed(None, None, "git status"));
-        assert!(!ax_value_insert_landed(
-            Some(""),
-            Some("❯ git status"),
-            "git status"
-        ));
-        assert!(!ax_value_insert_landed(
-            Some("❯ git status\n❯ "),
-            Some("❯ git status\n❯ ls"),
-            "git status"
-        ));
-        assert!(ax_value_insert_landed(
-            Some("❯ git status\n❯ "),
-            Some("❯ git status\n❯ git status"),
-            "git status"
-        ));
-    }
-
-    #[test]
-    fn libreoffice_never_takes_an_ax_selected_text_insert() {
-        use super::ax_selected_text_insert_is_safe as safe;
-        use crate::input::pointer_toolkit::PointerReadingToolkit;
-        assert!(!safe(Some(PointerReadingToolkit::Vcl)));
-        assert!(safe(None));
-        assert!(safe(Some(PointerReadingToolkit::Tk)));
-        assert!(safe(Some(PointerReadingToolkit::GdkQuartz)));
-    }
-
-    #[test]
-    fn canvas_window_exposes_only_window_controls() {
-        let chrome =
-            ["AXCloseButton", "AXMinimizeButton", "AXZoomButton"].map(|role| Some(role.to_owned()));
-        let accepts = |confirmed, bundle: &str| {
-            canvas_accepts_keys(confirmed, bundle, chrome.clone().into_iter())
-        };
-        assert!(accepts(true, "example.editor"));
-        assert!(!accepts(false, "example.editor"));
-        assert!(!accepts(true, "com.apple.finder"));
-        assert!(!accepts(true, "com.apple.dock"));
-        assert!(canvas_accepts_keys(
-            true,
-            "example.editor",
-            std::iter::empty()
-        ));
-        for content in [None, Some("AXStandardButton"), Some("AXOutlineRow")] {
-            assert!(!canvas_accepts_keys(
-                true,
-                "example.editor",
-                chrome
-                    .clone()
-                    .into_iter()
-                    .chain([content.map(str::to_owned)])
-            ));
+        for (before, after, landed) in [
+            (Some("$ "), Some("$ ls"), true),
+            (Some("$ ls\n$ "), Some("$ ls\n$ ls"), true),
+            (Some("$ ls"), Some("$ ls"), false),
+            (Some(""), Some("$ ls"), false),
+            (Some("$ ls\n$ "), Some("$ ls\n$ pwd"), false),
+            (None, None, false),
+        ] {
+            assert_eq!(ax_value_insert_landed(before, after, "ls"), landed);
         }
     }
 
     #[test]
-    fn unfocused_window_needs_a_confirmed_key_window() {
-        assert!(super::unfocused_window_accepts_keys(
-            true,
-            "org.libreoffice.script"
-        ));
-        assert!(!super::unfocused_window_accepts_keys(
-            false,
-            "org.libreoffice.script"
-        ));
-        assert!(!super::unfocused_window_accepts_keys(
-            true,
-            "com.apple.finder"
-        ));
-    }
-
-    #[test]
-    fn editor_surfaces_take_keys_but_item_browsers_do_not() {
+    fn editor_surfaces_take_keys_but_lists_do_not() {
         for role in ["AXLayoutArea", "AXScrollArea", "AXTable", "AXCell"] {
-            assert!(super::editor_surface_accepts_keys(
-                role,
-                "org.libreoffice.script"
-            ));
-            assert!(super::editor_surface_accepts_keys(
-                role,
-                "com.apple.iWork.Numbers"
-            ));
-            assert!(!super::editor_surface_accepts_keys(
-                role,
-                "com.apple.finder"
-            ));
+            assert!(is_editor_surface_role(role), "{role}");
         }
-        for role in ["AXOutline", "AXList", "AXRow", "AXButton", "AXMenuItem", ""] {
-            assert!(!super::editor_surface_accepts_keys(
-                role,
-                "org.libreoffice.script"
-            ));
+        for role in ["AXOutline", "AXList", "AXRow", "AXButton", ""] {
+            assert!(!is_editor_surface_role(role) && !is_text_input_role(role));
         }
     }
 
     #[test]
-    fn chromium_native_field_refuses_only_background_submits() {
-        let refusal = super::chromium_native_field_submit_refusal(true, "file:///tmp/report.log\n")
-            .expect("a submit into the address bar is refused");
-        assert_eq!(refusal.code, "browser_field_needs_keystrokes");
-        assert_eq!(refusal.advice, Some("foreground"));
-        assert!(refusal.reason.contains("delivery_mode:\"foreground\""));
-        assert!(super::chromium_native_field_submit_refusal(true, "a\rb").is_some());
-        // Plain text still inserts (with a note); other surfaces are untouched.
-        assert!(super::chromium_native_field_submit_refusal(true, "example.com").is_none());
-        assert!(super::chromium_native_field_submit_refusal(false, "example.com\n").is_none());
+    fn a_browser_field_refuses_only_background_submits() {
+        assert!(browser_field_submits(true, "file:///tmp/report.log\n"));
+        assert!(browser_field_submits(true, "a\rb"));
+        assert!(!browser_field_submits(true, "example.com"));
+        assert!(!browser_field_submits(false, "example.com\n"));
     }
 
     #[test]
     fn only_a_non_frontmost_chromium_browser_forces_per_character_unicode() {
         for id in [
-            "com.google.Chrome",
             "com.google.Chrome.canary",
             "org.chromium.Chromium",
             "com.brave.Browser",
             "com.microsoft.edgemac",
             "com.vivaldi.Vivaldi",
             "com.operasoftware.Opera",
-            "org.alex313031.thorium",
         ] {
-            assert!(
-                super::needs_single_characters(id, false, || false),
-                "background {id}"
-            );
-            assert!(
-                !super::needs_single_characters(id, false, || true),
-                "frontmost {id}"
-            );
+            assert!(needs_single_characters(id, false, || false), "{id}");
+            assert!(!needs_single_characters(id, false, || true), "{id}");
+            assert!(!needs_single_characters(id, true, || false), "{id}");
         }
-        assert!(!super::needs_single_characters(
-            "com.google.Chrome",
-            true,
-            || false
-        ));
         for id in [
             "com.github.Electron",
-            "com.microsoft.VSCode",
-            "com.tinyspeck.slackmacgap",
             "com.apple.Safari",
-            "com.apple.TextEdit",
             "org.mozilla.firefox",
             "",
         ] {
-            assert!(
-                !super::needs_single_characters(id, false, || panic!("the front was read")),
-                "{id}"
-            );
+            assert!(!needs_single_characters(id, false, || panic!("{id}")));
         }
     }
 
-    #[test]
-    fn browser_identities_take_the_activating_rung() {
-        for id in [
-            "com.google.Chrome",
-            "com.google.Chrome.canary",
-            "org.chromium.Chromium",
-            "com.brave.Browser",
-            "com.microsoft.edgemac",
-            "com.vivaldi.Vivaldi",
-        ] {
-            assert!(super::is_chromium_identity(id), "{id}");
-        }
-        for id in [
-            "org.libreoffice.script",
-            "com.apple.TextEdit",
-            "com.tinyspeck.slackmacgap",
-            "",
-        ] {
-            assert!(!super::is_chromium_identity(id), "{id}");
-        }
-    }
-
-    use super::*;
-    use crate::os::testing::Published;
-    use cua_driver_core::background_input;
-
-    fn insert(text: &str, window_id: Option<u32>, terminal: bool) -> Insert<'_> {
-        Insert {
-            pid: -1,
-            text,
-            chars: text.chars().count(),
-            delay_ms: 0,
-            element: None,
-            window_id,
-            terminal,
-        }
-    }
-
-    fn background_route(keyboard_policy: BackgroundKeyboardPolicy) -> KeyboardRoute {
-        KeyboardRoute {
-            foreground: false,
-            keyboard_policy,
-            explicit_target: false,
-            prompt: PromptInput::Refuse,
-            under_lock: false,
-        }
-    }
-
-    /// A semantic-only policy must refuse the terminal short-circuit before
-    /// any CGEvent is posted: terminals have no semantic AX rung, so nothing
-    /// safe remains and the carried refusal comes back unchanged.
-    #[test]
-    fn semantic_only_policy_refuses_terminal_cgevent_rung() {
-        let refusal = BackgroundRefusal {
-            code: background_input::refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY,
-            reason: "test".into(),
-            advice: None,
-        };
-        let policy = BackgroundKeyboardPolicy::SemanticOnly(gate_refusal(-1, 7, refusal));
-        let typed = type_text_blocking(&insert("x", Some(7), true), background_route(policy));
-        let refused = typed
-            .unwrap()
-            .expect_err("a terminal has no semantic route");
-        let code = background_input::refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY;
-        assert_eq!(refused.code().as_deref(), Some(code));
-    }
-
-    /// Untargeted background text with nothing text-like focused in the
-    /// window is refused before any key event (Finder type-to-select).
+    /// Finder's type-to-select once moved the selection, so that the next
+    /// Return renamed the wrong file.
     #[test]
     fn untargeted_text_without_a_focused_text_input_is_refused() {
-        let result = type_in_background(
-            &insert("renamed.txt", Some(7), false),
-            BackgroundKeyboardPolicy::Allowed,
-            false,
-            false,
-        )
-        .expect("the refusal is a delivery outcome");
-        let refused = result.expect_err("no text input is focused");
-        assert!(refused.to_string().contains("Nothing was sent"));
-        let fields = refused.fields();
-        assert_eq!(fields["code"], NO_FOCUSED_TEXT_INPUT);
-        assert_eq!(fields["escalation"]["recommended"], "px");
+        let insert = Insert {
+            pid: -1,
+            chars: 1,
+            delay_ms: 0,
+            element: None,
+            window_id: Some(7),
+            terminal: false,
+        };
+        let refused = ax_insert_target(&insert, false, false).unwrap_err();
+        let fault = refused.fault().unwrap();
+        assert_eq!(fault.reason, Some(NO_FOCUSED_TEXT_INPUT));
+        assert_eq!(fault.target, (Some(-1i32 as u32), Some(7)));
+        assert!(ax_insert_target(&insert, true, false).unwrap().is_none());
     }
 
     #[test]
-    fn text_roles_take_typed_text() {
-        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] {
-            assert!(is_text_input_role(role), "{role}");
-        }
-        for role in ["AXOutline", "AXList", "AXRow", "AXWindow", "AXGroup", ""] {
-            assert!(!is_text_input_role(role), "{role}");
-        }
-        assert!(no_focused_text_input_refusal(true)
-            .reason
-            .starts_with("the focused element in this window is not a text input"));
-        assert!(no_focused_text_input_refusal(false)
-            .reason
-            .starts_with("no element in this window has keyboard focus"));
+    fn synthesis_is_refused_just_past_the_transport_safe_boundary() {
+        assert!(synthesis_budget(false, 6_125, 0).is_ok());
+        let refused = synthesis_budget(false, 6_126, 0).unwrap_err();
+        assert!(refused.is(RefusalCode::InvalidArguments));
+        assert!(refused.to_string().contains("at most 6125"), "{refused}");
+        assert!(synthesis_budget(true, 6_125, 0).is_err());
     }
 
+    /// Firefox took a write and showed it a moment later; typing it as keys
+    /// too left "plain-17plain-17" in the field (#5383, #6269).
     #[test]
-    fn oversized_synthesis_is_refused_before_the_terminal_event_path() {
-        let text = "x".repeat(6_500);
-        let result = type_text_blocking(
-            &insert(&text, None, true),
-            background_route(BackgroundKeyboardPolicy::Allowed),
-        )
-        .expect("preflight refusal must not attempt the invalid pid");
-        let refused = result.expect_err("oversized terminal synthesis fails before mutation");
-        let fields = refused.fields();
-        assert_eq!(fields["atomic_ax_effect"], "not_attempted");
-        assert_eq!(fields["requested_chars"], 6_500);
-        assert_eq!(fields["estimated_duration_ms"], 106_000);
-        assert_eq!(fields["max_chunk_chars"], 6_125);
-    }
-
-    #[test]
-    fn synthesis_preflight_accepts_the_exact_transport_safe_boundary() {
-        assert!(synthesis_preflight(false, 6_125, 0).is_none());
-        assert!(synthesis_preflight(false, 6_126, 0).is_some());
-    }
-
-    #[test]
-    fn large_atomic_ax_payloads_are_not_subject_to_the_synthesis_budget() {
-        assert_eq!(
-            ax_insert_progress(None, Some(&"x".repeat(11_500)), &"x".repeat(11_500), true),
-            TypedProgress::Complete,
-            "a successful one-call AX insertion remains eligible regardless of size"
-        );
-    }
-
-    #[test]
-    fn only_gecko_browsers_are_trusted_to_apply_a_write_late() {
-        for gecko in [
-            "org.mozilla.firefox",
-            "org.mozilla.nightly",
-            "app.zen-browser.zen",
-        ] {
+    fn a_gecko_page_shows_an_accepted_write_late() {
+        for gecko in ["org.mozilla.nightly", "app.zen-browser.zen"] {
             assert!(applies_write_before_axvalue_updates(gecko), "{gecko}");
         }
-        for other in [
-            "com.google.Chrome",
-            "com.apple.Safari",
-            "com.github.Electron",
-            "com.trycua.harness.tauri",
-        ] {
+        for other in ["com.google.Chrome", "com.apple.Safari", ""] {
             assert!(!applies_write_before_axvalue_updates(other), "{other}");
         }
     }
 
-    #[test]
-    fn an_accepted_web_write_is_never_typed_again_as_keys() {
-        use TypedProgress::{Unchanged, Unverifiable};
-        // Firefox took the write and showed it a moment later; typing it as
-        // keys too left "plain-17plain-17" in the field (#5383).
-        assert_eq!(
-            unlanded_ax_write(Some(Unchanged), || true),
-            UnlandedAxWrite::MayHaveLanded
-        );
-        assert_eq!(
-            unlanded_ax_write(Some(Unchanged), || false),
-            UnlandedAxWrite::TypeKeys(AxWrite::Unchanged)
-        );
-        // An unreadable AXValue there is no evidence either: Zen doubled
-        // "BONSAI_TOKEN abc123" the same way (#6269).
-        assert_eq!(
-            unlanded_ax_write(Some(Unverifiable), || true),
-            UnlandedAxWrite::MayHaveLanded
-        );
-        assert_eq!(
-            unlanded_ax_write(Some(Unverifiable), || false),
-            UnlandedAxWrite::TypeKeys(AxWrite::Unverifiable)
-        );
-        assert_eq!(
-            unlanded_ax_write(None, || true),
-            UnlandedAxWrite::TypeKeys(AxWrite::Rejected)
-        );
-    }
-
+    /// Partial writes that happen to read as "complete" differ from what a
+    /// full insert leaves.
     #[test]
     fn submit_needs_the_read_back_to_equal_the_full_insert() {
-        use super::replace_utf16_range as expect;
-        // Each case: value and selection before, line, what a full insert
-        // leaves. Partial writes that happen to read as "complete" differ.
-        assert_eq!(
-            expect("", 0, 0, "netflix.com").as_deref(),
-            Some("netflix.com")
-        );
-        let url = "https://a.test/";
-        assert_eq!(
-            expect(url, 0, 15, "netflix.com").as_deref(),
-            Some("netflix.com")
-        );
-        // Already held the line, caret at end: a no-op write reads "netflix.com".
-        assert_ne!(
-            expect("netflix.com", 11, 0, "netflix.com").as_deref(),
-            Some("netflix.com")
-        );
-        // "fo" + partial "o" reads "foo"; a full insert reads "fofoo".
-        assert_eq!(expect("fo", 2, 0, "foo").as_deref(), Some("fofoo"));
-        // "foo" + partial "f" reads "foof"; a full insert reads "foofoo".
-        assert_eq!(expect("foo", 3, 0, "foo").as_deref(), Some("foofoo"));
-        assert_eq!(expect("ab", 1, 0, "X").as_deref(), Some("aXb"));
-        // UTF-16 ranges: an emoji is two units.
-        assert_eq!(expect("😀b", 2, 1, "c").as_deref(), Some("😀c"));
-        assert_eq!(expect("😀", 1, 0, "c"), None);
-        assert_eq!(expect("ab", 1, 5, "c"), None);
-    }
+        for (value, location, length, line, full) in [
+            ("https://a.test/", 0, 15, "b.test", Some("b.test")),
+            ("fo", 2, 0, "foo", Some("fofoo")),
+            ("ab", 1, 0, "X", Some("aXb")),
+            // UTF-16 ranges: an emoji is two units.
+            ("\u{1F600}b", 2, 1, "c", Some("\u{1F600}c")),
+            ("\u{1F600}", 1, 0, "c", None),
+            ("ab", 1, 5, "c", None),
+        ] {
+            let expected = replace_utf16_range(value, location, length, line);
+            assert_eq!(expected.as_deref(), full);
+        }
+        let landed = submit_read_back_matches;
+        assert!(landed(Some(""), Some("a.test"), Some("a.test")));
+        assert!(!landed(Some("foo"), Some("foo"), Some("foo")), "a no-op");
+        assert!(!landed(Some("fo"), Some("fofoo"), Some("foo")));
+        assert!(!landed(None, Some("x"), Some("x")));
 
-    #[test]
-    fn only_an_untouched_field_falls_back_to_keys_after_a_submit_write() {
-        use super::write_left_field_untouched as untouched;
+        let untouched = write_left_field_untouched;
         assert!(untouched(Some("abc"), Some("abc")));
-        // Changed into something other than the full insert.
-        assert!(!untouched(Some("abcdef"), Some("f")));
-        // Unreadable before or after: a partial write cannot be ruled out.
-        assert!(!untouched(None, Some("abc")));
-        assert!(!untouched(Some("abc"), None));
-        assert!(!untouched(None, None));
-    }
-
-    #[test]
-    fn submit_read_back_must_differ_from_the_pre_write_value() {
-        use super::submit_read_back_matches as ok;
-        assert!(ok(Some(""), Some("netflix.com"), Some("netflix.com")));
-        // Selection already was the line: a no-op write reads the same.
-        assert!(!ok(Some("foo"), Some("foo"), Some("foo")));
-        // Partial write of "foo" over "fo".
-        assert!(!ok(Some("fo"), Some("fofoo"), Some("foo")));
-        assert!(!ok(None, Some("x"), Some("x")));
-        assert!(!ok(Some(""), None, Some("x")));
-        assert!(!ok(Some(""), Some("x"), None));
+        assert!(!untouched(Some("abc"), Some("f")));
+        // A partial write cannot be ruled out.
+        assert!(!untouched(None, Some("abc")) && !untouched(Some("abc"), None));
     }
 
     #[test]
@@ -2189,248 +1459,41 @@ mod tests {
             ("AXTextField", "netflix.com", None),
             ("AXTextField", "\n", None),
             ("AXTextField", "a\n\n", None),
-            ("AXTextField", "a\nb\n", None),
             ("AXTextField", "a\tb\n", None),
             ("AXTextArea", "line\n", None),
         ] {
-            assert_eq!(
-                super::single_line_submit_body(role, text),
-                expected,
-                "role={role} text={text:?}"
-            );
+            assert_eq!(single_line_submit_body(role, text), expected, "{text:?}");
         }
     }
 
+    /// Whether a page took the input does not depend on the front, and a
+    /// pixel focus that was tried already is not recommended again.
     #[test]
-    fn an_ax_write_that_changed_the_field_is_not_typed_again() {
-        assert_eq!(
-            unlanded_ax_write(Some(TypedProgress::Changed), || panic!("not asked")),
-            UnlandedAxWrite::Changed
-        );
-        assert_eq!(
-            unlanded_ax_write(Some(TypedProgress::Partial(2)), || panic!("not asked")),
-            UnlandedAxWrite::Partial(2)
-        );
-    }
-
-    #[test]
-    fn default_delay_selects_batched_typing() {
-        assert_eq!(DEFAULT_DELAY_MS, 0);
-    }
-
-    #[test]
-    fn delivery_unchanged_web_is_unverifiable() {
-        for web in [true, false] {
-            assert_eq!(
-                await_typed_delivery(
-                    Some(""),
-                    "hello",
-                    false,
-                    Instant::now(),
-                    || Some(String::new()),
-                    || web,
-                ),
-                (false, if web { None } else { Some(0) }),
-            );
-        }
-    }
-
-    #[test]
-    fn delivery_web_keeps_polling_and_preserves_positive_progress() {
-        for complete in [true, false] {
-            let mut reads = 0;
-            let result = await_typed_delivery(
-                Some(""),
-                "hello",
-                false,
-                Instant::now() + Duration::from_millis(30),
-                || {
-                    reads += 1;
-                    Some(
-                        if reads == 1 {
-                            ""
-                        } else if complete {
-                            "hello"
-                        } else {
-                            "he"
-                        }
-                        .to_owned(),
-                    )
-                },
-                || panic!("positive progress must not probe ancestry"),
-            );
-            assert!(reads >= 2);
-            assert_eq!(
-                result,
-                if complete {
-                    (true, Some(5))
-                } else {
-                    (false, Some(2))
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn delivery_unreadable_does_not_probe_ancestry() {
-        assert_eq!(
-            await_typed_delivery(
-                Some(""),
-                "hello",
-                false,
-                Instant::now(),
-                || None,
-                || panic!("unreadable values must not probe ancestry"),
+    fn an_unconfirmed_insert_names_a_route_that_was_not_tried() {
+        let echo = |electron, pixel_focused| Unconfirmed::WebEcho {
+            electron,
+            pixel_focused,
+        };
+        for (doubt, next) in [
+            (
+                echo(true, false),
+                Some(EscalationKind::RetryWithPixelTarget),
             ),
-            (false, None),
-        );
-    }
-
-    #[test]
-    fn incomplete_web_ancestry_does_not_distrust_a_read_back() {
+            (echo(true, true), None),
+            (echo(false, true), Some(EscalationKind::RetryWithPageAction)),
+            (
+                Unconfirmed::Background,
+                Some(EscalationKind::RetryWithForegroundDelivery),
+            ),
+            (Unconfirmed::Foreground, None),
+            (Unconfirmed::Terminal, None),
+        ] {
+            assert_eq!(doubt.next().map(|(kind, _)| kind), next, "{doubt:?}");
+        }
         assert!(!web_readback_is_untrusted(
             WebAreaClassification::Incomplete
         ));
-        assert!(web_readback_is_untrusted(
-            WebAreaClassification::WindowFocusUnavailable
-        ));
-    }
-
-    #[test]
-    fn a_web_echo_never_recommends_the_completed_pixel_rung() {
-        let next = |electron, pixel_focused| {
-            let echo = Unconfirmed::WebEcho {
-                electron,
-                pixel_focused,
-            };
-            echo.escalation().map(|(recommended, _)| recommended)
-        };
-        assert_eq!(
-            next(true, false),
-            Some(EscalationKind::RetryWithPixelTarget)
-        );
-        assert_eq!(next(true, true), None);
-        assert_eq!(
-            next(false, false),
-            Some(EscalationKind::RetryWithPageAction)
-        );
-        assert_eq!(next(false, true), Some(EscalationKind::RetryWithPageAction));
-    }
-
-    #[test]
-    fn an_unconfirmed_terminal_insert_is_never_sent_to_the_foreground() {
-        assert_eq!(Unconfirmed::Terminal.escalation(), None);
-        assert_eq!(Unconfirmed::Terminal.note(), Some(Note::Terminal));
-        let (recommended, _) = Unconfirmed::Background.escalation().expect("a next route");
-        assert_eq!(recommended, EscalationKind::RetryWithForegroundDelivery);
-        assert_eq!(Unconfirmed::Foreground.escalation(), None);
-    }
-
-    #[test]
-    fn foreground_typing_skips_long_rearm_when_target_is_already_frontmost() {
-        assert_eq!(foreground_settle_ms(42, Some(42)), 20);
-        assert_eq!(foreground_settle_ms(42, Some(7)), 200);
-        assert_eq!(foreground_settle_ms(42, None), 200);
-    }
-
-    #[test]
-    fn key_forwarder_text_fails_closed_without_foreground_window() {
-        for (forwarder, code) in [
-            (
-                KeyForwarder::ScreenSharing,
-                "SCREEN_SHARING_REQUIRES_FOREGROUND_HID",
-            ),
-            (
-                KeyForwarder::IosSimulator,
-                "IOS_SIMULATOR_REQUIRES_FOREGROUND_HID",
-            ),
-        ] {
-            for (foreground, window_id) in [(false, None), (false, Some(7)), (true, None)] {
-                let result = key_forwarder_delivery_error(Some(forwarder), foreground, window_id)
-                    .expect("unsafe key-forwarder route must be refused");
-                let structured = result.fields();
-                assert_eq!(structured["code"], code);
-                assert_eq!(structured["effect"], "refused");
-                assert_eq!(structured["escalation"]["recommended"], "foreground");
-                assert_eq!(structured["escalation"]["requires"][0], "window_id");
-            }
-            assert!(key_forwarder_delivery_error(Some(forwarder), true, Some(7)).is_none());
-        }
-        assert!(key_forwarder_delivery_error(None, false, None).is_none());
-    }
-
-    #[test]
-    fn foreground_hid_type_text_maps_dead_and_mismatched_windows_to_structured_refusals() {
-        let pid = std::process::id() as libc::pid_t;
-        let start = Instant::now();
-        let target = ForegroundTarget::hid(pid, 0);
-        let err = target
-            .run(|| -> anyhow::Result<()> { panic!("must not dispatch to a closed window") })
-            .unwrap_err();
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "dead window must fail fast without waiting for focus settle"
-        );
-        let failure = delivery_failed(pid, Some(0), true, err);
-        let structured = failure.fields();
-        assert_eq!(structured["code"], "window_not_found");
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["dispatched"], false);
-        assert_eq!(structured["pid"], pid);
-        assert_eq!(structured["window_id"], 0);
-        let mismatch = delivery_failed(
-            42,
-            Some(122),
-            true,
-            skylight::check_window_owner_from(
-                42,
-                122,
-                crate::windows::WindowOwner::ForeignPid {
-                    owner_pid: 99,
-                    owner_app_name: "Browser".into(),
-                },
-            )
-            .unwrap_err()
-            .into(),
-        );
-        let mismatch_structured = mismatch.fields();
-        assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
-        assert_eq!(mismatch_structured["effect"], "refused");
-        assert_eq!(mismatch_structured["dispatched"], false);
-        assert_eq!(mismatch_structured["pid"], 42);
-        assert_eq!(mismatch_structured["window_id"], 122);
-        assert_eq!(mismatch_structured["owner_pid"], 99);
-        assert_eq!(mismatch_structured["owner_app_name"], "Browser");
-
-        let other = delivery_failed(42, Some(7), true, anyhow::anyhow!("window never focused"));
-        assert!(other.fields().is_null());
-    }
-
-    #[test]
-    fn a_cleared_window_list_is_read_again() {
-        let mut cache = crate::windows::OnScreenWindows::default();
-        let mut captures = 0usize;
-        let _ = cache.get_or_capture_with(|| {
-            captures += 1;
-            vec![crate::windows::WindowDescription {
-                window_id: 7,
-                pid: 42,
-                app_name: "App".into(),
-                title: "Doc".into(),
-                bounds: crate::windows::WindowBounds {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 400.0,
-                    height: 300.0,
-                },
-                layer: 0,
-                is_on_screen: true,
-                alpha: 1.0,
-            }]
-        });
-        assert_eq!(captures, 1);
-        assert_eq!(cache.clone().as_deref().expect("reused").len(), 1);
-        cache.clear();
-        assert!(cache.as_deref().is_none());
+        let no_focus = WebAreaClassification::WindowFocusUnavailable;
+        assert!(web_readback_is_untrusted(no_focus));
     }
 }

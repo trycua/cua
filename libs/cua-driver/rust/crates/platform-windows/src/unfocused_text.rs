@@ -10,7 +10,40 @@
 //! the text goes directly to that control. Otherwise the call is refused
 //! instead of reporting dropped characters as sent.
 
-use cua_driver_core::unfocused_text::UntargetedTextRefusal;
+use cua_driver_core::os_backend::{Refusal, RefusalCode};
+
+/// Why nothing in the window takes the characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UntargetedTextRefusal {
+    NoTextControl,
+    MultipleControls(usize),
+    FocusedElsewhereOnThread,
+    ChromiumHostUnfocused,
+}
+
+impl From<UntargetedTextRefusal> for Refusal {
+    fn from(why: UntargetedTextRefusal) -> Self {
+        let (reason, detail) = match why {
+            UntargetedTextRefusal::NoTextControl => (
+                "unfocused_no_text_control",
+                "the window has no keyboard focus and no writable text control".to_owned(),
+            ),
+            UntargetedTextRefusal::MultipleControls(count) => (
+                "unfocused_multiple_text_controls",
+                format!("the window has no keyboard focus and {count} writable text controls"),
+            ),
+            UntargetedTextRefusal::FocusedElsewhereOnThread => (
+                "focus_on_other_window",
+                "another window of the app has the keyboard focus".to_owned(),
+            ),
+            UntargetedTextRefusal::ChromiumHostUnfocused => (
+                "unfocused_chromium_host",
+                "the window hosts web content and has no keyboard focus".to_owned(),
+            ),
+        };
+        Self::new(RefusalCode::BackgroundUnavailable, detail).reason(reason)
+    }
+}
 
 /// Observation of a target window's UI-thread focus state and usable native
 /// text controls for untargeted background `type_text`.

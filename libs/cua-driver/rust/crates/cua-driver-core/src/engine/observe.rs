@@ -13,7 +13,7 @@ use crate::{
     capture_runtime::CaptureTarget,
     desktop_state::spawn_blocking,
     image_utils::ScreenshotEncoding,
-    os_backend::{DesktopDetail, OsBackend, RawDesktop, Refusal, Withheld},
+    os_backend::{DesktopDetail, OsBackend, RawDesktop, Refusal, RefusalCode},
     protocol::{Content, ToolResult},
     tool_args::desktop_state_input,
     wire,
@@ -70,7 +70,7 @@ fn register<B: OsBackend>(
     };
     let id = captures.register(session, target, png, encoded, native);
     id.map(Some)
-        .map_err(|error| Withheld::Capture(error.to_string()).into())
+        .map_err(|error| Refusal::new(RefusalCode::CaptureUnavailable, error.to_string()))
 }
 
 pub(crate) fn response(content: Vec<Content>, structured: Value) -> ToolResult {
@@ -133,16 +133,10 @@ fn capture_desktop<B: OsBackend>(
     cap: Option<u32>,
     encoding: ScreenshotEncoding,
 ) -> Result<DesktopImage, Refusal> {
-    let failed = |error: &dyn std::fmt::Display| wire::desktop_failed(B::PLATFORM, error);
     let cap = cap.unwrap_or_else(|| os.desktop_image_cap(session));
-    let raw = os.capture_display(cap).map_err(|refusal| match refusal {
-        Refusal::Failed(error) => Refusal::failed(failed(&error)),
-        Refusal::Withheld(Withheld::DisplayAsleep(why)) => {
-            Withheld::DisplayAsleep(failed(&why)).into()
-        }
-        refusal => refusal,
-    })?;
-    DesktopImage::encode(raw, cap, encoding).map_err(|error| Refusal::failed(failed(&error)))
+    let raw = os.capture_display(cap)?;
+    DesktopImage::encode(raw, cap, encoding)
+        .map_err(|error| Refusal::failed(format!("the desktop screenshot failed: {error}")))
 }
 
 /// `frame_note` on a display-only desktop response.
@@ -164,7 +158,7 @@ pub(crate) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
             let os = os.clone();
             let read = spawn_blocking(move || os.pointer()).await;
             let pointer = read.map_err(Refusal::task)??;
-            return Ok(wire::pointer(B::PLATFORM, pointer));
+            return Ok(wire::pointer(pointer));
         }
         None => {}
     }
@@ -332,7 +326,7 @@ mod tests {
         DesktopDetail::Session {
             windows: Vec::new(),
             distorted: None,
-            x11_windows_only: false,
+            legacy_windows_only: false,
         }
     }
 
@@ -375,7 +369,7 @@ mod tests {
                 outputs: vec!["DP-1".into()],
                 by: "KWin 6.1".into(),
             }),
-            x11_windows_only: true,
+            legacy_windows_only: true,
         };
         let result = desktop_response(Platform::Linux, false, image, None, true, |_, _, _| {
             Ok(None)
@@ -387,7 +381,10 @@ mod tests {
         let Some(Content::Text { text, .. }) = result.content.last() else {
             panic!("a summary follows the image");
         };
-        assert!(text.contains("KWin 6.1 captures rotated output DP-1 distorted"));
+        assert!(
+            text.contains("KWin 6.1 captures rotated output DP-1 distorted"),
+            "{text}"
+        );
         assert!(text.contains("native Wayland windows are missing"));
         assert!(text.contains("Visible windows: none"));
     }

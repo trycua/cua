@@ -18,7 +18,6 @@
 //! check, TextEdit, 11 Oct 2026); TextEdit's autosave writing the new text is
 //! the evidence.
 
-use cua_driver_core::os_backend::Note;
 use std::time::Duration;
 
 use crate::ax::bindings::{copy_element_attr, copy_string_attr, set_range_attr, AXUIElementRef};
@@ -37,11 +36,13 @@ pub enum DocumentEdited {
 }
 
 impl DocumentEdited {
-    pub(crate) fn note(self) -> Option<Note> {
+    pub(crate) fn note(self) -> Option<&'static str> {
         match self {
             DocumentEdited::NotADocument => None,
-            DocumentEdited::Marked => Some(Note::Document { edited: true }),
-            DocumentEdited::NotMarked => Some(Note::Document { edited: false }),
+            DocumentEdited::Marked => Some("The document is marked as edited."),
+            DocumentEdited::NotMarked => {
+                Some("The document is not marked as edited, so the app may not save this text.")
+            }
         }
     }
 }

@@ -106,7 +106,6 @@ impl SessionCursors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::os_backend::Withheld;
     use serde_json::json;
 
     #[tokio::test]
@@ -126,11 +125,8 @@ mod tests {
                 CursorCommand::set(change.clone()),
                 CursorCommand::get(&change),
             ] {
-                let refused = cursors.apply(command.ok().unwrap()).await;
-                let Err(Refusal::Withheld(Withheld::Overlay { reason, .. })) = refused else {
-                    panic!("{refused:?}");
-                };
-                assert_eq!(reason, expected);
+                let refused = cursors.apply(command.ok().unwrap()).await.unwrap_err();
+                assert_eq!(refused.fault().unwrap().reason, Some(expected));
             }
             cursors.disabled = None;
             set_input_origin(session, InputOrigin::Human);

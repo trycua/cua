@@ -1173,10 +1173,7 @@ fn run_pointer_action(
         assert!(
             response.is_error()
                 && response.structured()["code"] == "foreground_unavailable"
-                && response.structured()["effect"] == "refused"
-                && response
-                    .text()
-                    .contains("its compositor accepts only a verified point"),
+                && response.structured()["effect"] == "refused",
             "{}: {action} by element did not refuse exactly: {}",
             fixture.name,
             response.raw
@@ -1416,7 +1413,7 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         assert!(
             matches!(mismatch, DriverError::Tool { ref tool, ref error_code, .. }
             if tool == "click" && matches!(error_code.as_str(),
-                "conflicting_element_target" | "window_target_not_found" | "window_target_mismatch")),
+                "conflicting_element_target" | "window_not_found" | "window_pid_mismatch")),
             "expected typed window-identity refusal, got {mismatch:?}"
         );
         thread::sleep(Duration::from_millis(150));
@@ -2001,7 +1998,7 @@ fn shared_case_with_native_hyprland(
             // delivered (and the focus sentinel proves nothing moved).
             ("electron", "right_click" | "double_click" | "drag", _)
             | ("electron", "scroll", Targeting::Px) => {
-                vec![RefusalCode::BackgroundOccluded]
+                vec![RefusalCode::TargetOccluded]
             }
             (
                 "electron",
@@ -2016,7 +2013,7 @@ fn shared_case_with_native_hyprland(
             ("tauri", "type_text" | "type_submit" | "editor_save", Targeting::Ax) => {
                 vec![RefusalCode::BackgroundUnavailable]
             }
-            ("tauri", "drag", Targeting::Px) => vec![RefusalCode::BackgroundOccluded],
+            ("tauri", "drag", Targeting::Px) => vec![RefusalCode::TargetOccluded],
             _ => Vec::new(),
         }
     } else if cfg!(target_os = "macos") && delivery_kind == Delivery::Background {

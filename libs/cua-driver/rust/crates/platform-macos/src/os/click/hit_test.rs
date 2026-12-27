@@ -4,7 +4,7 @@
 //! A background pixel click presses the element at its point through
 //! accessibility when that element takes a press.
 
-use super::element::{ax_click_outcome, in_web_area, watches_page_after_press, NoopSuspicion};
+use super::element::{in_web_area, suspected, watches_page_after_press, NoopSuspicion};
 use crate::{
     ax::{
         bindings::{
@@ -23,9 +23,7 @@ use cua_driver_core::{
 };
 use std::time::Instant;
 
-/// The element of `window_id` at a screen point. The pid-scoped hit-test can
-/// resolve an element from a same-process sibling that overlaps the point, so
-/// one without proven ancestry in the window does not count.
+/// The element of `window_id` at a screen point. The hit-test can return a same-process sibling's.
 pub(super) fn element_at(pid: i32, window_id: u32, (x, y): (f64, f64)) -> Option<Ax> {
     unsafe {
         element_at_screen_position(pid, x, y).filter(|element| {
@@ -35,9 +33,8 @@ pub(super) fn element_at(pid: i32, window_id: u32, (x, y): (f64, f64)) -> Option
     }
 }
 
-/// Refuse a background pixel click that opens a popup's menu or a context menu
-/// and so raises its window (see [`super::element::ElementClick::admit`]). Returns the element
-/// read at the point, or `None` when it must be read again.
+/// Refuse a background pixel click that would open a menu and so raise its window. Returns the
+/// element read at the point, or `None` when it must be read again.
 pub(super) async fn refuse_menu_at(
     snapshot: &mut ActionWindowSnapshot,
     pid: i32,
@@ -85,9 +82,8 @@ pub(super) struct FailedPress {
     pub(super) error: String,
 }
 
-/// Press (or focus) the element under a background pixel click through AX, when
-/// it takes one. `under_point` is the element there, when already read.
-/// `Err(None)`: nothing at the point takes a press, and nothing was sent.
+/// Press (or focus) the element under a background pixel click, when it takes one. `Err(None)`:
+/// nothing there does, and nothing was sent.
 pub(super) async fn press_under_point(
     snapshot: &mut ActionWindowSnapshot,
     pid: i32,
@@ -164,18 +160,10 @@ pub(super) fn resolve_hit_test_target(hit: Ax, focus_only: bool) -> Option<HitTe
     .then_some(HitTestTarget::Element(hit))
 }
 
-/// Whether the background pixel hit-test acts on the element under the point
-/// itself instead of falling through to the routed pixel click. An element
-/// that does not advertise AXPress can still accept it as a no-op: an Excel
-/// toolbar group, a Finder list cell or a LibreOffice Calc cell returns
-/// success and nothing changes, which used to come back as a pressed click
-/// (#7086, #4864). Web content (`in_web_content`: the element is or sits
-/// inside an `AXWebArea`) is never pressed, advertised or not: an `AXPress`
-/// drops the coordinates, so a canvas, a caret placement or a pointer handler
-/// never sees the click (#5484). The routed pixel click reaches what is drawn
-/// there, or refuses on a toolkit that cannot take it. The one exception, an
-/// item of an open web popup, is pressed before this check
-/// ([`crate::ax::web_popup`], #7696).
+/// Whether the hit-test acts on the element itself instead of the routed pixel click. An element
+/// that does not advertise AXPress can accept one and do nothing (#7086, #4864). Web content is
+/// never pressed: that drops the coordinates, so a canvas or a caret placement never sees the click
+/// (#5484).
 pub(super) fn hit_test_acts_on(
     focus_only: bool,
     in_web_content: impl FnOnce() -> bool,
@@ -240,15 +228,14 @@ pub(super) fn hit_test_press(
             unchanged.then_some(NoopSuspicion::BackgroundWebUnchanged),
         ),
     };
-    ax_click_outcome(sent, suspicion, changes)
+    changes.after(suspected(sent, suspicion))
 }
 
 /// What the background PX hit-test did with the element under the point.
 pub(super) enum HitTestPress {
     /// Pressed or focused the element under the point.
     Acted,
-    /// Pressed an item of an open web popup in place of the pixel click
-    /// (#7696). `unchanged`: the browser window read the same through the
-    /// settle window after the press.
+    /// Pressed an item of an open web popup (#7696), and whether the page looked `unchanged` after
+    /// it.
     WebPopupItem { role: String, unchanged: bool },
 }

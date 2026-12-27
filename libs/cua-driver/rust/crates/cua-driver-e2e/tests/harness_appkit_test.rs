@@ -435,9 +435,9 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
             let state = response.structured();
             !response.is_error()
                 && state["activated"] == true
-                && state["observed"]["focused_window_id"].as_u64() == Some(wid)
-                && state["observed"]["frontmost_ordinary_window_id"].as_u64() == Some(wid)
-                && state["observed"]["frontmost_pid"].as_u64() == Some(u64::from(pid))
+                && state["exact_window_effect"]["verified"] == true
+                && state["front_window_id"].as_u64() == Some(wid)
+                && state["pid"].as_u64() == Some(u64::from(pid))
         };
         let stopped = std::sync::atomic::AtomicBool::new(false);
         let (ready, started) = std::sync::mpsc::sync_channel(1);
@@ -550,23 +550,10 @@ fn harness_appkit_exact_activation_ignores_competing_application_window() {
             "another application ordering its window front must not unverify activation: {}",
             response.raw
         );
-        assert_eq!(
-            response.structured()["code"],
-            "bring_to_front_exact_window_verified"
-        );
         assert_eq!(response.structured()["activated"], true);
-        assert_eq!(response.structured()["process_activated"], true);
         assert_eq!(
-            response.structured()["exact_window_effect"]["focused"],
+            response.structured()["exact_window_effect"]["verified"],
             true
-        );
-        assert_eq!(
-            response.structured()["exact_window_effect"]["front_in_process_on_display"],
-            true
-        );
-        assert_eq!(
-            response.structured()["observed"]["focused_window_id"].as_u64(),
-            Some(wid)
         );
         let after = observer.snapshot(target).expect("observe activated target");
         assert_eq!(after.cursor_pos, before.cursor_pos, "real pointer moved");
@@ -883,9 +870,10 @@ fn harness_appkit_left_click_px_background_refuses_point_under_own_popup() {
                     "{}",
                     covered.raw
                 );
-                assert_eq!(
-                    covered.structured()["covering_window"].as_u64(),
-                    Some(popup)
+                assert!(
+                    covered.text().contains(&format!("popup window {popup}")),
+                    "{}",
+                    covered.raw
                 );
                 std::thread::sleep(Duration::from_millis(500));
                 assert_eq!(read_events().len(), 2, "a refused click reached a window");
@@ -1274,9 +1262,7 @@ fn harness_appkit_invoke_menu_live_path() {
             assert!(
                 refused.structured()["refusal"]["message"]
                     .as_str()
-                    .is_some_and(
-                        |message| message.contains("path segment 2 \"Missing\" was not found")
-                    ),
+                    .is_some_and(|message| message.contains("\"Missing\" was not found")),
                 "{}",
                 refused.raw
             );
@@ -1413,12 +1399,12 @@ fn harness_appkit_invoke_menu_failed_path_leaves_no_menu_open() {
             assert!(
                 refused.structured()["refusal"]["message"]
                     .as_str()
-                    .is_some_and(|message| message
-                        .contains("path segment 2 \"Missing\" was not found")
-                        && message.contains("No menu window this call opened is still on screen")),
+                    .is_some_and(|message| message.contains("\"Missing\" was not found")),
                 "{}",
                 refused.raw
             );
+            // It warns when a menu that it opened is still on screen.
+            assert!(refused.structured()["warning"].is_null(), "{}", refused.raw);
             Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
         },
     );
@@ -2032,14 +2018,19 @@ fn harness_appkit_px_background_press_key_reports_honest_delivery_truth() {
                         // An explicit target bypasses the PID-only window resolver so
                         // this negative oracle reaches the posting preflight. Without
                         // one, the earlier and equally truthful result is
-                        // window_target_not_found because /usr/bin/true owns no window.
+                        // window_not_found because /usr/bin/true owns no window.
                         "window_id": wid,
                         "key": "return",
                         "delivery_mode": "background"
                     }),
                 );
                 assert!(failed.is_error(), "dead-pid post unexpectedly succeeded");
-                assert_eq!(failed.structured()["code"], "delivery_failed");
+                assert_eq!(failed.structured()["code"], "operation_failed");
+                assert!(
+                    failed.text().contains("is not available for event posting"),
+                    "{}",
+                    failed.raw
+                );
             },
         )
         .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
@@ -2612,8 +2603,8 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                         refused.raw
                     );
                     assert!(
-                        refused.text().contains("Check a new snapshot"),
-                        "{tool} refusal gave no next step: {}",
+                        refused.text().contains("AXEnabled=false"),
+                        "{tool} refusal did not name the cause: {}",
                         refused.raw
                     );
                 }
@@ -3079,8 +3070,9 @@ fn harness_appkit_background_menu_command_runs_under_a_sheet() {
                     );
                     assert!(
                         refused.is_error()
-                            && refused.structured()["code"] == "window_not_key"
-                            && refused.structured()["key_window_id"] == sheet_id,
+                            && refused.structured()["code"] == "background_unavailable"
+                            && refused.structured()["reason"] == "window_not_key"
+                            && refused.text().contains(&format!("window {sheet_id}")),
                         "a shortcut aimed at the window under sheet {sheet_id}: {}",
                         refused.raw
                     );

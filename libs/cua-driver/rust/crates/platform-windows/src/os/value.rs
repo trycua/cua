@@ -1,179 +1,308 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! `set_value`: give a control a whole new value, without keys.
+//! `set_value`: give a control a whole new value, through its native messages
+//! or UI Automation, or typed over the old one in front.
 
-use super::{
-    backend::Native,
-    target::{
-        background_guard, pin_overlay_above, refuse_blocked_window, refuse_if_disabled,
-        resolve_cursor_key,
-    },
+use super::{backend::Native, blocking, posted, target::Target};
+use crate::{
+    focus::{Front, Fronted, Purpose},
+    input::{delivery, keyboard, NoActivateGuard},
+    uia::text::{self, ValueRefused, ValueSet},
+    win32::{combo, edit},
 };
-use crate::uia::text::{ValueRefused, ValueSet};
-use crate::win32::{combo, edit};
+use async_trait::async_trait;
+use cua_driver_contract::ActionCommit;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EvidenceKind},
-    desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, Input, InputFault, Note, Refusal, WriteRoute},
+    os_backend::{
+        notes, Aimed, Committed, DeliveryOutcome, FeedSignal, Held, Input, Perform, Refusal,
+        RefusalCode, SignalToken, Values, Written,
+    },
+    pacing,
+    typed_text::normalize_newlines,
 };
+use std::{convert::Infallible, time::Duration};
 
-impl Native {
-    pub(super) async fn write(
-        &self,
-        input: Input<Self, String>,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        let Input {
-            call,
-            action: value,
-            pid,
-            element,
-            ..
-        } = input;
-        let delivery = call.delivery;
-        let (Some(index), Some(hwnd), Some(element)) = element.into_parts(None) else {
-            return Err(Refusal::failed(
-                "set_value requires an admitted element target.",
-            ));
-        };
-        if element.is_uia()
-            && delivery.is_background()
-            && crate::input::delivery::chromium_window_is_occluded(hwnd)
+pub(crate) struct Aim {
+    target: Target,
+    /// Where a click gives the field the focus, if UI Automation can't.
+    at: Option<(i32, i32)>,
+}
+
+#[async_trait]
+impl Perform<String> for Native {
+    type Aim = Aim;
+
+    async fn aim(&self, input: &Input<Self, String>) -> Result<Aim, Refusal> {
+        let target = Target::of(input).await?;
+        let uia = target.element().is_some_and(|element| element.is_uia());
+        if uia
+            && input.call.delivery.is_background()
+            && delivery::chromium_window_is_occluded(target.hwnd)
         {
-            return Err(crate::input::delivery::chromium_occluded(hwnd));
+            return Err(delivery::chromium_occluded(target.hwnd));
         }
-        refuse_if_disabled(pid, Some(hwnd), Some(&element), "set_value").await?;
-        if !element.is_uia() {
-            let detail = "it is an MSAA element, whose value cannot be written".into();
-            return Err(InputFault::NoWriteRoute { index, detail }.into());
+        target.refuse_unready(true).await?;
+        if !uia {
+            return Err(no_route(&target, "an MSAA element takes no value"));
         }
+        Ok(Aim { target, at: None })
+    }
 
-        // No-raise guard: a WPF/XAML automation peer calls UIElement.Focus() →
-        // SetForegroundWindow during ValuePattern.SetValue. WS_EX_NOACTIVATE on
-        // the target makes that a no-op while the value is still set, so a
-        // background SetValue can't steal the user's foreground. Held across the
-        // whole write. (No-op for delivery_mode:"foreground".)
-        let guard = background_guard(Some(hwnd), delivery.is_background()).await?;
+    /// The viewer can see *where* the agent is acting, as for a click.
+    async fn show(&self, act: &Aimed<Self, String>) {
+        let target = &act.aim.target;
+        self.pin(&act.input.call, target.hwnd);
+        self.glide(&act.input.call, center(target));
+    }
 
-        // Glide the agent cursor onto the target element before writing its
-        // value, so a value write gets the same visual feedback as a click —
-        // the viewer can see *where* the agent is acting. No-op when the
-        // overlay is disabled or the element has no cached center.
-        let cursor = resolve_cursor_key(&call);
-        let (x, y) = (f64::from(element.center.0), f64::from(element.center.1));
-        pin_overlay_above(&cursor, hwnd);
-        self.state.cursor_registry.aim(&cursor, x, y);
-        refuse_blocked_window(pid, hwnd, Some(&element), "set_value")?;
-        self.state.cursor_registry.click(&cursor, x, y);
-
-        let write = spawn_blocking(move || {
-            let _guard = guard;
-            // A native Win32 combo box (or its edit field): select the
-            // option and notify the app the way the control does. A UIA
-            // value write would only change the displayed text.
-            let native = crate::uia::text::native_handle(&element);
-            if let Some(combo) = native.and_then(combo::combo_for_window) {
-                let write = combo::set_value(combo, &value)?;
-                return combo_outcome(index, value, combo, write);
-            }
-            // A native Win32 edit (classic Notepad, dialogs, WinForms text
-            // boxes): replace its text the way typing does, so the app is
-            // told and a multiline edit whose UIA proxy refuses the value
-            // write still takes it (#7713).
-            if let Some(edit) = native.and_then(edit::edit_for_window) {
-                let write = edit::set_value(edit, &value).map_err(|error| {
-                    Refusal::failed(format!(
-                        "set_value: element [{index}] is a native edit control: {error}."
-                    ))
-                })?;
-                return edit_outcome(index, &value, edit, write);
-            }
-            let written = |mode: ActualDelivery| {
-                DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode)
-            };
-            // Nothing shows that the provider kept its window back.
-            let mode = if delivery.is_foreground() {
-                ActualDelivery::Foreground
-            } else {
-                ActualDelivery::Unknown
-            };
-            match crate::uia::text::set(&element, hwnd, &value) {
-                Ok(ValueSet::ValuePattern) => Ok(written(mode).by("UIA ValuePattern")),
-                Ok(ValueSet::RangeValuePattern) => Ok(written(mode).by("UIA RangeValuePattern")),
-                Ok(ValueSet::ComboBox) => Ok(written(delivery.into())
-                    .by("UIA ValuePattern")
-                    .note(Note::ShownOnly)),
-                Err(ValueRefused::NoRoute(detail)) => {
-                    Err(InputFault::NoWriteRoute { index, detail }.into())
-                }
-                Err(ValueRefused::Failed(error)) => Err(error.into()),
-            }
-        });
-        write.await.map_err(Refusal::task)?
+    fn front(&self, act: &Aimed<Self, String>) -> Option<Front> {
+        act.aim.target.front(Purpose::Keys)
     }
 }
 
-/// Window messages reach a control without focusing or raising it.
-fn messaged(messages: &str) -> DeliveryOutcome {
-    DeliveryOutcome::sent(
-        ActionTransport::WindowsPostMessage,
-        ActualDelivery::Background,
-    )
-    .detail(messages)
+fn center(target: &Target) -> (i32, i32) {
+    target.element().map_or((0, 0), |element| element.center)
+}
+
+fn no_route(target: &Target, why: impl Into<std::borrow::Cow<'static, str>>) -> Refusal {
+    target.refusal(RefusalCode::SetValueUnavailable, why)
+}
+
+#[async_trait]
+impl Values for Native {
+    async fn control_set_value(&self, act: &mut Aimed<Self, String>) -> Result<Written, Refusal> {
+        let (target, mode) = (act.aim.target.clone(), act.input.call.delivery);
+        // A WPF/XAML automation peer calls UIElement.Focus() →
+        // SetForegroundWindow during ValuePattern.SetValue. WS_EX_NOACTIVATE on
+        // the target makes that a no-op while the value is still set. Held
+        // across the whole write.
+        let still = if mode.is_background() {
+            Some(target.hold_inactive().await?)
+        } else {
+            None
+        };
+        target.refuse_blocked()?;
+        self.pulse(&act.input.call, center(&target));
+        let value = act.input.action.clone();
+        let front = mode.is_foreground();
+        let (written, at) = blocking(move || write(&target, &value, front, still)).await??;
+        act.aim.at = at;
+        Ok(written)
+    }
+
+    /// Windows has no way to type into one field of a window behind another:
+    /// only a call that may take the front types a value.
+    type KeyHold = Infallible;
+    async fn hold_keys<J>(
+        &self,
+        act: Aimed<Self, String>,
+        _job: J,
+    ) -> Result<DeliveryOutcome, Refusal>
+    where
+        J: FnOnce(&Infallible, &Aimed<Self, String>) -> Result<DeliveryOutcome, Refusal>
+            + Send
+            + 'static,
+    {
+        Err(no_route(
+            &act.aim.target,
+            "it takes its value from keys alone",
+        ))
+    }
+
+    fn typed_by(&self, _held: &Held<'_, Self>) -> ActionTransport {
+        ActionTransport::WindowsSendInput
+    }
+
+    fn control_focus(
+        &self,
+        held: &Held<'_, Self>,
+        act: &Aimed<Self, String>,
+    ) -> Result<(), Refusal> {
+        act.aim.target.focus(front(held), act.aim.at)
+    }
+
+    fn control_read_value(&self, act: &Aimed<Self, String>) -> Option<String> {
+        let shown = text::read_element_value(act.aim.target.element()?)?;
+        // Controls store a line break as CR, LF or both.
+        Some(if act.input.action.contains('\r') {
+            shown
+        } else {
+            normalize_newlines(&shown)
+        })
+    }
+
+    /// The desktop feed does not report a value, so it is read each tick too.
+    fn watch_value(&self, _act: &Aimed<Self, String>) -> impl SignalToken {
+        let tick = Duration::from_millis(20);
+        FeedSignal::arm(tick, tick)
+    }
+
+    fn select_value(
+        &self,
+        held: &Held<'_, Self>,
+        _act: &Aimed<Self, String>,
+    ) -> Result<(), Refusal> {
+        keyboard::send_key(front(held), "a", &["ctrl".to_owned()], || Ok(()))
+    }
+
+    fn keys_reach(&self, act: &Aimed<Self, String>) -> bool {
+        let element = act.aim.target.element();
+        element.and_then(|element| element.element_has_keyboard_focus()) == Some(true)
+    }
+
+    fn send_text_chunk(
+        &self,
+        held: &Held<'_, Self>,
+        _act: &Aimed<Self, String>,
+        text: &str,
+    ) -> Result<(), Refusal> {
+        keyboard::send_text(front(held), text, pacing::DEFAULT_DELAY_MS, || Ok(()))
+    }
+
+    fn delete_selection(
+        &self,
+        held: &Held<'_, Self>,
+        _act: &Aimed<Self, String>,
+    ) -> Result<(), Refusal> {
+        keyboard::send_key(front(held), "delete", &[], || Ok(()))
+    }
+
+    /// Enter or Tab could submit a form or move on, so the edit stays open.
+    fn commit_value(
+        &self,
+        _held: &Held<'_, Self>,
+        _act: &Aimed<Self, String>,
+    ) -> Result<Committed, Refusal> {
+        Ok(Committed {
+            state: Some(ActionCommit::Unproven),
+            why: Some("the field still has the focus, and some apps wait until it loses it".into()),
+        })
+    }
+}
+
+fn front<'a>(held: &Held<'a, Native>) -> &'a Fronted {
+    match held {
+        Held::Front(front) => front,
+        Held::Behind(never) => match **never {},
+    }
+}
+
+/// Write the value without keys. The point is where a click focuses a control
+/// that takes keys alone.
+fn write(
+    target: &Target,
+    value: &str,
+    foreground: bool,
+    _still: Option<NoActivateGuard>,
+) -> Result<(Written, Option<(i32, i32)>), Refusal> {
+    let element = target.element().expect("set_value names an element");
+    // A native Win32 combo box (or its edit field): select the option and
+    // notify the app the way the control does. A UIA value write would only
+    // change the displayed text.
+    let native = text::native_handle(element);
+    if let Some(combo) = native.and_then(combo::combo_for_window) {
+        let write = combo::set_value(combo, value)?;
+        return Ok((Written::Done(combo_outcome(value, combo, write)?), None));
+    }
+    // A native Win32 edit (classic Notepad, dialogs, WinForms text boxes):
+    // replace its text the way typing does, so the app is told and a multiline
+    // edit whose UIA proxy refuses the value write still takes it (#7713).
+    if let Some(edit) = native.and_then(edit::edit_for_window) {
+        if edit.read_only {
+            return Err(no_route(target, "the edit control is read-only"));
+        }
+        let write = edit::set_value(edit, value)?;
+        return Ok((Written::Done(edit_outcome(value, edit, write)?), None));
+    }
+    // Nothing shows that the provider kept its window back.
+    let mode = if foreground {
+        ActualDelivery::Foreground
+    } else {
+        ActualDelivery::Unknown
+    };
+    let sent = |mode| DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode);
+    let written = match text::set(element, target.hwnd, value) {
+        // Chromium echoes the write whether or not the page took it, so a
+        // read-back proves nothing there.
+        Ok(ValueSet::ValuePattern)
+            if element.in_web_content || crate::input::is_chromium_target_window(target.hwnd) =>
+        {
+            Written::Done(sent(mode).by("UIA ValuePattern"))
+        }
+        Ok(ValueSet::ValuePattern) => Written::Accepted(sent(mode).by("UIA ValuePattern")),
+        Ok(ValueSet::RangeValuePattern) => {
+            Written::Accepted(sent(mode).by("UIA RangeValuePattern"))
+        }
+        Ok(ValueSet::ComboBox) => {
+            let mode = if foreground {
+                ActualDelivery::Foreground
+            } else {
+                ActualDelivery::Background
+            };
+            let shown = "The combo box shows the text, but no option was chosen: click it to \
+                         choose one.";
+            Written::Done(sent(mode).by("UIA ValuePattern").note(shown))
+        }
+        Err(ValueRefused::NoRoute(_)) if foreground && text::takes_typing(element) => {
+            return Ok((Written::NeedsTyping, target.onscreen(element.center).ok()));
+        }
+        Err(ValueRefused::NoRoute(why)) => return Err(no_route(target, why)),
+        Err(ValueRefused::Failed(refusal)) => return Err(refusal),
+    };
+    Ok((written, None))
+}
+
+fn reads_back(what: &str, seen: &str, unchanged: bool) -> String {
+    if unchanged {
+        format!("the {what} already read '{seen}'; nothing was sent")
+    } else {
+        format!("the {what} reads back '{seen}'")
+    }
 }
 
 fn edit_outcome(
-    index: usize,
     value: &str,
     edit: edit::Edit,
     write: edit::EditWrite,
 ) -> Result<DeliveryOutcome, Refusal> {
-    if !edit::write_verified(&write, value, edit.multiline) {
+    let verified = edit::write_verified(&write, value, edit.multiline);
+    let seen = write.readback.unwrap_or_default();
+    if !verified {
         // The edit took only part of the value (its text limit truncates
         // EM_REPLACESEL), or something else changed it. The old text is gone
         // either way, so this is a failure, not a success with a caveat.
-        return Err(InputFault::NotApplied {
-            index,
-            seen: Some(write.readback.unwrap_or_default()),
-            route: WriteRoute::Win32Edit,
-        }
-        .into());
+        let detail = format!("the edit control reads {seen:?} after the write");
+        return Err(Refusal::uncertain(detail).reason("write_not_applied"));
     }
-    let seen = write.readback.unwrap_or_default();
-    let detail = if write.unchanged {
-        format!("the edit control already read '{seen}'; nothing was sent")
-    } else {
-        format!("the edit control reads back '{seen}'")
-    };
-    Ok(messaged("EM_REPLACESEL, EN_CHANGE").verified(EvidenceKind::ValueReadback, detail))
+    let detail = reads_back("edit control", &seen, write.unchanged);
+    Ok(posted()
+        .detail("EM_REPLACESEL, EN_CHANGE")
+        .verified(EvidenceKind::ValueReadback, detail))
 }
 
 fn combo_outcome(
-    index: usize,
-    value: String,
+    value: &str,
     combo: combo::Combo,
     write: combo::ComboWrite,
 ) -> Result<DeliveryOutcome, Refusal> {
-    let verified = combo::write_verified(&write, &value);
-    let (selected, unchanged, text, position) = match write {
+    let verified = combo::write_verified(&write, value);
+    let (selected, unchanged, text) = match write {
         combo::ComboWrite::NoSuchOption { options } => {
-            return Err(InputFault::OptionNotFound {
-                index,
-                value,
-                options,
-                detail: None,
-            }
-            .into());
+            let detail = format!("no option is {value:?}; the options are {options:?}");
+            let refusal = Refusal::new(RefusalCode::InvalidArguments, detail);
+            return Err(refusal.reason("option_not_found"));
         }
         combo::ComboWrite::Applied {
             selected,
             unchanged,
             readback_text,
-            readback_index,
-        } => (selected, unchanged, readback_text, readback_index),
+            ..
+        } => (selected, unchanged, readback_text),
     };
     let seen = text.unwrap_or_default();
-    let sent = messaged(match (combo.editable, selected) {
+    let sent = posted().detail(match (combo.editable, selected) {
         (false, _) => "CB_SETCURSEL, then CBN_SELENDOK and CBN_SELCHANGE to the app",
         (true, Some(_)) => {
             "typed into its edit field, then CB_SETCURSEL with CBN_SELENDOK and CBN_SELCHANGE \
@@ -181,17 +310,10 @@ fn combo_outcome(
         }
         (true, None) => "typed into its edit field (the app gets CBN_EDITCHANGE)",
     });
-    Ok(if !verified {
-        sent.note(Note::ReadsBack(seen))
-    } else if unchanged {
-        sent.verified(
-            EvidenceKind::ValueReadback,
-            format!("the combo box already read '{seen}'; nothing was sent"),
-        )
+    Ok(if verified {
+        let detail = reads_back("combo box", &seen, unchanged);
+        sent.verified(EvidenceKind::ValueReadback, detail)
     } else {
-        sent.verified(
-            EvidenceKind::ValueReadback,
-            format!("the combo box reads back '{seen}' (index {position:?})"),
-        )
+        sent.note(notes::reads_back(&seen))
     })
 }

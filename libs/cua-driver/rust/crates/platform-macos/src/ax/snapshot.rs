@@ -48,6 +48,7 @@ pub struct RetainedElement(Option<Ax>, Option<ObservedIdentity>);
 
 /// A live read for one admission. Re-read after activation or a structural
 /// notification. Neither the frame nor advertised actions identify a token.
+#[derive(Clone)]
 pub(crate) struct ClickTarget {
     pub identity: ObservedIdentity,
     pub frame: Option<[f64; 4]>,

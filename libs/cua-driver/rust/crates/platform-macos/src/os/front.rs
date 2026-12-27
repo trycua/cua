@@ -5,7 +5,7 @@
 //! [`bring_window`](cua_driver_core::os_backend::bring_window) and its kin.
 
 use crate::{
-    ax::bindings::{raise_exact_window_of_pid, scan_dock_windows, DockWindow},
+    ax::bindings::{raise_exact_window_of_pid, scan_dock_windows, DockRank, DockScan, DockWindow},
     input::skylight,
     os::window_target::process_exists,
     windows::{
@@ -16,67 +16,64 @@ use core_graphics::display::CGDisplay;
 use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking},
     os_backend::{
-        borrow_window, bring_app, bring_window, ActivateFault, ActivateWindow, Activation,
-        AppFront, DockScan, FrontView, OffScreenWindow, Refusal, Requested, WindowTarget,
+        await_process, borrow_window, bring_window, ActivateWindow, Activation, AppFront,
+        FrontView, Refusal, RefusalCode, Requested, WindowTarget,
     },
-    tool::DesktopLease,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use std::time::{Duration, Instant};
 
-/// How long AppKit may lag the kernel before a live pid counts as not an
-/// application. On the macOS E2E guest the lookup missed a live, frontmost
-/// app for under 200 ms; the bound leaves room for a loaded machine.
+/// How long AppKit may lag the kernel (under 200 ms on the E2E guest) before a live pid counts as
+/// not an application.
 const APP_LOOKUP_GRACE: Duration = Duration::from_secs(1);
 const APP_LOOKUP_POLL: Duration = Duration::from_millis(20);
+/// How long a window may take to reach the screen, out of the Dock or with a
+/// switch to its Space.
+const REVEAL_TIMEOUT: Duration = Duration::from_secs(1);
+const REVEAL_POLL: Duration = Duration::from_millis(20);
+/// How long a hidden app may take to show a window before its minimized ones
+/// are looked at.
+const UNHIDE_GRACE: Duration = Duration::from_millis(300);
 
-pub(crate) async fn acquire(target: &ActivateWindow) -> Result<Activation, Refusal> {
+pub(crate) async fn bring_forward(target: &ActivateWindow) -> Result<Activation, Refusal> {
     let (pid, window) = (target.pid, target.window_id);
-    // The worker keeps the desktop lease, so a cancelled call cannot hand the
-    // lane on early.
-    let lease = DesktopLease::current();
-    spawn_blocking(move || {
-        let _lease = lease;
-        activate(pid, window)
-    })
-    .await
-    .map_err(Refusal::task)?
-    .map_err(|fault| target.refused(fault))
+    spawn_blocking(move || activate(pid, window))
+        .await
+        .map_err(Refusal::task)?
+        .map_err(|refusal| refusal.target(pid, window))
 }
 
 /// Blocking.
-fn activate(pid: u32, window: Option<u64>) -> Result<Activation, ActivateFault> {
+fn activate(pid: u32, window: Option<u64>) -> Result<Activation, Refusal> {
     let mut app = App::running(pid as i32)?;
     let Some(window) = window else {
-        return Ok(Activation::MacApp(bring_app(&mut app)));
+        return Ok(app.bring_forward());
     };
-    let seen = u32::try_from(window)
-        .ok()
-        .and_then(crate::windows::describe_window)
-        .ok_or(ActivateFault::WindowNotFound)?;
+    let id = u32::try_from(window).unwrap_or_default();
+    let seen = crate::windows::describe_window(id).ok_or_else(|| crate::windows::gone(id))?;
     if seen.pid as u32 != pid {
-        return Err(ActivateFault::WindowOwnedBy(seen.pid as u32));
+        let owner = format!("window {window} belongs to pid {}", seen.pid);
+        return Err(Refusal::new(RefusalCode::WindowPidMismatch, owner));
     }
     if seen.layer != 0 {
-        return Err(ActivateFault::NotOrdinary(seen.layer));
+        let layer = format!(
+            "window {window} is a menu, panel or overlay (layer {})",
+            seen.layer
+        );
+        return Err(Refusal::new(RefusalCode::ForegroundUnavailable, layer).reason("not_ordinary"));
     }
-    let target = WindowTarget::new(pid, window);
-    Ok(Activation::MacWindow(bring_window(&mut app, target)))
+    Ok(bring_window(&mut app, WindowTarget::new(pid, window)))
 }
 
-/// Take the front for one action, and say whether the window was seen there.
-/// A SkyLight front alone does not make the app active for AppKit, so a window
-/// that typing opens (Chrome's omnibox suggestions) would hand the front back
-/// to the previous app in the middle of a string. Blocking.
+/// Take the front for one action, and say whether the window was seen there. AppKit does not count
+/// an app as active by a SkyLight front alone. Blocking.
 pub(crate) fn borrow(pid: i32, window: u32) -> bool {
     App::running(pid)
         .is_ok_and(|mut app| borrow_window(&mut app, WindowTarget::new(pid as u32, window.into())))
 }
 
-/// Ask `pid` to take the activation back after [`borrow`]. Only the app's own
-/// key window comes forward. Best effort: macOS may refuse an activation that
-/// a background process requests.
+/// Ask `pid` to take the activation back after [`borrow`]. Best effort.
 pub(crate) fn give_back(pid: i32) {
     if let Ok(app) = App::running(pid) {
         app.activate(NSApplicationActivationOptions::empty());
@@ -91,7 +88,7 @@ struct App {
 }
 
 impl App {
-    fn running(pid: i32) -> Result<Self, ActivateFault> {
+    fn running(pid: i32) -> Result<Self, Refusal> {
         Ok(Self {
             pid,
             native: running_application(pid)?,
@@ -118,6 +115,132 @@ impl App {
             .get_or_insert_with(|| (window, DockWindow::new(pid, window as u32)));
         docked
     }
+
+    /// Whether a user sees a window of the app within `wait`.
+    fn shows_within(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        desktop()
+            .poll(deadline, REVEAL_POLL, || {
+                (observe_visible_windows(self.pid) > 0).then_some(())
+            })
+            .is_some()
+    }
+
+    /// Bring the app to the front and make sure it shows a window, out of the
+    /// Dock when it would show none.
+    fn bring_forward(&mut self) -> Activation {
+        // Which windows activation has to bring is only told apart before it.
+        let hidden = self.hidden();
+        let off_screen = match observe_visible_windows(self.pid) {
+            0 => observe_off_screen_windows(self.pid),
+            _ => Vec::new(),
+        };
+        let all = NSApplicationActivationOptions::NSApplicationActivateAllWindows;
+        let mut done = Activation {
+            pid: self.pid as u32,
+            path: "cocoa",
+            accepted: self.activate(all),
+            ..Activation::default()
+        };
+        let grace = if hidden { UNHIDE_GRACE } else { Duration::ZERO };
+        // Another app can take the front while a window is waited for.
+        let front = await_process(|| self.frontmost())
+            && (self.shows_within(grace)
+                || !self.reveal(&off_screen, &mut done)
+                || await_process(|| self.frontmost()));
+        if !front {
+            done.unmet = vec!["process_activated"];
+        }
+        done.landed = done.unmet.is_empty();
+        done
+    }
+
+    /// Restore the primary minimized window of an app that shows none, unless another is on its way
+    /// to the screen. Returns whether that took time.
+    fn reveal(&mut self, off_screen: &[OffScreenWindow], done: &mut Activation) -> bool {
+        let found = self.scan_dock(off_screen);
+        let open = |window: &OffScreenWindow| found.open.contains(&window.window);
+        let awaited = off_screen.iter().any(open);
+        let docked = primary_minimized(&found).filter(|_| !awaited);
+        if let Some(window) = docked {
+            self.unminimize(window);
+            let deadline = Instant::now() + REVEAL_TIMEOUT;
+            let restored = desktop().poll(deadline, REVEAL_POLL, || {
+                (self.minimized(window) == Some(false)).then_some(())
+            });
+            if restored.is_some() {
+                self.raise(window);
+                done.restored = true;
+                done.now = Some(window);
+            }
+        }
+        let waits = awaited || done.restored;
+        // One can have opened, or answered late.
+        if self.shows_within(if waits {
+            REVEAL_TIMEOUT
+        } else {
+            Duration::ZERO
+        }) {
+            return waits || docked.is_some();
+        }
+        if docked.is_some() || !found.minimized.is_empty() {
+            done.unmet.push("window_visible");
+            if !done.restored {
+                done.unmet.push("not_minimized");
+            }
+        } else {
+            done.note = Some(if awaited {
+                "Its open window is not on screen and may be on another Space.".into()
+            } else if found.complete {
+                "It has no visible or minimized window.".into()
+            } else {
+                "It shows no window, and does not say whether it has minimized ones.".into()
+            });
+        }
+        awaited || docked.is_some()
+    }
+
+    /// Look into the Dock. The app can leave windows on other Spaces out of its list, so those are
+    /// asked for their own state; one that does not read minimized counts as open.
+    fn scan_dock(&mut self, off_screen: &[OffScreenWindow]) -> DockScan {
+        let mut scan = scan_dock_windows(self.pid);
+        let started = Instant::now();
+        for &OffScreenWindow { window, .. } in off_screen.iter().filter(|w| w.on_other_space) {
+            let listed = scan
+                .minimized
+                .iter()
+                .any(|(docked, _)| *docked == Some(window));
+            if listed || scan.open.contains(&window) {
+                continue;
+            }
+            // An app that did not answer the scan does not answer this either.
+            scan.complete &= started.elapsed() < REVEAL_TIMEOUT;
+            if scan.complete && self.minimized(window) == Some(true) {
+                scan.minimized.push((Some(window), DockRank::Standard));
+            } else {
+                scan.open.push(window);
+            }
+        }
+        scan
+    }
+}
+
+/// The window to restore for an app that shows none: its main window, else the
+/// first standard window, else the first one listed.
+fn primary_minimized(found: &DockScan) -> Option<u64> {
+    let named = |(window, rank): &(Option<u64>, DockRank)| Some(((*window)?, *rank));
+    let windows = found.minimized.iter().filter_map(named);
+    windows
+        .min_by_key(|(_, rank)| *rank)
+        .map(|(window, _)| window)
+}
+
+/// A window that was not on screen before its app was activated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OffScreenWindow {
+    window: u64,
+    /// It sits on a Space that no display shows.
+    on_other_space: bool,
 }
 
 impl AppFront for App {
@@ -151,33 +274,31 @@ impl AppFront for App {
         Requested {
             process: skylight::set_front_process_persistently(self.pid, window as u32),
             key: skylight::make_exact_window_key(self.pid, window as u32),
-            cocoa: self.request_app(),
+            app: self.activate(NSApplicationActivationOptions::NSApplicationActivateAllWindows),
         }
     }
-    fn request_app(&mut self) -> bool {
-        self.activate(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
+    fn path(requested: Requested, raised: bool) -> &'static str {
+        match (requested.process, requested.key, requested.app, raised) {
+            (true, true, true, true) => "skylight_process_exact_cocoa_ax",
+            (true, true, _, _) => "skylight_process_exact",
+            (true, false, _, true) => "skylight_process_ax",
+            (true, false, _, false) => "skylight_process",
+            (false, true, true, true) => "skylight_exact_cocoa_ax",
+            (false, true, _, _) => "skylight_exact",
+            (false, false, true, true) => "cocoa_ax",
+            (false, false, true, false) => "cocoa",
+            (false, false, false, true) => "ax",
+            (false, false, false, false) => "none",
+        }
     }
     fn raise(&mut self, window: u64) -> bool {
         raise_exact_window_of_pid(self.pid, window as u32)
     }
-    fn visible(&mut self) -> usize {
-        observe_visible_windows(self.pid)
-    }
-    fn off_screen(&mut self) -> Vec<OffScreenWindow> {
-        observe_off_screen_windows(self.pid)
-    }
-    fn scan_dock(&mut self) -> DockScan {
-        scan_dock_windows(self.pid)
-    }
 }
 
-/// The running application for `pid`.
-///
-/// `runningApplicationWithProcessIdentifier` answers from AppKit's cache of
-/// running applications, which can briefly miss a live app (seen right after
-/// another app took activation). A nil there is not proof the process exited,
-/// so ask the kernel, and wait for AppKit only while the process is alive.
-fn running_application(pid: i32) -> Result<Retained<NSRunningApplication>, ActivateFault> {
+/// The running application for `pid`. AppKit's cache can briefly miss a live app, so ask the
+/// kernel, and wait only while the process is alive.
+fn running_application(pid: i32) -> Result<Retained<NSRunningApplication>, Refusal> {
     await_application(
         || unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) },
         || process_exists(pid),
@@ -191,13 +312,21 @@ fn await_application<T>(
     mut alive: impl FnMut() -> bool,
     grace: Duration,
     poll: Duration,
-) -> Result<T, ActivateFault> {
+) -> Result<T, Refusal> {
+    let missing = |reason, detail| Refusal::failed(detail).reason(reason);
     desktop()
         .poll(Instant::now() + grace, poll, || match lookup() {
             Some(app) => Some(Ok(app)),
-            None => (!alive()).then_some(Err(ActivateFault::ProcessNotFound)),
+            None => {
+                (!alive()).then(|| Err(missing("process_not_found", "the process is not running")))
+            }
         })
-        .unwrap_or(Err(ActivateFault::NotAnApplication))
+        .unwrap_or_else(|| {
+            Err(missing(
+                "not_an_application",
+                "the process is not an application",
+            ))
+        })
 }
 
 /// Whether a user could see this window of `pid` once it is on screen.
@@ -294,10 +423,7 @@ fn front_window_of_process_on_target_display(
         .map(|window| window.window_id)
 }
 
-/// The frontmost layer-0 window above `window_id` that overlaps it, from a
-/// front-to-back on-screen layer-0 window list. Bounds alone cannot tell
-/// whether it takes pointer events, so it is reported as a possible
-/// obstruction.
+/// The frontmost window above `window_id` that overlaps it. It may still let the pointer through.
 fn occluding_window(windows: &[WindowDescription], window_id: u32) -> Option<WindowTarget> {
     let target_index = windows.iter().position(|w| w.window_id == window_id)?;
     let target = &windows[target_index];
@@ -359,98 +485,37 @@ fn observe_window(pid: i32, window_id: u32) -> FrontView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::{os_backend::WindowId, tool::Tool};
-    use serde_json::json;
-
-    const NO_WAIT: Duration = Duration::ZERO;
-    /// How long core waits for an app to become frontmost.
-    const FRONT_WAIT: Duration = Duration::from_millis(900);
-    const OWN_PROCESS_CHILD: &str = "CUA_TEST_BRING_TO_FRONT_OWN_PROCESS_CHILD";
-
-    fn side_by_side_displays() -> Vec<WindowBounds> {
-        vec![
-            WindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 1920.0,
-                height: 1080.0,
-            },
-            WindowBounds {
-                x: 1920.0,
-                y: 0.0,
-                width: 1920.0,
-                height: 1080.0,
-            },
-        ]
-    }
+    use crate::windows::{fixture, listed};
+    use cua_driver_core::os_backend::WindowId;
 
     fn window(window_id: u32, pid: i32, x: f64) -> WindowDescription {
-        window_sized(window_id, pid, 0, x, 800.0, 600.0)
+        fixture(window_id, pid, 0, [x, 100.0, 800.0, 600.0])
     }
 
-    fn window_sized(
-        window_id: u32,
-        pid: i32,
-        layer: i32,
-        x: f64,
-        width: f64,
-        height: f64,
-    ) -> WindowDescription {
-        WindowDescription {
-            window_id,
-            pid,
-            app_name: "Target".into(),
-            title: format!("window {window_id}"),
-            bounds: WindowBounds {
-                x,
-                y: 100.0,
-                width,
-                height,
-            },
-            layer,
-            is_on_screen: true,
-            alpha: 1.0,
-        }
+    fn small(window_id: u32, pid: i32, width: f64, height: f64) -> WindowDescription {
+        fixture(window_id, pid, 0, [100.0, 100.0, width, height])
     }
 
     #[test]
-    fn a_live_app_that_appkit_reports_late_is_found() {
+    fn an_app_is_awaited_only_while_its_process_lives() {
+        let ms = Duration::from_millis;
         let mut lookups = 0;
-        let found = await_application(
-            || {
-                lookups += 1;
-                (lookups == 3).then_some("app")
-            },
-            || true,
-            Duration::from_secs(5),
-            NO_WAIT,
-        );
-        assert_eq!(found, Ok("app"));
-        assert_eq!(lookups, 3);
-    }
-
-    #[test]
-    fn an_exited_process_fails_without_waiting() {
+        let late = || {
+            lookups += 1;
+            (lookups == 3).then_some("app")
+        };
+        let found = await_application(late, || true, ms(5000), Duration::ZERO);
+        assert_eq!((found.unwrap(), lookups), ("app", 3));
         let started = Instant::now();
-        let found = await_application(
-            || None::<()>,
-            || false,
-            Duration::from_secs(5),
-            Duration::from_secs(1),
-        );
-        assert_eq!(found, Err(ActivateFault::ProcessNotFound));
-        assert!(started.elapsed() < Duration::from_millis(500));
-    }
-
-    #[test]
-    fn a_live_process_appkit_never_reports_is_not_an_application() {
-        let found = await_application(
-            || None::<()>,
-            || true,
-            Duration::from_millis(30),
-            Duration::from_millis(5),
-        );
-        assert_eq!(found, Err(ActivateFault::NotAnApplication));
+        for (alive, grace, reason) in [
+            (false, ms(5000), "process_not_found"),
+            (true, ms(30), "not_an_application"),
+        ] {
+            let missing = await_application(|| None::<()>, || alive, grace, ms(5));
+            let refusal = missing.unwrap_err();
+            assert_eq!(refusal.fault().unwrap().reason, Some(reason));
+        }
+        assert!(started.elapsed() < ms(1000));
     }
 
     #[test]
@@ -459,244 +524,91 @@ mod tests {
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id() as i32;
         child.wait().unwrap();
-        assert!(!process_exists(pid));
-        assert!(!process_exists(0));
-        assert!(!process_exists(-1));
-    }
-
-    /// Runs in a child process: registering this process with AppKit would
-    /// send every other test's input-source call to a main queue the test
-    /// harness never drains.
-    #[test]
-    fn own_process_activation_does_not_block_the_async_worker() {
-        if !crate::session::has_graphic_access() {
-            eprintln!("skipped: no window server session");
-            return;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "os::front::tests::own_process_activation_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(OWN_PROCESS_CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-    }
-
-    #[test]
-    #[ignore = "child of own_process_activation_does_not_block_the_async_worker"]
-    fn own_process_activation_child() {
-        use objc2::{class, msg_send, runtime::AnyObject};
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use std::sync::Arc;
-
-        assert!(
-            std::env::var_os(OWN_PROCESS_CHILD).is_some(),
-            "run through own_process_activation_does_not_block_the_async_worker"
-        );
-        // A Prohibited app never activates, so the process check polls for
-        // the whole FRONT_WAIT.
-        unsafe {
-            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let _: bool = msg_send![app, setActivationPolicy: 2i64];
-        }
-        let pid = std::process::id() as i32;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let ticks = Arc::new(AtomicU32::new(0));
-        let (result, elapsed, ticks_during) = runtime.block_on(async {
-            let counter = Arc::clone(&ticks);
-            let ticker = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    counter.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-            let started = Instant::now();
-            let result = std::sync::Arc::new(crate::os::native::State::new(false, false, None))
-                .tool(cua_driver_core::os_backend::Operation::Activate)
-                .invoke(json!({ "pid": pid }))
-                .await;
-            let elapsed = started.elapsed();
-            let ticks_during = ticks.load(Ordering::Relaxed);
-            ticker.abort();
-            (result, elapsed, ticks_during)
-        });
-        let structured = result.structured_content.expect("structured result");
-        assert_eq!(structured["code"], "bring_to_front_process_unverified");
-        assert!(elapsed >= FRONT_WAIT, "poll ended early: {elapsed:?}");
-        // One worker thread: a blocked invoke lets the ticker run zero times.
-        assert!(
-            ticks_during >= 20,
-            "async worker stalled: {ticks_during} ticks in {elapsed:?}"
-        );
-        // A call cancelled mid-activation keeps the desktop lane until its
-        // worker stops.
-        let lane_wait = runtime.block_on(async {
-            let call = cua_driver_core::tool::DesktopCall::acquire().await.unwrap();
-            let activate = std::sync::Arc::new(crate::os::native::State::new(false, false, None))
-                .tool(cua_driver_core::os_backend::Operation::Activate);
-            let invoke = call.scope(activate.invoke(json!({ "pid": pid })));
-            assert!(tokio::time::timeout(Duration::from_millis(100), invoke)
-                .await
-                .is_err());
-            drop(call);
-            let started = Instant::now();
-            let next = cua_driver_core::tool::DesktopCall::acquire().await;
-            assert!(next.is_ok(), "the lane refused instead of waiting");
-            started.elapsed()
-        });
-        assert!(
-            lane_wait >= FRONT_WAIT / 2,
-            "lane handed on while the worker still ran: {lane_wait:?}"
-        );
+        assert!([pid, 0, -1].into_iter().all(|pid| !process_exists(pid)));
     }
 
     #[test]
     fn only_an_overlapping_window_above_the_target_occludes_it() {
-        let target = window(7, 42, 100.0);
-        let covering = window(400, 200, 300.0);
-        assert_eq!(
-            occluding_window(&[covering.clone(), target.clone()], 7),
-            Some(WindowTarget::new(200, 400))
-        );
-        // Below the target.
-        assert_eq!(
-            occluding_window(&[target.clone(), covering.clone()], 7),
-            None
-        );
-        // Front, but on the other display.
-        assert_eq!(
-            occluding_window(&[window(400, 200, 2000.0), target.clone()], 7),
-            None
-        );
-        // The frontmost of several wins (slice is front to back).
-        assert_eq!(
-            occluding_window(&[window(500, 300, 500.0), covering.clone(), target], 7),
-            Some(WindowTarget::new(300, 500))
-        );
-        // A target that is not on screen has no occluder to report.
-        assert_eq!(occluding_window(&[covering], 7), None);
+        let target = || window(7, 42, 100.0);
+        let cover = || window(400, 200, 300.0);
+        let found = Some(WindowTarget::new(200, 400));
+        for (front_to_back, occluder) in [
+            (vec![cover(), target()], found),
+            (vec![target(), cover()], None),
+            // On the other display.
+            (vec![window(400, 200, 2000.0), target()], None),
+            (vec![cover(), window(500, 300, 500.0), target()], found),
+            // A target that is not on screen.
+            (vec![cover()], None),
+        ] {
+            assert_eq!(occluding_window(&front_to_back, 7), occluder);
+        }
     }
 
     #[test]
-    fn an_appkit_sharing_indicator_is_not_a_sibling_but_can_still_obscure_the_target() {
-        // Front to back: indicator 8 (66x20) in front of target 7, foreign indicator 9 behind.
+    fn a_sharing_indicator_is_no_sibling_but_can_obscure_the_target() {
         let mut windows = vec![
-            window_sized(8, 42, 0, 100.0, 66.0, 20.0),
+            small(8, 42, 66.0, 20.0),
             window(7, 42, 100.0),
-            window_sized(9, 99, 0, 200.0, 66.0, 20.0),
+            small(9, 99, 66.0, 20.0),
         ];
         assert_eq!(occluding_window(&windows, 7).unwrap().window, WindowId(8));
-        let mut calls = 0usize;
-        exclude_sharing_indicators(&mut windows, 42, 7, || {
-            calls += 1;
-            [8, 9].into()
-        });
-        assert_eq!(calls, 1);
-        assert_eq!(
-            front_window_of_process_on_target_display(&windows, &[], 42, 7),
-            Some(7)
-        );
-        assert!(windows.iter().any(|window| window.window_id == 9));
-        // A full-size sibling in front of the target does not trigger the indicator lookup.
-        windows.insert(0, window(10, 42, 100.0));
-        exclude_sharing_indicators(&mut windows, 42, 7, || {
-            panic!("non-indicator sibling must skip sharing-indicator lookup")
-        });
-        assert_eq!(
-            front_window_of_process_on_target_display(&windows, &[], 42, 7),
-            Some(10)
-        );
+        exclude_sharing_indicators(&mut windows, 42, 7, || [8, 9].into());
+        let left: Vec<_> = windows.iter().map(|window| window.window_id).collect();
+        assert_eq!(left, [7, 9]);
     }
 
     #[test]
-    fn exclude_sharing_indicators_gates_lookup_on_indicator_shaped_siblings() {
-        let target = window(7, 42, 100.0);
-        let skipped_cases = [
-            // No sibling at all, even if the target itself is indicator-sized.
-            vec![window_sized(7, 42, 0, 100.0, 66.0, 20.0)],
-            // Indicator-sized window owned by another pid.
-            vec![window_sized(9, 99, 0, 100.0, 66.0, 20.0), target.clone()],
-            // Indicator-sized sibling on a non-zero layer.
-            vec![window_sized(8, 42, 3, 100.0, 66.0, 20.0), target.clone()],
-            // Just outside the 32..=200 x 12..=40 indicator bounds.
-            vec![window_sized(8, 42, 0, 100.0, 31.0, 12.0), target.clone()],
-            vec![window_sized(8, 42, 0, 100.0, 201.0, 40.0), target.clone()],
-            vec![window_sized(8, 42, 0, 100.0, 32.0, 11.0), target.clone()],
-            vec![window_sized(8, 42, 0, 100.0, 200.0, 41.0), target.clone()],
-        ];
-        for mut windows in skipped_cases {
-            let before = windows.clone();
+    fn indicators_are_asked_for_only_when_a_sibling_has_their_shape() {
+        let target = || window(7, 42, 100.0);
+        let asked = |mut windows: Vec<WindowDescription>| {
+            let mut asked = false;
             exclude_sharing_indicators(&mut windows, 42, 7, || {
-                panic!("lookup must not run without an indicator-shaped sibling of pid 42")
-            });
-            assert_eq!(windows, before);
-        }
-
-        for (width, height) in [(32.0, 12.0), (66.0, 20.0), (200.0, 40.0)] {
-            let mut windows = vec![window_sized(8, 42, 0, 100.0, width, height), target.clone()];
-            let mut called = false;
-            exclude_sharing_indicators(&mut windows, 42, 7, || {
-                called = true;
+                asked = true;
                 [8].into()
             });
-            assert!(called, "expected lookup for {width}x{height} sibling");
-            assert_eq!(windows, vec![target.clone()]);
+            asked
+        };
+        for (width, height, shaped) in [
+            (32.0, 12.0, true),
+            (66.0, 20.0, true),
+            (200.0, 40.0, true),
+            (31.0, 12.0, false),
+            (201.0, 40.0, false),
+            (32.0, 11.0, false),
+            (200.0, 41.0, false),
+        ] {
+            assert_eq!(asked(vec![small(8, 42, width, height), target()]), shaped);
         }
+        assert!(!asked(vec![small(7, 42, 66.0, 20.0)]));
+        assert!(!asked(vec![small(9, 99, 66.0, 20.0), target()]));
     }
 
     #[test]
-    fn a_sibling_in_front_on_another_display_leaves_the_target_front_where_it_sits() {
-        let windows = vec![window(8, 42, 2000.0), window(7, 42, 100.0)];
-        let displays = side_by_side_displays();
-        assert_eq!(
-            front_window_of_process_on_target_display(&windows, &displays, 42, 7),
-            Some(7)
-        );
-        assert_eq!(
-            front_window_of_process_on_target_display(&windows, &displays, 42, 8),
-            Some(8)
-        );
-    }
-
-    #[test]
-    fn a_sibling_in_front_on_the_same_display_takes_the_front_position() {
-        let windows = vec![
+    fn siblings_compete_for_the_front_of_one_display() {
+        let display = |x| fixture(0, 0, 0, [x, 0.0, 1920.0, 1080.0]).bounds;
+        let displays = [display(0.0), display(1920.0)];
+        let first = |windows: &[WindowDescription], displays: &[WindowBounds], id| {
+            front_window_of_process_on_target_display(windows, displays, 42, id)
+        };
+        let apart = [window(8, 42, 2000.0), window(7, 42, 100.0)];
+        assert_eq!(first(&apart, &displays, 7), Some(7));
+        assert_eq!(first(&apart, &displays, 8), Some(8));
+        // Without display bounds every window of the process competes.
+        assert_eq!(first(&apart, &[], 7), Some(8));
+        let together = [
             window(9, 99, 200.0),
             window(8, 42, 500.0),
             window(7, 42, 100.0),
         ];
-        assert_eq!(
-            front_window_of_process_on_target_display(&windows, &side_by_side_displays(), 42, 7),
-            Some(8)
-        );
-    }
-
-    #[test]
-    fn without_display_bounds_every_window_of_the_process_competes() {
-        let windows = vec![window(8, 42, 2000.0), window(7, 42, 100.0)];
-        assert_eq!(
-            front_window_of_process_on_target_display(&windows, &[], 42, 7),
-            Some(8)
-        );
+        assert_eq!(first(&together, &displays, 7), Some(8));
     }
 
     #[test]
     fn only_an_ordinary_window_in_a_space_no_display_shows_is_on_another_space() {
-        let off = |window: WindowDescription| WindowDescription {
-            is_on_screen: false,
-            ..window
+        let off = |mut window: WindowDescription| {
+            window.is_on_screen = false;
+            window
         };
         let described = [
             window(1, 42, 0.0),
@@ -704,58 +616,61 @@ mod tests {
             off(window(3, 42, 0.0)),
             off(window(4, 42, 0.0)),
             off(window(5, 99, 0.0)),
-            off(window_sized(6, 42, 3, 0.0, 800.0, 600.0)),
+            off(fixture(6, 42, 3, [0.0, 0.0, 800.0, 600.0])),
         ];
-        let space = |window_id, on_current_space, space_ids| WindowInfo {
-            window_id,
-            pid: 42,
-            app_name: "Target".into(),
-            title: String::new(),
-            bounds: described[0].bounds.clone(),
-            layer: 0,
-            z_index: None,
-            is_on_screen: false,
-            current_space_id: Some(1),
-            on_current_space,
+        let space = |id, on_current_space, space_ids| WindowInfo {
+            on_current_space: Some(on_current_space),
             space_ids: Some(space_ids),
-            kind: Default::default(),
+            ..listed(window(id, 42, 0.0))
         };
         let spaces = [
-            space(2, Some(false), vec![8]),
+            space(2, false, vec![8]),
             // A closed window its app kept belongs to no Space.
-            space(3, Some(false), Vec::new()),
-            space(4, Some(true), vec![1]),
+            space(3, false, Vec::new()),
+            space(4, true, vec![1]),
         ];
-        let off_screen = off_screen_windows(&described, &spaces, 42);
-        let expected = [(2, true), (3, false), (4, false)];
-        assert_eq!(
-            off_screen,
-            expected.map(|(window, on_other_space)| OffScreenWindow {
-                window,
-                on_other_space
-            })
-        );
+        let found = off_screen_windows(&described, &spaces, 42);
+        let found: Vec<_> = found.iter().map(|w| (w.window, w.on_other_space)).collect();
+        assert_eq!(found, [(2, true), (3, false), (4, false)]);
+    }
+
+    #[test]
+    fn the_main_window_leaves_the_dock_first_and_one_without_an_id_never() {
+        use DockRank::{Main, Other, Standard};
+        for (minimized, first) in [
+            (
+                vec![
+                    (Some(1), Other),
+                    (Some(2), Standard),
+                    (Some(3), Main),
+                    (None, Main),
+                ],
+                Some(3),
+            ),
+            (vec![(Some(1), Other), (Some(4), Other)], Some(1)),
+            (vec![(None, Main)], None),
+        ] {
+            let scan = DockScan {
+                minimized,
+                ..DockScan::default()
+            };
+            assert_eq!(primary_minimized(&scan), first);
+        }
     }
 
     #[test]
     fn visible_windows_are_the_ordinary_ones_a_user_can_see() {
-        let transparent = WindowDescription {
-            alpha: 0.0,
-            ..window(4, 42, 0.0)
-        };
-        let off_screen = WindowDescription {
-            is_on_screen: false,
-            ..window(5, 42, 0.0)
-        };
-        let windows = [
+        let mut windows = [
             window(1, 42, 0.0),
             window(2, 99, 0.0),
-            window_sized(3, 42, 3, 0.0, 800.0, 600.0),
-            transparent,
-            off_screen,
-            window_sized(6, 42, 0, 0.0, 1.0, 1.0),
-            window_sized(7, 42, 0, 0.0, 66.0, 20.0),
+            fixture(3, 42, 3, [0.0, 0.0, 800.0, 600.0]),
+            window(4, 42, 0.0),
+            window(5, 42, 0.0),
+            small(6, 42, 1.0, 1.0),
+            small(7, 42, 66.0, 20.0),
         ];
+        windows[3].alpha = 0.0;
+        windows[4].is_on_screen = false;
         assert_eq!(visible_window_count(&windows, 42), 1);
         assert_eq!(visible_window_count(&windows, 7), 0);
     }

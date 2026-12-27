@@ -10,7 +10,7 @@ mod progress;
 mod readback;
 mod tail;
 
-pub use probe::*;
+pub(crate) use probe::*;
 pub use progress::*;
 pub use readback::*;
 pub use tail::*;

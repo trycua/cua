@@ -1,27 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Background actions never open a menu in a window another app covers.
-//!
-//! When an app that is not frontmost opens a menu (a popup button's menu, a
-//! context menu), WindowServer orders the menu's window group to the front,
-//! and the group includes the window the menu belongs to. The key-focus guard
-//! puts the user's window back about 20 ms later, but the raise is on the
-//! user's screen for a frame or two first, so a background action that would
-//! open one is refused with `background_unavailable` and nothing is sent.
-//! `set_value` first tries to choose a popup's item by typing its title into
-//! the closed popup (type-select), which opens no menu.
-//!
-//! A SwiftUI `Menu` (`AXMenuButton`) has no such route: its items exist only
-//! in the open menu, so refusing it would leave the agent unable to use it.
-//! Pressing it opens the menu, and the raise lasts the same frame or two
-//! before the key-focus guard puts the user's window back. That is allowed
-//! only when it cannot interrupt the user: [`defer_menu_button`] first waits,
-//! for a bounded time, until the user has stopped using the mouse and
-//! keyboard (`cua_driver_core::user_activity`), and returns the retryable
-//! `user_busy` result if they have not.
+//! Background actions never open a menu in a window another app covers: WindowServer raises the
+//! menu's window group, and the user sees that for a frame or two before the guard undoes it.
+//! `set_value` types a popup's title instead. A SwiftUI `Menu` has no other route, so its press
+//! waits until the user is idle and otherwise returns `user_busy`.
 
-use cua_driver_core::os_backend::{NoBackground, RaisingMenu, Refusal};
+use cua_driver_core::os_backend::Refusal;
 use cua_driver_core::user_activity;
 
 use crate::ax::bindings::{copy_action_names, copy_string_attr, AXUIElementRef};
@@ -38,35 +23,25 @@ pub(crate) fn label(element: AXUIElementRef) -> String {
     unsafe { copy_string_attr(element, "AXDescription") }.unwrap_or_default()
 }
 
-/// The refusal for an action on `target` (e.g. `[3] AXPopUpButton "Team"`)
-/// that would open `menu` in `window_id` while another app's window covers it.
-/// `doing` names the action ("choosing \"High\"", "opening it").
-pub(crate) fn refusal(
-    pid: i32,
-    window_id: u32,
-    target: &str,
-    menu: RaisingMenu,
-    doing: &str,
-    current: Option<&str>,
-) -> Refusal {
-    NoBackground::MenuWouldRaise {
-        pid: pid as u32,
-        window: window_id.into(),
-        target: target.to_owned(),
-        menu,
-        doing: doing.to_owned(),
-        current: current.map(str::to_owned),
-    }
-    .into()
+/// The refusal for `doing` something that would open a menu in `window_id` while
+/// another app's window covers it.
+fn refusal((pid, window_id): (i32, u32), reason: &'static str, doing: &str) -> Refusal {
+    Refusal::background(format!(
+        "{doing} opens a menu, which raises window {window_id} over the one in front"
+    ))
+    .reason(reason)
+    .target(pid as u32, u64::from(window_id))
 }
 
-/// A background press or show-menu on a menu button whose window another
-/// app covers. Blocks (call it from a blocking thread) until the user has been
-/// idle for [`user_activity::IDLE_THRESHOLD`], for at most
-/// [`user_activity::WAIT_BOUND`]. `None`: go ahead (the menu raises nothing, or
-/// the user is idle). `Some`: the user stayed busy, so nothing is sent and the
-/// caller returns this `user_busy` result. `waited` is set, and `windows`
-/// cleared, when it blocked.
+/// [`refusal`] for the menu of a popup button that reads `current`.
+pub(crate) fn popup_refusal(target: (i32, u32), doing: &str, current: &str) -> Refusal {
+    let doing = format!("{doing}, which reads \"{current}\",");
+    refusal(target, "popup_menu_would_raise_window", &doing)
+}
+
+/// A press on a menu button of a covered window waits, blocking and bounded, until the user is
+/// idle. `Some`: they stayed busy, and nothing is sent. `waited` is set, and `windows` cleared,
+/// when it blocked.
 fn defer_menu_button(
     pid: i32,
     window_id: u32,
@@ -106,11 +81,8 @@ pub(crate) fn describe(element_index: Option<usize>, role: &str, label: &str) ->
     }
 }
 
-/// Refusal for a background right-click, show-menu, or press on `element`
-/// that would open a menu raising `window_id` over another app's window: the
-/// menu of a popup button, or the context menu of an element that advertises
-/// `AXShowMenu`. `context` is true for a right-click or show-menu. A menu button
-/// is deferred instead (see [`defer_menu_button`] for `windows` and `waited`).
+/// Refusal for a background press or right-click (`context`) that would open a popup's or a context
+/// menu and raise its window. A menu button is deferred instead.
 pub(crate) fn background_menu_refusal(
     (pid, window_id): (i32, u32),
     element_index: Option<usize>,
@@ -135,9 +107,7 @@ pub(crate) fn background_menu_refusal(
             return refusal;
         }
     }
-    // A web page's elements all advertise AXShowMenu, and a right-click there
-    // is a DOM contextmenu event the page may or may not answer with a menu:
-    // nothing says one opens, so web content keeps its delivery.
+    // A web page's elements all advertise AXShowMenu, and nothing says a menu opens.
     if !context
         || matches!(
             text::classify_target_web_area(pid, Some(element as usize), Some(window_id),),
@@ -150,89 +120,41 @@ pub(crate) fn background_menu_refusal(
     {
         return None;
     }
-    Some(refusal(
-        pid,
-        window_id,
-        &describe(element_index, role, &label(element)),
-        RaisingMenu::Context,
-        "right-clicking",
-        None,
-    ))
+    let doing = format!(
+        "right-clicking {}",
+        describe(element_index, role, &label(element))
+    );
+    let reason = "context_menu_would_raise_window";
+    Some(refusal((pid, window_id), reason, &doing))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::os::testing::published;
 
     #[test]
-    fn a_refused_popup_is_background_unavailable_and_names_the_route() {
-        let refused = refusal(
-            7,
-            42,
-            &describe(Some(3), "AXPopUpButton", "Priority"),
-            RaisingMenu::Choose {
-                type_select: Some("app_not_active"),
-            },
-            "choosing \"High\"",
-            Some("Low"),
-        );
-        let message = refused.to_string();
-        assert!(
-            message.contains("[3] AXPopUpButton \"Priority\""),
-            "{message}"
-        );
-        assert!(message.contains("\"Low\""), "{message}");
-        assert!(message.contains("bring_to_front"), "{message}");
-        let data = published(refused);
-        assert_eq!(data["code"], "background_unavailable");
-        assert_eq!(data["reason"], "popup_menu_would_raise_window");
-        assert_eq!(data["effect"], "refused");
-        assert_eq!(data["current_value"], "Low");
-        assert_eq!(data["type_select"], "app_not_active");
-        assert_eq!(data["escalation"]["recommended"], "foreground");
-    }
-
-    #[test]
-    fn a_refused_context_menu_points_at_the_menu_bar() {
-        let refused = refusal(
-            7,
-            42,
-            &describe(None, "AXButton", "Context"),
-            RaisingMenu::Context,
-            "right-clicking",
-            None,
-        );
-        let message = refused.to_string();
-        assert!(
-            message.contains("the AXButton \"Context\" at that point"),
-            "{message}"
-        );
-        assert!(message.contains("invoke_menu"), "{message}");
-        let data = published(refused);
-        assert_eq!(data["reason"], "context_menu_would_raise_window");
-        assert!(data.get("current_value").is_none());
-    }
-
-    #[test]
-    fn a_refused_popup_key_or_click_points_at_set_value() {
-        let refused = refusal(
-            7,
-            42,
-            &describe(Some(1), "AXPopUpButton", "Team"),
-            RaisingMenu::Open,
-            "pressing \"down\"",
-            Some("Choose a team"),
-        );
-        let message = refused.to_string();
-        assert!(
-            message.contains("pressing \"down\" on [1] AXPopUpButton \"Team\""),
-            "{message}"
-        );
-        assert!(message.contains("set_value"), "{message}");
-        let data = published(refused);
-        assert_eq!(data["code"], "background_unavailable");
-        assert_eq!(data["reason"], "popup_menu_would_raise_window");
-        assert_eq!(data["current_value"], "Choose a team");
+    fn a_menu_that_would_raise_its_window_is_left_to_the_foreground() {
+        let popup = describe(Some(1), "AXPopUpButton", "Team");
+        let doing = format!("pressing \"down\" on {popup}");
+        let button = describe(None, "AXButton", "Context");
+        for (refused, reason, said) in [
+            (
+                popup_refusal((7, 42), &doing, "Choose a team"),
+                "popup_menu_would_raise_window",
+                ["[1] AXPopUpButton \"Team\"", "Choose a team"],
+            ),
+            (
+                refusal((7, 42), "context_menu_would_raise_window", &button),
+                "context_menu_would_raise_window",
+                ["the AXButton \"Context\" at that point", "window 42"],
+            ),
+        ] {
+            let (text, fault) = (refused.to_string(), refused.fault().unwrap());
+            assert_eq!(fault.code.as_str(), "background_unavailable");
+            assert_eq!(fault.reason, Some(reason));
+            assert_eq!(fault.target, (Some(7), Some(42)));
+            assert!(fault.escalation.is_some());
+            assert!(said.iter().all(|part| text.contains(part)), "{text}");
+        }
     }
 }

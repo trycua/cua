@@ -6,7 +6,7 @@
 use super::observe::Window;
 use cua_driver_core::{
     desktop_state::desktop,
-    os_backend::{whole_pixels, FrameFault, FrameReadback, Rect, Verified},
+    os_backend::{whole_pixels, FrameReadback, Rect, Refusal, RefusalCode, Verified},
 };
 use std::time::{Duration, Instant};
 use windows::Win32::{
@@ -75,21 +75,23 @@ fn read(hwnd: HWND) -> windows::core::Result<([i32; 4], [i32; 4])> {
     Ok((outer, visible.unwrap_or(outer)))
 }
 
-pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
+    let failed = |why: &'static str| Refusal::new(RefusalCode::OperationFailed, why);
     let to = whole_pixels(to)?;
     let hwnd = HWND(window.target().window.0 as usize as *mut std::ffi::c_void);
     if unsafe { IsIconic(hwnd).as_bool() } {
-        return Err(FrameFault::Minimized);
+        return Err(Refusal::new(
+            RefusalCode::WindowMinimized,
+            "the window is minimized",
+        ));
     }
     if unsafe { IsZoomed(hwnd).as_bool() } {
-        return Err(FrameFault::Maximized);
+        return Err(failed("the window is maximized; restore it first").reason("window_maximized"));
     }
-    let (outer, before) = read(hwnd).map_err(|error| {
-        FrameFault::Failed(format!("could not read the current window frame: {error}"))
-    })?;
-    let [x, y, width, height] = outer_frame(to, outer, before).ok_or_else(|| {
-        FrameFault::Failed("the window's borders leave no room for the requested frame".into())
-    })?;
+    let (outer, before) =
+        read(hwnd).map_err(|error| Refusal::failed(format!("the frame is unreadable: {error}")))?;
+    let [x, y, width, height] = outer_frame(to, outer, before)
+        .ok_or_else(|| failed("the window's borders leave no room for the requested frame"))?;
     let flags = SWP_NOACTIVATE | SWP_NOZORDER;
     let refused = unsafe { SetWindowPos(hwnd, None, x, y, width, height, flags) }.err();
     let mut after = None;

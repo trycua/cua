@@ -14,7 +14,9 @@
 
 use self::snapshot as cache;
 use anyhow::Result;
-use cua_driver_core::accessibility::{Frame, Node};
+use cua_driver_core::accessibility::{Frame, Node, TreeText};
+use cua_driver_core::walk_budget::cold_start::ColdStartTracker;
+use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome, WalkStop};
 
 pub mod native;
 pub(crate) use native::Changes;
@@ -72,11 +74,11 @@ pub struct AtspiNode {
     /// For X11 fallback: element_key = xid.
     pub element_key: u64,
     pub identity: Option<AtspiIdentity>,
-    /// Depth in the markdown tree (0 = top-level window child).
+    /// Depth in the tree (0 = top-level window child).
     /// Defaults to 0 when not tracked (e.g. X11 fallback path).
     pub depth: usize,
     /// `element_index` of the nearest actionable ancestor, if any.
-    /// Mirrors what the markdown indent shows.
+    /// Mirrors what its indent shows.
     pub parent_element_index: Option<usize>,
     /// True when the native AT-SPI walker observed this node below renderer
     /// web content. Browser-owned consent UI must never match such nodes.
@@ -127,7 +129,7 @@ impl AtspiNode {
 
 #[derive(Default)]
 pub struct AtspiTreeResult {
-    pub tree_markdown: String,
+    pub text: TreeText,
     pub nodes: Vec<AtspiNode>,
     /// Display-only rows of a native walk, unfiltered by `query`. Empty for
     /// the X11 property fallback, which observes none.
@@ -178,6 +180,18 @@ pub struct AtspiTreeResult {
 pub const DEFAULT_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl AtspiTreeResult {
+    /// How the walk ended, in the shared walk fields.
+    pub(crate) fn outcome(&self, timeout_ms: u64) -> WalkOutcome {
+        let reason = self.truncation_reason.as_deref().and_then(WalkStop::named);
+        WalkOutcome {
+            timeout_ms,
+            stop: self.truncated.then(|| reason.unwrap_or(WalkStop::Timeout)),
+            nodes_visited: self.nodes_visited,
+            nodes_pending: self.nodes_pending,
+            elapsed_ms: self.elapsed_ms as u64,
+        }
+    }
+
     pub(crate) fn kwin_unavailable(elapsed: std::time::Duration) -> Self {
         Self {
             degraded_reason: Some(
@@ -206,16 +220,15 @@ impl AtspiTreeResult {
         query: Option<&str>,
         max_elements: Option<usize>,
     ) -> Self {
-        let (md, cut) = match query {
-            Some(q) => cua_driver_core::element_query::filter_rows(
-                &walked.rows,
-                &cua_driver_core::element_query::Query::parse(q),
-                max_elements.unwrap_or(usize::MAX),
-            ),
-            None => (
-                cua_driver_core::accessibility::walk::render_lines(&walked.rows),
-                false,
-            ),
+        let (text, cut) = match query {
+            Some(q) => {
+                let budget = max_elements.unwrap_or(usize::MAX);
+                let mut budget = WalkBudget::new(u64::MAX, budget);
+                budget.count_matches(q);
+                let text = budget.filter_query_rows(&walked.rows, q);
+                (text, budget.outcome().truncated())
+            }
+            None => (TreeText::of(&walked.rows), false),
         };
         let (truncated, truncation_reason, nodes_visited, nodes_pending) = match &walked.truncation
         {
@@ -224,7 +237,7 @@ impl AtspiTreeResult {
             None => (false, None, walked.nodes.len(), 0),
         };
         AtspiTreeResult {
-            tree_markdown: md,
+            text,
             nodes: walked.nodes,
             observations: walked.observations,
             bounds: walked.bounds,
@@ -309,14 +322,10 @@ fn walk_settled(tree: &native::WalkedTree, is_last: bool) -> bool {
     !tree.rows.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
 }
 
-fn bridge_retry_tracker(
-) -> &'static std::sync::Mutex<cua_driver_core::walk_budget::cold_start::ColdStartTracker> {
-    static TRACKER: std::sync::OnceLock<
-        std::sync::Mutex<cua_driver_core::walk_budget::cold_start::ColdStartTracker>,
-    > = std::sync::OnceLock::new();
-    TRACKER.get_or_init(|| {
-        std::sync::Mutex::new(cua_driver_core::walk_budget::cold_start::ColdStartTracker::new())
-    })
+fn bridge_retry_tracker() -> std::sync::MutexGuard<'static, ColdStartTracker> {
+    static TRACKER: std::sync::LazyLock<std::sync::Mutex<ColdStartTracker>> =
+        std::sync::LazyLock::new(Default::default);
+    TRACKER.lock().unwrap()
 }
 
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
@@ -353,10 +362,7 @@ pub fn walk_tree_bounded_within(
         return AtspiTreeResult::kwin_unavailable(started.elapsed());
     }
     let instance_id = crate::proc_fs::process_instance_id(pid);
-    let bridge_warm = bridge_retry_tracker()
-        .lock()
-        .unwrap()
-        .is_warm(pid, xid, instance_id);
+    let bridge_warm = bridge_retry_tracker().is_warm(pid, xid, instance_id);
     let max_attempts = cold_bridge_max_attempts(bridge_warm);
     let mut native_failure = None;
     let mut last_partial: Option<native::WalkedTree> = None;
@@ -390,10 +396,7 @@ pub fn walk_tree_bounded_within(
                             false,
                         )
                     {
-                        bridge_retry_tracker()
-                            .lock()
-                            .unwrap()
-                            .mark_warm(pid, xid, instance_id);
+                        bridge_retry_tracker().mark_warm(pid, xid, instance_id);
                     }
                     return AtspiTreeResult::from_walked(walked, query, max_elements);
                 }
@@ -426,10 +429,7 @@ pub fn walk_tree_bounded_within(
             kwin,
         )
     {
-        bridge_retry_tracker()
-            .lock()
-            .unwrap()
-            .mark_warm(pid, xid, instance_id);
+        bridge_retry_tracker().mark_warm(pid, xid, instance_id);
     }
     if let Some(walked) = last_partial {
         if !walked.rows.is_empty() || walked.truncation.is_some() {
@@ -726,24 +726,6 @@ pub fn perform_action_at_screen_point(
     native::perform_action_at_screen_point(req, pid, xid, screen_x, screen_y)
 }
 
-/// Try to type text into any editable field in the window via AT-SPI EditableText.
-/// This works for unfocused windows if the toolkit exposes EditableText (Qt6, some GTK).
-/// For Qt5, which doesn't expose widgets when unfocused, this will return Err.
-/// Returns Ok if an editable was found and text was set, Err otherwise.
-pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
-    native::type_into_editable(pid, text)
-}
-
-/// Like [`type_into_editable`], returning the exact accessible written and its
-/// pre-write snapshot so the caller can read it back and verify the insert.
-pub(crate) fn type_into_editable_target(
-    req: crate::input::Request<'_>,
-    pid: u32,
-    text: &str,
-) -> Result<WrittenEditable> {
-    native::type_into_editable_target(req, pid, text)
-}
-
 /// Set the text value of element `idx` within pid's app tree via AT-SPI.
 /// Tries `EditableText.set_text_contents(value)` first, then
 /// `Value.set_current_value(float)`.
@@ -1016,7 +998,7 @@ pub(crate) fn x11_property_tree(
     wm_class: String,
     query: Option<&str>,
 ) -> AtspiTreeResult {
-    let tree_markdown = crate::x11_fallback::render_x11_fallback_markdown(&title, query);
+    let text = TreeText::titled_window(&title, query);
     let root_node = AtspiNode {
         // X11 properties identify a window, not an actionable AT-SPI object.
         // Keep this discovery row out of the token projection and snapshot.
@@ -1041,7 +1023,7 @@ pub(crate) fn x11_property_tree(
     };
 
     AtspiTreeResult {
-        tree_markdown,
+        text,
         nodes: vec![root_node],
         observations: vec![],
         bounds: vec![],
@@ -1132,10 +1114,19 @@ mod budget_tests {
                 identity: None,
                 object_ref: None,
             };
+        let row = |index, role, name| {
+            let node = cua_driver_core::accessibility::Node {
+                index: Some(index),
+                role,
+                name: Some(name),
+                ..Default::default()
+            };
+            node.text(cua_driver_contract::Platform::Linux)
+        };
         native::WalkedTree {
             rows: vec![
-                (0, "- [0] frame \"Untitled\"".into()),
-                (1, "- [1] push button \"OK\"".into()),
+                (0, row(0, "frame", "Untitled")),
+                (1, row(1, "push button", "OK")),
             ],
             nodes: vec![
                 node(0, "frame", "Untitled", 0, vec![]),
@@ -1222,7 +1213,7 @@ mod budget_tests {
     #[test]
     fn a_query_read_keeps_at_most_max_elements_matches() {
         let result = AtspiTreeResult::from_walked(walked(None), Some("untitled|ok"), Some(1));
-        assert_eq!(result.tree_markdown, "- [0] frame \"Untitled\"\n");
+        assert_eq!(&*result.text, "- [0] frame \"Untitled\"\n");
         assert!(result.truncated);
         assert_eq!(result.truncation_reason.as_deref(), Some("node_budget"));
         // Nodes stay the unfiltered walk, so indices stay valid.
@@ -1230,7 +1221,7 @@ mod budget_tests {
 
         let all = AtspiTreeResult::from_walked(walked(None), Some("untitled|ok"), Some(2));
         assert!(!all.truncated);
-        assert_eq!(all.tree_markdown.lines().count(), 2);
+        assert_eq!(all.text.lines().count(), 2);
     }
 
     #[test]
@@ -1249,8 +1240,8 @@ mod budget_tests {
         assert_eq!(result.nodes_visited, 2);
         assert_eq!(result.nodes_pending, 17);
         // The query projection keeps the matching row plus its ancestor.
-        assert!(result.tree_markdown.contains("push button \"OK\""));
-        assert!(result.tree_markdown.contains("frame \"Untitled\""));
+        assert!(result.text.contains("push button \"OK\""));
+        assert!(result.text.contains("frame \"Untitled\""));
         // Nodes are the unfiltered prefix: indices stay valid for actuation.
         assert_eq!(result.nodes.len(), 2);
     }
@@ -1269,7 +1260,7 @@ mod budget_tests {
         use cua_driver_core::observations::SnapshotPayload;
 
         let result = x11_property_tree(42, "Fallback window".into(), "fixture".into(), None);
-        assert_eq!(result.tree_markdown, "- window \"Fallback window\"\n");
+        assert_eq!(&*result.text, "- window \"Fallback window\"\n");
         assert_eq!(result.nodes.len(), 1);
         let node = &result.nodes[0];
         assert_eq!(node.name.as_deref(), Some("Fallback window"));
@@ -1288,10 +1279,10 @@ mod budget_tests {
     fn x11_discovery_metadata_remains_queryable() {
         let make = |query| x11_property_tree(42, "Fallback window".into(), "fixture".into(), query);
         assert_eq!(
-            make(Some("Fallback")).tree_markdown,
+            &*make(Some("Fallback")).text,
             "- window \"Fallback window\"\n"
         );
-        assert!(make(Some("absent")).tree_markdown.is_empty());
+        assert!(make(Some("absent")).text.is_empty());
         assert_eq!(make(None).nodes.len(), 1);
     }
 
@@ -1301,7 +1292,7 @@ mod budget_tests {
         use cua_driver_core::observations::SnapshotPayload;
 
         let empty = x11_property_tree(7, String::new(), String::new(), None);
-        assert_eq!(empty.tree_markdown, "- window \"\"\n");
+        assert_eq!(&*empty.text, "- window \"\"\n");
         assert_eq!(empty.nodes.len(), 1);
         assert!(empty.nodes[0].name.is_none());
         assert!(empty.nodes[0].description.is_none());
@@ -1313,8 +1304,8 @@ mod budget_tests {
             "fixture".into(),
             None,
         );
-        assert_eq!(injected.tree_markdown.lines().count(), 1);
-        assert!(injected.tree_markdown.starts_with("- window "));
+        assert_eq!(injected.text.lines().count(), 1);
+        assert!(injected.text.starts_with("- window "));
 
         let payload = snapshot::AtspiSnapshot::from_nodes(&injected.nodes);
         assert!(payload.is_empty());

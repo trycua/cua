@@ -30,10 +30,10 @@ use cua_driver_core::{
     health_report::CaptureReadiness,
     image_utils::RgbaFrame,
     os_backend::{
-        backing_scale, AttemptOutcome, Extent, RawCapture, ShotAttempt, ShotBackend, ShotFault,
+        backing_scale, AttemptOutcome, Extent, RawCapture, Refusal, RefusalCode, ShotAttempt,
         ShotRead, ShotRequest, WindowShot,
     },
-    single_flight::{Refusal, SingleFlight, Unanswered},
+    single_flight::{Refusal as Turned, SingleFlight, Unanswered},
     tool_schema::CAPTURE_TIMEOUT_MS_DEFAULT,
 };
 use cursor_overlay::capture_exclusion::{
@@ -83,7 +83,7 @@ impl Miss {
                 AttemptOutcome::Timeout,
                 format!("{name} capture timed out after {ms} ms"),
             ),
-            Unanswered::Refused(Refusal::Busy {
+            Unanswered::Refused(Turned::Busy {
                 stalled: Some(since),
                 ..
             }) => {
@@ -117,6 +117,24 @@ fn bounded<T: Send + 'static>(
     match gate.run_next("cua-window-capture", deadline, work) {
         Ok(done) => done.map_err(|error| Miss::error(format!("{error:#}"))),
         Err(why) => Err(Miss::unanswered(name, why, started.elapsed())),
+    }
+}
+
+/// The ways macOS captures a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShotBackend {
+    Screencapturekit,
+    Screencapture,
+    Skylight,
+}
+
+impl ShotBackend {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Screencapturekit => "screencapturekit",
+            Self::Screencapture => "screencapture",
+            Self::Skylight => "skylight",
+        }
     }
 }
 
@@ -177,7 +195,7 @@ fn route<T>(
             && matches!(outcome, AttemptOutcome::Timeout | AttemptOutcome::Stalled);
         let ms = now().saturating_duration_since(started).as_millis();
         attempts.push(ShotAttempt {
-            backend,
+            backend: backend.name(),
             ms: u64::try_from(ms).unwrap_or(u64::MAX),
             outcome,
             retake: false,
@@ -191,27 +209,27 @@ fn route<T>(
 }
 
 /// Why no backend had an image.
-fn failure(window: u32, off_space: bool, attempts: &[ShotAttempt], took: Duration) -> ShotFault {
+fn failure(window: u32, off_space: bool, attempts: &[ShotAttempt], took: Duration) -> Refusal {
     use AttemptOutcome::{SkippedBudget, Timeout};
     let late = |attempt: &ShotAttempt| matches!(attempt.outcome, Timeout | SkippedBudget);
     if attempts.iter().any(late) {
-        return ShotFault::TimedOut(took);
+        let detail = format!("the capture took over {} ms", took.as_millis());
+        return no_image(detail).reason("timed_out");
     }
     let named = attempts.iter().filter_map(|attempt| {
-        let name = match attempt.backend {
-            ShotBackend::Screencapturekit => "native",
-            ShotBackend::Screencapture => "shell fallback",
-            ShotBackend::Skylight => "SkyLight capture",
-            ShotBackend::Consent => "direct-capture consent",
-        };
-        Some(format!("{name}: {}", attempt.detail.as_deref()?))
+        let detail = attempt.detail.as_deref()?;
+        Some(format!("{}: {detail}", attempt.backend))
     });
     let named = named.collect::<Vec<_>>().join("; ");
-    ShotFault::Failed(if off_space {
+    no_image(if off_space {
         format!("window {window} is on another Space; {named}")
     } else {
         format!("window {window} capture failed: {named}")
     })
+}
+
+fn no_image(detail: String) -> Refusal {
+    Refusal::new(RefusalCode::CaptureUnavailable, detail)
 }
 
 /// Capture `seen`. An image without a rectangle WindowServer confirmed after
@@ -223,7 +241,7 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
     if let Some(reason) = capture_consent::capture_blocked_reason_within(left) {
         let unread = reason.starts_with(capture_consent::CONSENT_UNREADABLE_CODE);
         let attempt = ShotAttempt {
-            backend: ShotBackend::Consent,
+            backend: "consent",
             ms: started.elapsed().as_millis() as u64,
             outcome: if unread {
                 AttemptOutcome::Timeout
@@ -234,7 +252,7 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
             detail: Some(reason.clone()),
         };
         return ShotRead {
-            shot: Err(ShotFault::Failed(reason)),
+            shot: Err(no_image(reason)),
             attempts: vec![attempt],
         };
     }
@@ -252,7 +270,7 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
             })
             .and_then(unplaced)
         }
-        ShotBackend::Screencapturekit | ShotBackend::Consent => {
+        ShotBackend::Screencapturekit => {
             let seen = seen.clone();
             let asked = Instant::now();
             let (shot, now) = bounded(
@@ -267,8 +285,9 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
     };
     let (taken, attempts) = route(off_space, tool::disabled(), deadline, Instant::now, ask);
     let confirmed = |now: Option<WindowDescription>| now.or_else(|| windows::describe_window(id));
+    let gone = || Err(windows::gone(id));
     let shot = match taken {
-        Some((pixels, now)) => confirmed(now).map_or(Err(ShotFault::Gone), |now| {
+        Some((pixels, now)) => confirmed(now).map_or_else(gone, |now| {
             let b = now.bounds;
             Ok(WindowShot {
                 pixels,
@@ -277,7 +296,7 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
                 overlay: None,
             })
         }),
-        None if confirmed(None).is_none() => Err(ShotFault::Gone),
+        None if confirmed(None).is_none() => gone(),
         None => Err(failure(id, off_space, &attempts, started.elapsed())),
     };
     ShotRead { shot, attempts }
@@ -301,7 +320,7 @@ fn backing_store(window: u32, expect: Option<(f64, f64)>) -> anyhow::Result<Capt
     if let Some(size) = expect {
         let taken = (image.width() as u32, image.height() as u32);
         backing_scale(size, taken).map_err(|wrong| {
-            anyhow::anyhow!("SLSHWCaptureWindowList returned a cut-off image: {wrong:?}")
+            anyhow::anyhow!("SLSHWCaptureWindowList returned a cut-off image: {wrong}")
         })?;
     }
     pixels::of_window_server(&image).map(CapturedImage::Rgba)
@@ -311,10 +330,10 @@ fn backing_store(window: u32, expect: Option<(f64, f64)>) -> anyhow::Result<Capt
 pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> {
     let seen = windows::describe_window(window_id)
         .ok_or_else(|| anyhow::anyhow!("WindowServer lists no window {window_id}"))?;
-    native_image(&seen).map_err(|fault| anyhow::anyhow!("{fault:?}"))
+    native_image(&seen).map_err(Into::into)
 }
 
-pub(crate) fn native_image(seen: &WindowDescription) -> Result<CapturedImage, ShotFault> {
+pub(crate) fn native_image(seen: &WindowDescription) -> Result<CapturedImage, Refusal> {
     let off_space = windows::on_current_space_for_description(seen) == Some(false);
     let request = ShotRequest {
         cap: 0,

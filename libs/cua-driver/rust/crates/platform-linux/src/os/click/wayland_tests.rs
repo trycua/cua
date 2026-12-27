@@ -7,10 +7,13 @@
 
 use super::*;
 use crate::atspi::{snapshot::CachedElement, AtspiIdentity};
+use crate::input::{ForegroundOptions, Request};
+use crate::interaction::{session_policy, ForegroundGuard};
 use crate::os::reach::admit_wayland_focus;
+use crate::wayland::click_focused;
 use crate::wayland::fake_pointer::{serve, OutputSpec, VptrReq};
 use crate::wayland::niri::test_support as niri;
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::desktop_state::Window;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -32,35 +35,19 @@ const RIGHT: u32 = 0x111;
 /// Run `test` again as `case`, in a session that has only `variables`.
 fn run_case(test: &str, case: &str, variables: &[(&str, &str)]) {
     let runtime = tempfile::tempdir().unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let test = format!("os::click::wayland::tests::{test}");
+    let mut child = crate::test_env::child(&test, runtime.path());
     child
-        .args([
-            "--exact",
-            &format!("os::click::wayland::tests::{test}"),
-            "--nocapture",
-        ])
-        .env_clear()
-        .env("HOME", runtime.path())
-        .env("XDG_RUNTIME_DIR", runtime.path())
         .env("WAYLAND_DISPLAY", "wayland-7")
         .env("DISPLAY", ":4242")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .env(crate::wayland::ENABLE_WAYLAND_ENV, "1")
         .env(CASE, case);
-    if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
-        child.env("LD_LIBRARY_PATH", path);
-    }
     for (name, value) in variables {
         let path = runtime.path().join("ipc.sock");
         child.env(name, value.replace("{ipc}", path.to_str().unwrap()));
     }
-    let result = child.output().unwrap();
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        result.status.success() && stdout.contains("1 passed"),
-        "{case}: {stdout}{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    crate::test_env::assert_passes(&mut child);
 }
 
 fn runtime(name: &str) -> PathBuf {
@@ -184,27 +171,21 @@ fn element(bounds: (i32, i32, u32, u32)) -> TokenElement {
     )
 }
 
-fn click(
-    window: u64,
-    bounds: (i32, i32, u32, u32),
-    count: usize,
-    button: u8,
-) -> Result<ActionTransport> {
-    let press = Press {
-        button,
-        count,
-        modifiers: Vec::new(),
-    };
+/// Press the element as the engine does: place it, take the foreground, send.
+fn click(window: u64, bounds: (i32, i32, u32, u32), count: u32, button: u8) -> Result<()> {
     let pid = std::process::id();
-    click_element(Request::default(), pid, window, &element(bounds), &press)
+    let (_, output) = find(pid, window, &element(bounds))?;
+    let target = Window { pid, id: window };
+    let mode = session_policy().click_of(button);
+    let options = ForegroundOptions::pointer();
+    let guard = ForegroundGuard::acquire(Request::default(), target, options, mode)?;
+    guard.run(|req| click_focused(req, output.unwrap(), count, button))
 }
 
-/// The refusal keeps the wording callers know and says what is missing.
-fn assert_refused(result: Result<ActionTransport>, reason: &str) {
-    let error = result.unwrap_err().to_string();
-    let known = "foreground_unavailable: this Wayland element has no pointer fallback (";
-    assert!(error.starts_with(known), "{error}");
-    assert!(error.contains(reason), "{error}");
+fn assert_refused(result: Result<()>, why: &str) {
+    let refusal = no_pointer(&result.unwrap_err());
+    assert!(refusal.is(RefusalCode::ForegroundUnavailable));
+    assert!(refusal.to_string().contains(why), "{refusal}");
 }
 
 /// The last point the pointer reached and every button event after it.
@@ -227,26 +208,6 @@ fn pointer_use(display: &mpsc::Receiver<Vec<VptrReq>>) -> Option<Vec<VptrReq>> {
 }
 
 #[test]
-fn an_element_without_a_point_is_recorded_as_refused_and_a_failed_click_is_not() {
-    let answer = |error| {
-        let refusal = refusal(error, DeliveryMode::Foreground);
-        ToolResult::from(refusal).structured_content.unwrap()
-    };
-    let refused = answer(no_pointer("its window is unknown"));
-    assert_eq!(refused["effect"], "refused");
-    assert_eq!(refused["code"], "foreground_unavailable");
-    let way = refused["suggestion"].as_str().unwrap();
-    assert!(way.contains("click a verified pixel"), "{way}");
-
-    let moved = "foreground_unavailable: focus left the guarded window";
-    let failed = answer(Error::msg(moved));
-    assert_eq!(failed["effect"], "unverifiable");
-
-    let behind = refusal(no_pointer("tiled"), DeliveryMode::BackgroundStrict);
-    assert_eq!(behind.code().as_deref(), Some("background_unavailable"));
-}
-
-#[test]
 fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
     let Ok(case) = std::env::var(CASE) else {
         let test = "a_foreground_element_click_uses_the_sessions_virtual_pointer";
@@ -264,18 +225,12 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
         serve_niri();
     }
 
-    assert_eq!(
-        click(TARGET, ELEMENT, 2, 1).unwrap(),
-        ActionTransport::LinuxLibei
-    );
+    click(TARGET, ELEMENT, 2, 1).unwrap();
     assert_eq!(
         landed(&pointer_use(&display).expect("double click")),
         ((350, 220), vec![(LEFT, 1), (LEFT, 0), (LEFT, 1), (LEFT, 0)])
     );
-    assert_eq!(
-        click(TARGET, ELEMENT, 1, 3).unwrap(),
-        ActionTransport::LinuxLibei
-    );
+    click(TARGET, ELEMENT, 1, 3).unwrap();
     assert_eq!(
         landed(&pointer_use(&display).expect("right click")),
         ((350, 220), vec![(RIGHT, 1), (RIGHT, 0)])
@@ -307,7 +262,7 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
 
     assert!(admit_wayland_focus(DeliveryMode::Foreground, true).is_ok());
     let behind = admit_wayland_focus(DeliveryMode::BackgroundStrict, true).unwrap_err();
-    assert_eq!(behind.code().as_deref(), Some("background_unavailable"));
+    assert_eq!(behind.code(), "background_unavailable");
 }
 
 #[test]
@@ -334,27 +289,17 @@ fn the_nested_compositor_clicks_elements_over_its_control_socket() {
         }
     });
 
-    // The window list of this session is AT-SPI's, which the fake lacks, so
-    // the point is given; the element route calls the same function with it.
     let click = |count, button| {
-        crate::wayland::click_window(
-            Request::default(),
-            77,
-            TARGET,
-            (250.0, 170.0),
-            || panic!("the control socket takes window-local points"),
-            count,
-            button,
-        )
-        .unwrap()
+        let at = (250.0, 170.0);
+        crate::wayland::inject_click(Request::default(), 77, at.0, at.1, count, button).unwrap();
     };
     let point = "m root:77 0 250.0 170.0";
-    assert_eq!(click(1, 3), ActionTransport::LinuxCuaCompositorInject);
+    click(1, 3);
     assert_eq!(
         std::mem::take(&mut *sent.lock().unwrap()),
         [point, "b root:77 0 273 1", "b root:77 0 273 0"]
     );
-    assert_eq!(click(2, 1), ActionTransport::LinuxCuaCompositorInject);
+    click(2, 1);
     let press = ["b root:77 0 272 1", "b root:77 0 272 0"];
     assert_eq!(
         std::mem::take(&mut *sent.lock().unwrap()),

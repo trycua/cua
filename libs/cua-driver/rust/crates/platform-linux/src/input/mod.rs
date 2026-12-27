@@ -18,6 +18,7 @@ pub mod action;
 pub use action::Request;
 pub mod delivery;
 pub mod focus_guard;
+pub(crate) mod focus_report;
 pub mod foreground;
 pub(crate) mod handback;
 mod hover;
@@ -33,8 +34,8 @@ pub(crate) use xtest_drag::send_gtk3_drag;
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
 
-pub use cua_driver_core::os_backend::FocusGuardReport;
 pub use focus_guard::FocusSnapshot;
+pub use focus_report::FocusGuardReport;
 pub use foreground::{FocusAfter, ForegroundOptions, ForegroundReport};
 pub use hover::{
     clamp_dwell as clamp_hover_dwell, send_real_pointer_hover, send_virtual_pointer_hover,
@@ -2217,7 +2218,6 @@ pub fn send_keys_under_popup_grab(
         virtual_focus_held: true,
         delivery_confirmed: true,
         skipped_characters: Vec::new(),
-        focus_guard: None,
         grab_popup: Some(popup),
     })
 }
@@ -2233,19 +2233,13 @@ pub struct PointerEffect {
     /// Real screen point the pointer acted at.
     pub x: i32,
     pub y: i32,
+    /// The point was under another window of the target's own pid (its
+    /// dialog over its main window) and the press went to that window.
+    pub retargeted_to: Option<SameAppCover>,
     /// Mapped override-redirect toplevels (menus, popovers, combo lists,
     /// tooltips) that appeared between the press and the post-check. A
     /// context menu opening is a window change the contract accepts as
     /// evidence of a landed click.
-    pub popups_appeared: usize,
-    /// Background focus-guard outcome when the tool ran the action under
-    /// [`focus_guard`]: whether the application moved the desktop focus after
-    /// the press (a menu grab, a dialog) and whether it was restored.
-    pub focus_guard: Option<FocusGuardReport>,
-    /// The point was under another window of the target's own pid (its
-    /// dialog over its main window) and the press went to that window.
-    pub retargeted_to: Option<SameAppCover>,
-    /// The popups behind `popups_appeared`, so the tool can name them.
     pub popups: Vec<PopupWindow>,
     /// A toplevel of ANOTHER pid under the action point (a drop target, the
     /// window a drag ended on): what it did during the action.
@@ -2365,7 +2359,7 @@ impl PointerEffect {
     pub const LANDED_THRESHOLD_PCT: f64 = 0.4;
 
     pub fn landed(&self) -> bool {
-        self.popups_appeared > 0
+        !self.popups.is_empty()
             || self
                 .region_diff_pct
                 .is_some_and(|pct| pct >= Self::LANDED_THRESHOLD_PCT)
@@ -2621,8 +2615,6 @@ impl<'a> PointerObservation<'a> {
             },
             x,
             y,
-            popups_appeared: popups.len(),
-            focus_guard: None,
             retargeted_to: None,
             popups,
             foreign_window,

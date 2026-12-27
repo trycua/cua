@@ -1,10 +1,35 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{os_backend::LinuxPermissions, protocol::ToolResult};
-use serde_json::json;
+use cua_driver_core::os_backend::PermissionReport;
+use serde::Serialize;
 
-pub(super) fn report(found: LinuxPermissions) -> ToolResult {
+/// What the session offers the driver.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Found {
+    /// An X11 connection opened.
+    pub(super) x11: bool,
+    /// `WAYLAND_DISPLAY`.
+    pub(super) wayland_display: Option<String>,
+    /// The driver takes its native Wayland backend in this session.
+    pub(super) wayland_enabled: bool,
+    /// `org.a11y.Bus` answers on the session bus.
+    pub(super) atspi: bool,
+    /// `DBUS_SESSION_BUS_ADDRESS`.
+    pub(super) session_bus: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Facts {
+    x11: bool,
+    wayland: bool,
+    wayland_enabled: bool,
+    atspi: bool,
+    dbus_session_bus_address: Option<String>,
+    xsend_event: bool,
+}
+
+pub(super) fn report(found: Found) -> PermissionReport {
     let (x11, xsend) = if found.x11 {
         ("✅ connected", "✅ available")
     } else {
@@ -28,15 +53,15 @@ pub(super) fn report(found: LinuxPermissions) -> ToolResult {
         "X11 display: {x11}\nWayland: {}\nAT-SPI (D-Bus): {atspi}\nXSendEvent injection: {xsend}",
         wayland(found.wayland_display.as_deref(), found.wayland_enabled),
     );
-    let facts = json!({
-        "x11": found.x11,
-        "wayland": found.wayland_display.is_some(),
-        "wayland_enabled": found.wayland_enabled,
-        "atspi": found.atspi,
-        "dbus_session_bus_address": found.session_bus,
-        "xsend_event": found.x11,
-    });
-    ToolResult::text(text).with_structured(facts)
+    let facts = Facts {
+        x11: found.x11,
+        wayland: found.wayland_display.is_some(),
+        wayland_enabled: found.wayland_enabled,
+        atspi: found.atspi,
+        dbus_session_bus_address: found.session_bus,
+        xsend_event: found.x11,
+    };
+    PermissionReport::new(text, facts)
 }
 
 fn wayland(display: Option<&str>, enabled: bool) -> String {

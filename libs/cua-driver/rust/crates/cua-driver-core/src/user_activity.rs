@@ -20,11 +20,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::os_backend::{InputFault, Refusal};
-
-/// The code of the result returned when the user stayed busy for the whole
-/// wait. It is retryable: nothing was sent and nothing changed.
-pub const USER_BUSY_CODE: &str = "user_busy";
+use crate::os_backend::{Refusal, RefusalCode};
 
 /// How long the user must have been without a button, key, modifier or
 /// scroll event before a flash may happen. Three seconds, not one: the repo's
@@ -164,12 +160,14 @@ pub fn wait_until_idle(policy: &Policy, mut probe: impl FnMut() -> Activity) -> 
 /// The retryable refusal for a user who stayed busy. `doing` names the action
 /// ("pressing [2] AXMenuButton \"Create\"").
 pub fn busy_refusal(doing: &str, waited: Duration, policy: &Policy) -> Refusal {
-    InputFault::UserBusy {
-        doing: doing.to_owned(),
-        waited,
-        policy: *policy,
-    }
-    .into()
+    Refusal::new(
+        RefusalCode::UserBusy,
+        format!(
+            "the user kept using the mouse or keyboard for {} ms, so {doing} was put off \
+             ({policy:?})",
+            waited.as_millis()
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -315,11 +313,7 @@ mod tests {
         let result = busy_refusal("pressing it", Duration::from_millis(8012), &P);
         let data = result.fields();
         assert_eq!(data["code"], "user_busy");
-        assert_eq!(data["retryable"], true);
         assert_eq!(data["effect"], "refused");
-        assert_eq!(data["waited_ms"], 8012);
-        assert_eq!(data["idle_threshold_ms"], 3000);
-        assert_ne!(data["code"], "background_unavailable");
-        assert_ne!(data["code"], "input_busy");
+        assert!(result.to_string().contains("Retry when the user is idle"));
     }
 }

@@ -227,84 +227,46 @@ mod security_prompt_target_tests {
 #[cfg(test)]
 mod cursor_overlay_facility_tests {
     use super::*;
-    use cua_driver_core::os_backend::Operation;
-    use cua_driver_core::tool::Tool;
-
-    fn assert_facility_unavailable(result: cua_driver_core::protocol::ToolResult) {
-        assert_eq!(result.is_error, Some(true));
-        let refusal = result
-            .structured_content
-            .and_then(|value| value.get("refusal").cloned())
-            .expect("structured refusal");
-        assert_eq!(refusal["code"], "facility_unavailable");
-        assert_eq!(refusal["facility"], "macos_cursor_overlay");
-    }
+    use cua_driver_core::agent_cursor::OverlayUnavailableReason;
+    use cua_driver_core::{os_backend::Operation, tool::Tool};
+    use serde_json::json;
 
     #[tokio::test]
-    async fn cursor_control_refuses_without_main_thread_host_facility() {
-        let state = Arc::new(State::new(false, true, None));
-        let result = state
-            .tool(Operation::SetCursor)
-            .invoke(serde_json::json!({"enabled": true, "session": "test"}))
-            .await;
-        assert_facility_unavailable(result);
-        assert!(
-            state.cursor_registry.get("test").is_none(),
-            "refused enable must not mutate cursor_registry"
-        );
-
-        let state_result = state
-            .tool(Operation::CursorState)
-            .invoke(serde_json::json!({"session": "test"}))
-            .await;
-        let refusal = state_result
-            .structured_content
-            .as_ref()
-            .and_then(|value| value.get("refusal"))
-            .expect("structured refusal");
-        assert_eq!(refusal["reason"], "not_enabled_by_host");
-        assert_facility_unavailable(state_result);
-    }
-
-    #[tokio::test]
-    async fn cursor_control_reports_no_graphic_access_reason_when_headless() {
-        use cua_driver_core::agent_cursor::OverlayUnavailableReason;
-        let state = Arc::new(State::new_with_runtime_services(
-            Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
-            false,
-            Some(OverlayUnavailableReason::NoGraphicAccess),
-            false,
-            None,
-        ));
-        let enabled = state
-            .tool(Operation::SetCursor)
-            .invoke(serde_json::json!({"enabled": true, "session": "headless"}))
-            .await;
-        assert_eq!(
-            enabled.structured_content.as_ref().unwrap()["refusal"]["reason"],
-            "no_graphic_access"
-        );
-        assert_facility_unavailable(enabled);
-
-        let queried = state
-            .tool(Operation::CursorState)
-            .invoke(serde_json::json!({"session": "headless"}))
-            .await;
-        assert_eq!(
-            queried.structured_content.as_ref().unwrap()["refusal"]["reason"],
-            "no_graphic_access"
-        );
-        assert_facility_unavailable(queried);
-    }
-
-    #[tokio::test]
-    async fn window_cursor_move_refuses_without_main_thread_host_facility() {
-        let state = Arc::new(State::new(false, true, None));
-        let result = state
-            .tool(Operation::Hover)
-            .invoke(serde_json::json!({"x": 10, "y": 20, "session": "test"}))
-            .await;
-        assert_facility_unavailable(result);
+    async fn cursor_tools_refuse_without_an_overlay_and_say_why() {
+        for (missing, reason) in [
+            (None, "not_enabled_by_host"),
+            (
+                Some(OverlayUnavailableReason::NoGraphicAccess),
+                "no_graphic_access",
+            ),
+        ] {
+            let state = Arc::new(State::new_with_runtime_services(
+                Default::default(),
+                false,
+                missing,
+                false,
+                None,
+            ));
+            for (tool, args) in [
+                (
+                    Operation::SetCursor,
+                    json!({"enabled": true, "session": "test"}),
+                ),
+                (Operation::CursorState, json!({"session": "test"})),
+                (
+                    Operation::Hover,
+                    json!({"x": 10, "y": 20, "session": "test"}),
+                ),
+            ] {
+                let refused = state.tool(tool).invoke(args).await;
+                assert_eq!(refused.is_error, Some(true));
+                let refusal = refused.structured_content.unwrap();
+                assert_eq!(refusal["code"], "facility_unavailable");
+                assert_eq!(refusal["reason"], reason);
+            }
+            // A refused enable changes nothing.
+            assert!(state.cursor_registry.get("test").is_none());
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! X11 foreground steps (`delivery_mode:"foreground"`) that
-//! [`crate::interaction::with_x11_foreground`] runs.
+//! [`crate::interaction::ForegroundGuard`] runs.
 //!
 //! A foreground action behaves like a user at the keyboard: activate + raise the
 //! target toplevel, wait until the window manager confirms that it is the

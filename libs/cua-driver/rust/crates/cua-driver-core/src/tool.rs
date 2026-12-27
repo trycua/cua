@@ -5603,24 +5603,11 @@ resources:
                     .invoke_with_context(tool, args, standard_context())
                     .await;
                 assert_eq!(result.is_error, Some(true));
-                assert!(matches!(
-                    &result.content[0],
-                    Content::Text { text, .. }
-                        if text.starts_with(reason) && text.contains("target {kind:\"window\"")
-                ));
-                let structured = result.structured_content.expect("structured refusal");
-                assert_eq!(
-                    structured,
-                    serde_json::json!({
-                        "code": "background_unavailable",
-                        "effect": "refused",
-                        "suggestion": "Retry this action with delivery_mode:\"foreground\".",
-                        "escalation": {
-                            "recommended": "foreground",
-                            "reason": reason,
-                        },
-                    })
-                );
+                let refused = result.structured_content.expect("structured refusal");
+                assert_eq!(refused["code"], "background_unavailable");
+                assert_eq!(refused["effect"], "refused");
+                assert_eq!(refused["escalation"]["recommended"], "foreground");
+                assert_eq!(refused["escalation"]["reason"], reason);
                 assert_eq!(
                     hits.load(Ordering::SeqCst),
                     0,
@@ -7935,7 +7922,7 @@ mod capability_tests {
         });
         let window_target_not_found = serde_json::json!({
             "candidates": [],
-            "code": "window_target_not_found",
+            "code": "window_not_found",
             "effect": "refused",
             "pid": 999_999
         });

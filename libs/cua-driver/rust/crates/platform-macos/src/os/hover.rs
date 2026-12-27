@@ -4,8 +4,15 @@
 //! `hover`: a pointer move without a button press.
 
 use super::{
-    cover, cursor::resolve_cursor_key, native::Native, px_frame, screen::desktop_screenshot_point,
-    text::is_chromium_identity, window_target::native_window_id,
+    cover,
+    cursor::resolve_cursor_key,
+    foreground::{Front, Guard},
+    native::Native,
+    px_frame,
+    refuse::bad_argument,
+    screen::desktop_screenshot_point,
+    text::{is_chromium_identity, BROWSER_PAGE},
+    window_target::native_window_id,
 };
 use crate::{apps, input, windows};
 use async_trait::async_trait;
@@ -13,8 +20,8 @@ use cua_driver_core::{
     action_record::ActionTransport,
     desktop_state::{spawn_blocking, Window},
     os_backend::{
-        BadArgument, Cover, DeliveryOutcome, Event, Hover, Input, InputFault, Note, Perform,
-        Refusal,
+        notes, Aimed, DeliveryOutcome, Hover, Hovers, Input, Perform, PixelPoint, Refusal,
+        RefusalCode,
     },
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
@@ -39,21 +46,19 @@ impl Perform<Hover> for Native {
     type Aim = HoverAim;
 
     async fn on_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
-        let (x, y) = input
-            .point
-            .ok_or(BadArgument::ElementOrPointRequired { tool: "hover" })?;
+        let (x, y) = input.point.ok_or_else(no_point)?;
         let (x, y) = desktop_screenshot_point(x, y);
         cover::check("hover", &input.call, vec![(x, y)]).await?;
-        let moved = spawn_blocking(move || input::mouse::move_cursor_desktop(x, y)).await;
-        moved.map_err(Refusal::task)?.map_err(failed)?;
+        let moved = spawn_blocking(move || {
+            input::mouse::move_cursor_desktop(x, y).map_err(failed)?;
+            Ok::<_, Refusal>(no_tooltip(x, y))
+        });
         let sent = DeliveryOutcome::untargeted(ActionTransport::MacosCgEventHid);
-        Ok(sent.at(x, y).noted(no_tooltip(x, y).await))
+        Ok(sent.at(x, y).noted(moved.await.map_err(Refusal::task)??))
     }
 
     async fn aim(&self, input: &Input<Self, Hover>) -> Result<HoverAim, Refusal> {
-        let (x, y) = input
-            .point
-            .ok_or(BadArgument::ElementOrPointRequired { tool: "hover" })?;
+        let (x, y) = input.point.ok_or_else(no_point)?;
         let Some(id) = native_window_id(input.window_id)? else {
             if !self.state.cursor_overlay_available {
                 return Err(self.state.cursor_overlay_unavailable());
@@ -73,7 +78,7 @@ impl Perform<Hover> for Native {
         })
     }
 
-    async fn show(&self, input: &Input<Self, Hover>, aim: &HoverAim) {
+    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Hover>) {
         let key = resolve_cursor_key(&input.call);
         match aim {
             HoverAim::Drawn { to } => self.draw_cursor(&key, None, *to),
@@ -83,15 +88,21 @@ impl Perform<Hover> for Native {
         }
     }
 
-    /// It sends no pointer input: AppKit derives hover (tracking areas,
-    /// tooltips) from the real pointer, and pointer-move events posted to a
-    /// background app do not reach its tracking areas (VM check, 11 Oct 2026:
-    /// BenchLab saw no hover through the SkyLight, public or both routes).
-    /// What does work there is an AX action, and an Electron page's own input.
-    async fn behind(
+    /// The window is not brought forward for the pointer, which lands on
+    /// whatever is there.
+    fn front(&self, act: &Aimed<Self, Hover>) -> Option<Front> {
+        matches!(act.aim, HoverAim::Window { .. }).then_some(Front::Pointer)
+    }
+}
+
+#[async_trait]
+impl Hovers for Native {
+    /// It sends no pointer input: AppKit derives hover from the real pointer, and moves posted to a
+    /// background app do not reach its tracking areas. An AX action and an Electron page's own
+    /// input do work.
+    async fn bg_hover(
         &self,
-        input: Input<Self, Hover>,
-        aim: HoverAim,
+        Aimed { input, aim }: Aimed<Self, Hover>,
     ) -> Result<DeliveryOutcome, Refusal> {
         let HoverAim::Window {
             id, screen, local, ..
@@ -101,7 +112,7 @@ impl Perform<Hover> for Native {
         };
         let pid = input.pid as i32;
         if apps::frontmost_pid() == Some(pid) {
-            return Ok(drawn().note(Note::CursorOnly));
+            return Ok(drawn().note(notes::CURSOR_ONLY));
         }
         let (x, y) = screen;
         let chromium = spawn_blocking(move || {
@@ -112,27 +123,24 @@ impl Perform<Hover> for Native {
         // The browser tools hover without the user's pointer. Bench v2 PR-03
         // agents read the general note as the way forward and moved it.
         let nothing_seen = |sent: DeliveryOutcome| {
-            sent.note(if chromium {
-                Note::UseBrowserTools {
-                    pid: input.pid,
-                    window: Some(id.into()),
-                }
+            if chromium {
+                sent.note(BROWSER_PAGE)
             } else {
-                Note::CursorOnly
-            })
+                sent.note(notes::CURSOR_ONLY)
+            }
         };
         if let Some(reveal) = revealed.await.ok().flatten() {
             let shown = reveal.elements_after.saturating_sub(reveal.elements_before);
             let sent = drawn().by("AXShowAlternateUI");
             if reveal.revealed_new_controls() {
-                let what = format!(
-                    "{shown} hover-only element(s) of {} \"{}\"; hovering elsewhere hides them",
+                return Ok(sent.note(format!(
+                    "This appeared: {shown} hover-only element(s) of {} \"{}\"; hovering \
+                     elsewhere hides them.",
                     reveal.role, reveal.label
-                );
-                return Ok(sent.note(Note::Appeared(what)));
+                )));
             }
             if !chromium {
-                return Ok(sent.note(Note::NothingChanged));
+                return Ok(sent.note(notes::NOTHING_CHANGED));
             }
             return Ok(nothing_seen(drawn()));
         }
@@ -149,10 +157,10 @@ impl Perform<Hover> for Native {
 
     /// The real pointer: the only way to a hover-only control or a tooltip of
     /// a window the user is not about to use.
-    async fn in_front(
+    fn fg_hover(
         &self,
-        input: Input<Self, Hover>,
-        aim: HoverAim,
+        _front: &Guard,
+        Aimed { input, aim }: &Aimed<Self, Hover>,
     ) -> Result<DeliveryOutcome, Refusal> {
         let HoverAim::Window {
             id,
@@ -163,25 +171,15 @@ impl Perform<Hover> for Native {
         else {
             return Ok(drawn());
         };
-        let (pid, (x, y)) = (input.pid as i32, screen);
-        // The window is not brought forward for the pointer, which lands on
-        // whatever is there.
-        let moved = spawn_blocking(move || {
-            let cover = windows::window_covering(id, x, y);
-            let target = (pid, id, &bounds);
-            match uncovered(target, screen, local, cover, app_of) {
-                Ok(()) => input::mouse::move_cursor_desktop(x, y).map_err(failed),
-                Err(refusal) => Err(refusal),
-            }
-        });
-        moved.await.map_err(Refusal::task)??;
-        self.draw_cursor(&resolve_cursor_key(&input.call), Some(id), screen);
+        let (pid, (x, y)) = (input.pid as i32, *screen);
+        let cover = windows::window_covering(*id, x, y);
+        uncovered((pid, *id, bounds), *screen, *local, cover, app_of)?;
+        input::mouse::move_cursor_desktop(x, y).map_err(failed)?;
+        self.draw_cursor(&resolve_cursor_key(&input.call), Some(*id), *screen);
         let mode = input.call.delivery;
         let sent = DeliveryOutcome::sent(ActionTransport::MacosCgEventHid, mode).at(x, y);
-        if apps::frontmost_pid() == Some(pid) {
-            return Ok(sent);
-        }
-        Ok(sent.noted(no_tooltip(x, y).await))
+        let active = apps::frontmost_pid() == Some(pid);
+        Ok(sent.noted(if active { None } else { no_tooltip(x, y) }))
     }
 }
 
@@ -200,8 +198,12 @@ impl Native {
     }
 }
 
+fn no_point() -> Refusal {
+    bad_argument("a hover needs x and y")
+}
+
 fn failed(error: anyhow::Error) -> Refusal {
-    Refusal::failed(format!("The pointer did not move: {error}"))
+    Refusal::failed(format!("the pointer did not move: {error}"))
 }
 
 fn app_of(window: Window) -> Option<String> {
@@ -218,75 +220,43 @@ fn uncovered(
     cover: windows::Cover,
     app_of: impl FnOnce(Window) -> Option<String>,
 ) -> Result<(), Refusal> {
-    let pid = pid as u32;
-    let whole = |(x, y): (f64, f64)| (x.round() as i32, y.round() as i32);
-    let fault = match cover {
+    let refusal = match cover {
         windows::Cover::Uncovered => return Ok(()),
         // Closed, minimized, hidden or on another Space.
-        windows::Cover::TargetMissing => InputFault::WindowOwner {
-            pid,
-            window: id.into(),
-            owner: None,
-        },
-        windows::Cover::PointOutsideTarget => InputFault::PointOutside {
-            window: id.into(),
-            screen: whole(screen),
-            at: whole(local),
-            bounds: [bounds.x, bounds.y, bounds.width, bounds.height]
-                .map(|edge| edge.round() as i32),
-        },
-        windows::Cover::Covered(by) => InputFault::Occluded {
-            event: Event::Move,
-            window: id.into(),
-            pid: Some(pid),
-            screen,
-            same_app: by.pid == pid,
-            by: Cover {
-                window: by.id,
-                pid: Some(by.pid),
-                app: app_of(by).filter(|name| !name.is_empty()),
-                title: None,
-                layer: None,
-                bounds: None,
-                host: None,
-            },
-        },
+        windows::Cover::TargetMissing => windows::gone(id),
+        windows::Cover::PointOutsideTarget => px_frame::outside(id, local, bounds),
+        windows::Cover::Covered(by) => {
+            let whole = |(x, y): (f64, f64)| (x.round() as i32, y.round() as i32);
+            let app = app_of(by).filter(|name| !name.is_empty() && by.pid != pid as u32);
+            let owner = app.unwrap_or_else(|| "the same app".into());
+            let detail = format!("window {} of {owner} lies over the point", by.id);
+            Refusal::new(RefusalCode::TargetOccluded, detail).at(PixelPoint {
+                window: whole(local),
+                screen: Some(whole(screen)),
+            })
+        }
     };
-    Err(fault.into())
-}
-
-/// The app that owns the frontmost ordinary window under a desktop point,
-/// when that app is not the active one. The driver's own windows (cursor
-/// overlay) are skipped.
-fn inactive_app_under_point(x: f64, y: f64) -> Option<String> {
-    let own = std::process::id() as i32;
-    let under = crate::windows::on_screen_descriptions()
-        .into_iter()
-        .find(|w| {
-            w.layer == 0
-                && w.is_on_screen
-                && w.pid != own
-                && x >= w.bounds.x
-                && x < w.bounds.x + w.bounds.width
-                && y >= w.bounds.y
-                && y < w.bounds.y + w.bounds.height
-        })?;
-    (crate::apps::frontmost_pid() != Some(under.pid)).then_some(under.app_name)
+    Err(refusal.target(pid as u32, u64::from(id)))
 }
 
 /// Hover tracking reaches an inactive app, but AppKit shows native tooltips
 /// only in the active one (VM check: 3/3 with the app active, 0/3 without).
-async fn no_tooltip(x: f64, y: f64) -> Option<Note> {
-    let under = spawn_blocking(move || inactive_app_under_point(x, y));
-    let app = under.await.ok().flatten()?;
-    Some(Note::NoTooltip { app })
+fn no_tooltip(x: f64, y: f64) -> Option<String> {
+    let windows = windows::on_screen_descriptions();
+    let under = cover::find_window_under_point(&windows, std::process::id() as i32, x, y)?;
+    (apps::frontmost_pid() != Some(under.pid)).then(|| {
+        format!(
+            "{} is not the active app, so it shows hover effects but no native tooltip.",
+            under.app_name
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{os::native::State, windows::Cover};
-    use cua_driver_core::{desktop_state::DesktopMode, os_backend::Operation};
+    use cua_driver_core::desktop_state::DesktopMode;
     use std::sync::Arc;
 
     #[test]
@@ -306,29 +276,19 @@ mod tests {
         assert!(check(Cover::Uncovered, None).is_ok());
         let over = |pid, id| Cover::Covered(Window { pid, id });
         for (cover, app, code, said) in [
-            (
-                Cover::TargetMissing,
-                None,
-                "window_not_found",
-                "list_windows",
-            ),
+            (Cover::TargetMissing, None, "window_not_found", "closed"),
             (
                 Cover::PointOutsideTarget,
                 None,
-                "point_outside_window",
+                "invalid_arguments",
                 "outside window 7",
             ),
             (over(99, 55), Some("Finder"), "target_occluded", "Finder"),
-            (
-                over(99, 55),
-                Some("Finder"),
-                "target_occluded",
-                "another app's",
-            ),
-            (over(42, 9), Some(""), "target_occluded", "of this app"),
+            (over(99, 55), Some("Finder"), "target_occluded", "window 55"),
+            (over(42, 9), Some(""), "target_occluded", "the same app"),
         ] {
             let refusal = check(cover, app).expect_err("the point does not show the window");
-            assert_eq!(refusal.code().as_deref(), Some(code), "{cover:?}");
+            assert_eq!(refusal.code(), code, "{cover:?}");
             assert!(refusal.to_string().contains(said), "{refusal}");
         }
     }
@@ -350,33 +310,5 @@ mod tests {
                 assert!(!drawn(true, &key));
             })
             .await;
-    }
-
-    #[tokio::test]
-    async fn window_hover_does_not_refuse_when_overlay_is_unavailable() {
-        use cua_driver_core::tool::Tool;
-        let state = Arc::new(State::new(false, true, None));
-        for delivery_mode in [None, Some("foreground")] {
-            let mut args = serde_json::json!({
-                "pid": 1,
-                "window_id": 2,
-                "x": 10,
-                "y": 20,
-                "session": "test",
-            });
-            if let Some(mode) = delivery_mode {
-                args["delivery_mode"] = serde_json::json!(mode);
-            }
-            let result = state.tool(Operation::Hover).invoke(args).await;
-            let code = result
-                .structured_content
-                .as_ref()
-                .and_then(|v| v["code"].as_str());
-            assert_eq!(
-                code,
-                Some("screenshot_context_missing"),
-                "delivery_mode={delivery_mode:?}: {result:?}"
-            );
-        }
     }
 }

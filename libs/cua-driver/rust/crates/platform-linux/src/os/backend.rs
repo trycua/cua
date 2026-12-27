@@ -2,10 +2,19 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::{
-    apps, cursor, frame, front, launch, menu, observe, parallel_drag, permissions, process, screen,
-    value, windows,
+    apps, cursor, frame, launch, observe, parallel_drag, permissions, process,
+    refuse::{input_refusal, worked},
+    screen, windows,
 };
-use crate::registry::ToolState;
+use crate::{
+    input::{foreground, Request},
+    interaction::{ForegroundGuard, Front},
+    registry::ToolState,
+    wayland::{
+        agent_seat::{self, Action, DeliveryRoute::Foreground},
+        is_wayland, seat_input,
+    },
+};
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
 use cua_driver_core::{
@@ -14,15 +23,15 @@ use cua_driver_core::{
     capture_runtime::CaptureService,
     desktop_state::spawn_blocking,
     os_backend::{
-        ActivateWindow, Activation, AppList, CursorAnswer, CursorCommand, DeliveryOutcome, Display,
-        Extra, ExtraAnswer, FrameFault, FrameReadback, Input, KillFault, Launch, Launched, Menu,
-        Operation, OsBackend, OsCapabilities, PermissionReport, PermissionRequest, PidWindow,
-        Pointer, RawDesktop, RawTree, Rect, Refusal, ShotRead, ShotRequest, Terminated, TreeWalk,
-        WindowFacts, WindowFault, WindowInventory, WindowScope, WindowTarget, FOCUS_CLICK_SETTLE,
+        ActivateWindow, Activation, AppList, CursorAnswer, CursorCommand, Display, Extra,
+        ExtraAnswer, FrameReadback, Launch, Launched, Operation, OsBackend, OsCapabilities,
+        PermissionReport, PermissionRequest, PidWindow, Pointer, RawDesktop, RawTree, Rect,
+        Refusal, RefusalCode, ShotRead, ShotRequest, Terminated, TreeWalk, WindowFacts,
+        WindowInventory, WindowScope, WindowTarget, FOCUS_CLICK_SETTLE,
     },
     screen_lock::LockScope,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub(crate) struct Native {
@@ -51,13 +60,10 @@ impl OsBackend for Native {
     }
     async fn extra(&self, command: Extra) -> Result<ExtraAnswer, Refusal> {
         let Extra::ParallelDrag(drags) = command else {
-            return Err(Refusal::failed("Linux has no such tool."));
+            return Err(Refusal::failed("Linux has no such tool"));
         };
         let sent = parallel_drag::drag_all(self.state.clone(), drags).await?;
         Ok(ExtraAnswer::ParallelDrag(sent))
-    }
-    async fn write_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
-        value::write(self, input).await
     }
     async fn settle_focus_click(&self, window_id: Option<u64>, _foreground: bool) {
         let Some(window) = window_id else {
@@ -71,23 +77,23 @@ impl OsBackend for Native {
     fn window_of(&self, pid: u32) -> PidWindow {
         observe::window_of(pid)
     }
-    fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, WindowFault> {
+    fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, Refusal> {
         observe::verify(target)
     }
     fn walk_tree(&self, window: &observe::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot> {
         observe::walk(window, walk)
     }
     fn capture_window(&self, window: &observe::Window, request: ShotRequest) -> ShotRead {
-        observe::capture(window, request).into()
+        observe::capture(window, request)
     }
-    fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, WindowFault> {
+    fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         Ok(observe::facts(window))
     }
     const FRAME_ROUTE: ActionTransport = ActionTransport::LinuxX11ConfigureWindow;
-    fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+    fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
         frame::set(window, to)
     }
-    fn is_chromium(&self, window: &observe::Window) -> bool {
+    fn has_web_renderer(&self, window: &observe::Window) -> bool {
         observe::is_chromium(window)
     }
     fn window_image_cap(&self, _session: Option<&str>) -> u32 {
@@ -111,9 +117,45 @@ impl OsBackend for Native {
     fn windows(&self, scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
         windows::list(scope)
     }
-    type ForegroundGuard = Activation;
-    async fn acquire_foreground(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
-        front::acquire(target).await
+    async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
+        let (pid, named) = (target.pid, target.window_id);
+        if is_wayland() && agent_seat::serves_session() {
+            let window =
+                named.ok_or_else(|| seat_input::refusal(Foreground, "it needs a window_id"))?;
+            let activate = Action::Activate;
+            let mut sent =
+                seat_input::send(&target.call, pid, window, Foreground, activate).await?;
+            return Ok(Activation {
+                pid,
+                window: Some(window),
+                path: "hyprland_seat",
+                accepted: true,
+                landed: true,
+                // Only an app the user admitted has more to say.
+                note: sent.notes.pop().map(|note| note.into_owned()),
+                ..Activation::default()
+            });
+        }
+        worked(spawn_blocking(move || Ok(bring_to_front(pid, named))).await)?
+    }
+    type Front = Front;
+    type ForegroundGuard = ForegroundGuard;
+    fn acquire_foreground(&self, front: Front) -> Result<ForegroundGuard, Refusal> {
+        let request = Request::new(&front.action);
+        ForegroundGuard::acquire(request, front.target, front.options, front.mode)
+            .map_err(input_refusal)
+    }
+    /// The call's own action bounds the whole turn, and a caller that is gone
+    /// ends it.
+    async fn in_turn<R, J>(&self, front: Front, job: J) -> Result<R, Refusal>
+    where
+        R: Send + 'static,
+        J: FnOnce(Front) -> R + Send + 'static,
+    {
+        let action = front.action.clone();
+        let _abandon = action.abandon_on_drop();
+        let turn = action.run_bounded("a foreground action", Duration::MAX, |_| Ok(job(front)));
+        worked(turn.await)
     }
     fn applications(&self) -> AppList {
         apps::applications()
@@ -121,11 +163,8 @@ impl OsBackend for Native {
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
         launch::launch(launch).await
     }
-    fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
+    fn terminate(&self, pid: u32) -> Result<Terminated, Refusal> {
         process::terminate(pid)
-    }
-    async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal> {
-        menu::invoke(menu).await
     }
     fn capabilities(&self) -> OsCapabilities {
         OsCapabilities {
@@ -137,4 +176,37 @@ impl OsBackend for Native {
             ..OsCapabilities::LINUX
         }
     }
+}
+
+/// Activate the window, or the app's first one, and see it in front.
+fn bring_to_front(pid: u32, named: Option<u64>) -> Result<Activation, Refusal> {
+    let wayland = is_wayland();
+    let first = || match wayland {
+        true => crate::wayland::list_windows_dispatch(Some(pid)),
+        false => crate::x11::list_windows(Some(pid)),
+    };
+    let window = named.or_else(|| first().first().map(|window| window.xid));
+    let window = window.ok_or_else(|| {
+        let none = Refusal::new(RefusalCode::WindowNotFound, "the app has no window");
+        none.target(pid, None)
+    })?;
+    let mut done = Activation {
+        pid,
+        window: Some(window),
+        path: "wayland",
+        accepted: true,
+        landed: true,
+        now: Some(window),
+        ..Activation::default()
+    };
+    if wayland {
+        crate::wayland::activate_window(window, Some(pid)).map_err(input_refusal)?;
+        return Ok(done);
+    }
+    let was_focused = foreground::is_active_and_focused(window);
+    done.path = "x11_net_active_window";
+    done.previous = crate::input::x11_activate_window_persistent(window).map_err(input_refusal)?;
+    foreground::confirm_persistent_activation(window, done.previous, was_focused)
+        .map_err(input_refusal)?;
+    Ok(done)
 }

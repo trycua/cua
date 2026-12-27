@@ -5,14 +5,14 @@
 
 use crate::windows::{on_screen_descriptions, OnScreenWindows, WindowDescription};
 use cua_driver_core::{
+    action_record::EscalationKind,
     desktop_pointer::{self, WindowUnderPoint},
-    os_backend::{Cover, Event, InputFault, Refusal},
+    os_backend::{Refusal, RefusalCode},
 };
 
-/// Topmost ordinary (layer 0, on-screen) window containing the desktop point
-/// `(x, y)` in screen points, skipping the driver's own windows (the cursor
-/// overlay). `windows` is front to back.
-fn find_window_under_point(
+/// The topmost ordinary window at a screen point, the driver's own left out. `windows` is front to
+/// back.
+pub(super) fn find_window_under_point(
     windows: &[WindowDescription],
     own_pid: i32,
     x: f64,
@@ -44,9 +44,7 @@ fn window_under_point(
     })
 }
 
-/// [`desktop_pointer::check`] with the captured all-layer on-screen window
-/// list, so the caller can reuse it immediately for prompt protection with no
-/// intervening sleep, warp, or event dispatch.
+/// [`desktop_pointer::check`] with the captured on-screen window list, which the caller can reuse.
 pub(crate) async fn check(
     tool: &'static str,
     call: &cua_driver_core::call::Call,
@@ -63,14 +61,8 @@ pub(crate) async fn check(
     .await
 }
 
-/// Refuse a background pointer press at screen point `(x, y)` of `window_id`
-/// when a popup or menu of the same app covers that point (issue #4242). The
-/// press is routed to `window_id` by number, so it would land on the window
-/// under the popup the caller sees. Foreground delivery is not checked: it
-/// goes through the HID tap and hits the surface on top.
-///
-/// Reuses or populates a request-scoped on-screen snapshot so subsequent
-/// pre-action checks avoid repeating `CGWindowListCopyWindowInfo`.
+/// Refuse a background press at a point that a popup of the same app covers (#4242): it is routed
+/// by window number and would land under the popup.
 pub(crate) async fn refuse_point_under_own_popup(
     pid: i32,
     window_id: u32,
@@ -106,102 +98,57 @@ pub(crate) async fn refuse_point_under_own_popup(
     // The popup's own id may resolve to no AXWindow; name the window whose
     // tree holds its items (#7672).
     let host = crate::ax::popup_host::popup_host_window_bounded(pid, cover.window_id).await;
-    Err(own_popup_refusal(window_id, (x, y), &cover, host))
+    Err(own_popup_refusal(window_id, &cover, host))
 }
 
-fn own_popup_refusal(
-    window_id: u32,
-    screen: (f64, f64),
-    cover: &WindowDescription,
-    host: Option<u32>,
-) -> Refusal {
-    let bounds = &cover.bounds;
-    InputFault::Occluded {
-        event: Event::Click,
-        window: window_id.into(),
-        pid: Some(cover.pid as u32),
-        screen,
-        same_app: true,
-        by: Cover {
-            window: cover.window_id.into(),
-            pid: Some(cover.pid as u32),
-            app: None,
-            title: None,
-            layer: Some(cover.layer),
-            bounds: Some([bounds.x, bounds.y, bounds.width, bounds.height]),
-            host: host.map(u64::from),
-        },
-    }
-    .into()
+fn own_popup_refusal(window_id: u32, cover: &WindowDescription, host: Option<u32>) -> Refusal {
+    let popup = cover.window_id;
+    let named = match host {
+        Some(host) => format!(", whose items window {host} lists"),
+        None => String::new(),
+    };
+    Refusal::new(
+        RefusalCode::TargetOccluded,
+        format!("popup window {popup} of the same app lies over the point{named}"),
+    )
+    .reason("same_app_popup")
+    .escalate(EscalationKind::RetryWithForegroundDelivery)
+    .target(cover.pid as u32, u64::from(window_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::windows::fixture;
 
     #[test]
     fn find_window_under_point_picks_frontmost_layer0_excluding_own_pid() {
-        let win = |id, pid, layer, is_on_screen, x| WindowDescription {
-            window_id: id,
-            pid,
-            app_name: format!("App{id}"),
-            title: String::new(),
-            bounds: crate::windows::WindowBounds {
-                x,
-                y: 0.0,
-                width: 200.0,
-                height: 200.0,
-            },
-            layer,
-            is_on_screen,
-            alpha: 1.0,
+        let left = [0.0, 0.0, 200.0, 200.0];
+        let hidden = WindowDescription {
+            is_on_screen: false,
+            ..fixture(3, 20, 0, left)
         };
         let windows = [
-            win(1, 10, 0, true, 0.0),   // own daemon window
-            win(2, 20, 101, true, 0.0), // non-layer-0 menu
-            win(3, 20, 0, false, 0.0),  // off-screen
-            win(4, 30, 0, true, 0.0),   // frontmost visible layer-0
-            win(5, 40, 0, true, 0.0),   // behind window 4
-            win(6, 50, 0, true, 300.0), // separate window on right
+            fixture(1, 10, 0, left),
+            fixture(2, 20, 101, left),
+            hidden,
+            fixture(4, 30, 0, left),
+            fixture(5, 40, 0, left),
+            fixture(6, 50, 0, [300.0, 0.0, 200.0, 200.0]),
         ];
-        assert_eq!(
-            find_window_under_point(&windows, 10, 50.0, 50.0).map(|w| w.window_id),
-            Some(4)
-        );
-        assert_eq!(
-            find_window_under_point(&windows, 10, 350.0, 50.0).map(|w| w.window_id),
-            Some(6)
-        );
-        assert!(find_window_under_point(&windows, 10, 250.0, 50.0).is_none());
+        let at = |x| find_window_under_point(&windows, 10, x, 50.0).map(|window| window.window_id);
+        assert_eq!((at(50.0), at(350.0), at(250.0)), (Some(4), Some(6), None));
     }
 
     /// #7672: the hint names the window whose tree holds the popup's items,
     /// not the popup's own id, which resolves to an empty tree.
     #[test]
-    fn the_hint_names_the_window_whose_tree_holds_the_popup() {
-        let menu = WindowDescription {
-            window_id: 501,
-            pid: 11,
-            app_name: "App".into(),
-            title: String::new(),
-            bounds: crate::windows::WindowBounds {
-                x: 300.,
-                y: 200.,
-                width: 240.,
-                height: 400.,
-            },
-            layer: 101,
-            is_on_screen: true,
-            alpha: 1.0,
-        };
-        for (host, read) in [(Some(77), 77), (None, 501)] {
-            let refusal = own_popup_refusal(77, (400., 300.), &menu, host);
-            assert_eq!(refusal.code().as_deref(), Some("target_occluded"));
-            let text = refusal.to_string();
-            assert!(
-                text.contains(&format!("get_window_state with window_id {read},")),
-                "{text}"
-            );
-        }
+    fn a_covering_popup_names_the_window_whose_tree_holds_it() {
+        let menu = fixture(501, 11, 101, [300.0, 200.0, 240.0, 400.0]);
+        let hosted = own_popup_refusal(77, &menu, Some(77));
+        assert!(hosted.is(RefusalCode::TargetOccluded));
+        assert!(hosted.to_string().contains("window 77 lists"), "{hosted}");
+        let alone = own_popup_refusal(77, &menu, None).to_string();
+        assert!(alone.contains("501") && !alone.contains("lists"), "{alone}");
     }
 }

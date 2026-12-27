@@ -1109,42 +1109,6 @@ fn ax_mapped_window_rows(
         })
 }
 
-/// Gather fresh background-input facts for one `(pid, window_id)` target.
-///
-/// `element_ptr` is an optional retained `AXUIElementRef` (as `usize`) for an
-/// explicitly addressed element; the caller must keep it retained for the
-/// duration of this call. Blocking: performs WindowServer lookups of the
-/// target and its AX-mapped sibling windows and bounded AX reads. Call from a blocking context immediately
-/// before deciding.
-pub fn gather_background_facts(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-) -> BackgroundTargetFacts {
-    gather_background_facts_for(pid, window_id, element_ptr, true, true)
-}
-
-/// Like [`gather_background_facts`], skipping sibling-keyboard and
-/// locked-screen sibling enumerations when the caller's decision does not
-/// inspect them (for example pointer and semantic AX actions).
-pub(crate) fn gather_background_facts_for(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    count_competing_keyboard: bool,
-    count_locked_siblings: bool,
-) -> BackgroundTargetFacts {
-    gather_background_facts_with_window(
-        pid,
-        window_id,
-        element_ptr,
-        count_competing_keyboard,
-        count_locked_siblings,
-        None,
-    )
-    .0
-}
-
 /// AX-side portion of [`BackgroundTargetFacts`], gathered without querying
 /// `describe_window` so `aim_at_pixel` can overlap it with WindowServer's
 /// `px_frame` resolution when window ownership is already cached.
@@ -1954,36 +1918,6 @@ pub(crate) fn gather_background_facts_within(
         ax_ms: outcome.ax_ms,
         lock_ms: outcome.lock_ms,
     }
-}
-
-/// Like [`gather_background_facts_for`], reusing `initial_window` when its
-/// `window_id` matches `window_id` (skipping a redundant `describe_window` IPC)
-/// and returning the observed `WindowDescription` so callers can reuse its
-/// bounds downstream in the same request.
-pub(crate) fn gather_background_facts_with_window(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    count_competing_keyboard: bool,
-    count_locked_siblings: bool,
-    initial_window: Option<crate::windows::WindowDescription>,
-) -> (
-    BackgroundTargetFacts,
-    Option<crate::windows::WindowDescription>,
-    Option<AxWindowId>,
-) {
-    let gathered = gather_background_facts_within(
-        pid,
-        window_id,
-        element_ptr,
-        count_competing_keyboard,
-        count_locked_siblings,
-        initial_window,
-        None,
-        None,
-        None,
-    );
-    (gathered.facts, gathered.window, gathered.focused_window)
 }
 
 /// The pid's on-screen windows other than the target, on every layer and of

@@ -75,7 +75,7 @@ pub(crate) fn applications() -> AppList {
                 .filter(|w| class.is_none_or(|a| a.owns_window_class(&w.app_name)))
                 .map(|&w| w.into())
                 .collect();
-            (app, windows)
+            (app, Some(windows))
         })
         .collect()
 }

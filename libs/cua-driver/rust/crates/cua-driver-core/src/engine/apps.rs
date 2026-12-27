@@ -55,7 +55,7 @@ pub(crate) async fn kill<B: OsBackend>(os: &B, args: &Value) -> Result<ToolResul
     let ended = crate::desktop_state::spawn_blocking(move || os.terminate(pid))
         .await
         .map_err(Refusal::task)?;
-    let ended = ended.map_err(|fault| Refusal::Kill { pid, fault })?;
+    let ended = ended.map_err(|refusal| refusal.target(pid, None))?;
     Ok(wire::terminated(pid, ended))
 }
 
@@ -172,20 +172,12 @@ pub(crate) async fn list<B: OsBackend>(os: &B) -> Result<ToolResult, ToolResult>
     let apps = crate::desktop_state::spawn_blocking(move || os.applications())
         .await
         .map_err(Refusal::task)?;
-    Ok(wire::app_list(B::PLATFORM, apps))
+    Ok(wire::app_list(apps))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_contract::Platform;
-
-    fn mac_record(app: AppInfo) -> Value {
-        wire::app_list(Platform::Macos, vec![(app, vec![])])
-            .structured_content
-            .unwrap()["apps"][0]
-            .take()
-    }
 
     fn app(bundle_id: Option<&str>, launch_path: Option<&str>) -> AppInfo {
         AppInfo {
@@ -201,34 +193,19 @@ mod tests {
     }
 
     #[test]
-    fn record_omits_unknown_fields_and_the_empty_windows_list() {
-        let record = mac_record(app(None, None));
-        assert_eq!(
-            record,
-            serde_json::json!({
-                "pid": 0,
-                "name": "Example",
-                "active": false,
-                "running": false,
-                "kind": "desktop",
-            })
-        );
-        assert!(record.get("windows").is_none());
-    }
-
-    #[test]
-    fn record_keeps_known_fields_and_matches_the_contract() {
-        let record = mac_record(app(
-            Some("org.example.App"),
-            Some("/Applications/Example.app"),
-        ));
-        assert_eq!(record["bundle_id"], "org.example.App");
-        assert_eq!(record["launch_path"], "/Applications/Example.app");
-        assert!(record.get("last_used").is_none());
-        let typed: cua_driver_contract::ListAppsOutput =
-            serde_json::from_value(serde_json::json!({ "apps": [record] })).unwrap();
-        assert_eq!(typed.apps[0].bundle_id.as_deref(), Some("org.example.App"));
-        assert_eq!(typed.apps[0].last_used, None);
+    fn a_record_names_what_is_unknown_and_matches_the_contract() {
+        let path = Some("/Applications/Example.app");
+        let apps = vec![
+            (app(None, None), None),
+            (app(Some("org.example.App"), path), Some(Vec::new())),
+        ];
+        let facts = wire::app_list(apps).structured_content.unwrap();
+        assert!(facts["apps"][0].get("windows").is_none());
+        assert_eq!(facts["apps"][0]["launch_path"], Value::Null);
+        assert_eq!(facts["apps"][1]["windows"], json!([]));
+        let typed: cua_driver_contract::ListAppsOutput = serde_json::from_value(facts).unwrap();
+        assert_eq!(typed.apps[1].bundle_id.as_deref(), Some("org.example.App"));
+        assert_eq!(typed.apps[1].last_used, None);
     }
 
     #[test]
@@ -256,10 +233,8 @@ mod tests {
             [11, 12, 13, 0]
         );
         assert!(apps[1].active && !apps[0].active && !apps[3].running);
-        let rows = apps.into_iter().map(|a| (a, vec![])).collect();
-        let report = wire::app_list(Platform::Windows, rows)
-            .structured_content
-            .unwrap();
+        let rows = apps.into_iter().map(|a| (a, Some(vec![]))).collect();
+        let report = wire::app_list(rows).structured_content.unwrap();
         assert_eq!(report["processes"].as_array().unwrap().len(), 3);
         assert_eq!(report["apps"][3]["launch_path"], "/c/demo");
         assert_eq!(report["apps"][0]["windows"], json!([]));

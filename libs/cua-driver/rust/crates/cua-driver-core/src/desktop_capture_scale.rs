@@ -22,8 +22,9 @@
 //! host already supplies the exact target frame.
 
 use crate::call::{Call, Pixels};
+use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
 use crate::observations::NATIVE_WINDOW_PIXELS_ARG;
-use crate::os_backend::Withheld;
+use crate::{observations::ObservationRefusal, os_backend::Refusal};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -233,7 +234,7 @@ pub(crate) fn map_desktop_args_for_dispatch(args: &mut Value) {
 /// this reads the dispatch-time attestation stamped atomically with
 /// coordinate scaling by [`map_desktop_args_for_dispatch`]; direct calls
 /// inspect the session store.
-pub fn require_desktop_state(tool: &'static str, call: &Call) -> Result<(), Withheld> {
+pub fn require_desktop_state(tool: &'static str, call: &Call) -> Result<(), Refusal> {
     if !call.desktop_frame || call.capture_id.is_some() || call.pixels == Pixels::Native {
         return Ok(());
     }
@@ -251,22 +252,30 @@ pub fn require_desktop_state(tool: &'static str, call: &Call) -> Result<(), With
     });
     match read {
         DesktopRead::Mapped => Ok(()),
-        missing => Err(Withheld::DesktopUnread {
-            tool,
-            session_missing: missing == DesktopRead::SessionMissing,
-        }),
+        missing => {
+            let why = match missing {
+                DesktopRead::SessionMissing => "the call names no session",
+                _ => "this session has read no desktop screenshot",
+            };
+            let message = format!(
+                "{tool}: desktop coordinates are pixels of a desktop screenshot, and {why}. Call \
+                 get_desktop_state and take x,y from its image. {SESSION_SCOPED_SNAPSHOTS}"
+            );
+            let hint = Some(SESSION_SCOPED_SNAPSHOTS);
+            let code = "screenshot_context_missing";
+            let refusal = ObservationRefusal::capture(code, message, hint);
+            Err(refusal.because(missing.as_str()).into())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
     use crate::protocol::ToolResult;
 
     fn require_desktop_state(tool: &'static str, args: &Value) -> Result<(), ToolResult> {
-        super::require_desktop_state(tool, &Call::parse(args))
-            .map_err(|why| crate::os_backend::Refusal::from(why).into())
+        super::require_desktop_state(tool, &Call::parse(args)).map_err(ToolResult::from)
     }
 
     use crate::authorization::PermissionMode;

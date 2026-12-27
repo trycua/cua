@@ -15,7 +15,6 @@ pub use input::{
 #[cfg(test)]
 mod boundary_guard;
 mod effect;
-mod fault;
 mod native;
 mod outcome;
 mod perform;
@@ -27,41 +26,35 @@ mod types;
 
 pub use crate::engine::{
     activate::{
-        borrow_window, bring_app, bring_window, ActivateFault, Activation, AppFront, DockScan,
-        DockedWindow, FrontView, OffScreenWindow, Requested,
+        await_process, borrow_window, bring_window, Activation, AppFront, FrontView, Requested,
     },
     apps::{Applications, WindowFilter},
     extra::*,
-    frame::{whole_pixels, FrameFault, FramePart, FrameReadback, Rect},
+    frame::{whole_pixels, FrameReadback, Rect},
     launch::{
         is_protected_host, launched_process_running, owner_of_launch, windows_target, Launch,
-        LaunchDetail, LaunchFault, LaunchOwner, LaunchRoute, LaunchSearch, LaunchStep, Launched,
-        ShellLookupFault, PERMISSIONS_HOST_REQUEST_ARG,
+        LaunchOwner, LaunchSearch, Launched, PERMISSIONS_HOST_REQUEST_ARG,
     },
     windows::{ActivateWindow, Menu},
 };
-pub use crate::wire::{non_ax_escalation, FocusGuardReport, SameAppWindow};
-pub use effect::{wait_for_effect, with_foreground, FeedSignal, Foreground, SignalToken};
-pub use fault::{
-    AxWrite, BadArgument, Blocked, Caution, Cover, Disabled, Event, FileName, Injection,
-    InputFault, KeyForwarder, NoBackground, NoForeground, PixelPoint, RaisingMenu, SeatReply,
-    Setup, Silent, Unreachable, Withheld, WriteRoute,
+pub(crate) use effect::with_foreground;
+pub use effect::{
+    wait_for_effect, AfterRelease, FeedSignal, Foreground, NothingToWaitFor, SignalToken,
 };
 pub use native::{
-    AppList, AppNames, DesktopDetail, Display, Distorted, KillFault, LaunchBy, Monitor, Monitors,
+    AppList, AppNames, DesktopDetail, Display, Distorted, LaunchBy, Monitor, Monitors,
     OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, Verified,
     WindowDetail, WindowInventory, WindowRecord, WindowScope,
 };
-pub use outcome::{Changes, DeliveryOutcome, Did, ElementName, Note, Place};
-pub use perform::Perform;
+pub use outcome::{notes, Changes, DeliveryOutcome, Did, ElementName, Place};
+pub use perform::*;
 pub use permissions::*;
 pub use reading::{
-    backing_scale, AtspiSource, AttemptOutcome, AxEnumeration, AxScope, Extent, FrameMismatch,
-    IntegrityBar, NativeFacts, NativeTree, OpenKind, OpenWindow, PidWindow, RawTree, Renderer,
-    ShotAttempt, ShotBackend, ShotFault, ShotRead, ShotRequest, TreeSource, TreeWalk, WindowFacts,
-    WindowFault, WindowShot,
+    backing_scale, AttemptOutcome, Extent, IntegrityBar, NativeFacts, NativeTree, OpenKind,
+    OpenWindow, PidWindow, ProcessTree, RawTree, Renderer, ShotAttempt, ShotRead, ShotRequest,
+    TreeCount, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowShot, FRAME_MISMATCH,
 };
-pub use refusal::Refusal;
+pub use refusal::{Effect, Fault, PixelPoint, Refusal, RefusalCode};
 pub use types::{Pid, WindowId, WindowTarget};
 
 use crate::{
@@ -138,7 +131,7 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     /// as long as its kind of app may take.
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal>;
     /// End a process at once, and see it end where the OS can tell.
-    fn terminate(&self, pid: u32) -> Result<Terminated, KillFault>;
+    fn terminate(&self, pid: u32) -> Result<Terminated, Refusal>;
     /// The windows in `scope`. A pid the window system does not report is
     /// asked about as 0.
     fn windows(&self, scope: WindowScope<'_>) -> Result<WindowInventory, Refusal>;
@@ -150,18 +143,31 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     fn front_app(&self) -> Option<(Pid, String)> {
         None
     }
+    /// Put the window, or the app, a call names in front, and leave it there.
+    /// Returns once the OS says who is, which need not be the target.
+    async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal>;
+    /// What an action takes to the front, and what native code needs to do so
+    /// from the thread that sends it.
+    type Front: Send + 'static;
+    /// Dropping it gives back the front window, the focus and the pointer.
     type ForegroundGuard: Foreground;
-    /// Take the foreground for the window, or the app, a call names. Returns
-    /// once the OS says who has it, which need not be the target.
-    async fn acquire_foreground(
-        &self,
-        target: &ActivateWindow,
-    ) -> Result<Self::ForegroundGuard, Refusal>;
+    /// Take the foreground for one action. It blocks until the target can take
+    /// input, and only `engine::act` calls it.
+    fn acquire_foreground(&self, front: Self::Front) -> Result<Self::ForegroundGuard, Refusal>;
+    /// Run the blocking `job` that takes `front`. An OS whose input can be cut
+    /// off half way bounds it here.
+    async fn in_turn<R, J>(&self, front: Self::Front, job: J) -> Result<R, Refusal>
+    where
+        R: Send + 'static,
+        J: FnOnce(Self::Front) -> R + Send + 'static,
+    {
+        let done = crate::desktop_state::spawn_blocking(move || job(front));
+        done.await.map_err(Refusal::task)
+    }
     /// The window a menu call means when it names only the app.
     fn default_window(&self, _pid: u32) -> Option<u64> {
         None
     }
-    async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal>;
     const WALK_LIMITS: crate::walk_defaults::WalkLimits;
     /// The long edge a desktop image is held to when the call names none; 0
     /// for no limit.
@@ -184,14 +190,14 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
         }
     }
     /// Prove that the window exists and belongs to the process.
-    fn verify_window(&self, target: WindowTarget) -> Result<Self::VerifiedWindow, WindowFault>;
+    fn verify_window(&self, target: WindowTarget) -> Result<Self::VerifiedWindow, Refusal>;
     /// Walk the window's accessibility tree within the budget. Runs beside
     /// [`Self::capture_window`].
     fn walk_tree(&self, window: &Self::VerifiedWindow, walk: &TreeWalk) -> RawTree<Self::Snapshot>;
     fn capture_window(&self, window: &Self::VerifiedWindow, request: ShotRequest) -> ShotRead;
     /// What the window system says of the window now, or why it no longer is
     /// the one that was read.
-    fn window_facts(&self, window: &Self::VerifiedWindow) -> Result<WindowFacts, WindowFault>;
+    fn window_facts(&self, window: &Self::VerifiedWindow) -> Result<WindowFacts, Refusal>;
     /// The route [`Self::set_frame`] takes.
     const FRAME_ROUTE: ActionTransport;
     /// Write the window's rectangle, and read it back until it is the one
@@ -200,9 +206,9 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
         &self,
         window: &Self::VerifiedWindow,
         frame: Rect,
-    ) -> Result<FrameReadback, FrameFault>;
-    /// Whether Chromium draws the window: its first tree takes longer.
-    fn is_chromium(&self, _window: &Self::VerifiedWindow) -> bool {
+    ) -> Result<FrameReadback, Refusal>;
+    /// Whether a web engine draws the window: its first tree takes longer.
+    fn has_web_renderer(&self, _window: &Self::VerifiedWindow) -> bool {
         false
     }
     /// The window whose tree holds this one, when the app gives it none of
@@ -251,26 +257,6 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {
         tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
     }
-    /// Write a control's value. Where it has to be typed,
-    /// [`crate::typed_text::probe_and_burst`] says what to send and when to
-    /// stop.
-    async fn write_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal>;
-}
-
-/// One OS with every pointer and keyboard action.
-pub trait Desktop:
-    Perform<Click> + Perform<Hover> + Perform<Drag> + Perform<Scroll> + Perform<Key> + Perform<Text>
-{
-}
-
-impl<B> Desktop for B where
-    B: Perform<Click>
-        + Perform<Hover>
-        + Perform<Drag>
-        + Perform<Scroll>
-        + Perform<Key>
-        + Perform<Text>
-{
 }
 
 pub struct DesktopTool<B> {
@@ -315,42 +301,42 @@ impl<B: Desktop> DesktopTool<B> {
                 let mut input = Input::click(os, &args)?;
                 check.await?;
                 input.action.recorded = recorded;
-                said(&input).of(act::point(os, input).await)?
+                said(&input).of(act::click(os, input).await)?
             }
             Hover => {
                 let input = Input::hover(os, &args)?;
                 check.await?;
-                said(&input).of(act::point(os, input).await)?
+                said(&input).of(act::hover(os, input).await)?
             }
             Drag => {
                 let input = Input::drag(os, &args)?;
                 check.await?;
-                said(&input).of(act::point(os, input).await)?
+                said(&input).of(act::drag(os, input).await)?
             }
             Scroll => {
                 let input = Input::scroll(os, &args)?;
                 check.await?;
-                said(&input).of(act::point(os, input).await)?
+                said(&input).of(act::scroll(os, input).await)?
             }
             PressKey => {
                 let input = Input::key(os, &args)?;
                 check.await?;
-                said(&input).of(act::keys(os, input).await)?
+                said(&input).of(act::key(os, input).await)?
             }
             TypeText => {
                 let input = Input::text(os, &args)?;
                 check.await?;
-                said(&input).of(act::keys(os, input).await)?
+                said(&input).of(act::type_text(os, input).await)?
             }
             SetValue => {
                 let input = Input::value(os, &args)?;
                 check.await?;
-                said(&input).of(os.write_value(input).await)?
+                said(&input).of(act::set_value(os, input).await)?
             }
             AgentDisplay | ParallelDrag | WindowReport => {
                 extra::run(os, self.operation, &args).await?
             }
-            Permissions => wire::permissions(os.permissions(PermissionRequest::parse(&args)).await),
+            Permissions => os.permissions(PermissionRequest::parse(&args)).await.into(),
             SetCursor => wire::cursor(os.cursor(CursorCommand::set(args)?).await?),
             CursorState => wire::cursor(os.cursor(CursorCommand::get(&args)?).await?),
             Desktop => observe::desktop(os, args).await?,
@@ -367,7 +353,7 @@ impl<B: Desktop> DesktopTool<B> {
                 let menu = windows::Menu::parse(args, |pid| os.default_window(pid))?;
                 check.await?;
                 let (pid, window, path) = (menu.pid, menu.window_id, menu.path.clone());
-                let sent = os.menu(menu).await?;
+                let sent = act::menu(os, menu).await?;
                 // The system picks how a menu command is delivered.
                 let requested = match sent.record.actual_delivery {
                     Some(ActualDelivery::Foreground) => RequestedDelivery::Foreground,

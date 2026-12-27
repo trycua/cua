@@ -6,7 +6,7 @@
 use cua_driver_core::desktop_state::{spawn_blocking, UndoWatch};
 use cua_driver_core::os_backend::Refusal;
 
-use super::refuse::{input_refusal, windowserver_connection_refusal};
+use super::refuse::windowserver_connection_refusal;
 use crate::apps;
 use crate::events::{AxSignal, AxWait};
 use crate::focus::key_focus::WindowStack;
@@ -18,31 +18,19 @@ use crate::window_change_detector::{
 use crate::windows::OnScreenWindows;
 use cursor_overlay::{OverlayCommand, OVERLAY};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct GuardedTimings {
-    pub(super) deliver_ms: u64,
-    pub(super) watch_detect_ms: u64,
-}
-
 /// Runs one blocking input off the async runtime. An error, a panicked worker
-/// included, becomes its refusal, or "`label` failed".
+/// included, becomes its refusal.
 pub(super) async fn run_input<T: Send + 'static>(
-    label: &str,
     input: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Refusal> {
     spawn_blocking(input)
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")))
-        .map_err(|error| {
-            input_refusal(&error)
-                .unwrap_or_else(|| Refusal::failed(format!("{label} failed: {error}")))
-        })
+        .map_err(Refusal::from)
 }
 
-/// Runs one blocking action while the user's app, `prior_front`, keeps the
-/// keyboard, and reports the windows the action changed. `suppressed_pid` is
-/// the app whose self-activation is undone, `None` when the action may front
-/// it. `windows` is reused when the caller has just captured it.
+/// Run one blocking action while the user's app, `prior_front`, keeps the keyboard, and report the
+/// windows it changed. The self-activation of `suppressed_pid` is undone.
 pub(super) async fn run_guarded<T: Send + 'static>(
     suppressed_pid: Option<i32>,
     prior_front: Option<i32>,
@@ -50,33 +38,28 @@ pub(super) async fn run_guarded<T: Send + 'static>(
     windows: &mut OnScreenWindows,
     action: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> (anyhow::Result<T>, Changes) {
-    let mut owned_windows = std::mem::take(windows);
-    let (snapshot, owned_windows) = match spawn_blocking(move || {
-        let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, &mut owned_windows);
-        (snapshot, owned_windows)
-    })
-    .await
-    {
-        Ok(pair) => pair,
+    let mut owned = std::mem::take(windows);
+    let read = spawn_blocking(move || {
+        let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, &mut owned);
+        (snapshot, owned)
+    });
+    let snapshot = match read.await {
+        Ok((snapshot, owned)) => {
+            *windows = owned;
+            snapshot
+        }
         Err(error) => {
             return (
                 Err(anyhow::anyhow!("task error: {error}")),
                 Changes::no_change(),
-            );
+            )
         }
     };
-    *windows = owned_windows;
     let stack = windows.as_deref().map(stacked);
-    let (result, changes, _) =
-        run_guarded_with_snapshot(suppressed_pid, prior_front, origin, snapshot, stack, action)
-            .await;
-    (result, changes)
+    run_guarded_with_snapshot(suppressed_pid, prior_front, origin, snapshot, stack, action).await
 }
 
-/// Like [`run_guarded`], accepting a `WindowChangeDetector` snapshot already
-/// captured on a blocking worker and returning the per-phase durations.
-/// Keeps unconditional `frontmost_pid_cache` invalidation both after the
-/// mutating action and after window-change detection.
+/// [`run_guarded`] with a snapshot captured before.
 pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
     suppressed_pid: Option<i32>,
     prior_front: Option<i32>,
@@ -84,8 +67,7 @@ pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
     snapshot: WindowChangeSnapshot,
     stack: Option<WindowStack>,
     action: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> (anyhow::Result<T>, Changes, GuardedTimings) {
-    let deliver_started = std::time::Instant::now();
+) -> (anyhow::Result<T>, Changes) {
     let guard = KEY_FOCUS
         .hold(suppressed_pid, prior_front, origin, stack)
         .await;
@@ -93,26 +75,10 @@ pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")));
     guard.finish_async().await;
-    let deliver_ms = deliver_started
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
     apps::invalidate_frontmost_pid_cache();
-    let detect_started = std::time::Instant::now();
     let changes = snapshot.detect_async().await;
-    let watch_detect_ms = detect_started
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
     apps::invalidate_frontmost_pid_cache();
-    (
-        result,
-        changes,
-        GuardedTimings {
-            deliver_ms,
-            watch_detect_ms,
-        },
-    )
+    (result, changes)
 }
 
 /// What the caller already read about a gesture's target, so that
@@ -126,14 +92,6 @@ pub(super) struct KnownTarget {
     pub(super) focused_window: Option<u32>,
     /// Window id the caller already sent `PinAbove` for in this gesture.
     pub(super) pinned_window: Option<u32>,
-}
-
-fn should_pin_overlay_after_enter(
-    wid: u32,
-    already_pinned: Option<u32>,
-    draw_cursor: bool,
-) -> bool {
-    draw_cursor && already_pinned != Some(wid)
 }
 
 /// The user's focus around one raw background pixel gesture (click, drag) on a
@@ -150,11 +108,9 @@ pub(super) struct BackgroundPixelFocus {
 }
 
 impl BackgroundPixelFocus {
-    /// Remember the user's key window, so the restore hands key status back to
-    /// exactly that one, then make the opaque target AppKit-active without
-    /// raising or restacking it. Chromium gates and remote-HID proxies such as
-    /// iPhone Mirroring require that. The focus record can disturb overlay
-    /// ordering, so the agent cursor is pinned above the window again.
+    /// Remember the user's key window, then make the target active without raising it: Chromium and
+    /// remote-HID proxies such as iPhone Mirroring require that. The agent cursor is pinned above
+    /// it again.
     pub(super) async fn enter(
         undo: UndoWatch,
         (pid, wid): (i32, u32),
@@ -186,15 +142,15 @@ impl BackgroundPixelFocus {
             }
         })
         .await
-        .map_err(|error| Refusal::failed(format!("Background activation task failed: {error}")))?;
+        .map_err(|error| {
+            Refusal::failed(format!("the background activation task failed: {error}"))
+        })?;
         if !focus.without_raise && skylight::windowserver_connection_invalid() {
             return Err(windowserver_connection_refusal(pid, Some(wid)));
         }
-        if should_pin_overlay_after_enter(
-            wid,
-            known.pinned_window,
-            cua_driver_core::desktop_state::Dispatch::draw_cursor(),
-        ) {
+        if cua_driver_core::desktop_state::Dispatch::draw_cursor()
+            && known.pinned_window != Some(wid)
+        {
             OVERLAY.send(cursor_key, OverlayCommand::PinAbove(wid.into()));
         }
         Ok(focus)
@@ -206,31 +162,14 @@ impl BackgroundPixelFocus {
         let _ = spawn_blocking(move || self.restore_blocking()).await;
     }
 
-    /// Hand the user's frontmost app and key window back.
-    ///
-    /// The no-raise record can make NSWorkspace report the target as active
-    /// even though its window never moved in z-order. Once the input has been
-    /// queued, restore the prior app if the target is still reported
-    /// frontmost. Base this on observed state, not `without_raise`: the private
-    /// recipe can report failure after partially activating the target, and the
-    /// raw input can self-activate even when that recipe is unavailable. Do not
-    /// overwrite a different app here; the wildcard suppression lease handles
-    /// genuine side effects.
-    ///
-    /// Returns the freshly observed frontmost pid only when no focus mutation
-    /// was performed after reading it, so an immediately following `OrderWatch`
-    /// finish can skip repeating `_SLPSGetFrontProcess`.
+    /// Hand the user's frontmost app and key window back, by what is observed: the recipe can
+    /// report a failure after activating the target, and the input can activate it too. Another app
+    /// in front is left alone. Returns the front pid when nothing was changed after reading it.
     pub(super) fn restore_blocking(self) -> Option<i32> {
         let user = self.prior_front.filter(|user| *user != self.pid)?;
-        // Keep this settle on quiet clicks too. The input is only queued, and
-        // nothing reports that the target handled it, so an unchanged front
-        // process or key focus now does not rule out a self-activation a moment
-        // later. The desktop's focus epoch can trail the change by a second.
-        // The order watch also undoes late activations, but not key focus that
-        // moved while the user's app stayed in front, and it may be absent.
-        // Restoring at the first sign of a shift is no better: the prologue
-        // causes one itself, and the target must handle the input before it
-        // loses its active state.
+        // The input is only queued, and nothing reports that the target handled it, so an unchanged
+        // front does not rule out an activation a moment later. Restoring at the first shift is no
+        // better: the prologue causes one, and the target must handle the input while it is active.
         std::thread::sleep(std::time::Duration::from_millis(50));
         apps::invalidate_frontmost_pid_cache();
         let observed_front = apps::frontmost_pid_fresh();
@@ -270,15 +209,9 @@ impl BackgroundPixelFocus {
     }
 }
 
-/// Whether the user's window needs the focus record back after a background
-/// pixel action.
-///
-/// The prologue leaves the user's window key, but the input can still make the
-/// target self-activate, and re-activating the prior app does not by itself make
-/// its window key again. So it does when their app was re-activated, or when
-/// WindowServer's key focus left it. Posting the record while their window is
-/// still key re-activates their app (AppKit sends it didBecomeActive), which
-/// Bench v2 counted as a disturbance after every background pixel click.
+/// Whether the user's window needs the focus record back: when their app was re-activated, or the
+/// key focus left it. Posting it while their window is still key re-activates their app, which
+/// counts as a disturbance.
 fn user_focus_needs_restore(
     reactivated: bool,
     focus_without_raise: bool,
@@ -290,7 +223,7 @@ fn user_focus_needs_restore(
 
 #[cfg(test)]
 mod tests {
-    use super::{should_pin_overlay_after_enter, user_focus_needs_restore};
+    use super::user_focus_needs_restore;
 
     /// Bench v2: re-posting the focus record to a user window that stayed key
     /// re-activated the user's app after every background pixel click.
@@ -303,15 +236,6 @@ mod tests {
         assert!(!user_focus_needs_restore(false, false, 7, unread));
         assert!(user_focus_needs_restore(true, false, 7, unread));
         assert!(user_focus_needs_restore(true, true, 7, unread));
-    }
-
-    #[test]
-    fn background_focus_enter_skips_redundant_pin_for_same_window() {
-        assert!(!should_pin_overlay_after_enter(42, Some(42), true));
-        assert!(!should_pin_overlay_after_enter(42, None, false));
-        assert!(!should_pin_overlay_after_enter(42, Some(7), false));
-        assert!(should_pin_overlay_after_enter(42, None, true));
-        assert!(should_pin_overlay_after_enter(42, Some(7), true));
     }
 
     #[tokio::test]

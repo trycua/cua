@@ -127,13 +127,10 @@ fn native_window_capture_and_background_ax_keep_exact_identity() {
             "pid": foreground.pid, "window_id": target.native_id,
         }),
     );
-    // platform-linux get_window_state refuses a foreign-owned window with an
-    // untyped stale-target error; match its cause, not just any error.
-    assert!(
-        wrong_owner.is_error()
-            && wrong_owner
-                .text()
-                .contains("is stale or no longer running; refresh list_windows"),
+    assert!(wrong_owner.is_error(), "{}", wrong_owner.raw);
+    assert_eq!(
+        wrong_owner.structured()["code"],
+        "window_not_found",
         "{}",
         wrong_owner.raw
     );

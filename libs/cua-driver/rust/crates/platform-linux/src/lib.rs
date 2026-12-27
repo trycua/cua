@@ -30,9 +30,6 @@ pub mod x11;
 #[cfg(any(target_os = "linux", test))]
 mod x11_client_pid;
 
-#[cfg(any(target_os = "linux", test))]
-mod x11_fallback;
-
 // Pure X11 spare-keycode planning, contiguous keymap-run batching, and
 // non-ASCII typing pacing; un-gated so its unit tests run on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -196,10 +193,39 @@ pub mod session_bus;
 /// writers are serialized and the prior values are restored even on panic.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_env {
-    use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
+    use std::{
+        ffi::OsString,
+        path::Path,
+        process::Command,
+        sync::{Mutex, MutexGuard},
+    };
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// `test` run again in a child process, in the session of `runtime` and
+    /// without the host's session variables.
+    pub(crate) fn child(test: &str, runtime: &Path) -> Command {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env("HOME", runtime)
+            .env("XDG_RUNTIME_DIR", runtime);
+        if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+            child.env("LD_LIBRARY_PATH", path);
+        }
+        child
+    }
+
+    /// Wait for a [`child`], which has to run its test and pass it.
+    pub(crate) fn assert_passes(child: &mut Command) {
+        let result = child.output().unwrap();
+        let said = String::from_utf8_lossy(&result.stdout);
+        let passed = result.status.success() && said.contains("1 passed");
+        let errors = String::from_utf8_lossy(&result.stderr);
+        assert!(passed, "{child:?}: {said}{errors}");
+    }
+
     static X11_FOCUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Serialize live-X11 unit tests that share the process `DISPLAY` and
@@ -253,7 +279,7 @@ pub(crate) mod test_env {
     }
 }
 
-/// Pure WSL-detection predicate, split out from [`is_wsl`] so both branches
+/// Pure WSL-detection predicate, split out from `is_wsl` so both branches
 /// are unit-testable without the process-global env / `OnceLock` cache.
 /// `wsl_env` mirrors `$WSL_DISTRO_NAME`/`$WSL_INTEROP` being set; `osrelease`
 /// is the `/proc/sys/kernel/osrelease` contents.
@@ -271,17 +297,12 @@ fn detect_wsl(wsl_env_set: bool, osrelease: Option<&str>) -> bool {
 
 /// True when this process is running under WSL (Windows Subsystem for Linux).
 /// WSL leaks its identity through the kernel release string ("microsoft" /
-/// "WSL") and `/proc/sys/kernel/osrelease`. Cheap, side-effect-free, cached
-/// after the first probe.
-pub fn is_wsl() -> bool {
-    use std::sync::OnceLock;
-    static IS_WSL: OnceLock<bool> = OnceLock::new();
-    *IS_WSL.get_or_init(|| {
-        let env_set = std::env::var_os("WSL_DISTRO_NAME").is_some()
-            || std::env::var_os("WSL_INTEROP").is_some();
-        let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
-        detect_wsl(env_set, osrelease.as_deref())
-    })
+/// "WSL") and `/proc/sys/kernel/osrelease`.
+fn is_wsl() -> bool {
+    let env_set =
+        std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some();
+    let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+    detect_wsl(env_set, osrelease.as_deref())
 }
 
 /// Actionable hint appended to "no usable display" errors. Tailored for WSL,

@@ -6,7 +6,7 @@
 use super::observe::Window;
 use cua_driver_core::{
     desktop_state::desktop,
-    os_backend::{FrameFault, FramePart, FrameReadback, Rect, Verified},
+    os_backend::{FrameReadback, Rect, Refusal, RefusalCode, Verified},
 };
 use std::time::{Duration, Instant};
 pub(crate) mod parking;
@@ -34,6 +34,14 @@ impl From<Frame> for Rect {
     fn from(frame: Frame) -> Self {
         [frame.x, frame.y, frame.width, frame.height]
     }
+}
+
+/// Which AX attributes of a frame to write. Position goes first: on macOS Tahoe, writing it right
+/// after the size can silently restore the old size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Writes {
+    position: bool,
+    size: bool,
 }
 
 /// A window and the frame it is to have.
@@ -80,40 +88,25 @@ impl Frame {
     }
 }
 
-// Position must precede size. On macOS Tahoe, writing AXPosition immediately
-// after AXSize can silently restore the window's previous size even though both
-// accessibility writes return success.
-const FRAME_MUTATION_ORDER: [FramePart; 2] = [FramePart::Position, FramePart::Size];
+/// How far apart, in points, two equal frames may be.
+const TOLERANCE: f64 = 2.0;
 
-const POSITION_ONLY: [FramePart; 1] = [FramePart::Position];
-const SIZE_ONLY: [FramePart; 1] = [FramePart::Size];
-
-fn corrective_mutations(requested: Frame, observed: Frame) -> &'static [FramePart] {
-    const TOLERANCE: f64 = 2.0;
-    match (
-        requested.position_approximately_eq(observed, TOLERANCE),
-        requested.size_approximately_eq(observed, TOLERANCE),
-    ) {
-        (true, true) => &[],
-        (false, true) => &POSITION_ONLY,
-        (true, false) => &SIZE_ONLY,
-        (false, false) => &FRAME_MUTATION_ORDER,
+/// What has to be written again.
+fn corrective_writes(requested: Frame, observed: Frame) -> Writes {
+    Writes {
+        position: !requested.position_approximately_eq(observed, TOLERANCE),
+        size: !requested.size_approximately_eq(observed, TOLERANCE),
     }
 }
 
-fn initial_mutations(
-    requested: Frame,
-    ax: Option<Frame>,
-    window_server: Option<Frame>,
-) -> &'static [FramePart] {
-    const TOLERANCE: f64 = 2.0;
-    // Stage Manager can report a thumbnail through WindowServer. AX keeps the
-    // logical size, so a move of a fixed-size window can skip the AXSize write.
+/// Stage Manager can report a thumbnail through WindowServer. AX keeps the logical size, so a move
+/// of a fixed-size window can skip the AXSize write.
+fn initial_writes(requested: Frame, ax: Option<Frame>, window_server: Option<Frame>) -> Writes {
     let current = ax.filter(|frame| frame.is_valid()).or(window_server);
-    if current.is_some_and(|frame| requested.size_approximately_eq(frame, TOLERANCE)) {
-        &POSITION_ONLY
-    } else {
-        &FRAME_MUTATION_ORDER
+    let sized = |frame| requested.size_approximately_eq(frame, TOLERANCE);
+    Writes {
+        position: true,
+        size: !current.is_some_and(sized),
     }
 }
 
@@ -144,12 +137,12 @@ struct FrameStep {
 }
 
 impl FrameSettle {
-    fn new(now: Instant, mutations: usize) -> Self {
+    fn new(now: Instant, can_roll_back: bool) -> Self {
         Self {
             deadline: now + FRAME_SETTLE,
             next_correction: now + FRAME_TICK,
             corrections: 0,
-            can_roll_back: mutations > 1,
+            can_roll_back,
             matched_since: None,
         }
     }
@@ -188,7 +181,7 @@ fn window_server_frame(window_id: u32) -> Option<Frame> {
     })
 }
 
-pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
     let target = window.target();
     let to = Placement {
         pid: target.pid.0,
@@ -201,8 +194,13 @@ pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, FrameFault
     apply(&to, Operation::Move(&mut parking::lock()))
 }
 
-fn failed(why: String) -> FrameFault {
-    FrameFault::Failed(why)
+/// The app lets nobody move the window, or size it.
+fn fixed(part: &str) -> Refusal {
+    Refusal::new(
+        RefusalCode::OperationFailed,
+        format!("the app does not let the window's {part} be set"),
+    )
+    .reason("frame_not_settable")
 }
 
 enum Operation<'a> {
@@ -214,7 +212,7 @@ enum Operation<'a> {
     ),
 }
 
-fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, FrameFault> {
+fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, Refusal> {
     use crate::ax::bindings::{
         copy_bool_attr, element_screen_rect, is_attribute_settable, kAXErrorSuccess,
         perform_action, set_bool_attr, set_point_attr, set_size_attr, window_of_app, Ax,
@@ -223,25 +221,27 @@ fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, 
     // AX writes to a window of this process run inline, on a worker thread,
     // and trip AppKit's main-thread assertion (#4323).
     if to.pid == std::process::id() {
-        return Err(FrameFault::OwnWindow);
+        return Err(Refusal::new(
+            RefusalCode::OperationFailed,
+            "a window of the driver's own process can't be moved",
+        )
+        .reason("own_window"));
     }
     let (pid, window_id, requested) = (to.pid as i32, to.window_id, to.frame);
     unsafe {
         let app = Ax::app_within(pid, 2.0)
-            .ok_or_else(|| failed(format!("no accessibility element for pid {pid}")))?;
+            .ok_or_else(|| Refusal::failed(format!("no accessibility element for pid {pid}")))?;
         let window = window_of_app(*app, pid, window_id).ok_or_else(|| {
-            failed(format!(
-                "window_id {window_id} belongs to pid {pid} in WindowServer but has no matching \
-                 AXWindow"
+            Refusal::failed(format!(
+                "pid {pid} lists no AXWindow for window {window_id}"
             ))
         })?;
         window.set_timeout(2.0);
         let target = *window;
         let before = window_server_frame(window_id);
         let logical = element_screen_rect(target).map(Frame::from);
-        // On a smaller fallback display even a fixed-size window can
-        // return its title bar to the visible area. Keep explicit resize
-        // requests strict and adjust only automatic restoration.
+        // On a smaller display even a fixed-size window can return its title bar to the visible
+        // area.
         let requested = if matches!(operation, Operation::Restore(..))
             && !is_attribute_settable(target, "AXSize")
         {
@@ -252,15 +252,15 @@ fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, 
         } else {
             requested
         };
-        let mutations = initial_mutations(requested, logical, before);
+        let writes = initial_writes(requested, logical, before);
         if !is_attribute_settable(target, "AXPosition") {
-            return Err(FrameFault::Fixed(FramePart::Position));
+            return Err(fixed("position"));
         }
-        if mutations.contains(&FramePart::Size) && !is_attribute_settable(target, "AXSize") {
-            return Err(FrameFault::Fixed(FramePart::Size));
+        if writes.size && !is_attribute_settable(target, "AXSize") {
+            return Err(fixed("size"));
         }
-        let before = before
-            .ok_or_else(|| failed(format!("window_id {window_id} has no WindowServer frame")))?;
+        let before =
+            before.ok_or_else(|| Refusal::failed(format!("window {window_id} has no frame")))?;
         let current = logical.filter(|f| f.is_valid()).unwrap_or(before);
         let minimized = if matches!(operation, Operation::Direct) {
             None
@@ -277,9 +277,9 @@ fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, 
                     before.is_thumbnail_of(current),
                     !is_attribute_settable(target, "AXSize"),
                 )
-                .map_err(FrameFault::Failed)?,
+                .map_err(Refusal::failed)?,
             Operation::Restore(_, Some(display)) if !parking::overlaps(display, current) => {
-                return Err(failed("window already moved off the agent display".into()));
+                return Err(Refusal::failed("the window has left the agent display"));
             }
             Operation::Restore(..) => {
                 if minimized == Some(true) {
@@ -292,43 +292,35 @@ fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, 
         };
         let mut epoch = desktop().snapshot().epoch;
         let mut mutation_errors = Vec::new();
-        let apply_mutations = |mutations: &[FramePart]| {
-            let mut errors = Vec::new();
-            for mutation in mutations {
-                let (attribute, error) = match mutation {
-                    FramePart::Position => (
-                        "AXPosition",
-                        set_point_attr(target, "AXPosition", requested.x, requested.y),
-                    ),
-                    FramePart::Size => (
-                        "AXSize",
-                        set_size_attr(target, "AXSize", requested.width, requested.height),
-                    ),
-                };
-                if error != kAXErrorSuccess {
-                    errors.push(format!("{attribute} was rejected with AXError {error}"));
-                }
-            }
-            errors
+        let write = |writes: Writes| {
+            let position = || set_point_attr(target, "AXPosition", requested.x, requested.y);
+            let size = || set_size_attr(target, "AXSize", requested.width, requested.height);
+            [
+                ("AXPosition", writes.position.then(position)),
+                ("AXSize", writes.size.then(size)),
+            ]
+            .into_iter()
+            .filter_map(|(attribute, error)| {
+                let error = error.filter(|error| *error != kAXErrorSuccess)?;
+                Some(format!("{attribute} was rejected with AXError {error}"))
+            })
         };
-        mutation_errors.extend(apply_mutations(mutations));
+        mutation_errors.extend(write(writes));
 
         let mut observed = None;
-        let mut settle = FrameSettle::new(Instant::now(), mutations.len());
+        let mut settle = FrameSettle::new(Instant::now(), writes.size);
         loop {
             // Confirmation comes from WindowServer, not the AX values written
             // above. This is also the coordinate source exposed by list_windows.
             let frame = window_server_frame(window_id);
             observed = frame.or(observed);
-            let matches = frame.is_some_and(|frame| frame.approximately_eq(requested, 2.0));
+            let matches = frame.is_some_and(|frame| frame.approximately_eq(requested, TOLERANCE));
             let next = settle.next(Instant::now(), matches);
-            // Tahoe can settle either mutation while rolling the other one
-            // back. Correct only the component that still differs so the two
-            // writes converge instead of continually undoing each other.
+            // Tahoe can roll one write back while settling the other, so correct only what still
+            // differs.
             if next.correct {
                 if let Some(rect) = element_screen_rect(target) {
-                    let corrections = corrective_mutations(requested, rect.into());
-                    mutation_errors.extend(apply_mutations(corrections));
+                    mutation_errors.extend(write(corrective_writes(requested, rect.into())));
                 }
             }
             let Some(until) = next.wait_until else {
@@ -359,7 +351,7 @@ fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, 
                     crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                 } else if !entry.thumbnail
                     && observed.is_some_and(|f| f.is_thumbnail_of(requested))
-                    && settled().is_some_and(|f| f.approximately_eq(requested, 2.0))
+                    && settled().is_some_and(|f| f.approximately_eq(requested, TOLERANCE))
                 {
                     // Stage Manager is showing a scaled down copy of a formerly full window.
                     crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
@@ -372,7 +364,7 @@ fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, 
             requested: requested.into(),
             before: Some(before.into()),
             after: observed.map(Into::into),
-            tolerance: 2.0,
+            tolerance: TOLERANCE,
             errors: mutation_errors,
         })
     }
@@ -385,10 +377,10 @@ mod tests {
     #[test]
     fn a_frame_that_matches_ends_the_wait_and_two_written_components_must_hold() {
         let start = Instant::now();
-        let mut one = FrameSettle::new(start, 1);
+        let mut one = FrameSettle::new(start, false);
         assert!(one.next(start, true).wait_until.is_none());
 
-        let mut two = FrameSettle::new(start, 2);
+        let mut two = FrameSettle::new(start, true);
         let ms = Duration::from_millis;
         assert_eq!(two.next(start, true).wait_until, Some(start + FRAME_TICK));
         // Rolled back inside the hold: the match starts over.
@@ -401,7 +393,7 @@ mod tests {
     #[test]
     fn a_frame_that_never_matches_gets_paced_corrections_until_the_deadline() {
         let start = Instant::now();
-        let mut settle = FrameSettle::new(start, 2);
+        let mut settle = FrameSettle::new(start, true);
         let mut corrected = Vec::new();
         // Window events can wake the wait far more often than the tick.
         for at in 0u64.. {
@@ -417,178 +409,48 @@ mod tests {
         assert_eq!(corrected, [50, 100, 150, 200, 250, 300]);
     }
 
+    const AT: fn([f64; 4]) -> Frame = Frame::from;
+
     #[test]
-    fn frame_validation_rejects_non_positive_or_non_finite_size() {
-        assert!(Frame {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-        }
-        .is_valid());
-        assert!(!Frame {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 600.0,
-        }
-        .is_valid());
-        assert!(!Frame {
-            x: f64::NAN,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-        }
-        .is_valid());
+    fn a_frame_needs_a_real_size_and_matches_within_two_points() {
+        let frame = AT([10.0, 20.0, 800.0, 600.0]);
+        assert!(frame.is_valid());
+        assert!(!AT([0.0, 0.0, 0.0, 600.0]).is_valid());
+        assert!(!AT([f64::NAN, 0.0, 800.0, 600.0]).is_valid());
+        assert!(frame.approximately_eq(AT([11.5, 19.0, 799.0, 601.0]), 2.0));
+        assert!(!frame.approximately_eq(AT([13.0, 20.0, 800.0, 600.0]), 2.0));
     }
 
     #[test]
-    fn frame_readback_uses_small_platform_tolerance() {
-        let requested = Frame {
-            x: 10.0,
-            y: 20.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        assert!(requested.approximately_eq(
-            Frame {
-                x: 11.5,
-                y: 19.0,
-                width: 799.0,
-                height: 601.0,
-            },
-            2.0
-        ));
-        assert!(!requested.approximately_eq(
-            Frame {
-                x: 13.0,
-                ..requested
-            },
-            2.0
-        ));
-    }
-
-    #[test]
-    fn initial_pass_writes_the_size_only_when_it_changes() {
-        let current = Frame {
-            x: 414.0,
-            y: 560.0,
-            width: 230.0,
-            height: 408.0,
-        };
-        assert_eq!(
-            initial_mutations(
-                Frame {
-                    x: 454.0,
-                    y: 600.0,
-                    ..current
-                },
-                Some(current),
-                Some(current),
-            ),
-            &POSITION_ONLY
-        );
-        assert_eq!(
-            initial_mutations(
-                Frame {
-                    width: 500.0,
-                    ..current
-                },
-                Some(current),
-                Some(current),
-            ),
-            &FRAME_MUTATION_ORDER
-        );
-    }
-
-    #[test]
-    fn a_stage_manager_strip_thumbnail_does_not_turn_a_move_into_a_resize() {
-        // Calculator in the Stage Manager strip: AX keeps the logical
-        // 230 x 408 window, WindowServer reports the 44 x 104 thumbnail.
-        let logical = Frame {
-            x: 414.0,
-            y: 560.0,
-            width: 230.0,
-            height: 408.0,
-        };
-        let thumbnail = Frame {
-            x: 3381.0,
-            y: 1123.0,
-            width: 44.0,
-            height: 104.0,
-        };
+    fn the_size_is_written_only_when_it_changes() {
+        let logical = AT([414.0, 560.0, 230.0, 408.0]);
+        let moved = AT([-1100.0, 150.0, 230.0, 408.0]);
+        let sized = AT([414.0, 560.0, 500.0, 408.0]);
+        // Stage Manager: AX keeps the size, WindowServer reports a thumbnail.
+        let thumbnail = AT([3381.0, 1123.0, 44.0, 104.0]);
         assert!(thumbnail.is_thumbnail_of(logical));
-        assert!(!Frame {
-            width: 229.,
-            height: 407.,
-            ..logical
+        assert!(!AT([414.0, 560.0, 229.0, 407.0]).is_thumbnail_of(logical));
+        let empty = AT([0.0, 0.0, 0.0, 408.0]);
+        for (to, ax, server, resized) in [
+            (moved, Some(logical), Some(logical), false),
+            (moved, Some(logical), Some(thumbnail), false),
+            (sized, Some(logical), Some(logical), true),
+            // Without a usable AX frame WindowServer's counts.
+            (moved, None, Some(logical), false),
+            (moved, Some(empty), Some(logical), false),
+            (moved, None, None, true),
+        ] {
+            let first = initial_writes(to, ax, server);
+            assert_eq!((first.position, first.size), (true, resized));
         }
-        .is_thumbnail_of(logical));
-        let move_to_agent_display = Frame {
-            x: -1100.0,
-            y: 150.0,
-            ..logical
-        };
-        assert_eq!(
-            initial_mutations(move_to_agent_display, Some(logical), Some(thumbnail)),
-            &POSITION_ONLY
-        );
-    }
-
-    #[test]
-    fn initial_pass_falls_back_to_window_server_without_a_usable_ax_frame() {
-        let window_server = Frame {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        let empty_ax = Frame {
-            width: 0.0,
-            ..window_server
-        };
-        for ax in [None, Some(empty_ax)] {
-            assert_eq!(
-                initial_mutations(window_server, ax, Some(window_server)),
-                &POSITION_ONLY
-            );
+        // A correction writes only what did not settle.
+        for (to, position, size) in [
+            (moved, true, false),
+            (sized, false, true),
+            (logical, false, false),
+        ] {
+            assert_eq!(corrective_writes(to, logical), Writes { position, size });
         }
-        assert_eq!(
-            initial_mutations(window_server, None, None),
-            &FRAME_MUTATION_ORDER
-        );
-    }
-
-    #[test]
-    fn corrective_pass_updates_only_the_component_that_did_not_settle() {
-        let requested = Frame {
-            x: 10.0,
-            y: 20.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        assert_eq!(
-            corrective_mutations(
-                requested,
-                Frame {
-                    x: 30.0,
-                    y: 40.0,
-                    ..requested
-                }
-            ),
-            &POSITION_ONLY
-        );
-        assert_eq!(
-            corrective_mutations(
-                requested,
-                Frame {
-                    width: 900.0,
-                    height: 700.0,
-                    ..requested
-                }
-            ),
-            &SIZE_ONLY
-        );
     }
 
     #[test]
@@ -596,9 +458,10 @@ mod tests {
         let to = Placement {
             pid: std::process::id(),
             window_id: 1,
-            frame: Frame::from([0.0, 0.0, 800.0, 600.0]),
+            frame: AT([0.0, 0.0, 800.0, 600.0]),
         };
         let refused = apply(&to, Operation::Direct);
-        assert_eq!(refused.unwrap_err(), FrameFault::OwnWindow);
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.fault().unwrap().reason, Some("own_window"));
     }
 }

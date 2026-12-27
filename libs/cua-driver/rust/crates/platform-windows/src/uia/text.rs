@@ -4,12 +4,14 @@
 //! Reading and writing text through UI Automation, off the input queue.
 
 use super::{fg_bypass::run_with_uwp_bypass, snapshot::RetainedElement};
+use cua_driver_core::os_backend::{Refusal, RefusalCode};
 use std::mem::ManuallyDrop;
-use windows::core::{Interface, BSTR};
+use windows::core::{Interface, BOOL, BSTR};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationRangeValuePattern, IUIAutomationTextPattern,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    UIA_ComboBoxControlTypeId, UIA_RangeValuePatternId, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_ComboBoxControlTypeId, UIA_IsReadOnlyAttributeId, UIA_RangeValuePatternId,
+    UIA_TextPatternId, UIA_ValuePatternId,
 };
 
 pub(crate) struct ValueWrite {
@@ -119,7 +121,7 @@ pub(crate) enum ValueSet {
 pub(crate) enum ValueRefused {
     /// The element has neither pattern, or its provider refused the write.
     NoRoute(String),
-    Failed(anyhow::Error),
+    Failed(Refusal),
 }
 
 /// Replace the element's value through ValuePattern, or RangeValuePattern.
@@ -155,22 +157,47 @@ pub(crate) fn set(
     if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_RangeValuePatternId) } {
         if let Ok(rv) = pattern.cast::<IUIAutomationRangeValuePattern>() {
             let parsed: f64 = value.parse().map_err(|_| {
-                ValueRefused::Failed(anyhow::anyhow!(
-                    "set_value: the element is a slider or another numeric range, so `value` \
-                     must be a number, not {value:?}."
-                ))
+                let detail = format!("the element is a numeric range, and {value:?} is no number");
+                ValueRefused::Failed(Refusal::new(RefusalCode::InvalidArguments, detail))
             })?;
             run_with_uwp_bypass(hwnd as isize, || unsafe { rv.SetValue(parsed) })
-                .map_err(|error| ValueRefused::Failed(error.into()))?;
+                .map_err(|error| ValueRefused::Failed(Refusal::failed(error.to_string())))?;
             return Ok(ValueSet::RangeValuePattern);
         }
     }
     Err(ValueRefused::NoRoute(match refused {
         Some(error) => format!("its UIA ValuePattern refused the write ({error})"),
-        None => "it has no UIA ValuePattern or RangeValuePattern (`click` is for a check box, a \
-                 radio button or a list item)"
-            .into(),
+        None => "it has no UIA ValuePattern or RangeValuePattern".into(),
     }))
+}
+
+/// Whether keys can give the element a value that can be read back: it is
+/// enabled, takes the focus and is writable. What a password field holds is
+/// not readable.
+pub(crate) fn takes_typing(element: &RetainedElement) -> bool {
+    let elem = view(element);
+    let yes = |flag: windows::core::Result<BOOL>| flag.is_ok_and(|flag| flag.as_bool());
+    unsafe {
+        if !yes(elem.CurrentIsEnabled())
+            || !yes(elem.CurrentIsKeyboardFocusable())
+            || !elem.CurrentIsPassword().is_ok_and(|flag| !flag.as_bool())
+        {
+            return false;
+        }
+        if let Some(value) = elem
+            .GetCurrentPattern(UIA_ValuePatternId)
+            .ok()
+            .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>().ok())
+        {
+            return value.CurrentIsReadOnly().is_ok_and(|flag| !flag.as_bool());
+        }
+        elem.GetCurrentPattern(UIA_TextPatternId)
+            .and_then(|pattern| pattern.cast::<IUIAutomationTextPattern>())
+            .and_then(|pattern| pattern.DocumentRange())
+            .and_then(|range| range.GetAttributeValue(UIA_IsReadOnlyAttributeId))
+            .and_then(|read_only| bool::try_from(&read_only))
+            .is_ok_and(|read_only| !read_only)
+    }
 }
 
 /// The element's own native window, which UI Automation reads live.
@@ -280,7 +307,7 @@ fn read_text_selection_split(elem: &IUIAutomationElement) -> Option<(String, Str
 /// Read a **specific cached element's** text value, for type_text read-back
 /// verification. Tries `ValuePattern.CurrentValue`, then `TextPattern`
 /// document text, then `WM_GETTEXT` for non-password native Win32 `Edit`
-/// controls. Unlike [`read_focused_value`] this is **focus-independent**: it
+/// controls, then the number of a slider. Unlike [`read_focused_value`] this is **focus-independent**: it
 /// reads the exact element the caller typed into, so it works whether or not
 /// the target is the foreground window. `None` if no text source is available.
 pub(crate) fn read_element_value(element: &RetainedElement) -> Option<String> {
@@ -312,6 +339,11 @@ pub(crate) fn read_element_value(element: &RetainedElement) -> Option<String> {
                     .map(|h| h.0 as isize)
                     .filter(|&h| h != 0)?;
                 crate::uia::read_win32_edit_text(native)
+            })
+            .or_else(|| {
+                let pattern = elem.GetCurrentPattern(UIA_RangeValuePatternId).ok()?;
+                let range = pattern.cast::<IUIAutomationRangeValuePattern>().ok()?;
+                Some(range.CurrentValue().ok()?.to_string())
             })
     }
 }

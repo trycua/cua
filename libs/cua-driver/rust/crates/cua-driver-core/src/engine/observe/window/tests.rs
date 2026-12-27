@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::{
-    accessibility::{Frame, Node},
+    accessibility::{Frame, Node, TreeText},
     action_record::ActionTransport,
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
@@ -35,13 +35,13 @@ const WINDOW: WindowTarget = WindowTarget {
 /// The caller of every read here that names no other.
 const SESSION: &str = "reader";
 
-type Shot = Result<WindowShot, ShotFault>;
+type Shot = Result<WindowShot, Refusal>;
 
-struct Desktop {
+pub(crate) struct Desktop {
     store: Observations<Payload>,
     captures: CaptureService,
     locked: bool,
-    verified: Result<(), WindowFault>,
+    verified: bool,
     /// What captures give in turn. The last one repeats.
     shots: Vec<fn() -> Shot>,
     taken: Mutex<usize>,
@@ -52,6 +52,8 @@ struct Desktop {
     bound: bool,
     /// Both halves of a read wait here for each other.
     together: Option<Barrier>,
+    /// What input does, in the tests of `engine::act`.
+    pub acts: crate::engine::act::tests::Acts,
 }
 
 impl Default for Desktop {
@@ -60,7 +62,7 @@ impl Default for Desktop {
             store: Observations::new(),
             captures: CaptureService::default(),
             locked: false,
-            verified: Ok(()),
+            verified: true,
             shots: vec![|| Ok(image())],
             taken: Mutex::default(),
             walks: Mutex::default(),
@@ -68,11 +70,12 @@ impl Default for Desktop {
             page_pending: false,
             bound: true,
             together: None,
+            acts: Default::default(),
         }
     }
 }
 
-struct Fake<const OS: char>(Arc<Desktop>);
+pub(crate) struct Fake<const OS: char>(pub Arc<Desktop>);
 
 impl<const OS: char> Clone for Fake<OS> {
     fn clone(&self) -> Self {
@@ -127,8 +130,9 @@ impl<const OS: char> OsBackend for Fake<OS> {
         &self.0.store
     }
     type VerifiedWindow = WindowTarget;
-    fn verify_window(&self, target: WindowTarget) -> Result<WindowTarget, WindowFault> {
-        self.0.verified.clone().map(|()| target)
+    fn verify_window(&self, target: WindowTarget) -> Result<WindowTarget, Refusal> {
+        let missing = || Refusal::new(RefusalCode::WindowNotFound, "no such window");
+        self.0.verified.then_some(target).ok_or_else(missing)
     }
     fn walk_tree(&self, _: &WindowTarget, walk: &TreeWalk) -> RawTree<Payload> {
         self.0.meet();
@@ -137,7 +141,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
         RawTree {
             nodes: Box::new(TwoRows),
             snapshot: self.0.bound.then(|| Payload(vec![1])),
-            markdown: "- [0] button \"OK\"\n".to_owned(),
+            text: self.tree_text(),
             walk: WalkOutcome {
                 stop: None,
                 ..WalkOutcome::timed_out(walk.timeout_ms, Duration::ZERO)
@@ -154,7 +158,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
         let shot = shots[(*taken).min(shots.len() - 1)]();
         *taken += 1;
         let attempt = ShotAttempt {
-            backend: ShotBackend::Screencapturekit,
+            backend: "backend",
             ms: 3,
             outcome: match shot {
                 Ok(_) => AttemptOutcome::Ok,
@@ -168,7 +172,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
             attempts: vec![attempt],
         }
     }
-    fn window_facts(&self, _: &WindowTarget) -> Result<WindowFacts, WindowFault> {
+    fn window_facts(&self, _: &WindowTarget) -> Result<WindowFacts, Refusal> {
         Ok(WindowFacts {
             app: "Editor".to_owned(),
             title: "notes.txt".to_owned(),
@@ -213,20 +217,21 @@ impl<const OS: char> OsBackend for Fake<OS> {
     async fn launch(&self, _: Launch) -> Result<Launched, Refusal> {
         unimplemented!()
     }
-    fn terminate(&self, _: u32) -> Result<Terminated, KillFault> {
+    fn terminate(&self, _: u32) -> Result<Terminated, Refusal> {
         unimplemented!()
     }
     fn windows(&self, _: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
         unimplemented!()
     }
-    type ForegroundGuard = Activation;
-    async fn acquire_foreground(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
+    async fn bring_forward(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
         unimplemented!()
     }
-    fn set_frame(&self, _: &Self::VerifiedWindow, _: Rect) -> Result<FrameReadback, FrameFault> {
-        unimplemented!()
+    type Front = &'static str;
+    type ForegroundGuard = crate::engine::act::tests::Guard;
+    fn acquire_foreground(&self, front: &'static str) -> Result<Self::ForegroundGuard, Refusal> {
+        self.0.acts.acquire(front)
     }
-    async fn menu(&self, _: Menu) -> Result<DeliveryOutcome, Refusal> {
+    fn set_frame(&self, _: &Self::VerifiedWindow, _: Rect) -> Result<FrameReadback, Refusal> {
         unimplemented!()
     }
     fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
@@ -244,23 +249,6 @@ impl<const OS: char> OsBackend for Fake<OS> {
     async fn permissions(&self, _: PermissionRequest) -> PermissionReport {
         unimplemented!()
     }
-    async fn write_value(&self, _: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
-        unimplemented!()
-    }
-}
-
-#[async_trait]
-impl<const OS: char, T: Send + Sync + 'static> Perform<T> for Fake<OS> {
-    type Aim = ();
-    async fn aim(&self, _: &Input<Self, T>) -> Result<(), Refusal> {
-        unimplemented!()
-    }
-    async fn behind(&self, _: Input<Self, T>, _: ()) -> Result<DeliveryOutcome, Refusal> {
-        unimplemented!()
-    }
-    async fn in_front(&self, _: Input<Self, T>, _: ()) -> Result<DeliveryOutcome, Refusal> {
-        unimplemented!()
-    }
 }
 
 /// Two rows, one of them actionable.
@@ -271,6 +259,7 @@ impl NativeTree for TwoRows {
         let button = Node {
             index: Some(0),
             role: "button",
+            name: Some("OK"),
             title: Some("OK"),
             label: Some("OK"),
             frame: Some(Frame::Pixels(12, 22, 4, 2)),
@@ -290,16 +279,16 @@ impl NativeTree for TwoRows {
 
 fn source(platform: Platform) -> TreeSource {
     match platform {
-        Platform::Macos => TreeSource::Ax {
-            scope: AxScope::Matched,
+        Platform::Macos => TreeSource::App {
+            scope: TreeScope::Matched,
             launch_wait: Duration::ZERO,
         },
-        Platform::Windows => TreeSource::Uia {
+        Platform::Windows => TreeSource::Window {
             barred: None,
-            msaa: false,
+            legacy: false,
             occluded: false,
         },
-        Platform::Linux => TreeSource::Atspi(AtspiSource {
+        Platform::Linux => TreeSource::Process(ProcessTree {
             trusted: true,
             window_scoped: true,
             bounds_complete: true,
@@ -326,11 +315,11 @@ fn image() -> WindowShot {
 }
 
 fn failed() -> Shot {
-    Err(ShotFault::Failed("busy".to_owned()))
+    Err(Refusal::new(RefusalCode::CaptureUnavailable, "busy"))
 }
 
 fn minimized() -> Shot {
-    Err(ShotFault::Minimized("minimized".to_owned()))
+    Err(Refusal::new(RefusalCode::WindowMinimized, "minimized"))
 }
 
 impl Desktop {
@@ -344,6 +333,15 @@ impl Desktop {
 impl<const OS: char> Fake<OS> {
     fn on(desktop: Desktop) -> Self {
         Self(Arc::new(desktop))
+    }
+
+    fn tree_text(&self) -> TreeText {
+        let rows: Vec<_> = TwoRows
+            .rows()
+            .take(1)
+            .map(|row| (0, row.text(Self::PLATFORM)))
+            .collect();
+        TreeText::of(&rows)
     }
 
     fn shooting(shot: fn() -> Shot) -> Self {
@@ -439,22 +437,22 @@ fn each_platform_keeps_its_response_layout() {
 
     let macos = [
         "<image/png>",
-        &format!("window_id=9 pid=4 size=4x2 elements=1 {IDS}\n\n{ROW}\n"),
-        wire::page_pending(Platform::Macos),
+        &format!("window_id=9 pid=4 size=4x2 elements=1 walk_ms=0 {IDS}\n\n{ROW}\n"),
+        wire::observe::PAGE_PENDING,
         STALE,
         OVERLAY_NOTE,
     ];
     assert_eq!(read_twice::<MACOS>(), macos);
     let linux = [
-        &format!("window_id=9 pid=4 elements=1 walk_ms=0 size=4x2 {IDS}\n\n{ROW} @(2,1) 2x1\n"),
-        wire::page_pending(Platform::Linux),
+        &format!("window_id=9 pid=4 elements=1 walk_ms=0 size=4x2 {IDS}\n\n{ROW} [actions=[]] @(2,1) 2x1\n"),
+        wire::observe::PAGE_PENDING,
         STALE,
         "<image/png>",
         OVERLAY_NOTE,
     ];
     assert_eq!(read_twice::<LINUX>(), linux);
     let windows = [
-        &format!("window_id=9 pid=4 elements=1 size=4x2 {IDS}\n\n{ROW}\n"),
+        &format!("window_id=9 pid=4 elements=1 walk_ms=0 size=4x2 {IDS}\n\n{ROW}\n"),
         STALE,
         "<image/png>",
         OVERLAY_NOTE,
@@ -502,7 +500,7 @@ fn a_read_publishes_its_rows_its_image_and_what_the_window_is() {
         assert_eq!(label, (OS != LINUX).then_some("Ready"));
         assert_eq!(os.frame(), Ok(2.0));
         let timed = data["timings_ms"]["capture_attempts"][0]["backend"].as_str();
-        assert_eq!(timed, (OS == MACOS).then_some("screencapturekit"));
+        assert_eq!(timed, Some("backend"));
         assert_eq!(data.get("screenshot_scale").is_some(), OS == MACOS);
     }
     check::<LINUX>();
@@ -600,21 +598,15 @@ fn a_file_replaces_the_inline_image() {
     check::<WINDOWS>();
 }
 
-/// Linux ends the call when it has no image to save. The others report it
-/// beside the tree.
 #[test]
-fn an_unsaved_image_follows_the_platform_s_choice() {
+fn an_image_that_can_t_be_saved_is_reported_beside_the_tree() {
     let directory = tempfile::tempdir().unwrap();
     let args = json!({"screenshot_out_file": directory.path().join("missing/shot.png")});
-    let ended = Fake::<LINUX>::default().answer(args.clone());
-    assert_eq!(ended["isError"], true);
-    assert!(parts(&ended)[0].starts_with("Capture error: "), "{ended}");
-
-    let os = Fake::<MACOS>::default();
-    let response = os.answer(args);
-    let data = &response["structuredContent"];
-    assert_eq!(data["screenshot_error"]["code"], "px_capture_unavailable");
+    let os = Fake::<LINUX>::default();
+    let data = os.answer(args)["structuredContent"].clone();
+    assert_eq!(data["screenshot_error"]["effect"], "none");
     assert_eq!(data["screenshot_frame_valid"], false);
+    assert_eq!(data["element_count"], 1);
     assert_eq!(os.frame().unwrap_err()["reason"], "capture_failed");
 }
 
@@ -648,48 +640,33 @@ fn a_locked_screen_withholds_the_image_and_keeps_the_tree() {
 
 #[test]
 fn a_failed_capture_is_explained_beside_the_tree() {
-    fn check<const OS: char>() -> Vec<String> {
+    fn check<const OS: char>() {
         let os = Fake::<OS>::shooting(minimized);
         os.seed(Some(2.));
         let response = os.answer(json!({}));
         let data = &response["structuredContent"];
-        // Windows has never published more than the reason.
-        let error = &data["screenshot_error"];
-        let reason = if OS == WINDOWS {
-            error
-        } else {
-            &error["reason"]
-        };
-        assert_eq!(reason, "minimized");
-        let valid = (OS != WINDOWS).then_some(&Value::Bool(false));
-        assert_eq!(data.get("screenshot_frame_valid"), valid);
+        assert_eq!(data["screenshot_error"]["code"], "window_minimized");
+        assert_eq!(data["screenshot_frame_valid"], false);
         assert_eq!(os.frame().unwrap_err()["reason"], "capture_failed");
-        parts(&response).split_off(1)
+        let text = parts(&response).concat();
+        assert!(
+            text.contains("Screenshot unavailable: window_minimized: minimized."),
+            "{text}"
+        );
     }
-    assert!(check::<MACOS>()[0].starts_with("Screenshot unavailable (window_minimized"));
-    assert_eq!(check::<LINUX>().len(), 1, "the snapshot it replaced");
-    assert_eq!(check::<WINDOWS>()[1], "screenshot unavailable: minimized");
+    check::<LINUX>();
+    check::<MACOS>();
+    check::<WINDOWS>();
 }
 
 #[test]
-fn a_read_with_neither_tree_nor_image_says_so() {
-    fn answer<const OS: char>() -> Value {
-        Fake::<OS>::shooting(minimized).answer(json!({"include_accessibility_tree": false}))
-    }
-    let macos = "No content produced (neither AX tree nor screenshot succeeded)";
-    let linux = "No content produced for window_id 9: the accessibility tree was skipped \
-                 (include_accessibility_tree:false) and no screenshot could be captured \
-                 (minimized).";
-    for (response, text) in [(answer::<MACOS>(), macos), (answer::<LINUX>(), linux)] {
-        assert_eq!(response["isError"], true);
-        assert_eq!(parts(&response), [text]);
-        let data = &response["structuredContent"];
-        assert_eq!(data["screenshot_error"]["reason"], "minimized");
-        assert_eq!(data["window_title"], "notes.txt");
-    }
-    let windows = answer::<WINDOWS>();
-    assert!(windows.get("isError").is_none());
-    assert_eq!(parts(&windows), ["screenshot unavailable: minimized"]);
+fn a_read_with_neither_tree_nor_image_ends_in_the_refusal_of_the_image() {
+    let args = json!({"include_accessibility_tree": false});
+    let response = Fake::<WINDOWS>::shooting(minimized).answer(args);
+    assert_eq!(response["isError"], true);
+    let data = &response["structuredContent"];
+    assert_eq!(data["code"], "window_minimized");
+    assert_eq!((&data["pid"], &data["window_id"]), (&json!(4), &json!(9)));
 }
 
 /// A provider that never answers costs the read its tree, not its image.
@@ -724,7 +701,7 @@ fn an_unanswered_walk_ends_the_call_only_without_an_image() {
         let walked = Some(Walked {
             tree,
             bound: false,
-            shortfall: Some(Shortfall::Unresponsive),
+            shortfall: Some(Shortfall::unresponsive()),
             unanswered: Some(waited),
         });
         let observed = Observed {
@@ -746,8 +723,8 @@ fn an_unanswered_walk_ends_the_call_only_without_an_image() {
     };
     assert!(answer(Ok(image())).unwrap().is_error.is_none());
     assert_eq!(os.frame(), Ok(2.0));
-    let refused = answer(failed()).unwrap_err().to_string();
-    assert!(refused.contains("did not return within 11 s"), "{refused}");
+    let refused = answer(failed()).unwrap_err();
+    assert_eq!(refused.code(), "app_unresponsive");
     assert_eq!(os.frame().unwrap_err()["reason"], "capture_failed");
 }
 
@@ -764,10 +741,10 @@ fn a_capture_is_retaken_once_when_it_does_not_match_the_window() {
     fn whole() -> Shot {
         Ok(image())
     }
-    for (shots, taken, error) in [
+    for (shots, taken, reason) in [
         (vec![resized as fn() -> Shot, whole], 2, None),
-        (vec![resized], 2, Some("px_frame_mismatch")),
-        (vec![failed, whole], 1, Some("px_capture_unavailable")),
+        (vec![resized], 2, Some(FRAME_MISMATCH)),
+        (vec![failed, whole], 1, None),
     ] {
         let os = Fake::<MACOS>::on(Desktop {
             shots,
@@ -775,7 +752,7 @@ fn a_capture_is_retaken_once_when_it_does_not_match_the_window() {
         });
         let data = os.answer(json!({}))["structuredContent"].clone();
         assert_eq!(*os.0.taken.lock().unwrap(), taken);
-        assert_eq!(data["screenshot_error"]["code"].as_str(), error);
+        assert_eq!(data["screenshot_error"]["reason"].as_str(), reason);
         let attempts = data["timings_ms"]["capture_attempts"].as_array().unwrap();
         assert_eq!(attempts.len(), taken);
         assert_eq!(attempts[taken - 1]["retake"] == true, taken == 2);
@@ -832,13 +809,13 @@ fn an_unchanged_read_names_the_focused_row() {
 #[test]
 fn a_window_the_os_does_not_vouch_for_is_not_read() {
     let os = Fake::<LINUX>::on(Desktop {
-        verified: Err(WindowFault::NotFound { pid_alive: true }),
+        verified: false,
         ..Desktop::default()
     });
     let refused = os.answer(json!({}));
     assert_eq!(refused["isError"], true);
     let data = &refused["structuredContent"];
-    assert_eq!(data["code"], "window_id_not_found");
+    assert_eq!(data["code"], "window_not_found");
     assert_eq!((&data["pid"], &data["window_id"]), (&json!(4), &json!(9)));
     assert!(os.0.walks.lock().unwrap().is_empty());
     assert_eq!(*os.0.taken.lock().unwrap(), 0);
@@ -885,10 +862,15 @@ fn a_pid_s_only_window_is_read_and_several_are_the_caller_s_choice() {
     let several = refused(listed(vec![window(5), window(6)]));
     assert_eq!(several["code"], "ambiguous_window_target");
     assert_eq!(several["effect"], "refused");
-    assert_eq!(several["candidates"][1]["window_id"], 6);
+    assert!(several["refusal"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("window_id 6"));
     let none = chosen(4, listed(Vec::new())).unwrap_err().to_string();
-    assert!(none.starts_with("No windows found for pid 4."), "{none}");
-    assert!(none.ends_with("Wayland hides others."), "{none}");
+    assert!(
+        none.contains("pid 4 has no window (Wayland hides others.)"),
+        "{none}"
+    );
 }
 
 /// One cap delivers what capping to the caller's limit first and to the pixel

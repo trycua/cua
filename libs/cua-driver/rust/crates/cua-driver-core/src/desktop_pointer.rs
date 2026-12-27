@@ -17,10 +17,7 @@
 //! page without the user's pointer, instead of recommending foreground.
 //! Points over no window, or over the frontmost app, are unchanged.
 
-use crate::{
-    delivery::DeliveryMode,
-    os_backend::{Event, Refusal, Withheld},
-};
+use crate::{action_record::EscalationKind, delivery::DeliveryMode, os_backend::Refusal};
 
 /// The window under a desktop point, as the guard needs it.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,21 +74,21 @@ fn refusal(
     if frontmost == Some(under.pid) {
         return None;
     }
-    let event = match tool {
-        "hover" => Event::Move,
-        "drag" => Event::Drag,
-        "scroll" => Event::Scroll,
-        _ => Event::Click,
+    let app = &under.app_name;
+    let refusal = Refusal::background(format!(
+        "a desktop {tool} moves the user's pointer, and ({x:.0}, {y:.0}) is over {app}, which is \
+         behind the app in front; target that window instead"
+    ));
+    let way = if under.chromium {
+        EscalationKind::RetryWithPageAction
+    } else {
+        EscalationKind::RetryWithForegroundDelivery
     };
-    let withheld = Withheld::UserPointer {
-        event,
-        at: (x, y),
-        pid: under.pid as u32,
-        window: under.window_id,
-        app: under.app_name.clone(),
-        browser: under.chromium,
-    };
-    Some(withheld.into())
+    Some(
+        refusal
+            .escalate(way)
+            .target(under.pid as u32, under.window_id),
+    )
 }
 
 #[cfg(test)]
@@ -119,39 +116,24 @@ mod tests {
     #[test]
     fn a_desktop_move_over_a_background_chrome_names_the_browser_route() {
         let refusal = refusal("hover", (384.0, 490.0), &chrome(), Some(1)).expect("refuses");
-        let message = refusal.to_string();
-        assert!(message.contains("Nothing was sent"));
-        assert!(message.contains("get_browser_state with pid 8601 and window_id 659"));
-        assert!(message.contains("browser_cdp (Input.dispatchMouseEvent"));
-        assert!(message.contains("detail.next_call"));
-        assert!(!message.contains("delivery_mode:\"foreground\""));
         let structured = refusal.fields();
         assert_eq!(structured["code"], "background_unavailable");
-        assert_eq!(structured["event_kind"], "pointer_move");
         assert_eq!(structured["escalation"]["recommended"], "page");
-        assert_eq!(structured["next_call"]["tool"], "get_browser_state");
-        assert_eq!(structured["next_call"]["arguments"]["window_id"], 659);
+        assert_eq!(structured["window_id"], 659);
+        assert!(!refusal.to_string().contains("delivery_mode"));
     }
 
     #[test]
     fn a_desktop_pointer_action_over_another_background_app_offers_a_window_target() {
-        for (tool, kind) in [
-            ("hover", "pointer_move"),
-            ("click", "click"),
-            ("drag", "drag"),
-            ("scroll", "scroll"),
-        ] {
-            let refusal = refusal(tool, (10.0, 10.0), &editor(), Some(1)).expect("refuses");
-            let message = refusal.to_string();
-            assert!(message.starts_with(tool), "{message}");
-            assert!(message.contains("target {kind:\"window\", pid:4242, window_id:77}"));
-            assert!(message.contains("delivery_mode:\"foreground\" only when"));
-            let structured = refusal.fields();
-            assert_eq!(structured["code"], "background_unavailable");
-            assert_eq!(structured["event_kind"], kind);
-            assert_eq!(structured["escalation"]["recommended"], "foreground");
-            assert_eq!(structured["window"]["pid"], 4242);
-        }
+        let refusal = refusal("drag", (10.0, 10.0), &editor(), Some(1)).expect("refuses");
+        let message = refusal.to_string();
+        assert!(message.contains("a desktop drag") && message.contains("over Editor"));
+        let structured = refusal.fields();
+        assert_eq!(structured["escalation"]["recommended"], "foreground");
+        assert_eq!(
+            (&structured["pid"], &structured["window_id"]),
+            (&4242.into(), &77.into())
+        );
     }
 
     #[test]
@@ -228,7 +210,7 @@ mod tests {
         )
         .await
         .expect_err("background app must be refused");
-        assert_eq!(err.code().as_deref(), Some("background_unavailable"));
+        assert_eq!(err.code(), "background_unavailable");
 
         // Foreground delivery and empty points return Ok(None) without reading.
         for (points, delivery) in [

@@ -24,9 +24,8 @@ use cua_driver_core::{
     accessibility::{Frame, Node},
     background_input::{BackgroundAction, BackgroundTargetFacts},
     os_backend::{
-        AxEnumeration, AxScope, NativeFacts, NativeTree, Pid, RawTree, Renderer, ShotRead,
-        ShotRequest, TreeSource, TreeWalk, Verified, WindowFacts, WindowFault, WindowId,
-        WindowTarget,
+        NativeFacts, NativeTree, RawTree, Refusal, RefusalCode, Renderer, ShotRead, ShotRequest,
+        TreeCount, TreeScope, TreeSource, TreeWalk, Verified, WindowFacts, WindowId, WindowTarget,
     },
     walk_defaults::WalkLimits,
 };
@@ -59,25 +58,33 @@ impl Verified for Window {
 }
 
 /// `target` as WindowServer describes it now, if it still is what it names.
-fn look_up(target: WindowTarget) -> Result<WindowDescription, WindowFault> {
-    let seen = u32::try_from(target.window.0)
-        .ok()
-        .and_then(describe_window);
-    let owned = seen.filter(|seen| seen.pid > 0);
-    match owned {
-        Some(seen) if seen.pid as u32 == target.pid.0 => Ok(seen),
-        Some(seen) => Err(WindowFault::OwnedBy {
-            pid: Pid(seen.pid as u32),
-            app: Some(seen.app_name),
-        }),
-        None => Err(WindowFault::NotFound {
-            pid_alive: i32::try_from(target.pid.0)
-                .is_ok_and(crate::os::window_target::process_exists),
-        }),
-    }
+fn look_up(target: WindowTarget) -> Result<WindowDescription, Refusal> {
+    let (pid, window) = (target.pid.0, target.window.0);
+    let seen = u32::try_from(window).ok().and_then(describe_window);
+    let refused = match seen.filter(|seen| seen.pid > 0) {
+        Some(seen) if seen.pid as u32 == pid => return Ok(seen),
+        Some(seen) => Refusal::new(
+            RefusalCode::WindowPidMismatch,
+            format!(
+                "window {window} belongs to {} (pid {})",
+                seen.app_name, seen.pid
+            ),
+        ),
+        None if i32::try_from(pid).is_ok_and(crate::os::window_target::process_exists) => {
+            Refusal::new(
+                RefusalCode::WindowNotFound,
+                format!("window {window} does not exist"),
+            )
+        }
+        None => Refusal::new(
+            RefusalCode::WindowNotFound,
+            format!("window {window} does not exist, and pid {pid} is not running"),
+        ),
+    };
+    Err(refused.target(pid, window))
 }
 
-pub(crate) fn verify(target: WindowTarget) -> Result<Window, WindowFault> {
+pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
     let seen = look_up(target)?;
     crate::events::adopt_observed_window(&seen);
     Ok(Window {
@@ -104,7 +111,7 @@ impl NativeTree for Rows {
     }
 }
 
-impl From<AXEnumerationSummary> for AxEnumeration {
+impl From<AXEnumerationSummary> for TreeCount {
     fn from(seen: AXEnumerationSummary) -> Self {
         Self {
             children_count: seen.children_count,
@@ -130,17 +137,17 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
     let matched = tree.window_scope == Some(WindowScope::Matched);
     let seen = tree.ax_enumeration.take().map(Into::into);
     let scope = match tree.window_scope {
-        Some(WindowScope::Matched) => AxScope::Matched,
+        Some(WindowScope::Matched) => TreeScope::Matched,
         Some(WindowScope::AxUnresolved {
             ax_window_count,
             ax_windows_error,
-        }) => AxScope::Unresolved {
+        }) => TreeScope::Unresolved {
             windows: ax_window_count,
             error: ax_windows_error.map(|code| (code, ax_error_name(code))),
             seen,
         },
         // It closed as the walk began; the read after the walk says so.
-        _ => AxScope::Unresolved {
+        _ => TreeScope::Unresolved {
             windows: 0,
             error: None,
             seen,
@@ -152,11 +159,11 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
     }
     RawTree {
         snapshot: matched.then(|| AxSnapshot::from_nodes(&tree.nodes)),
-        markdown: tree.tree_markdown,
+        text: tree.text,
         walk: tree.walk,
         complete: !tree.truncated,
         page_pending: matched && !page && web_content_pending(pid),
-        source: TreeSource::Ax {
+        source: TreeSource::App {
             scope,
             launch_wait: Duration::from_millis(tree.launch_wait_ms),
         },
@@ -172,7 +179,7 @@ pub(crate) fn capture(window: &Window, request: ShotRequest) -> ShotRead {
     crate::capture::window(&window.seen, off_space, request)
 }
 
-pub(crate) fn facts(window: &Window) -> Result<WindowFacts, WindowFault> {
+pub(crate) fn facts(window: &Window) -> Result<WindowFacts, Refusal> {
     let now = look_up(window.target)?;
     crate::events::adopt_observed_window(&now);
     let bounds = &now.bounds;
@@ -224,7 +231,7 @@ pub(crate) fn host(window: &Window) -> Option<WindowId> {
 
 fn renderer(pid: i32) -> Renderer {
     if is_chromium(pid) {
-        Renderer::Chromium
+        Renderer::Web
     } else if own_renderer_app(pid) {
         Renderer::Own
     } else {
@@ -263,9 +270,7 @@ fn is_chromium(pid: i32) -> bool {
     tokens.any(browser)
 }
 
-/// Bundled frameworks of apps that draw with their own renderer, which can stop
-/// painting while the window is not visible: ANGLE (Chromium-based apps,
-/// WeChat), Electron, CEF and Qt.
+/// Frameworks of apps that draw themselves, which can stop painting while the window is hidden.
 const OWN_RENDERER_FRAMEWORKS: &[&str] = &[
     "Chromium Embedded Framework.framework",
     "Electron Framework.framework",

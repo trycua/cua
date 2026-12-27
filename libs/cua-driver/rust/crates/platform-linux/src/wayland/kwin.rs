@@ -55,23 +55,18 @@ impl WaylandCompositor for Adapter {
         })
     }
 
-    fn with_focus(
-        &self,
-        req: Request<'_>,
-        target: Window,
-        body: &mut Body<'_>,
-    ) -> Outcome<Focused> {
+    fn focus(&self, _req: Request<'_>, target: Window) -> Outcome<Focused> {
         let id = target.id;
         if kwin_capture::knows_window(id) {
             if !kwin_gate::ready(id) {
                 return Outcome::Refused(kwin_gate::unavailable(id));
             }
-            // Activation runs inside the input gate, so focus confirmed for
-            // the target stays bound to it: input that would reach another
-            // window if focus moves again is held back and fails the call.
-            return crate::interaction::transaction(
-                req,
-                &mut (),
+            // The guard activates the target inside the input gate, so focus
+            // confirmed for it stays bound to it: input that would reach
+            // another window if focus moves again is held back and fails the
+            // call.
+            return crate::interaction::take_focus(
+                (),
                 |()| {
                     let owner = kwin_capture::popup_owner(id)
                         .and_then(|uuid| kwin_capture::known_id_for(&uuid));
@@ -79,17 +74,11 @@ impl WaylandCompositor for Adapter {
                     Ok(Some(prior))
                 },
                 |(), _| Ok(()),
-                |req| {
-                    kwin_gate::gated(req, id, |req| {
-                        gate::armed(req, id)?.activate(req, Some(target.pid))?;
-                        body(req)
-                    })
-                },
                 |(), prior, _cleanup| {
                     prior.map_or(Ok(()), |prior| kwin_capture::activate(prior, None))
                 },
             )
-            .map(|()| Focused::Ran)
+            .map(Focused::Held)
             .into();
         }
         let helper = kwin_helper::list_windows();

@@ -136,7 +136,7 @@ pub(crate) fn possible() -> bool {
 
 /// Run `body`, the input for `window`, inside the window's gate when it needs
 /// one: then the input reaches that window or nothing.
-pub(super) fn bound<T>(
+pub(crate) fn bound<T>(
     req: Request<'_>,
     window: Option<u64>,
     body: impl FnOnce(Request<'_>) -> Result<T>,

@@ -249,15 +249,14 @@ fn no_write_reaches_a_qt_single_line_field() {
                                "mode": "reject", "multiline": multiline});
             f.request(reset);
             let inserted = native::insert_text(f.child.id(), "AB").map(|written| assert!(written));
-            let typed = native::type_into_editable(f.child.id(), "CD");
             let set = f.set("EF");
             let actual = f.state();
             eprintln!(
                 "WRITE toolkit={toolkit:?} multiline={multiline} insert={inserted:?} \
-                 typed={typed:?} set={set:?} state={actual}"
+                 set={set:?} state={actual}"
             );
             if toolkit == Some("Qt") && !multiline {
-                for result in [inserted, typed, set] {
+                for result in [inserted, set] {
                     assert!(result.unwrap_err().is::<native::QtLineEditSetsText>());
                 }
                 assert_eq!(actual["inserts"], json!([]));
@@ -265,13 +264,9 @@ fn no_write_reaches_a_qt_single_line_field() {
                 assert_eq!(actual["text"], "");
             } else {
                 inserted.unwrap();
-                typed.unwrap();
                 set.unwrap();
                 assert_eq!(actual["sets"], 1, "{toolkit:?} multiline={multiline}");
-                assert_eq!(
-                    actual["text"], "ABCDEF",
-                    "{toolkit:?} multiline={multiline}"
-                );
+                assert_eq!(actual["text"], "ABEF", "{toolkit:?} multiline={multiline}");
             }
         }
     }

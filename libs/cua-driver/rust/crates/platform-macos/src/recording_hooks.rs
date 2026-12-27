@@ -67,7 +67,7 @@ impl EvidenceSource for Native {
             i64::from(pid),
             u64::from(resolved_wid),
             element_count,
-            &result.tree_markdown,
+            &result.text,
             &result.walk,
         )
     }

@@ -143,8 +143,7 @@ pub fn enforce_delivery_target(tool_name: &str, args: &Value) -> Result<(), Tool
         return Ok(());
     }
 
-    let withheld = crate::os_backend::Withheld::DesktopInBackground(message);
-    Err(crate::os_backend::Refusal::from(withheld).into())
+    Err(crate::os_backend::Refusal::background(message).into())
 }
 
 #[cfg(test)]

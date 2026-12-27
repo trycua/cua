@@ -28,6 +28,7 @@ use core_foundation::{
     string::CFString,
 };
 use cua_driver_contract::WindowKind;
+use cua_driver_core::os_backend::{Refusal, RefusalCode};
 use cua_driver_core::{desktop_state::desktop, window_target::z_index_from_front_to_back};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -68,6 +69,46 @@ pub(crate) struct WindowDescription {
     pub(crate) is_on_screen: bool,
     /// `kCGWindowAlpha`: 0 is fully transparent.
     pub(crate) alpha: f64,
+}
+
+/// An opaque window on screen, for tests.
+#[cfg(test)]
+pub(crate) fn fixture(window_id: u32, pid: i32, layer: i32, frame: [f64; 4]) -> WindowDescription {
+    let [x, y, width, height] = frame;
+    WindowDescription {
+        window_id,
+        pid,
+        app_name: format!("App{pid}"),
+        title: String::new(),
+        bounds: WindowBounds {
+            x,
+            y,
+            width,
+            height,
+        },
+        layer,
+        is_on_screen: true,
+        alpha: 1.0,
+    }
+}
+
+/// The same window as the window list gives it, for tests.
+#[cfg(test)]
+pub(crate) fn listed(window: WindowDescription) -> WindowInfo {
+    WindowInfo {
+        window_id: window.window_id,
+        pid: window.pid,
+        app_name: window.app_name,
+        title: window.title,
+        bounds: window.bounds,
+        layer: window.layer,
+        z_index: None,
+        is_on_screen: window.is_on_screen,
+        current_space_id: None,
+        on_current_space: None,
+        space_ids: None,
+        kind: Default::default(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +291,15 @@ pub(crate) fn windows_present_in_window_server(ids: &[u32]) -> Option<HashSet<u3
     Some(ids.filter(|id| asked.contains(id)).collect())
 }
 
+/// The refusal for a window WindowServer no longer lists.
+pub(crate) fn gone(window_id: u32) -> Refusal {
+    Refusal::new(
+        RefusalCode::WindowNotFound,
+        format!("window {window_id} is closed, stale or unknown"),
+    )
+    .target(None, u64::from(window_id))
+}
+
 /// `window_id` as a list would describe it, read without describing every
 /// window in the session, which takes milliseconds on a busy desktop.
 ///
@@ -368,10 +418,9 @@ fn with_spaces(pid: Option<i32>, layers: LayerFilter, on_screen_only: bool) -> W
                 && window.is_on_screen
                 && !crate::cursor::overlay::is_overlay_window(window.window_id)
         });
-        let known = normal.map(|window| window.window_id).collect();
-        crate::window_change_detector::record_known_windows_if_unchanged(
+        desktop().list(
             seen.windows_epoch,
-            &known,
+            normal.map(|window| window.window_id.into()),
         );
     }
     let described = described.unwrap_or_default();
@@ -462,6 +511,29 @@ fn rank(windows: &mut [WindowInfo], front_to_back: &[WindowDescription]) {
         window.z_index = places.get(&window.window_id).copied();
     }
     normalize_z_indices(windows);
+}
+
+/// Whether `target` is the top window of the frontmost app `front`, with no window of another app
+/// over it. `front_to_back` lists the normal windows on screen as id, app and frame.
+pub(crate) fn is_front_window<'a>(
+    front_to_back: impl Iterator<Item = (u32, i32, &'a WindowBounds)>,
+    target: u32,
+    front: i32,
+) -> bool {
+    let real = |bounds: &WindowBounds| bounds.width > 1.0 && bounds.height > 1.0;
+    let mut above = Vec::new();
+    for (id, pid, bounds) in front_to_back {
+        if id == target {
+            let covers = |over: &&WindowBounds| overlap_area(over, bounds) > 0.0;
+            return pid == front && real(bounds) && !above.iter().any(covers);
+        }
+        if pid != front {
+            above.push(bounds);
+        } else if real(bounds) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Renumber the windows with a known `z_index` to the shared contract:

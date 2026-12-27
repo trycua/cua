@@ -678,7 +678,7 @@ fn retiring_rows_with_captured_frame_reports_recorded_and_frame_captured() {
         Some("a"),
         Rows::Retire,
         FrameUpdate::Failed {
-            code: "px_capture_unavailable".into(),
+            code: "capture_unavailable".into(),
             timed_out: false,
         },
     );
@@ -738,12 +738,12 @@ fn a_failed_capture_retires_the_image_and_says_why() {
         (refused.structured_content.unwrap(), text)
     };
 
-    fail(30, rows(1), "px_capture_unavailable", true);
+    fail(30, rows(1), "capture_unavailable", true);
     let (data, text) = refusal(Some(30));
     assert_eq!(data["code"], "screenshot_context_missing");
     assert_eq!(data["effect"], "refused");
     assert_eq!(data["reason"], "capture_failed");
-    assert_eq!(data["capture_error_code"], "px_capture_unavailable");
+    assert_eq!(data["capture_error_code"], "capture_unavailable");
     assert_eq!(data["capture_timed_out"], true);
     assert!(data.get("hint").is_none());
     for part in ["timed out", "capture_timeout_ms", "screenshot_frame_valid"] {
@@ -767,7 +767,7 @@ fn a_failed_capture_retires_the_image_and_says_why() {
         .record_read(10, 32, Some("a"), rows(1), captured(2.0, SIZE))
         .id
         .unwrap();
-    let update = fail(32, Rows::Keep, "px_capture_unavailable", false);
+    let update = fail(32, Rows::Keep, "capture_unavailable", false);
     assert!(update.id.is_none() && !update.refreshed && update.invalidated.is_empty());
     assert_eq!(refusal(Some(32)).0["reason"], "capture_failed");
     assert_eq!(scale(&cache, 32, "b"), Some(2.0));

@@ -14,14 +14,14 @@ use crate::{
 use cua_driver_core::{
     accessibility::{Frame, Node},
     os_backend::{
-        AtspiSource, Extent, NativeFacts, NativeTree, OpenKind, OpenWindow, PidWindow, RawCapture,
-        RawTree, Renderer, ShotFault, ShotRequest, TreeSource, TreeWalk, Verified, WindowFacts,
-        WindowFault, WindowId, WindowShot, WindowTarget,
+        Extent, NativeFacts, NativeTree, OpenKind, OpenWindow, PidWindow, ProcessTree, RawCapture,
+        RawTree, Refusal, RefusalCode, Renderer, ShotRead, ShotRequest, TreeSource, TreeWalk,
+        Verified, WindowFacts, WindowId, WindowShot, WindowTarget,
     },
     screen_lock::capture_with_lock_preserving_fallback,
-    walk_budget::{WalkOutcome, WalkStop},
     walk_defaults::WalkLimits,
 };
+use std::borrow::Cow;
 
 /// The AT-SPI walker's own caps, which bound the saved walk defaults. It has
 /// no depth cap.
@@ -97,17 +97,27 @@ fn is_popup_of(x: &X, popup: &PopupWindow, pid: u32) -> bool {
     }
 }
 
-pub(crate) fn verify(target: WindowTarget) -> Result<Window, WindowFault> {
+fn refused(pid: u32, id: u64, code: RefusalCode, why: impl Into<Cow<'static, str>>) -> Refusal {
+    Refusal::new(code, why).target(pid, id)
+}
+
+fn not_found(pid: u32, id: u64) -> Refusal {
+    let why = "the process has no such window";
+    refused(pid, id, RefusalCode::WindowNotFound, why)
+}
+
+pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
     let (pid, id) = (target.pid.0, target.window.0);
-    let gone = |pid_alive| WindowFault::NotFound { pid_alive };
     if !proc_fs::is_process_live(pid) {
-        return Err(gone(false));
+        let why = "no such process";
+        return Err(refused(pid, id, RefusalCode::WindowNotFound, why));
     }
     let (info, x11) = if wayland::is_wayland() {
         (listed_toplevel(pid, id)?, None)
     } else {
         let x = X::open().map_err(|error| {
-            WindowFault::Unattributed(format!("cannot observe X11 window: {error}"))
+            let why = format!("cannot observe the X11 window: {error}");
+            refused(pid, id, RefusalCode::WindowPidMismatch, why)
         })?;
         let popup = x.popup_info(id);
         let owned = x11::window_belongs_to_pid_on(&x.conn, id, pid)
@@ -118,7 +128,7 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, WindowFault> {
                 .iter()
                 .any(|window| window.xid == id);
         if !owned {
-            return Err(gone(true));
+            return Err(not_found(pid, id));
         }
         let (info, over, covered) = inventory(&x, pid, id);
         let popup = popup.is_some();
@@ -141,7 +151,7 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, WindowFault> {
 
 /// The window as the compositor lists it. `None` when it listed it for the
 /// process earlier and does not now.
-fn listed_toplevel(pid: u32, id: u64) -> Result<Option<WindowInfo>, WindowFault> {
+fn listed_toplevel(pid: u32, id: u64) -> Result<Option<WindowInfo>, Refusal> {
     // ext-foreign-toplevel-list-v1 can name a window without its process, so
     // one unfiltered list has to tell that apart from a window that is gone.
     let nameless = wayland::ext_toplevel::identifier_for(id).is_some();
@@ -153,9 +163,9 @@ fn listed_toplevel(pid: u32, id: u64) -> Result<Option<WindowInfo>, WindowFault>
     }
     Err(if nameless && owner == Some(None) {
         let why = crate::foreign_toplevel_pid::unattributed_toplevel_message(pid, id);
-        WindowFault::Unattributed(why)
+        refused(pid, id, RefusalCode::WindowPidMismatch, why)
     } else {
-        WindowFault::NotFound { pid_alive: true }
+        not_found(pid, id)
     })
 }
 
@@ -241,20 +251,13 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AtspiSnapshot> {
     // controls when its lazy subtree changed between walks.
     let snapshot = atspi::snapshot_binds_window(pid, id, tree.window_scoped, tree.trusted)
         .then(|| AtspiSnapshot::from_nodes_with_bounds(&tree.nodes, &tree.bounds));
-    let reason = tree.truncation_reason.as_deref().and_then(WalkStop::named);
     RawTree {
         snapshot,
-        markdown: std::mem::take(&mut tree.tree_markdown),
-        walk: WalkOutcome {
-            timeout_ms: walk.timeout_ms,
-            stop: tree.truncated.then(|| reason.unwrap_or(WalkStop::Timeout)),
-            nodes_visited: tree.nodes_visited,
-            nodes_pending: tree.nodes_pending,
-            elapsed_ms: tree.elapsed_ms as u64,
-        },
+        walk: tree.outcome(walk.timeout_ms),
+        text: std::mem::take(&mut tree.text),
         complete: tree.trusted && !tree.truncated,
         page_pending: tree.web_content_pending,
-        source: TreeSource::Atspi(AtspiSource {
+        source: TreeSource::Process(ProcessTree {
             trusted: tree.trusted,
             window_scoped: tree.window_scoped,
             withheld: tree.withheld().is_some(),
@@ -267,7 +270,13 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AtspiSnapshot> {
     }
 }
 
-pub(crate) fn capture(window: &Window, request: ShotRequest) -> Result<WindowShot, ShotFault> {
+pub(crate) fn capture(window: &Window, request: ShotRequest) -> ShotRead {
+    take(window, request)
+        .map_err(|error| fault(window, error))
+        .into()
+}
+
+fn take(window: &Window, request: ShotRequest) -> anyhow::Result<WindowShot> {
     let (pid, id) = (window.target.pid.0, window.target.window.0);
     // A preview asks the compositor to scale the image down where it can.
     if request.image_only && request.cap > 0 && window.x11.is_none() {
@@ -298,7 +307,7 @@ pub(crate) fn capture(window: &Window, request: ShotRequest) -> Result<WindowSho
         ),
         None => own(),
     };
-    let (image, overlay) = captured.map_err(|error| fault(window, error))?;
+    let (image, overlay) = captured?;
     let native = image.dimensions()?;
     // Only X11 says where a window is in the units of its rows.
     let frame = window
@@ -314,23 +323,28 @@ pub(crate) fn capture(window: &Window, request: ShotRequest) -> Result<WindowSho
     })
 }
 
-fn fault(window: &Window, error: anyhow::Error) -> ShotFault {
-    if wayland::is_surface_identity_unproven(&error) {
-        ShotFault::Unidentified(error.to_string())
+fn fault(window: &Window, error: anyhow::Error) -> Refusal {
+    let id = window.target.window.0;
+    let code = if wayland::is_surface_identity_unproven(&error) {
+        RefusalCode::SurfaceIdentityUnproven
     } else if error.is::<wayland::WindowMinimized>() {
-        ShotFault::Minimized(error.to_string())
+        RefusalCode::WindowMinimized
     } else {
-        match ShotFault::from(error) {
+        // The lock screen has a code of its own.
+        let why = error.to_string();
+        let refusal = Refusal::from(error);
+        if !refusal.is(RefusalCode::OperationFailed) {
+            return refusal;
+        }
+        if window.x11.is_some() && !x11::window_exists(id) {
             // It went away while it was read (a document closed by the action
             // being observed): a stale target, not a capture failure.
-            ShotFault::Failed(_)
-                if window.x11.is_some() && !x11::window_exists(window.target.window.0) =>
-            {
-                ShotFault::Gone
-            }
-            fault => fault,
+            let why = "the window closed before it was captured";
+            return refused(window.target.pid.0, id, RefusalCode::WindowNotFound, why);
         }
-    }
+        return Refusal::new(RefusalCode::CaptureUnavailable, why).reason("px_capture_unavailable");
+    };
+    Refusal::new(code, error.to_string())
 }
 
 pub(crate) fn facts(window: &Window) -> WindowFacts {

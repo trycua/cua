@@ -23,9 +23,9 @@
 //! `same_app_dialog`. A toolkit keyboard grab held by an open menu cannot be
 //! undone without closing the menu, so it is reported as `grab_held_by`.
 
+use super::focus_report::{FocusGuardReport, SameAppWindow};
 use anyhow::{bail, ensure, Result};
 use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, OnDialog, Release, Window, Worker};
-use cua_driver_core::os_backend::{FocusGuardReport, SameAppWindow};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

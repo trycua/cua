@@ -2,15 +2,19 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
-    input::{FocusGuardReport, FocusSnapshot},
+    input::{
+        focus_report::{moves, FocusGuardReport},
+        FocusSnapshot,
+    },
     installed_apps::{list_installed_apps, InstalledApp},
+    proc_fs::{is_process_live, read_process_stat},
     wayland,
 };
 use cua_driver_core::{
     desktop_state::{foreground::operation_deadline, spawn_blocking, DesktopMode},
     os_backend::{
-        owner_of_launch, Launch, LaunchDetail, LaunchFault, LaunchOwner, LaunchRoute, LaunchSearch,
-        Launched, Refusal, WindowId, WindowRecord,
+        owner_of_launch, Launch, LaunchOwner, LaunchSearch, Launched, Refusal, WindowId,
+        WindowRecord,
     },
 };
 use std::{
@@ -47,32 +51,30 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
                 .collect(),
             _ => HashSet::new(),
         };
-        let started = start(launch)?;
-        Ok(follow(started, &before))
+        // Nothing ran, so nothing can have moved the focus.
+        let started =
+            start(launch).map_err(|error| Refusal::failed(error).reason("launch_failed"))?;
+        Ok::<_, Refusal>(follow(started, &before))
     })
     .await
     .map_err(Refusal::task)?;
 
-    let (launched, wait) = match done {
-        // Nothing ran, so nothing can have moved the focus.
-        Err(NotStarted(error)) => return Err(LaunchFault::Failed(error).into()),
-        Ok(Ok(launched)) if launched.windows.is_empty() => (Ok(launched), FOCUS_WAIT),
-        Ok(launched) => (launched, Duration::ZERO),
-    };
-    let until = (!wait.is_zero()).then(|| operation_deadline(wait));
+    let mut launched = done?;
+    let no_window = launched
+        .as_ref()
+        .is_ok_and(|launched| launched.windows.is_empty());
+    let until = no_window.then(|| operation_deadline(FOCUS_WAIT));
     let moved = give_focus_back(focus, until).await;
-    match launched {
-        Ok(mut launched) => {
-            if let LaunchDetail::Linux { focus, .. } = &mut launched.native {
-                *focus = moved;
+    let mut notes = moved.iter().flat_map(moves);
+    match &mut launched {
+        Ok(launched) => launched.notes.extend(notes),
+        Err(_) => {
+            if let Some(note) = notes.next() {
+                launched = launched.map_err(|refusal| refusal.beside(note));
             }
-            Ok(launched)
         }
-        Err(fault) => Err(Refusal::Launch {
-            fault,
-            focus: moved.map(Box::new),
-        }),
     }
+    launched
 }
 
 /// Every launch is in the background, so even a second window of the app that
@@ -90,9 +92,6 @@ async fn give_focus_back(
 
 // ── Starting it ──────────────────────────────────────────────────────────────
 
-/// No process was started.
-struct NotStarted(String);
-
 enum Started {
     Command {
         launcher: u32,
@@ -102,26 +101,24 @@ enum Started {
     },
     /// `xdg-open` runs for these targets. It may start a helper and exit, so
     /// its pid is not the app's.
-    Opening(LaunchRoute, String, Vec<(String, Child)>),
+    Opening(String, Vec<(String, Child)>),
 }
 
 /// URLs go to `xdg-open`, else a launch path or a name is a command line, a
 /// desktop entry or something `xdg-open` can open, in this order.
-fn start(launch: Launch) -> Result<Started, NotStarted> {
-    let not_started = |error: String| NotStarted(format!("Failed to launch: {error}"));
+fn start(launch: Launch) -> Result<Started, String> {
     if !launch.urls.is_empty() {
-        let route = LaunchRoute::Urls(launch.urls.len());
         let mut opening: Vec<(String, Child)> = Vec::new();
         for url in launch.urls {
             match xdg_open(&url) {
                 Ok(child) => opening.push((url, child)),
                 Err(error) => {
                     opening.into_iter().for_each(|(_, child)| reap(child));
-                    return Err(not_started(error.to_string()));
+                    return Err(error.to_string());
                 }
             }
         }
-        return Ok(Started::Opening(route, "xdg-open".to_owned(), opening));
+        return Ok(Started::Opening("xdg-open".to_owned(), opening));
     }
     let command = launch.launch_path.or(launch.name).unwrap_or_default();
     let arguments = &launch.additional_arguments;
@@ -135,11 +132,10 @@ fn start(launch: Launch) -> Result<Started, NotStarted> {
     let installed = list_installed_apps();
     if let Some(app) = installed_app(&installed, &command) {
         let launcher = spawn(&app.launch_path, arguments).map_err(|error| {
-            not_started(format!(
-                "'{command}' matched installed app '{}' but its launcher `{}` failed to start: \
-                 {error}",
+            format!(
+                "{} is installed, but `{}` failed to start: {error}",
                 app.name, app.launch_path
-            ))
+            )
         })?;
         return Ok(Started::Command {
             launcher,
@@ -148,14 +144,14 @@ fn start(launch: Launch) -> Result<Started, NotStarted> {
         });
     }
     if !command.contains("://") && !std::path::Path::new(&command).exists() {
-        return Err(not_started(format!(
-            "'{command}' is not an executable on PATH and matches no installed .desktop \
-             application. Call list_apps and round-trip its launch_path."
-        )));
+        return Err(format!(
+            "'{command}' is neither a program on PATH nor an installed app; pass a launch_path \
+             from list_apps"
+        ));
     }
-    let child = xdg_open(&command).map_err(|error| not_started(error.to_string()))?;
+    let child = xdg_open(&command).map_err(|error| error.to_string())?;
     let opening = vec![(command.clone(), child)];
-    Ok(Started::Opening(LaunchRoute::Opened, command, opening))
+    Ok(Started::Opening(command, opening))
 }
 
 fn xdg_open(target: &str) -> std::io::Result<Child> {
@@ -232,23 +228,19 @@ fn installed_app<'a>(apps: &'a [InstalledApp], query: &str) -> Option<&'a Instal
 
 // ── What came of it ──────────────────────────────────────────────────────────
 
-fn follow(started: Started, before: &HashSet<WindowId>) -> Result<Launched, LaunchFault> {
-    let linux = |route| LaunchDetail::Linux { route, focus: None };
+fn follow(started: Started, before: &HashSet<WindowId>) -> Result<Launched, Refusal> {
     let (launcher, command, entry) = match started {
-        Started::Opening(route, name, opening) => {
+        Started::Opening(name, opening) => {
             for (target, child) in opening {
                 if let Some(reason) = xdg_open_failure(child) {
-                    let error = format!("Failed to launch: could not open '{target}': {reason}");
-                    return Err(LaunchFault::Failed(error));
+                    let error = format!("could not open '{target}': {reason}");
+                    return Err(Refusal::failed(error).reason("launch_failed"));
                 }
             }
             return Ok(Launched {
                 name,
-                bundle_id: None,
-                pid: None,
-                running: None,
-                windows: Vec::new(),
-                native: linux(route),
+                notes: vec!["xdg-open picks the app and does not say which one.".to_owned()],
+                ..Launched::default()
             });
         }
         Started::Command {
@@ -266,36 +258,30 @@ fn follow(started: Started, before: &HashSet<WindowId>) -> Result<Launched, Laun
         names: &names,
         before,
     };
-    let (name, entry) = match entry {
-        Some(app) => (app.name, Some((app.launch_path, command))),
-        None => (command, None),
-    };
+    let name = entry.map_or(command, |app| app.name);
     let owner = match await_owner(&search) {
         Some(owner) => owner,
         // Neither a process nor a window shows that the app started.
-        None if process_exited(launcher) => {
-            return Err(LaunchFault::HandoffTimedOut {
-                name,
-                launcher,
-                waited_secs: HANDOFF_BUDGET.as_secs(),
-            })
+        None if !is_process_live(launcher) => {
+            let detail = format!(
+                "{name} (pid {launcher}) exited, and no window of it came within {HANDOFF_BUDGET:?}"
+            );
+            return Err(Refusal::uncertain(detail).reason("launch_handoff_timeout"));
         }
         None => LaunchOwner {
             pid: launcher,
             windows: Vec::new(),
         },
     };
+    let handed_off = (owner.pid != launcher)
+        .then(|| format!("Its launcher (pid {launcher}) handed the request to this process."));
     Ok(Launched {
         name,
-        bundle_id: None,
         pid: Some(owner.pid),
         running: Some(true),
         windows: owner.windows,
-        native: linux(LaunchRoute::Command {
-            launcher,
-            entry,
-            handed_off: owner.pid != launcher,
-        }),
+        notes: handed_off.into_iter().collect(),
+        ..Launched::default()
     })
 }
 
@@ -315,9 +301,9 @@ fn await_owner(search: &LaunchSearch<'_>) -> Option<LaunchOwner> {
             |window| crate::x11::window_is_splash(window.0),
             |pid| descends_from(pid, search.launcher),
         );
-        let budget = match process_exited(search.launcher) {
-            true => HANDOFF_BUDGET,
-            false => STARTING_BUDGET,
+        let budget = match is_process_live(search.launcher) {
+            true => STARTING_BUDGET,
+            false => HANDOFF_BUDGET,
         };
         if owner.is_some() || started.elapsed() >= budget {
             return owner;
@@ -354,23 +340,11 @@ fn xdg_open_failure(mut child: Child) -> Option<String> {
     }
 }
 
-/// The fields of `/proc/<pid>/stat` after the name, which can itself contain
-/// spaces and parentheses: the state, then the parent.
-fn proc_stat(pid: u32) -> Option<(String, u32)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-    Some((fields.next()?.to_owned(), fields.next()?.parse().ok()?))
-}
-
-/// Gone, or a zombie that the reaper has not collected yet.
-fn process_exited(pid: u32) -> bool {
-    proc_stat(pid).is_none_or(|(state, _)| state == "Z" || state == "X")
-}
-
 /// Whether `pid` descends from `ancestor`, as `soffice.bin` does from the
 /// `oosplash` launcher that stays alive while it draws the window.
 fn descends_from(pid: u32, ancestor: u32) -> bool {
-    let parent = |pid: &u32| Some(proc_stat(*pid)?.1).filter(|parent| *parent > 0);
+    let parent =
+        |pid: &u32| Some(read_process_stat(*pid).ok()??.parent).filter(|parent| *parent > 0);
     std::iter::successors(parent(&pid), parent)
         .take(32)
         .any(|parent| parent == ancestor)
@@ -465,7 +439,7 @@ mod tests {
         // guarantee.
         let pid = spawn("/bin/sh -c exit", &[]).expect("/bin/sh should spawn");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while proc_stat(pid).is_some() {
+        while matches!(read_process_stat(pid), Ok(Some(_))) {
             assert!(Instant::now() < deadline, "pid {pid} was never reaped");
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -476,9 +450,9 @@ mod tests {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         assert!(descends_from(child.id(), std::process::id()));
         assert!(!descends_from(std::process::id(), child.id()));
-        assert!(!process_exited(child.id()));
+        assert!(is_process_live(child.id()));
         assert!(!descends_from(u32::MAX - 1, std::process::id()));
-        assert!(process_exited(u32::MAX - 1));
+        assert!(!is_process_live(u32::MAX - 1));
         child.kill().unwrap();
         child.wait().unwrap();
     }
@@ -491,6 +465,7 @@ mod tests {
             .invoke(serde_json::json!({ "name": "cua-driver-nonexistent-binary-9950" }))
             .await;
         assert_eq!(result.is_error, Some(true));
-        assert!(result.structured_content.is_none());
+        let said = result.structured_content.unwrap();
+        assert_eq!(said["reason"], "launch_failed");
     }
 }

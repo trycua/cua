@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Keys go to a process, so the window a call names is made the app's key
-//! window, confirmed, for as long as they take. Nothing is raised or
-//! activated.
+//! Keys go to a process, so the window a call names is made its key window for as long as they
+//! take. Nothing is raised or activated.
 
 use super::{gate::gate_refusal, refuse::windowserver_connection_refusal};
 use crate::{
@@ -20,17 +19,13 @@ use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking},
     os_backend::Refusal,
 };
-use std::time::Instant;
 
 /// The app did not confirm the window as its key window: no key was sent,
 /// none could be proven to reach it.
 pub(crate) const WINDOW_NOT_KEY: &str = "window_not_key";
 
-/// The keyboard action class for a window-addressed background key or text
-/// request. When the focus-record transport exists the exact window is made
-/// the app's key window for the duration of the post, so a second same-pid
-/// window is not ambiguous. Without it the caller's fail-closed `generic`
-/// class applies.
+/// The action class for keys to a window. With the focus-record transport a second window of the
+/// app is not ambiguous; without it the caller's `generic` class applies.
 pub(crate) fn window_keyboard_action(generic: BackgroundAction) -> BackgroundAction {
     if skylight::is_focus_without_raise_available() {
         BackgroundAction::ExactWindowKeys
@@ -62,15 +57,6 @@ fn validate_on_screen_hint(
     }
 }
 
-/// How long the steps of a scope took, for the log.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct KeyScopeTimings {
-    pub(crate) toolkit_detect_ms: u64,
-    pub(crate) key_scope_enter_ms: u64,
-}
-
-type Scoped = (Option<WindowKeyScope>, KeyScopeTimings);
-
 /// Blocks. `Ok(None)` when no window is addressed or the SPIs are missing:
 /// keys go where they always did. `Err` says why no key may be posted.
 pub(crate) fn key_scope(
@@ -80,21 +66,15 @@ pub(crate) fn key_scope(
     let Some(wid) = window_id else {
         return Ok(None);
     };
-    enter(pid, wid, KeyScopeHints::default()).map(|(scope, _)| scope)
+    enter(pid, wid, KeyScopeHints::default())
 }
 
-fn enter(pid: i32, wid: u32, hints: KeyScopeHints) -> Result<Scoped, String> {
-    let mut timings = KeyScopeTimings::default();
+fn enter(pid: i32, wid: u32, hints: KeyScopeHints) -> Result<Option<WindowKeyScope>, String> {
     if !skylight::is_focus_without_raise_available() {
-        return Ok((None, timings));
+        return Ok(None);
     }
-    // GTK 3 on Quartz routes keys through the window of the event only while
-    // `NSApp` is active, so its app is told it is active (without being
-    // raised) before its window is made key.
-    let toolkit_started = Instant::now();
+    // GTK 3 on Quartz routes keys only while its app counts itself active.
     let toolkit = pointer_toolkit::detect(pid);
-    timings.toolkit_detect_ms = duration_ms(toolkit_started);
-    let enter_started = Instant::now();
     let activation = (toolkit == Some(PointerReadingToolkit::GdkQuartz))
         .then(|| hold_active(pid, wid))
         .transpose()?;
@@ -130,12 +110,7 @@ fn enter(pid: i32, wid: u32, hints: KeyScopeHints) -> Result<Scoped, String> {
     if let Some(lease) = activation {
         scope.hold_activation(lease);
     }
-    timings.key_scope_enter_ms = duration_ms(enter_started);
-    Ok((Some(scope), timings))
-}
-
-fn duration_ms(started: Instant) -> u64 {
-    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    Ok(Some(scope))
 }
 
 /// [`key_scope`] off the runtime, with an unconfirmed key window as a refusal.
@@ -144,35 +119,26 @@ pub(crate) async fn acquire_key_scope(
     pid: i32,
     window_id: Option<u32>,
     foreground: bool,
-) -> Result<Option<WindowKeyScope>, Refusal> {
-    let scoped = acquire_key_scope_with_hints(pid, window_id, foreground, KeyScopeHints::default());
-    scoped.await.map(|(scope, _)| scope)
-}
-
-pub(crate) async fn acquire_key_scope_with_hints(
-    pid: i32,
-    window_id: Option<u32>,
-    foreground: bool,
     hints: KeyScopeHints,
-) -> Result<Scoped, Refusal> {
+) -> Result<Option<WindowKeyScope>, Refusal> {
     let Some(wid) = window_id.filter(|_| !foreground) else {
-        return Ok((None, KeyScopeTimings::default()));
+        return Ok(None);
     };
     let entered = spawn_blocking(move || enter_or_refuse(pid, wid, hints)).await;
-    entered.unwrap_or_else(|error| {
-        Err(Refusal::failed(format!(
-            "Could not prepare the key window for pid {pid}: {error}"
-        )))
-    })
+    entered.unwrap_or_else(|error| Err(Refusal::task(error)))
 }
 
 /// Blocking [`acquire_key_scope`] for a background window, for callers that
 /// already run off the runtime.
 pub(crate) fn key_scope_or_refusal(pid: i32, wid: u32) -> Result<Option<WindowKeyScope>, Refusal> {
-    enter_or_refuse(pid, wid, KeyScopeHints::default()).map(|(scope, _)| scope)
+    enter_or_refuse(pid, wid, KeyScopeHints::default())
 }
 
-fn enter_or_refuse(pid: i32, wid: u32, hints: KeyScopeHints) -> Result<Scoped, Refusal> {
+fn enter_or_refuse(
+    pid: i32,
+    wid: u32,
+    hints: KeyScopeHints,
+) -> Result<Option<WindowKeyScope>, Refusal> {
     enter(pid, wid, hints).map_err(|reason| {
         if skylight::windowserver_connection_invalid() {
             return windowserver_connection_refusal(pid, Some(wid));
@@ -186,9 +152,8 @@ fn enter_or_refuse(pid: i32, wid: u32, hints: KeyScopeHints) -> Result<Scoped, R
     })
 }
 
-/// Under `locked_input`: the session is still locked and `window_id` is still
-/// its pid's sole on-screen window, as the gate found it. Checked before every
-/// key goes out, since a window can open or the Mac unlock mid-call.
+/// Whether the session still is locked and the window its pid's only one on screen. Checked before
+/// every key.
 pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
     crate::session::screen_locked_fresh()
         && crate::ax::exact_target::locked_on_screen_siblings(
@@ -198,18 +163,15 @@ pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
 }
 
 /// Stops `locked_input` keys that [`locked_keys_may_send`] no longer allows.
-pub(crate) const LOCKED_KEYS_STOPPED: &str = "the screen unlocked, or another window of the app \
-     came on screen, so no more keys were sent. Check a window screenshot, then retry \
-     (without locked_input once unlocked)";
+pub(crate) const LOCKED_KEYS_STOPPED: &str =
+    "the screen unlocked, or another window of the app came on screen";
 
 /// Refuses an `x`,`y` target under `locked_input`: the focus click is pointer
 /// input, which the lock leaves blind.
 pub(crate) fn locked_pixel_refusal(pid: i32, window_id: u32) -> Refusal {
     let refusal = BackgroundRefusal {
         code: refusal_codes::SCREEN_LOCKED,
-        reason: "locked_input cannot focus by x,y: the focus click is pointer input, which the \
-                 lock leaves blind. Address the window alone"
-            .to_owned(),
+        reason: "the focus click of x,y is pointer input, which the lock leaves blind".to_owned(),
         advice: None,
     };
     gate_refusal(pid, window_id, refusal)
@@ -218,25 +180,11 @@ pub(crate) fn locked_pixel_refusal(pid: i32, window_id: u32) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::WindowBounds;
+    use crate::windows::fixture;
 
     #[test]
     fn a_window_list_is_reused_only_on_a_connected_desktop_that_did_not_change() {
-        let window = WindowDescription {
-            window_id: 7,
-            pid: 42,
-            app_name: "Demo".into(),
-            title: "Main".into(),
-            bounds: WindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
-            },
-            layer: 0,
-            is_on_screen: true,
-            alpha: 1.0,
-        };
+        let window = fixture(7, 42, 0, [0.0, 0.0, 400.0, 300.0]);
         let mut windows = OnScreenWindows::from_captured(vec![window], (3, 7));
         let count = |windows: Option<&[_]>| windows.map(<[_]>::len);
         assert_eq!(

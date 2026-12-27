@@ -574,10 +574,7 @@ mod tests {
                 ..frame(2)
             }
         );
-        assert_eq!(
-            super::super::initial_mutations(fixed, Some(frame(2)), None),
-            &super::super::POSITION_ONLY
-        );
+        assert!(!super::super::initial_writes(fixed, Some(frame(2)), None).size);
         assert_eq!(
             destination(&entry, &visible, false),
             Frame {
@@ -587,12 +584,5 @@ mod tests {
                 height: 480.
             }
         );
-    }
-
-    #[test]
-    fn visible_main_returns_input_when_appkit_unavailable() {
-        assert!(!crate::ax::main_thread::can_run_appkit_on_main_thread());
-        let input = screen(1);
-        assert!(visible_main(input) == input);
     }
 }

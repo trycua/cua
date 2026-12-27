@@ -6,25 +6,26 @@ use super::{
     budget::foreground_budget,
     cursor,
     element::{
-        desktop_input_space, input_window, local_point, prove_token_element,
-        resolve_element_local_coords, screenshot_scale, window_local_to_screen,
-        window_screen_center,
+        desktop_input_space, element_local_center, local_point, prove_token_element,
+        screenshot_scale, window_center, window_local_to_screen,
     },
     reach,
-    refuse::{desktop_refusal, input_refusal, stale_element, worked},
+    refuse::{input_refusal, stale_element, worked},
+    sent::{behind, in_front, on_desktop},
 };
 use crate::{
     atspi::{ScrollProgress, TokenElement},
     input::{
-        action::spawn_blocking_bounded,
-        delivery::{BackgroundUnavailable, DeliveryMode},
-        focus_guard::guarded,
+        action::spawn_blocking_bounded, focus_guard::guarded, focus_report::with_focus_guard,
         ForegroundOptions, Request, VirtualPointerScroll,
     },
-    interaction::{session_policy, with_target_foreground, with_x11_foreground},
+    interaction::{session_policy, ForegroundGuard, Front},
     toolkit::{is_webkitgtk_embedder, synthetic_pointer_is_dropped},
     wayland::{
-        agent_seat::{self, DeliveryRoute, DeliveryRoute::Background},
+        agent_seat::{
+            self,
+            DeliveryRoute::{self, Background},
+        },
         compositor::page_detents,
         is_inject_mode, is_wayland, seat_input, window_local_to_output,
     },
@@ -33,8 +34,8 @@ use async_trait::async_trait;
 use cua_driver_contract::{ScrollBy, ScrollDirection};
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery},
-    desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, Input, Perform, Refusal, Scroll},
+    desktop_state::{spawn_blocking, Window},
+    os_backend::{Aimed, Attempt, DeliveryOutcome, Input, Perform, Refusal, Scroll, Scrolls},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 
@@ -75,44 +76,41 @@ fn wheel_button(direction: ScrollDirection) -> u8 {
 /// the view, so nobody may send it again unread.
 fn atspi_scroll(
     progress: ScrollProgress,
-    delivery: DeliveryMode,
+    delivery: impl Into<ActualDelivery>,
 ) -> Result<DeliveryOutcome, Refusal> {
     let count = progress.acknowledged;
-    let sent = |mode| {
-        let sent = DeliveryOutcome::sent(ActionTransport::LinuxAtSpiAction, mode)
-            .detail(format!("AT-SPI acknowledged {count} scroll action(s)"));
-        if count > 0 {
-            sent.counted(count)
-        } else {
-            sent
-        }
-    };
-    if progress.complete {
-        return Ok(sent(delivery.into()));
-    }
-    let stopped = sent(ActualDelivery::Unknown);
-    let stopped = if count > 0 {
-        stopped.effect(ActionEffect::Partial)
+    let mode = if progress.complete {
+        delivery.into()
     } else {
-        stopped
+        ActualDelivery::Unknown
     };
+    let mut sent = DeliveryOutcome::sent(ActionTransport::LinuxAtSpiAction, mode)
+        .detail(format!("AT-SPI acknowledged {count} scroll action(s)"));
+    if count > 0 {
+        sent = sent.counted(count);
+    }
+    if progress.complete {
+        return Ok(sent);
+    }
+    if count > 0 {
+        sent = sent.effect(ActionEffect::Partial);
+    }
     let why = progress.detail.as_deref().unwrap_or("unknown outcome");
-    Err(stopped.lost(format!(
-        "the AT-SPI scroll stopped after {count} acknowledged action(s): {why}"
+    Err(sent.lost(format!(
+        "the accessibility scroll stopped after {count} acknowledged action(s): {why}"
     )))
 }
 
 #[cfg(test)]
 #[test]
 fn atspi_scroll_outcomes_preserve_uncertainty_and_acknowledged_count() {
-    use cua_driver_core::os_backend::InputFault;
     let scroll = |complete, acknowledged| {
         let progress = ScrollProgress {
             acknowledged,
             complete,
             detail: None,
         };
-        atspi_scroll(progress, DeliveryMode::BackgroundPreferred)
+        atspi_scroll(progress, ActualDelivery::Background)
     };
     let record = scroll(true, 2).unwrap().record;
     assert_eq!(record.effect, ActionEffect::Unverifiable);
@@ -123,33 +121,20 @@ fn atspi_scroll_outcomes_preserve_uncertainty_and_acknowledged_count() {
         (1, ActionEffect::Partial, Some(1)),
     ] {
         let stopped = scroll(false, acknowledged).unwrap_err();
-        let Some(InputFault::Lost { record, .. }) = stopped.fault() else {
-            panic!("{stopped:?}");
-        };
+        let record = stopped.fault().unwrap().sent.as_ref().unwrap();
         assert_eq!(record.effect, effect);
         assert_eq!(record.actual_delivery, Some(ActualDelivery::Unknown));
         assert_eq!(record.delivered_count, count);
     }
 }
 
-/// The window-local centre of the element a wheel event must land over.
-async fn element_point(pid: u32, xid: u64, element: TokenElement) -> Result<(f64, f64), Refusal> {
-    let index = element.index;
-    let place = move || resolve_element_local_coords(pid, &element, Some(xid));
-    let place = spawn_blocking(place).await.map_err(Refusal::task)?;
-    place.map(|(_, x, y)| (x, y)).map_err(|error| {
-        Refusal::failed(format!(
-            "Could not resolve scroll element [{index}] coordinates: {error}"
-        ))
-    })
-}
-
 pub(crate) struct Aim {
-    pid: u32,
-    xid: u64,
+    window: Window,
     element: Option<TokenElement>,
-    /// Window-local pixels of a pixel target.
-    pixel: Option<(f64, f64)>,
+    /// Window-local pixels: the ones the call names, else the element's
+    /// centre. A wheel turned anywhere else can move the toplevel instead of
+    /// the scroll region.
+    point: Option<(f64, f64)>,
     seat: Option<DeliveryRoute>,
 }
 
@@ -177,21 +162,15 @@ impl Perform<Scroll> for Native {
             let direction = direction.as_str();
             crate::desktop::desktop().scroll_desktop(req, &space, at, direction, ticks, amount)
         });
-        sent.await
-            .map_err(Refusal::task)?
-            .map_err(desktop_refusal)?;
-        Ok(DeliveryOutcome::untargeted(if is_wayland() {
-            ActionTransport::LinuxWaylandVirtualPointer
-        } else {
-            ActionTransport::LinuxXTest
-        }))
+        worked(sent.await)?;
+        Ok(on_desktop())
     }
 
     async fn aim(&self, input: &Input<Self, Scroll>) -> Result<Aim, Refusal> {
-        let element = prove_token_element(input.pid, &input.element, "scroll").await?;
-        let (pid, xid) = input_window(input.pid, input.window_id).await?;
+        let element = prove_token_element(input.pid, &input.element).await?;
+        let (pid, xid) = (input.pid, input.window_id.unwrap_or_default());
         let seat = seat_input::route(input.call.delivery);
-        let pixel = match input.point {
+        let point = match input.point {
             // Desktop-frame pixels (from get_desktop_state) against a named
             // window: map into the window-local frame the pipeline expects.
             Some(point) if input.call.desktop_frame => Some(local_point(xid, point).await?),
@@ -208,234 +187,180 @@ impl Perform<Scroll> for Native {
             None => None,
         };
         Ok(Aim {
-            pid,
-            xid,
+            window: Window { pid, id: xid },
             element,
-            pixel,
+            point,
             seat,
         })
     }
 
-    async fn show(&self, input: &Input<Self, Scroll>, aim: &Aim) {
-        if input.call.named_cursor().is_none() {
+    async fn show(&self, act: &Aimed<Self, Scroll>) {
+        let aim = &act.aim;
+        if act.input.call.named_cursor().is_none() {
             return;
         }
-        let (pid, xid, element, pixel) = (aim.pid, aim.xid, aim.element.clone(), aim.pixel);
+        let Window { pid, id: xid } = aim.window;
+        let (element, point) = (aim.element.clone(), aim.point);
         let target = spawn_blocking(move || {
-            cursor::keyboard_target(pid, xid, element.as_ref(), pixel)
+            cursor::keyboard_target(pid, xid, element.as_ref(), point)
                 .or_else(|| cursor::keyboard_window_center(xid))
         });
         if let Ok(Some((x, y))) = target.await {
-            let id = cursor::key(&input.call);
+            let id = cursor::key(&act.input.call);
             OVERLAY.send(&id, OverlayCommand::PinAbove(xid));
             cursor::reveal(&self.state, &id, x, y, false);
         }
     }
 
-    async fn behind(
-        &self,
-        input: Input<Self, Scroll>,
-        aim: Aim,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        let (pid, delivery) = (aim.pid, input.call.delivery);
-        if let Some(answer) = by_accessibility(&input.action, &aim, delivery).await {
-            return answer;
+    fn front(&self, act: &Aimed<Self, Scroll>) -> Option<Front> {
+        if act.aim.seat.is_some() || is_inject_mode() {
+            return None;
         }
-        // The AT-SPI element route above is focus-free, as click's is; the
-        // Chromium refusal guards only the raw pointer and wheel input below.
-        if aim.seat != Some(Background) {
+        let Scroll { by, amount, .. } = act.input.action;
+        let budget = foreground_budget(wheel_ticks(amount, by, page_detents()) as usize);
+        let mode = session_policy().gesture;
+        Some(Front::new(
+            act.aim.window,
+            ForegroundOptions::pointer(),
+            mode,
+            budget,
+        ))
+    }
+}
+
+#[async_trait]
+impl Scrolls for Native {
+    /// The element's own scroll actions. The raw pointer and wheel need the
+    /// element's place and a toolkit that takes them.
+    async fn control_scroll(&self, act: &mut Aimed<Self, Scroll>) -> Result<Attempt, Refusal> {
+        let (pid, xid, delivery) = (
+            act.aim.window.pid,
+            act.aim.window.id,
+            act.input.call.delivery,
+        );
+        let scroll = &act.input.action;
+        // WebKitGTK acknowledges the AT-SPI scroll action without moving
+        // the DOM scroller. On native Wayland, use a real compositor wheel
+        // event at the resolved element instead of reporting a silent
+        // success. Other AX targets keep their semantic route before any
+        // coordinate-based compositor fallback.
+        let acts = !(is_wayland() && is_webkitgtk_embedder(pid));
+        if let Some(element) = act.aim.element.clone().filter(|_| acts) {
+            let index = element.index;
+            let (direction, amount, by) = (scroll.direction.as_str(), scroll.amount, scroll.by);
+            let sent = spawn_blocking(move || {
+                crate::atspi::scroll_token(pid, &element, direction, amount, by)
+            });
+            match sent.await {
+                Ok(Ok(progress)) => return atspi_scroll(progress, delivery).map(Attempt::Done),
+                // The observed element is gone: nothing was scrolled.
+                Ok(Err(error)) => stale_element(index, &error).map_or(Ok(()), Err)?,
+                Err(error) => {
+                    let stopped = ScrollProgress {
+                        acknowledged: 0,
+                        complete: false,
+                        detail: Some(error.to_string()),
+                    };
+                    return atspi_scroll(stopped, delivery).map(Attempt::Done);
+                }
+            }
+        }
+        if act.aim.seat != Some(Background) {
             reach::admit_chromium(pid, delivery)?;
         }
-        if let Some(route) = aim.seat {
-            return seat_scroll(input, aim, route).await;
+        if act.aim.seat.is_none() {
+            reach::admit_wayland_focus(delivery, act.aim.point.is_some())?;
+            if !is_wayland() {
+                reach::admit_webkit_pointer(pid, delivery)?;
+                reach::admit_synthetic_pointer(pid, delivery)?;
+            }
         }
-        if is_inject_mode() {
-            return injected_scroll(input.action, aim, delivery).await;
+        if let (None, Some(element)) = (act.aim.point, act.aim.element.clone()) {
+            let place = spawn_blocking(move || element_local_center(pid, &element, xid));
+            act.aim.point = Some(worked(place.await)?);
+        }
+        Ok(Attempt::Fallback)
+    }
+
+    async fn bg_scroll(&self, act: Aimed<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+        let (window, point, call) = (act.aim.window, act.aim.point, act.input.call);
+        let Window { pid, id: xid } = window;
+        let Scroll {
+            direction,
+            by,
+            amount,
+        } = act.input.action;
+        if let Some(route) = act.aim.seat {
+            let scroll = agent_seat::Input::scroll(point, direction.as_str(), amount, by)
+                .map_err(|error| seat_input::refusal(route, error.to_string()))?;
+            return seat_input::send(&call, pid, xid, route, scroll).await;
+        }
+        if let (true, Some((x, y))) = (is_inject_mode(), point) {
+            let (direction, amount) = (direction.as_str(), amount as u32);
+            let sent = spawn_blocking(move || {
+                crate::wayland::inject_scroll(Request::default(), pid, x, y, direction, amount)
+            });
+            worked(sent.await)?;
+            let transport = ActionTransport::LinuxCuaCompositorInject;
+            return Ok(DeliveryOutcome::sent(transport, call.delivery));
         }
         if is_wayland() {
-            reach::admit_wayland_focus(delivery, false)?;
-            return wayland_scroll(input.action, aim).await;
+            return Err(crate::input::delivery::BackgroundUnavailable::FocusedInputOnly.refusal());
         }
-        reach::admit_webkit_pointer(pid, delivery)?;
-        reach::admit_synthetic_pointer(pid, delivery)?;
-        x11_scroll(input, aim).await
-    }
-
-    async fn in_front(
-        &self,
-        input: Input<Self, Scroll>,
-        aim: Aim,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        self.behind(input, aim).await
-    }
-}
-
-/// The element's own scroll actions, or `None` when it has none.
-async fn by_accessibility(
-    scroll: &Scroll,
-    aim: &Aim,
-    delivery: DeliveryMode,
-) -> Option<Result<DeliveryOutcome, Refusal>> {
-    let element = aim.element.clone()?;
-    let (pid, index) = (aim.pid, element.index);
-    // WebKitGTK acknowledges the AT-SPI scroll action without moving
-    // the DOM scroller. On native Wayland, use a real compositor wheel
-    // event at the resolved element instead of reporting a silent
-    // success. Other AX targets keep their semantic route before any
-    // coordinate-based compositor fallback.
-    if is_wayland() && is_webkitgtk_embedder(pid) {
-        return None;
-    }
-    let (direction, amount, by) = (scroll.direction.as_str(), scroll.amount, scroll.by);
-    let sent =
-        spawn_blocking(move || crate::atspi::scroll_token(pid, &element, direction, amount, by));
-    match sent.await {
-        Ok(Ok(progress)) => Some(atspi_scroll(progress, delivery)),
-        // The observed element is gone: nothing was scrolled.
-        Ok(Err(error)) => stale_element("scroll", index, &error).map(Err),
-        Err(error) => {
-            let stopped = ScrollProgress {
-                acknowledged: 0,
-                complete: false,
-                detail: Some(error.to_string()),
+        let cursor_id = cursor::key(&call);
+        let sent = spawn_blocking_bounded("scroll", foreground_budget(amount), move |req| {
+            let wheel = Wheel {
+                pid,
+                xid,
+                local: point.unwrap_or_default(),
+                screen: wheel_place(xid, point).ok(),
+                direction,
+                amount,
             };
-            Some(atspi_scroll(stopped, delivery))
-        }
+            guarded(req, Some(pid), || wheel.turn(req, &cursor_id))
+        });
+        let (transport, guard) = worked(sent.await)?;
+        Ok(with_focus_guard(behind(transport), guard.as_ref()))
     }
-}
 
-/// `by: "page"` is the documented 3-detent approximation, not an exact
-/// viewport; large requests become several wheel packets.
-async fn seat_scroll(
-    input: Input<Native, Scroll>,
-    aim: Aim,
-    route: DeliveryRoute,
-) -> Result<DeliveryOutcome, Refusal> {
-    let Aim {
-        pid,
-        xid,
-        element,
-        pixel,
-        ..
-    } = aim;
-    if input.window_id.is_none() {
-        return Err(seat_input::refusal(
-            route,
-            "an exact window_id or window-bound element token is required",
-        ));
-    }
-    let Scroll {
-        direction,
-        by,
-        amount,
-    } = input.action;
-    let direction = direction.as_str();
-    let locate = move || match element {
-        Some(element) => {
-            resolve_element_local_coords(pid, &element, Some(xid)).map(|(_, x, y)| Some((x, y)))
-        }
-        None => Ok(pixel),
-    };
-    if route == Background {
-        let scroll = move || agent_seat::Input::scroll(locate()?, direction, amount, by);
-        return seat_input::send(&input.call, pid, xid, route, scroll).await;
-    }
-    let Ok(Ok(point)) = spawn_blocking(locate).await else {
-        return Err(seat_input::refusal(
-            route,
-            "could not resolve exact element coordinates",
-        ));
-    };
-    let scroll = agent_seat::Input::scroll(point, direction, amount, by)
-        .map_err(|error| seat_input::refusal(route, error.to_string()))?;
-    seat_input::send(&input.call, pid, xid, route, move || Ok(scroll)).await
-}
-
-async fn injected_scroll(
-    scroll: Scroll,
-    aim: Aim,
-    delivery: DeliveryMode,
-) -> Result<DeliveryOutcome, Refusal> {
-    let Some((x, y)) = aim.pixel else {
-        return Err(BackgroundUnavailable::FocusedInputOnly.refusal());
-    };
-    let (direction, amount) = (scroll.direction.as_str(), scroll.amount as u32);
-    let sent = spawn_blocking(move || {
-        crate::wayland::inject_scroll(Request::default(), aim.pid, x, y, direction, amount)
-    });
-    worked(sent.await)?;
-    let transport = ActionTransport::LinuxCuaCompositorInject;
-    Ok(DeliveryOutcome::sent(transport, delivery))
-}
-
-async fn wayland_scroll(scroll: Scroll, aim: Aim) -> Result<DeliveryOutcome, Refusal> {
-    let (pid, xid) = (aim.pid, aim.xid);
-    let local = match (aim.pixel, aim.element) {
-        (None, Some(element)) => Some(element_point(pid, xid, element).await?),
-        (point, _) => point,
-    };
-    let on_output = |(x, y): (f64, f64)| {
-        window_local_to_output(xid, x.round() as i32, y.round() as i32).map_err(input_refusal)
-    };
-    let point = local.map(on_output).transpose()?;
-    let ticks = wheel_ticks(scroll.amount, scroll.by, page_detents());
-    let direction = scroll.direction.as_str();
-    let budget = foreground_budget(ticks as usize);
-    let sent = spawn_blocking_bounded("scroll", budget, move |req| {
-        with_target_foreground(req, pid, xid, session_policy().gesture, |req| {
-            crate::wayland::scroll_at(req, xid, point, direction, ticks)
-        })
-    });
-    worked(sent.await)?;
-    let transport = ActionTransport::LinuxWaylandVirtualPointer;
-    Ok(DeliveryOutcome::sent(transport, ActualDelivery::Foreground))
-}
-
-async fn x11_scroll(input: Input<Native, Scroll>, aim: Aim) -> Result<DeliveryOutcome, Refusal> {
-    let (pid, xid, delivery) = (aim.pid, aim.xid, input.call.delivery);
-    let Scroll {
-        direction, amount, ..
-    } = input.action;
-    // An element-addressed scroll must land over the element. The old
-    // fallback used (0, 0) in the window, which can report success while
-    // Chromium/GTK routes the wheel to the toplevel instead of the
-    // requested scroll region.
-    let local = match aim.element {
-        Some(element) => Some(element_point(pid, xid, element).await?),
-        None => aim.pixel,
-    };
-    let cursor_id = cursor::key(&input.call);
-    let budget = foreground_budget(amount);
-    let sent = spawn_blocking_bounded("scroll", budget, move |req| {
-        let screen = local.and_then(|(x, y)| window_local_to_screen(xid, x, y).ok());
-        let screen = screen
-            .map(|(x, y)| (x as i32, y as i32))
-            .or_else(|| window_screen_center(xid).ok());
-        if delivery.is_foreground() {
-            // For surfaces that only route wheel events to the active window.
-            let (x, y) = screen
-                .ok_or_else(|| anyhow::anyhow!("could not resolve foreground scroll point"))?;
-            let (opts, mode) = (ForegroundOptions::pointer(), session_policy().gesture);
-            let button = wheel_button(direction);
-            return with_x11_foreground(req, xid, opts, mode, |req| {
-                crate::input::send_click_xtest_desktop(req, x, y, button, amount)
-            })
-            .map(drop);
-        }
-        let wheel = Wheel {
-            pid,
-            xid,
-            local: local.unwrap_or_default(),
-            screen,
+    fn fg_scroll(
+        &self,
+        front: &ForegroundGuard,
+        act: &Aimed<Self, Scroll>,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        let (xid, point) = (act.aim.window.id, act.aim.point);
+        let Scroll {
             direction,
+            by,
             amount,
+        } = act.input.action;
+        let transport = if is_wayland() {
+            let point =
+                point.map(|(x, y)| window_local_to_output(xid, x.round() as i32, y.round() as i32));
+            let point = point.transpose().map_err(input_refusal)?;
+            let ticks = wheel_ticks(amount, by, page_detents());
+            front
+                .run(|req| crate::wayland::scroll_at(req, xid, point, direction.as_str(), ticks))
+                .map(|()| ActionTransport::LinuxWaylandVirtualPointer)
+        } else {
+            front
+                .run(|req| {
+                    let (x, y) = wheel_place(xid, point)?;
+                    let button = wheel_button(direction);
+                    crate::input::send_click_xtest_desktop(req, x, y, button, amount)
+                })
+                .map(|()| ActionTransport::LinuxXTest)
         };
-        guarded(req, Some(pid), || wheel.turn(req, &cursor_id)).map(drop)
-    });
-    worked(sent.await)?;
-    // One transport for both modes: a background wheel does not say
-    // whether it fell back to synthetic events.
-    Ok(DeliveryOutcome::sent(ActionTransport::LinuxXTest, delivery))
+        transport.map(in_front).map_err(input_refusal)
+    }
+}
+
+/// The screen pixel the wheel turns over: the target's, else the middle of
+/// the X11 window.
+fn wheel_place(xid: u64, point: Option<(f64, f64)>) -> anyhow::Result<(i32, i32)> {
+    let at = point.and_then(|(x, y)| window_local_to_screen(xid, x, y).ok());
+    let (x, y) = at.map_or_else(|| window_center(xid), Ok)?;
+    Ok((x as i32, y as i32))
 }
 
 struct Wheel {
@@ -453,7 +378,7 @@ impl Wheel {
     /// the MPX uinput pointer, which libinput turns into the XI2 smooth-scroll
     /// GTK reads, without stealing focus. Falls back to the legacy XSendEvent
     /// Button4-7 path on Xvfb / unsupported servers.
-    fn turn(&self, req: Request<'_>, cursor_id: &str) -> anyhow::Result<()> {
+    fn turn(&self, req: Request<'_>, cursor_id: &str) -> anyhow::Result<ActionTransport> {
         use ScrollDirection::{Left, Right, Up};
         let point = self
             .screen
@@ -473,7 +398,7 @@ impl Wheel {
                 },
             };
             match crate::input::send_virtual_pointer_scroll(req, cursor_id, &scroll) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(ActionTransport::LinuxX11MpxUinput),
                 Err(error) if crate::input::is_uinput_unavailable(&error) => return Err(error),
                 // GTK, Qt and VCL drop the synthetic Button4-7
                 // fallback: report the failed wheel instead of
@@ -490,5 +415,6 @@ impl Wheel {
         let (x, y) = (self.local.0 as i32, self.local.1 as i32);
         let button = wheel_button(self.direction);
         crate::input::send_click(req, self.xid, x, y, self.amount, button)
+            .map(|()| ActionTransport::LinuxXSendEvent)
     }
 }

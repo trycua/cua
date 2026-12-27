@@ -10,14 +10,12 @@ pub mod windows_target;
 pub use owner::{owner_of_launch, LaunchOwner, LaunchSearch};
 
 use crate::{
-    app_names::NameMiss,
     launch_guard::{contains_remote_debugging_flag, REMOTE_DEBUGGING_LAUNCH_REFUSAL},
-    os_backend::{FocusGuardReport, LaunchBy, OsBackend, Refusal, WindowRecord},
+    os_backend::{LaunchBy, OsBackend, Refusal, RefusalCode, WindowRecord},
     protocol::ToolResult,
     tool_args::ArgsExt,
     wire,
 };
-use cua_driver_contract::Platform;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
@@ -83,24 +81,35 @@ impl Launch {
     }
 
     /// Refuse what this OS cannot or must not start.
-    fn admit(mut self, by: LaunchBy, platform: Platform) -> Result<Self, LaunchFault> {
-        let named = match by {
-            LaunchBy::Bundle => self.bundle_id.is_some() || self.name.is_some(),
-            LaunchBy::Command => {
-                self.launch_path.is_some() || self.name.is_some() || !self.urls.is_empty()
-            }
-            LaunchBy::Any => self.names_app() || !self.urls.is_empty(),
+    fn admit(mut self, by: LaunchBy) -> Result<Self, Refusal> {
+        let (named, needed) = match by {
+            LaunchBy::Bundle => (
+                self.bundle_id.is_some() || self.name.is_some(),
+                "pass bundle_id or name",
+            ),
+            LaunchBy::Command => (
+                self.launch_path.is_some() || self.name.is_some() || !self.urls.is_empty(),
+                "pass launch_path, name or urls",
+            ),
+            LaunchBy::Any => (
+                self.names_app() || !self.urls.is_empty(),
+                "pass name, aumid, path, launch_path, bundle_id or urls",
+            ),
         };
         if by == LaunchBy::Bundle {
             let mut arguments = self.additional_arguments.iter();
             if arguments.any(|argument| argument == PERMISSIONS_HOST_REQUEST_ARG)
                 || self.bundle_id.as_deref().is_some_and(is_protected_host)
             {
-                return Err(LaunchFault::ProtectedHost);
+                return Err(Refusal::new(
+                    RefusalCode::PermissionDenied,
+                    "only a user may open Cua Driver's own permission window",
+                )
+                .reason("protected_host"));
             }
         }
         if !named {
-            return Err(LaunchFault::NoTarget(platform));
+            return Err(Refusal::new(RefusalCode::InvalidArguments, needed));
         }
         if by == LaunchBy::Bundle {
             for url in &mut self.urls {
@@ -108,8 +117,9 @@ impl Launch {
                     continue;
                 };
                 if !path.exists() {
-                    let url = std::mem::take(url);
-                    return Err(LaunchFault::NoSuchFile { url, path });
+                    let detail = format!("{} does not exist", path.display());
+                    let refusal = Refusal::new(RefusalCode::InvalidArguments, detail);
+                    return Err(refusal.reason("file_not_found"));
                 }
                 *url = path.to_string_lossy().into_owned();
             }
@@ -121,14 +131,12 @@ impl Launch {
 pub(crate) async fn launch<B: OsBackend>(os: &B, args: &Value) -> Result<ToolResult, ToolResult> {
     let launch = Launch::parse(args)?;
     crate::desktop_state::desktop().note_activation();
-    let launch = launch
-        .admit(os.capabilities().launch_by, B::PLATFORM)
-        .map_err(Refusal::from)?;
+    let launch = launch.admit(os.capabilities().launch_by)?;
     Ok(wire::launched(os.launch(launch).await?))
 }
 
 /// What a launch the OS accepted came to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Launched {
     /// The app, as the OS names it or else as the call did.
     pub name: String,
@@ -139,113 +147,10 @@ pub struct Launched {
     /// `None` when the OS did not say which process it is.
     pub running: Option<bool>,
     pub windows: Vec<WindowRecord>,
-    pub native: LaunchDetail,
-}
-
-#[derive(Clone, Debug)]
-pub enum LaunchDetail {
-    Macos {
-        /// The WebKit inspector was asked to listen here.
-        inspector_port: Option<u16>,
-        /// Whether the app was kept from the front, when it had to be.
-        self_activation_suppressed: Option<bool>,
-    },
-    Windows {
-        /// The app inside a frame that another process owns.
-        app_pid: Option<u32>,
-    },
-    Linux {
-        route: LaunchRoute,
-        focus: Option<FocusGuardReport>,
-    },
-}
-
-/// How a Linux launch went out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LaunchRoute {
-    /// `xdg-open` took this many URLs.
-    Urls(usize),
-    /// `xdg-open` took what the call named.
-    Opened,
-    Command {
-        launcher: u32,
-        /// The desktop entry's command, and what the call named instead.
-        entry: Option<(String, String)>,
-        /// Another process than the launcher has the window.
-        handed_off: bool,
-    },
-}
-
-/// Why nothing was launched, or why it is not known to have been.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LaunchFault {
-    /// The call names nothing this platform can launch.
-    NoTarget(Platform),
-    ProtectedHost,
-    /// No app has this bundle id.
-    NotInstalled(String),
-    /// The name is of no app, or of several.
-    NameMissed {
-        name: String,
-        miss: NameMiss,
-    },
-    NoSuchFile {
-        url: String,
-        path: PathBuf,
-    },
-    /// macOS LaunchServices failed at `step`.
-    LaunchServices {
-        step: LaunchStep,
-        error: String,
-    },
-    /// The launcher exited, and in this time no window of the app came up.
-    HandoffTimedOut {
-        name: String,
-        launcher: u32,
-        waited_secs: u64,
-    },
-    /// Windows would not keep the new process from activating.
-    ForegroundLockDenied,
-    /// The Windows shell did not look the name up.
-    ShellLookup {
-        name: String,
-        fault: ShellLookupFault,
-    },
-    /// The Windows shell started nothing in this time.
-    ShellTimedOut {
-        target: String,
-        waited_secs: u64,
-    },
-    /// The OS said this instead of launching it.
-    Failed(String),
-}
-
-/// How far a macOS launch got.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaunchStep {
-    BadUrl,
-    /// The process that asks LaunchServices did not start or answer.
-    Helper,
-    Rejected,
-    NoApp,
-    TimedOut,
-    Other,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShellLookupFault {
-    TimedOut {
-        secs: u64,
-    },
-    /// An earlier lookup still runs.
-    Busy,
-    Broken,
-}
-
-impl From<LaunchFault> for Refusal {
-    fn from(fault: LaunchFault) -> Self {
-        Self::Launch { fault, focus: None }
-    }
+    /// The app inside a frame that another process owns.
+    pub app_pid: Option<u32>,
+    /// What else the caller should know, as whole sentences.
+    pub notes: Vec<String>,
 }
 
 /// Whether a `launch_app` result says the launched process is running. `None`
@@ -302,27 +207,28 @@ fn in_home(path: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn admitted(platform: Platform, args: Value) -> Result<Launch, LaunchFault> {
-        let by = crate::os_backend::OsCapabilities::of(platform).launch_by;
-        Launch::parse(&args).unwrap().admit(by, platform)
+    /// The code and reason it is refused with, if it is.
+    fn refused(by: LaunchBy, args: Value) -> Option<(RefusalCode, Option<&'static str>)> {
+        let refusal = Launch::parse(&args).unwrap().admit(by).err()?;
+        let fault = refusal.fault().unwrap();
+        Some((fault.code, fault.reason))
     }
 
     #[test]
     fn a_launch_needs_what_its_platform_can_start() {
-        use Platform::{Linux, Macos, Windows};
-        for (platform, args, admissible) in [
-            (Macos, json!({"name": "Notes"}), true),
-            (Macos, json!({"urls": ["https://a.example"]}), false),
-            // On Linux a bundle id alone names a file, not a program.
-            (Linux, json!({"bundle_id": "org.gnome.Calculator"}), false),
-            (Linux, json!({"urls": ["https://a.example"]}), true),
-            (Windows, json!({"aumid": "a!b"}), true),
-            (Windows, json!({"urls": ["https://a.example"]}), true),
-            (Windows, json!({}), false),
+        use LaunchBy::{Any, Bundle, Command};
+        for (by, args, admissible) in [
+            (Bundle, json!({"name": "Notes"}), true),
+            (Bundle, json!({"urls": ["https://a.example"]}), false),
+            // Such a bundle id names a file, not a program.
+            (Command, json!({"bundle_id": "org.gnome.Calculator"}), false),
+            (Command, json!({"urls": ["https://a.example"]}), true),
+            (Any, json!({"aumid": "a!b"}), true),
+            (Any, json!({"urls": ["https://a.example"]}), true),
+            (Any, json!({}), false),
         ] {
-            let refused = admitted(platform, args.clone()).err();
-            let expected = (!admissible).then_some(LaunchFault::NoTarget(platform));
-            assert_eq!(refused, expected, "{platform:?} {args}");
+            let expected = (!admissible).then_some((RefusalCode::InvalidArguments, None));
+            assert_eq!(refused(by, args.clone()), expected, "{by:?} {args}");
         }
     }
 
@@ -333,8 +239,8 @@ mod tests {
             json!({"bundle_id": "com.trycua.driver.local"}),
             json!({"bundle_id": "a.b", "additional_arguments": [PERMISSIONS_HOST_REQUEST_ARG]}),
         ] {
-            let refused = admitted(Platform::Macos, args).err();
-            assert_eq!(refused, Some(LaunchFault::ProtectedHost));
+            let expected = (RefusalCode::PermissionDenied, Some("protected_host"));
+            assert_eq!(refused(LaunchBy::Bundle, args), Some(expected));
         }
         assert!(!is_protected_host("com.trycua.harness.tauri"));
     }
@@ -352,12 +258,9 @@ mod tests {
         assert_eq!(file("~/Desktop"), Some(home.join("Desktop")));
 
         let missing = "/tmp/cua-driver-definitely-missing-file-for-test.md";
-        let refused = admitted(Platform::Macos, json!({"name": "a", "urls": [missing]})).err();
-        let fault = LaunchFault::NoSuchFile {
-            url: missing.into(),
-            path: missing.into(),
-        };
-        assert_eq!(refused, Some(fault));
+        let expected = (RefusalCode::InvalidArguments, Some("file_not_found"));
+        let args = json!({"name": "a", "urls": [missing]});
+        assert_eq!(refused(LaunchBy::Bundle, args), Some(expected));
     }
 
     #[test]

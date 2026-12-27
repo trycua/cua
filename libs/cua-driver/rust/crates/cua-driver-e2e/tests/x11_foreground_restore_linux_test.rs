@@ -437,7 +437,7 @@ fn foreground_case(
                 assert!(
                     response
                         .text()
-                        .contains("left focused because a menu is open"),
+                        .contains("keeps the focus because a menu is open"),
                     "foreground {tool} did not say why the target kept the focus: {}",
                     response.text()
                 );

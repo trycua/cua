@@ -435,17 +435,6 @@ extern "C" {
     fn CGEventSetLocation(event: *mut std::ffi::c_void, x: f64, y: f64);
 }
 
-/// Prepare a raw background pixel click by making the target window AppKit-key
-/// without raising or restacking it and without taking key status from the
-/// user's window. Callers re-pin their cursor overlay after this returns, then
-/// post the click sequence.
-///
-/// Returns whether the private focus-without-raise recipe succeeded. Event
-/// posting remains best-effort when the private APIs are unavailable.
-pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
-    prepare_background_pixel_click_with_focus(pid, wid, None, false, None).0
-}
-
 fn prepare_background_pixel_click_inner(
     (pid, wid): (i32, u32),
     known_front: Option<Option<i32>>,
@@ -2298,7 +2287,8 @@ mod tests {
     /// its first warp or event. Removing one of those checks fails here.
     #[test]
     fn hid_pointer_primitives_send_nothing_onto_a_security_prompt() {
-        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
+        use crate::security_prompt::fixture::PromptShown;
+        use cua_driver_core::os_backend::{Refusal, RefusalCode};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 5] = [
             ("click_desktop", |prompt| {
@@ -2324,12 +2314,10 @@ mod tests {
         for (name, primitive) in primitives {
             let capture = Capture::start(true);
             let error = primitive(PromptInput::Refuse).expect_err(name);
-            assert_eq!(
-                error
-                    .downcast_ref::<PromptProtected>()
-                    .map(|p| p.owner.as_str()),
-                Some("SecurityAgent"),
-                "{name}: {error}"
+            let refusal = Refusal::from(error);
+            assert!(
+                refusal.is(RefusalCode::SecurityPromptProtected),
+                "{name}: {refusal}"
             );
             assert!(capture.posted().is_empty(), "{name} posted onto the prompt");
             assert_eq!(capture.warps(), 0, "{name} moved the cursor");
@@ -2353,7 +2341,8 @@ mod tests {
     /// on a prompt answers it, so each endpoint is checked on its own.
     #[test]
     fn a_hid_drag_is_refused_when_either_end_is_on_a_prompt() {
-        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
+        use crate::security_prompt::fixture::PromptShown;
+        use cua_driver_core::os_backend::{Refusal, RefusalCode};
         // The prompt covers (100..200, 100..200); the other end is off it.
         let _prompt = PromptShown::over((100.0, 100.0, 100.0, 100.0));
         for (from, to) in [
@@ -2367,7 +2356,7 @@ mod tests {
                 let capture = Capture::start(true);
                 let result = drag_foreground(PromptInput::Refuse, path, |_, _| {});
                 let error = result.expect_err("a drag onto or off a prompt is refused");
-                assert!(error.is::<PromptProtected>(), "{error}");
+                assert!(Refusal::from(error).is(RefusalCode::SecurityPromptProtected));
                 assert!(capture.posted().is_empty(), "{from:?}->{to:?} posted");
                 assert_eq!(capture.warps(), 0);
             }

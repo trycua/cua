@@ -17,9 +17,9 @@ use crate::{
     image_utils::{capped_dimensions, ScreenshotEncoding},
     observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
     os_backend::{
-        backing_scale, Extent, OsBackend, OsCapabilities, PidWindow, RawTree, Refusal, ShotFault,
-        ShotRead, ShotRequest, TreeSource, TreeWalk, Verified, WindowFacts, WindowFault,
-        WindowShot, WindowTarget,
+        backing_scale, Effect, Extent, OsBackend, OsCapabilities, PidWindow, RawTree, Refusal,
+        RefusalCode, ShotRead, ShotRequest, TreeSource, TreeWalk, Verified, WindowFacts,
+        WindowShot, WindowTarget, FRAME_MISMATCH,
     },
     protocol::{Content, ToolResult},
     tool_args::ArgsExt,
@@ -27,8 +27,8 @@ use crate::{
     walk_budget::cold_start,
     walk_defaults::{self, WalkDefaults, WalkLimits},
     window_state_view::{self, ViewContext, ViewKey, ViewOptions},
-    window_target::{resolve_pid_window_target, PidWindowTargetResolution},
-    wire::{self, FrameFailure, Shortfall, Timings},
+    window_target::{describe_candidates, resolve_pid_window_target, PidWindowTargetResolution},
+    wire::{self, Shortfall, Timings},
 };
 use serde_json::{json, Value};
 use std::{
@@ -231,17 +231,28 @@ impl<B: OsBackend> Seen<B> {
 
 /// The window a call that names only a process means.
 fn chosen(pid: u32, found: PidWindow) -> Result<u64, Refusal> {
-    let fault = match found {
+    let refusal = match found {
         PidWindow::InUse(window) => return Ok(window.0),
         PidWindow::Listed { windows, note } => match resolve_pid_window_target(windows) {
             // Read even off-screen, as `list_windows` shows it.
             PidWindowTargetResolution::Resolved(window) => return Ok(window.window_id),
-            PidWindowTargetResolution::Ambiguous(windows) => WindowFault::Ambiguous(windows),
-            PidWindowTargetResolution::NotFound => WindowFault::NoWindow(note),
+            PidWindowTargetResolution::Ambiguous(windows) => Refusal::new(
+                RefusalCode::AmbiguousWindowTarget,
+                format!(
+                    "pid {pid} has several windows and none is known to be in use: {}",
+                    describe_candidates(&windows)
+                ),
+            ),
+            PidWindowTargetResolution::NotFound => {
+                let note = note.map(|note| format!(" ({note})")).unwrap_or_default();
+                Refusal::new(
+                    RefusalCode::WindowNotFound,
+                    format!("pid {pid} has no window{note}"),
+                )
+            }
         },
     };
-    let target = (pid, None);
-    Err(Refusal::Window { target, fault })
+    Err(refusal.target(pid, None))
 }
 
 async fn verify<B: OsBackend>(os: &B, read: &WindowRead) -> Result<Seen<B>, Refusal> {
@@ -258,17 +269,16 @@ async fn verify<B: OsBackend>(os: &B, read: &WindowRead) -> Result<Seen<B>, Refu
     let native = os.clone();
     let verified = within(VERIFY_LIMIT, move || native.verify_window(target)).await?;
     let window = verified
-        .unwrap_or(Err(WindowFault::Unanswered(VERIFY_LIMIT)))
-        .map_err(|fault| refused(target, fault))?;
+        .unwrap_or_else(|| {
+            let ms = VERIFY_LIMIT.as_millis();
+            let detail = format!("the window system did not answer within {ms} ms");
+            Err(Refusal::new(RefusalCode::AppUnresponsive, detail).reason(wire::TIMED_OUT))
+        })
+        .map_err(|refusal| refusal.target(pid, window))?;
     Ok(Seen {
         os: os.clone(),
         window: Arc::new(window),
     })
-}
-
-fn refused(target: WindowTarget, fault: WindowFault) -> Refusal {
-    let target = (target.pid.0, Some(target.window.0));
-    Refusal::Window { target, fault }
 }
 
 /// The budget of a walk, and whether it is the window's first. An app may
@@ -289,7 +299,7 @@ async fn budget<B: OsBackend>(seen: &Seen<B>, read: &WindowRead) -> Budget {
         read.view.options.tree_read && !warm.is_warm(pid.0, window.0, instance)
     });
     let chromium = match cold {
-        Some(_) => seen.ask(VERIFY_LIMIT, |os, window| os.is_chromium(window)),
+        Some(_) => seen.ask(VERIFY_LIMIT, |os, window| os.has_web_renderer(window)),
         None => {
             let timeout_ms = read.defaults.resolve_timeout(read.timeout_ms, None);
             return Budget {
@@ -379,10 +389,10 @@ fn mark_warm<B: OsBackend>(
 
 /// A window measured in points and its image in pixels have to agree on a
 /// scale.
-fn matched(points: bool, shot: WindowShot) -> Result<WindowShot, ShotFault> {
+fn matched(points: bool, shot: WindowShot) -> Result<WindowShot, Refusal> {
     if let (true, Extent::At(frame)) = (points, &shot.extent) {
         let [_, _, w, h] = frame.sides();
-        backing_scale((w, h), shot.pixels.native).map_err(ShotFault::Mismatch)?;
+        backing_scale((w, h), shot.pixels.native)?;
     }
     Ok(shot)
 }
@@ -399,7 +409,11 @@ fn take<B: OsBackend>(os: &B, window: &B::VerifiedWindow, request: ShotRequest) 
         }
     };
     let first = capture();
-    if !matches!(first.shot, Err(ShotFault::Mismatch(_))) || Instant::now() >= request.deadline {
+    let resized = |refusal: &Refusal| {
+        let fault = refusal.fault();
+        fault.is_some_and(|fault| fault.reason == Some(FRAME_MISMATCH))
+    };
+    if !first.shot.as_ref().is_err_and(resized) || Instant::now() >= request.deadline {
         return first;
     }
     let mut again = capture();
@@ -425,8 +439,12 @@ async fn shoot<B: OsBackend>(seen: &Seen<B>, read: &WindowRead) -> Option<(ShotR
     });
     let shot = match taken.await {
         Ok(Some(shot)) => shot,
-        Ok(None) => Err(ShotFault::TimedOut(limit)).into(),
-        Err(error) => Err(ShotFault::Failed(error.to_string())).into(),
+        Ok(None) => {
+            let detail = format!("the capture did not end within {} ms", limit.as_millis());
+            let refusal = Refusal::new(RefusalCode::CaptureUnavailable, detail);
+            Err(refusal.reason(wire::TIMED_OUT)).into()
+        }
+        Err(refusal) => Err(refusal).into(),
     };
     Some((shot, started.elapsed()))
 }
@@ -472,7 +490,7 @@ async fn observe<B: OsBackend>(
     // The window can close, or go to another process, while it is read.
     let facts = seen.ask(left(), |os, window| os.window_facts(window));
     let facts = facts.await?.transpose();
-    let facts = facts.map_err(|fault| refused(window, fault))?;
+    let facts = facts.map_err(|refusal| refusal.target(window.pid.0, window.window.0))?;
     let revalidation = AFTER_LIMIT.saturating_sub(left());
 
     let mut background = None;
@@ -489,14 +507,14 @@ async fn observe<B: OsBackend>(
             if shortfall.is_some() {
                 let locked = seen.ask(left(), |os, _| os.screen_locked()).await?;
                 if locked == Some(true) {
-                    shortfall = Some(Shortfall::ScreenLocked);
+                    shortfall = Some(Shortfall::screen_locked());
                 }
             }
-            if let Some(Shortfall::Unresolved { host, .. }) = &mut shortfall {
-                *host = seen
-                    .ask(left(), |os, window| os.host_window(window))
-                    .await?
-                    .flatten();
+            if let Some(shortfall) = shortfall.as_mut().filter(|s| s.is_unresolved()) {
+                let host = seen.ask(left(), |os, window| os.host_window(window));
+                if let Some(host) = host.await?.flatten() {
+                    shortfall.held_by(host);
+                }
             }
             Some(Walked {
                 tree,
@@ -541,7 +559,7 @@ async fn observe<B: OsBackend>(
 impl<S> Walked<S> {
     fn launch_wait(&self) -> Duration {
         match self.tree.source {
-            TreeSource::Ax { launch_wait, .. } => launch_wait,
+            TreeSource::App { launch_wait, .. } => launch_wait,
             _ => Duration::ZERO,
         }
     }
@@ -588,28 +606,21 @@ fn long_edge((w, h): (u32, u32), cap: u32, pixels: u64) -> u32 {
 }
 
 /// Encode, register and save the image, in that order. A failure stands in
-/// for the image, or ends the call.
+/// for the image.
 fn deliver<B: OsBackend>(
     os: &B,
     read: &mut WindowRead,
     window: WindowTarget,
     shot: WindowShot,
-) -> Result<Result<WindowImage, FrameFailure>, Refusal> {
-    let fail = |fault: ShotFault| wire::shot_failure(B::PLATFORM, window, &fault).map(Err);
+) -> Result<WindowImage, Refusal> {
     let encoding = read.encoding;
     let mut cap = read.image_cap(os);
     // A compositor preview is already smaller than its window: the caps apply
     // to its pixels, the scale to the window. The caller's own cap stands.
     if os.capabilities().previews && read.max_image_dimension.is_none() {
-        cap = match shot.pixels.image.dimensions() {
-            Ok(size) => long_edge(size, cap, MODEL_PIXELS),
-            Err(error) => return fail(error.into()),
-        };
+        cap = long_edge(shot.pixels.image.dimensions()?, cap, MODEL_PIXELS);
     }
-    let (bytes, width, height) = match shot.pixels.image.encode(cap, encoding) {
-        Ok(encoded) => encoded,
-        Err(error) => return fail(error.into()),
-    };
+    let (bytes, width, height) = shot.pixels.image.encode(cap, encoding)?;
     let size = ImageSize {
         delivered: (width, height),
         original: shot.pixels.native,
@@ -630,9 +641,7 @@ fn deliver<B: OsBackend>(
         }
     };
     // Before any byte reaches the disk: the screen can lock at any moment.
-    if let Err(error) = os.admit_capture() {
-        return fail(error.into());
-    }
+    os.admit_capture()?;
     let (pid, window_id) = (window.pid.0, window.window.0);
     let target = CaptureTarget::Window { pid, window_id };
     let register = |png| register(os, session, target, png, size.delivered, size.original);
@@ -640,11 +649,15 @@ fn deliver<B: OsBackend>(
     let file = match unsaved {
         Some((path, bytes)) => match std::fs::write(&path, bytes) {
             Ok(()) => Some(path),
-            Err(error) => return fail(ShotFault::Failed(error.to_string())),
+            Err(error) => {
+                let detail = format!("the image could not be written to {path}: {error}");
+                let refusal = Refusal::new(RefusalCode::CaptureUnavailable, detail);
+                return Err(refusal.effect(Effect::Failed));
+            }
         },
         None => None,
     };
-    Ok(Ok(WindowImage {
+    Ok(WindowImage {
         size,
         encoding,
         content,
@@ -653,7 +666,7 @@ fn deliver<B: OsBackend>(
         extent: shot.extent,
         composited: shot.composited,
         overlay: shot.overlay,
-    }))
+    })
 }
 
 /// What pixels of this read, or of the last screenshot, are measured against.
@@ -692,10 +705,9 @@ fn finish<B: OsBackend>(
     let attempts = shot.as_ref().map(|shot| shot.attempts.clone());
     let (mut image, failure) = match shot.map(|read| read.shot) {
         None => (None, None),
-        Some(Err(fault)) => (None, Some(wire::shot_failure(B::PLATFORM, window, &fault)?)),
-        Some(Ok(shot)) => match deliver(os, &mut read, window, shot)? {
+        Some(shot) => match shot.and_then(|shot| deliver(os, &mut read, window, shot)) {
             Ok(image) => (Some(image), None),
-            Err(failure) => (None, Some(failure)),
+            Err(refusal) => (None, Some(refusal.target(window.pid.0, window.window.0))),
         },
     };
     let encode = started.elapsed();
@@ -709,7 +721,7 @@ fn finish<B: OsBackend>(
             size.map(|size| crate::element_frame::capture_scale(size.delivered, size.original));
         let frame = FrameUpdate::of_read(
             scale,
-            failure.as_ref().map(|f| (f.code, f.timed_out)),
+            failure.as_ref().map(wire::shot_code),
             geometry(os.capabilities().points, image.as_ref(), facts.as_ref()),
         );
         let rows = match &mut walked {
@@ -730,17 +742,17 @@ fn finish<B: OsBackend>(
     if let Some((timeout_ms, waited)) =
         silent.filter(|_| image.is_none() && os.capabilities().silent_walk_fails)
     {
-        return Err(Refusal::failed(wire::unanswered_walk(
-            window.pid.0,
-            timeout_ms,
-            waited,
-        )));
+        let detail = format!(
+            "the walk did not return within {} s, past its {timeout_ms} ms timeout_ms",
+            waited.as_secs()
+        );
+        let refusal = Refusal::new(RefusalCode::AppUnresponsive, detail);
+        return Err(refusal.target(window.pid.0, window.window.0));
     }
-
-    let missing = if walked.is_none() && image.is_none() {
-        wire::nothing_read(B::PLATFORM, window_id, failure.as_ref())
-    } else {
-        None
+    let failure = match failure {
+        // Neither half of the read is there.
+        Some(refusal) if walked.is_none() => return Err(refusal),
+        failure => failure,
     };
     let pictured = image.is_some();
     let mut structured = json!({"window_id": window_id, "pid": pid});
@@ -767,7 +779,6 @@ fn finish<B: OsBackend>(
         view.key.query.as_deref(),
         image.as_mut(),
         facts.as_ref(),
-        missing.is_some(),
     );
     parts.frame(update, image, failure.as_ref(), &view);
     parts.content.extend(notes.into_iter().map(Content::text));
@@ -781,16 +792,9 @@ fn finish<B: OsBackend>(
             background_input_capability_report(target, &facts, keyboard, Some(pictured));
     }
     let attempts = attempts.map(|attempts| (attempts, failure.as_ref()));
-    wire::closing(
-        B::PLATFORM,
-        missing.is_some(),
-        view.display_only,
-        &mut structured,
-        |structured| timings.publish(window, encode, attempts, structured),
-    );
-    if let Some(reason) = missing {
-        return Ok(ToolResult::error(reason).with_structured(structured));
-    }
+    wire::closing(view.display_only, &mut structured, |structured| {
+        timings.publish(window, encode, attempts, structured)
+    });
     if !view.observation_only {
         let focused = || {
             let nodes = nodes.as_ref()?;
@@ -815,4 +819,4 @@ fn finish<B: OsBackend>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

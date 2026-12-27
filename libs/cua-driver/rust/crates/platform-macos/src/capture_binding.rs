@@ -11,7 +11,7 @@ use cua_driver_core::{
         CaptureActionError, CaptureActionRequest, CaptureIdParseError, CaptureService,
         CaptureTarget, NativeActionDimensions,
     },
-    os_backend::{InputFault, Refusal},
+    os_backend::{Refusal, RefusalCode},
 };
 use std::sync::Arc;
 
@@ -38,12 +38,11 @@ impl MacCaptureBindings {
         point: (f64, f64),
     ) -> Result<(f64, f64), Refusal> {
         let target = CaptureTarget::Window {
-            pid: u32::try_from(pid)
-                .map_err(|_| capture_error("invalid_target", "pid is negative"))?,
+            pid: u32::try_from(pid).map_err(|_| wrong_capture("pid is negative"))?,
             window_id: u64::from(window_id),
         };
         let current = NativeActionDimensions::new(native.0, native.1)
-            .map_err(|error| capture_error("capture_target_mismatch", error))?;
+            .map_err(|error| wrong_capture(error.to_string()))?;
         self.admit_with_live_dimensions(capture_id, call, target, current, point.0, point.1)
     }
 
@@ -54,18 +53,13 @@ impl MacCaptureBindings {
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), Refusal> {
-        let (width, height, _) = crate::os::screen::main_screen_size().ok_or_else(|| {
-            capture_error("capture_target_mismatch", "primary display is unavailable")
-        })?;
+        let (width, height, _) = crate::os::screen::main_screen_size()
+            .ok_or_else(|| wrong_capture("primary display is unavailable"))?;
         let native = NativeActionDimensions::new(
-            u32::try_from(width).map_err(|_| {
-                capture_error("capture_target_mismatch", "display width is out of range")
-            })?,
-            u32::try_from(height).map_err(|_| {
-                capture_error("capture_target_mismatch", "display height is out of range")
-            })?,
+            u32::try_from(width).map_err(|_| wrong_capture("display width is out of range"))?,
+            u32::try_from(height).map_err(|_| wrong_capture("display height is out of range"))?,
         )
-        .map_err(|error| capture_error("capture_target_mismatch", error))?;
+        .map_err(|error| wrong_capture(error.to_string()))?;
         self.admit_with_live_dimensions(
             capture_id,
             call,
@@ -88,10 +82,10 @@ impl MacCaptureBindings {
         let binding = self
             .service
             .session_binding(call.session())
-            .map_err(|error| capture_error("capture_binding_failed", error))?;
+            .map_err(|error| Refusal::capture(&anyhow::Error::new(error)))?;
         let parsed = capture_id
             .parse()
-            .map_err(|error: CaptureIdParseError| capture_error(error.wire_code(), error))?;
+            .map_err(|error: CaptureIdParseError| Refusal::capture(&error.into()))?;
         self.service
             .admit_action(CaptureActionRequest {
                 capture_id: parsed,
@@ -102,7 +96,7 @@ impl MacCaptureBindings {
                 screenshot_y: y,
             })
             .map(|admission| (admission.action_x, admission.action_y))
-            .map_err(admission_refusal)
+            .map_err(|error: CaptureActionError| Refusal::capture(&error.into()))
     }
 
     pub(crate) fn retire_session(&self, session_id: &str) {
@@ -114,22 +108,8 @@ impl MacCaptureBindings {
     }
 }
 
-fn capture_error(code: &str, error: impl std::fmt::Display) -> Refusal {
-    InputFault::Capture {
-        code: code.to_owned(),
-        detail: error.to_string(),
-        hint: None,
-    }
-    .into()
-}
-
-fn admission_refusal(error: CaptureActionError) -> Refusal {
-    InputFault::Capture {
-        code: error.wire_code().to_owned(),
-        hint: error.session_hint().map(|hint| hint.to_string()),
-        detail: error.to_string(),
-    }
-    .into()
+fn wrong_capture(detail: impl Into<std::borrow::Cow<'static, str>>) -> Refusal {
+    Refusal::new(RefusalCode::CaptureUnavailable, detail).reason("capture_target_mismatch")
 }
 
 #[cfg(test)]

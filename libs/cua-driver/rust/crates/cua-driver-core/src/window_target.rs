@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::element_token::TokenOwner;
-use crate::os_backend::{Refusal, Withheld};
+use crate::os_backend::{Refusal, RefusalCode};
 use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef};
 
@@ -103,7 +103,17 @@ fn owned_window(pid: u64, window: u64, owner: Option<u32>) -> Result<(), Refusal
     if owner.map(u64::from) == Some(pid) {
         return Ok(());
     }
-    Err(Withheld::WindowTarget { pid, window, owner }.into())
+    let (code, detail) = match owner {
+        Some(owner) => (
+            RefusalCode::WindowPidMismatch,
+            format!("window_id {window} belongs to pid {owner}, not pid {pid}"),
+        ),
+        None => (
+            RefusalCode::WindowNotFound,
+            format!("window_id {window} no longer exists"),
+        ),
+    };
+    Err(Refusal::new(code, detail).target(u32::try_from(pid).ok(), window))
 }
 
 /// Tool decorator that resolves PID-only calls before an action can send input.
@@ -305,7 +315,7 @@ impl Tool for PidOnlyWindowTargetGuard {
                     }
                 }
                 ToolResult::error(message).with_structured(serde_json::json!({
-                    "code": "window_target_not_found",
+                    "code": "window_not_found",
                     "effect": "refused",
                     "pid": pid,
                     "candidates": []
@@ -545,15 +555,16 @@ mod tests {
 
         let wrong = call(serde_json::json!({"pid": 42, "window_id": 7})).await;
         assert_eq!(wrong.is_error, Some(true));
+        let wrong = wrong.structured_content.unwrap();
+        assert_eq!(wrong["code"], "window_pid_mismatch");
         assert_eq!(
-            wrong.structured_content.unwrap(),
-            serde_json::json!({"code": "window_target_mismatch", "effect": "refused",
-                "pid": 42, "window_id": 7, "owner_pid": 99})
+            (&wrong["pid"], &wrong["window_id"]),
+            (&42.into(), &7.into())
         );
         let stale = call(serde_json::json!({"pid": 42, "window_id": 8})).await;
         assert_eq!(
             stale.structured_content.unwrap()["code"],
-            "window_target_not_found"
+            "window_not_found"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
@@ -689,7 +700,7 @@ mod tests {
         );
         assert_eq!(
             noted.structured_content.as_ref().expect("structured")["code"],
-            "window_target_not_found"
+            "window_not_found"
         );
 
         let silent = guard.invoke(serde_json::json!({"pid": 7})).await;

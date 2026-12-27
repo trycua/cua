@@ -4,7 +4,7 @@
 //! Resolve a command once, before the adapter can move the pointer or send
 //! keys. The retained element stays in its native snapshot representation.
 
-use super::{OsBackend, OsCapabilities, Perform, Refusal};
+use super::{Clicks, OsBackend, OsCapabilities, Refusal};
 use crate::{
     call::{Call, Pixels},
     delivery::DeliveryMode,
@@ -491,7 +491,7 @@ impl FocusClick<'_> {
         call
     }
 
-    pub async fn send<B: Perform<Click>>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
+    pub async fn send<B: Clicks>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
         let call = self.call(foreground);
         os.admit_pid(self.pid, call.prompt)?;
         let focus_only = os.capabilities().focus_without_press && !foreground;
@@ -511,7 +511,7 @@ impl FocusClick<'_> {
             element: ResolvedElement::None,
             point: Some(self.point),
         };
-        crate::engine::act::point(os, click).await?;
+        crate::engine::act::click(os, click).await?;
         if !crate::desktop_state::DesktopMode::foreground() {
             os.settle_focus_click(self.window_id, foreground).await;
         }

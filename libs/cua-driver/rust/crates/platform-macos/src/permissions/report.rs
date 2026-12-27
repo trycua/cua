@@ -5,11 +5,12 @@
 
 use std::{future::Future, path::Path, time::Duration};
 
-use cua_driver_core::os_backend::{
-    DirectCapture, DirectCaptureVerification, EvidenceFault, MacPermissions, PermissionReport,
-    PermissionRequest, TccIdentity, TccSource,
-};
+use cua_driver_core::os_backend::{PermissionReport, PermissionRequest};
 
+use super::answer::{
+    self, DirectCapture, DirectCaptureVerification, EvidenceFault, MacPermissions, TccIdentity,
+    TccSource,
+};
 use super::status::{
     accessibility_scope, current_status, input_monitoring_granted, request_next_missing,
     screen_recording_granted,
@@ -322,7 +323,7 @@ pub(crate) async fn permissions(state: &State, request: PermissionRequest) -> Pe
     );
     let store = current_direct_capture_evidence_store(&source.identity);
     let raised = probe_raised_own_consent_alert();
-    PermissionReport::Macos(Box::new(MacPermissions {
+    answer::report(MacPermissions {
         accessibility,
         screen_recording,
         input_monitoring: input_monitoring_granted(),
@@ -330,13 +331,13 @@ pub(crate) async fn permissions(state: &State, request: PermissionRequest) -> Pe
         direct_capture,
         verification: resolve_direct_capture_verification(store.as_ref(), direct_capture, raised),
         source,
-    }))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::os_backend::AccessibilityScope;
+    use cua_driver_core::protocol::ToolResult;
 
     const DAEMON: TccIdentity = TccIdentity::DriverDaemon("com.trycua.driver");
 
@@ -681,13 +682,12 @@ mod tests {
             probe_capture: true,
         };
         let state = State::new(false, false, None);
-        let PermissionReport::Macos(found) = permissions(&state, request).await else {
-            panic!("another OS answered");
-        };
-        assert_eq!(found.direct_capture, DirectCapture::NotChecked);
+        let found = ToolResult::from(permissions(&state, request).await);
+        let found = found.structured_content.unwrap();
+        assert_eq!(found["direct_capture_status"], "not_checked");
         assert_eq!(
-            found.accessibility.is_granted(),
-            found.accessibility != AccessibilityScope::None
+            found["accessibility"],
+            found["accessibility_scope"] != "none"
         );
     }
 }

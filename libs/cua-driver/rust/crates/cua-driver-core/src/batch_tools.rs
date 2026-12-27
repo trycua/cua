@@ -440,9 +440,9 @@ async fn run_step(
     // names the reasons, which the bounded message may have cut.
     let details = result.structured_content.unwrap_or_default();
     let mut reasons = Vec::new();
-    for key in ["code", "hint", "next_call", "reason", "type_select"] {
+    for key in ["code", "hint", "next_call", "reason"] {
         if let Some(value) = details.get(key) {
-            if let (true, Some(text)) = (matches!(key, "reason" | "type_select"), value.as_str()) {
+            if let (true, Some(text)) = (key == "reason", value.as_str()) {
                 reasons.push(format!("{key}: {text}"));
             }
             report[key] = value.clone();

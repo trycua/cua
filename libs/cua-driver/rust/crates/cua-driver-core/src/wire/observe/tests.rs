@@ -3,13 +3,8 @@
 
 use super::*;
 use crate::{
-    accessibility::Frame,
-    os_backend::{AtspiSource, FrameMismatch, NativeTree},
-};
-
-const WINDOW: WindowTarget = WindowTarget {
-    pid: crate::os_backend::Pid(42),
-    window: WindowId(9),
+    accessibility::{Frame, TreeText},
+    os_backend::{IntegrityBar, NativeTree, ProcessTree},
 };
 
 /// A tree of this many rows that can be acted on.
@@ -29,7 +24,7 @@ fn read(buttons: usize, stop: Option<WalkStop>, source: TreeSource) -> RawTree<(
     RawTree {
         nodes: Box::new(Buttons(buttons)),
         snapshot: None,
-        markdown: String::new(),
+        text: TreeText::default(),
         walk: WalkOutcome {
             stop,
             ..WalkOutcome::timed_out(500, Duration::ZERO)
@@ -40,29 +35,29 @@ fn read(buttons: usize, stop: Option<WalkStop>, source: TreeSource) -> RawTree<(
     }
 }
 
-fn ax(scope: AxScope) -> TreeSource {
-    TreeSource::Ax {
+fn ax(scope: TreeScope) -> TreeSource {
+    TreeSource::App {
         scope,
         launch_wait: Duration::ZERO,
     }
 }
 
-const UNRESOLVED: AxScope = AxScope::Unresolved {
+const UNRESOLVED: TreeScope = TreeScope::Unresolved {
     windows: 2,
     error: None,
     seen: None,
 };
 
-fn uia(barred: Option<IntegrityBar>, msaa: bool, occluded: bool) -> TreeSource {
-    TreeSource::Uia {
+fn uia(barred: Option<IntegrityBar>, legacy: bool, occluded: bool) -> TreeSource {
+    TreeSource::Window {
         barred,
-        msaa,
+        legacy,
         occluded,
     }
 }
 
-fn atspi() -> AtspiSource {
-    AtspiSource {
+fn atspi() -> ProcessTree {
+    ProcessTree {
         trusted: true,
         window_scoped: true,
         bounds_complete: true,
@@ -80,7 +75,7 @@ fn published(tree: RawTree<()>, bound: bool, cold: bool) -> Value {
         unanswered: None,
     };
     let mut out = json!({});
-    walk(WINDOW, &walked, true, None, &mut out);
+    walk(&walked, None, &mut out);
     out
 }
 
@@ -89,22 +84,25 @@ fn published(tree: RawTree<()>, bound: bool, cold: bool) -> Value {
 #[test]
 fn a_tree_that_shows_less_than_its_window_says_why() {
     use WalkStop::*;
-    let higher = IntegrityBar::Higher("uia_uipi_blocked: elevated".to_owned());
-    let reported = |why: &str| AtspiSource {
+    let higher = IntegrityBar {
+        higher: true,
+        why: "uia_uipi_blocked: elevated".to_owned(),
+    };
+    let reported = |why: &str| ProcessTree {
         trusted: false,
         degraded: Some(why.to_owned()),
         ..atspi()
     };
-    let withheld = AtspiSource {
+    let withheld = ProcessTree {
         withheld: true,
         ..reported("atspi_window_unscoped: no match")
     };
-    let fallback = AtspiSource {
+    let fallback = ProcessTree {
         trusted: false,
         ..atspi()
     };
     let known = [
-        (read(0, None, ax(AxScope::Matched)), "ax_tree_empty", "px"),
+        (read(0, None, ax(TreeScope::Matched)), "ax_tree_empty", "px"),
         (
             read(0, None, ax(UNRESOLVED)),
             "ax_window_unresolved",
@@ -113,7 +111,7 @@ fn a_tree_that_shows_less_than_its_window_says_why() {
         (
             read(0, Some(AppLookupTimeout), ax(UNRESOLVED)),
             "ax_app_launching",
-            "foreground",
+            "wait",
         ),
         (
             read(0, Some(AppUnresponsive), ax(UNRESOLVED)),
@@ -132,7 +130,7 @@ fn a_tree_that_shows_less_than_its_window_says_why() {
         ),
         (
             read(0, Some(Timeout), uia(None, false, true)),
-            "PARTIAL TREE",
+            "timeout",
             "",
         ),
         (
@@ -146,12 +144,12 @@ fn a_tree_that_shows_less_than_its_window_says_why() {
             "px",
         ),
         (
-            read(0, None, TreeSource::Atspi(atspi())),
+            read(0, None, TreeSource::Process(atspi())),
             "atspi_tree_empty",
             "px",
         ),
         (
-            read(0, None, TreeSource::Atspi(withheld)),
+            read(0, None, TreeSource::Process(withheld)),
             "atspi_window_unscoped",
             "",
         ),
@@ -159,13 +157,13 @@ fn a_tree_that_shows_less_than_its_window_says_why() {
             read(
                 0,
                 Some(AppUnresponsive),
-                TreeSource::Atspi(reported("atspi_app: retry")),
+                TreeSource::Process(reported("atspi_app: retry")),
             ),
             "atspi_app: retry",
             "",
         ),
         (
-            read(1, None, TreeSource::Atspi(fallback)),
+            read(1, None, TreeSource::Process(fallback)),
             "x11_property_fallback_partial",
             "",
         ),
@@ -181,9 +179,9 @@ fn a_tree_that_shows_less_than_its_window_says_why() {
         );
     }
     for source in [
-        ax(AxScope::Matched),
+        ax(TreeScope::Matched),
         uia(None, false, false),
-        TreeSource::Atspi(atspi()),
+        TreeSource::Process(atspi()),
     ] {
         let out = published(read(3, Some(NodeBudget), source), true, false);
         assert!(out.get("degraded").is_none(), "{out}");
@@ -193,7 +191,7 @@ fn a_tree_that_shows_less_than_its_window_says_why() {
 
 #[test]
 fn a_first_walk_that_ran_out_of_time_may_still_have_an_app_building_its_tree() {
-    let tree = |stop| read(3, Some(stop), TreeSource::Atspi(atspi()));
+    let tree = |stop| read(3, Some(stop), TreeSource::Process(atspi()));
     let cold = published(tree(WalkStop::Timeout), true, true);
     let reason = cold["degraded_reason"].as_str().unwrap();
     assert!(reason.starts_with("atspi_cold_start_timeout"), "{reason}");
@@ -213,44 +211,46 @@ fn a_first_walk_that_ran_out_of_time_may_still_have_an_app_building_its_tree() {
 /// (#7672).
 #[test]
 fn a_popup_names_the_window_that_holds_its_rows() {
+    let scope = TreeScope::Unresolved {
+        windows: 2,
+        error: Some((-25204, "kAXErrorCannotComplete")),
+        seen: None,
+    };
+    let tree = read(0, None, ax(scope));
+    let mut shortfall = Shortfall::of(&tree, false, false, OsCapabilities::MACOS).unwrap();
+    shortfall.held_by(WindowId(77));
     let walked = Walked {
-        tree: read(0, None, ax(UNRESOLVED)),
+        tree,
         bound: false,
-        shortfall: Some(Shortfall::Unresolved {
-            windows: 2,
-            error: Some((-25204, "kAXErrorCannotComplete")),
-            host: Some(WindowId(77)),
-        }),
+        shortfall: Some(shortfall),
         unanswered: None,
     };
     let mut out = json!({});
-    walk(WINDOW, &walked, true, None, &mut out);
+    walk(&walked, None, &mut out);
     assert_eq!(out["ax_host_window_id"], 77);
     let reason = out["degraded_reason"].as_str().unwrap();
     assert!(
         reason.contains("-25204 (kAXErrorCannotComplete)"),
         "{reason}"
     );
-    for text in [&out["degraded_reason"], &out["escalation"]["reason"]] {
-        assert!(text.as_str().unwrap().contains("window_id 77"), "{text}");
-    }
-}
-
-/// The next rung never points at a screenshot the read does not have.
-#[test]
-fn an_elevated_window_is_only_shown_in_an_image_that_exists() {
-    let barred = Shortfall::Barred(IntegrityBar::Higher("blocked".to_owned()));
-    let (_, with) = barred.escalation(true).unwrap();
-    let (_, without) = barred.escalation(false).unwrap();
-    assert!(with.contains("the screenshot in this response"));
-    assert!(without.contains("this response has none"));
+    assert!(reason.contains("window_id 77"), "{reason}");
 }
 
 #[test]
 fn a_session_that_only_reaches_the_focused_window_is_not_sent_a_background_click() {
-    let empty = |pixels_need_focus| Shortfall::Empty { pixels_need_focus };
-    assert_eq!(empty(false).escalation(true).unwrap().0, "px");
-    assert_eq!(empty(true).escalation(true).unwrap().0, "foreground");
+    let next = |pixels_need_focus| {
+        let os = OsCapabilities {
+            pixels_need_focus,
+            ..OsCapabilities::LINUX
+        };
+        let tree = read(0, None, TreeSource::Process(atspi()));
+        Shortfall::of(&tree, true, false, os)
+            .unwrap()
+            .next
+            .unwrap()
+            .0
+    };
+    assert_eq!((next(false), next(true)), ("px", "foreground"));
 }
 
 /// The first line of the tree text goes on, and one warning at most follows.
@@ -260,110 +260,28 @@ fn a_linux_tree_is_introduced_by_its_worst_warning() {
         stop,
         ..WalkOutcome::timed_out(500, Duration::from_millis(7))
     };
-    let text = |stop, source: AtspiSource, shortfall: Option<Shortfall>| {
-        preamble(&walk(stop), &TreeSource::Atspi(source), shortfall.as_ref())
+    let text = |stop, source: ProcessTree, shortfall: Option<Shortfall>| {
+        preamble(
+            &walk(stop),
+            &TreeSource::Process(source),
+            shortfall.as_ref(),
+        )
     };
     assert_eq!(text(None, atspi(), None), " walk_ms=7\n\n");
-    let withheld = AtspiSource {
-        withheld: true,
-        degraded: Some("atspi_window_unscoped: no match".to_owned()),
-        bounds_complete: false,
-        ..atspi()
-    };
-    let said = text(Some(WalkStop::Timeout), withheld, None);
+    let withheld = Some(Shortfall::new("atspi_window_unscoped: no match", None));
+    let said = text(Some(WalkStop::Timeout), atspi(), withheld);
     assert_eq!(said, " walk_ms=7\n⚠️ atspi_window_unscoped: no match\n\n");
-    let late = AtspiSource {
+    let late = ProcessTree {
         bounds_complete: false,
         ..atspi()
     };
-    assert!(text(None, late, None).contains("bounds phase ran out of time"));
-    let hidden = AtspiSource {
+    assert!(text(None, late, None).contains("Some elements have no frame"));
+    let hidden = ProcessTree {
         frames_suppressed: Some("Wayland".to_owned()),
         ..atspi()
     };
     assert!(text(None, hidden, None).contains("element frames omitted: Wayland"));
-    let cold = text(
-        Some(WalkStop::Timeout),
-        atspi(),
-        Some(Shortfall::ColdTimeout),
-    );
-    assert!(cold.contains("PARTIAL TREE") && cold.contains("atspi_cold_start_timeout"));
-}
-
-#[test]
-fn a_window_that_can_t_be_read_names_the_call_that_finds_one() {
-    let said = |fault: WindowFault| window_fault((42, Some(9)), &fault);
-    for (alive, next) in [
-        (true, "with pid=42"),
-        (false, "No process was found for pid 42"),
-    ] {
-        let (text, facts) = said(WindowFault::NotFound { pid_alive: alive });
-        assert!(text.contains("No window with window_id 9 exists for pid 42"));
-        assert!(text.contains("is stale or no longer running; refresh list_windows"));
-        assert_eq!(facts["code"], "window_id_not_found");
-        assert_eq!(facts["stale_pid_alive"], alive);
-        assert!(facts["suggestion"].as_str().unwrap().contains(next));
-    }
-    let (text, facts) = said(WindowFault::OwnedBy {
-        pid: crate::os_backend::Pid(7),
-        app: Some("Finder".to_owned()),
-    });
-    assert!(text.contains("window_id 9 belongs to pid 7 (\"Finder\"), not pid 42"));
-    assert!(text.contains("Re-call get_window_state with pid=7"));
-    assert_eq!(facts["code"], "window_owner_pid_mismatch");
-    assert_eq!(
-        (&facts["owner_pid"], &facts["pid"]),
-        (&json!(7), &json!(42))
-    );
-    let (_, facts) = said(WindowFault::Unanswered(Duration::from_secs(5)));
-    assert_eq!(facts["code"], "windowserver_busy");
-    assert_eq!(facts["waited_ms"], 5_000);
-}
-
-/// What an image that could not be taken costs the read: its place beside the
-/// tree, or on Linux, where nothing explains it, the call.
-#[test]
-fn a_missing_image_is_reported_or_ends_the_call() {
-    let on = |platform, fault: &ShotFault| shot_failure(platform, WINDOW, fault);
-    let mismatch = ShotFault::Mismatch(FrameMismatch {
-        window: (500., 400.),
-        image: (1100, 880),
-        scale: (2.2, 2.2),
-    });
-    let late = ShotFault::TimedOut(Duration::from_secs(5));
-    let say = |text: &str| text.to_owned();
-    for (fault, code) in [
-        (ShotFault::Gone, "px_window_not_found"),
-        (mismatch, "px_frame_mismatch"),
-        (late, "px_capture_unavailable"),
-        (ShotFault::Locked(say("screen_locked: x")), "screen_locked"),
-    ] {
-        let failure = on(Platform::Macos, &fault).unwrap();
-        assert_eq!((failure.code, &failure.error["code"]), (code, &json!(code)));
-        assert_eq!(failure.error["window_id"], 9);
-        assert_eq!(failure.timed_out, matches!(fault, ShotFault::TimedOut(_)));
-        let note = failure.note.unwrap();
-        let timed_out = failure.timed_out;
-        assert!(note.contains(&format!("({code}, capture_timed_out={timed_out})")));
-    }
-    for (fault, code) in [
-        (ShotFault::Locked(say("locked")), "screen_locked"),
-        (ShotFault::Minimized(say("hidden")), "window_minimized"),
-        (
-            ShotFault::Unidentified(say("which?")),
-            "surface_identity_unproven",
-        ),
-    ] {
-        assert_eq!(on(Platform::Linux, &fault).unwrap().error["code"], code);
-    }
-    let gone = on(Platform::Linux, &ShotFault::Gone).unwrap_err();
-    assert!(gone.to_string().contains("stale or no longer running"));
-    let ended = on(Platform::Linux, &ShotFault::Failed(say("no X"))).unwrap_err();
-    let text = "Capture error: window screenshot failed for window 9: no X";
-    assert_eq!(ended.to_string(), text);
-    let windows = on(Platform::Windows, &ShotFault::Failed(say("no DC"))).unwrap();
-    assert_eq!(windows.error, "no DC");
-    assert_eq!(windows.note.unwrap(), "screenshot unavailable: no DC");
+    assert!(text(Some(WalkStop::Timeout), atspi(), None).contains("timeout"));
 }
 
 fn facts(native: NativeFacts) -> WindowFacts {
@@ -372,7 +290,7 @@ fn facts(native: NativeFacts) -> WindowFacts {
         title: "Editor".to_owned(),
         frame: None,
         scale: None,
-        renderer: Renderer::Chromium,
+        renderer: Renderer::Web,
         native,
     }
 }
@@ -414,10 +332,10 @@ fn a_dialog_and_a_popup_name_the_call_that_acts_on_them() {
     let note = notes.concat();
     assert_eq!(out["follow_up"], note);
     for part in [
-        "dialog \"Position and Size\" (window_id 71, transient of window 3, modal)",
+        "A modal dialog \"Position and Size\" is open",
         "get_window_state(pid=5, window_id=71)",
-        "owned by a different process pid 999, not pid 5",
-        "popup (window_id 72, bounds x=10 y=30 200x400)",
+        "\"Export Image\" of pid 999",
+        "A popup is open",
     ] {
         assert!(note.contains(part), "{note}");
     }

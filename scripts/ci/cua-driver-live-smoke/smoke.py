@@ -940,11 +940,11 @@ def limited_edit_check(smoke):
         return
     args = {"pid": smoke.pid, "element_token": token(state, row), "value": "abcdef"}
     result = smoke.call("set_value", args)
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     if not result.is_error:
         status, evidence = "fail", f"reported success: {result.first_line()}"
-    elif code != "write_not_applied":
-        status, evidence = "fail", f"refused with code {code!r}: {result.first_line()}"
+    elif reason != "write_not_applied":
+        status, evidence = "fail", f"failed with reason {reason!r}: {result.first_line()}"
     else:
         status, evidence = "pass", f"write_not_applied: {result.first_line()}"
     smoke.record(check, status, evidence)
@@ -964,12 +964,12 @@ def empty_combo_check(smoke):
             "delivery_mode": "foreground"}
     result = smoke.call("set_value", args)
     fresh = smoke.read()
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     problems = []
     if not result.is_error:
         problems.append(f"reported success: {result.first_line()}")
-    elif code != "option_not_found":
-        problems.append(f"refused with code {code!r}, expected 'option_not_found': "
+    elif reason != "option_not_found":
+        problems.append(f"refused with reason {reason!r}, expected 'option_not_found': "
                         f"{result.first_line()}")
     if "Empty: none" not in tree(fresh):
         problems.append("the Empty label changed")

@@ -63,7 +63,7 @@ pub(super) fn applications() -> AppList {
     catalog
         .finish()
         .into_iter()
-        .map(|app| (app, Vec::new()))
+        .map(|app| (app, Some(Vec::new())))
         .collect()
 }
 

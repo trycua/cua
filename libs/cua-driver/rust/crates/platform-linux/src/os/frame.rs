@@ -7,7 +7,7 @@ use super::observe::Window;
 use crate::{wayland, x11};
 use cua_driver_core::{
     desktop_state::{desktop, foreground::operation_deadline},
-    os_backend::{whole_pixels, FrameFault, FrameReadback, Rect, Verified},
+    os_backend::{whole_pixels, FrameReadback, Rect, Refusal, RefusalCode, Verified},
 };
 use std::time::Duration;
 
@@ -16,9 +16,10 @@ use std::time::Duration;
 const SETTLE: Duration = Duration::from_millis(320);
 const READ_GAP: Duration = Duration::from_millis(40);
 
-pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, Refusal> {
     if wayland::is_wayland() {
-        return Err(FrameFault::Unsupported);
+        let detail = "Wayland lets no client move or size the window of another app";
+        return Err(Refusal::new(RefusalCode::OperationFailed, detail).reason("not_supported"));
     }
     let to = whole_pixels(to)?;
     let target = window.target();
@@ -35,7 +36,7 @@ pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, FrameFault
     };
     let before = read();
     let lost = x11::request_window_frame(id, pid, to)
-        .map_err(|error| FrameFault::Failed(error.to_string()))?;
+        .map_err(|error| Refusal::failed(error.to_string()).reason("set_window_frame_failed"))?;
     let requested = to.map(f64::from);
     let mut after = None;
     desktop().await_fact(operation_deadline(SETTLE), READ_GAP, READ_GAP, || {

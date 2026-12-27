@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use super::blocking;
 use cua_driver_core::{
-    desktop_state::{desktop, spawn_blocking},
-    os_backend::{ActivateWindow, Activation, Refusal},
+    desktop_state::desktop,
+    os_backend::{ActivateWindow, Activation, Effect, Refusal, RefusalCode},
 };
 use std::time::{Duration, Instant};
 use windows::Win32::{
@@ -15,20 +16,19 @@ use windows::Win32::{
     },
 };
 
-pub(crate) async fn acquire(target: &ActivateWindow) -> Result<Activation, Refusal> {
-    let window = super::target::input_window(target.pid, target.window_id).await?;
-    spawn_blocking(move || activate(window))
-        .await
-        .map_err(Refusal::task)?
-        .map_err(|error| Refusal::failed(format!("bring_to_front: {error}")))
+pub(crate) async fn bring(target: &ActivateWindow) -> Result<Activation, Refusal> {
+    let window = super::target::window_of(target.pid, target.window_id).await?;
+    let pid = target.pid;
+    let done = blocking(move || activate(pid, window));
+    done.await?
 }
 
-fn activate(window: u64) -> Result<Activation, String> {
+fn activate(pid: u32, window: u64) -> Result<Activation, Refusal> {
     let target = HWND(window as *mut _);
     let foreground = || unsafe { GetForegroundWindow() }.0 as u64;
     let minimized = || unsafe { IsIconic(target) }.as_bool();
     if !unsafe { IsWindow(Some(target)) }.as_bool() {
-        return Err(format!("hwnd 0x{window:x} is not a valid window"));
+        return Err(super::observe::not_of(pid, window, None));
     }
     let before = foreground();
     // A minimized window has no pixels, so this is also how a client gets one
@@ -43,7 +43,9 @@ fn activate(window: u64) -> Result<Activation, String> {
                 (!minimized()).then_some(())
             })
             .ok_or_else(|| {
-                format!("restore request did not complete for minimized hwnd 0x{window:x}")
+                let detail = "the minimized window did not restore in time";
+                let refusal = Refusal::new(RefusalCode::ForegroundUnavailable, detail);
+                refusal.effect(Effect::Uncertain).target(pid, window)
             })?;
     }
     // The foreground lock can deny the focus, not the z-order: raise first, so
@@ -56,17 +58,31 @@ fn activate(window: u64) -> Result<Activation, String> {
     let raised = place(HWND_NOTOPMOST) && topmost;
     // The caller asked for a visible change, so this may claim the
     // most-recent-input token.
-    let _ = unsafe { crate::input::force_foreground_assisted(target) };
+    crate::focus::force_foreground_assisted(target);
     let now = foreground();
     if restored {
         // It can stop reporting iconic before its surface is painted.
         let _ = unsafe { DwmFlush() };
     }
-    Ok(Activation::Win32 {
-        window,
-        before,
-        now,
-        raised,
+    let landed = now == window;
+    let mut unmet = Vec::new();
+    if !landed {
+        unmet.push("foreground");
+        if !raised {
+            unmet.push("raised");
+        }
+    }
+    let seen = |window: u64| Some(window).filter(|window| *window != 0);
+    Ok(Activation {
+        pid,
+        window: Some(window),
+        path: "set_foreground_window",
+        accepted: landed || raised,
+        landed,
         restored,
+        previous: seen(before),
+        now: seen(now),
+        unmet,
+        note: None,
     })
 }

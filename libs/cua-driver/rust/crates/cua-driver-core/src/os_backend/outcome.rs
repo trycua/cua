@@ -5,15 +5,15 @@
 //! evidence and what it noticed; core knows what was asked, and `wire` writes
 //! both down.
 
-use super::{Click, Drag, Hover, InputFault, Key, Refusal, Scroll, Text};
+use super::{Click, Drag, Hover, Key, Scroll, Text};
 use crate::{
     action_record::{
         ActionEffect, ActionEscalation, ActionEvidence, ActionExecutionRecord, ActionTransport,
         ActualDelivery, EscalationKind, EvidenceKind, RequestedDelivery,
     },
-    os_backend::{Caution, Input, OsBackend, SameAppWindow},
+    os_backend::{Input, OsBackend},
 };
-use std::time::Duration;
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 /// Input native code sent. Input it did not send is a [`Refusal`].
 #[derive(Clone, Debug)]
@@ -27,7 +27,8 @@ pub struct DeliveryOutcome {
     pub element: Option<ElementName>,
     /// The pixel the input was sent to, on the screen.
     pub screen: Option<(f64, f64)>,
-    pub notes: Vec<Note>,
+    /// What the caller should know beside what was done, as whole sentences.
+    pub notes: Vec<Cow<'static, str>>,
     /// A PNG published after the text.
     pub image: Option<Vec<u8>>,
 }
@@ -224,14 +225,14 @@ impl DeliveryOutcome {
         self
     }
 
-    pub fn note(mut self, note: Note) -> Self {
-        self.notes.push(note);
+    pub fn note(mut self, note: impl Into<Cow<'static, str>>) -> Self {
+        self.notes.push(note.into());
         self
     }
 
     /// [`Self::note`], if there is one.
-    pub fn noted(mut self, note: Option<Note>) -> Self {
-        self.notes.extend(note);
+    pub fn noted(mut self, note: Option<impl Into<Cow<'static, str>>>) -> Self {
+        self.notes.extend(note.map(Into::into));
         self
     }
 
@@ -248,121 +249,6 @@ impl DeliveryOutcome {
         });
         self
     }
-
-    /// Input that went out and may or may not have taken effect: an error that
-    /// says so, so that nobody sends it a second time.
-    pub fn lost(self, cause: impl Into<String>) -> Refusal {
-        InputFault::Lost {
-            cause: cause.into(),
-            record: Box::new(self.record),
-        }
-        .into()
-    }
-}
-
-/// Something the caller should know beside what was done. A closed set: `wire`
-/// has the sentence for each.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Note {
-    Caution(Caution),
-    /// What the window list showed after the action.
-    Changes(Changes),
-    /// Clicking opened a same-app window: this is where to act next.
-    OpenedWindow(SameAppWindow),
-    /// The window that held the focus closed.
-    ClosedWindow,
-    /// A menu or list is open in the accessibility tree now, with these items.
-    MenuOpen {
-        items: Vec<String>,
-    },
-    /// The target keeps the focus: giving it back would close the menu the
-    /// action opened.
-    MenuKeepsFocus,
-    /// The menu that was asked for did not show within the wait.
-    MenuNotSeen {
-        waited: Duration,
-    },
-    /// The app had not returned from the action when the wait ended.
-    StillRunning,
-    /// The input went to the key window as it was before the lock.
-    ScreenLocked,
-    /// Chromium drops background keys unless its page has the focus.
-    ChromiumKeys,
-    /// The field belongs to the browser itself, not to the page.
-    BrowserField,
-    /// Text that shows but that the page may not have been told about.
-    WebEcho,
-    /// The shown text of a list box changed, which is not yet a choice.
-    ShownOnly,
-    /// The caret could not be read, so the text went in at the end.
-    CaretUnknown,
-    /// Text that a terminal echoes shows only what it was sent.
-    Terminal,
-    /// A key that submits was sent after the text.
-    Submitted,
-    /// The text went in, but the key that submits it was not sent.
-    ReturnWithheld {
-        why: &'static str,
-    },
-    /// The page took the text and has not shown it yet.
-    ShowsLater,
-    /// The control shows the value, which does not prove that the app took it.
-    NotCommitted {
-        why: String,
-    },
-    /// The app came over the user's window, or activated itself, during the
-    /// call, and the driver undid it.
-    PutBack {
-        raised: bool,
-        activated: bool,
-    },
-    /// Text was typed again after its end did not show.
-    Retyped {
-        chars: usize,
-    },
-    /// What the field reads as now.
-    ReadsBack(String),
-    /// Only the drawn cursor moved.
-    CursorOnly,
-    /// The same, where only a desktop hover moves the real pointer.
-    HoverNeedsDesktop,
-    /// This page is for the browser tools.
-    UseBrowserTools {
-        pid: u32,
-        window: Option<u64>,
-    },
-    /// A hover showed this.
-    Appeared(String),
-    /// A hover over an app that is not the active one, which shows no tooltip.
-    NoTooltip {
-        app: String,
-    },
-    /// The app saw a hover and showed no tooltip, which it may keep for the
-    /// user's own pointer.
-    TooltipNeedsDesktop,
-    /// Nothing changed that the OS could tell.
-    NothingChanged,
-    /// The nearest element that can do it took the action.
-    Ancestor {
-        role: String,
-    },
-    /// Where a scroll stopped: the end of the content.
-    ScrollEnd,
-    /// The native scroll position before and after.
-    Scrolled {
-        from: f64,
-        to: f64,
-    },
-    /// The foreground did not stay with the target.
-    FocusElsewhere {
-        now: String,
-    },
-    /// The value was entered with keys, because a direct write did not stay.
-    EnteredByKeys,
-    /// A document's edited state after the write.
-    Document {
-        edited: bool,
-    },
 }
 
 /// How the window list changed around one action.
@@ -383,5 +269,71 @@ pub struct Changes {
 impl Changes {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// `App ("Title", "Other"); App`
+fn by_app(opened: &[(String, String)]) -> String {
+    let mut apps: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (app, title) in opened {
+        let titles = apps.entry(app).or_default();
+        if !title.is_empty() {
+            titles.push(format!("\"{title}\""));
+        }
+    }
+    let app = |(app, titles): (&str, Vec<String>)| match titles.as_slice() {
+        [] => app.to_owned(),
+        titles => format!("{app} ({})", titles.join(", ")),
+    };
+    apps.into_iter().map(app).collect::<Vec<_>>().join("; ")
+}
+
+impl fmt::Display for Changes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.earlier_opened.is_empty() {
+            let opened = by_app(&self.earlier_opened);
+            write!(f, "New window(s) since the previous action: {opened}. ")?;
+        } else if self.earlier_other_app {
+            f.write_str("Another app came to the front since the previous action. ")?;
+        }
+        if self.deferred {
+            f.write_str("Window changes were not waited for (post_action_wait \"none\").")
+        } else if !self.opened.is_empty() {
+            write!(f, "It opened new window(s): {}.", by_app(&self.opened))
+        } else if self.other_app {
+            f.write_str("It brought another app to the front.")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Sentences more than one OS has a use for.
+pub mod notes {
+    pub const STILL_RUNNING: &str =
+        "The app had not returned yet; call get_window_state to see the result.";
+    pub const SCREEN_LOCKED: &str =
+        "The screen is locked: this went to the app's key window as it was before the lock.";
+    pub const MENU_KEEPS_FOCUS: &str = "The target keeps the focus because a menu is open, and \
+         giving the focus back would close it; call get_window_state to read it.";
+    pub const SHOWS_LATER: &str = "The page took the text but does not show it yet: read the \
+         field before typing it again.";
+    pub const TERMINAL: &str = "A terminal shows what it was sent; read the screen for its answer.";
+    pub const CURSOR_ONLY: &str = "Only the drawn cursor moved: the app saw no hover.";
+    pub const NOTHING_CHANGED: &str = "Nothing visible changed.";
+
+    pub fn not_committed(why: &str) -> String {
+        format!("The app may not have taken the value: {why}.")
+    }
+
+    pub fn menu_open(items: &[String]) -> String {
+        match items {
+            [] => "Its menu is open; call get_window_state to read it.".to_owned(),
+            items => format!("Its menu is open: {}.", items.join(", ")),
+        }
+    }
+
+    pub fn reads_back(value: &str) -> String {
+        format!("It now reads {value:?}.")
     }
 }

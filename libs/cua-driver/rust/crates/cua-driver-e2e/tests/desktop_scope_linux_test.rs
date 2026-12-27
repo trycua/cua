@@ -520,7 +520,7 @@ fn desktop_drag_route(native_wayland: bool) -> DriverRoute {
 
 /// X11 holds the modifier for the whole desktop drag and releases it after.
 /// Native Wayland pointer routes cannot carry keyboard modifier state, so the
-/// driver must refuse with `modified_pointer_unavailable` before dispatch: the
+/// driver must refuse with the reason `modified_pointer_unavailable` before dispatch: the
 /// fixture under the gesture sees no press, drag, or click, and a following
 /// plain key still arrives unmodified.
 #[test]
@@ -540,7 +540,7 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
         vec![OracleKind::FixtureState],
     );
     let case = if native_wayland {
-        case.expecting_refusal(vec![RefusalCode::ModifiedPointerUnavailable])
+        case.expecting_refusal(vec![RefusalCode::ForegroundUnavailable])
     } else {
         case
     };
@@ -590,17 +590,12 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
                 .and_then(RefusalCode::from_driver_code);
             assert_eq!(
                 code,
-                Some(RefusalCode::ModifiedPointerUnavailable),
+                Some(RefusalCode::ForegroundUnavailable),
                 "native Wayland returned the wrong refusal: {}; raw={}",
                 drag.text(),
                 drag.raw
             );
-            assert_eq!(
-                drag.text(),
-                "modified drags are unavailable on native Wayland: the pointer route cannot \
-                 carry keyboard modifier state. Drag without the modifier, or use the app's menu \
-                 item or keyboard shortcut."
-            );
+            assert_eq!(drag.structured()["reason"], "modified_pointer_unavailable");
             assert_eq!(drag.structured()["effect"], "refused");
             std::thread::sleep(Duration::from_millis(250));
             let after = ax_snapshot(&mut driver, &window_session, pid, wid);

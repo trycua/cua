@@ -4,14 +4,12 @@
 //! The sentence about input that went out, the same on every OS: how sure the
 //! effect is, what was done, to what, in which mode, and what to know next.
 
-use super::input_fault::caution;
 use crate::{
     action_record::{ActionEffect, ActualDelivery, EvidenceKind, RequestedDelivery},
-    os_backend::{Changes, DeliveryOutcome, Did, ElementName, Note, Place},
+    os_backend::{DeliveryOutcome, Did, ElementName, Place},
     protocol::{Content, ToolResult},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use std::collections::BTreeMap;
 
 fn lead(effect: ActionEffect) -> &'static str {
     match effect {
@@ -109,165 +107,6 @@ fn mode(mode: Option<ActualDelivery>) -> &'static str {
     }
 }
 
-/// `App ("Title", "Other"); App`
-fn windows(opened: &[(String, String)]) -> String {
-    let mut by_app: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for (app, title) in opened {
-        let titles = by_app.entry(app).or_default();
-        if !title.is_empty() {
-            titles.push(format!("\"{title}\""));
-        }
-    }
-    let apps = by_app.into_iter().map(|(app, titles)| {
-        if titles.is_empty() {
-            app.to_owned()
-        } else {
-            format!("{app} ({})", titles.join(", "))
-        }
-    });
-    apps.collect::<Vec<_>>().join("; ")
-}
-
-fn changes(changes: &Changes) -> String {
-    let mut said = Vec::new();
-    if !changes.earlier_opened.is_empty() {
-        let opened = windows(&changes.earlier_opened);
-        said.push(format!(
-            "New window(s) since the previous action: {opened}."
-        ));
-    } else if changes.earlier_other_app {
-        said.push("A different app came to the front after the previous action returned.".into());
-    }
-    if changes.deferred {
-        said.push(
-            "Window changes were not watched (post_action_wait \"none\"); a later one may be \
-             reported with the next action on this process."
-                .into(),
-        );
-    } else if !changes.opened.is_empty() {
-        said.push(format!(
-            "The action opened new window(s): {}.",
-            windows(&changes.opened)
-        ));
-    } else if changes.other_app {
-        said.push("The action brought a different app to the front.".into());
-    }
-    said.join(" ")
-}
-
-fn note(note: &Note) -> String {
-    match note {
-        Note::Caution(beside) => caution(beside),
-        Note::Changes(seen) => changes(seen),
-        Note::OpenedWindow(opened) => format!(
-            "It opened window {} \"{}\"; call get_window_state with that window_id to act there.",
-            opened.window, opened.title
-        ),
-        Note::ClosedWindow => "The window that held the focus closed.".into(),
-        Note::MenuOpen { items } if items.is_empty() => {
-            "Its menu is open; call get_window_state to read it.".into()
-        }
-        Note::MenuOpen { items } => format!("Its menu is open: {}.", items.join(", ")),
-        Note::MenuKeepsFocus => "The target was left focused because a menu is open, and giving \
-                                 the focus back would close it; call get_window_state to read it."
-            .into(),
-        Note::MenuNotSeen { waited } => format!(
-            "No menu showed within {} ms; read the window before pressing again.",
-            waited.as_millis()
-        ),
-        Note::StillRunning => {
-            "The app had not returned yet; call get_window_state to see the result.".into()
-        }
-        Note::ScreenLocked => "The screen is locked: this went to the app's key window as it was \
-                               before the lock."
-            .into(),
-        Note::ChromiumKeys => "Chromium and Electron drop background keys unless the page already \
-                               has the focus. If nothing changed, act on an element_token or use \
-                               the browser tools."
-            .into(),
-        Note::BrowserField => "This is the browser's own field, not one of the page.".into(),
-        Note::WebEcho => "The page shows the text, but its scripts may not have been told; read \
-                          the page before submitting."
-            .into(),
-        Note::ShownOnly => "Its shown text changed, which the app may not treat as a choice. If \
-                            the app did not react, click it and then the option."
-            .into(),
-        Note::CaretUnknown => "The caret could not be read, so the text went in at the end. If \
-                               that is wrong, use set_value to replace the whole value."
-            .into(),
-        Note::Terminal => {
-            "A terminal shows what it was sent; read the screen for its answer.".into()
-        }
-        Note::Submitted => "Return was sent after the text.".into(),
-        Note::ReturnWithheld { why } => format!("Return was not sent, because {why}."),
-        Note::ShowsLater => "The page took the text but does not show it yet: read the field \
-                             before typing it again."
-            .into(),
-        Note::NotCommitted { why } => format!("The app may not have taken the value: {why}."),
-        Note::PutBack { raised, activated } => {
-            let (what, undone) = match (raised, activated) {
-                (true, true) => (
-                    "came to the front",
-                    "put the user's window back on top and made their app active again",
-                ),
-                (true, false) => (
-                    "brought its window above the user's window",
-                    "put the user's window back on top",
-                ),
-                (false, _) => (
-                    "made itself the active app",
-                    "made the user's app active again",
-                ),
-            };
-            format!("The app {what} during this call; Cua Driver {undone}.")
-        }
-        Note::Retyped { chars } => {
-            format!("The last {chars} character(s) had not shown and were typed again.")
-        }
-        Note::ReadsBack(value) => format!("It now reads {value:?}."),
-        Note::CursorOnly => "Only the drawn cursor moved: the app saw no hover. To hover, repeat \
-                             with delivery_mode:\"foreground\", which moves the real pointer, if \
-                             nobody is using this screen or the user agrees."
-            .into(),
-        Note::HoverNeedsDesktop => "Only the drawn cursor moved: the app saw no hover. To hover, \
-                                    repeat on the desktop with screen pixels, which moves the \
-                                    real pointer, if nobody is using this screen or the user \
-                                    agrees."
-            .into(),
-        Note::UseBrowserTools { pid, window } => {
-            let window = window
-                .map(|id| format!(" and window_id {id}"))
-                .unwrap_or_default();
-            format!(
-                "This is a web browser page: use the browser tools, starting with \
-                 get_browser_state for pid {pid}{window}."
-            )
-        }
-        Note::NoTooltip { app } => format!(
-            "{app} is not the active app, so it shows hover effects but no native tooltip. To \
-             read one, call bring_to_front first if the user allows it."
-        ),
-        Note::Appeared(what) => format!("This appeared: {what}."),
-        Note::TooltipNeedsDesktop => "The app saw the hover, but no tooltip appeared: GTK 3 shows \
-                                      one only for the user's own pointer. To read it, repeat on \
-                                      the desktop with screen pixels and dwell_ms, which moves \
-                                      the real pointer, if the user agrees."
-            .into(),
-        Note::NothingChanged => "Nothing visible changed.".into(),
-        Note::Ancestor { role } => format!("The {role} around it took the action."),
-        Note::ScrollEnd => "The content is at its end in that direction.".into(),
-        Note::Scrolled { from, to } => format!("The position went from {from:.2} to {to:.2}."),
-        Note::FocusElsewhere { now } => format!("The focus is on {now} now."),
-        Note::EnteredByKeys => "A direct write did not stay, so the value was typed.".into(),
-        Note::Document { edited: true } => "The document has unsaved changes now.".into(),
-        Note::Document { edited: false } => {
-            "The document does not show as edited, so the app may not keep this change; type \
-             into the field if it must be saved."
-                .into()
-        }
-    }
-}
-
 /// What was asked, and what native code answered.
 pub(crate) fn delivered(
     did: &Did,
@@ -306,7 +145,7 @@ pub(crate) fn delivered(
     }
     for beside in &notes {
         text.push(' ');
-        text.push_str(&note(beside));
+        text.push_str(beside);
     }
     let escalation = record.escalation.as_ref();
     if let Some(way) = escalation.and_then(|escalation| escalation.detail.as_ref()) {
@@ -322,7 +161,10 @@ pub(crate) fn delivered(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action_record::{ActionTransport, EscalationKind};
+    use crate::{
+        action_record::{ActionTransport, EscalationKind},
+        os_backend::{notes, Changes},
+    };
 
     fn said(did: Did, aimed: Place, outcome: DeliveryOutcome) -> String {
         let result = delivered(&did, &aimed, outcome, RequestedDelivery::Background);
@@ -366,7 +208,7 @@ mod tests {
             .by("AXPress")
             .on("AXButton", "OK")
             .verified(EvidenceKind::AccessibilityReadback, "AXValue 0 -> 1")
-            .note(Note::StillRunning);
+            .note(notes::STILL_RUNNING);
         assert_eq!(
             said(click(), named, pressed),
             "✅ performed AXPress on element [2] AXButton \"OK\" in window 9 of pid 4, in the \
@@ -402,7 +244,7 @@ mod tests {
             ..Changes::default()
         };
         let outcome = sent()
-            .note(Note::Changes(changes))
+            .note(changes.to_string())
             .escalate(EscalationKind::RetryWithPixelTarget, "click its centre");
         let text = said(Did::Key("ctrl+n".into()), Place::default(), outcome);
         assert!(text.contains("pressed ctrl+n on the desktop"), "{text}");

@@ -4,11 +4,14 @@
 //! [`OsBackend`] on Windows, and the state its adapters share.
 
 use super::{
-    apps, frame, front, launch, menu, observe, permissions, process, report, screen,
+    apps, frame, front, launch, observe, permissions, process, report, screen,
     target::cursor_controls, windows,
 };
-use crate::capture_admission::WindowsCaptureBridge;
-use crate::uia::Snapshots;
+use crate::{
+    capture_admission::WindowsCaptureBridge,
+    focus::{Front, Fronted},
+    uia::Snapshots,
+};
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
 use cua_driver_core::{
@@ -17,11 +20,11 @@ use cua_driver_core::{
     capture_runtime::CaptureService,
     config_tools::DriverConfig,
     os_backend::{
-        ActivateWindow, Activation, AppList, CursorAnswer, CursorCommand, DeliveryOutcome, Display,
-        Extra, ExtraAnswer, FrameFault, FrameReadback, Input, KillFault, Launch, Launched, Menu,
-        Operation, OsBackend, OsCapabilities, PermissionReport, PermissionRequest, Pid, Pointer,
-        RawDesktop, RawTree, Rect, Refusal, ShotRead, ShotRequest, Terminated, TreeWalk,
-        WindowFacts, WindowFault, WindowInventory, WindowScope, WindowTarget,
+        ActivateWindow, Activation, AppList, CursorAnswer, CursorCommand, Display, Extra,
+        ExtraAnswer, Foreground, FrameReadback, Launch, Launched, Operation, OsBackend,
+        OsCapabilities, PermissionReport, PermissionRequest, Pid, Pointer, RawDesktop, RawTree,
+        Rect, Refusal, ShotRead, ShotRequest, Terminated, TreeWalk, WindowFacts, WindowInventory,
+        WindowScope, WindowTarget,
     },
 };
 use cursor_overlay::CursorRegistry;
@@ -79,6 +82,8 @@ impl Native {
     }
 }
 
+impl Foreground for Fronted {}
+
 #[async_trait]
 impl OsBackend for Native {
     const PLATFORM: Platform = Platform::Windows;
@@ -103,16 +108,13 @@ impl OsBackend for Native {
             tokio::time::sleep(cua_driver_core::os_backend::FOCUS_CLICK_SETTLE).await;
         }
     }
-    async fn write_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
-        self.write(input).await
-    }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
     const FRAME_ROUTE: ActionTransport = ActionTransport::WindowsSetWindowPos;
     type VerifiedWindow = observe::Window;
-    fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+    fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
         frame::set(window, to)
     }
-    fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, WindowFault> {
+    fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, Refusal> {
         observe::verify(target)
     }
     fn walk_tree(&self, window: &observe::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot> {
@@ -121,7 +123,7 @@ impl OsBackend for Native {
     fn capture_window(&self, window: &observe::Window, _request: ShotRequest) -> ShotRead {
         observe::capture(window).into()
     }
-    fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, WindowFault> {
+    fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         Ok(observe::facts(window))
     }
     fn window_image_cap(&self, _session: Option<&str>) -> u32 {
@@ -146,9 +148,13 @@ impl OsBackend for Native {
     fn front_app(&self) -> Option<(Pid, String)> {
         Some(windows::front_app())
     }
-    type ForegroundGuard = Activation;
-    async fn acquire_foreground(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
-        front::acquire(target).await
+    async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
+        front::bring(target).await
+    }
+    type Front = Front;
+    type ForegroundGuard = Fronted;
+    fn acquire_foreground(&self, front: Front) -> Result<Fronted, Refusal> {
+        Fronted::acquire(front)
     }
     fn applications(&self) -> AppList {
         apps::applications()
@@ -156,11 +162,8 @@ impl OsBackend for Native {
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
         launch::launch(launch).await
     }
-    fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
+    fn terminate(&self, pid: u32) -> Result<Terminated, Refusal> {
         process::terminate(pid)
-    }
-    async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal> {
-        menu::invoke(menu).await
     }
     async fn permissions(&self, _request: PermissionRequest) -> PermissionReport {
         permissions::read(self.host.clone()).await
@@ -171,7 +174,7 @@ impl OsBackend for Native {
     async fn extra(&self, extra: Extra) -> Result<ExtraAnswer, Refusal> {
         match extra {
             Extra::WindowReport { pid } => report::read(pid).await,
-            _ => Err(Refusal::failed("This OS has no such tool.")),
+            _ => Err(Refusal::failed("this OS has no such tool")),
         }
     }
 }
@@ -196,22 +199,9 @@ pub(crate) fn live_uia_root_snapshot() -> crate::uia::snapshot::UiaSnapshot {
     let node = crate::uia::UiaNode {
         element_index: Some(0),
         control_type: "Pane".to_owned(),
-        name: None,
-        value: None,
-        automation_id: None,
-        help_text: None,
-        actions: Vec::new(),
         enabled: Some(true),
-        selected: None,
-        is_password: None,
         element_ptr: root.into_raw() as usize,
-        center_x: 0,
-        center_y: 0,
-        rect: None,
-        msaa_role: None,
-        depth: 0,
-        parent_element_index: None,
-        in_web_content: false,
+        ..Default::default()
     };
     crate::uia::snapshot::UiaSnapshot::from_nodes(
         &mut [node],

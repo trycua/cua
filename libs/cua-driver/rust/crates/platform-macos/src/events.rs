@@ -42,7 +42,7 @@ use std::{
 mod signals;
 #[cfg(test)]
 pub(crate) use signals::AxSignals;
-pub(crate) use signals::{note_displays, AxSignal, AxWait};
+pub(crate) use signals::{note_displays, AxNotices, AxSignal, AxWait};
 
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
 const AX_SUBSCRIBE_TIMEOUT_SECONDS: f32 = 0.25;
@@ -836,7 +836,6 @@ fn watch_on_desktop(
         if !has_main_queue() {
             return;
         }
-        crate::window_change_detector::invalidate_known_windows();
         crate::input::skylight::invalidate_primed_key_windows();
         seed_open_windows(target_desktop, target, &on_screen());
         run_subscribe(pid, ready);

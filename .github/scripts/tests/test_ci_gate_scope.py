@@ -177,6 +177,29 @@ def test_unmapped_workflow_is_never_ignored():
         assert 'ci-check-emudhra-distrust.yml' not in MAPPED
 
 
+def test_public_containerdisk_guard_is_not_path_filtered_or_area_scoped():
+    # tests/test_public_containerdisk_refs.py scans every tracked file, so the
+    # workflow must run on every PR and stay unmapped and unnarrowed in ci-gate.
+    workflow_name = 'ci-public-containerdisk-refs.yml'
+    workflow = yaml.safe_load((scope.WORKFLOWS / workflow_name).read_text())
+    triggers = workflow[True]
+    assert isinstance(triggers, dict) and 'pull_request' in triggers
+    for event in ('pull_request', 'push'):
+        if event in triggers:
+            cfg = triggers[event] or {}
+            assert isinstance(cfg, dict)
+            assert 'paths' not in cfg and 'paths-ignore' not in cfg
+    assert workflow_name not in MAPPED
+    assert workflow_name not in CFG.get('narrow', {})
+    for files in (
+        ['libs/python/cua-sandbox/tests/test_example.py'],
+        ['libs/cua-spacesd/crates/cua-relay/src/mesh.rs'],
+        ['docs/content/a.mdx'],
+        ['apps/cua-spaces-web/x.ts'],
+    ):
+        assert workflow_name not in ignored(*files)
+
+
 @pytest.mark.parametrize(('glob', 'path', 'hit'), [
     ('libs/a/**', 'libs/a/b/c.rs', True),
     ('libs/a/**', 'libs/ab/c.rs', False),

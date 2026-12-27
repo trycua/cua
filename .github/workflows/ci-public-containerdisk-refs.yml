@@ -1,11 +1,10 @@
 name: "CI: Public ContainerDisk References"
 
+# No paths filter: tests/test_public_containerdisk_refs.py scans every tracked
+# file, and this workflow stays unmapped in .github/ci-areas.json so ci-gate
+# waits for it on every pull request.
 on:
   pull_request:
-    paths:
-      - ".github/workflows/ci-public-containerdisk-refs.yml"
-      - "docs/content/docs/how-to-guides/sandbox/**"
-      - "tests/test_public_containerdisk_refs.py"
 
 permissions:
   contents: read

@@ -191,7 +191,10 @@ class Backend(Protocol):
         *,
         network: Optional[str] = None,
         egress: Optional[dict] = None,
-    ) -> Machine: ...
+    ) -> Machine:
+        """Enforces `network` and `egress` before the sandbox runs, or raises."""
+        ...
+
     async def connect(self, sandbox_id: str, reboot: bool = False) -> Machine: ...
     async def save_template(self, name: str, record: dict) -> None: ...
     def template(self, name: str) -> Optional[dict]: ...
@@ -513,6 +516,8 @@ class CuaMachine:
         self._driver_user: Optional[str] = None
         self._known_users: set = set()
         self._features: Optional[Dict[str, object]] = None
+        # its network is that of the snapshot it was forked from, not known here
+        self.network_inherited = False
 
     # capabilities
 
@@ -1400,7 +1405,9 @@ _HAS_EGRESS = _has_core_labels()
 
 def _core_create_options(egress: Optional[dict]) -> dict:
     """Space labels (they mark the Space as an e2b sandbox for every Cua tool)
-    and egress rules, which the core applies before create returns."""
+    and egress rules, which the core enforces from the guest's first
+    instruction. An SDK without them never gets here with rules to apply:
+    `create` refuses those."""
     if not _HAS_EGRESS:
         return {}
     import cua
@@ -1409,6 +1416,24 @@ def _core_create_options(egress: Optional[dict]) -> dict:
     if egress:
         out["egress"] = cua.EgressPolicy(allow=list(egress["allow"]), deny=list(egress["deny"]))
     return out
+
+
+# Images the core starts by forking a saved machine (a checkpoint, a
+# `cua build` result) instead of booting a new one.
+_FORK_IMAGES = ("checkpoint:", "build:")
+
+
+def _refuse_network(where: str, instead: str) -> None:
+    """Refuses a create whose network restriction (`allow_internet_access=False`
+    or `network=` rules) cannot hold from the guest's first instruction.
+    Called before anything is created: a sandbox never starts more open than
+    it was asked to be."""
+    from e2b.exceptions import InvalidArgumentException
+
+    raise InvalidArgumentException(
+        "cua-e2b: allow_internet_access=False and network rules cannot be enforced on "
+        f"{where}, so no sandbox was started. {instead}"
+    )
 
 
 def _forkable() -> bool:
@@ -1510,9 +1535,16 @@ class CuaBackend:
     ) -> CuaMachine:
         import cua
 
+        restricted = network is not None or bool(egress)
+        on = os.environ.get("CUA_E2B_ON", "auto").strip() or "auto"
+        if restricted and on.startswith("direct:"):
+            _refuse_network(
+                "an existing machine (CUA_E2B_ON=direct:), whose network Cua does not control",
+                "Restrict that machine's network where it runs and create without them, or "
+                "let Cua create the sandbox (CUA_E2B_ON=auto)",
+            )
         c = await self.client()
         name = f"{NAME_PREFIX}{secrets.token_hex(5)}"
-        on = os.environ.get("CUA_E2B_ON", "auto").strip() or "auto"
         if on.startswith("direct:"):
             # An existing machine: added as a Space, never created. Every
             # sandbox is the same Space, so the claims on it are counted here
@@ -1545,6 +1577,7 @@ class CuaBackend:
                 embedded=self._embedded,
                 release=self._release_direct,
             )
+        asked = template
         trec = self.template(template) if template else None
         if trec and trec.get("kind") == "snapshot":
             template = trec["snapshot"]
@@ -1553,7 +1586,25 @@ class CuaBackend:
             # `template="macos"` / `"windows"` / `"linux"`: Cua's own image
             # of that OS (a macOS VM needs a Mac host, placed by `on`).
             source = cua.canonical_image(source, None)
-        if source and source in await self._checkpoint_names(c):
+        checkpoint = bool(source) and source in await self._checkpoint_names(c)
+        forked = checkpoint or (source or "").strip().startswith(_FORK_IMAGES)
+        if restricted and forked:
+            # The core's forks take no network settings of their own, and it
+            # does not say which ones a checkpoint has. Rules set on the
+            # fork afterwards would be late: its processes already run.
+            _refuse_network(
+                f"a sandbox forked from a snapshot or template ({asked!r}): it keeps the "
+                "network its snapshot was taken with",
+                "Take the snapshot from a sandbox created with the restriction and create "
+                "from it without these options, or create from an image",
+            )
+        if restricted and egress and not _HAS_EGRESS:
+            _refuse_network(
+                "a new sandbox by this version of the cua SDK, which cannot set egress rules "
+                "before the sandbox runs",
+                "Upgrade `cua`, or use allow_internet_access=False alone for no network",
+            )
+        if checkpoint:
             # A fork keeps its checkpoint's network: a world baked offline
             # stays offline. With copy-on-write forks (Spaces.fork) the new
             # sandbox is a Space like any other; older SDKs fork a sandbox.
@@ -1586,16 +1637,9 @@ class CuaBackend:
                 )
             )
             info = created.space
-            if _HAS_EGRESS:
-                egress = None  # applied by the core, before create returned
             space = await c.spaces().space(info.id)
             m = CuaMachine(c, info.name, space.spacesd(), space_id=info.id, embedded=self._embedded)
-        if egress:
-            try:
-                await m.set_egress(egress["allow"], egress["deny"])
-            except BaseException:
-                await m.delete()
-                raise
+        m.network_inherited = forked
         _save_record(
             m.sandbox_id,
             {

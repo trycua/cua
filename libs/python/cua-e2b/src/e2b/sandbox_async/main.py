@@ -438,9 +438,12 @@ class AsyncSandbox(SandboxApi):
         cua daemon: it deletes the sandbox then (or suspends it, with
         `lifecycle={"on_timeout": "pause"}`) even if this process is gone.
         `allow_internet_access=False` gives the VM no network (published
-        ports and the Cua channel still reach it). `request_timeout` does
-        not bound the create (a VM boot can take longer than an e2b API
-        call).
+        ports and the Cua channel still reach it). It and `network` rules
+        need a new VM: a fork keeps the network of its checkpoint, and a
+        `CUA_E2B_ON=direct:` machine has its own, so with either the create
+        raises `InvalidArgumentException` and starts nothing.
+        `request_timeout` does not bound the create (a VM boot can take
+        longer than an e2b API call).
         """
         params = cls._resolve_api_params(**opts)
         config = ConnectionConfig(logger=logger, **params)
@@ -483,8 +486,12 @@ class AsyncSandbox(SandboxApi):
             lifecycle=lifecycle,
             connection_config=config,
         )
-        # `None`, as e2b reports it, unless the caller chose
-        if allow_internet_access is not None or egress is not None:
+        # `None`, as e2b reports it, unless the caller chose. A restriction is
+        # in force here (the backend raises when it cannot enforce one); a fork
+        # has its snapshot's network, whatever `allow_internet_access=True` says.
+        if (allow_internet_access is not None or egress is not None) and not getattr(
+            machine, "network_inherited", False
+        ):
             sb._allow_internet = egress is None or (
                 not _no_network(egress) and ALL_TRAFFIC not in egress["deny"]
             )

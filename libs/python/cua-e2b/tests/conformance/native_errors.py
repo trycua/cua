@@ -30,6 +30,13 @@ LIMITS = [
         "tests/test_e2b_semantics.py::test_ip_rules_become_egress_rules_in_the_space",
     ),
     (
+        "Sandbox.create(allow_internet_access=False), Sandbox.create(network=...)",
+        "a template that is a snapshot, checkpoint or build, or `CUA_E2B_ON=direct:`",
+        "native-error: InvalidArgumentException",
+        "A fork keeps the network its snapshot was taken with and an existing machine has its own, so the restriction could not hold from the first instruction; the create is refused rather than started online. Take the snapshot from a sandbox created with the restriction, or create from an image.",
+        "tests/test_network_isolation.py::test_a_restriction_on_a_fork_is_refused_and_starts_nothing",
+    ),
+    (
         "Sandbox.download_url / upload_url",
         "`user` other than the sandbox's default user, on a cua-spacesd without `run_as`",
         "native-error: InvalidArgumentException",

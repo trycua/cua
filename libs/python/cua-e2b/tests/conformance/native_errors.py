@@ -30,6 +30,13 @@ LIMITS = [
         "tests/test_e2b_semantics.py::test_ip_rules_become_egress_rules_in_the_space",
     ),
     (
+        "Sandbox.create(network=...)",
+        "`allow_public_traffic=False`, `mask_request_host` or `https_ports`",
+        "native-error: InvalidArgumentException",
+        "They configure E2B's public ingress proxy and traffic access token gate, which Cua Spaces do not have; refusing them prevents assuming a sandbox port is gated or rewritten. `get_host(port)` opens a local loopback TCP tunnel over the Cua channel (`127.0.0.1:<port>`).",
+        "tests/test_network_isolation.py::test_ingress_options_are_refused_and_start_nothing",
+    ),
+    (
         "Sandbox.create(allow_internet_access=False), Sandbox.create(network=...)",
         "a template that is a snapshot, checkpoint or build, or `CUA_E2B_ON=direct:`",
         "native-error: InvalidArgumentException",

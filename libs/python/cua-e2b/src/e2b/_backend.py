@@ -516,7 +516,7 @@ class CuaMachine:
         self._driver_user: Optional[str] = None
         self._known_users: set = set()
         self._features: Optional[Dict[str, object]] = None
-        # its network is that of the snapshot it was forked from, not known here
+        # its network belongs to a forked snapshot or existing (direct:) machine, not known here
         self.network_inherited = False
 
     # capabilities
@@ -1537,7 +1537,7 @@ class CuaBackend:
 
         restricted = network is not None or bool(egress)
         on = os.environ.get("CUA_E2B_ON", "auto").strip() or "auto"
-        if restricted and on.startswith("direct:"):
+        if restricted and on.lower().startswith("direct:"):
             _refuse_network(
                 "an existing machine (CUA_E2B_ON=direct:), whose network Cua does not control",
                 "Restrict that machine's network where it runs and create without them, or "
@@ -1545,7 +1545,7 @@ class CuaBackend:
             )
         c = await self.client()
         name = f"{NAME_PREFIX}{secrets.token_hex(5)}"
-        if on.startswith("direct:"):
+        if on.lower().startswith("direct:"):
             # An existing machine: added as a Space, never created. Every
             # sandbox is the same Space, so the claims on it are counted here
             # (before the add, so a kill racing a create cannot remove it).
@@ -1569,7 +1569,7 @@ class CuaBackend:
                     "started_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
-            return CuaMachine(
+            m = CuaMachine(
                 c,
                 name,
                 space.spacesd(),
@@ -1577,6 +1577,8 @@ class CuaBackend:
                 embedded=self._embedded,
                 release=self._release_direct,
             )
+            m.network_inherited = True
+            return m
         asked = template
         trec = self.template(template) if template else None
         if trec and trec.get("kind") == "snapshot":
@@ -1587,7 +1589,7 @@ class CuaBackend:
             # of that OS (a macOS VM needs a Mac host, placed by `on`).
             source = cua.canonical_image(source, None)
         checkpoint = bool(source) and source in await self._checkpoint_names(c)
-        forked = checkpoint or (source or "").strip().startswith(_FORK_IMAGES)
+        forked = checkpoint or (source or "").strip().lower().startswith(_FORK_IMAGES)
         if restricted and forked:
             # The core's forks take no network settings of their own, and it
             # does not say which ones a checkpoint has. Rules set on the

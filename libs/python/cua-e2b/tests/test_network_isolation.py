@@ -181,8 +181,181 @@ async def test_direct_mode_without_a_restriction_still_works(client, monkeypatch
     monkeypatch.setenv("CUA_E2B_ON", "direct:http://1.2.3.4:5")
     for options in ({}, {"allow_internet_access": True}, {"network": {}}):
         sb = await AsyncSandbox.create(**options)
-        assert sb._allow_internet is not False
+        assert sb._allow_internet is None
+        record = _backend.get_backend().record(sb.sandbox_id)
+        assert record.get("allow_internet_access") is None and record.get("egress") is None
     assert [call for call, _ in client.started] == ["add"] * 3
+
+
+@pytest.mark.parametrize(
+    "on_value",
+    [
+        "DIRECT:http://1.2.3.4:5/Path",
+        "Direct:http://1.2.3.4:5/Path",
+        "  dIrEcT:http://1.2.3.4:5/Path  ",
+    ],
+)
+async def test_mixed_case_direct_prefix_is_refused_and_inherits_network(
+    client, monkeypatch, on_value
+):
+    monkeypatch.setenv("CUA_E2B_ON", on_value)
+    for options in ({"allow_internet_access": False}, {"network": DENY_SOME}):
+        with pytest.raises(InvalidArgumentException, match="CUA_E2B_ON=direct:"):
+            await AsyncSandbox.create("linux", **options)
+    assert client.started == [] and _records() == []
+    assert _backend.get_backend()._direct_claims == {}
+    sb = await AsyncSandbox.create("linux", allow_internet_access=True)
+    assert client.started == [("add", "http://1.2.3.4:5/Path")]
+    assert sb._allow_internet is None
+
+
+@pytest.mark.parametrize(
+    "template", ["BUILD:app", "Build:app", "Checkpoint:my-template", "CHECKPOINT:my-template"]
+)
+async def test_mixed_case_fork_image_prefixes_are_refused(client, template):
+    for options in ({"allow_internet_access": False}, {"network": DENY_SOME}):
+        with pytest.raises(InvalidArgumentException, match="keeps the network"):
+            await AsyncSandbox.create(template, **options)
+    assert client.started == []
+    sb = await AsyncSandbox.create(template, allow_internet_access=True)
+    assert sb._allow_internet is None
+
+
+async def test_padded_mixed_case_fork_image_from_env_is_refused(client, monkeypatch):
+    monkeypatch.setenv("CUA_E2B_IMAGE", "  BUILD:app  ")
+    with pytest.raises(InvalidArgumentException, match="keeps the network"):
+        await AsyncSandbox.create(allow_internet_access=False)
+    assert client.started == []
+
+
+# -- selectors and ingress options ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "make_network, expected_net, expected_egress",
+    [
+        pytest.param(
+            lambda: {"deny_out": (x for x in [ALL_TRAFFIC])},
+            "none",
+            None,
+            id="gen-deny-all",
+        ),
+        pytest.param(
+            lambda: {"deny_out": iter(["10.0.0.0/8"])},
+            None,
+            ([], ["10.0.0.0/8"]),
+            id="iter-deny-some",
+        ),
+        pytest.param(
+            lambda: {
+                "allow_out": (x for x in ["1.1.1.1"]),
+                "deny_out": (x for x in [ALL_TRAFFIC]),
+            },
+            None,
+            (["1.1.1.1"], [ALL_TRAFFIC]),
+            id="gen-allow-and-deny",
+        ),
+    ],
+)
+async def test_generator_and_iterator_selectors_on_new_vm_and_fork(
+    client, make_network, expected_net, expected_egress
+):
+    sb = await AsyncSandbox.create("linux", network=make_network())
+    call, sent = client.started.pop()
+    assert (call, sent.network) == ("create", expected_net)
+    if expected_egress is None:
+        assert sent.egress is None and sb._allow_internet is False
+    else:
+        assert (sent.egress.allow, sent.egress.deny) == expected_egress
+    with pytest.raises(InvalidArgumentException, match="keeps the network"):
+        await AsyncSandbox.create("my-template", network=make_network())
+    assert client.started == []
+
+
+async def test_callable_selectors_on_new_vm_and_fork(client):
+    calls = 0
+
+    def deny_all(ctx):
+        nonlocal calls
+        calls += 1
+        return [ctx.all_traffic]
+
+    sb = await AsyncSandbox.create("linux", network={"deny_out": deny_all})
+    call, sent = client.started.pop()
+    assert (call, sent.network, sent.egress) == ("create", "none", None)
+    assert sb._allow_internet is False and calls == 1
+
+    sb2 = await AsyncSandbox.create(
+        "linux",
+        network={
+            "allow_out": lambda ctx: ["1.1.1.1"],
+            "deny_out": lambda ctx: (x for x in [ctx.all_traffic]),
+        },
+    )
+    call, sent = client.started.pop()
+    assert (call, sent.network) == ("create", None)
+    assert (sent.egress.allow, sent.egress.deny) == (["1.1.1.1"], [ALL_TRAFFIC])
+    assert sb2._allow_internet is False
+
+    for net in (
+        {"deny_out": lambda ctx: [ctx.all_traffic]},
+        {"allow_out": lambda ctx: ["1.1.1.1"], "deny_out": lambda ctx: [ctx.all_traffic]},
+    ):
+        with pytest.raises(InvalidArgumentException, match="keeps the network"):
+            await AsyncSandbox.create("my-template", network=net)
+    assert client.started == []
+
+
+async def test_network_allow_internet_access_false_is_preserved(client, monkeypatch):
+    sb = await AsyncSandbox.create("linux", network={"allow_internet_access": False})
+    call, sent = client.started.pop()
+    assert (call, sent.network, sent.egress) == ("create", "none", None)
+    assert sb._allow_internet is False
+
+    with pytest.raises(InvalidArgumentException, match="keeps the network"):
+        await AsyncSandbox.create("my-template", network={"allow_internet_access": False})
+    monkeypatch.setenv("CUA_E2B_ON", "direct:http://1.2.3.4:5")
+    with pytest.raises(InvalidArgumentException, match="CUA_E2B_ON=direct:"):
+        await AsyncSandbox.create("linux", network={"allow_internet_access": False})
+    assert client.started == []
+
+
+@pytest.mark.parametrize("target", ["new-vm", "fork", "direct"])
+@pytest.mark.parametrize(
+    "network, label",
+    [
+        pytest.param({"allow_public_traffic": False}, "allow_public_traffic=False", id="public"),
+        pytest.param(
+            {"mask_request_host": "${PORT}-app.example.com"}, "mask_request_host", id="mask-host"
+        ),
+        pytest.param({"mask_request_host": ""}, "mask_request_host", id="mask-host-empty"),
+        pytest.param({"https_ports": [3000]}, "https_ports", id="https-ports-list"),
+        pytest.param({"https_ports": (443,)}, "https_ports", id="https-ports-tuple"),
+    ],
+)
+async def test_ingress_options_are_refused_and_start_nothing(
+    client, monkeypatch, target, network, label
+):
+    if target == "direct":
+        monkeypatch.setenv("CUA_E2B_ON", "direct:http://1.2.3.4:5")
+    template = "my-template" if target == "fork" else "linux"
+    with pytest.raises(InvalidArgumentException, match="ingress proxy.*token gate") as exc:
+        await AsyncSandbox.create(template, network=network)
+    assert label in str(exc.value)
+    assert client.started == [] and client.late_egress == [] and _records() == []
+    assert _backend.get_backend()._direct_claims == {}
+
+
+async def test_unset_or_default_ingress_options_are_accepted(client):
+    for net in (
+        {"allow_public_traffic": True},
+        {"mask_request_host": None},
+        {"https_ports": []},
+        {"https_ports": None},
+    ):
+        await AsyncSandbox.create("linux", network=net)
+    await AsyncSandbox.create("my-template", network={"allow_public_traffic": True})
+    assert len(client.started) == 5
 
 
 # -- new VMs -------------------------------------------------------------------

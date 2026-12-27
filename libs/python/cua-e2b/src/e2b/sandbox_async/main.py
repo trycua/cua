@@ -160,6 +160,12 @@ _WHY_RULES = (
     "allow_out/deny_out with IP addresses and CIDR blocks (enforced inside the Space), and pass "
     "credentials the sandbox needs with `envs=`"
 )
+_WHY_INGRESS = (
+    "Cua Spaces have no E2B ingress proxy or traffic access token gate, so public-traffic gating, "
+    "host masking and HTTPS port routing cannot be enforced. `get_host(port)` opens a local "
+    "loopback TCP tunnel (`127.0.0.1:<port>`) over the Cua channel (or run `cua run --compat e2b` "
+    "when you need an HTTPS gateway)"
+)
 
 
 def _not_found(sandbox_id: str, paused: bool = False) -> SandboxNotFoundException:
@@ -208,11 +214,22 @@ def _check_on_resume(on_resume) -> None:
 
 def _effective_egress(internet: bool, network) -> Optional[dict]:
     """e2b's network options as `{"allow": [...], "deny": [...]}` IP/CIDR rules,
-    or `None` when the sandbox has no restriction. `rules` (header transforms)
-    and `egress_proxy` cannot be honoured and are refused, never dropped."""
+    or `None` when the sandbox has no restriction. `rules` (header transforms),
+    `egress_proxy` and ingress options (`allow_public_traffic=False`,
+    `mask_request_host`, `https_ports`) cannot be honoured and are refused,
+    never dropped."""
     network = network or {}
     if network.get("rules") or network.get("egress_proxy"):
         raise InvalidArgumentException(f"cua-e2b: network rules and egress_proxy {_WHY_RULES}")
+    ingress = []
+    if network.get("allow_public_traffic") is False:
+        ingress.append("allow_public_traffic=False")
+    if network.get("mask_request_host") is not None:
+        ingress.append("mask_request_host")
+    if network.get("https_ports"):
+        ingress.append("https_ports")
+    if ingress:
+        raise InvalidArgumentException(f"cua-e2b: network {', '.join(ingress)}: {_WHY_INGRESS}")
     allow = list(network.get("allow_out") or [])
     deny = list(network.get("deny_out") or [])
     if not internet or network.get("allow_internet_access") is False:
@@ -470,7 +487,9 @@ class AsyncSandbox(SandboxApi):
             raise InvalidArgumentException(f"cua-e2b: create(iam=...) {_WHY_IAM}")
         # None is e2b 2.56's "the platform default": internet on (2.42's True).
         internet = True if allow_internet_access is None else allow_internet_access
-        egress = _effective_egress(internet, network)
+        if network is not None and network.get("allow_internet_access") is False:
+            internet = False
+        egress = _effective_egress(internet, net_body)
         net = "none" if _no_network(egress) else None
         try:
             machine = await get_backend().create(
@@ -488,7 +507,8 @@ class AsyncSandbox(SandboxApi):
         )
         # `None`, as e2b reports it, unless the caller chose. A restriction is
         # in force here (the backend raises when it cannot enforce one); a fork
-        # has its snapshot's network, whatever `allow_internet_access=True` says.
+        # or `direct:` machine has its own network, whatever
+        # `allow_internet_access=True` says.
         if (allow_internet_access is not None or egress is not None) and not getattr(
             machine, "network_inherited", False
         ):

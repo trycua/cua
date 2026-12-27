@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cua_sandbox_core::NetworkMode;
 use cua_sandbox_core::placement::{Kind, On, Runtime};
 use cua_spacesd_client::{Command, ProcessEvent, UploadOptions, pb};
 
@@ -15,6 +16,7 @@ use super::plan::{self, Shape};
 use super::recipe::{BuildOptions, BuildResult};
 use super::store::{self, BuildInfo};
 use crate::error::{Error, Result};
+use crate::network::NetworkSettings;
 use crate::spaces::{SpaceCreate, SpaceCreated, Spaces};
 
 /// `build:<tag>` as an image: a Space made from that build (a fork of its
@@ -400,7 +402,8 @@ impl Spaces {
     /// fork given other vCPUs, memory or a bigger disk is resized right
     /// after the fork (it boots again from its own disk, which has every
     /// build step on it); options that would reshape it otherwise are
-    /// refused.
+    /// refused, and so is any network but the default
+    /// ([`refuse_network_rules`]).
     pub(crate) async fn create_from_build(
         &self,
         reference: &str,
@@ -418,6 +421,7 @@ impl Spaces {
                 opts.on.as_ref().map(|o| o.to_string()).unwrap_or_default()
             )));
         }
+        refuse_network_rules(&opts)?;
         let reshape = cua_sandbox_core::Resize {
             cpus: opts.cpus,
             memory_mb: opts.memory_mb,
@@ -534,6 +538,29 @@ impl Spaces {
     }
 }
 
+/// Refuses a create from a build that asks for any network but the default.
+/// A fork boots with the network its checkpoint was taken with, and rules set
+/// once it runs would leave it open until then, so they cannot be enforced
+/// from its first instruction. `network_settings` holds what
+/// [`Spaces::create`] resolved (a restricted parent's rules included); the
+/// older options are checked too, so a caller that did not resolve them is
+/// refused the same way.
+fn refuse_network_rules(opts: &SpaceCreate) -> Result<()> {
+    let default_settings = opts
+        .network_settings
+        .as_ref()
+        .is_none_or(|s| *s == NetworkSettings::internet());
+    if default_settings && opts.network == NetworkMode::Default && opts.egress.is_empty() {
+        return Ok(());
+    }
+    Err(Error::invalid(
+        "network and egress settings do not apply to a Space made from a build: it is a fork of \
+         the build's machine and starts with the default network (internet), so they would not \
+         hold from its start and nothing was created. Create the Space from an image to restrict \
+         its network",
+    ))
+}
+
 /// The create request of a builder Space. A build runs every step through
 /// cua-spacesd, so the create always waits for it: an image that is not a
 /// canonical reference (a local disk, a registry tag) would otherwise get one
@@ -580,5 +607,230 @@ mod builder_create_tests {
             c.image.as_deref(),
             c.spacesd
         ));
+    }
+}
+
+#[cfg(test)]
+mod create_from_build_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use cua_sandbox_core::{
+        InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalSummary,
+        RuntimeError, Sandboxes,
+    };
+
+    use super::*;
+    use crate::egress::EgressPolicy;
+    use crate::network::NetworkPreset;
+
+    /// A runtime that forks; every instance is one mock cua-spacesd.
+    struct ForkingRuntime {
+        port: u16,
+        running: Mutex<BTreeSet<String>>,
+        forks: Mutex<Vec<String>>,
+    }
+
+    type RtResult<T> = std::result::Result<T, RuntimeError>;
+
+    #[async_trait]
+    impl LocalRuntime for ForkingRuntime {
+        fn backend(&self) -> String {
+            "fake".into()
+        }
+        async fn start(&self, spec: &LocalStartSpec) -> RtResult<LocalInstance> {
+            self.resume(&spec.name).await
+        }
+        async fn stop(&self, name: &str) -> RtResult<()> {
+            self.running.lock().unwrap().remove(name);
+            Ok(())
+        }
+        async fn resume(&self, name: &str) -> RtResult<LocalInstance> {
+            self.running.lock().unwrap().insert(name.into());
+            Ok(LocalInstance {
+                name: name.into(),
+                backend: "fake".into(),
+                status: InstanceStatus::Running,
+                endpoints: self.endpoints(name).await?,
+            })
+        }
+        async fn checkpoint(&self, _: &str, _: &str) -> RtResult<()> {
+            Ok(())
+        }
+        async fn fork(&self, _: &str, new_name: &str) -> RtResult<()> {
+            self.forks.lock().unwrap().push(new_name.into());
+            Ok(())
+        }
+        async fn list(&self) -> RtResult<Vec<LocalSummary>> {
+            Ok(vec![])
+        }
+        async fn status(&self, name: &str) -> RtResult<InstanceStatus> {
+            if self.running.lock().unwrap().contains(name) {
+                Ok(InstanceStatus::Running)
+            } else {
+                Err(RuntimeError::NotFound(name.into()))
+            }
+        }
+        async fn delete(&self, name: &str) -> RtResult<()> {
+            self.stop(name).await
+        }
+        async fn endpoints(&self, _: &str) -> RtResult<LocalEndpoints> {
+            Ok(LocalEndpoints {
+                host: "127.0.0.1".into(),
+                ports: [(3211u16, self.port)].into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn from_build() -> SpaceCreate {
+        SpaceCreate {
+            image: Some("build:app".into()),
+            on: Some(On::Local),
+            name: Some("from-build".into()),
+            ..Default::default()
+        }
+    }
+
+    fn deny_all() -> EgressPolicy {
+        EgressPolicy {
+            deny: vec!["0.0.0.0/0".into()],
+            ..Default::default()
+        }
+    }
+
+    /// Against a build that exists and forks: a create with network rules
+    /// fails before anything is forked, and the same create without them
+    /// works (so it is the rules that were refused).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn network_rules_are_refused_and_no_space_is_left() {
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        let (home, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let rt = Arc::new(ForkingRuntime {
+            port: guest.addr.port(),
+            running: Mutex::default(),
+            forks: Mutex::default(),
+        });
+        let spaces = Spaces::builder()
+            .home(home.path())
+            .sandboxes(
+                Sandboxes::builder()
+                    .local(rt.clone())
+                    .state_dir(state.path())
+                    .build(),
+            )
+            .build();
+        spaces
+            .create(SpaceCreate {
+                on: Some(On::Local),
+                image: Some("cua-e2e-local/linux:docker-local-arm64".into()),
+                spacesd: Some(true),
+                name: Some("builder".into()),
+                timeout: Some(Duration::from_secs(20)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let layer = "build-0123456789ab";
+        spaces.save_layer("local:builder", layer).await.unwrap();
+        spaces.drop_builder("local:builder").await;
+        let key = "0123456789abcdef";
+        store::save_record(
+            home.path(),
+            &store::BuildRecord {
+                key: key.into(),
+                checkpoint: layer.into(),
+                layers: vec![layer.into()],
+                config: Default::default(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        store::set_tag(home.path(), "app", key).unwrap();
+        assert!(spaces.build_checkpoint("app").is_some());
+        assert!(rt.running.lock().unwrap().is_empty());
+
+        // A parent with no network: its child asks for nothing itself.
+        spaces
+            .registry()
+            .update_meta("local:parent", |m| {
+                m.network = Some(NetworkSettings::none())
+            })
+            .unwrap();
+        let cases = [
+            (
+                "network=none",
+                SpaceCreate {
+                    network: NetworkMode::None,
+                    ..from_build()
+                },
+            ),
+            (
+                "egress",
+                SpaceCreate {
+                    egress: deny_all(),
+                    ..from_build()
+                },
+            ),
+            (
+                "settings none",
+                SpaceCreate {
+                    network_settings: Some(NetworkSettings::none()),
+                    ..from_build()
+                },
+            ),
+            (
+                "settings lan",
+                SpaceCreate {
+                    network_settings: Some(NetworkSettings::preset(NetworkPreset::Lan)),
+                    ..from_build()
+                },
+            ),
+            (
+                "egress beside default settings",
+                SpaceCreate {
+                    network_settings: Some(NetworkSettings::internet()),
+                    egress: deny_all(),
+                    ..from_build()
+                },
+            ),
+            (
+                "a restricted parent",
+                SpaceCreate {
+                    parent: Some("local:parent".into()),
+                    ..from_build()
+                },
+            ),
+        ];
+        for (what, opts) in cases {
+            let Err(e) = spaces.create(opts).await else {
+                panic!("{what}: created");
+            };
+            assert!(
+                e.to_string().contains("network and egress settings"),
+                "{what}: {e}"
+            );
+            assert!(rt.forks.lock().unwrap().is_empty(), "{what}: forked");
+            assert!(rt.running.lock().unwrap().is_empty(), "{what}: running");
+            assert!(spaces.registry().get("local:from-build").unwrap().is_none());
+        }
+        // Options `Spaces::create` did not resolve are refused here too.
+        for opts in [
+            SpaceCreate {
+                network: NetworkMode::None,
+                ..from_build()
+            },
+            SpaceCreate {
+                egress: deny_all(),
+                ..from_build()
+            },
+        ] {
+            assert!(spaces.create_from_build("app", opts).await.is_err());
+            assert!(rt.forks.lock().unwrap().is_empty());
+        }
+
+        spaces.create(from_build()).await.unwrap();
+        assert_eq!(*rt.forks.lock().unwrap(), ["from-build"]);
+        assert!(rt.running.lock().unwrap().contains("from-build"));
     }
 }

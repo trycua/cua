@@ -931,6 +931,7 @@ pub struct Output {
   pub stdout: Vec<u8>,
   pub stderr: Vec<u8>,
   pub pty: Vec<u8>,
+  pub dropped_bytes: u64,
 }
 impl Output {
   fn success(&self) -> bool;

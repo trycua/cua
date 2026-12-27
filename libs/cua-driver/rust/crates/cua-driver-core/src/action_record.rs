@@ -931,7 +931,6 @@ mod tests {
                 "status": "refused",
                 "refusal": {
                     "code": "facility_unavailable",
-                    "facility": "macos_cursor_overlay",
                     "message": "macOS agent cursor overlay is unavailable",
                 }
             }),

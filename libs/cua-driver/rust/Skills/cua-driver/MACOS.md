@@ -890,8 +890,8 @@ There is no backgrounded path that reaches these apps today.
 
 Some apps accept an accessibility value write and ignore it. `set_value`
 re-reads the value, and when it has not moved it fails with
-`code:"write_not_applied"` and `effect:"not_applied"`, so a `run_steps`
-batch stops there.
+`operation_failed`, reason `write_not_applied`, and `effect:"none"`, so a
+`run_steps` batch stops there.
 
 LibreOffice Calc cells ignore the write too, so `set_value` on a Calc cell
 does not write AXValue. It goes to the cell through the Name Box with keys

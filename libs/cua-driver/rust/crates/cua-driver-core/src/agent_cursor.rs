@@ -226,10 +226,6 @@ impl AgentCursorVisibility {
     }
 }
 
-/// Canonical refusal code returned when an explicit agent-cursor overlay tool
-/// cannot be serviced because no live overlay renderer is attached.
-pub const OVERLAY_FACILITY_UNAVAILABLE_CODE: &str = "facility_unavailable";
-
 /// Maximum time an explicit cursor-overlay tool waits for an in-flight overlay
 /// thread or main-thread event loop startup to finish before reporting
 /// [`OverlayUnavailableReason::RendererNotStarted`].
@@ -622,7 +618,7 @@ mod tests {
             assert_eq!(checked["isError"], true);
             assert_eq!(
                 checked["structuredContent"]["refusal"]["code"],
-                OVERLAY_FACILITY_UNAVAILABLE_CODE
+                "facility_unavailable"
             );
             assert_eq!(checked["structuredContent"]["reason"], "no_display");
         }

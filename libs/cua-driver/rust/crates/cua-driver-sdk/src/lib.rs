@@ -3574,11 +3574,7 @@ mod tests {
             let structured: Value =
                 serde_json::from_str(result.structured_json.as_deref().unwrap()).unwrap();
             assert_eq!(
-                structured["refusal"]["facility"],
-                format!("{}_cursor_overlay", std::env::consts::OS)
-            );
-            assert_eq!(
-                structured["refusal"]["reason"], "not_enabled_by_host",
+                structured["reason"], "not_enabled_by_host",
                 "{tool} returned unexpected refusal reason: {structured}"
             );
         }

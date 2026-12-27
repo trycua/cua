@@ -310,7 +310,7 @@ fn update_cursor(mut driver: RawDriver) -> serde_json::Value {
 fn live_cursor_settings_require_a_renderer() {
     let response = update_cursor(RawDriver::spawn().expect("spawn source-built driver"));
     assert_eq!(response["result"]["isError"], true);
-    let refusal = &response["result"]["structuredContent"]["refusal"];
+    let refusal = &response["result"]["structuredContent"];
     assert_eq!(refusal["code"], "facility_unavailable");
     assert_eq!(refusal["reason"], "not_enabled_by_host");
 }

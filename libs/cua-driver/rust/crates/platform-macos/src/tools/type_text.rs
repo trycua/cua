@@ -877,6 +877,33 @@ fn needs_single_characters(
     !terminal && is_chromium_identity(bundle_id) && !frontmost()
 }
 
+/// Post `text` to `pid` as pid-routed Unicode keys, batched when `delay_ms` is
+/// zero and the app (`bundle_id`) takes batches. Returns how many characters
+/// went out and whether they were batched.
+pub(super) fn post_unicode_keys(
+    pid: i32,
+    window: Option<u32>,
+    bundle_id: &str,
+    terminal: bool,
+    text: &str,
+    delay_ms: u64,
+    may_send: impl FnMut() -> bool,
+) -> anyhow::Result<(usize, bool)> {
+    // Read the front right before posting, after any foreground settle.
+    let frontmost = || {
+        window
+            .and_then(|wid| crate::input::skylight::front_process_matches(pid, wid))
+            .unwrap_or_else(|| apps::frontmost_pid_fresh() == Some(pid))
+    };
+    if needs_single_characters(bundle_id, terminal, frontmost) {
+        crate::input::keyboard::type_text_while_chars(pid, text, delay_ms, may_send)
+            .map(|sent| (sent, false))
+    } else {
+        crate::input::keyboard::type_text_while(pid, text, delay_ms, may_send)
+            .map(|sent| (sent, delay_ms == 0))
+    }
+}
+
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
     bundle_id
         .to_ascii_lowercase()
@@ -956,23 +983,11 @@ fn type_keys_verified(
             return crate::input::keyboard::type_text_while(route.recipient, text, delay_ms, holds)
                 .map(|sent| (sent, delay_ms == 0));
         }
-        // Read the front right before posting, after any foreground settle.
-        let frontmost = || {
-            window
-                .and_then(|wid| crate::input::skylight::front_process_matches(pid, wid))
-                .unwrap_or_else(|| apps::frontmost_pid_fresh() == Some(pid))
-        };
         let may_send = || {
             exact_keys_window
                 .is_none_or(|wid| !crate::input::skylight::sibling_window_focused(pid, wid))
         };
-        if needs_single_characters(&bundle_id, terminal, frontmost) {
-            crate::input::keyboard::type_text_while_chars(pid, text, delay_ms, may_send)
-                .map(|sent| (sent, false))
-        } else {
-            crate::input::keyboard::type_text_while(pid, text, delay_ms, may_send)
-                .map(|sent| (sent, delay_ms == 0))
-        }
+        post_unicode_keys(pid, window, &bundle_id, terminal, text, delay_ms, may_send)
     };
     let stopped = |sent: usize, total: usize, started: bool| {
         exact_keys_window

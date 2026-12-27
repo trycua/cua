@@ -14,6 +14,8 @@
 //! * **Everything else**: Write `AXValue` directly (sliders, steppers, search
 //!   fields whose `AXConfirm` is the commit, web inputs).
 
+use std::cell::RefCell;
+
 use cua_driver_contract::ActionCommit;
 use cua_driver_core::action_record::{
     ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
@@ -21,6 +23,7 @@ use cua_driver_core::action_record::{
 };
 use cua_driver_core::desktop_state::DesktopMode;
 use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::typed_text::{probe_and_burst, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT};
 
 use crate::ax::bindings::{
     copy_action_names, copy_bool_attr, copy_number_attr, copy_string_attr, copy_url_attr,
@@ -33,6 +36,7 @@ use cua_driver_core::desktop_state::spawn_blocking;
 
 use super::action_common::run_guarded;
 use super::popup::{select_popup_option, PopupMenuWouldRaise};
+use super::type_text::post_unicode_keys;
 
 impl super::backend::Native {
     pub(super) async fn deliver_set_value(
@@ -800,7 +804,7 @@ fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
     focused.is_some() && focused != element
 }
 
-/// How long one typed character may take to show in the field.
+/// How long one key press may take to show in the field.
 const KEY_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Whether the old text must be deleted before `value` is typed over it:
@@ -817,10 +821,15 @@ fn needs_clear_first(current: &str, value: &str) -> bool {
     }
 }
 
-/// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`]. `wait`
-/// was armed for its value before the key went out.
-fn await_value(wait: &AxWait, element: AXUIElementRef, expected: &str) -> bool {
-    wait.until(KEY_CONFIRM_TIMEOUT, |_| {
+/// Whether the field shows `expected` within `cap`. `wait` was armed for its
+/// value before the keys went out.
+fn await_value(
+    wait: &AxWait,
+    element: AXUIElementRef,
+    expected: &str,
+    cap: std::time::Duration,
+) -> bool {
+    wait.until(cap, |_| {
         (unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected)).then_some(())
     })
     .is_some()
@@ -863,14 +872,12 @@ fn first_key_never_landed(
     changed.is_none() && last.as_deref() == Some(baseline)
 }
 
-/// Type `value` into the focused, empty field one character at a time. Each
-/// character goes out only while the field still takes the keys (checked
-/// without refocusing) and only after the field shows everything typed before
-/// it. Starting empty, each key changes the value, so a key the app has not
-/// handled yet is never taken as delivered, and neither a field that
-/// auto-advances nor a slow app can pass text to another control. Stops with
-/// an error naming how much went out.
-fn type_confirmed(
+/// Type a non-empty `value` over the selected text of the focused field: one
+/// key that proves the field takes them, then the rest at once (see
+/// [`probe_and_burst`]). Focus is checked before each of the two, without
+/// refocusing. Fails with [`NoKeyLanded`] when the field never saw the first
+/// key, and otherwise with an error naming how much went out.
+fn type_over_selection(
     pid: i32,
     element: AXUIElementRef,
     element_ptr: usize,
@@ -879,31 +886,51 @@ fn type_confirmed(
     baseline: &str,
 ) -> anyhow::Result<()> {
     let total = value.chars().count();
-    let mut typed = String::with_capacity(value.len());
-    for (sent, ch) in value.chars().enumerate() {
-        if !keys_reach(pid, element_ptr, window_id) {
-            anyhow::bail!(
-                "the field stopped holding keyboard focus after {sent} of {total} character(s), \
-                 so typing stopped; it may hold part of the text"
-            );
+    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
+    let wait = RefCell::new(AxWait::arm(pid, &[AxSignal::Value]));
+    let typed = probe_and_burst(
+        value,
+        || keys_reach(pid, element_ptr, window_id),
+        |keys| {
+            wait.replace(AxWait::arm(pid, &[AxSignal::Value]));
+            post_unicode_keys(pid, Some(window_id), &bundle_id, false, keys, 0, || true).map(drop)
+        },
+        |shown| {
+            let cap = if shown.chars().nth(1).is_none() {
+                KEY_CONFIRM_TIMEOUT
+            } else {
+                DELIVERY_DRAIN_TIMEOUT
+            };
+            await_value(&wait.borrow(), element, shown, cap)
+        },
+    );
+    let read = || unsafe { copy_string_attr(element, "AXValue") };
+    match typed {
+        Ok(()) => Ok(()),
+        Err(ProbeBurstError::Send(error)) => Err(error),
+        Err(ProbeBurstError::NotReady) => anyhow::bail!(
+            "the field stopped holding keyboard focus before typing, so none of the {total} \
+             character(s) was sent"
+        ),
+        Err(ProbeBurstError::FirstKeyUnlanded)
+            if first_key_never_landed(&wait.borrow(), KEY_CONFIRM_TIMEOUT, baseline, read) =>
+        {
+            Err(NoKeyLanded.into())
         }
-        let wait = AxWait::arm(pid, &[AxSignal::Value]);
-        let mut key = [0u8; 4];
-        crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
-        typed.push(ch);
-        if !await_value(&wait, element, &typed) {
-            let read = || unsafe { copy_string_attr(element, "AXValue") };
-            if sent == 0 && first_key_never_landed(&wait, KEY_CONFIRM_TIMEOUT, baseline, read) {
-                return Err(NoKeyLanded.into());
-            }
-            anyhow::bail!(
-                "the field did not show character {} of {total} in time, so typing stopped; it \
-                 may hold part of the text",
-                sent + 1
-            );
-        }
+        Err(ProbeBurstError::FirstKeyUnlanded) => anyhow::bail!(
+            "the field did not show character 1 of {total} in time, so typing stopped; it may \
+             hold part of the text"
+        ),
+        Err(ProbeBurstError::LostAfterFirst) => anyhow::bail!(
+            "the field stopped holding keyboard focus after 1 of {total} character(s), so typing \
+             stopped; it may hold part of the text"
+        ),
+        Err(ProbeBurstError::BurstUnconfirmed) => anyhow::bail!(
+            "all {total} character(s) were sent, but the field did not show the whole text in \
+             time; it may hold part of the text, and if it moved the focus while typing another \
+             control may hold the rest. Read the window again before typing more"
+        ),
     }
-    Ok(())
 }
 
 /// Whether pid-routed keys would reach `element_ptr` now: it holds keyboard
@@ -1389,7 +1416,7 @@ fn retype_blocking(
              AXValue clear, so typing would append to its current value"
         );
     }
-    // Typing over the selection, each key's read-back differs from the state
+    // Typing over the selection, the first key's read-back differs from the state
     // before it except when the old text already reads as the first typed
     // character (old "a", new "ab"): then a key still queued in the app would
     // pass as handled. Only that case, and an empty new value, delete the old
@@ -1410,7 +1437,7 @@ fn retype_blocking(
         }
         let wait = AxWait::arm(pid, &[AxSignal::Value]);
         crate::input::keyboard::press_key(pid, "delete", &[])?;
-        if !await_value(&wait, element, "") {
+        if !await_value(&wait, element, "", KEY_CONFIRM_TIMEOUT) {
             anyhow::bail!(
                 "[{element_index}] {role} did not clear its old text after Delete, so nothing \
                  was typed"
@@ -1420,7 +1447,7 @@ fn retype_blocking(
     }
 
     if !value.is_empty() {
-        type_confirmed(pid, element, element_ptr, window_id, value, baseline)?;
+        type_over_selection(pid, element, element_ptr, window_id, value, baseline)?;
     }
     let delivered = value.chars().count();
 

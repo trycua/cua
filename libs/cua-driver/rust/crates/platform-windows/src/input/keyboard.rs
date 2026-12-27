@@ -20,7 +20,7 @@
 
 use crate::foreground_error::{refuse_foreground, ForegroundError};
 use anyhow::{bail, Result};
-use cua_driver_core::desktop_state::{desktop, Dispatch};
+use cua_driver_core::desktop_state::{desktop, Dispatch, Worker};
 use std::collections::HashSet;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -900,7 +900,7 @@ pub fn send_key_synthesized_after_focus(
         events.push(key_input(*mvk, true));
     }
 
-    with_confirmed_foreground(target, "key delivery", focus, |_, _, turn| unsafe {
+    with_confirmed_foreground(target, "key delivery", focus, |_, _, _, turn| unsafe {
         Dispatch::current().admit()?;
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
         if sent > 0 {
@@ -973,22 +973,25 @@ pub fn send_text_synthesized_paced_after_focus(
     }
     let n = units.len();
 
-    with_confirmed_foreground(target, "text delivery", focus, |att, ft, turn| unsafe {
+    with_confirmed_foreground(target, "text delivery", focus, |w, att, ft, turn| unsafe {
         let mut sends = foreground_events(&units, att.is_some())?;
         if let Some(att) = att {
             for (k, events) in sends.enumerate() {
-                let actual = GetForegroundWindow();
-                if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64) {
-                    *turn = TypingTurn::Lost;
-                    return Err(foreign_foreground_error(
-                        actual,
-                        &format!(
-                            "{k} of {n} text units were read and the remaining {remaining} were \
-                             not sent.",
-                            remaining = n - k,
-                        ),
-                    ));
-                }
+                w.validate(|| {
+                    let actual = GetForegroundWindow();
+                    if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64) {
+                        *turn = TypingTurn::Lost;
+                        return Err(foreign_foreground_error(
+                            actual,
+                            &format!(
+                                "{k} of {n} text units were read and the remaining {remaining} were \
+                                 not sent.",
+                                remaining = n - k,
+                            ),
+                        ));
+                    }
+                    Ok(())
+                })?;
                 Dispatch::current().admit()?;
                 let read = att.send_and_await_read(&events, Duration::from_secs(2));
                 *turn = match read {
@@ -1156,7 +1159,12 @@ fn with_confirmed_foreground<T>(
     target: HWND,
     operation: &str,
     focus: impl FnOnce() -> Result<()>,
-    body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
+    body: impl FnOnce(
+        &Worker,
+        Option<&InputQueueAttachment>,
+        ForegroundTarget,
+        &mut TypingTurn,
+    ) -> Result<T>,
 ) -> Result<T> {
     let previous = unsafe { GetForegroundWindow() };
     let worker = crate::focus::begin(target, previous, true)?;
@@ -1238,7 +1246,7 @@ fn with_confirmed_foreground<T>(
             Ok(())
         })?;
         attachment = InputQueueAttachment::attach(actual);
-        body(attachment.as_ref(), foreground_target, &mut turn)
+        body(&worker, attachment.as_ref(), foreground_target, &mut turn)
     })();
 
     if cua_driver_core::desktop_state::DesktopMode::foreground() {
@@ -2679,6 +2687,7 @@ mod thread_activation_tests {
 #[cfg(test)]
 mod busy_target_activation_tests {
     use super::*;
+    use cua_driver_core::desktop_state::{request, Event, Window};
     use std::sync::{mpsc, Mutex};
     use windows::core::w;
     use windows::Win32::Foundation::LRESULT;
@@ -2695,6 +2704,7 @@ mod busy_target_activation_tests {
     const WM_BUSY: u32 = WM_APP + 1;
     const WM_SELF_ACTIVATE: u32 = WM_APP + 2;
     static TYPED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    static ON_FIRST_CHAR: Mutex<Option<Event>> = Mutex::new(None);
 
     unsafe extern "system" fn window_proc(
         hwnd: HWND,
@@ -2705,6 +2715,9 @@ mod busy_target_activation_tests {
         match msg {
             WM_CHAR => {
                 TYPED.lock().unwrap().push(wparam.0 as u16);
+                if let Some(event) = ON_FIRST_CHAR.lock().unwrap().take() {
+                    desktop().publish(event);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -2868,6 +2881,53 @@ mod busy_target_activation_tests {
             sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    async fn type_while(target: &UiThread, event: Event) -> (Result<()>, String) {
+        bring_forward(target.hwnd);
+        TYPED.lock().unwrap().clear();
+        *ON_FIRST_CHAR.lock().unwrap() = Some(event);
+        let hwnd = target.hwnd.0 as usize as u64;
+        let sent = request(async { send_text_synthesized(hwnd, "abc") })
+            .await
+            .expect("focus cleanup");
+        (sent, String::from_utf16_lossy(&TYPED.lock().unwrap()))
+    }
+
+    #[tokio::test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    async fn foreground_text_continues_when_the_target_opens_a_window_without_taking_focus() {
+        let target = UiThread::spawn(100);
+        let list = Window {
+            pid: std::process::id(),
+            id: 1,
+        };
+        let (sent, typed) = type_while(&target, Event::Open(list)).await;
+        sent.expect("foreground text delivery");
+        assert_eq!(typed, "abc");
+    }
+
+    #[tokio::test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    async fn foreground_text_stops_when_the_target_is_lost_or_opens_a_menu_or_modal() {
+        let target = UiThread::spawn(100);
+        let own = Window {
+            pid: std::process::id(),
+            id: target.hwnd.0 as usize as u64,
+        };
+        let foreign = Window { pid: 1, id: 1 };
+        for (event, reason) in [
+            (Event::Menu(own, true), "target opened a menu"),
+            (Event::Modal(own), "target opened a modal window"),
+            (Event::Focus(foreign), "focus moved away"),
+            (Event::Close(own), "target closed"),
+            (Event::Disconnected, "event stream disconnected"),
+        ] {
+            let (sent, typed) = type_while(&target, event).await;
+            let error = format!("{:#}", sent.expect_err("typing must stop"));
+            assert!(error.contains(reason), "{event:?}: {error}");
+            assert_eq!(typed, "a", "{event:?}");
+        }
     }
 
     /// A target that activated itself while in the background (as WPF does

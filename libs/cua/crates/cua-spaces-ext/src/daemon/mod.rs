@@ -265,6 +265,8 @@ impl DaemonExtension for CuaSpacesDaemon {
         );
         // `request_site_login` signs in through this Keyvault.
         spaces.set_site_login_broker(keyvault.as_ref().map(|k| k.site_login_broker()));
+        // A Space that ends takes its deliveries, grants and rules with it.
+        spaces.set_space_retirement(keyvault.as_ref().map(|k| k.retirement()));
         Some(Arc::new(Attached { keyvault }))
     }
 }

@@ -157,6 +157,11 @@ struct Attached {
     /// The account (its id) that listed it, for an automatic one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     account: String,
+    /// The Space it was attached for ([`crate::instance`]): another one
+    /// under the same name gets a machine of its own. Empty in a record
+    /// from before instance ids.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    instance: String,
 }
 
 mod publish;
@@ -594,9 +599,17 @@ impl Spaces {
             }
         }
         s.require(RELAY_ATTACH_FEATURE)?;
-        let all = self.attached();
-        let machine = match all.get(&canonical) {
-            Some(a) => a.machine.clone(),
+        let instance = self.instance_id(&id)?;
+        let known = self.attached().remove(&canonical);
+        let same = known
+            .as_ref()
+            .is_some_and(|a| a.instance.is_empty() || a.instance == instance);
+        if known.is_some() && !same {
+            // Left by an earlier Space of this name: its machine goes.
+            let _ = self.release_attached(&canonical).await;
+        }
+        let machine = match known.filter(|_| same) {
+            Some(a) => a.machine,
             None => format!("space-{:016x}", rand::random::<u64>()),
         };
         let host_id = self.own_host_id();
@@ -663,7 +676,9 @@ impl Spaces {
         // Re-read under the lock: Spaces attach side by side, and a Space
         // listed before keeps what was recorded about it.
         self.update_attached(|all| {
-            all.entry(canonical.clone()).or_default().machine = machine.clone();
+            let a = all.entry(canonical.clone()).or_default();
+            a.machine = machine.clone();
+            a.instance = instance;
         })?;
         self.audit_share("attach", &canonical, &format!("machine={machine}"));
         // The driver dials out on its own: wait (bounded) until the relay

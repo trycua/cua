@@ -121,6 +121,17 @@ impl SandboxState {
                 .filter(|id| !id.is_empty()),
         }
     }
+
+    /// The sandbox's instance id ([`INSTANCE_ID_KEY`]), if recorded.
+    pub fn instance_id(&self) -> Option<&str> {
+        match self {
+            SandboxState::Local(l) => l
+                .extra
+                .get(INSTANCE_ID_KEY)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty()),
+        }
+    }
 }
 
 /// State-file key: why a local sandbox stopped without being asked to
@@ -211,6 +222,17 @@ impl LocalState {
                 ))
             })
     }
+}
+
+/// State-file key: the sandbox's instance id ([`new_instance_id`]). It names
+/// this one sandbox, not its name: a sandbox deleted and made again under the
+/// same name, or forked from this one, has another.
+pub const INSTANCE_ID_KEY: &str = "instance_id";
+
+/// A fresh instance id: 128 bits from a cryptographic generator, as 32
+/// lowercase hex digits.
+pub fn new_instance_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
 }
 
 /// `datetime.now(timezone.utc).isoformat()`.
@@ -402,6 +424,28 @@ impl StateStore {
             &self.path(name)?,
             serde_json::to_string_pretty(&raw)?.as_bytes(),
         )
+    }
+
+    /// The instance id of sandbox `name`. One recorded without (made before
+    /// ids existed, or by another writer) is given a fresh id now. `None`
+    /// when there is no such sandbox.
+    pub fn ensure_instance_id(&self, name: &str) -> Result<Option<String>> {
+        let recorded = || self.load(name).map(|s| s.instance_id().map(str::to_string));
+        match recorded() {
+            Some(Some(id)) => return Ok(Some(id)),
+            Some(None) => {}
+            None if self.path(name)?.exists() => {
+                return Err(Error::InvalidArgument(format!(
+                    "the record of sandbox {name:?} can't be read"
+                )));
+            }
+            None => return Ok(None),
+        }
+        let mut fields = Map::new();
+        fields.insert(INSTANCE_ID_KEY.into(), Value::String(new_instance_id()));
+        self.update(name, fields)?;
+        // What is on disk counts (another process may have written too).
+        Ok(recorded().flatten())
     }
 
     /// Sets `status`.

@@ -521,6 +521,7 @@ impl SpacesBuilder {
                 rounds: Default::default(),
                 list_watch: Default::default(),
                 site_login: std::sync::RwLock::new(None),
+                retirement: std::sync::RwLock::new(None),
                 pool: std::sync::RwLock::new(None),
                 durable: std::sync::Mutex::new(Vec::new()),
                 elastic: Default::default(),
@@ -796,6 +797,9 @@ pub(crate) struct Inner {
     /// The Keyvault broker `request_site_login` signs in through (the
     /// daemon sets it once its Keyvault is up).
     site_login: std::sync::RwLock<Option<Arc<dyn crate::site_login::SiteLoginBroker>>>,
+    /// What closes the Keyvault state of a Space that ends (set with
+    /// `site_login`).
+    pub(crate) retirement: std::sync::RwLock<Option<Arc<dyn crate::instance::SpaceRetirement>>>,
     /// What reaches the coordinator of the account's machines (durable
     /// Spaces; the cua daemon of Cua Spaces sets it).
     pub(crate) pool: std::sync::RwLock<Option<Arc<dyn crate::durable::PoolRequests>>>,
@@ -1440,6 +1444,7 @@ impl Spaces {
         // relay answers it (`Spaces::list_known`).
         if changed || first {
             crate::listing::save_directory(self.home_dir(), &relay.url, &machines);
+            self.end_unlisted_relay_instances(&machines);
         }
         Ok(machines)
     }
@@ -1673,6 +1678,19 @@ impl Spaces {
             }
             Err(e) => return Err(e),
         };
+        // Added again by address: it is the Space known here only if it
+        // takes the same token. Anything else may be another computer that
+        // now has the address, so it starts as another Space.
+        if matches!(id, SpaceId::Direct { .. }) && record.is_some() {
+            let known = self
+                .inner
+                .registry
+                .credential(&id.to_string())?
+                .and_then(|c| c.token);
+            if known.is_none_or(|t| t.is_empty() || credential.token.as_ref() != Some(&t)) {
+                self.end_instance(&id).await?;
+            }
+        }
         self.store(&space, credential)?;
         self.cache_connection(id.to_string(), space.clone(), None)
             .await;
@@ -1690,6 +1708,11 @@ impl Spaces {
         #[cfg(feature = "spaces-stream")]
         self.drop_stream_entries(&canonical);
         let info = self.info(&id).ok();
+        // A local sandbox stays, as the Space it is; any other Space is out
+        // of reach once its record is gone.
+        if !matches!(id, SpaceId::Local { .. }) {
+            self.end_instance(&id).await?;
+        }
         let _ = crate::lifetimes::forget(self.home_dir(), &canonical);
         self.drop_connection(&id).await;
         // A Space that registered itself on the relay and is gone (its
@@ -4234,7 +4257,17 @@ impl Spaces {
         if matches!(id, SpaceId::Direct { .. }) {
             self.detach_attached_space(&id.to_string()).await;
         }
+        let instance = self.recorded_instance_id(&id);
         let message = self.delete_space(&id).await?;
+        // Its Keyvault logins, grants and rules end with it.
+        if let Some(instance) = instance {
+            self.retire_instance(
+                &id.to_string(),
+                &instance,
+                crate::instance::SpaceEnd::Deleted,
+            )
+            .await;
+        }
         // What lived in the Space (its persistent agents) ends with it.
         #[cfg(feature = "mcp")]
         for e in &self.inner.extensions {
@@ -4293,6 +4326,8 @@ impl Spaces {
                     self.inner.registry.remove(&id.to_string())?;
                     return Ok(message);
                 }
+                self.end_instance(&id).await?;
+                self.drop_connection(&id).await;
                 let _ = self.inner.registry.forget_direct(&id.to_string());
                 format!(
                     "Removed {id} (added by address, so only forgotten; the computer is untouched)."
@@ -4319,22 +4354,28 @@ impl Spaces {
                     }
                     // A Space that registered itself as a machine of yours:
                     // its record leaves the relay directory.
-                    None => match row {
-                        Some(m) if m.role == "owner" && crate::relay::is_registered_space(&m) => {
-                            self.forget_relay_machine(machine_id, false).await?;
-                            format!("Removed {id} from your relay directory.")
+                    None => {
+                        self.end_instance(&id).await?;
+                        self.drop_connection(&id).await;
+                        match row {
+                            Some(m)
+                                if m.role == "owner" && crate::relay::is_registered_space(&m) =>
+                            {
+                                self.forget_relay_machine(machine_id, false).await?;
+                                format!("Removed {id} from your relay directory.")
+                            }
+                            Some(m) if m.role != "owner" => format!(
+                                "Removed {id} (disconnected; it is shared with you, so only its \
+                                 owner can remove it from the relay directory)."
+                            ),
+                            Some(_) => format!(
+                                "Removed {id} (disconnected; it is one of your computers, so it \
+                                 stays in your relay directory: run `cua host remove` on it, or if \
+                                 that computer is gone, `cua spaces relay-unregister {id}`)."
+                            ),
+                            None => format!("Removed {id} (disconnected)."),
                         }
-                        Some(m) if m.role != "owner" => format!(
-                            "Removed {id} (disconnected; it is shared with you, so only its \
-                             owner can remove it from the relay directory)."
-                        ),
-                        Some(_) => format!(
-                            "Removed {id} (disconnected; it is one of your computers, so it stays \
-                             in your relay directory: run `cua host remove` on it, or if that \
-                             computer is gone, `cua spaces relay-unregister {id}`)."
-                        ),
-                        None => format!("Removed {id} (disconnected)."),
-                    },
+                    }
                 }
             }
         };

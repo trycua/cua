@@ -11,7 +11,7 @@ use std::time::Duration;
 use cua_keyvault::broker::{
     AccessRequest, ApproveOptions, Backend, Broker, BrokerConfig, Captured, Decision,
     DeliveryOutcome, FakePresence, ImportSpec, InitRequest, Inventory, RuleSpec, Selector,
-    SiteChoice, TeleportRequest, TeleportStage, UnlockRequest,
+    SiteChoice, Target, TargetEnd, TeleportRequest, TeleportStage, UnlockRequest,
 };
 use cua_keyvault::model::{
     ItemKind, ItemMeta, ItemPolicy, LoginRecord, NO_EXPIRY, PayloadEntry, RuleCaller,
@@ -27,6 +27,10 @@ struct FakeBackend {
     /// The cookie hosts each delivery carried (from its `cookies.json`).
     delivered_hosts: Mutex<Vec<Vec<String>>>,
     wiped: Mutex<Vec<(String, String)>>,
+    /// The instance id each delivery was bound to.
+    bound: Mutex<Vec<String>>,
+    /// Providers whose delivery fails.
+    refuse: Mutex<Vec<String>>,
     notified: Mutex<Vec<String>>,
     /// The `launch` flag of every launching delivery.
     launches: Mutex<Vec<bool>>,
@@ -151,7 +155,7 @@ impl Backend for FakeBackend {
 
     async fn deliver(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         _scope: &str,
         entries: Vec<PayloadEntry>,
@@ -173,8 +177,17 @@ impl Backend for FakeBackend {
             })
             .collect();
         self.delivered_hosts.lock().unwrap().push(hosts);
+        if self.refuse.lock().unwrap().iter().any(|p| p == provider_id) {
+            return Err(Error::Backend("refused (test)".into()));
+        }
+        self.bound.lock().unwrap().push(target.id.clone());
         let mut d = self.delivered.lock().unwrap();
-        d.push((target.into(), provider_id.into(), paths.clone(), expires_ms));
+        d.push((
+            target.name.clone(),
+            provider_id.into(),
+            paths.clone(),
+            expires_ms,
+        ));
         Ok(DeliveryOutcome {
             import_id: format!("imp-{}", d.len()),
             imported: paths,
@@ -185,7 +198,7 @@ impl Backend for FakeBackend {
 
     async fn deliver_with_progress(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
@@ -203,7 +216,7 @@ impl Backend for FakeBackend {
     #[allow(clippy::too_many_arguments)]
     async fn deliver_launching(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
@@ -219,7 +232,12 @@ impl Backend for FakeBackend {
         Ok(out)
     }
 
-    async fn wipe(&self, target: &str, import_id: &str) -> cua_keyvault::Result<Vec<String>> {
+    async fn wipe(
+        &self,
+        target: &str,
+        _: Option<&str>,
+        import_id: &str,
+    ) -> cua_keyvault::Result<Vec<String>> {
         if *self.wipe_gone.lock().unwrap() {
             return Err(Error::NotFound(format!("Space {target:?}")));
         }
@@ -2455,4 +2473,537 @@ async fn readiness_is_first_party_and_asks_for_no_presence() {
     assert_eq!(ready.profile.as_deref(), Some("Profile 1"));
     assert!(r.broker.readiness(&r.koala, "chrome", None).await.is_err());
     assert!(r.broker.readiness(&r.evil, "chrome", None).await.is_err());
+}
+
+// ----------------------------------------------------------------------
+// A Space deleted and made again under the same name is another Space
+// ----------------------------------------------------------------------
+
+fn send(token: Option<String>, items: &[&str], target: &str) -> TeleportRequest {
+    TeleportRequest {
+        token,
+        items: items.iter().map(|i| i.to_string()).collect(),
+        target: target.into(),
+        ..Default::default()
+    }
+}
+
+/// (item, detail) of each `teleport.deliver` in the log, oldest first.
+async fn delivered_events(r: &Rig) -> Vec<(String, String)> {
+    let mut all = r.broker.audit_tail(&r.cua, 1000).await.unwrap();
+    all.sort_by_key(|e| e.seq);
+    all.into_iter()
+        .filter(|e| e.event.kind == "teleport.deliver" && e.event.decision == "allow")
+        .map(|e| (e.event.item.unwrap(), e.event.detail))
+        .collect()
+}
+
+async fn live(r: &Rig) -> Vec<cua_keyvault::model::Delivery> {
+    let all = r.broker.list_deliveries(&r.cua).await.unwrap();
+    all.into_iter().filter(|d| !d.wiped).collect()
+}
+
+fn last_prompt(r: &Rig) -> String {
+    r.presence.asked.lock().unwrap().last().unwrap().clone()
+}
+
+async fn unlock_items(r: &Rig, ids: &[&str], allowed: &[&str]) {
+    for id in ids {
+        let policy = ItemPolicy {
+            unattended: true,
+            allowed_targets: allowed.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        };
+        r.broker.set_item_policy(&r.cua, id, policy).await.unwrap();
+    }
+}
+
+async fn rule(r: &Rig, items: &[&str], targets: &[&str]) -> String {
+    r.broker.remember_caller(&r.koala).await;
+    let spec = RuleSpec {
+        items: items.iter().map(|i| i.to_string()).collect(),
+        targets: targets.iter().map(|t| t.to_string()).collect(),
+        callers: vec![RuleCaller {
+            fp: r.koala.fingerprint(),
+            display: String::new(),
+        }],
+        duration_secs: Some(3600),
+        note: String::new(),
+    };
+    r.broker.add_rule(&r.cua, spec).await.unwrap().id
+}
+
+/// Edits the sealed metadata as an older version would have left it, and
+/// starts a new broker over it.
+async fn rewrite(r: Rig, edit: impl FnOnce(&mut cua_keyvault::Meta)) -> Rig {
+    let Rig {
+        _dir,
+        broker,
+        backend,
+        presence,
+        cua,
+        koala,
+        evil,
+    } = r;
+    drop(broker);
+    let dir = _dir.path().join("keyvault");
+    let mut v = cua_keyvault::Vault::open(&dir).unwrap();
+    v.unlock(&cua_keyvault::protector::PassphraseProtector::new(
+        "correct horse battery",
+    ))
+    .unwrap();
+    v.update_meta(|m| {
+        edit(m);
+        Ok(())
+    })
+    .unwrap();
+    drop(v);
+    let cfg = BrokerConfig {
+        dir,
+        keychain_path: None,
+        os_protector: false,
+    };
+    let broker = Broker::new(cfg, backend.clone(), presence.clone()).unwrap();
+    let unlock = UnlockRequest {
+        passphrase: Some("correct horse battery".into()),
+        recovery_key: None,
+    };
+    broker.unlock(&cua, unlock).await.unwrap();
+    Rig {
+        _dir,
+        broker,
+        backend,
+        presence,
+        cua,
+        koala,
+        evil,
+    }
+}
+
+#[tokio::test]
+async fn a_recreated_space_gets_only_what_is_approved_for_it() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let (a, b) = (items[0].id.as_str(), items[1].id.as_str());
+    r.backend.rebind("dev", "id1");
+    teleport_to(&r, a, "dev").await;
+
+    // `dev` is deleted and made again.
+    r.backend.rebind("dev", "id2");
+    let out = r
+        .broker
+        .teleport(&r.cua, send(None, &[b], "dev"))
+        .await
+        .unwrap();
+
+    // Only B arrives, and the prompt, the log and the result say B only.
+    assert_eq!(
+        r.backend.delivered_hosts.lock().unwrap()[1],
+        [".gitlab.com".to_string()]
+    );
+    assert_eq!(*r.backend.bound.lock().unwrap(), ["id1", "id2"]);
+    let asked = last_prompt(&r);
+    assert!(
+        asked.contains("gitlab.com") && asked.contains("[id2]"),
+        "{asked}"
+    );
+    assert!(!asked.contains("github.com"), "{asked}");
+    assert_eq!(out.items, [b.to_string()]);
+    let events = delivered_events(&r).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].0, b);
+    // The copy in the old Space is not taken for one in the new Space.
+    assert!(r.backend.wiped.lock().unwrap().is_empty());
+    let live = live(&r).await;
+    assert_eq!(live.len(), 2);
+    assert_eq!(live[0].target_id.as_deref(), Some("id1"));
+    assert_eq!(live[1].target_id.as_deref(), Some("id2"));
+    assert_eq!(live[1].items, [b.to_string()]);
+}
+
+#[tokio::test]
+async fn what_comes_along_in_the_same_space_is_asked_logged_and_reported() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let (a, b) = (items[0].id.as_str(), items[1].id.as_str());
+    teleport_to(&r, a, "dev").await;
+    let out = r
+        .broker
+        .teleport(&r.cua, send(None, &[b], "dev"))
+        .await
+        .unwrap();
+    let mut hosts = r.backend.delivered_hosts.lock().unwrap()[1].clone();
+    hosts.sort();
+    assert_eq!(hosts, [".github.com", ".gitlab.com"]);
+    let asked = last_prompt(&r);
+    assert!(
+        asked.contains("again with what is already there: .github.com"),
+        "{asked}"
+    );
+    assert_eq!(out.items, [b.to_string(), a.to_string()]);
+    let events = delivered_events(&r).await;
+    let second: Vec<_> = events[1..].iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(second, [b, a]);
+    assert!(!events[1].1.contains("carried"), "{events:?}");
+    assert!(events[2].1.contains("carried"), "{events:?}");
+    let live = live(&r).await;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].items, out.items);
+}
+
+#[tokio::test]
+async fn a_carried_item_its_policy_no_longer_allows_is_left_out() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let (a, b) = (items[0].id.as_str(), items[1].id.as_str());
+    teleport_to(&r, a, "dev").await;
+    let elsewhere = ItemPolicy {
+        allowed_targets: vec!["other".into()],
+        ..Default::default()
+    };
+    r.broker
+        .set_item_policy(&r.cua, a, elsewhere)
+        .await
+        .unwrap();
+    let out = r
+        .broker
+        .teleport(&r.cua, send(None, &[b], "dev"))
+        .await
+        .unwrap();
+    assert_eq!(out.items, [b.to_string()]);
+    assert_eq!(
+        r.backend.delivered_hosts.lock().unwrap()[1],
+        [".gitlab.com".to_string()]
+    );
+    assert_eq!(r.backend.wiped.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_grant_for_another_item_does_not_extend_a_carried_one() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    r.broker.set_auto_wipe(&r.cua, true).await.unwrap();
+    teleport_to(&r, &items[0].id, "dev").await;
+    let first = live(&r).await[0].expires_ms;
+    r.broker.set_auto_wipe(&r.cua, false).await.unwrap();
+    // The user approved B for the agent, not a longer stay for A.
+    let (token, granted) = grant(&r, &r.koala, "gitlab.com", "dev").await;
+    let out = r
+        .broker
+        .teleport(&r.koala, send(Some(token), &[&granted[0]], "dev"))
+        .await
+        .unwrap();
+    assert_eq!(out.items.len(), 2);
+    assert_eq!(out.expires_ms, first);
+}
+
+#[tokio::test]
+async fn a_failed_provider_does_not_hide_what_already_arrived() {
+    let r = rig().await;
+    let chrome = import_sites(&r, &["github.com"]).await[0].id.clone();
+    let spec = ImportSpec {
+        app: "slack".into(),
+        whole_app: true,
+        ..Default::default()
+    };
+    r.broker.import(&r.cua, spec).await.unwrap();
+    let all = all_items(&r).await;
+    let slack = all.iter().find(|i| i.provider_id == "slack").unwrap();
+    r.backend.refuse.lock().unwrap().push("slack".into());
+    let res = r
+        .broker
+        .teleport(&r.cua, send(None, &[&chrome, &slack.id], "dev"))
+        .await;
+    assert!(res.is_err());
+    let live = live(&r).await;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].items, std::slice::from_ref(&chrome));
+    let events = delivered_events(&r).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, chrome);
+}
+
+#[tokio::test]
+async fn import_and_teleport_names_what_comes_along() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    teleport_to(&r, &a, "dev").await;
+    let before = r.presence.asked.lock().unwrap().len();
+    let spec = ImportSpec {
+        app: "chrome".into(),
+        sites: vec![SiteChoice {
+            site: "gitlab.com".into(),
+            include_storage: false,
+            include_passwords: false,
+        }],
+        ..Default::default()
+    };
+    let out = r
+        .broker
+        .import_and_teleport(&r.cua, spec, "dev".into(), true)
+        .await
+        .unwrap();
+    assert_eq!(r.presence.asked.lock().unwrap().len() - before, 1);
+    let asked = last_prompt(&r);
+    assert!(asked.contains("already there: .github.com"), "{asked}");
+    assert_eq!(out.items.len(), 2);
+    assert_eq!(out.items[1], a);
+}
+
+/// Makes `dev` another Space while the user looks at the prompt.
+struct SwapWhileAsked(Arc<FakeBackend>);
+
+impl cua_keyvault::UserPresence for SwapWhileAsked {
+    fn confirm(&self, reason: &str) -> cua_keyvault::Result<()> {
+        if reason.starts_with("Teleport") {
+            self.0.rebind("dev", "id2");
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_space_swapped_while_the_user_is_asked_gets_nothing() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    let Rig {
+        _dir,
+        broker,
+        backend,
+        cua,
+        ..
+    } = r;
+    drop(broker);
+    let cfg = BrokerConfig {
+        dir: _dir.path().join("keyvault"),
+        keychain_path: None,
+        os_protector: false,
+    };
+    let broker = Broker::new(
+        cfg,
+        backend.clone(),
+        Arc::new(SwapWhileAsked(backend.clone())),
+    )
+    .unwrap();
+    let unlock = UnlockRequest {
+        passphrase: Some("correct horse battery".into()),
+        recovery_key: None,
+    };
+    broker.unlock(&cua, unlock).await.unwrap();
+    backend.rebind("dev", "id1");
+    let err = broker
+        .teleport(&cua, send(None, &[&a], "dev"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("rebinding"), "{err}");
+    backend.rebind("dev", "id1");
+    let spec = ImportSpec {
+        app: "chrome".into(),
+        whole_app: true,
+        ..Default::default()
+    };
+    let err = broker
+        .import_and_teleport(&cua, spec, "dev".into(), true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("rebinding"), "{err}");
+    assert!(backend.delivered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unlocking_an_item_for_a_space_does_not_unlock_it_for_the_next_one() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    r.backend.rebind("dev", "id1");
+    unlock_items(&r, &[&a], &["dev"]).await;
+    let ask = AccessRequest {
+        selectors: vec![Selector::Item { id: a.clone() }],
+        targets: vec!["dev".into()],
+        ..Default::default()
+    };
+    let soon = Duration::from_millis(10);
+    let p = r
+        .broker
+        .request_access(&r.koala, ask.clone())
+        .await
+        .unwrap();
+    let d = r.broker.await_decision(&r.koala, &p.id, soon).await;
+    assert!(matches!(d.unwrap(), Decision::Granted { .. }));
+
+    r.backend.rebind("dev", "id2");
+    let p = r.broker.request_access(&r.koala, ask).await.unwrap();
+    let d = r.broker.await_decision(&r.koala, &p.id, soon).await;
+    assert_eq!(d.unwrap(), Decision::Pending, "the user is asked again");
+    // Allowing the new Space is the user's to confirm.
+    let before = r.presence.asked.lock().unwrap().len();
+    unlock_items(&r, &[&a], &["dev"]).await;
+    assert_eq!(r.presence.asked.lock().unwrap().len(), before + 1);
+}
+
+#[tokio::test]
+async fn state_from_before_instance_ids_reaches_no_space() {
+    for legacy in ["local:dev", "direct:10.0.0.7:8765"] {
+        let r = rig().await;
+        let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+        let (a, b) = (items[0].id.clone(), items[1].id.clone());
+        r.backend.rebind("dev", "id1");
+        teleport_to(&r, &a, "dev").await;
+        grant(&r, &r.koala, "github.com", "dev").await;
+        unlock_items(&r, &[&a], &[]).await;
+        rule(&r, &[&a], &["dev"]).await;
+        // What an earlier version stored: a delivery without an id, and a
+        // grant and a rule pinned to the Space's name or address.
+        let r = rewrite(r, |m| {
+            for d in &mut m.deliveries {
+                d.target_id = None;
+            }
+            for g in &mut m.grants {
+                g.target_ids.insert("dev".into(), legacy.into());
+            }
+            for x in &mut m.rules {
+                x.target_ids.insert("dev".into(), legacy.into());
+            }
+        })
+        .await;
+        let asked = r.presence.asked.lock().unwrap().len();
+        // The rule covers nothing now, and nobody is asked on its behalf.
+        let err = r
+            .broker
+            .teleport(&r.koala, send(None, &[&a], "dev"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Forbidden(_)), "{err:?}");
+        assert!(err.to_string().contains("rebinding"), "{err}");
+        assert_eq!(r.presence.asked.lock().unwrap().len(), asked);
+        // A new delivery takes nothing over from the old one.
+        let out = r
+            .broker
+            .teleport(&r.cua, send(None, &[&b], "dev"))
+            .await
+            .unwrap();
+        assert_eq!(out.items, std::slice::from_ref(&b));
+        assert_eq!(
+            r.backend.delivered_hosts.lock().unwrap()[1],
+            [".gitlab.com".to_string()]
+        );
+        assert!(r.backend.wiped.lock().unwrap().is_empty());
+
+        // Even a backend that answered with the name itself gets nothing.
+        r.backend.rebind("dev", legacy);
+        let n = r.backend.delivered.lock().unwrap().len();
+        for (who, item) in [(&r.koala, &a), (&r.cua, &b)] {
+            let res = r.broker.teleport(who, send(None, &[item], "dev")).await;
+            assert!(matches!(res, Err(Error::Invalid(_))), "{res:?}");
+        }
+        assert_eq!(r.backend.delivered.lock().unwrap().len(), n);
+    }
+}
+
+#[test]
+fn a_delivery_written_before_ids_reads_as_unbound() {
+    let d: cua_keyvault::model::Delivery = serde_json::from_value(serde_json::json!({
+        "import_id": "i", "target": "dev", "provider_id": "chrome", "items": ["a"],
+        "caller_fp": "fp", "delivered_ms": 1, "expires_ms": 0
+    }))
+    .unwrap();
+    assert_eq!(d.target_id, None);
+    assert!(d.live(2));
+}
+
+fn space(id: &str) -> Target {
+    Target {
+        name: "local:dev".into(),
+        id: id.into(),
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_space_closes_its_deliveries_grants_and_rules() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let (a, b) = (items[0].id.as_str(), items[1].id.as_str());
+    r.backend.rebind("dev", "id1");
+    r.backend.rebind("other", "id9");
+    teleport_to(&r, a, "dev").await;
+    teleport_to(&r, b, "other").await;
+    let (gone, _) = grant(&r, &r.koala, "github.com", "dev").await;
+    let (kept, _) = grant(&r, &r.koala, "github.com", "other").await;
+    unlock_items(&r, &[a, b], &["dev", "other"]).await;
+    let only_dev = rule(&r, &[a], &["dev"]).await;
+    let both = rule(&r, &[a], &["dev", "other"]).await;
+
+    r.broker
+        .retire_target(space("id1"), TargetEnd::Deleted)
+        .await;
+
+    // It went with the Space: nothing to wipe there.
+    assert!(r.backend.wiped.lock().unwrap().is_empty());
+    let live = live(&r).await;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].target, "other");
+    let grants = r.broker.list_grants(&r.cua).await.unwrap();
+    let revoked: Vec<bool> = grants.iter().map(|g| g.revoked).collect();
+    assert_eq!(revoked, [true, false]);
+    let rules = r.broker.list_rules(&r.cua).await.unwrap();
+    assert!(!rules.iter().any(|x| x.id == only_dev));
+    let both = rules.iter().find(|x| x.id == both).unwrap();
+    assert_eq!(both.targets, ["other"]);
+    // Even the very same id is refused from now on.
+    let res = r.broker.teleport(&r.koala, send(Some(gone), &[a], "dev"));
+    assert!(res.await.is_err());
+    let res = r.broker.teleport(&r.koala, send(Some(kept), &[a], "other"));
+    res.await.unwrap();
+    let log = r.broker.audit_tail(&r.cua, 100).await.unwrap();
+    assert!(log.iter().any(|e| e.event.kind == "target.revoke"));
+    assert!(log.iter().any(
+        |e| e.event.kind == "target.close" && e.event.detail.contains("deleted with the Space")
+    ));
+}
+
+#[tokio::test]
+async fn a_forgotten_space_is_wiped_first_and_an_unreachable_one_is_logged_as_such() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    r.backend.rebind("dev", "id1");
+    teleport_to(&r, &a, "dev").await;
+    r.broker
+        .retire_target(space("id1"), TargetEnd::Forgotten)
+        .await;
+    assert_eq!(r.backend.wiped.lock().unwrap().len(), 1);
+    assert!(live(&r).await.is_empty());
+
+    r.backend.rebind("dev", "id2");
+    teleport_to(&r, &a, "dev").await;
+    r.broker
+        .retire_target(space("id2"), TargetEnd::Unreachable)
+        .await;
+    assert_eq!(r.backend.wiped.lock().unwrap().len(), 1);
+    assert!(live(&r).await.is_empty());
+    let log = r.broker.audit_tail(&r.cua, 100).await.unwrap();
+    let closed: Vec<&str> = log
+        .iter()
+        .filter(|e| e.event.kind == "target.close")
+        .map(|e| e.event.detail.as_str())
+        .collect();
+    assert_eq!(closed.len(), 2, "{closed:?}");
+    assert!(closed.iter().any(|d| d.contains("wiped before")));
+    assert!(closed.iter().any(|d| d.contains("may still be in it")));
+}
+
+#[tokio::test]
+async fn a_space_deleted_while_the_vault_is_locked_is_closed_at_the_unlock() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    r.backend.rebind("dev", "id1");
+    teleport_to(&r, &a, "dev").await;
+    r.broker.lock(&r.cua).await.unwrap();
+    r.broker
+        .retire_target(space("id1"), TargetEnd::Deleted)
+        .await;
+    let unlock = UnlockRequest {
+        passphrase: Some("correct horse battery".into()),
+        recovery_key: None,
+    };
+    r.broker.unlock(&r.cua, unlock).await.unwrap();
+    assert!(live(&r).await.is_empty());
 }

@@ -117,6 +117,14 @@ pub struct SpaceMeta {
     /// attach, once.
     #[serde(default, skip_serializing_if = "is_false")]
     pub volume_legacy: bool,
+    /// Which Space this is, for what must never pass to another one (its
+    /// Keyvault grants, rules and deliveries): 128 random bits, never made
+    /// from its name or address ([`crate::Spaces::instance_id`]). Dropped
+    /// with the record, so a Space added again at the same address has
+    /// another. Empty for a local Space (its sandbox's own record holds it)
+    /// and for one that was not asked for yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_id: String,
     /// Whether the Space gets a Volume folder ([`VolumeSetting`]).
     #[serde(default, skip_serializing_if = "VolumeSetting::is_own")]
     pub volume: VolumeSetting,
@@ -581,9 +589,38 @@ impl Registry {
         Ok(uid)
     }
 
+    /// The Space's instance id ([`SpaceMeta::instance_id`]), making one if
+    /// it has none.
+    pub fn ensure_instance_id(&self, id: &str) -> Result<String> {
+        if let Some(m) = self.meta(id)
+            && !m.instance_id.is_empty()
+        {
+            return Ok(m.instance_id);
+        }
+        let mut instance = String::new();
+        self.update_meta(id, |m| {
+            if m.instance_id.is_empty() {
+                m.instance_id = cua_sandbox_core::state::new_instance_id();
+            }
+            instance = m.instance_id.clone();
+        })?;
+        Ok(instance)
+    }
+
+    /// Drops the Space's instance id: what is at its id from now on is
+    /// another Space. Returns the one it had.
+    pub fn end_instance(&self, id: &str) -> Result<Option<String>> {
+        let id = crate::id::canonical_id(id);
+        self.update_all_meta(|all| {
+            all.get_mut(&id)
+                .map(|m| std::mem::take(&mut m.instance_id))
+                .filter(|i| !i.is_empty())
+        })
+    }
+
     /// Gives Space `to` the labels and egress policy of Space `from` (a
-    /// fork starts as its source was; its creation time and lifetime are
-    /// its own). Returns whether `from` had any.
+    /// fork starts as its source was; its creation time, lifetime and
+    /// instance id are its own). Returns whether `from` had any.
     pub fn inherit_meta(&self, from: &str, to: &str) -> Result<bool> {
         let (from, to) = (crate::id::canonical_id(from), crate::id::canonical_id(to));
         let _g = self.lock.lock().expect("registry lock");
@@ -798,6 +835,14 @@ impl Registry {
                     let m = meta.entry(space.id.clone()).or_default();
                     m.uid = new_uid();
                     m.volume_legacy = false;
+                    self.write_meta(&meta)?;
+                }
+                // An address is reused: whatever a Space added here before
+                // left behind, this one is another.
+                if space.id.starts_with("direct:") {
+                    let mut meta = self.read_meta()?;
+                    meta.entry(space.id.clone()).or_default().instance_id =
+                        cua_sandbox_core::state::new_instance_id();
                     self.write_meta(&meta)?;
                 }
             }
@@ -1032,6 +1077,37 @@ mod tests {
             .update_meta("direct:h:2", |m| m.labels.clear())
             .unwrap();
         assert!(again.meta("direct:h:2").is_none());
+    }
+
+    #[test]
+    fn an_instance_id_ends_with_the_record_and_is_never_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path());
+        let id = "direct:10.0.0.7:8765";
+        r.upsert(space(id), Credential::default()).unwrap();
+        let first = r.meta(id).unwrap().instance_id;
+        assert_eq!(first.len(), 32);
+        // Refreshing the record keeps it.
+        r.upsert(space(id), Credential::default()).unwrap();
+        assert_eq!(r.ensure_instance_id(id).unwrap(), first);
+        r.update_meta(id, |m| m.labels = [("a".into(), "b".into())].into())
+            .unwrap();
+        assert!(r.inherit_meta(id, "direct:10.0.0.8:8765").unwrap());
+        let copy = r.meta("direct:10.0.0.8:8765").unwrap();
+        assert!(copy.instance_id.is_empty() && !copy.labels.is_empty());
+        // Added again at the address: another Space, even when something kept
+        // the old one's metadata.
+        let left = r.meta(id).unwrap();
+        r.remove(id).unwrap();
+        assert!(r.meta(id).is_none());
+        r.update_meta(id, |m| *m = left).unwrap();
+        r.upsert(space(id), Credential::default()).unwrap();
+        let second = r.meta(id).unwrap().instance_id;
+        assert_ne!(second, first);
+        // Ended without a new record: the next use gets another.
+        assert_eq!(r.end_instance(id).unwrap(), Some(second.clone()));
+        assert_eq!(r.end_instance(id).unwrap(), None);
+        assert_ne!(r.ensure_instance_id(id).unwrap(), second);
     }
 
     #[test]

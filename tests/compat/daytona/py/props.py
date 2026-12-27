@@ -13,7 +13,6 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import load_env, load_v0_sdk, open_v0_client  # noqa: E402
-
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -111,9 +110,7 @@ def prop_list_matches_a_model(sets, query, limit):
     try:
         for s in sets:
             sb = d.create(
-                sdk.CreateSandboxFromSnapshotParams(
-                    labels={**s, "ptag": tag}, auto_stop_interval=0
-                )
+                sdk.CreateSandboxFromSnapshotParams(labels={**s, "ptag": tag}, auto_stop_interval=0)
             )
             made.append((sb, s))
         want = {sb.id for sb, s in made if all(s.get(k) == v for k, v in query.items())}

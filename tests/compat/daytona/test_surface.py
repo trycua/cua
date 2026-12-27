@@ -147,7 +147,13 @@ class UnresolvedSurface(unittest.TestCase):
         cov = {
             "sdk": "0.225.0",
             "rows": [
-                {"area": "base", "py": ["Sandbox.start"], "ts": ["Sandbox.start"], "status": "implemented", "cases": ["c1"]},
+                {
+                    "area": "base",
+                    "py": ["Sandbox.start"],
+                    "ts": ["Sandbox.start"],
+                    "status": "implemented",
+                    "cases": ["c1"],
+                },
                 {
                     "area": "nodes",
                     "py": ["Sandbox.to_dict"],

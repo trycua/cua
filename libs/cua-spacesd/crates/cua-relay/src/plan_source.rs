@@ -410,19 +410,22 @@ impl Inner {
     /// Registers a lookup of `user`, or returns when the one already running
     /// ends.
     fn begin_lookup(self: Arc<Self>, user: String) -> Result<Lookup, CancellationToken> {
-        let id = self.counters.lookups.fetch_add(1, Ordering::Relaxed);
         let ended = CancellationToken::new();
-        match self
+        let id = match self
             .inflight
             .lock()
             .expect("plan inflight")
             .entry(user.clone())
         {
             Entry::Occupied(running) => return Err(running.get().ended.clone()),
-            Entry::Vacant(free) => free.insert(Running {
-                id,
-                ended: ended.clone(),
-            }),
+            Entry::Vacant(free) => {
+                let id = self.counters.lookups.fetch_add(1, Ordering::Relaxed);
+                free.insert(Running {
+                    id,
+                    ended: ended.clone(),
+                });
+                id
+            }
         };
         Ok(Lookup {
             inner: self,

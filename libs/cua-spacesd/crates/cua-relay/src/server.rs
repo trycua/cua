@@ -3183,13 +3183,32 @@ async fn authorize_account_client(
                 format!("computer {id:?} is not registered"),
             ));
         }
-        if identity.is_some() {
-            return Err(refuse(
-                headers,
-                StatusCode::FORBIDDEN,
-                GrpcCode::PermissionDenied,
-                "this computer is not shared with your account",
-            ));
+        // A thread call is refused as on a computer that is not shared with
+        // the caller and does not provide the Space, even when the Space's
+        // record still names this one: nothing is granted or written here.
+        if let Some(who) = &identity {
+            return Err(match thread_grant(relay, id, forwarded, headers, who) {
+                ThreadGrant::NotAsked => refuse(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    "this computer is not shared with your account",
+                ),
+                ThreadGrant::Refused(message) => refuse_as(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    message,
+                    Some(THREAD_GRANT_REFUSED),
+                ),
+                ThreadGrant::Granted { space, .. } => refuse_as(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    format!("relay:{space} is not a Space this computer provides"),
+                    Some(THREAD_GRANT_REFUSED),
+                ),
+            });
         }
         record = absent_machine(id);
     }
@@ -5274,6 +5293,121 @@ mod tests {
             }
             assert_eq!(relay.audit_kinds("ada"), audited, "{what}: audit log");
         }
+    }
+
+    /// A caller cannot find out which computers exist, or are being erased,
+    /// by asking them for a thread.
+    #[tokio::test]
+    async fn a_thread_call_is_refused_alike_whether_the_computer_exists() {
+        use tower::ServiceExt as _;
+        const UNSHARED_COMPUTER: &str = "machine-0002";
+        const UNKNOWN_COMPUTER: &str = "machine-0003";
+        const OTHER_HOST: &str = "machine-0004";
+        const UNSHARED_SPACE: &str = "space-0002";
+        const UNKNOWN_SPACE: &str = "space-0003";
+
+        let (relay, bob) = a_shared_computer(false).await;
+        for (owner, id) in [
+            ("dave", UNSHARED_COMPUTER),
+            ("dave", OTHER_HOST),
+            ("carol", UNSHARED_SPACE),
+        ] {
+            relay
+                .register_machine(&person(owner), id, None, None, true)
+                .await
+                .unwrap();
+        }
+        relay
+            .directory
+            .set_host(UNSHARED_SPACE, Some(OTHER_HOST))
+            .await
+            .unwrap();
+        let mut reached = connect(&relay, COMPUTER, "ada");
+        // The shared Space's thread is reached until the erasure starts.
+        let answer = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(answer, None);
+        let audited = || ["", "ada", "bob", "carol", "dave"].map(|a| relay.audit_kinds(a));
+        let before = audited();
+        let _erasing = relay.begin_erase("ada");
+
+        let ask = |computer: &str, path: &str, grpc: bool, space: Option<&str>| {
+            let mut request = axum::http::Request::builder()
+                .uri(format!("/m/{computer}{path}"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {bob}"));
+            if grpc {
+                request = request.header(header::CONTENT_TYPE, "application/grpc");
+            }
+            if let Some(space) = space {
+                request = request.header(THREAD_SPACE_HEADER, space);
+            }
+            let answer = relay
+                .router()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap());
+            async {
+                let (head, body) = tokio::time::timeout(Duration::from_secs(10), answer)
+                    .await
+                    .expect("forwarded")
+                    .unwrap()
+                    .into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                // Every header, `x-cua-relay-error` and the gRPC ones included.
+                (head.status, head.headers, body)
+            }
+        };
+        let thread = THREAD_GRANT_PATHS[0];
+        let not_provided = |space| format!("relay:{space} is not a Space this computer provides");
+        let cases = [
+            (thread, Some(SPACE), not_provided(SPACE)),
+            (thread, Some(UNSHARED_SPACE), not_provided(UNSHARED_SPACE)),
+            (
+                thread,
+                Some(UNKNOWN_SPACE),
+                format!(
+                    "relay:{UNKNOWN_SPACE} is not shared with your account, so its thread is \
+                     not either"
+                ),
+            ),
+            (
+                "/other",
+                Some(SPACE),
+                format!(
+                    "this computer is not shared with your account; relay:{SPACE} being shared \
+                     with you reaches only its thread here, not /other"
+                ),
+            ),
+            (
+                thread,
+                None,
+                "this computer is not shared with your account".to_owned(),
+            ),
+        ];
+        // First with the erased computer's record, then without it.
+        for removed in [false, true] {
+            if removed {
+                relay.directory.remove(COMPUTER).await.unwrap();
+            }
+            for (path, space, message) in &cases {
+                for grpc in [false, true] {
+                    let what = format!("removed: {removed}, {path}, {space:?}, grpc: {grpc}");
+                    let unshared = ask(UNSHARED_COMPUTER, path, grpc, *space).await;
+                    if grpc {
+                        assert_eq!(unshared.0, StatusCode::OK, "{what}");
+                        assert_eq!(unshared.1["grpc-status"], "7", "{what}");
+                    } else {
+                        assert_eq!(unshared.0, StatusCode::FORBIDDEN, "{what}");
+                        assert_eq!(unshared.2, message.as_bytes(), "{what}");
+                    }
+                    let unknown = ask(UNKNOWN_COMPUTER, path, grpc, *space).await;
+                    assert_eq!(unknown, unshared, "{what}: unknown");
+                    let erasing = ask(COMPUTER, path, grpc, *space).await;
+                    assert_eq!(erasing, unshared, "{what}: erasing");
+                }
+            }
+        }
+        assert!(reached.try_recv().is_err(), "forwarded");
+        assert_eq!(audited(), before, "audit log");
+        assert!(relay.grants.machines().is_empty());
     }
 
     #[tokio::test]

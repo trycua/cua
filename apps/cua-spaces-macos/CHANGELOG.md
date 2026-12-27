@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.46.0](https://github.com/trycua/cua/compare/cua-spaces-v0.45.30...cua-spaces-v0.46.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628))
+
+### Features
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628)) ([116adc6](https://github.com/trycua/cua/commit/116adc68e7d2311299e45740f2650f03cc4b0697))
+
+
+### Bug Fixes
+
+* **cua-spaces:** avoid duplicate sample when starting resources loop ([#10654](https://github.com/trycua/cua/issues/10654)) ([dd596c5](https://github.com/trycua/cua/commit/dd596c5f2d8f69b18aa08516d2ce310a27dbe730))
+* **cua-vmm:** trust the host's proxy CA in the built-in Linux runtime ([#10643](https://github.com/trycua/cua/issues/10643)) ([d948d03](https://github.com/trycua/cua/commit/d948d03a665329ce911ead95da6e54da49d037de)), closes [#7964](https://github.com/trycua/cua/issues/7964)
+* **cua-volume:** only a new acknowledgement makes writes wait for a machine again ([#10652](https://github.com/trycua/cua/issues/10652)) ([638e048](https://github.com/trycua/cua/commit/638e048b19b99186c0d95bd3aa6b12661a52871d))
+* **keyvault:** avoid SUN_LEN staging overflow and surface reclaim retry errors ([#10653](https://github.com/trycua/cua/issues/10653)) ([a39c9f6](https://github.com/trycua/cua/commit/a39c9f6cd0ee7c7f3958411af17eee2b5030f96e))
+* **spaces-web:** wait for Settings tabs to settle before measuring layout ([#10650](https://github.com/trycua/cua/issues/10650)) ([4ab49bf](https://github.com/trycua/cua/commit/4ab49bfbcd69ddb6b4c3906c020da0fb919d8059)), closes [#6172](https://github.com/trycua/cua/issues/6172)
+
 ## [0.45.30](https://github.com/trycua/cua/compare/cua-spaces-v0.45.29...cua-spaces-v0.45.30) (2026-12-27)
 
 

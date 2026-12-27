@@ -787,11 +787,18 @@ impl Coordinator {
                     let ms = self_fence_ms(0, f.self_fence_after_ms);
                     g.departed
                         .insert(f.job, (f.attempt, Unstopped::departed(f.node, ms)));
-                } else if f.departed {
+                    continue;
+                }
+                if f.departed {
                     // Its host was added again: it can be asked.
                     g.add_fence(&f.node, f.job, f.attempt, &mut found);
-                } else if let Some(n) = g.nodes.get_mut(&f.node) {
+                }
+                if let Some(n) = g.nodes.get_mut(&f.node) {
                     n.fences.insert(f.job, f.attempt);
+                    // Its row is new when it was added again: what it said
+                    // before is only with the fence.
+                    n.row.self_fence_after_ms =
+                        n.row.self_fence_after_ms.max(f.self_fence_after_ms);
                 }
             }
             let now = Instant::now();
@@ -2180,23 +2187,45 @@ impl Coordinator {
             if stop.is_cancelled() {
                 return;
             }
-            let (link, cursor, wait, renew) = {
+            let (link, cursor, wait, failed) = {
                 let g = self.sched.lock().expect("sched");
                 let Some(n) = g.nodes.get(&node) else { return };
-                // A host whose last answer was lost may hear us all the
-                // same: calls that kept its members alive would then put
-                // off its self-fence for ever. Only the call after one it
-                // answered renews.
-                let renew = n.first_fail.is_none();
-                let wait = if n.health != Health::Up || !n.leased || !renew {
+                let wait = if n.health != Health::Up || !n.leased {
                     Duration::ZERO
                 } else if n.fences.is_empty() {
                     self.cfg.poll_wait
                 } else {
                     self.cfg.poll_wait.min(FENCE_POLL)
                 };
-                (n.link.clone(), n.row.cursor, wait, renew)
+                (n.link.clone(), n.row.cursor, wait, n.first_fail.is_some())
             };
+            // A host whose last answer was lost may hear us all the same,
+            // and any feed call keeps members alive there (on a host from
+            // before leases also one without): they would put off its
+            // self-fence for ever. Until it answers it is asked for its
+            // status only, which keeps nothing alive.
+            if failed {
+                let r = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    r = link.host() => r,
+                };
+                match r {
+                    // Its lease is renewed right away: it is given nothing
+                    // before.
+                    Ok(resp) => {
+                        if !self.on_probe(&node, resp.node, &stop) {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        fails += 1;
+                        if !self.unanswered(&node, e, fails, &stop).await {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            }
             let mut release: Vec<pb::HostJobRef> = self
                 .sched
                 .lock()
@@ -2211,14 +2240,12 @@ impl Coordinator {
                 })
                 .collect();
             // A barrier to release answers at once (the wait would hold it).
-            let wait = if release.is_empty() {
+            let wait = if release.is_empty() && !failed {
                 wait
             } else {
                 Duration::ZERO
             };
-            if renew {
-                release.push(lease_ref(&self.cluster_id, self.rec.journal.term()));
-            }
+            release.push(lease_ref(&self.cluster_id, self.rec.journal.term()));
             let started = Instant::now();
             let req = pb::ListHostJobsRequest {
                 after_seq: cursor,
@@ -2231,7 +2258,7 @@ impl Coordinator {
                 _ = stop.cancelled() => return,
                 r = link.list(req) => r,
             };
-            if renew {
+            {
                 let mut g = self.sched.lock().expect("sched");
                 // Not on the host's next entry (it was added again).
                 if stop.is_cancelled() {
@@ -2246,7 +2273,7 @@ impl Coordinator {
                 Ok(resp) => {
                     fails = 0;
                     let more = resp.more;
-                    self.on_feed(&node, resp).await;
+                    self.on_feed(&node, resp, &stop).await;
                     // It is back, but holds no lease of ours yet: renew it now,
                     // it is given nothing before.
                     let renew_now = self
@@ -2267,18 +2294,63 @@ impl Coordinator {
                 }
                 Err(e) => {
                     fails += 1;
-                    self.on_unreachable(&node, e).await;
-                    let backoff = Duration::from_millis(250 * u64::from(fails.min(8)));
-                    tokio::select! {
-                        _ = stop.cancelled() => return,
-                        _ = tokio::time::sleep(backoff) => {}
+                    if !self.unanswered(&node, e, fails, &stop).await {
+                        return;
                     }
                 }
             }
         }
     }
 
-    async fn on_feed(&self, node: &str, resp: pb::ListHostJobsResponse) {
+    /// The `fails`th call in a row `node` did not answer: takes note and
+    /// waits before the next. `false`: its poller was stopped.
+    async fn unanswered(
+        &self,
+        node: &str,
+        e: LinkError,
+        fails: u32,
+        stop: &CancellationToken,
+    ) -> bool {
+        self.on_unreachable(node, e, stop).await;
+        let backoff = Duration::from_millis(250 * u64::from(fails.min(8)));
+        tokio::select! {
+            _ = stop.cancelled() => false,
+            _ = tokio::time::sleep(backoff) => true,
+        }
+    }
+
+    /// `node` answered the call that asks whether it does. That is no feed
+    /// call: how long none was answered counts on, so that a host that
+    /// answers only this one still goes down. `false`: its poller was
+    /// stopped.
+    fn on_probe(
+        &self,
+        node: &str,
+        status: Option<pb::HostNodeStatus>,
+        stop: &CancellationToken,
+    ) -> bool {
+        let mut g = self.sched.lock().expect("sched");
+        if stop.is_cancelled() {
+            return false;
+        }
+        let Some(n) = g.nodes.get(node) else {
+            return false;
+        };
+        let since = n.last_ok.or(n.first_fail);
+        if let Some(st) = status {
+            self.heard(&mut g, node, st, None);
+        }
+        if let Some(n) = g.nodes.get_mut(node) {
+            n.first_fail = None;
+            n.last_ok = since;
+        }
+        true
+    }
+
+    /// What `node` answered to a feed call. `stop`: its poller's, stopped
+    /// when the host was removed or added again (the answer is then of an
+    /// entry that is gone).
+    async fn on_feed(&self, node: &str, resp: pb::ListHostJobsResponse, stop: &CancellationToken) {
         let mut changes = Vec::new();
         let mut cancels = Vec::new();
         let fences: Vec<(i64, u32)>;
@@ -2287,6 +2359,9 @@ impl Coordinator {
         let mut reset = false;
         'feed: {
             let mut g = self.sched.lock().expect("sched");
+            if stop.is_cancelled() {
+                return;
+            }
             let Some(st) = resp.node.clone() else { return };
             let Some(n) = g.nodes.get_mut(node) else {
                 return;
@@ -2417,10 +2492,13 @@ impl Coordinator {
         }
     }
 
-    async fn on_unreachable(&self, node: &str, e: LinkError) {
+    async fn on_unreachable(&self, node: &str, e: LinkError, stop: &CancellationToken) {
         let mut changes = Vec::new();
         {
             let mut g = self.sched.lock().expect("sched");
+            if stop.is_cancelled() {
+                return;
+            }
             let down_after = self.cfg.node_down_after;
             let Some(n) = g.nodes.get_mut(node) else {
                 return;
@@ -2660,13 +2738,13 @@ impl Coordinator {
     pub async fn add_node(&self, row: NodeRow) -> Result<(), CoordError> {
         // Gang members left there when it was removed: it answers for them
         // again (and our lease keeps them running again), so time no longer
-        // tells when they stopped.
+        // tells when they stopped. Those whose time just passed too: it says
+        // they ended, which also drops their record.
         let left: Vec<(i64, u32, u32)> = {
             let g = self.sched.lock().expect("sched");
-            let now = Instant::now();
             g.departed
                 .iter()
-                .filter(|(_, (_, u))| u.host == row.name && u.until.is_none_or(|t| t > now))
+                .filter(|(_, (_, u))| u.host == row.name)
                 .map(|(id, (attempt, u))| (*id, *attempt, u.self_fence_ms))
                 .collect()
         };
@@ -3381,6 +3459,221 @@ mod tests {
         assert_eq!(self_fence_ms(0, 0), 76_000);
         assert_eq!(self_fence_ms(0, 300_000), 300_000);
         assert_eq!(self_fence_ms(5_000, 300_000), 5_000);
+    }
+
+    /// A coordinator on the database in `dir`, its hosts out of reach.
+    async fn coordinator(dir: &std::path::Path) -> Arc<Coordinator> {
+        Coordinator::start(Config::new(dir), None).await.unwrap()
+    }
+
+    fn host() -> NodeRow {
+        NodeRow {
+            name: "h".into(),
+            via: "local".into(),
+            state: "ready".into(),
+            ..Default::default()
+        }
+    }
+
+    /// What is recorded of the fences: (departed, self-fence time).
+    async fn recorded(c: &Coordinator) -> Vec<(bool, u32)> {
+        let f = c.store().call(|c| store::fences(c)).await.unwrap();
+        f.iter()
+            .map(|f| (f.departed, f.self_fence_after_ms))
+            .collect()
+    }
+
+    fn departed_ms(c: &Coordinator) -> Vec<u32> {
+        let g = c.sched.lock().unwrap();
+        g.departed.values().map(|(_, u)| u.self_fence_ms).collect()
+    }
+
+    /// The fences on host `h` and the self-fence time waited for there.
+    fn live(c: &Coordinator) -> (usize, u32) {
+        let g = c.sched.lock().unwrap();
+        (g.nodes["h"].fences.len(), g.nodes["h"].self_fence_ms())
+    }
+
+    /// Host `h`, which said it stops its members within `ms`, was given one
+    /// and is out of reach.
+    async fn with_member(dir: &std::path::Path, ms: u32) -> Arc<Coordinator> {
+        let c = coordinator(dir).await;
+        c.add_node(host()).await.unwrap();
+        c.stop();
+        let spec = JobSpec {
+            argv: vec!["true".into()],
+            timeout_secs: 600,
+            ..Default::default()
+        };
+        c.store()
+            .call(move |c| {
+                store::apply_op(
+                    c,
+                    &Op::GangSubmit {
+                        run: "g".into(),
+                        now_ms: 1,
+                        gang: gang::GangSpec {
+                            min: 1,
+                            max: 1,
+                            retries: 1,
+                            spec: spec.clone(),
+                            policy: Default::default(),
+                        },
+                    },
+                )?;
+                store::apply_op(
+                    c,
+                    &Op::GangPlace {
+                        run: "g".into(),
+                        attempt: 1,
+                        now_ms: 1,
+                        members: vec![gang::GangMember {
+                            rank: 0,
+                            node: "h".into(),
+                            usd_per_hour: 0.0,
+                            self_fence_after_ms: ms,
+                            spec,
+                        }],
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        coordinator(dir).await
+    }
+
+    /// A removed host that is added again while it is still out of reach has
+    /// not said its self-fence time again. The one it said before is kept
+    /// through a takeover and through being removed once more.
+    #[tokio::test]
+    async fn a_host_added_again_unheard_keeps_its_self_fence_time() {
+        const MS: u32 = 300_000;
+        for takeover in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = with_member(dir.path(), MS).await;
+            c.remove_node("h").await.unwrap();
+            assert_eq!(recorded(&c).await, [(true, MS)]);
+            assert_eq!(departed_ms(&c), [MS]);
+            c.add_node(host()).await.unwrap();
+            assert_eq!(recorded(&c).await, [(false, MS)]);
+            assert_eq!(live(&c), (1, MS));
+            if takeover {
+                c.stop();
+                c = coordinator(dir.path()).await;
+                assert_eq!(live(&c), (1, MS));
+                // Its pool lists it to each coordinator that takes over.
+                c.add_node(host()).await.unwrap();
+                assert_eq!(live(&c), (1, MS));
+            }
+            c.remove_node("h").await.unwrap();
+            assert_eq!(recorded(&c).await, [(true, MS)]);
+            assert_eq!(departed_ms(&c), [MS]);
+            c.stop();
+            // And the next one waits for it as long.
+            let c = coordinator(dir.path()).await;
+            assert_eq!(departed_ms(&c), [MS]);
+            c.stop();
+        }
+    }
+
+    /// The same where the record still says the host is gone (it was added
+    /// again by a coordinator that does not know of such records).
+    #[tokio::test]
+    async fn a_takeover_asks_a_host_added_again_about_a_departed_fence() {
+        const MS: u32 = 300_000;
+        let dir = tempfile::tempdir().unwrap();
+        let c = with_member(dir.path(), MS).await;
+        c.remove_node("h").await.unwrap();
+        c.stop();
+        c.store()
+            .call(|c| store::apply_op(c, &Op::Node { row: host() }))
+            .await
+            .unwrap();
+        assert_eq!(recorded(&c).await, [(true, MS)]);
+        let c = coordinator(dir.path()).await;
+        assert_eq!(live(&c), (1, MS));
+        c.stop();
+    }
+
+    /// A fence whose time just passed is asked about too when its host is
+    /// added again: its record ends with the host's word.
+    #[tokio::test]
+    async fn a_departed_fence_past_its_time_goes_back_to_its_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = with_member(dir.path(), 300_000).await;
+        c.remove_node("h").await.unwrap();
+        for (_, u) in c.sched.lock().unwrap().departed.values_mut() {
+            u.until = Some(Instant::now());
+        }
+        c.add_node(host()).await.unwrap();
+        assert!(departed_ms(&c).is_empty());
+        assert_eq!(live(&c), (1, 300_000));
+        assert_eq!(recorded(&c).await, [(false, 300_000)]);
+        c.stop();
+    }
+
+    /// What a host's poller heard counts for nothing once the host was added
+    /// again: that entry has its own.
+    #[tokio::test]
+    async fn a_stopped_poller_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = coordinator(dir.path()).await;
+        c.add_node(host()).await.unwrap();
+        c.stop();
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let node = pb::HostNodeStatus {
+            ledger_id: "l".into(),
+            ..Default::default()
+        };
+        let entry = || {
+            let g = c.sched.lock().unwrap();
+            let n = &g.nodes["h"];
+            (
+                n.health,
+                n.error.clone(),
+                n.row.ledger_id.clone(),
+                n.last_ok,
+            )
+        };
+        let before = entry();
+        let resp = pb::ListHostJobsResponse {
+            node: Some(node.clone()),
+            ..Default::default()
+        };
+        c.on_feed("h", resp.clone(), &stopped).await;
+        assert!(!c.on_probe("h", Some(node), &stopped));
+        c.on_unreachable("h", LinkError::Unreachable("late".into()), &stopped)
+            .await;
+        assert_eq!(entry(), before);
+        c.on_feed("h", resp, &CancellationToken::new()).await;
+        assert_eq!(entry().2, "l");
+    }
+
+    /// A host that answers whether it does, but no feed call, still goes
+    /// down, and is given nothing meanwhile.
+    #[tokio::test]
+    async fn a_host_that_answers_no_feed_call_goes_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(dir.path());
+        cfg.node_down_after = Duration::from_millis(300);
+        let c = Coordinator::start(cfg, None).await.unwrap();
+        c.add_node(host()).await.unwrap();
+        c.stop();
+        let stop = CancellationToken::new();
+        let lost = || LinkError::Unreachable("lost".into());
+        c.on_unreachable("h", lost(), &stop).await;
+        for i in 0..5 {
+            assert!(c.on_probe("h", Some(Default::default()), &stop));
+            {
+                let g = c.sched.lock().unwrap();
+                assert!(g.nodes["h"].first_fail.is_none() && !g.nodes["h"].placeable());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.on_unreachable("h", lost(), &stop).await;
+            let down = c.sched.lock().unwrap().nodes["h"].health == Health::Down;
+            assert!(down || i < 3, "still up after {i}");
+        }
     }
 
     #[test]

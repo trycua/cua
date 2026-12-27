@@ -268,6 +268,8 @@ struct LeaseCtl {
     /// Once a job is sent, none arrives any more (the feed calls do).
     last_before_run: AtomicBool,
     sent: AtomicBool,
+    /// The host is from before leases: it ignores them.
+    ignored: AtomicBool,
 }
 
 impl HostLink {
@@ -307,8 +309,9 @@ impl NodeLink for HostLink {
         while self.lease.hold.load(Ordering::SeqCst) && req.release.iter().any(is_lease) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if self.lease.last_before_run.load(Ordering::SeqCst)
-            && self.lease.sent.load(Ordering::SeqCst)
+        if self.lease.ignored.load(Ordering::SeqCst)
+            || self.lease.last_before_run.load(Ordering::SeqCst)
+                && self.lease.sent.load(Ordering::SeqCst)
         {
             req.release.retain(|r| !is_lease(r));
         }
@@ -327,7 +330,7 @@ impl NodeLink for HostLink {
     }
     async fn host(&self) -> Result<pb::GetHostSpacesResponse, LinkError> {
         self.check()?;
-        self.inner.host().await
+        self.answer(self.inner.host().await)
     }
     async fn create_space(
         &self,
@@ -769,7 +772,11 @@ async fn gangs_survive_lost_machines_takeovers_and_failures() {
 /// A pool of three hosts whose gang `g` (two ranks that work `ms`) runs:
 /// the simulation, its coordinator, and the host of rank 1.
 async fn running(fence: Duration, ms: u64) -> (Sim, Arc<Coordinator>, String) {
-    let sim = Sim::with_fence(3, CALM, fence);
+    running_in(Sim::with_fence(3, CALM, fence), ms).await
+}
+
+/// [`running`] in `sim`.
+async fn running_in(sim: Sim, ms: u64) -> (Sim, Arc<Coordinator>, String) {
     sim.keys_up().await;
     let coord = sim.take_over("a").await;
     requests::handle(
@@ -920,6 +927,41 @@ async fn lost_answers_do_not_keep_a_member_running() {
     sim.mute[&host].store(true, Ordering::SeqCst);
     let (old, _) = next_attempt_ran_alone(&sim, &host, 30).await;
     assert!(old - at < Duration::from_secs(8), "{:?}", old - at);
+    coord.stop();
+}
+
+/// The same on hosts from before leases, where any feed call keeps members
+/// alive: a coordinator that gets no answer makes none, it only asks whether
+/// the host answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_answers_do_not_keep_a_member_running_on_a_host_without_leases() {
+    let sim = Sim::with_fence(3, CALM, Duration::from_secs(3));
+    for l in sim.leases.values() {
+        l.ignored.store(true, Ordering::SeqCst);
+    }
+    let (sim, coord, host) = running_in(sim, 20_000).await;
+    // Its feed calls keep it running there past the self-fence time.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        sim.hist
+            .lock()
+            .unwrap()
+            .exes
+            .iter()
+            .all(|e| e.end.is_none())
+    );
+    let at = Instant::now();
+    sim.mute[&host].store(true, Ordering::SeqCst);
+    let (old, _) = next_attempt_ran_alone(&sim, &host, 30).await;
+    assert!(old - at < Duration::from_secs(8), "{:?}", old - at);
+    // It is used again once its answers arrive.
+    sim.mute[&host].store(false, Ordering::SeqCst);
+    until("the host is back", 10, || {
+        let nodes = coord.nodes();
+        let n = nodes.iter().find(|n| n.name == host).unwrap();
+        (n.health == "ready").then_some(())
+    })
+    .await;
     coord.stop();
 }
 

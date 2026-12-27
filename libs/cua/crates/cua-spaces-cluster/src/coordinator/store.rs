@@ -574,7 +574,9 @@ pub fn set_node_state(c: &Connection, name: &str, state: &str) -> StoreResult<bo
 }
 
 /// Removes a host. Its fences go too, except those of live gangs' members:
-/// they may still run there, and their next attempt has to wait for them.
+/// they may still run there, and their next attempt has to wait for them. A
+/// host added again and not heard since has no self-fence time of its own:
+/// the one its fences kept stays.
 fn delete_node(c: &Connection, name: &str) -> StoreResult<bool> {
     c.execute(
         "DELETE FROM fences WHERE node=?1 AND job NOT IN
@@ -585,7 +587,8 @@ fn delete_node(c: &Connection, name: &str) -> StoreResult<bool> {
     .map_err(e)?;
     c.execute(
         "UPDATE fences SET departed=1, self_fence_after_ms=coalesce(
-           (SELECT self_fence_after_ms FROM nodes WHERE name=?1), self_fence_after_ms)
+           nullif((SELECT self_fence_after_ms FROM nodes WHERE name=?1), 0),
+           self_fence_after_ms)
          WHERE node=?1",
         [name],
     )

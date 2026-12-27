@@ -350,6 +350,17 @@ struct Lease {
     at: Instant,
 }
 
+/// What a feed call says of its scheduler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// It names no term (from before leases).
+    NoTerm,
+    /// It renewed its lease.
+    Leased,
+    /// Its term is over (a newer coordinator of the same jobs has called).
+    Stale,
+}
+
 #[derive(Default)]
 struct Inner {
     /// Live state of every job known (the source of fencing and capacity).
@@ -362,7 +373,7 @@ struct Inner {
     last_seq: u64,
     /// Running attempts, for cancels.
     runs: HashMap<String, RunHandle>,
-    /// The last feed call of each scheduler ([`owner_key`]).
+    /// The last feed call without a term of each account ([`owner_key`]).
     contact: HashMap<String, Instant>,
     /// The lease of each scheduler that names its term ([`scheduler_key`]):
     /// its members live by it, not by `contact`.
@@ -624,11 +635,10 @@ impl NodeJobs {
             .retain(|k, l| l.at.elapsed() < keep || live.contains(k.as_str()));
     }
 
-    /// Renews the lease `refs` carry, if any. `false`: its term is over (a
-    /// newer coordinator of the same jobs has called).
-    fn renew(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) -> bool {
+    /// Renews the lease `refs` carry, if any.
+    fn renew(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) -> Caller {
         let Some((term, scheduler)) = refs.iter().find_map(parse_lease) else {
-            return true;
+            return Caller::NoTerm;
         };
         let key = match owner {
             Some(o) => Self::owned_id(o, scheduler),
@@ -638,17 +648,17 @@ impl NodeJobs {
         let at = Instant::now();
         let l = g.leases.entry(key).or_insert(Lease { term, at });
         if term < l.term {
-            return false;
+            return Caller::Stale;
         }
         *l = Lease { term, at };
-        true
+        Caller::Leased
     }
 
     /// Renews the scheduler's lease ([`lease_ref`]) and releases the start
     /// barriers it names (`owner`: its account on a shared host): only
     /// attempts running here, and nothing for a scheduler whose term is over.
     pub fn release(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) {
-        if refs.is_empty() || !self.renew(owner, refs) {
+        if refs.is_empty() || self.renew(owner, refs) == Caller::Stale {
             return;
         }
         self.release_barriers(owner, refs);
@@ -1398,16 +1408,21 @@ impl NodeJobs {
     }
 
     /// One `ListHostJobs` call of a scheduler (`owner`: its account on a
-    /// shared host): [`NodeJobs::release`], then the feed. A call whose term
-    /// is over is answered, but is no sign of life: nothing here lives by it.
+    /// shared host): [`NodeJobs::release`], then the feed. A call that names
+    /// a term is a sign of life only for the members of that scheduler, not
+    /// for others of the same account; one whose term is over is answered,
+    /// but nothing here lives by it.
     pub async fn feed(
         &self,
         owner: Option<&str>,
         req: &pb::ListHostJobsRequest,
     ) -> pb::ListHostJobsResponse {
         let prefix = owner.map(|o| format!("{o}/"));
-        if self.renew(owner, &req.release) {
+        let caller = self.renew(owner, &req.release);
+        if caller == Caller::NoTerm {
             self.heard_from(prefix.as_deref());
+        }
+        if caller != Caller::Stale {
             self.release_barriers(owner, &req.release);
         }
         self.changes(

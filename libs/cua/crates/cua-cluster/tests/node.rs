@@ -730,6 +730,44 @@ async fn a_superseded_term_is_no_sign_of_life() {
     assert!(r.error.starts_with(FENCED), "{}", r.error);
 }
 
+/// The lease of one pool is no sign of life for a member of another pool of
+/// the same account that lives by feed calls: that pool may be gone.
+#[tokio::test]
+async fn a_lease_keeps_only_its_own_pools_members() {
+    for owner in [None, Some("ada")] {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+        jobs.set_self_fence_after(Duration::from_secs(1));
+        let feed = async |refs: Vec<HostJobRef>, times: u32| {
+            for _ in 0..times {
+                let req = ListHostJobsRequest {
+                    without_output: true,
+                    release: refs.clone(),
+                    ..Default::default()
+                };
+                jobs.feed(owner, &req).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let id = |id: &str| owner.map_or(id.to_string(), |o| format!("{o}/{id}"));
+        let state = |j: &str| jobs.get(&id(j)).unwrap().state().as_str().to_string();
+        let mut members = vec![member("dead-1"), member("pool-1")];
+        for m in &mut members {
+            m.job_id = id(&m.job_id);
+        }
+        jobs.run_batch(members, "pool").await;
+        // Both live by feed calls without a term.
+        feed(vec![], 50).await;
+        assert_eq!(state("dead-1"), "running", "{owner:?}");
+        // Only the other pool still calls, with its lease.
+        feed(vec![lease_ref("pool", 1)], 60).await;
+        assert_eq!(state("pool-1"), "running", "{owner:?}");
+        let r = jobs.get(&id("dead-1")).unwrap();
+        assert_eq!(r.state().as_str(), "canceled", "{owner:?}");
+        assert!(r.error.starts_with(FENCED), "{owner:?}: {}", r.error);
+    }
+}
+
 /// A host that keeps records for a short time only still remembers the lease
 /// a running member lives by.
 #[tokio::test]

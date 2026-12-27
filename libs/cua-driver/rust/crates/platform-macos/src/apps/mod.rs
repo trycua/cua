@@ -1511,15 +1511,57 @@ pub(crate) fn bundle_name_for_pid(pid: i32) -> Option<String> {
     read_app_plist(std::path::Path::new(&plist)).map(|info| info.name)
 }
 
+/// Maximum entries retained in the `(pid, start_stamp)` bundle-names LRU cache.
+const BUNDLE_NAMES_CACHE_CAPACITY: usize = 2048;
+
+fn bundle_names_cache() -> &'static Mutex<ProcessMetadataCache<Vec<String>>> {
+    static CACHE: OnceLock<Mutex<ProcessMetadataCache<Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ProcessMetadataCache::with_capacity(
+            BUNDLE_NAMES_CACHE_CAPACITY,
+        ))
+    })
+}
+
+fn bundle_names_for_pid_live(pid: i32) -> Option<Vec<String>> {
+    let path = path_of_pid(pid)?;
+    let app_path = bundle_root_of_executable(&path)?;
+    let names = bundle_names_at(app_path);
+    (!names.is_empty()).then_some(names)
+}
+
+fn bundle_names_for_pid_cached_with(
+    cache: &Mutex<ProcessMetadataCache<Vec<String>>>,
+    pid: i32,
+    read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+    probe: impl FnOnce(i32) -> Option<Vec<String>>,
+) -> Vec<String> {
+    if pid <= 0 {
+        return Vec::new();
+    }
+    ProcessMetadataCache::get_or_probe(cache, pid, read_stamp, probe).unwrap_or_default()
+}
+
 /// The names `pid`'s bundle has before localization: its `.app` file name and
 /// the display, bundle and executable names in its Info.plist. WindowServer
 /// names a window's owner in the system language (`计算器` on a Chinese Mac),
 /// while these stay the names `list_apps` and `launch_app` report
 /// (`Calculator`). Empty when the process is not in an app bundle.
+///
+/// Positive bundle-name lists are cached in a bounded LRU map
+/// ([`BUNDLE_NAMES_CACHE_CAPACITY`]) keyed by `(pid, process_start_stamp)` so
+/// repeated `list_windows(app=...)` calls do not reparse `Info.plist` from
+/// disk while PID reuse cannot return stale names. Missing/unbundled results
+/// are never cached (so transient lookup failures or pre-`exec` wrappers like
+/// `xpcproxy` are re-checked), and calls whose start stamp cannot be read or
+/// changes mid-probe bypass the cache.
 pub(crate) fn bundle_names_for_pid(pid: i32) -> Vec<String> {
-    path_of_pid(pid)
-        .and_then(|path| bundle_root_of_executable(&path).map(bundle_names_at))
-        .unwrap_or_default()
+    bundle_names_for_pid_cached_with(
+        bundle_names_cache(),
+        pid,
+        crate::ax::enablement::process_start_stamp,
+        bundle_names_for_pid_live,
+    )
 }
 
 fn bundle_names_at(app_path: &str) -> Vec<String> {
@@ -2598,5 +2640,187 @@ mod tests {
             bounded.lock().unwrap().entries.len(),
             super::PROCESS_METADATA_CACHE_CAPACITY
         );
+    }
+
+    #[test]
+    fn bundle_names_cache_hits_invalidates_on_pid_reuse_and_caps_at_2048() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let cache = Mutex::new(super::ProcessMetadataCache::<Vec<String>>::with_capacity(2));
+        let stamps = RefCell::new(HashMap::from([
+            (10, (100u64, 1u64)),
+            (20, (100u64, 2u64)),
+            (30, (100u64, 3u64)),
+        ]));
+        let read_stamp = |pid| stamps.borrow().get(&pid).copied();
+        let probes = Cell::new(0usize);
+
+        // Non-positive PIDs return empty without probing or storing.
+        for bad_pid in [0, -1, -42] {
+            assert!(super::bundle_names_for_pid_cached_with(
+                &cache,
+                bad_pid,
+                read_stamp,
+                |_| panic!("non-positive pid must not be probed"),
+            )
+            .is_empty());
+        }
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Missing start stamp fails closed: probes live and never stores.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some(vec!["NoStamp".to_owned()])
+            }),
+            vec!["NoStamp".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 99, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some(vec!["NoStamp".to_owned()])
+            }),
+            vec!["NoStamp".to_owned()]
+        );
+        assert_eq!(probes.get(), 2);
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // `None` (unbundled / transient miss / pre-exec wrapper) is not cached.
+        assert!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                None
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some(vec!["Calculator".to_owned(), "Calc".to_owned()])
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        // Matching (pid, stamp) hits without re-probing.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("bundle_names cache must hit for matching (pid, stamp)")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(probes.get(), 4);
+
+        // Fill capacity (2), touch pid 10 so pid 20 is LRU, then insert pid 30.
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some(vec!["Safari".to_owned()])
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("pid 10 should remain cached")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 30, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some(vec!["Finder".to_owned()])
+            }),
+            vec!["Finder".to_owned()]
+        );
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                panic!("recently used pid 10 must not be evicted")
+            }),
+            vec!["Calculator".to_owned(), "Calc".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some(vec!["Safari".to_owned()])
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(probes.get(), 7);
+
+        // PID reuse (new start stamp) misses and replaces without evicting pid 20.
+        stamps.borrow_mut().insert(10, (200, 9));
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                Some(vec!["Notes".to_owned()])
+            }),
+            vec!["Notes".to_owned()]
+        );
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 20, read_stamp, |_| {
+                panic!("replacing reused pid 10 must not evict pid 20")
+            }),
+            vec!["Safari".to_owned()]
+        );
+        assert_eq!(probes.get(), 8);
+
+        // PID reuse by an unbundled process evicts the stale entry and returns empty.
+        stamps.borrow_mut().insert(10, (250, 1));
+        assert!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                None
+            })
+            .is_empty()
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        assert_eq!(probes.get(), 9);
+
+        // Mid-probe stamp change (PID exited/reused while probing) is not stored.
+        stamps.borrow_mut().insert(10, (300, 1));
+        assert_eq!(
+            super::bundle_names_for_pid_cached_with(&cache, 10, read_stamp, |_| {
+                probes.set(probes.get() + 1);
+                stamps.borrow_mut().insert(10, (301, 2));
+                Some(vec!["Stale".to_owned()])
+            }),
+            vec!["Stale".to_owned()]
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&10));
+        assert_eq!(probes.get(), 10);
+
+        // Production cache capacity stays bounded at BUNDLE_NAMES_CACHE_CAPACITY (2048).
+        assert_eq!(super::BUNDLE_NAMES_CACHE_CAPACITY, 2048);
+        let bounded = Mutex::new(super::ProcessMetadataCache::<Vec<String>>::with_capacity(
+            super::BUNDLE_NAMES_CACHE_CAPACITY,
+        ));
+        let overflow = 32;
+        let total = super::BUNDLE_NAMES_CACHE_CAPACITY as i32 + overflow;
+        for pid in 1..=total {
+            let names = super::bundle_names_for_pid_cached_with(
+                &bounded,
+                pid,
+                |p| Some((1, p as u64)),
+                |p| Some(vec![format!("App{p}")]),
+            );
+            assert_eq!(names, vec![format!("App{pid}")]);
+        }
+        assert_eq!(
+            bounded.lock().unwrap().entries.len(),
+            super::BUNDLE_NAMES_CACHE_CAPACITY
+        );
+        // The oldest `overflow` entries were evicted; the newest 2048 stay warm.
+        assert!(!bounded.lock().unwrap().entries.contains_key(&1));
+        assert!(!bounded.lock().unwrap().entries.contains_key(&overflow));
+        for pid in (overflow + 1)..=total {
+            let names = super::bundle_names_for_pid_cached_with(
+                &bounded,
+                pid,
+                |p| Some((1, p as u64)),
+                |_| panic!("newest pid {pid} should stay cached within capacity"),
+            );
+            assert_eq!(names, vec![format!("App{pid}")]);
+        }
     }
 }

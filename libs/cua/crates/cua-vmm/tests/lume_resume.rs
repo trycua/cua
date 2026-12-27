@@ -138,6 +138,11 @@ async fn a_vm_cua_did_not_create_is_never_touched() {
         not_found("suspend", rt.suspend(n).await);
         not_found("resume", rt.resume(n).await.map(drop));
         not_found("status", rt.status(n).await.map(drop));
+        not_found("fork", rt.fork(n, "cua-e2e-forked").await);
+        not_found("endpoints", rt.endpoints(n).await.map(drop));
+        not_found("guest_exec", rt.guest_exec(n).await.map(drop));
+        let net = cua_vmm::network::NetworkSettings::internet();
+        not_found("set_network", rt.set_network(n, &net).await.map(drop));
         not_found("checkpoint", rt.checkpoint(n, "cua-e2e-ck").await.map(drop));
         let id = ClaimIdentity::default();
         not_found("claim", rt.claim(n, "cua-e2e-new", &id).await.map(drop));
@@ -173,6 +178,12 @@ async fn a_vm_with_state_but_no_record_is_refused_and_keeps_both() {
         rt.delete(name).await,
         rt.stop(name).await,
         rt.status(name).await.map(drop),
+        rt.fork(name, "cua-e2e-unrecorded-fork").await,
+        rt.endpoints(name).await.map(drop),
+        rt.guest_exec(name).await.map(drop),
+        rt.set_network(name, &cua_vmm::network::NetworkSettings::internet())
+            .await
+            .map(drop),
     ] {
         assert!(
             matches!(&r, Err(VmmError::Refused(m)) if m.contains(name)),
@@ -180,7 +191,8 @@ async fn a_vm_with_state_but_no_record_is_refused_and_keeps_both() {
         );
     }
     assert!(mutating_calls(&state.lock().unwrap()).is_empty());
-    assert!(dir.join("disk.img").exists());
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+    assert_eq!(left.len(), 1, "only its disk.img: {left:?}");
 }
 
 #[tokio::test]
@@ -198,6 +210,35 @@ async fn a_recorded_vm_is_deleted_with_its_record() {
     );
     assert!(!cua_vmm::lume::OwnedVms::default().owns(name));
     assert!(!temp_home().join("lume-root").join(name).exists());
+}
+
+/// The caller is gone while Lume renames a pool member: the VM's record and
+/// files still follow it to its new name, so its create can delete it.
+#[tokio::test]
+async fn a_claim_cut_off_during_the_rename_still_hands_the_vm_over() {
+    let (member, new) = ("cua-e2e-claim-member", "cua-e2e-claim-new");
+    earlier_start(member);
+    let (rt, state) = fake_with(member, "running").await;
+    state.lock().unwrap().slow = Some("/rename");
+    let id = cua_vmm::ClaimIdentity {
+        create_id: Some("create-c".into()),
+        ..Default::default()
+    };
+    let cut = std::time::Duration::from_millis(300);
+    let r = tokio::time::timeout(cut, rt.claim(member, new, &id)).await;
+    assert!(r.is_err(), "the rename was still under way");
+    assert!(cua_vmm::cleanup::settle(std::time::Duration::from_secs(20)).await);
+    let owned = cua_vmm::lume::OwnedVms::default();
+    assert!(!owned.owns(member));
+    assert_eq!(owned.create_id(new).as_deref(), Some("create-c"));
+    let root = temp_home().join("lume-root");
+    assert!(!root.join(member).exists());
+    assert!(root.join(new).join("ports.json").exists());
+    assert_eq!(
+        rt.delete_if_owned(new, "create-c").await.unwrap(),
+        cua_vmm::DeleteOwned::Deleted
+    );
+    assert!(state.lock().unwrap().vms.is_empty());
 }
 
 #[tokio::test]

@@ -107,9 +107,13 @@ impl OwnedVms {
         }
     }
 
-    /// The create attempt id recorded for `name`, if any.
+    /// The create attempt id recorded for exactly `name` (as in
+    /// [`Self::owns`]), if any.
     pub fn create_id(&self, name: &str) -> Option<String> {
-        self.get(name)?.create_id.filter(|id| !id.is_empty())
+        self.get(name)
+            .filter(|r| r.name == name)?
+            .create_id
+            .filter(|id| !id.is_empty())
     }
 
     /// Whether the SDK created `name`: a readable record of exactly that
@@ -183,6 +187,11 @@ mod tests {
         assert!(!o.owns("other"), "a record names its own VM only");
         std::fs::remove_file(d.path().join("torn.json")).unwrap();
         std::fs::remove_file(d.path().join("other.json")).unwrap();
+        // As a case-insensitive disk answers for "BOX".
+        o.mark_with_create("box", OwnedKind::Instance, None, Some("cid-0"));
+        std::fs::copy(d.path().join("box.json"), d.path().join("alias.json")).unwrap();
+        assert_eq!(o.create_id("alias"), None);
+        std::fs::remove_file(d.path().join("alias.json")).unwrap();
         o.mark_with_create(
             "box",
             OwnedKind::Instance,

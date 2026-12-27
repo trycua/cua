@@ -1132,7 +1132,7 @@ pub async fn serve_socket(broker: Arc<Broker>, path: std::path::PathBuf) {
             },
         )
         .await;
-        if let Some(listener) = listener {
+        if let Ok(listener) = listener {
             cua_keyvault::ipc::serve(listener, broker, policy).await;
         }
     }
@@ -1155,12 +1155,34 @@ pub async fn serve_socket(broker: Arc<Broker>, path: std::path::PathBuf) {
 }
 
 #[cfg(unix)]
+fn is_retryable_bind_error(err: &KvError) -> bool {
+    if cua_keyvault::ipc::is_busy_error(err) {
+        return true;
+    }
+    matches!(
+        err,
+        KvError::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::AddrInUse
+                    | std::io::ErrorKind::AlreadyExists
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+                    // Transient `ENOENT` can occur when a concurrent starter
+                    // unlinks or replaces the socket or parent directory
+                    // between `bind`, `fchmodat`, and `renameat`.
+                    | std::io::ErrorKind::NotFound
+            )
+    )
+}
+
+#[cfg(unix)]
 async fn bind_socket_with_reclaim<F, Fut>(
     path: &std::path::Path,
     max_busy_tries: u32,
     retry_delay: std::time::Duration,
     mut reclaim: F,
-) -> Option<tokio::net::UnixListener>
+) -> KvResult<tokio::net::UnixListener>
 where
     F: FnMut(std::path::PathBuf) -> Fut,
     Fut: std::future::Future<Output = SocketReclaim>,
@@ -1169,7 +1191,15 @@ where
     let mut reclaimed = false;
     loop {
         match cua_keyvault::ipc::bind(path).await {
-            Ok(l) => return Some(l),
+            Ok(l) => return Ok(l),
+            Err(e) if !is_retryable_bind_error(&e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "keyvault: socket bind failed with non-retryable error; socket not served"
+                );
+                return Err(e);
+            }
             Err(e) if !reclaimed && tries < max_busy_tries => {
                 tries += 1;
                 tracing::debug!(error = %e, "keyvault: socket busy, retrying");
@@ -1191,10 +1221,11 @@ where
                     SocketReclaim::NotOwner { owner } => {
                         tracing::warn!(
                             ?owner,
+                            error = %e,
                             path = %path.display(),
                             "keyvault: refusing to reclaim socket; this daemon is not the active owner"
                         );
-                        return None;
+                        return Err(e);
                     }
                     SocketReclaim::NotEnded(pid) => {
                         tracing::warn!(
@@ -1203,25 +1234,32 @@ where
                             path = %path.display(),
                             "keyvault: could not end the process holding the socket; socket not served"
                         );
-                        return None;
+                        return Err(e);
                     }
                     SocketReclaim::NoListener => {
                         // The previous daemon may have exited between `bind`
-                        // and `reclaim_socket_owner`: retry once cleanly.
+                        // and `reclaim_socket_owner` (or still be finishing
+                        // kernel socket teardown): wait `retry_delay` and
+                        // retry once cleanly, returning the retry error.
                         tracing::debug!(
                             error = %e,
                             path = %path.display(),
+                            delay_ms = retry_delay.as_millis() as u64,
                             "keyvault: previous listener gone before reclaim; retrying bind once"
                         );
+                        if !retry_delay.is_zero() {
+                            tokio::time::sleep(retry_delay).await;
+                        }
                         match cua_keyvault::ipc::bind(path).await {
-                            Ok(l) => return Some(l),
+                            Ok(l) => return Ok(l),
                             Err(retry_err) => {
                                 tracing::warn!(
+                                    initial_error = %e,
                                     error = %retry_err,
                                     path = %path.display(),
-                                    "keyvault: socket not served"
+                                    "keyvault: socket not served after no-listener reclaim retry"
                                 );
-                                return None;
+                                return Err(retry_err);
                             }
                         }
                     }
@@ -1236,7 +1274,7 @@ where
             }
             Err(e) => {
                 tracing::warn!(error = %e, path = %path.display(), "keyvault: socket not served");
-                return None;
+                return Err(e);
             }
         }
     }
@@ -1664,21 +1702,103 @@ mod tests {
             })
             .await;
         assert_eq!(reclaim_calls, 1);
-        assert!(bound.is_some(), "single retry should bind after old exit");
+        let bound = bound.expect("single retry should bind after old exit");
         drop(bound);
         let _ = std::fs::remove_file(&sock);
 
-        // If another listener still holds the path, retry once and give up.
+        // If another listener still holds the path, wait `retry_delay`, retry
+        // once, and return the underlying error instead of swallowing it.
         let _still_bound = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let mut calls2 = 0u32;
-        let bound2 =
-            bind_socket_with_reclaim(&sock, 0, std::time::Duration::from_millis(10), |_| {
-                calls2 += 1;
+        let delay = std::time::Duration::from_millis(30);
+        let started = std::time::Instant::now();
+        let bound2 = bind_socket_with_reclaim(&sock, 0, delay, |_| {
+            calls2 += 1;
+            async { SocketReclaim::NoListener }
+        })
+        .await;
+        assert_eq!(calls2, 1);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(20),
+            "no-listener retry should wait retry_delay before retrying"
+        );
+        let err2 = bound2.expect_err("live listener should still prevent bind");
+        assert!(
+            cua_keyvault::ipc::is_busy_error(&err2),
+            "expected busy error when listener stays bound, got: {err2:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_retries_with_long_parent_and_fails_fast_on_oversized_path() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::Builder::new()
+            .prefix("kv")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base_len = base.path().as_os_str().as_bytes().len();
+
+        let max_path = cua_keyvault::ipc::MAX_UNIX_SOCKET_PATH;
+        // Exercise both max-length `keyvault.sock` (direct 13-byte staging) and
+        // a short filename `"s"` at the exact `sun_path` limit (fallback path)
+        // on both macOS and Linux regardless of host TMPDIR length.
+        let cases: &[(usize, &str)] = &[
+            (max_path - "/keyvault.sock".len(), "keyvault.sock"),
+            (max_path - "/s".len(), "s"),
+        ];
+        for (idx, &(parent_len, name)) in cases.iter().enumerate() {
+            let pad = parent_len - base_len - 1;
+            let prefix = format!("p{idx}");
+            let parent = base
+                .path()
+                .join(format!("{prefix}{}", "a".repeat(pad - prefix.len())));
+            assert_eq!(parent.as_os_str().as_bytes().len(), parent_len);
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let sock = parent.join(name);
+            assert_eq!(sock.as_os_str().as_bytes().len(), max_path);
+
+            let mut old = Some(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+            let mut reclaim_calls = 0u32;
+            let bound =
+                bind_socket_with_reclaim(&sock, 0, std::time::Duration::from_millis(10), |_| {
+                    reclaim_calls += 1;
+                    drop(old.take());
+                    async { SocketReclaim::NoListener }
+                })
+                .await;
+            assert_eq!(reclaim_calls, 1);
+            let listener = bound.unwrap_or_else(|e| {
+                panic!("retry should bind for parent_len={parent_len}, name={name}: {e:?}")
+            });
+            drop(listener);
+            let _ = std::fs::remove_file(&sock);
+            let _ = std::fs::remove_dir(&parent);
+        }
+
+        // A path beyond SUN_LEN is non-retryable: fail immediately without
+        // invoking reclaim or sleeping through max_busy_tries.
+        let over_parent_len = max_path + 1 - "/keyvault.sock".len();
+        let over_parent = base.path().join("z".repeat(over_parent_len - base_len - 1));
+        let over_sock = over_parent.join("keyvault.sock");
+        assert_eq!(over_sock.as_os_str().as_bytes().len(), max_path + 1);
+        let mut reclaim_calls = 0u32;
+        let err =
+            bind_socket_with_reclaim(&over_sock, 10, std::time::Duration::from_secs(1), |_| {
+                reclaim_calls += 1;
                 async { SocketReclaim::NoListener }
             })
-            .await;
-        assert_eq!(calls2, 1);
-        assert!(bound2.is_none());
+            .await
+            .expect_err("oversized socket path must fail");
+        assert_eq!(reclaim_calls, 0);
+        assert!(
+            matches!(err, KvError::Invalid(_)),
+            "expected Invalid error for oversized path, got: {err:?}"
+        );
+        assert!(!cua_keyvault::ipc::is_busy_error(&err));
     }
 
     #[cfg(unix)]

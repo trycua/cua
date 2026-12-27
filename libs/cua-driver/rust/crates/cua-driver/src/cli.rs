@@ -150,12 +150,16 @@ pub enum Command {
         /// macOS: make LaunchServices forget every other copy of the app.
         fix: bool,
     },
-    /// `cua-driver permissions status|grant [--json]` — report TCC status
-    /// (with source attribution + a live capture probe) or raise the
-    /// correctly-attributed grant by launching CuaDriver via LaunchServices.
+    /// `cua-driver permissions status|grant [--json] [--socket <path>]` --
+    /// report TCC status (with source attribution + a live capture probe) or
+    /// raise the correctly-attributed grant by launching CuaDriver via
+    /// LaunchServices.
     Permissions {
         subcommand: String,
         json: bool,
+        /// Override the daemon socket/pipe path for `permissions status`.
+        /// Defaults to `serve::default_socket_path()` when None.
+        socket: Option<String>,
     },
     /// `cua-driver permissions vnc shot|click|type-env`: approve the
     /// permission prompts through the Mac's Screen Sharing (VNC) server.
@@ -626,6 +630,7 @@ pub fn parse_command() -> Command {
         println!("                                  and see your screen (Screen Recording). Never asks for anything. If Cua");
         println!("                                  Driver isn't running, it starts briefly in the background to check, so");
         println!("                                  the answer is Cua Driver's own, not your terminal's. Add --json for data.");
+        println!("    --socket <path>               Query this daemon socket or named pipe instead of the default.");
         println!("  cua-driver permissions grant    Open a short guide that walks you through both switches in System");
         println!("                                  Settings, one at a time, then takes a test screenshot to confirm.");
         println!("  cua-driver permissions vnc      For a Mac nobody is sitting at: screenshot, click and type through its");
@@ -1065,21 +1070,7 @@ pub fn parse_command() -> Command {
             let fix = args.iter().any(|a| a == "--fix");
             Command::Doctor { json, fix }
         }
-        Some("permissions") => {
-            let subcommand = pos.next().unwrap_or("status").to_string();
-            if subcommand == "vnc" {
-                let index = args
-                    .iter()
-                    .position(|value| value == "vnc")
-                    .expect("vnc positional is present");
-                Command::PermissionsVnc {
-                    args: args[index + 1..].to_vec(),
-                }
-            } else {
-                let json = args.iter().any(|a| a == "--json");
-                Command::Permissions { subcommand, json }
-            }
-        }
+        Some("permissions") => parse_permissions_command(&args, pos.next(), socket),
         Some("config") => {
             let subcommand = pos.next().map(str::to_owned);
             let key = pos.next().map(str::to_owned);
@@ -1379,6 +1370,30 @@ fn check_against(
         }
     }
     Ok(())
+}
+
+fn parse_permissions_command(
+    args: &[String],
+    subcommand: Option<&str>,
+    socket: Option<String>,
+) -> Command {
+    let subcommand = subcommand.unwrap_or("status").to_string();
+    if subcommand == "vnc" {
+        let index = args
+            .iter()
+            .position(|value| value == "vnc")
+            .expect("vnc positional is present");
+        Command::PermissionsVnc {
+            args: args[index + 1..].to_vec(),
+        }
+    } else {
+        let json = args.iter().any(|a| a == "--json");
+        Command::Permissions {
+            subcommand,
+            json,
+            socket,
+        }
+    }
 }
 
 fn parse_expected_stop_pid(args: &[String], command: Option<&str>) -> Option<u32> {
@@ -2822,6 +2837,7 @@ pub fn build_manifest() -> serde_json::Value {
               "args": [
                   { "name": "subcommand", "type": "positional-string", "description": "status | grant | vnc shot <out.png> | vnc click <x> <y> --label <text> | vnc type-env <NAME>" },
                   { "name": "--json", "type": "flag", "description": "Machine-readable payload." },
+                  { "name": "--socket", "type": "string", "description": "status: override the daemon socket path." },
                   { "name": "--server", "type": "string", "description": "vnc: the Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER." },
                   { "name": "--label", "type": "string", "description": "vnc click: what the click approves, written to the approval log." }
               ] },
@@ -4178,10 +4194,19 @@ pub fn run_update_cmd(apply: bool, json: bool) {
 }
 
 /// `cua-driver permissions status|grant`.
-pub fn run_permissions_cmd(subcommand: &str, json: bool) {
+pub fn run_permissions_cmd(subcommand: &str, json: bool, socket: Option<&str>) {
     match subcommand {
-        "status" => run_permissions_status(json),
-        "grant" => run_permissions_grant(),
+        "status" => run_permissions_status(json, socket),
+        "grant" => {
+            if socket.is_some() {
+                eprintln!(
+                    "cua-driver permissions grant: unknown option '--socket'. \
+                     Run `cua-driver permissions grant --help` for the options it takes."
+                );
+                exit(64);
+            }
+            run_permissions_grant();
+        }
         other => {
             eprintln!("unknown permissions subcommand '{other}'. Valid: status, grant, vnc.");
             exit(64);
@@ -4189,25 +4214,37 @@ pub fn run_permissions_cmd(subcommand: &str, json: bool) {
     }
 }
 
-/// Report the Accessibility and Screen Recording status Cua Driver runs
-/// with — reliably, or not at all.
-///
-/// macOS attributes these permissions to the *responsible process*. When
-/// the background service is running, we ask it: its answer is the one its
-/// tool calls get, and its `source` names whose grants they are (Cua
-/// Driver's own, or the app that started it). When it isn't, we start the
-/// app briefly in the background (LaunchServices, so it is its own
-/// responsible process) to read the status, then it exits. We never fall
-/// back to an in-process check: that would report the *calling terminal's*
-/// grants and could print "on" while Cua Driver itself has none. If no
-/// reliable answer is possible we say so and give exactly one next step.
-/// Never raises a prompt.
-fn run_permissions_status(json: bool) {
-    let socket = crate::serve::default_socket_path();
-    let cli_name = crate::bundle::cli_name();
+#[derive(Debug, PartialEq)]
+enum PermissionStatusOutput {
+    RawText(Vec<String>),
+    Structured {
+        status: serde_json::Value,
+        daemon_running: bool,
+    },
+    Unavailable {
+        daemon_running: bool,
+    },
+}
 
-    let is_listening = crate::serve::is_daemon_listening(&socket);
-    let daemon_status: Option<serde_json::Value> = if is_listening {
+fn resolve_permissions_socket(socket: Option<&str>) -> String {
+    socket
+        .map(str::to_owned)
+        .unwrap_or_else(crate::serve::default_socket_path)
+}
+
+fn query_permissions_status(
+    socket_path: &str,
+    explicit_socket: bool,
+    json: bool,
+    is_listening: impl FnOnce(&str) -> bool,
+    send_request: impl FnOnce(
+        &str,
+        &crate::serve::DaemonRequest,
+    ) -> anyhow::Result<crate::serve::DaemonResponse>,
+    read_launchservices: impl FnOnce() -> Option<serde_json::Value>,
+) -> PermissionStatusOutput {
+    let daemon_running = is_listening(socket_path);
+    let daemon_status = if daemon_running {
         let req = crate::serve::DaemonRequest {
             method: "call".into(),
             name: Some("check_permissions".into()),
@@ -4216,7 +4253,7 @@ fn run_permissions_status(json: bool) {
             observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
             client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
         };
-        let result = crate::serve::send_request(&socket, &req)
+        let result = send_request(socket_path, &req)
             .ok()
             .filter(|r| r.ok)
             .and_then(|r| r.result);
@@ -4225,10 +4262,11 @@ fn run_permissions_status(json: bool) {
             .filter(|res| !json && res["structuredContent"].get("accessibility").is_none())
             .and_then(|res| res["content"].as_array())
         {
-            for text in content.iter().filter_map(|item| item["text"].as_str()) {
-                println!("{text}");
-            }
-            return;
+            let lines = content
+                .iter()
+                .filter_map(|item| item["text"].as_str().map(str::to_owned))
+                .collect();
+            return PermissionStatusOutput::RawText(lines);
         }
         result
             .as_ref()
@@ -4236,30 +4274,86 @@ fn run_permissions_status(json: bool) {
     } else {
         None
     };
-    // Not running (or not able to answer yet): read it from the app itself.
-    #[cfg(target_os = "macos")]
-    let daemon_status = daemon_status.or_else(read_permissions_via_launchservices);
+    // Not running (or not able to answer yet): read it from the app itself
+    // only when no explicit `--socket` was selected, so inspecting a custom
+    // or embedded daemon never reports the installed app's grants instead.
+    let daemon_status = if explicit_socket {
+        daemon_status
+    } else {
+        daemon_status.or_else(read_launchservices)
+    };
+    match daemon_status {
+        Some(status) => PermissionStatusOutput::Structured {
+            status,
+            daemon_running,
+        },
+        None => PermissionStatusOutput::Unavailable { daemon_running },
+    }
+}
 
-    let Some(mut structured) = daemon_status else {
-        // No reliable answer. Emit NO accessibility/screen_recording booleans —
-        // nothing downstream can misread a false "on".
-        let (reason, next_step) = permission_status_unavailable(cli_name, is_listening);
-        if json {
-            let payload = serde_json::json!({
-                "daemon_running": is_listening,
-                "status": "unknown",
-                "reason": reason,
-                "next_step": next_step,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-            );
+/// Report the Accessibility and Screen Recording status Cua Driver runs
+/// with, reliably or not at all.
+///
+/// macOS attributes these permissions to the *responsible process*. When
+/// the background service is running, we ask it: its answer is the one its
+/// tool calls get, and its `source` names whose grants they are (Cua
+/// Driver's own, or the app that started it). When it isn't, and no explicit
+/// `--socket` was selected, we start the app briefly in the background
+/// (LaunchServices, so it is its own responsible process) to read the status,
+/// then it exits. We never fall back to an in-process check: that would report
+/// the *calling terminal's* grants and could print "on" while Cua Driver itself
+/// has none. If no reliable answer is possible we say so and give exactly one
+/// next step. Never raises a prompt.
+fn run_permissions_status(json: bool, socket: Option<&str>) {
+    let explicit_socket = socket.is_some();
+    let socket_path = resolve_permissions_socket(socket);
+    let cli_name = crate::bundle::cli_name();
+
+    #[cfg(target_os = "macos")]
+    let read_fallback = read_permissions_via_launchservices;
+    #[cfg(not(target_os = "macos"))]
+    let read_fallback = || None;
+
+    let (mut structured, is_listening) = match query_permissions_status(
+        &socket_path,
+        explicit_socket,
+        json,
+        crate::serve::is_daemon_listening,
+        crate::serve::send_request,
+        read_fallback,
+    ) {
+        PermissionStatusOutput::RawText(lines) => {
+            for text in lines {
+                println!("{text}");
+            }
             return;
         }
-        println!("{reason}");
-        println!("Next: {next_step}");
-        return;
+        PermissionStatusOutput::Structured {
+            status,
+            daemon_running,
+        } => (status, daemon_running),
+        PermissionStatusOutput::Unavailable { daemon_running } => {
+            // No reliable answer. Emit NO accessibility/screen_recording
+            // booleans so nothing downstream can misread a false "on".
+            let (reason, next_step) =
+                permission_status_unavailable(cli_name, daemon_running, socket);
+            if json {
+                let payload = serde_json::json!({
+                    "daemon_running": daemon_running,
+                    "status": "unknown",
+                    "reason": reason,
+                    "next_step": next_step,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+                );
+                return;
+            }
+            println!("{reason}");
+            println!("Next: {next_step}");
+            return;
+        }
     };
 
     if json {
@@ -4274,7 +4368,7 @@ fn run_permissions_status(json: bool) {
         );
         return;
     }
-    print!("{}", permission_status_text(&structured, cli_name));
+    print!("{}", permission_status_text(&structured, cli_name, socket));
 }
 
 fn daemon_permission_status(result: &serde_json::Value, json: bool) -> Option<serde_json::Value> {
@@ -4311,10 +4405,32 @@ fn read_permissions_via_launchservices() -> Option<serde_json::Value> {
 }
 
 /// Why no reliable status is available, and the one thing to do next.
-fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String, String) {
+fn permission_status_unavailable(
+    cli_name: &str,
+    is_listening: bool,
+    explicit_socket: Option<&str>,
+) -> (String, String) {
+    if let Some(socket_path) = explicit_socket {
+        if is_listening {
+            return (
+                format!(
+                    "Cua Driver on {socket_path} is running but didn't report its permissions."
+                ),
+                format!(
+                    "run `{cli_name} status --socket {}` to check the connection.",
+                    shell_argument(socket_path)
+                ),
+            );
+        }
+        return (
+            format!(
+                "Couldn't read Cua Driver's permissions: nothing is listening on {socket_path}."
+            ),
+            daemon_start_hint(socket_path),
+        );
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = is_listening;
         let app_path = crate::bundle::app_bundle_path();
         if !std::path::Path::new(&app_path).exists() {
             return (
@@ -4346,7 +4462,11 @@ fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String,
 }
 
 /// The plain-words status a person reads.
-fn permission_status_text(structured: &serde_json::Value, cli_name: &str) -> String {
+fn permission_status_text(
+    structured: &serde_json::Value,
+    cli_name: &str,
+    explicit_socket: Option<&str>,
+) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let b = |k: &str| structured.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -4442,9 +4562,15 @@ fn permission_status_text(structured: &serde_json::Value, cli_name: &str) -> Str
              Cua Driver uses them for as long as it runs this way."
         );
         if !(ax && sr) {
+            let stop_cmd = match explicit_socket {
+                Some(socket_path) => {
+                    format!("{cli_name} stop --socket {}", shell_argument(socket_path))
+                }
+                None => format!("{cli_name} stop"),
+            };
             let _ = writeln!(
                 out,
-                "Next: turn them on for {starter}, or run `{cli_name} stop` and then \
+                "Next: turn them on for {starter}, or run `{stop_cmd}` and then \
                  `{cli_name} permissions grant` to use Cua Driver's own permissions."
             );
         }
@@ -5460,7 +5586,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "options": [],
                 "flags": [],
                 "subcommands": [
-                    {"name": "status", "abstract": "Show whether Cua Driver can use your mouse and keyboard (Accessibility) and see your screen (Screen Recording), read-only and without prompts. The default subcommand.", "discussion": "", "arguments": [], "options": [], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
+                    {"name": "status", "abstract": "Show whether Cua Driver can use your mouse and keyboard (Accessibility) and see your screen (Screen Recording), read-only and without prompts. The default subcommand.", "discussion": "", "arguments": [], "options": [{"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
                     {"name": "grant", "abstract": "Walk through the Accessibility and Screen Recording switches one at a time, then confirm with a test screenshot.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
                     {"name": "vnc", "abstract": "Approve the permission prompts through the Mac's Screen Sharing (VNC) server, for a Mac nobody is sitting at.", "discussion": "Screen Sharing input does not depend on Cua Driver's own permissions, so this works before they are granted, from this Mac or another computer. Run `permissions grant` on the Mac to raise the prompts, approve each one from screenshots, then check with `permissions status`; once both are on, Cua Driver works natively. Credentials come only from the environment: CUA_VNC_USER and CUA_VNC_PASSWORD for a macOS account (Apple Remote Desktop authentication), or CUA_VNC_PASSWORD alone for a VNC password. Clicks and typing are logged to $CUA_VNC_LOG, default ~/.cache/cua-driver/vnc-approvals.log. Only with the owner's authorization; see the macOS permissions reference.", "arguments": [], "options": [], "flags": [], "subcommands": [
                         {"name": "shot", "abstract": "Save a PNG of the whole screen, readable only by you.", "discussion": "", "arguments": [{"name": "out", "help": "PNG path to write.", "type": "Path", "is_optional": false}], "options": [{"name":"server","short_name":null,"help":"The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900.","type":"String","default_value":null,"is_optional":true}], "flags": [], "subcommands": []},
@@ -7561,7 +7687,12 @@ mod tests {
                 "--fast-forward",
             ],
             &["permissions", "--json"],
+            &["permissions", "--socket", "/s"],
+            &["permissions", "--socket=/s", "--json"],
             &["permissions", "status", "--json"],
+            &["permissions", "status", "--socket", "/s"],
+            &["--socket", "/s", "permissions", "status", "--json"],
+            &["--socket=/s", "permissions"],
             &[
                 "permissions",
                 "vnc",
@@ -7778,6 +7909,34 @@ mod tests {
                 &["permissions", "status", "--label", "x"],
                 "cua-driver permissions status: unknown option '--label'",
             ),
+            (
+                &["permissions", "status", "--socket"],
+                "cua-driver permissions status: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "status", "--socket", "--json"],
+                "cua-driver permissions status: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "--socket"],
+                "cua-driver permissions: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "grant", "--socket", "/s"],
+                "cua-driver permissions grant: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "--socket", "/s", "grant"],
+                "cua-driver permissions grant: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "vnc", "--socket", "/s"],
+                "cua-driver permissions vnc: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "vnc", "shot", "s.png", "--socket", "/s"],
+                "cua-driver permissions vnc shot: unknown option '--socket'",
+            ),
             (&["--bogus"], "cua-driver mcp: unknown option '--bogus'"),
         ];
         for (argv, message) in rejected {
@@ -7953,13 +8112,13 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn permission_status_distinguishes_a_missing_reply_from_a_stopped_driver() {
-        let (reason, next) = permission_status_unavailable("cua-driver", true);
+        let (reason, next) = permission_status_unavailable("cua-driver", true, None);
         assert_eq!(
             reason,
             "Cua Driver is running but didn't report its permissions."
         );
         assert!(next.contains("cua-driver doctor"));
-        let (reason, next) = permission_status_unavailable("cua-driver", false);
+        let (reason, next) = permission_status_unavailable("cua-driver", false, None);
         assert!(reason.contains("isn't running"));
         assert!(next.contains("cua-driver serve"));
     }
@@ -7990,7 +8149,7 @@ mod tests {
             },
             "source": {"attribution": "driver-daemon"},
         });
-        let text = permission_status_text(&verified, "cua-driver-local");
+        let text = permission_status_text(&verified, "cua-driver-local", None);
         assert!(
             text.contains(
                 "Test screenshot:                             ✅ worked on 2026-08-05 \
@@ -8005,7 +8164,7 @@ mod tests {
             "screen_recording_capturable": null,
             "direct_capture_status": "not_checked",
         });
-        let text = permission_status_text(&unverified, "cua-driver-local");
+        let text = permission_status_text(&unverified, "cua-driver-local", None);
         assert!(text.contains("Test screenshot:                             not checked yet"));
         assert!(text.contains("Next: run `cua-driver-local permissions grant`."));
     }
@@ -8036,7 +8195,7 @@ mod tests {
             "screen_recording": false,
             "source": {"attribution": "driver-daemon"},
         });
-        let text = permission_status_text(&off, "cua-driver");
+        let text = permission_status_text(&off, "cua-driver", None);
         assert!(text.contains("Accessibility (use your mouse and keyboard): ✅ on"));
         assert!(text.contains("Screen Recording (see your screen):          ❌ off"));
         assert_eq!(text.matches("Next:").count(), 1);
@@ -8048,7 +8207,7 @@ mod tests {
             "screen_recording": true,
             "screen_recording_capturable": true,
         });
-        let text = permission_status_text(&on, "cua-driver");
+        let text = permission_status_text(&on, "cua-driver", None);
         assert!(!text.contains("Next:"));
         assert!(text.contains("Accessibility (use your mouse and keyboard): ✅ on\n"));
         assert!(text.contains("Test screenshot"));
@@ -8060,7 +8219,7 @@ mod tests {
             "screen_recording_capturable": true,
             "source": {"attribution": "driver-daemon"},
         });
-        let per_app_text = permission_status_text(&per_app, "cua-driver");
+        let per_app_text = permission_status_text(&per_app, "cua-driver", None);
         assert!(
             per_app_text.contains(
                 "Accessibility (use your mouse and keyboard): ✅ on (selected apps only)"
@@ -8076,11 +8235,11 @@ mod tests {
         assert!(!per_app_text.contains("Next:"));
 
         for text in [
-            permission_status_text(&off, "cua-driver"),
-            permission_status_text(&on, "cua-driver"),
+            permission_status_text(&off, "cua-driver", None),
+            permission_status_text(&on, "cua-driver", None),
             per_app_text,
-            permission_status_unavailable("cua-driver", false).0,
-            permission_status_unavailable("cua-driver", false).1,
+            permission_status_unavailable("cua-driver", false, None).0,
+            permission_status_unavailable("cua-driver", false, None).1,
         ] {
             for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
@@ -8154,7 +8313,7 @@ mod tests {
                 "responsible_bundle_id": "com.example.host",
             },
         });
-        let text = permission_status_text(&started_by_host, "cua-driver");
+        let text = permission_status_text(&started_by_host, "cua-driver", None);
         assert!(
             text.contains("These are the permissions of com.example.host, not the Cua Driver app."),
             "{text}"
@@ -8168,12 +8327,23 @@ mod tests {
         );
         assert_eq!(text.matches("Next:").count(), 1);
 
+        let custom_text =
+            permission_status_text(&started_by_host, "cua-driver", Some("/tmp/custom.sock"));
+        assert!(
+            custom_text.contains(
+                "Next: turn them on for com.example.host, or run \
+                 `cua-driver stop --socket /tmp/custom.sock` and then \
+                 `cua-driver permissions grant` to use Cua Driver's own permissions."
+            ),
+            "{custom_text}"
+        );
+
         let granted = serde_json::json!({
             "accessibility": true,
             "screen_recording": true,
             "source": {"attribution": "caller", "responsible_executable": "/opt/host/bin/agent"},
         });
-        let text = permission_status_text(&granted, "cua-driver");
+        let text = permission_status_text(&granted, "cua-driver", None);
         assert!(
             text.contains("permissions of /opt/host/bin/agent"),
             "{text}"
@@ -8185,7 +8355,7 @@ mod tests {
             "screen_recording": true,
             "source": {"attribution": "host"},
         });
-        let text = permission_status_text(&embedded, "cua-driver");
+        let text = permission_status_text(&embedded, "cua-driver", None);
         assert!(
             text.contains("Next: turn them on for the app Cua Driver runs inside."),
             "{text}"
@@ -8194,6 +8364,335 @@ mod tests {
         for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
             assert!(!text.contains(banned), "{text:?} contains {banned:?}");
         }
+    }
+
+    #[test]
+    fn parse_permissions_command_preserves_socket_before_or_after_subcommand() {
+        let parse = |values: &[&str]| {
+            let argv = args(values);
+            let positionals = positional_args(&argv);
+            assert_eq!(positionals.first().copied(), Some("permissions"));
+            parse_permissions_command(
+                &argv,
+                positionals.get(1).copied(),
+                flag_value(&argv, "--socket"),
+            )
+        };
+
+        for (argv, expected_sub, expected_json, expected_socket) in [
+            (&["permissions"][..], "status", false, None),
+            (
+                &["permissions", "--socket", "/tmp/custom.sock", "--json"],
+                "status",
+                true,
+                Some("/tmp/custom.sock"),
+            ),
+            (
+                &["permissions", "status", "--socket", "/tmp/custom.sock"],
+                "status",
+                false,
+                Some("/tmp/custom.sock"),
+            ),
+            (
+                &["--socket=/tmp/custom.sock", "permissions", "status"],
+                "status",
+                false,
+                Some("/tmp/custom.sock"),
+            ),
+            (
+                &["--socket", "/tmp/custom.sock", "permissions"],
+                "status",
+                false,
+                Some("/tmp/custom.sock"),
+            ),
+            (&["permissions", "grant"], "grant", false, None),
+        ] {
+            let Command::Permissions {
+                subcommand,
+                json,
+                socket,
+            } = parse(argv)
+            else {
+                panic!("expected Command::Permissions for {argv:?}");
+            };
+            assert_eq!(subcommand, expected_sub, "{argv:?}");
+            assert_eq!(json, expected_json, "{argv:?}");
+            assert_eq!(socket.as_deref(), expected_socket, "{argv:?}");
+        }
+
+        let Command::PermissionsVnc { args: vnc_args } =
+            parse(&["permissions", "vnc", "shot", "a"])
+        else {
+            panic!("expected Command::PermissionsVnc");
+        };
+        assert_eq!(vnc_args, args(&["shot", "a"]));
+    }
+
+    #[test]
+    fn permissions_status_resolves_and_queries_explicit_socket_without_fallback() {
+        assert_eq!(
+            resolve_permissions_socket(Some("/tmp/custom.sock")),
+            "/tmp/custom.sock"
+        );
+        assert_eq!(
+            resolve_permissions_socket(None),
+            crate::serve::default_socket_path()
+        );
+
+        let expected = serde_json::json!({
+            "accessibility": true,
+            "screen_recording": false,
+            "source": {"attribution": "host"},
+        });
+        let mut probed = None;
+        let mut requested = None;
+        let output = query_permissions_status(
+            "/tmp/custom.sock",
+            true,
+            true,
+            |path| {
+                probed = Some(path.to_owned());
+                true
+            },
+            |path, req| {
+                requested = Some((
+                    path.to_owned(),
+                    req.method.clone(),
+                    req.name.clone(),
+                    req.args.clone(),
+                ));
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(serde_json::json!({ "structuredContent": expected })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(probed.as_deref(), Some("/tmp/custom.sock"));
+        assert_eq!(
+            requested,
+            Some((
+                "/tmp/custom.sock".to_owned(),
+                "call".to_owned(),
+                Some("check_permissions".to_owned()),
+                Some(serde_json::json!({ "prompt": false })),
+            ))
+        );
+        assert_eq!(
+            output,
+            PermissionStatusOutput::Structured {
+                status: expected,
+                daemon_running: true,
+            }
+        );
+    }
+
+    #[test]
+    fn permissions_status_explicit_socket_never_falls_back_when_unavailable() {
+        // Nothing listening on the selected socket.
+        let mut probed = None;
+        let missing = query_permissions_status(
+            "/tmp/missing.sock",
+            true,
+            true,
+            |path| {
+                probed = Some(path.to_owned());
+                false
+            },
+            |_, _| panic!("send_request must not run when daemon is not listening"),
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(probed.as_deref(), Some("/tmp/missing.sock"));
+        assert_eq!(
+            missing,
+            PermissionStatusOutput::Unavailable {
+                daemon_running: false
+            }
+        );
+
+        // Selected socket is listening, but transport fails.
+        let transport_err = query_permissions_status(
+            "/tmp/broken.sock",
+            true,
+            true,
+            |_| true,
+            |_, _| Err(anyhow::anyhow!("connection reset")),
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(
+            transport_err,
+            PermissionStatusOutput::Unavailable {
+                daemon_running: true
+            }
+        );
+
+        // Selected socket is listening, but returns ok = false.
+        let rejected = query_permissions_status(
+            "/tmp/gated.sock",
+            true,
+            true,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: false,
+                    result: None,
+                    error: Some("permissions_pending".to_owned()),
+                    exit_code: Some(1),
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(
+            rejected,
+            PermissionStatusOutput::Unavailable {
+                daemon_running: true
+            }
+        );
+
+        // Non-macOS text-only response from an explicit socket is preserved.
+        let raw_text = query_permissions_status(
+            "/tmp/linux.sock",
+            true,
+            false,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(serde_json::json!({
+                        "content": [{"type": "text", "text": "Wayland ready"}],
+                        "structuredContent": {"x11": false, "wayland": true},
+                    })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(
+            raw_text,
+            PermissionStatusOutput::RawText(vec!["Wayland ready".to_owned()])
+        );
+    }
+
+    #[test]
+    fn permissions_status_default_socket_uses_fallback_only_when_needed() {
+        let mut fallback_called = false;
+        let fallback = serde_json::json!({
+            "accessibility": true,
+            "screen_recording": true,
+            "source": {"attribution": "driver-daemon"},
+        });
+        let output = query_permissions_status(
+            "/tmp/default.sock",
+            false,
+            true,
+            |_| false,
+            |_, _| panic!("send_request must not run when daemon is not listening"),
+            || {
+                fallback_called = true;
+                Some(fallback.clone())
+            },
+        );
+        assert!(fallback_called);
+        assert_eq!(
+            output,
+            PermissionStatusOutput::Structured {
+                status: fallback,
+                daemon_running: false,
+            }
+        );
+
+        let live = serde_json::json!({
+            "accessibility": false,
+            "screen_recording": true,
+            "source": {"attribution": "driver-daemon"},
+        });
+        let from_daemon = query_permissions_status(
+            "/tmp/default.sock",
+            false,
+            true,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(serde_json::json!({ "structuredContent": live })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run when daemon answered"),
+        );
+        assert_eq!(
+            from_daemon,
+            PermissionStatusOutput::Structured {
+                status: live,
+                daemon_running: true,
+            }
+        );
+    }
+
+    #[test]
+    fn permissions_status_unavailable_explicit_socket_names_the_socket() {
+        let (reason, next) =
+            permission_status_unavailable("cua-driver", false, Some("/tmp/custom.sock"));
+        assert_eq!(
+            reason,
+            "Couldn't read Cua Driver's permissions: nothing is listening on /tmp/custom.sock."
+        );
+        assert_eq!(next, daemon_start_hint("/tmp/custom.sock"));
+
+        let (reply_reason, reply_next) =
+            permission_status_unavailable("cua-driver", true, Some("/tmp/custom.sock"));
+        assert_eq!(
+            reply_reason,
+            "Cua Driver on /tmp/custom.sock is running but didn't report its permissions."
+        );
+        assert_eq!(
+            reply_next,
+            "run `cua-driver status --socket /tmp/custom.sock` to check the connection."
+        );
+
+        for text in [&reason, &next, &reply_reason, &reply_next] {
+            for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
+                assert!(!text.contains(banned), "{text:?} contains {banned:?}");
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let (_, quoted_next) =
+                permission_status_unavailable("cua-driver", true, Some("/tmp/my custom.sock"));
+            assert!(
+                quoted_next.contains("--socket '/tmp/my custom.sock'"),
+                "{quoted_next}"
+            );
+        }
+    }
+
+    #[test]
+    fn permissions_status_help_and_manifest_expose_socket_option() {
+        let status_help = command_help(&args(&["permissions", "status"])).expect("status help");
+        assert!(status_help.contains("--socket <string>"), "{status_help}");
+        assert!(status_help.contains("--json"), "{status_help}");
+
+        let grant_help = command_help(&args(&["permissions", "grant"])).expect("grant help");
+        assert!(!grant_help.contains("--socket"), "{grant_help}");
+
+        let manifest = build_manifest();
+        let permissions = manifest["subcommands"]
+            .as_array()
+            .expect("subcommands array")
+            .iter()
+            .find(|entry| entry["name"] == "permissions")
+            .expect("permissions entry in manifest");
+        let has_socket = permissions["args"]
+            .as_array()
+            .expect("permissions args")
+            .iter()
+            .any(|arg| arg["name"] == "--socket" && arg["type"] == "string");
+        assert!(has_socket, "{permissions}");
     }
 
     // ── Surface 8: manifest shape ───────────────────────────────────────────

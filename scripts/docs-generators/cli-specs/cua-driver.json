@@ -737,7 +737,16 @@
       }
      ],
      "name": "status",
-     "options": [],
+     "options": [
+      {
+       "default_value": null,
+       "help": "Override the daemon socket or named-pipe path.",
+       "is_optional": true,
+       "name": "socket",
+       "short_name": null,
+       "type": "String"
+      }
+     ],
      "subcommands": []
     },
     {

@@ -689,8 +689,12 @@ fn dispatch() -> i32 {
             }
             cli::run_doctor_cmd(json, fix);
         }
-        cli::Command::Permissions { subcommand, json } => {
-            cli::run_permissions_cmd(&subcommand, json);
+        cli::Command::Permissions {
+            subcommand,
+            json,
+            socket,
+        } => {
+            cli::run_permissions_cmd(&subcommand, json, socket.as_deref());
         }
         cli::Command::PermissionsVnc { args } => {
             vnc_cli::run(&args);

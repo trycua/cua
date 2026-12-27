@@ -2704,7 +2704,8 @@ mod busy_target_activation_tests {
     const WM_BUSY: u32 = WM_APP + 1;
     const WM_SELF_ACTIVATE: u32 = WM_APP + 2;
     static TYPED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    static ON_FIRST_CHAR: Mutex<Option<Event>> = Mutex::new(None);
+    type OnChar = Box<dyn FnOnce(HWND) + Send>;
+    static ON_FIRST_CHAR: Mutex<Option<OnChar>> = Mutex::new(None);
 
     unsafe extern "system" fn window_proc(
         hwnd: HWND,
@@ -2715,8 +2716,9 @@ mod busy_target_activation_tests {
         match msg {
             WM_CHAR => {
                 TYPED.lock().unwrap().push(wparam.0 as u16);
-                if let Some(event) = ON_FIRST_CHAR.lock().unwrap().take() {
-                    desktop().publish(event);
+                let action = ON_FIRST_CHAR.lock().unwrap().take();
+                if let Some(action) = action {
+                    action(hwnd);
                 }
                 LRESULT(0)
             }
@@ -2883,10 +2885,13 @@ mod busy_target_activation_tests {
         false
     }
 
-    async fn type_while(target: &UiThread, event: Event) -> (Result<()>, String) {
+    async fn type_while(
+        target: &UiThread,
+        on_first_char: impl FnOnce(HWND) + Send + 'static,
+    ) -> (Result<()>, String) {
         bring_forward(target.hwnd);
         TYPED.lock().unwrap().clear();
-        *ON_FIRST_CHAR.lock().unwrap() = Some(event);
+        *ON_FIRST_CHAR.lock().unwrap() = Some(Box::new(on_first_char));
         let hwnd = target.hwnd.0 as usize as u64;
         let sent = request(async { send_text_synthesized(hwnd, "abc") })
             .await
@@ -2902,7 +2907,8 @@ mod busy_target_activation_tests {
             pid: std::process::id(),
             id: 1,
         };
-        let (sent, typed) = type_while(&target, Event::Open(list)).await;
+        let (sent, typed) =
+            type_while(&target, move |_| desktop().publish(Event::Open(list))).await;
         sent.expect("foreground text delivery");
         assert_eq!(typed, "abc");
     }
@@ -2923,11 +2929,44 @@ mod busy_target_activation_tests {
             (Event::Close(own), "target closed"),
             (Event::Disconnected, "event stream disconnected"),
         ] {
-            let (sent, typed) = type_while(&target, event).await;
+            let (sent, typed) = type_while(&target, move |_| desktop().publish(event)).await;
             let error = format!("{:#}", sent.expect_err("typing must stop"));
             assert!(error.contains(reason), "{event:?}: {error}");
             assert_eq!(typed, "a", "{event:?}");
         }
+    }
+
+    /// Hooks skip this process, so only the published `Open` arrives: the
+    /// state between an owned window's `Open` and its `Focus`.
+    #[tokio::test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    async fn foreground_text_stops_when_an_owned_window_takes_the_foreground() {
+        let target = UiThread::spawn(100);
+        let (sent, typed) = type_while(&target, |owner| unsafe {
+            let owned = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("CuaBusyTargetActivation"),
+                w!("cua owned window"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                150,
+                150,
+                200,
+                100,
+                Some(owner),
+                None,
+                Some(GetModuleHandleW(None).expect("module handle").into()),
+                None,
+            )
+            .expect("create owned window");
+            assert_eq!(GetForegroundWindow(), owned, "owned window is in front");
+            desktop().publish(Event::Open(Window {
+                pid: std::process::id(),
+                id: owned.0 as usize as u64,
+            }));
+        })
+        .await;
+        assert_eq!(typed, "a", "{sent:?}");
+        sent.expect_err("typing must stop");
     }
 
     /// A target that activated itself while in the background (as WPF does

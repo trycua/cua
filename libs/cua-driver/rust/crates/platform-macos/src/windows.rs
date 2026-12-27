@@ -1790,6 +1790,15 @@ pub(crate) fn on_screen_descriptions_shared() -> Arc<[WindowDescription]> {
     on_screen_descriptions_shared_inner().descriptions
 }
 
+/// Like [`on_screen_descriptions_shared`], returning `None` when
+/// `CGWindowListCopyWindowInfo` returned null so callers that gate AX scans on
+/// WindowServer visibility fail closed instead of treating a null reply as an
+/// empty window list.
+pub(crate) fn on_screen_descriptions_checked() -> Option<Arc<[WindowDescription]>> {
+    let snapshot = on_screen_descriptions_shared_inner();
+    (!snapshot.is_null).then_some(snapshot.descriptions)
+}
+
 /// Every on-screen window, front to back, as WindowServer describes it.
 pub(crate) fn on_screen_descriptions() -> Vec<WindowDescription> {
     on_screen_descriptions_shared().to_vec()
@@ -2262,7 +2271,7 @@ pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
 
 /// `kCGModalPanelWindowLevel`: the layer of an app's alerts, open and save
 /// panels and other app-modal dialogs.
-const MODAL_PANEL_LAYER: i32 = 8;
+pub(crate) const MODAL_PANEL_LAYER: i32 = 8;
 
 /// Smallest edge, in points, of a layer-8 window that counts as a modal panel.
 /// The system keeps invisible helpers on that layer too (UserNotificationCenter
@@ -3403,6 +3412,17 @@ pub(crate) fn is_open_save_panel(window: &WindowDescription) -> bool {
         window,
         is_open_save_panel_service,
     )
+}
+
+/// Whether `window` is an Open/Save panel service window or is shadowed in
+/// `windows` by an `openAndSavePanelService` window with identical bounds.
+/// Reuses the caller's `windows` slice without issuing another WindowServer
+/// enumeration.
+pub(crate) fn window_has_open_save_panel_service_overlay(
+    windows: &[WindowDescription],
+    window: &WindowDescription,
+) -> bool {
+    is_open_save_panel_in(windows, window, is_open_save_panel_service)
 }
 
 fn is_open_save_panel_in(

@@ -678,10 +678,21 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
    */
   const scopedApi = (api: ToolExecutionApi, binding: Binding, prefix: string, keyEpoch?: number) => {
     let output = ""
+    const decoder = new TextDecoder()
     const dropped: Skip = { bytes: 0, newlines: 0, endsWithNewline: false }
     let details: JsonValue | undefined
     let halted: StaleEpochError | undefined
     let lastCheck = 0
+    const appendOutput = (text: string) => {
+      output += text
+      if (output.length > MAX_CAPTURE) {
+        const cut = output.slice(0, output.length - MAX_CAPTURE)
+        dropped.bytes += Buffer.byteLength(cut)
+        dropped.newlines += cut.split("\n").length - 1
+        dropped.endsWithNewline = cut.endsWith("\n")
+        output = output.slice(-MAX_CAPTURE)
+      }
+    }
     const scoped: ToolExecutionApi = {
       ...api,
       env: binding.env.withRequestIds(prefix, keyEpoch),
@@ -693,21 +704,16 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
           void options.fence.check().catch(() => {})
         }
         if (halted !== undefined) return
-        const text = typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk)
         if (skipped) {
+          const pending = decoder.decode()
+          if (pending) output += pending
           dropped.bytes += skipped.bytes + Buffer.byteLength(output)
           dropped.newlines += skipped.newlines + (output.split("\n").length - 1)
           dropped.endsWithNewline = skipped.endsWithNewline
           output = ""
         }
-        output += text
-        if (output.length > MAX_CAPTURE) {
-          const cut = output.slice(0, output.length - MAX_CAPTURE)
-          dropped.bytes += Buffer.byteLength(cut)
-          dropped.newlines += cut.split("\n").length - 1
-          dropped.endsWithNewline = cut.endsWith("\n")
-          output = output.slice(-MAX_CAPTURE)
-        }
+        const text = typeof chunk === "string" ? decoder.decode() + chunk : decoder.decode(chunk, { stream: true })
+        appendOutput(text)
         api.output(chunk, skipped)
       },
       async details(value, detailsContext) {
@@ -722,6 +728,8 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
       halted: () => halted ?? options.fence?.stale ?? binding.stale,
       /** The outcome as recorded in the log. */
       record(outcome: NonNullable<CallState["outcome"]>): NonNullable<CallState["outcome"]> {
+        const tail = decoder.decode()
+        if (tail) appendOutput(tail)
         const recorded = {
           ...outcome,
           output,

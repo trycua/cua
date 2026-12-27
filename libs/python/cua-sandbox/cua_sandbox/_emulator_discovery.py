@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
@@ -58,15 +59,38 @@ def _pid_alive(pid: int) -> bool:
         return True  # os.kill(pid, 0) is not a harmless probe on Windows
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    except (ProcessLookupError, PermissionError):
+        return False  # a process of another user is not our emulator
     return True
 
 
-def _read_endpoint(path: Path, pid: int) -> Optional[EmulatorEndpoint]:
-    text = path.read_text(encoding="utf-8", errors="replace")
+def _read_owned_file(path: Path, not_before: float) -> Optional[tuple[float, str]]:
+    """``(mtime, text)`` of a regular file of this user, or None.
+
+    Everything is checked on the open descriptor, so the file cannot be swapped
+    between the check and the read. Links are not followed, and a FIFO does not
+    block the open.
+    """
+    if os.name == "nt":  # no O_NOFOLLOW, no uid
+        if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        flags = os.O_RDONLY
+    else:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime < not_before:
+            return None
+        if os.name != "nt" and info.st_uid != os.getuid():
+            return None
+        with os.fdopen(fd, encoding="utf-8", errors="replace", closefd=False) as file:
+            return info.st_mtime, file.read()
+    finally:
+        os.close(fd)
+
+
+def _parse_endpoint(text: str, pid: int) -> Optional[EmulatorEndpoint]:
     # The file is not written atomically: a last line without its newline may
     # hold a truncated port or token.
     lines = text[: text.rfind("\n") + 1].splitlines()
@@ -91,7 +115,8 @@ def find_endpoint(
     """The token-protected endpoint of the emulator on ``console_port``.
 
     Files older than ``not_before`` (epoch seconds), of dead processes or owned
-    by another user are ignored. The newest match wins.
+    by another user are ignored, as is anything but a regular file. The newest
+    match wins.
     """
     found: list[tuple[float, EmulatorEndpoint]] = []
     for directory in discovery_dirs(env):
@@ -105,14 +130,13 @@ def find_endpoint(
                 continue
             pid = int(match.group(1))
             try:
-                stat = path.stat()
-                if os.name != "nt" and stat.st_uid != os.getuid():
-                    continue
-                if stat.st_mtime < not_before or not _pid_alive(pid):
-                    continue
-                endpoint = _read_endpoint(path, pid)
+                content = _read_owned_file(path, not_before) if _pid_alive(pid) else None
             except OSError:
                 continue
+            if content is None:
+                continue
+            mtime, text = content
+            endpoint = _parse_endpoint(text, pid)
             if endpoint and endpoint.console_port == console_port:
-                found.append((stat.st_mtime, endpoint))
+                found.append((mtime, endpoint))
     return max(found, key=lambda item: item[0])[1] if found else None

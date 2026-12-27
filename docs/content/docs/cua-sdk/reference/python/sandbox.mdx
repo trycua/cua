@@ -1052,11 +1052,13 @@ Two builder backends are supported:
 * `"bubblewrap"`: generates a Chrome Trusted Web Activity (TWA) APK.
   Requires Chrome on the device and a matching
   `/.well-known/assetlinks.json` on the server.  Shows a mandatory
-  "Running in Chrome" privacy disclosure on every launch.
+  "Running in Chrome" privacy disclosure on every launch.  Only the
+  local Android emulator runtime can build it; `to_cloud_init`
+  raises `ValueError`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `manifest_url` | `str` | required | Full URL to the PWA's `manifest.json` or           `manifest.webmanifest`.           Example: `"http://10.0.2.2:3000/manifest.json"` |
+| `manifest_url` | `str` | required | Full URL to the PWA's `manifest.json` or           `manifest.webmanifest`.  Must be https; http is           accepted for a local development server only           (`localhost`, `127.0.0.1`, `10.0.2.2`,           `10.0.3.2`).           Example: `"http://10.0.2.2:3000/manifest.json"` |
 | `package_name` | `Optional[str]` | `None` | Android package ID.  Defaults to a reversed-hostname           derivation (e.g. `"com.example.app"`). |
 | `keystore` | `Optional[str]` | `None` | Path to a `*.keystore` / `*.jks` file.  When           omitted a fresh keystore is generated and cached.           Pass the keystore bundled with your PWA repo so the           fingerprint is deterministic. |
 | `keystore_alias` | `str` | `'android'` | Key alias inside the keystore (default `"android"`). |
@@ -1138,6 +1140,9 @@ def to_cloud_init() -> str
 ```
 
 Generate a cloud-init user-data script from the image layers.
+
+Raises `ValueError` for a `pwa_install` layer with an unsafe manifest
+URL or with `builder="bubblewrap"`.
 
 #### Image.local_support
 

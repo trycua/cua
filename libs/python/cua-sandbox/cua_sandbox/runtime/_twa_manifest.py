@@ -25,10 +25,19 @@ _PROTOCOL = re.compile(r"[a-z][a-z0-9+]*")
 _ACCEPT = re.compile(
     r"\.[A-Za-z0-9._-]+|[A-Za-z0-9*][A-Za-z0-9*.+_-]*/[A-Za-z0-9*][A-Za-z0-9*.+_-]*"
 )
+# Bubblewrap passes the alias to apksigner through a shell, without quotes.
+_KEY_ALIAS = re.compile(r"[A-Za-z0-9._@+:-]+")
 _TEXT_FORBIDDEN = frozenset("'\"\\$`{}<>")
 
 #: Names a development server has on the host or inside the emulator.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "10.0.2.2", "10.0.3.2"})
+_IPV4 = re.compile(r"(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}")
+_NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
+# Unspecified, private, loopback, link-local and carrier-grade NAT addresses.
+_PRIVATE_IPV4 = re.compile(
+    r"(0|10|127|169\.254|192\.168|172\.(1[6-9]|2[0-9]|3[01])"
+    r"|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\."
+)
 
 _DISPLAY = {
     "standalone",
@@ -76,6 +85,17 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{host}" + (f":{port}" if port not in (None, default) else "")
 
 
+def _is_local_host(host: str) -> bool:
+    """Whether ``host`` names this machine or an address on a private network."""
+    host = host.removesuffix(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    if not _NUMERIC_LABEL.fullmatch(host.rpartition(".")[2]):
+        return False
+    # An IPv4 address. Shorthand such as 127.1 or 0x7f000001 is never needed.
+    return not _IPV4.fullmatch(host) or bool(_PRIVATE_IPV4.match(host))
+
+
 def _matches(pattern: re.Pattern[str], expected: str) -> Callable[[str, Any], None]:
     def check(field: str, value: Any) -> None:
         if not isinstance(value, str) or not pattern.fullmatch(value):
@@ -121,6 +141,11 @@ def _remote_url(field: str, value: Any) -> None:
         _fail(field, value, "an https URL without special characters")
 
 
+def _string(field: str, value: Any) -> None:
+    if not isinstance(value, str):
+        _fail(field, value, "a string")
+
+
 def _object(field: str, value: Any, rules: dict[str, Callable[[str, Any], None]]) -> None:
     if not isinstance(value, dict):
         _fail(field, value, "an object")
@@ -145,11 +170,24 @@ def _objects(rules: dict[str, Callable[[str, Any], None]]) -> Callable[[str, Any
 
 
 _package_id = _matches(_PACKAGE_ID, "an Android package ID such as com.example.app")
+_signing_key = _objects(
+    {
+        "path": _text,
+        "alias": _matches(_KEY_ALIAS, "a key alias of letters, digits and . _ @ + : -"),
+        "password": _string,
+        "keypassword": _string,
+    }
+)
 
 
 def validate_manifest_url(url: str) -> None:
     """Refuse a manifest URL that is not plain https (http for a local server)."""
     _remote_url("manifest_url", url)
+
+
+def validate_signing_key(signing_key: Any) -> None:
+    """Check the keystore reference, which comes from the caller's arguments."""
+    _signing_key("signingKey", signing_key)
 
 
 def validate_package_id(package_id: str) -> None:
@@ -160,6 +198,8 @@ def validate_twa_manifest(manifest: Any, trusted_urls: Iterable[str]) -> None:
     """Raise :class:`UnsafeManifestError` unless every field is known and safe.
 
     App URLs must be absolute paths or share an origin with ``trusted_urls``.
+    Bubblewrap downloads the icons on this machine, so an icon URL must be https
+    on a public host unless it shares an origin with ``trusted_urls``.
     """
     origins = {_origin(url) for url in trusted_urls} - {""}
 
@@ -173,6 +213,14 @@ def validate_twa_manifest(manifest: Any, trusted_urls: Iterable[str]) -> None:
         ):
             _fail(field, value, "an absolute path or same-origin https URL")
 
+    def icon_url(field: str, value: Any) -> None:
+        _remote_url(field, value)
+        if _origin(value) in origins:
+            return
+        parts = urlsplit(value)
+        if parts.scheme != "https" or _is_local_host(parts.hostname or ""):
+            _fail(field, value, "a same-origin URL or an https URL of a public host")
+
     def path(field: str, value: Any) -> None:
         app_url(field, value)
         if not value.startswith("/"):
@@ -181,11 +229,6 @@ def validate_twa_manifest(manifest: Any, trusted_urls: Iterable[str]) -> None:
     def accept(field: str, value: Any) -> None:
         check = _matches(_ACCEPT, "a MIME type or file extension")
         (_list_of(check) if isinstance(value, list) else check)(field, value)
-
-    def signing_key(field: str, value: Any) -> None:
-        # Set by us from the caller's keystore arguments, not by the website.
-        if not isinstance(value, dict):
-            _fail(field, value, "an object")
 
     color = _matches(_COLOR, "a #RRGGBB color")
     share_params = _objects(
@@ -215,18 +258,18 @@ def validate_twa_manifest(manifest: Any, trusted_urls: Iterable[str]) -> None:
         "fullScopeUrl": app_url,
         "webManifestUrl": app_url,
         "manifestUrl": app_url,
-        "iconUrl": _remote_url,
-        "maskableIconUrl": _remote_url,
-        "monochromeIconUrl": _remote_url,
+        "iconUrl": icon_url,
+        "maskableIconUrl": icon_url,
+        "monochromeIconUrl": icon_url,
         "shortcuts": _list_of(
             _objects(
                 {
                     "name": _text,
                     "shortName": _text,
                     "url": app_url,
-                    "chosenIconUrl": _remote_url,
-                    "chosenMaskableIconUrl": _remote_url,
-                    "chosenMonochromeIconUrl": _remote_url,
+                    "chosenIconUrl": icon_url,
+                    "chosenMaskableIconUrl": icon_url,
+                    "chosenMonochromeIconUrl": icon_url,
                 }
             )
         ),
@@ -254,7 +297,7 @@ def validate_twa_manifest(manifest: Any, trusted_urls: Iterable[str]) -> None:
         "isMetaQuest": _boolean,
         "generatorApp": _matches(_VERSION_NAME, "an application name"),
         "fallbackType": _one_of({"customtabs", "webview"}),
-        "signingKey": signing_key,
+        "signingKey": _signing_key,
         # Never derived from a web manifest, and able to add code to the build.
         "features": _empty,
         "alphaDependencies": _empty,

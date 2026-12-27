@@ -151,8 +151,9 @@ class GRPCEmulatorTransport(Transport):
             )
         token = self._resolve_token()
         self._adb = _find_adb(self._sdk_root)
+        host = "[::1]" if self._host == "::1" else self._host
         self._channel = grpc.insecure_channel(
-            f"{self._host}:{self._grpc_port}",
+            f"{host}:{self._grpc_port}",
             options=[
                 ("grpc.max_receive_message_length", 32 * 1024 * 1024),
                 ("grpc.max_send_message_length", 32 * 1024 * 1024),

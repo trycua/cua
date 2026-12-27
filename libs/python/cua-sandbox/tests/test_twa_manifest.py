@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import copy
 import json
+import shlex
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
 import pytest
+from cua_sandbox.image import Image
 from cua_sandbox.runtime import android_emulator as android
 from cua_sandbox.runtime._twa_manifest import (
     BUBBLEWRAP_VERSION,
@@ -110,6 +113,35 @@ STRING_FIELDS = [
     ("protocolHandlers", 0, "url"),
     ("fileHandlers", 0, "actionUrl"),
     ("fileHandlers", 0, "mimeTypes", 0),
+    ("signingKey", "path"),
+    ("signingKey", "alias"),
+]
+ICON_FIELDS = [
+    ("iconUrl",),
+    ("maskableIconUrl",),
+    ("monochromeIconUrl",),
+    ("shortcuts", 0, "chosenIconUrl"),
+    ("shortcuts", 0, "chosenMaskableIconUrl"),
+    ("shortcuts", 0, "chosenMonochromeIconUrl"),
+]
+LOCAL_ICONS = [
+    "http://localhost/icon.png",
+    "http://127.0.0.1/icon.png",
+    "http://127.0.0.1:8080/icon.png",
+    "http://10.0.2.2/icon.png",
+    "http://10.0.3.2/icon.png",
+    "https://localhost/icon.png",
+    "https://localhost./icon.png",
+    "https://app.localhost/icon.png",
+    "https://127.0.0.1/icon.png",
+    "https://127.1/icon.png",
+    "https://2130706433/icon.png",
+    "https://0x7f000001/icon.png",
+    "https://0.0.0.0/icon.png",
+    "https://10.1.2.3/icon.png",
+    "https://169.254.169.254/icon.png",
+    "https://172.16.0.1/icon.png",
+    "https://192.168.1.1/icon.png",
 ]
 
 
@@ -122,7 +154,17 @@ def with_value(path: tuple, value) -> dict:
     return manifest
 
 
+GOOD = [
+    with_value(("shortcuts", 0, "url"), "/new"),
+    with_value(("iconUrl",), "https://8.8.8.8/icon.png"),
+    with_value(("iconUrl",), "https://127.0.0.1.example.com/icon.png"),
+    with_value(
+        ("signingKey",),
+        {"path": "C:/My Keys/k.jks", "alias": "key-1", "password": "p$'", "keypassword": "p"},
+    ),
+]
 BAD = [with_value(field, bad) for field in STRING_FIELDS for bad in INJECTIONS]
+BAD += [with_value(field, icon) for field in ICON_FIELDS for icon in LOCAL_ICONS]
 BAD += [
     with_value(path, value)
     for path, value in [
@@ -152,6 +194,16 @@ BAD += [
         (("features",), {"playBilling": {"enabled": True}}),
         (("additionalTrustedOrigins",), ["evil.example"]),
         (("serviceAccountJsonFile",), "x"),
+        (("signingKey",), None),
+        (("signingKey",), []),
+        (("signingKey",), "x"),
+        (("signingKey",), {"path": "/k", "alias": "android", "extra": "x"}),
+        (("signingKey", "path"), None),
+        (("signingKey", "path"), "/k<x>"),
+        (("signingKey", "alias"), "a;id"),
+        (("signingKey", "alias"), "a b"),
+        (("signingKey", "password"), 1),
+        (("signingKey", "keypassword"), {}),
     ]
 ]
 BAD.append({k: v for k, v in VALID.items() if k != "startUrl"})
@@ -159,7 +211,8 @@ BAD.append({k: v for k, v in VALID.items() if k != "startUrl"})
 
 def test_python_accepts_a_valid_manifest():
     validate_twa_manifest(VALID, [URL])
-    validate_twa_manifest(with_value(("shortcuts", 0, "url"), "/new"), [URL])
+    for manifest in GOOD:
+        validate_twa_manifest(manifest, [URL])
 
 
 def test_python_rejects_every_bad_manifest():
@@ -181,10 +234,10 @@ def test_js_applies_the_same_rules():
         }}
       }})));"""
     out = subprocess.run(
-        [NODE, "-e", script], input=json.dumps([VALID, *BAD]), capture_output=True, text=True
+        [NODE, "-e", script], input=json.dumps([VALID, *GOOD, *BAD]), capture_output=True, text=True
     )
     assert out.returncode == 0, out.stderr
-    assert json.loads(out.stdout) == [True] + [False] * len(BAD)
+    assert json.loads(out.stdout) == [True] * (1 + len(GOOD)) + [False] * len(BAD)
 
 
 def test_local_development_server_is_allowed():
@@ -194,7 +247,13 @@ def test_local_development_server_is_allowed():
     manifest.update(webManifestUrl="http://127.0.0.1:3000/manifest.json", manifestUrl=url)
     for key in ("fullScopeUrl", "shortcuts", "shareTarget", "protocolHandlers", "fileHandlers"):
         del manifest[key]
-    validate_twa_manifest(manifest, [url, "http://127.0.0.1:3000/manifest.json"])
+    trusted = [url, "http://127.0.0.1:3000/manifest.json"]
+    for origin in ("http://10.0.2.2:3000", "http://127.0.0.1:3000", "https://cdn.example.net"):
+        validate_twa_manifest({**manifest, "iconUrl": f"{origin}/icon.png"}, trusted)
+    # Only the server the caller named, not another port or local name.
+    for origin in ("http://127.0.0.1:3001", "http://127.0.0.1", "http://localhost:3000"):
+        with pytest.raises(UnsafeManifestError, match="iconUrl"):
+            validate_twa_manifest({**manifest, "iconUrl": f"{origin}/icon.png"}, trusted)
 
 
 @pytest.mark.parametrize(
@@ -209,6 +268,41 @@ def test_local_development_server_is_allowed():
 def test_unsafe_manifest_url(url):
     with pytest.raises(UnsafeManifestError):
         validate_manifest_url(url)
+
+
+# -- Image.pwa_install and Image.to_cloud_init --------------------------------
+
+QUOTE_INJECTION = "https://x.example/m.json'; touch /tmp/pwn; '"
+
+
+def pwa_image(**layer) -> Image:
+    """An image whose layer skipped pwa_install(), as a deserialized one does."""
+    return Image.android()._add_layer({"type": "pwa_install", "manifest_url": URL, **layer})
+
+
+@pytest.mark.parametrize("url", [QUOTE_INJECTION, "https://x.example/$(id)", "http://example.com/"])
+@pytest.mark.parametrize("builder", ["pwa2apk", "bubblewrap"])
+def test_image_refuses_an_unsafe_manifest_url(url, builder):
+    with pytest.raises(UnsafeManifestError, match="manifest_url"):
+        Image.android().pwa_install(url, builder=builder)
+    with pytest.raises(UnsafeManifestError, match="manifest_url"):
+        pwa_image(manifest_url=url, builder=builder).to_cloud_init()
+
+
+def test_cloud_init_quotes_the_manifest_url():
+    url = "https://app.example.com/m.json?a=1&b=(2)"
+    script = Image.android().pwa_install(url).to_cloud_init()
+    line = next(line for line in script.splitlines() if line.startswith("node "))
+    assert shlex.split(line)[2] == url
+    assert shlex.quote(url) in line
+
+
+def test_cloud_init_refuses_bubblewrap():
+    image = Image.android().pwa_install(URL, builder="bubblewrap")
+    with pytest.raises(ValueError, match="AndroidEmulatorRuntime"):
+        image.to_cloud_init()
+    with pytest.raises(ValueError, match="cannot build a PWA"):
+        pwa_image(builder="other").to_cloud_init()
 
 
 def test_package_id():
@@ -239,7 +333,7 @@ class TwaManifest {
   }
   toJson() { return Object.assign({}, this); }
 }
-const fetchUtils = { fetch: async () => ({ text: async () => fs.readFileSync(process.env.WEB_MANIFEST, 'utf8') }) };
+const fetchUtils = { fetch: async (url) => ({ url: process.env.FINAL_URL || url, text: async () => fs.readFileSync(process.env.WEB_MANIFEST, 'utf8') }) };
 module.exports = { TwaManifest, fetchUtils };
 """
 
@@ -253,7 +347,9 @@ SITE = {
 }
 
 
-def run_bw_init(tmp_path: Path, site: dict, package="com.example.app"):
+def run_bw_init(
+    tmp_path: Path, site: dict, package="com.example.app", *, url=URL, key=(), final_url=""
+):
     core = tmp_path / "node_modules" / "@bubblewrap" / "core"
     core.mkdir(parents=True)
     (core / "index.js").write_text(FAKE_CORE)
@@ -263,9 +359,13 @@ def run_bw_init(tmp_path: Path, site: dict, package="com.example.app"):
         "PATH": "/usr/bin:/bin",
         "BUBBLEWRAP_NODE_MODULES": str(tmp_path / "node_modules"),
         "WEB_MANIFEST": str(web_manifest),
+        "FINAL_URL": final_url,
     }
     result = subprocess.run(
-        [NODE, str(BW_INIT), URL, str(tmp_path), package], capture_output=True, text=True, env=env
+        [NODE, str(BW_INIT), url, str(tmp_path), package, *key],
+        capture_output=True,
+        text=True,
+        env=env,
     )
     return result, tmp_path / "twa-manifest.json"
 
@@ -305,6 +405,46 @@ def test_bw_init_refuses_injection(tmp_path, change):
 def test_bw_init_refuses_a_bad_package_id(tmp_path):
     result, out = run_bw_init(tmp_path, SITE, package="com.x'+y+'")
     assert result.returncode == 1 and not out.exists()
+
+
+@needs_node
+def test_bw_init_writes_a_private_file_without_passwords(tmp_path):
+    out = tmp_path / "twa-manifest.json"
+    out.write_text("old")
+    out.chmod(0o644)
+    result, _ = run_bw_init(tmp_path, SITE, key=("/keys/k.jks", "release"))
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert json.loads(out.read_text())["signingKey"] == {"path": "/keys/k.jks", "alias": "release"}
+
+
+@needs_node
+@pytest.mark.parametrize("key", [("/k'+x+'", "android"), ("/k", "${x}"), ("/k", "a;id")])
+def test_bw_init_refuses_an_unsafe_signing_key(tmp_path, key):
+    result, out = run_bw_init(tmp_path, SITE, key=key)
+    assert result.returncode == 1 and "signingKey" in result.stderr
+    assert not out.exists()
+
+
+@needs_node
+@pytest.mark.parametrize(
+    ("url", "final_url", "ok"),
+    [
+        (URL, "https://www.example.com/manifest.json", True),
+        (URL, "http://app.example.com/manifest.json", False),
+        (URL, "http://127.0.0.1/manifest.json", False),
+        (URL, "https://localhost/manifest.json", False),
+        (URL, "https://192.168.1.1/manifest.json", False),
+        ("http://10.0.2.2:3000/m.json", "http://127.0.0.1:3000/other.json", True),
+        ("http://10.0.2.2:3000/m.json", "http://127.0.0.1:9000/m.json", False),
+    ],
+)
+def test_bw_init_checks_where_the_manifest_came_from(tmp_path, url, final_url, ok):
+    result, out = run_bw_init(tmp_path, SITE, url=url, final_url=final_url)
+    assert (result.returncode == 0) is ok, result.stderr
+    assert out.exists() is ok
+    if not ok:
+        assert "manifest_url redirect" in result.stderr
 
 
 # -- _build_pwa_apk ----------------------------------------------------------
@@ -363,6 +503,23 @@ async def test_build_rechecks_the_manifest_before_bubblewrap(build):
     with pytest.raises(UnsafeManifestError, match="startUrl"):
         await android.AndroidEmulatorRuntime._build_pwa_apk(URL, "com.example.app")
     assert not [c for c in commands if c[0].endswith("bubblewrap")]
+
+
+async def test_build_passes_the_password_by_environment_only(build):
+    _, commands = build
+    await android.AndroidEmulatorRuntime._build_pwa_apk(
+        URL, "com.example.app", keystore_password="s3cret"
+    )
+    assert "s3cret" not in next(c for c in commands if str(BW_INIT) in c)
+
+
+async def test_build_refuses_an_unsafe_key_alias(build):
+    _, commands = build
+    with pytest.raises(UnsafeManifestError, match="signingKey.alias"):
+        await android.AndroidEmulatorRuntime._build_pwa_apk(
+            URL, "com.example.app", keystore_alias="a;id"
+        )
+    assert not [c for c in commands if "-genkeypair" in c or c[0].endswith("bubblewrap")]
 
 
 @pytest.mark.parametrize(

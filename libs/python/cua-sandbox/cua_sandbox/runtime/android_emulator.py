@@ -21,8 +21,10 @@ import shutil
 import socket
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from cua_sandbox._emulator_discovery import EmulatorEndpoint, find_endpoint
 from cua_sandbox._paths import cua_home
@@ -31,6 +33,7 @@ from cua_sandbox.runtime._twa_manifest import (
     BUBBLEWRAP_VERSION,
     validate_manifest_url,
     validate_package_id,
+    validate_signing_key,
     validate_twa_manifest,
 )
 from cua_sandbox.runtime.base import Runtime, RuntimeInfo
@@ -42,6 +45,9 @@ logger = logging.getLogger(__name__)
 _SDK_ROOT = cua_home() / "android-sdk"
 _AVD_HOME = cua_home() / "android-avd"
 _CMDLINE_TOOLS_VERSION = "11076708"  # Latest as of 2024
+
+#: Seconds an APK download may stall before it fails.
+_APK_DOWNLOAD_TIMEOUT = 60
 
 
 def _java_env() -> dict:
@@ -117,7 +123,6 @@ def _ensure_sdk() -> Path:
         else:
             raise RuntimeError(f"Android SDK auto-install not supported on {system}.")
 
-        import urllib.request
         import zipfile
 
         zip_path = sdk / "cmdline-tools.zip"
@@ -232,14 +237,20 @@ def _port_open(host: str, port: int) -> bool:
 
 
 def _reachable_from_network(port: int) -> bool:
-    """Whether ``port`` answers on this machine's outward-facing address."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("192.0.2.1", 9))  # picks the route's address, sends nothing
-            address = s.getsockname()[0]
-    except OSError:
-        return False
-    return not address.startswith("127.") and _port_open(address, port)
+    """Whether ``port`` answers on an outward-facing IPv4 or IPv6 address."""
+    for family, remote in (
+        (socket.AF_INET, "192.0.2.1"),
+        (socket.AF_INET6, "2001:db8::1"),
+    ):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect((remote, 9))  # picks the route's address, sends nothing
+                address = s.getsockname()[0]
+        except OSError:
+            continue  # no route for this address family
+        if address != "::1" and not address.startswith("127.") and _port_open(address, port):
+            return True
+    return False
 
 
 def _avd_on_console(adb: str, console_port: int) -> Optional[str]:
@@ -306,8 +317,6 @@ def _bubblewrap_bin(npm: str, env: dict) -> Path:
 
 def _check_apk_url(url: str) -> None:
     """Require https. http is for a loopback server, and only when opted in."""
-    from urllib.parse import urlsplit
-
     parts = urlsplit(url)
     if parts.scheme.lower() == "https":
         return
@@ -321,6 +330,17 @@ def _check_apk_url(url: str) -> None:
         f"Refusing to download an APK over an insecure connection: {url}. Use https:// "
         "(for a server on this machine, set CUA_ALLOW_LOCALHOST_HTTP_APK=1)."
     )
+
+
+class _SecureRedirects(urllib.request.HTTPRedirectHandler):
+    """Checks every redirect target, and never leaves https once on it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_apk_url(newurl)
+        # The localhost opt-in is for URLs the caller chose, not for a remote server.
+        if req.type == "https" and urlsplit(newurl).scheme.lower() != "https":
+            raise ValueError(f"Refusing an insecure redirect from {req.full_url} to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class AndroidEmulatorRuntime(Runtime):
@@ -786,34 +806,36 @@ class AndroidEmulatorRuntime(Runtime):
                 raise RuntimeError(f"Keystore not found: {keystore}")
         else:
             keystore = cache_dir / "android.keystore"
-            if not keystore.exists():
-                logger.info("Generating signing keystore …")
-                subprocess.run(
-                    [
-                        keytool,
-                        "-genkeypair",
-                        "-v",
-                        "-keystore",
-                        str(keystore),
-                        "-alias",
-                        keystore_alias,
-                        "-keyalg",
-                        "RSA",
-                        "-keysize",
-                        "2048",
-                        "-validity",
-                        "10000",
-                        "-storepass",
-                        keystore_password,
-                        "-keypass",
-                        keystore_password,
-                        "-dname",
-                        "CN=CUA PWA, OU=Dev, O=CUA, L=SF, S=CA, C=US",
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=30,
-                )
+        # Bubblewrap hands both to a shell. Forward slashes also work on Windows.
+        validate_signing_key({"path": keystore.as_posix(), "alias": keystore_alias})
+        if not keystore_path and not keystore.exists():
+            logger.info("Generating signing keystore ...")
+            subprocess.run(
+                [
+                    keytool,
+                    "-genkeypair",
+                    "-v",
+                    "-keystore",
+                    str(keystore),
+                    "-alias",
+                    keystore_alias,
+                    "-keyalg",
+                    "RSA",
+                    "-keysize",
+                    "2048",
+                    "-validity",
+                    "10000",
+                    "-storepass",
+                    keystore_password,
+                    "-keypass",
+                    keystore_password,
+                    "-dname",
+                    "CN=CUA PWA, OU=Dev, O=CUA, L=SF, S=CA, C=US",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
 
         # ── 5. Extract SHA-256 fingerprint from the keystore ─────────────────
         fp_result = subprocess.run(
@@ -857,9 +879,8 @@ class AndroidEmulatorRuntime(Runtime):
                 manifest_url,
                 str(cache_dir),
                 package_name,
-                str(keystore),
+                keystore.as_posix(),
                 keystore_alias,
-                keystore_password,
             ],
             capture_output=True,
             text=True,
@@ -929,14 +950,8 @@ class AndroidEmulatorRuntime(Runtime):
         import hashlib
         import re
         import tempfile
-        import urllib.request
 
         _check_apk_url(apk_path)
-
-        class _SecureRedirects(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                _check_apk_url(newurl)
-                return super().redirect_request(req, fp, code, msg, headers, newurl)
 
         cache = cua_home() / "cua-sandbox" / "apk-cache"
         cache.mkdir(parents=True, exist_ok=True)
@@ -948,7 +963,10 @@ class AndroidEmulatorRuntime(Runtime):
             opener = urllib.request.build_opener(_SecureRedirects)
             with tempfile.TemporaryDirectory(dir=cache) as tmp:
                 partial = Path(tmp) / "download"
-                with opener.open(apk_path) as response, partial.open("wb") as out:
+                with (
+                    opener.open(apk_path, timeout=_APK_DOWNLOAD_TIMEOUT) as response,
+                    partial.open("wb") as out,
+                ):
                     shutil.copyfileobj(response, out)
                 partial.replace(local)
         return local

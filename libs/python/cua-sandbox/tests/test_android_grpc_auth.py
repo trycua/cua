@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import email
+import io
 import os
+import socket
 import subprocess
+import urllib.request
+import urllib.response
 from concurrent import futures
 from pathlib import Path
 
@@ -93,6 +98,60 @@ def test_ignores_stale_and_dead_entries(running_dir):
     assert discovery.find_endpoint(5554) is None
 
 
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file semantics")
+
+
+@posix_only
+def test_ignores_a_symlinked_entry(running_dir, tmp_path):
+    path = advertise(running_dir)
+    target = path.rename(tmp_path / "elsewhere.ini")
+    path.symlink_to(target)
+    assert discovery.find_endpoint(5554) is None
+
+
+@posix_only
+@pytest.mark.timeout(10)
+def test_ignores_a_fifo_without_blocking(running_dir):
+    os.mkfifo(running_dir / f"pid_{os.getpid()}.ini")
+    assert discovery.find_endpoint(5554) is None
+
+
+@posix_only
+def test_ignores_a_file_of_another_user(running_dir, monkeypatch):
+    advertise(running_dir)
+    uid = os.getuid()
+    monkeypatch.setattr(discovery.os, "getuid", lambda: uid + 1)
+    assert discovery.find_endpoint(5554) is None
+
+
+@posix_only
+def test_reads_the_file_it_checked(running_dir, monkeypatch):
+    """A file swapped in after the check is not the one that is read."""
+    path = advertise(running_dir)
+    real_fstat = os.fstat
+
+    def swap(fd):
+        info = real_fstat(fd)
+        path.unlink(missing_ok=True)
+        advertise(running_dir, token="swapped")
+        return info
+
+    monkeypatch.setattr(discovery.os, "fstat", swap)
+    assert discovery.find_endpoint(5554).token == TOKEN
+
+
+@posix_only
+def test_a_process_of_another_user_is_not_our_emulator(running_dir, monkeypatch):
+    advertise(running_dir)
+
+    def kill(pid, signal):
+        raise PermissionError
+
+    monkeypatch.setattr(discovery.os, "kill", kill)
+    assert discovery._pid_alive(os.getpid()) is False
+    assert discovery.find_endpoint(5554) is None
+
+
 # -- transport ---------------------------------------------------------------
 
 
@@ -153,6 +212,26 @@ async def test_refuses_to_send_the_token_elsewhere(running_dir, emulator):
         await grpc_emulator.GRPCEmulatorTransport(host="127.0.0.1", grpc_port=port).connect()
     with pytest.raises(ValueError, match="loopback"):
         await grpc_emulator.GRPCEmulatorTransport(host="192.0.2.5", token=TOKEN).connect()
+
+
+@pytest.mark.parametrize(
+    ("host", "target"),
+    [("::1", "[::1]:8554"), ("[::1]", "[::1]:8554"), ("127.0.0.1", "127.0.0.1:8554")],
+)
+async def test_ipv6_target_is_bracketed(monkeypatch, host, target):
+    targets = []
+    real_channel = grpc.insecure_channel
+
+    def channel(target, **kwargs):
+        targets.append(target)
+        return real_channel(target, **kwargs)
+
+    monkeypatch.setattr(grpc_emulator, "_find_adb", lambda sdk_root=None: "adb")
+    monkeypatch.setattr(grpc_emulator.grpc, "insecure_channel", channel)
+    transport = grpc_emulator.GRPCEmulatorTransport(host=host, token=TOKEN)
+    await transport.connect()
+    await transport.disconnect()
+    assert targets == [target]
 
 
 # -- runtime start -----------------------------------------------------------
@@ -227,6 +306,40 @@ async def test_start_fails_and_stops_when_the_port_is_exposed(host, monkeypatch)
     with pytest.raises(RuntimeError, match="reachable from the network"):
         await android.AndroidEmulatorRuntime(adb_port=5555).start(Image.android(), "box")
     assert host["proc"].terminated
+
+
+@pytest.mark.parametrize(
+    ("routes", "listening", "exposed"),
+    [
+        ({socket.AF_INET6: "2001:db8::5"}, {"2001:db8::5"}, True),
+        ({socket.AF_INET: "192.0.2.5", socket.AF_INET6: "2001:db8::5"}, {"2001:db8::5"}, True),
+        ({socket.AF_INET: "192.0.2.5"}, {"192.0.2.5"}, True),
+        ({socket.AF_INET: "192.0.2.5", socket.AF_INET6: "2001:db8::5"}, set(), False),
+        ({socket.AF_INET: "127.0.0.1", socket.AF_INET6: "::1"}, {"127.0.0.1", "::1"}, False),
+        ({}, set(), False),
+    ],
+)
+def test_network_probe_covers_both_address_families(monkeypatch, routes, listening, exposed):
+    class Probe:
+        def __init__(self, family, kind):
+            self.family = family
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def connect(self, address):
+            if self.family not in routes:
+                raise OSError("no route")
+
+        def getsockname(self):
+            return (routes[self.family], 9)
+
+    monkeypatch.setattr(android.socket, "socket", Probe)
+    monkeypatch.setattr(android, "_port_open", lambda host, port: host in listening)
+    assert android._reachable_from_network(8554) is exposed
 
 
 async def test_start_fails_without_a_token(host, running_dir):
@@ -345,3 +458,33 @@ async def test_apk_redirect_cannot_leave_https(monkeypatch, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    "target", ["http://127.0.0.1/evil.apk", "HTTP://localhost:8000/evil.apk", "http://[::1]/e.apk"]
+)
+async def test_https_apk_never_redirects_to_localhost_http(monkeypatch, tmp_path, target):
+    opened = []
+
+    class Server(urllib.request.HTTPSHandler, urllib.request.HTTPHandler):
+        def https_open(self, req):
+            opened.append((req.full_url, req.timeout))
+            headers = email.message_from_string(f"Location: {target}\n\n")
+            response = urllib.response.addinfourl(io.BytesIO(), headers, req.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        def http_open(self, req):
+            raise AssertionError(f"followed the redirect to {req.full_url}")
+
+    real_build_opener = urllib.request.build_opener
+    monkeypatch.setattr(
+        android.urllib.request, "build_opener", lambda *h: real_build_opener(Server, *h)
+    )
+    monkeypatch.setenv("CUA_ALLOW_LOCALHOST_HTTP_APK", "1")
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path)
+    url = "https://example.com/a.apk"
+    with pytest.raises(ValueError, match="insecure redirect"):
+        await android.AndroidEmulatorRuntime._resolve_apk(url)
+    assert opened == [(url, android._APK_DOWNLOAD_TIMEOUT)]
+    assert not list((tmp_path / "cua-sandbox" / "apk-cache").iterdir())

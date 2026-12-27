@@ -119,10 +119,15 @@ impl ImportProvider for FirefoxImporter {
         // session only in `sessionstore-backups/recovery.jsonlz4`, so seed the
         // top-level `sessionstore.jsonlz4` from it when it wasn't captured.
         let top_ss = profile_dir.join("sessionstore.jsonlz4");
-        if !top_ss.is_file() {
+        if record.guard(&top_ss)?.is_none_or(|meta| !meta.is_file()) {
             let recovery = profile_dir.join("sessionstore-backups/recovery.jsonlz4");
-            if recovery.is_file() {
-                record.write_file(&top_ss, 0o600, &std::fs::read(&recovery)?)?;
+            if let Some(parent) = recovery.parent() {
+                record.guard(parent)?;
+            }
+            if record.guard(&recovery)?.is_some_and(|meta| meta.is_file()) {
+                let mut bytes = Vec::new();
+                crate::backups::open_regular(&recovery)?.read_to_end(&mut bytes)?;
+                record.write_file(&top_ss, 0o600, &bytes)?;
             }
         }
 
@@ -251,5 +256,59 @@ mod tests {
             .join("cookies.sqlite")
             .is_file());
         assert_eq!(spec.program, "firefox");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_refuses_symlinked_recovery_session_store() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        let plain = bundle("firefox", &[("firefox/prefs.js", 0o600, b"prefs")]);
+
+        // Case 1: recovery.jsonlz4 itself is a symlink.
+        let dest = tempfile::tempdir().unwrap();
+        let prof = dest
+            .path()
+            .join(root_for(Platform::Linux))
+            .join("Profiles")
+            .join(DEST_PROFILE);
+        let backups = prof.join("sessionstore-backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let recovery = backups.join("recovery.jsonlz4");
+        symlink(&secret, &recovery).unwrap();
+
+        let err = FirefoxImporter::new()
+            .import_to(
+                &mut Cursor::new(plain.clone()),
+                dest.path(),
+                Platform::Linux,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!prof.join("sessionstore.jsonlz4").exists());
+        assert_eq!(std::fs::read_link(&recovery).unwrap(), secret);
+        assert_eq!(std::fs::read(&secret).unwrap(), b"top-secret");
+
+        // Case 2: sessionstore-backups directory is a symlink.
+        let dest = tempfile::tempdir().unwrap();
+        let prof = dest
+            .path()
+            .join(root_for(Platform::Linux))
+            .join("Profiles")
+            .join(DEST_PROFILE);
+        std::fs::create_dir_all(&prof).unwrap();
+        let linked_dir = outside.path().join("linked-backups");
+        std::fs::create_dir_all(&linked_dir).unwrap();
+        std::fs::write(linked_dir.join("recovery.jsonlz4"), b"top-secret").unwrap();
+        symlink(&linked_dir, prof.join("sessionstore-backups")).unwrap();
+
+        let err = FirefoxImporter::new()
+            .import_to(&mut Cursor::new(plain), dest.path(), Platform::Linux)
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!prof.join("sessionstore.jsonlz4").exists());
     }
 }

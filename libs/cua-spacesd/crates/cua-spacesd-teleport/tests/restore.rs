@@ -624,6 +624,15 @@ fn a_wiped_session_does_not_return_with_the_store_it_was_in() {
     assert_eq!(cookie_hosts(&db), ["mine.example"]);
 }
 
+fn legacy_v1_json(import_id: &str, file: &Path) -> String {
+    serde_json::json!({
+        "version": 1, "import_id": import_id, "provider": "claude-code",
+        "files": [file], "directories": [], "keychain_items": [],
+        "expires_at_ms": 0, "imported_at_ms": 1,
+    })
+    .to_string()
+}
+
 /// Ledgers written before files had an origin still wipe, and a new delivery
 /// on top of them stacks.
 #[test]
@@ -632,12 +641,7 @@ fn ledgers_from_an_older_version_are_adopted() {
     let old = LedgerStore::new(s.state.path().join("old"));
     s.put(CONFIG, "old session");
     std::fs::create_dir(old.root()).unwrap();
-    let json = serde_json::json!({
-        "version": 1, "import_id": "old", "provider": "claude-code",
-        "files": [s.path(CONFIG)], "directories": [], "keychain_items": [],
-        "expires_at_ms": 0, "imported_at_ms": 1,
-    });
-    std::fs::write(old.path_for("old"), json.to_string()).unwrap();
+    std::fs::write(old.path_for("old"), legacy_v1_json("old", &s.path(CONFIG))).unwrap();
     s.ledgers.adopt(old.root()).unwrap();
     assert!(old.list().0.is_empty());
     let ledger = s.ledgers.read("old").unwrap().unwrap();
@@ -646,6 +650,133 @@ fn ledgers_from_an_older_version_are_adopted() {
     s.wipe("old");
     assert_eq!(s.text(CONFIG).unwrap(), "new session");
     s.wipe("new");
+    assert!(s.text(CONFIG).is_none());
+    s.assert_settled();
+}
+
+/// Adopting ignores a missing legacy directory and refuses non-directories,
+/// self-aliases, symlinks to the active store, and foreign-owned roots without
+/// deleting active ledgers.
+#[test]
+fn adopt_rejects_non_dir_self_and_symlinked_root() {
+    let s = Space::new();
+    // Missing legacy root is a no-op.
+    s.ledgers.adopt(&s.state.path().join("missing")).unwrap();
+
+    // Non-directory legacy root is rejected and untouched.
+    let not_dir = s.state.path().join("not-a-dir");
+    std::fs::write(&not_dir, b"keep").unwrap();
+    assert!(s.ledgers.adopt(&not_dir).is_err());
+    assert_eq!(std::fs::read(&not_dir).unwrap(), b"keep");
+
+    // Seed an active ledger and verify self-adoption cannot delete it.
+    s.put(CONFIG, "mine");
+    s.deliver("active", &claude("theirs"));
+    assert!(s.ledgers.adopt(s.ledgers.root()).is_err());
+    assert!(s.ledgers.read("active").unwrap().is_some());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        // Direct symlink old -> self.root must be rejected and preserve active.
+        let link = s.state.path().join("old-link");
+        symlink(s.ledgers.root(), &link).unwrap();
+        assert!(s.ledgers.adopt(&link).is_err());
+        assert!(s.ledgers.read("active").unwrap().is_some());
+        assert_eq!(std::fs::read_link(&link).unwrap(), s.ledgers.root());
+
+        // Symlinked parent reaching self.root must be caught by (dev, ino).
+        let parent_link = s.state.path().join("state-alias");
+        symlink(s.state.path(), &parent_link).unwrap();
+        let aliased_self = parent_link.join("ledger");
+        assert!(s.ledgers.adopt(&aliased_self).is_err());
+        assert!(s.ledgers.read("active").unwrap().is_some());
+
+        // A store whose own root is a symlink to old must also be refused.
+        let real_old = LedgerStore::new(s.state.path().join("real-old"));
+        std::fs::create_dir(real_old.root()).unwrap();
+        std::fs::write(
+            real_old.path_for("v1"),
+            legacy_v1_json("v1", &s.path(CONFIG)),
+        )
+        .unwrap();
+        let linked_root = s.state.path().join("root-link");
+        symlink(real_old.root(), &linked_root).unwrap();
+        let linked_store = LedgerStore::new(&linked_root);
+        assert!(linked_store.adopt(real_old.root()).is_err());
+        assert!(real_old.read("v1").unwrap().is_some());
+
+        // Directory owned by another uid is rejected when running unprivileged.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let foreign = Path::new("/var/empty");
+        if euid != 0
+            && std::fs::symlink_metadata(foreign)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() != euid)
+        {
+            let err = s.ledgers.adopt(foreign).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        }
+    }
+
+    s.wipe("active");
+    assert_eq!(s.text(CONFIG).unwrap(), "mine");
+    s.assert_settled();
+}
+
+/// Adopting refuses symlinked `.json` entries and FIFOs without reading or
+/// removing them, while still leaving legitimate targets intact.
+#[cfg(unix)]
+#[test]
+fn adopt_rejects_symlinked_and_fifo_entries() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let s = Space::new();
+    let old = LedgerStore::new(s.state.path().join("old"));
+    std::fs::create_dir(old.root()).unwrap();
+
+    // Symlinked .json pointing at a valid legacy ledger outside old.
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.json");
+    let victim_json = legacy_v1_json("forged", &s.path(CONFIG));
+    std::fs::write(&victim, &victim_json).unwrap();
+    let link_entry = old.path_for("forged");
+    symlink(&victim, &link_entry).unwrap();
+
+    assert!(s.ledgers.adopt(old.root()).is_err());
+    assert!(s.ledgers.read("forged").unwrap().is_none());
+    assert_eq!(std::fs::read_link(&link_entry).unwrap(), victim);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), victim_json);
+
+    // Direct remove also refuses a symlinked ledger entry.
+    assert!(old.remove("forged").is_err());
+    assert_eq!(std::fs::read_link(&link_entry).unwrap(), victim);
+    std::fs::remove_file(&link_entry).unwrap();
+
+    // A FIFO named like a ledger must be rejected immediately without blocking.
+    let fifo = old.path_for("pipe");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_fifo is a valid NUL-terminated path for mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert!(s.ledgers.adopt(old.root()).is_err());
+    assert!(s.ledgers.read("pipe").unwrap().is_none());
+    assert!(std::fs::symlink_metadata(&fifo).is_ok());
+    std::fs::remove_file(&fifo).unwrap();
+
+    // A legitimate v1 ledger still adopts cleanly once bad entries are gone.
+    s.put(CONFIG, "legacy");
+    std::fs::write(
+        old.path_for("legit"),
+        legacy_v1_json("legit", &s.path(CONFIG)),
+    )
+    .unwrap();
+    s.ledgers.adopt(old.root()).unwrap();
+    assert!(s.ledgers.read("legit").unwrap().is_some());
+    assert!(old.list().0.is_empty());
+    s.wipe("legit");
     assert!(s.text(CONFIG).is_none());
     s.assert_settled();
 }

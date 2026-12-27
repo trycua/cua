@@ -57,7 +57,7 @@ fn invalid(why: String) -> io::Error {
 
 /// Opens a regular file for reading, never through a symlink and never
 /// blocking on a FIFO.
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -134,7 +134,16 @@ impl Backup {
         if let Some((uid, gid)) = self.owner {
             let now = to.metadata()?;
             if (now.uid(), now.gid()) != (uid, gid) {
-                std::os::unix::fs::fchown(to, Some(uid), Some(gid))?;
+                if let Err(err) = std::os::unix::fs::fchown(to, Some(uid), Some(gid)) {
+                    // SAFETY: geteuid has no preconditions and cannot fail.
+                    let unprivileged = unsafe { libc::geteuid() } != 0;
+                    if !(unprivileged
+                        && uid == now.uid()
+                        && err.raw_os_error() == Some(libc::EPERM))
+                    {
+                        return Err(err);
+                    }
+                }
             }
         }
         for (name, value) in &self.xattrs {
@@ -455,4 +464,72 @@ pub(crate) fn anchor(path: &Path) -> Option<PathBuf> {
         return Some(path.with_file_name("CURRENT"));
     }
     sqlite_main(path)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn foreign_gid() -> Option<u32> {
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let egid = unsafe { libc::getegid() };
+        // SAFETY: passing 0 queries the supplementary group count without writing.
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if count < 0 {
+            return None;
+        }
+        let mut groups = vec![0 as libc::gid_t; count as usize];
+        // SAFETY: groups has space for `count` gid_t elements.
+        let read = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        if read < 0 {
+            return None;
+        }
+        groups.truncate(read as usize);
+        [0, 1, 2, 65_534, 999_999]
+            .into_iter()
+            .find(|&gid| gid != egid && !groups.contains(&gid))
+    }
+
+    #[test]
+    fn restore_tolerates_eperm_on_unprivileged_gid_mismatch_only() {
+        // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if euid == 0 {
+            return;
+        }
+        let Some(other_gid) = foreign_gid() else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let backups = root.path().join("backups");
+        let dir = backups.join("1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0"), b"original").unwrap();
+        let sha256 = hex::encode(Sha256::digest(b"original"));
+        let dest = root.path().join("dest");
+
+        let gid_only = Backup {
+            file: PathBuf::from("1/0"),
+            sha256: sha256.clone(),
+            mode: Some(0o600),
+            owner: Some((euid, other_gid)),
+            modified: None,
+            xattrs: Vec::new(),
+        };
+        gid_only.restore(&backups, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        assert_eq!(std::fs::metadata(&dest).unwrap().uid(), euid);
+
+        let uid_mismatch = Backup {
+            file: PathBuf::from("1/0"),
+            sha256,
+            mode: Some(0o600),
+            owner: Some((0, egid)),
+            modified: None,
+            xattrs: Vec::new(),
+        };
+        let err = uid_mismatch.restore(&backups, &dest).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM), "{err}");
+    }
 }

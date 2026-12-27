@@ -28,7 +28,7 @@
 //! what it had replaced to the delivery above it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -657,6 +657,13 @@ pub struct LedgerStore {
 /// Where ledgers were kept before version 2 when `/run/cua` was writable.
 pub const LEGACY_ROOT: &str = "/run/cua/teleport-ledger";
 
+/// Reads a regular file without following symlinks or blocking on a FIFO.
+fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    backups::open_regular(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl LedgerStore {
     /// A store rooted at `root` (created 0700 on first write).
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -674,12 +681,97 @@ impl LedgerStore {
     /// Moves the ledgers an older version kept in `old` here.
     pub fn adopt(&self, old: &Path) -> io::Result<()> {
         let _changes = self.lock();
+        let meta = match std::fs::symlink_metadata(old) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("legacy ledger root {} is not a directory", old.display()),
+            ));
+        }
+        #[cfg(unix)]
+        let euid = {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::symlink_metadata(&self.root) {
+                Ok(root_meta) if root_meta.file_type().is_symlink() || !root_meta.is_dir() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("ledger root {} is not a directory", self.root.display()),
+                    ));
+                }
+                Ok(root_meta) if (meta.dev(), meta.ino()) == (root_meta.dev(), root_meta.ino()) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("legacy ledger root {} is the active store", old.display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "legacy ledger root {} is owned by uid {}, expected {euid}",
+                        old.display(),
+                        meta.uid()
+                    ),
+                ));
+            }
+            euid
+        };
+        #[cfg(not(unix))]
+        if old == self.root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("legacy ledger root {} is the active store", old.display()),
+            ));
+        }
         let old = Self::new(old);
-        for ledger in old.list().0 {
+        let (ledgers, unreadable) = old.list();
+        for ledger in ledgers {
+            let src = old.path_for(&ledger.import_id);
+            let entry_meta = match std::fs::symlink_metadata(&src) {
+                Ok(entry_meta) => entry_meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("legacy ledger {} is not a regular file", src.display()),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if entry_meta.uid() != euid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "legacy ledger {} is owned by uid {}, expected {euid}",
+                            src.display(),
+                            entry_meta.uid()
+                        ),
+                    ));
+                }
+            }
             if self.read(&ledger.import_id)?.is_none() {
                 self.write(&ledger)?;
             }
             old.remove(&ledger.import_id)?;
+        }
+        if let Some(first) = unreadable.first() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {}", first.path.display(), first.error),
+            ));
         }
         Ok(())
     }
@@ -730,7 +822,7 @@ impl LedgerStore {
     /// it exists but cannot be read.
     pub fn read(&self, import_id: &str) -> io::Result<Option<Ledger>> {
         let path = self.path_for(import_id);
-        match std::fs::read(&path) {
+        match read_regular(&path) {
             Ok(bytes) => {
                 let ledger: Ledger = serde_json::from_slice(&bytes).map_err(|e| {
                     io::Error::new(
@@ -781,7 +873,7 @@ impl LedgerStore {
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
-            let parsed = std::fs::read(&path)
+            let parsed = read_regular(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|bytes| {
                     serde_json::from_slice::<Ledger>(&bytes).map_err(|e| e.to_string())
@@ -804,7 +896,19 @@ impl LedgerStore {
 
     /// Removes the ledger for `import_id` (missing is fine).
     pub fn remove(&self, import_id: &str) -> io::Result<()> {
-        match std::fs::remove_file(self.path_for(import_id)) {
+        let path = self.path_for(import_id);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refused: {} is a symlink", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        match std::fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
@@ -1638,6 +1742,14 @@ impl LedgerStore {
         host: &dyn HostEffects,
     ) -> io::Result<Option<WipeReport>> {
         let _changes = self.lock();
+        let (_, unreadable) = self.recover(dest_home, host);
+        if let Some(first) = unreadable.first() {
+            return Err(io::Error::other(format!(
+                "unfinished import {}: {}",
+                first.path.display(),
+                first.error
+            )));
+        }
         let Some(ledger) = self.read(import_id)? else {
             return Ok(None);
         };
@@ -2269,6 +2381,100 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
         store.wipe_and_forget("i", h, &FakeHost::new()).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    }
+
+    /// A crashed delivery over an active one must be recovered before wiping
+    /// the active delivery so a later sweep cannot resurrect it over the user.
+    #[test]
+    fn wipe_recovers_crashed_delivery_before_wiping_earlier_one() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let host = FakeHost::new();
+        let file = h.join("config");
+        std::fs::write(&file, b"mine").unwrap();
+        let store = LedgerStore::new(state.path().join("ledger"));
+
+        let mut b = store.begin(h, "b", "chrome").unwrap();
+        b.write_file(&file, 0o600, b"b").unwrap();
+        store.commit(&b, "b", "chrome", 0).unwrap();
+
+        // Delivery "a" overwrites "b" and crashes before committing its ledger.
+        let mut a = store.begin(h, "a", "chrome").unwrap();
+        a.write_file(&file, 0o600, b"a").unwrap();
+        assert!(backups::journal_path(&store.backups(), a.seq).exists());
+        drop(a);
+
+        let store = LedgerStore::new(store.root());
+        let report = store.wipe_and_forget("b", h, &host).unwrap().unwrap();
+        assert!(report.complete(), "{report:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+
+        let (wiped, unreadable) = store.sweep_expired(0, h, &host);
+        assert!(wiped.is_empty(), "{wiped:?}");
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert!(store.list().0.is_empty());
+        assert_eq!(std::fs::read_dir(store.backups()).unwrap().count(), 0);
+    }
+
+    /// A committed delivery whose journal was left behind must have that
+    /// journal retired before wiping, so a later sweep cannot overwrite later
+    /// edits made by the user.
+    #[test]
+    fn wipe_recovers_leftover_journal_of_committed_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let host = FakeHost::new();
+        let file = h.join("config");
+        std::fs::write(&file, b"mine").unwrap();
+        let store = LedgerStore::new(state.path().join("ledger"));
+
+        let mut a = store.begin(h, "a", "chrome").unwrap();
+        a.write_file(&file, 0o600, b"a").unwrap();
+        // Write the ledger without removing the journal (crash post-commit).
+        store.write(&Ledger::new("a", "chrome", &a, 0, 1)).unwrap();
+        assert!(backups::journal_path(&store.backups(), a.seq).exists());
+
+        let store = LedgerStore::new(store.root());
+        let report = store.wipe_and_forget("a", h, &host).unwrap().unwrap();
+        assert!(report.complete(), "{report:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+
+        std::fs::write(&file, b"edited").unwrap();
+        let (wiped, unreadable) = store.sweep_expired(0, h, &host);
+        assert!(wiped.is_empty(), "{wiped:?}");
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"edited");
+        assert!(store.list().0.is_empty());
+        assert_eq!(std::fs::read_dir(store.backups()).unwrap().count(), 0);
+    }
+
+    /// If an unfinished journal cannot be recovered, wiping fails closed
+    /// instead of removing an earlier ledger out from under it.
+    #[test]
+    fn wipe_refuses_to_proceed_when_recovery_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let host = FakeHost::new();
+        let file = h.join("config");
+        std::fs::write(&file, b"mine").unwrap();
+        let store = LedgerStore::new(state.path().join("ledger"));
+
+        let mut b = store.begin(h, "b", "chrome").unwrap();
+        b.write_file(&file, 0o600, b"b").unwrap();
+        store.commit(&b, "b", "chrome", 0).unwrap();
+
+        let corrupt_seq = b.seq + 1;
+        let journal = backups::journal_path(&store.backups(), corrupt_seq);
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(&journal, b"{not json\n").unwrap();
+
+        store.wipe_and_forget("b", h, &host).unwrap_err();
+        assert!(store.read("b").unwrap().is_some());
+        assert_eq!(std::fs::read(&file).unwrap(), b"b");
     }
 
     /// An import that cannot be ledgered is undone, and a wipe that is cut off

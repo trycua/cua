@@ -27,6 +27,14 @@ pub fn temp_home() -> &'static std::path::Path {
     .path()
 }
 
+/// Records `name` as a VM this (temp) cua home created, as a start does: Cua
+/// touches no other VM in Lume.
+#[allow(dead_code)]
+pub fn own(name: &str) {
+    temp_home();
+    cua_vmm::lume::OwnedVms::default().mark(name, cua_vmm::lume::OwnedKind::Instance, None);
+}
+
 /// Custom handler for `POST /lume/vms` in [`FakeLume`].
 pub type CreateHandler = fn(&mut FakeLume, &str) -> (u16, Value);
 

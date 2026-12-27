@@ -38,6 +38,7 @@ async fn fake_with(name: &str, status: &str) -> (LumeRuntime, Arc<Mutex<FakeLume
 /// with the env token, and the published ports.
 fn earlier_start(name: &str) -> std::path::PathBuf {
     let dir = temp_home().join("lume-root").join(name);
+    fake_lume::own(name);
     let setup = dir.join("setup");
     std::fs::create_dir_all(&setup).unwrap();
     std::fs::write(setup.join(MACOS_SETUP_TOKEN_FILE), "tok-1").unwrap();
@@ -115,6 +116,88 @@ async fn stop_then_resume_restarts_the_vm() {
             format!("POST /lume/vms/{name}/run"),
         ]
     );
+}
+
+/// A VM the user made with `lume` is no Space: nothing boots, stops, copies,
+/// claims or deletes it, whatever its state, and no state is made for it.
+#[tokio::test]
+async fn a_vm_cua_did_not_create_is_never_touched() {
+    use cua_vmm::{ClaimIdentity, DeleteOwned, ImageSource, StartSpec};
+    for status in ["running", "stopped"] {
+        let name = format!("cua-e2e-foreign-{status}");
+        let n = name.as_str();
+        let (rt, state) = fake_with(n, status).await;
+        let not_found = |what: &str, r: Result<(), VmmError>| {
+            assert!(
+                matches!(&r, Err(VmmError::NotFound(m)) if m == n),
+                "{what} {status}: {r:?}"
+            );
+        };
+        not_found("delete", rt.delete(n).await);
+        not_found("stop", rt.stop(n).await);
+        not_found("suspend", rt.suspend(n).await);
+        not_found("resume", rt.resume(n).await.map(drop));
+        not_found("status", rt.status(n).await.map(drop));
+        not_found("checkpoint", rt.checkpoint(n, "cua-e2e-ck").await.map(drop));
+        let id = ClaimIdentity::default();
+        not_found("claim", rt.claim(n, "cua-e2e-new", &id).await.map(drop));
+        let mut spec = StartSpec::new(n, ImageSource::Existing).os(cua_vmm::GuestOs::Macos);
+        spec.network = Some(cua_vmm::network::NetworkSettings::preset(
+            cua_vmm::network::NetworkPreset::Unprotected,
+        ));
+        not_found("start", rt.start(&spec).await.map(drop));
+        spec.image = ImageSource::oci("registry.example/test/macos:26");
+        let r = rt.start(&spec).await;
+        assert!(matches!(&r, Err(VmmError::AlreadyExists(_))), "{r:?}");
+        assert_eq!(
+            rt.delete_if_owned(n, "some-create").await.unwrap(),
+            DeleteOwned::NotFound
+        );
+        let st = state.lock().unwrap();
+        assert!(mutating_calls(&st).is_empty(), "{:?}", st.calls);
+        assert_eq!(st.vms[n]["status"], status);
+        assert!(!temp_home().join("lume-root").join(n).exists());
+    }
+}
+
+/// State under this home without the record: refused in words, and never
+/// taken for an orphan's while Lume has the VM.
+#[tokio::test]
+async fn a_vm_with_state_but_no_record_is_refused_and_keeps_both() {
+    let name = "cua-e2e-unrecorded";
+    let dir = temp_home().join("lume-root").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("disk.img"), "disk").unwrap();
+    let (rt, state) = fake_with(name, "running").await;
+    for r in [
+        rt.delete(name).await,
+        rt.stop(name).await,
+        rt.status(name).await.map(drop),
+    ] {
+        assert!(
+            matches!(&r, Err(VmmError::Refused(m)) if m.contains(name)),
+            "{r:?}"
+        );
+    }
+    assert!(mutating_calls(&state.lock().unwrap()).is_empty());
+    assert!(dir.join("disk.img").exists());
+}
+
+#[tokio::test]
+async fn a_recorded_vm_is_deleted_with_its_record() {
+    let name = "cua-e2e-owned-delete";
+    earlier_start(name);
+    let (rt, state) = fake_with(name, "running").await;
+    rt.delete(name).await.unwrap();
+    let st = state.lock().unwrap();
+    assert!(!st.vms.contains_key(name));
+    assert!(
+        mutating_calls(&st).contains(&format!("DELETE /lume/vms/{name}")),
+        "{:?}",
+        st.calls
+    );
+    assert!(!cua_vmm::lume::OwnedVms::default().owns(name));
+    assert!(!temp_home().join("lume-root").join(name).exists());
 }
 
 #[tokio::test]

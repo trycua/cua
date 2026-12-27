@@ -102,7 +102,8 @@ impl OwnedVms {
             crate::host::write_atomic(&self.file(name), &data)
         });
         if let Err(e) = res {
-            tracing::debug!(vm = name, error = %e, "could not record the lume VM");
+            // Without its record the SDK will not touch the VM again.
+            tracing::warn!(vm = name, error = %e, "could not record the lume VM");
         }
     }
 
@@ -111,9 +112,10 @@ impl OwnedVms {
         self.get(name)?.create_id.filter(|id| !id.is_empty())
     }
 
-    /// Whether the SDK created `name`.
+    /// Whether the SDK created `name`: a readable record of exactly that
+    /// name. (Names differing in case share a file on macOS.)
     pub fn owns(&self, name: &str) -> bool {
-        self.file(name).exists()
+        crate::types::validate_name(name).is_ok() && self.get(name).is_some_and(|r| r.name == name)
     }
 
     /// Marks `name` as used now (no-op when not recorded).
@@ -174,6 +176,13 @@ mod tests {
         );
         o.mark("box", OwnedKind::Instance, Some("cua-base-abc"));
         assert!(o.owns("box"));
+        assert!(!o.owns("../box"));
+        std::fs::write(d.path().join("torn.json"), b"{").unwrap();
+        assert!(!o.owns("torn"));
+        std::fs::copy(d.path().join("box.json"), d.path().join("other.json")).unwrap();
+        assert!(!o.owns("other"), "a record names its own VM only");
+        std::fs::remove_file(d.path().join("torn.json")).unwrap();
+        std::fs::remove_file(d.path().join("other.json")).unwrap();
         o.mark_with_create(
             "box",
             OwnedKind::Instance,

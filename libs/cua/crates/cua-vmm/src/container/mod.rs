@@ -1975,8 +1975,10 @@ impl Runtime for ContainerRuntime {
                 .endpoints
                 .host_port(snapshot::SPACESD_PORT)
                 .map(|p| format!("http://{}:{p}", inst.endpoints.host));
-            if let Err(e) =
-                boxed(|| snapshot::give_identity(&self.docker, &id, spacesd, auth, token)).await
+            if let Err(e) = boxed(|| {
+                snapshot::give_identity(&self.docker, &spec.name, &id, spacesd, auth, token)
+            })
+            .await
             {
                 // A clone must never run on with its source's identity.
                 let _ = self
@@ -2502,26 +2504,19 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn guest_exec(&self, name: &str) -> Result<Option<Arc<dyn GuestExec>>> {
-        Ok(Some(Arc::new(self.exec_handle(name))))
+        let OwnedContainer { id, .. } = self.verify_owned_container(name).await?;
+        Ok(Some(Arc::new(self.exec_handle(&id))))
     }
 
     /// Reads the container's `/proc/net/tcp{,6}` through the engine (exec
     /// `cat`, no shell): the published port's userland proxy accepts before
     /// the guest listens, so only the container's own netns can tell.
     async fn guest_tcp_listening(&self, name: &str, guest_port: u16) -> Result<Option<bool>> {
-        let text = match self
-            .exec_capture(name, &["cat", "/proc/net/tcp", "/proc/net/tcp6"])
-            .await
-        {
-            Ok(t) => t,
-            Err(VmmError::NotFound(n)) => return Err(VmmError::NotFound(n)),
-            // No `cat` in the image, or exec refused: the caller falls back.
-            Err(e) => {
-                tracing::debug!(container = name, error = %e, "procfs probe unavailable");
-                return Ok(None);
-            }
-        };
-        Ok(crate::probe::proc_net_listens(&text, guest_port))
+        let OwnedContainer { id, .. } = self.verify_owned_container(name).await?;
+        match self.guest_tcp_listening_id(&id, guest_port).await {
+            Err(VmmError::NotFound(_)) => Err(VmmError::NotFound(name.into())),
+            other => other,
+        }
     }
 
     /// Binds a running warm-pool member to a Space: writes the Space's
@@ -3169,7 +3164,15 @@ impl ContainerRuntime {
                     .iter()
                     .find_map(|k| spec.env.get(*k).filter(|v| !v.is_empty()).cloned())
             });
-            snapshot::give_identity(&self.docker, target, spacesd, rec.token(), token).await?;
+            snapshot::give_identity(
+                &self.docker,
+                &spec.name,
+                target,
+                spacesd,
+                rec.token(),
+                token,
+            )
+            .await?;
             self.wait_probes(
                 &spec.name,
                 target,
@@ -3212,7 +3215,7 @@ impl ContainerRuntime {
             let mut backoff = crate::probe::Backoff::default();
             loop {
                 let ok = match probe {
-                    Probe::Tcp { port } => match self.guest_tcp_listening(id, *port).await {
+                    Probe::Tcp { port } => match self.guest_tcp_listening_id(id, *port).await {
                         Ok(Some(listening)) => listening,
                         Ok(None) => crate::probe::check(ep, probe).await?,
                         Err(VmmError::NotFound(_)) => return Err(VmmError::NotFound(name.into())),
@@ -3246,6 +3249,25 @@ impl ContainerRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Reads container `id`'s `/proc/net/tcp{,6}` through the engine (exec
+    /// `cat`, no shell): the published port's userland proxy accepts before
+    /// the guest listens, so only the container's own netns can tell.
+    async fn guest_tcp_listening_id(&self, id: &str, guest_port: u16) -> Result<Option<bool>> {
+        let text = match self
+            .exec_capture(id, &["cat", "/proc/net/tcp", "/proc/net/tcp6"])
+            .await
+        {
+            Ok(t) => t,
+            Err(VmmError::NotFound(n)) => return Err(VmmError::NotFound(n)),
+            // No `cat` in the image, or exec refused: the caller falls back.
+            Err(e) => {
+                tracing::debug!(container = id, error = %e, "procfs probe unavailable");
+                return Ok(None);
+            }
+        };
+        Ok(crate::probe::proc_net_listens(&text, guest_port))
     }
 
     /// Runs `argv` in the container (no shell) and returns its stdout, capped
@@ -5264,6 +5286,9 @@ mod tests {
                                 all[at].3 = "running";
                                 (204, String::new())
                             }
+                            ("POST", "exec", Some(_)) => {
+                                (500, r#"{"message":"no exec"}"#.to_string())
+                            }
                             _ => (404, r#"{"message":"not found"}"#.to_string()),
                         }
                     };
@@ -5334,6 +5359,11 @@ mod tests {
                     ("claim", rt.claim(name, "new", &none).await.map(drop)),
                     ("fork", rt.fork(name, "forked").await),
                     ("endpoints", rt.endpoints(name).await.map(drop)),
+                    ("guest_exec", rt.guest_exec(name).await.map(drop)),
+                    (
+                        "guest_tcp_listening",
+                        rt.guest_tcp_listening(name, 80).await.map(drop),
+                    ),
                 ] {
                     assert!(
                         matches!(&r, Err(VmmError::NotFound(n)) if n == name),
@@ -5379,6 +5409,11 @@ mod tests {
                 ("suspend", rt.suspend(name).await),
                 ("resume", rt.resume(name).await.map(drop)),
                 ("status", rt.status(name).await.map(drop)),
+                ("guest_exec", rt.guest_exec(name).await.map(drop)),
+                (
+                    "guest_tcp_listening",
+                    rt.guest_tcp_listening(name, 80).await.map(drop),
+                ),
             ] {
                 assert!(matches!(r, Err(VmmError::NotFound(_))), "{what}: {r:?}");
             }
@@ -5429,14 +5464,21 @@ mod tests {
                 ),
             ],
         );
+        let exec = rt.guest_exec("own-by-id").await.unwrap().expect("exec");
+        let _ = exec.exec(ExecRequest::sh("true")).await;
+        assert_eq!(rt.guest_tcp_listening("own-by-id", 80).await.unwrap(), None);
+        assert_eq!(rt.guest_tcp_listening_id(&id, 80).await.unwrap(), None);
         rt.suspend("own-by-id").await.unwrap();
         rt.resume("own-by-id").await.unwrap();
         rt.stop("own-by-id").await.unwrap();
         rt.delete("own-by-id").await.unwrap();
         let seen = seen.lock().unwrap().clone();
         assert_eq!(
-            seen[..8],
+            seen[..11],
             [
+                format!("POST {id}/exec"),
+                format!("POST {id}/exec"),
+                format!("POST {id}/exec"),
                 format!("POST {id}/pause"),
                 format!("POST {sc}/pause"),
                 format!("POST {id}/unpause"),

@@ -831,13 +831,14 @@ impl Helper {
     }
 }
 
-/// Gives a just-restored container its own identity: a fresh
-/// `/etc/machine-id`, its own hostname, and cua-spacesd's `Init` with
+/// Gives a just-restored container `id` its own identity as Space `name`: a
+/// fresh `/etc/machine-id`, its own hostname, and cua-spacesd's `Init` with
 /// `new_machine` (the Space's token installed in place of `auth`, entropy,
 /// the clock). `token` is `None` for an image without cua-spacesd.
 pub async fn give_identity(
     docker: &Docker,
-    container: &str,
+    name: &str,
+    id: &str,
     spacesd: Option<String>,
     auth: Option<String>,
     token: Option<String>,
@@ -847,15 +848,15 @@ pub async fn give_identity(
     let script = "h=$(cat /etc/hostname 2>/dev/null) && [ -n \"$h\" ] && hostname \"$h\" 2>/dev/null; \
                   for f in /etc/machine-id /var/lib/dbus/machine-id; do \
                   [ -f \"$f\" ] && [ ! -L \"$f\" ] && printf '%s\\n' \"$1\" > \"$f\"; done; true";
-    let id = random_hex(16);
+    let machine_id = random_hex(16);
     let exec = super::DockerExec {
         docker: docker.clone(),
-        container: container.to_string(),
+        container: id.to_string(),
     };
     let _ = crate::exec::GuestExec::exec(
         &exec,
         crate::exec::ExecRequest {
-            script: format!("set -- {id}; {script}"),
+            script: format!("set -- {machine_id}; {script}"),
             user: Some("0".into()),
             timeout: Some(Duration::from_secs(10)),
             ..Default::default()
@@ -877,7 +878,7 @@ pub async fn give_identity(
         }),
         new_machine: true,
         entropy: random_bytes(32),
-        labels: [("sandbox".to_string(), container.to_string())].into(),
+        labels: [("sandbox".to_string(), name.to_string())].into(),
         ..Default::default()
     };
     // The restored spacesd is serving already; a few tries cover the moment
@@ -1032,7 +1033,7 @@ impl super::ContainerRuntime {
                 ..crate::exec::ExecRequest::sh("cat /etc/cua/env-token")
                     .timeout(std::time::Duration::from_secs(20))
             };
-            let held = match crate::exec::GuestExec::exec(&self.exec_handle(name), req).await {
+            let held = match crate::exec::GuestExec::exec(&self.exec_handle(&id), req).await {
                 Ok(out) if out.exit_code == 0 => {
                     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
                 }

@@ -1,30 +1,29 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
-use serde_json::{json, Value};
-
-#[cfg(test)]
-use std::sync::Arc;
+use cua_driver_core::{
+    action_record::{ActionEffect, ActionTransport, EvidenceKind},
+    desktop_state::spawn_blocking,
+    os_backend::{DeliveryOutcome, Refusal},
+};
+use serde_json::json;
 
 use crate::atspi::native::{OptionPick, OptionPickSent};
+use crate::input::delivery::DeliveryMode;
 
-#[cfg(test)]
-use super::impl_::ToolState;
 use super::impl_::{
-    atspi_write, attach_focus_guard, background_virtual_key, background_virtual_text,
-    foreground_budget, input_error_result, keys_refused_while_action_runs, non_ax_escalation,
-    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
-    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
+    admit_keys, atspi_write, background_virtual_key, background_virtual_text, foreground_budget,
+    input_refusal, non_ax_escalation, position_named_session_keyboard_cursor, prove_token_element,
+    refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
     stale_observed_element, values_agree, window_local_to_screen, with_cleanup_warning,
-    x11_pixel_click_no_focus_steal,
+    with_focus_guard, x11_pixel_click_no_focus_steal,
 };
 
 impl super::backend::Native {
     pub(super) async fn deliver_set_value(
         &self,
         input: cua_driver_core::os_backend::Input<Self, String>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Input {
             call,
             action: value,
@@ -39,21 +38,13 @@ impl super::backend::Native {
             }
             _ => unreachable!("set_value validates element_token"),
         };
-        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-            return refusal;
-        }
-        let token = match prove_token_element(pid, &resolved, "set_value").await {
-            Ok(Some(token)) => token,
-            Ok(None) => {
-                return ToolResult::error(
-                    "set_value requires element_token to address the target element.",
-                )
-            }
-            Err(refusal) => return refusal,
-        };
-        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "set_value").await {
-            return refusal;
-        }
+        admit_keys(pid, xid).await?;
+        let token = prove_token_element(pid, &resolved, "set_value")
+            .await?
+            .ok_or_else(|| {
+                Refusal::failed("set_value requires element_token to address the target element.")
+            })?;
+        refuse_if_disabled(pid, &resolved, "set_value").await?;
         let idx = token.index;
         let value_for_task = value.clone();
         let xid_opt = Some(xid);
@@ -71,7 +62,7 @@ impl super::backend::Native {
         .await;
         // 1. Focus-free accessibility write on the exact snapshot object.
         let target = token.clone();
-        let (ax, guard) = match atspi_write(
+        let (ax, guard) = atspi_write(
             "set_value",
             foreground_budget(0),
             delivery,
@@ -79,27 +70,13 @@ impl super::backend::Native {
             xid,
             move |_| crate::atspi::write_token_value(pid, &target, &value_for_task),
         )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => return error,
-        };
+        .await?;
         let ax_error = match ax {
             Ok(option) => {
-                let target = token.clone();
-                let readback = cua_driver_core::desktop_state::spawn_blocking(move || {
-                    crate::atspi::read_value_token(&target)
-                })
-                .await
-                .ok()
-                .flatten();
-                return set_value_result(
-                    idx,
-                    option.as_deref().unwrap_or(&value),
-                    "ax",
-                    readback,
-                    guard.as_ref(),
-                );
+                let value = option.as_deref().unwrap_or(&value);
+                let readback = read_back(token).await;
+                let outcome = set_value_outcome(idx, value, "ax", delivery, readback);
+                return Ok(with_focus_guard(outcome, guard.as_ref()));
             }
             Err(error)
                 if crate::atspi::native::is_no_value_route(&error)
@@ -108,15 +85,16 @@ impl super::backend::Native {
                 error
             }
             Err(error) if crate::atspi::native::is_no_such_option(&error) => {
-                return no_such_option_result(idx, &error)
+                return Err(no_such_option(idx, &error))
             }
             Err(error) if error.is::<OptionPickSent>() => {
                 let readback = read_back(token).await;
-                return pick_sent_result(idx, &value, "ax", readback, &error);
+                let outcome = set_value_outcome(idx, &value, "ax", delivery, readback);
+                return Ok(pick_sent(outcome, &error));
             }
             Err(error) => {
-                return stale_observed_element("set_value", idx, &error)
-                    .unwrap_or_else(|| input_error_result(error))
+                return Err(stale_observed_element("set_value", idx, &error)
+                    .unwrap_or_else(|| input_refusal(error)))
             }
         };
         // 2. No accessibility write route. A combo box is opened with a click
@@ -140,20 +118,23 @@ impl super::backend::Native {
                     "the focus-free real-input route (a writable /dev/uinput), or delivery_mode:\"foreground\""
                 }
             );
-            let mut structured = json!({
-                "code": "set_value_unavailable",
-                "detail": detail,
-                "effect": "none",
-            });
+            let refusal = Refusal::other(
+                "set_value_unavailable",
+                format!(
+                    "set_value: element [{idx}] has no accessibility write route and no keyboard \
+                     fallback is available: {detail}. Click the field, then use type_text."
+                ),
+                json!({"detail": detail, "effect": "none"}),
+            );
             // Only X11 can run the foreground keyboard fallback.
-            if !wayland {
-                structured["escalation"] = json!({ "recommended": "foreground", "reason": "click the field and type the value with delivery_mode:\"foreground\"" });
-            }
-            return ToolResult::error(format!(
-                "set_value: element [{idx}] has no accessibility write route and no keyboard \
-                 fallback is available: {detail}. Click the field, then use type_text."
-            ))
-            .with_structured(structured);
+            return Err(if wayland {
+                refusal
+            } else {
+                refusal.with("escalation", json!({
+                    "recommended": "foreground",
+                    "reason": "click the field and type the value with delivery_mode:\"foreground\"",
+                }))
+            });
         }
         let value_for_keys = value.clone();
         let target = token.clone();
@@ -218,60 +199,51 @@ impl super::backend::Native {
             },
         )
         .await;
-        match typed {
-            Ok(Ok(((guard, warning), win))) => {
-                let readback = cua_driver_core::desktop_state::spawn_blocking(move || {
+        let path = match (is_combo, foreground_route) {
+            (true, true) => "click_select_fg",
+            (true, false) => "click_select_mpx",
+            (false, true) => "click_type_fg",
+            (false, false) => "click_type_mpx",
+        };
+        match typed.map_err(Refusal::task)? {
+            Ok(((guard, warning), win)) => {
+                let readback = spawn_blocking(move || {
                     crate::input::settle_client(win, COMMIT_SETTLE);
                     crate::atspi::read_value_token(&token)
                 })
                 .await
                 .ok()
                 .flatten();
-                let result = set_value_result(
-                    idx,
-                    &value,
-                    match (is_combo, foreground_route) {
-                        (true, true) => "click_select_fg",
-                        (true, false) => "click_select_mpx",
-                        (false, true) => "click_type_fg",
-                        (false, false) => "click_type_mpx",
-                    },
-                    readback,
-                    guard.as_ref(),
-                );
-                with_cleanup_warning(result, warning)
+                let outcome = set_value_outcome(idx, &value, path, delivery, readback);
+                with_cleanup_warning(Ok(with_focus_guard(outcome, guard.as_ref())), warning)
             }
-            Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {
-                no_such_option_result(idx, &error)
+            Err(error) if crate::atspi::native::is_no_such_option(&error) => {
+                Err(no_such_option(idx, &error))
             }
-            Ok(Err(error)) if error.is::<OptionPickSent>() => {
-                let path = if foreground_route {
-                    "click_select_fg"
-                } else {
-                    "click_select_mpx"
-                };
+            Err(error) if error.is::<OptionPickSent>() => {
                 let readback = read_back(token).await;
-                pick_sent_result(idx, &value, path, readback, &error)
+                let outcome = set_value_outcome(idx, &value, path, delivery, readback);
+                Ok(pick_sent(outcome, &error))
             }
-            Ok(Err(error)) => input_error_result(error),
-            Err(error) => ToolResult::error(format!("Task error: {error}")),
+            Err(error) => Err(input_refusal(error)),
         }
     }
 }
 
 /// `set_value` named an option the combo box or list does not have.
-fn no_such_option_result(idx: usize, error: &anyhow::Error) -> ToolResult {
+fn no_such_option(idx: usize, error: &anyhow::Error) -> Refusal {
     let detail = error.to_string();
     let detail = detail
         .strip_prefix(crate::atspi::native::NO_SUCH_OPTION)
-        .map(|rest| rest.trim_start_matches(':').trim())
-        .unwrap_or(&detail)
-        .to_owned();
-    ToolResult::error(format!(
-        "set_value: element [{idx}] has {detail}; nothing was changed. Use an option's exact title \
-         from get_window_state."
-    ))
-    .with_structured(json!({ "code": "option_not_found", "detail": detail, "effect": "none" }))
+        .map_or(&*detail, |rest| rest.trim_start_matches(':').trim());
+    Refusal::other(
+        "option_not_found",
+        format!(
+            "set_value: element [{idx}] has {detail}; nothing was changed. Use an option's exact title \
+             from get_window_state."
+        ),
+        json!({"detail": detail, "effect": "none"}),
+    )
 }
 
 /// The focus guard's report and a warning about the fallback's cleanup.
@@ -461,88 +433,64 @@ fn pick_listed_option(
 }
 
 async fn read_back(token: crate::atspi::TokenElement) -> Option<String> {
-    cua_driver_core::desktop_state::spawn_blocking(move || crate::atspi::read_value_token(&token))
+    spawn_blocking(move || crate::atspi::read_value_token(&token))
         .await
         .ok()
         .flatten()
 }
 
-/// `set_value` result for a combo box pick that was sent but not answered
-/// ([`OptionPickSent`]): the option may be set, so it is reported like a
-/// write with its readback, never as a failure that invites picking again.
-/// Without a matching readback the effect is unknown, not a no-op, and no
-/// escalation is offered.
-fn pick_sent_result(
-    idx: usize,
-    value: &str,
-    path: &str,
-    readback: Option<String>,
-    error: &anyhow::Error,
-) -> ToolResult {
-    let mut result = set_value_result(idx, value, path, readback, None);
-    let note = format!("the option pick was sent, but {error}; it may have taken effect");
-    if let Some(structured) = result.structured_content.as_mut() {
-        if structured["verified"] != true {
-            structured["effect"] = json!("unverifiable");
-            if let Some(fields) = structured.as_object_mut() {
-                fields.remove("escalation");
-            }
-        }
-        structured["note"] = json!(note);
+/// A combo box pick that was sent but not answered ([`OptionPickSent`]): the
+/// option may be set, so it is reported like a write with its readback, never
+/// as a failure that invites picking again. Without a matching readback the
+/// effect is unknown, not a no-op, and no escalation is offered.
+fn pick_sent(mut outcome: DeliveryOutcome, error: &anyhow::Error) -> DeliveryOutcome {
+    if outcome.record.effect != ActionEffect::Confirmed {
+        outcome.record.effect = ActionEffect::Unverifiable;
+        outcome.record.escalation = None;
     }
-    if let Some(cua_driver_core::protocol::Content::Text { text, .. }) = result.content.first_mut()
-    {
-        text.push_str(&format!(
-            " Note: {note}. Read it back before picking again."
-        ));
-    }
-    result
+    outcome.summary.push_str(&format!(
+        " Note: the option pick was sent, but {error}; it may have taken effect. Read it back \
+         before picking again."
+    ));
+    outcome
 }
 
-/// `set_value` result with an honest verification: `verified` only when the
-/// element read back the requested value.
-fn set_value_result(
+/// What a write did: confirmed only when the element read back the requested
+/// value.
+fn set_value_outcome(
     idx: usize,
     value: &str,
     path: &str,
+    delivery: DeliveryMode,
     readback: Option<String>,
-    guard: Option<&crate::input::FocusGuardReport>,
-) -> ToolResult {
-    let normalised_path = readback
-        .as_deref()
-        .is_some_and(|seen| path_normalised_to_basename(value, seen));
-    let verified = readback
-        .as_deref()
-        .is_some_and(|seen| values_agree(value, seen))
-        || normalised_path;
-    let mut structured = json!({
-        "path": path,
-        "verified": verified,
-        "effect": if verified { "confirmed" } else if readback.is_some() { "suspected_noop" } else { "unverifiable" },
-    });
-    let mut text = format!("Set [{idx}] to '{value}' (path={path})");
-    match readback {
-        Some(seen) if normalised_path => {
-            structured["readback"] = json!(seen);
-            text.push_str(&format!(
-                ". File chooser changed directory and kept '{seen}' (committed)."
-            ));
-        }
-        Some(seen) if seen == value => text.push_str(". Readback matched."),
-        Some(seen) if verified => text.push_str(&format!(". Read back '{seen}'.")),
-        Some(seen) => {
-            structured["readback"] = json!(seen);
-            structured["escalation"] = non_ax_escalation();
-            text.push_str(&format!(
-                ". Read back '{seen}'. Commit uncertain. Check get_window_state."
-            ));
-        }
-        None => {
-            structured["readback"] = Value::Null;
-            text.push_str(". Unconfirmed. Check get_window_state.");
-        }
-    }
-    attach_focus_guard(ToolResult::text(text).with_structured(structured), guard)
+) -> DeliveryOutcome {
+    let transport = match path {
+        "ax" => ActionTransport::LinuxAtSpiValue,
+        "click_select_fg" | "click_type_fg" => ActionTransport::LinuxXTest,
+        _ => ActionTransport::LinuxX11MpxUinput,
+    };
+    let sent = |readback: &str| {
+        let summary = format!("Set [{idx}] to '{value}' (path={path}). {readback}");
+        DeliveryOutcome::sent(transport, delivery, summary)
+    };
+    let Some(seen) = readback else {
+        return sent("Unconfirmed. Check get_window_state.");
+    };
+    let read = if path_normalised_to_basename(value, &seen) {
+        format!("File chooser changed directory and kept '{seen}' (committed).")
+    } else if seen == value {
+        "Readback matched.".to_owned()
+    } else if values_agree(value, &seen) {
+        format!("Read back '{seen}'.")
+    } else {
+        let (kind, reason) = non_ax_escalation();
+        return sent(&format!(
+            "Read back '{seen}'. Commit uncertain. Check get_window_state."
+        ))
+        .effect(ActionEffect::SuspectedNoop)
+        .escalate(kind, reason);
+    };
+    sent(&read).verified(EvidenceKind::AccessibilityReadback, "")
 }
 
 /// A Qt/GTK file chooser given an absolute path in its "File name" field
@@ -563,6 +511,15 @@ fn path_normalised_to_basename(value: &str, seen: &str) -> bool {
 mod set_value_tests {
     use super::*;
 
+    fn outcome(value: &str, path: &str, readback: Option<&str>) -> DeliveryOutcome {
+        let background = DeliveryMode::BackgroundPreferred;
+        set_value_outcome(3, value, path, background, readback.map(str::to_owned))
+    }
+
+    fn effect_of(value: &str, path: &str, readback: Option<&str>) -> ActionEffect {
+        outcome(value, path, readback).record.effect
+    }
+
     #[test]
     fn a_file_chooser_keeping_the_basename_counts_as_committed() {
         assert!(path_normalised_to_basename(
@@ -574,16 +531,9 @@ mod set_value_tests {
             "other.wav"
         ));
         assert!(!path_normalised_to_basename("tone.wav", "tone.wav"));
-        let ok = set_value_result(
-            3,
-            "/home/user/Desktop/tone.wav",
-            "ax",
-            Some("tone.wav".into()),
-            None,
-        );
-        let s = ok.structured_content.unwrap();
-        assert_eq!(s["verified"], true);
-        assert_eq!(s["effect"], "confirmed");
+        let value = "/home/user/Desktop/tone.wav";
+        let committed = effect_of(value, "ax", Some("tone.wav"));
+        assert_eq!(committed, ActionEffect::Confirmed);
     }
 
     #[test]
@@ -596,18 +546,14 @@ mod set_value_tests {
     }
 
     #[test]
-    fn set_value_result_is_verified_only_on_matching_readback() {
-        let ok = set_value_result(3, "40", "click_type_mpx", Some("40.0".into()), None);
-        let s = ok.structured_content.unwrap();
-        assert_eq!(s["verified"], true);
-        assert_eq!(s["effect"], "confirmed");
-        let noop = set_value_result(3, "40", "ax", Some("10.0".into()), None);
-        let s = noop.structured_content.unwrap();
-        assert_eq!(s["verified"], false);
-        assert_eq!(s["effect"], "suspected_noop");
-        assert_eq!(s["readback"], "10.0");
-        let blind = set_value_result(3, "40", "ax", None, None);
-        assert_eq!(blind.structured_content.unwrap()["effect"], "unverifiable");
+    fn a_write_is_confirmed_only_by_a_matching_readback() {
+        let confirmed = effect_of("40", "click_type_mpx", Some("40.0"));
+        assert_eq!(confirmed, ActionEffect::Confirmed);
+        let noop = outcome("40", "ax", Some("10.0"));
+        assert_eq!(noop.record.effect, ActionEffect::SuspectedNoop);
+        assert!(noop.record.escalation.is_some());
+        assert!(noop.summary.contains("Read back '10.0'"));
+        assert_eq!(effect_of("40", "ax", None), ActionEffect::Unverifiable);
     }
 
     #[test]
@@ -625,9 +571,8 @@ mod set_value_tests {
         .unwrap_err();
         assert_eq!(attempts, 1);
         assert!(crate::atspi::native::is_no_such_option(&error), "{error}");
-        let refused = no_such_option_result(3, &error);
-        assert_eq!(refused.is_error, Some(true));
-        let s = refused.structured_content.unwrap();
+        let refused = no_such_option(3, &error);
+        let s = refused.fields();
         assert_eq!(s["code"], "option_not_found");
         assert_eq!(s["effect"], "none");
         assert_eq!(s["detail"], "no option \"Blue\"; it lists no options");
@@ -673,145 +618,15 @@ mod set_value_tests {
     fn a_sent_pick_is_never_reported_as_failed_or_a_noop() {
         let sent = anyhow::Error::new(OptionPickSent("the option's action did not answer".into()));
         // The combo box already shows the option: the pick landed.
-        let landed = pick_sent_result(3, "Medium", "ax", Some("Medium".into()), &sent);
-        assert_ne!(landed.is_error, Some(true));
-        let s = landed.structured_content.unwrap();
-        assert_eq!(s["verified"], true);
-        assert_eq!(s["effect"], "confirmed");
+        let landed = pick_sent(outcome("Medium", "ax", Some("Medium")), &sent);
+        assert_eq!(landed.record.effect, ActionEffect::Confirmed);
         // It shows the old option, or nothing: unknown, with no escalation
         // that would send the pick again.
-        for readback in [Some("Small".to_owned()), None] {
-            let unknown = pick_sent_result(3, "Medium", "click_select_mpx", readback, &sent);
-            assert_ne!(unknown.is_error, Some(true));
-            let s = unknown.structured_content.unwrap();
-            assert_eq!(s["verified"], false);
-            assert_eq!(s["effect"], "unverifiable");
-            assert!(s.get("escalation").is_none(), "{s}");
-            assert!(s["note"]
-                .as_str()
-                .unwrap()
-                .contains("may have taken effect"));
+        for readback in [Some("Small"), None] {
+            let unknown = pick_sent(outcome("Medium", "click_select_mpx", readback), &sent);
+            assert_eq!(unknown.record.effect, ActionEffect::Unverifiable);
+            assert!(unknown.record.escalation.is_none());
+            assert!(unknown.summary.contains("may have taken effect"));
         }
-    }
-
-    #[tokio::test]
-    async fn guarded_set_value_validates_args_before_prompt_window_enumeration() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::atspi::{snapshot::AtspiSnapshot, AtspiIdentity, AtspiNode};
-        use crate::security_prompt::{check_windows_result, SecurityPromptGuardTool};
-        use cua_driver_core::{
-            element_token::token_for, protocol::Content, security_prompt::SECURITY_PROMPT_PROTECTED,
-        };
-
-        fn text(result: &ToolResult) -> &str {
-            match result.content.first() {
-                Some(Content::Text { text, .. }) => text.as_str(),
-                other => panic!("expected text ToolResult, got {other:?}"),
-            }
-        }
-
-        let state = ToolState::new();
-        let wrapped = SecurityPromptGuardTool::new(
-            state.tool(cua_driver_core::os_backend::Operation::SetValue),
-        );
-        let window_checks = Arc::new(AtomicUsize::new(0));
-
-        // Missing element_token is rejected without querying the display server.
-        let checks = window_checks.clone();
-        let missing_token = wrapped
-            .invoke_with_checks(
-                json!({"pid": 1, "window_id": 1, "value": "0"}),
-                |_| None,
-                move |args| {
-                    checks.fetch_add(1, Ordering::SeqCst);
-                    async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
-                },
-                None,
-            )
-            .await;
-        assert_eq!(missing_token.is_error, Some(true));
-        assert_eq!(
-            text(&missing_token),
-            "set_value requires element_token to address the target element."
-        );
-        assert_eq!(window_checks.load(Ordering::SeqCst), 0);
-
-        // Non-string/number values are rejected as invalid_arguments without querying windows.
-        let checks = window_checks.clone();
-        let bad_value = wrapped
-            .invoke_with_checks(
-                json!({"pid": 1, "window_id": 1, "value": true}),
-                |_| None,
-                move |args| {
-                    checks.fetch_add(1, Ordering::SeqCst);
-                    async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
-                },
-                None,
-            )
-            .await;
-        assert_eq!(bad_value.is_error, Some(true));
-        assert_eq!(
-            text(&bad_value),
-            "set_value: 'value' must be a string or a number."
-        );
-        assert_eq!(
-            bad_value.structured_content.as_ref().unwrap()["code"],
-            "invalid_arguments"
-        );
-        assert_eq!(window_checks.load(Ordering::SeqCst), 0);
-
-        // A call carrying a valid published element_token still hits fail-closed enumeration.
-        let payload = AtspiSnapshot::from_nodes(&[AtspiNode {
-            element_index: Some(0),
-            role: "text".into(),
-            name: None,
-            value: None,
-            checked: None,
-            expanded: None,
-            enabled: Some(true),
-            selected: None,
-            focused: None,
-            description: None,
-            document_uri: None,
-            actions: Vec::new(),
-            element_key: 0,
-            identity: Some(AtspiIdentity {
-                bus_name: ":1.42".into(),
-                path: "/field".into(),
-                frame_bus_name: ":1.42".into(),
-                frame_path: "/frame".into(),
-            }),
-            depth: 0,
-            parent_element_index: None,
-            in_web_content: false,
-            object_ref: None,
-        }]);
-        let snapshot_id = state.snapshots.publish(1, 1, payload);
-        let checks = window_checks.clone();
-        let refused = wrapped
-            .invoke_with_checks(
-                json!({
-                    "pid": 1,
-                    "window_id": 1,
-                    "element_token": token_for(snapshot_id, 0),
-                    "value": "42",
-                }),
-                |_| None,
-                move |args| {
-                    checks.fetch_add(1, Ordering::SeqCst);
-                    async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
-                },
-                None,
-            )
-            .await;
-        assert_eq!(refused.is_error, Some(true));
-        let structured = refused.structured_content.unwrap();
-        assert_eq!(structured["refusal"]["code"], SECURITY_PROMPT_PROTECTED);
-        assert_eq!(
-            structured["refusal"]["owner"],
-            "linux_security_prompt_enumeration_unavailable"
-        );
-        assert_eq!(window_checks.load(Ordering::SeqCst), 1);
     }
 }

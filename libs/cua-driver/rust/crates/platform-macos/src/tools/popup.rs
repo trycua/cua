@@ -13,7 +13,7 @@
 use std::time::{Duration, Instant};
 
 use cua_driver_core::desktop_state::desktop;
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::Refusal;
 
 use crate::ax::bindings::{
     copy_bool_attr, copy_children, copy_children_checked, copy_string_attr, kAXErrorSuccess,
@@ -53,8 +53,6 @@ pub(super) struct PopupChoice {
     pub(super) detail: String,
     /// The popup was read back showing the option.
     pub(super) verified: bool,
-    /// The option was typed into the closed popup.
-    pub(super) type_select: bool,
 }
 
 impl PopupChoice {
@@ -62,7 +60,6 @@ impl PopupChoice {
         Self {
             detail,
             verified: false,
-            type_select: false,
         }
     }
 }
@@ -225,68 +222,34 @@ pub(super) fn chromium_select_open_refusal(
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
-) -> ToolResult {
+) -> Refusal {
     let title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
     let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
     let target = match element_index {
         Some(index) => format!("[{index}] AXPopUpButton \"{title}\""),
         None => format!("the AXPopUpButton \"{title}\" at that point"),
     };
-    ToolResult::error(format!(
-        "Not opened: {target} is a web dropdown (<select>). In the background, opening its \
+    Refusal::other(
+        "select_menu_would_raise_window",
+        format!(
+            "Not opened: {target} is a web dropdown (<select>). In the background, opening its \
          menu brings the browser window above the user's window, so nothing was sent. Its \
          current value is \"{current}\". Choose an option in one call with \
          set_value(element_token, \"<option text>\"): it types the option's text into the \
          closed control and the menu never opens. Open the menu with \
          delivery_mode:\"foreground\" only if the user agreed to the browser coming forward."
-    ))
-    .with_structured(serde_json::json!({
-        "code": "select_menu_would_raise_window",
-        "effect": "refused",
-        "pid": pid,
-        "window_id": window_id,
-        "current_value": current,
-        "escalation": {
+        ),
+        serde_json::json!({
+            "effect": "refused",
+            "pid": pid,
+            "window_id": window_id,
+            "current_value": current,
+            "escalation": {
             "recommended": "set_value",
             "reason": "a background <select> is chosen with set_value; opening its menu would raise the browser window",
         },
-    }))
-}
-
-/// Why a background popup was left unchanged: choosing in it would open its
-/// menu, and the menu raises its window over the user's window.
-#[derive(Debug)]
-pub(super) struct PopupMenuWouldRaise {
-    element_index: usize,
-    title: String,
-    current: String,
-    /// Why choosing the item by typing its title did not work, when tried.
-    type_select: Option<&'static str>,
-}
-
-impl std::fmt::Display for PopupMenuWouldRaise {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "popup menu would raise its window")
-    }
-}
-
-impl std::error::Error for PopupMenuWouldRaise {}
-
-impl PopupMenuWouldRaise {
-    pub(super) fn refusal(&self, pid: i32, window_id: u32, value: &str) -> ToolResult {
-        let mut result = super::menu_raise::refusal(
-            pid,
-            window_id,
-            &super::menu_raise::describe(Some(self.element_index), "AXPopUpButton", &self.title),
-            super::menu_raise::Menu::Popup,
-            &format!("choosing \"{value}\""),
-            Some(&self.current),
-        );
-        if let (Some(code), Some(data)) = (self.type_select, result.structured_content.as_mut()) {
-            data["type_select"] = serde_json::json!(code);
-        }
-        result
-    }
+        }),
+    )
 }
 
 /// Refusal for a background press or show-menu on `element` when it would
@@ -299,7 +262,7 @@ pub(super) fn background_popup_open_refusal(
     element_index: Option<usize>,
     element: AXUIElementRef,
     windows: &mut crate::windows::OnScreenWindows,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     if is_chromium_web_popup(pid, window_id, element) {
         // A page-drawn dropdown opens its list in the page, which raises no
         // window even when another app's window covers the browser.
@@ -573,7 +536,6 @@ fn select_appkit_popup_by_type_select(
              the window order did not change)."
         ),
         verified: true,
-        type_select: true,
     })
 }
 
@@ -699,12 +661,23 @@ pub(super) fn select_popup_option(
                 }
             }
         }
-        return Err(anyhow::Error::new(PopupMenuWouldRaise {
-            element_index,
-            title: super::menu_raise::label(element),
-            current: popup_shown_value(element),
-            type_select,
-        }));
+        let refusal = super::menu_raise::refusal(
+            pid,
+            window_id,
+            &super::menu_raise::describe(
+                Some(element_index),
+                "AXPopUpButton",
+                &super::menu_raise::label(element),
+            ),
+            super::menu_raise::Menu::Popup,
+            &format!("choosing \"{value}\""),
+            Some(&popup_shown_value(element)),
+        );
+        return Err(match type_select {
+            Some(code) => refusal.with("type_select", code),
+            None => refusal,
+        }
+        .into());
     }
 
     // A menu left open by an earlier click already shows its items, and

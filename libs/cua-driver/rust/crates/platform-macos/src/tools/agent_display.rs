@@ -3,7 +3,11 @@
 
 use std::sync::LazyLock;
 
-use cua_driver_core::{protocol::ToolResult, session_resources::SessionResources, tool::ToolDef};
+use cua_driver_core::{
+    os_backend::{Answer, Refusal},
+    session_resources::SessionResources,
+    tool::ToolDef,
+};
 use serde_json::{json, Value};
 
 use cua_driver_core::tool_args::ArgsExt;
@@ -73,14 +77,14 @@ static OWNED: LazyLock<SessionResources<u32>> = LazyLock::new(|| {
     })
 });
 
-pub(super) async fn agent_display(args: Value) -> ToolResult {
+pub(super) async fn agent_display(args: Value) -> Result<Answer, Refusal> {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     match action {
         "create" => {
             let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
             let (width, height) = match (edge(&args, "width", 1920), edge(&args, "height", 1080)) {
                 (Ok(w), Ok(h)) => (w, h),
-                (Err(e), _) | (_, Err(e)) => return ToolResult::error(e),
+                (Err(e), _) | (_, Err(e)) => return Err(Refusal::failed(e)),
             };
             let name = args
                 .get("name")
@@ -102,13 +106,12 @@ pub(super) async fn agent_display(args: Value) -> ToolResult {
             )
             .await
             {
-                Ok(Ok(info)) => ToolResult::text(format!(
+                Ok(Ok(info)) => Ok(Answer::new(format!(
                     "✅ Created display {} at ({}, {}) {}x{}.",
                     info.display_id, info.x, info.y, info.width, info.height
-                ))
-                .with_structured(info_json(&info)),
-                Ok(Err(error)) => ToolResult::error(format!("agent_display: {error}")),
-                Err(error) => ToolResult::error(format!("agent_display: task failed: {error}")),
+                ), info_json(&info))),
+                Ok(Err(error)) => Err(Refusal::failed(format!("agent_display: {error}"))),
+                Err(error) => Err(Refusal::failed(format!("agent_display: task failed: {error}"))),
             }
         }
         "list" => {
@@ -116,7 +119,7 @@ pub(super) async fn agent_display(args: Value) -> ToolResult {
             let displays: Vec<Value> = virtual_display::list().iter().map(info_json).collect();
             let mut text = format!("{} virtual display(s).", displays.len());
             journal.describe(&mut text);
-            ToolResult::text(text).with_structured(json!({ "displays": displays }))
+            Ok(Answer::new(text, json!({ "displays": displays })))
         }
         "remove" => {
             let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
@@ -128,14 +131,20 @@ pub(super) async fn agent_display(args: Value) -> ToolResult {
                 Some(id) => match virtual_display::remove(id) {
                     Ok(()) => {
                         OWNED.forget(id);
-                        ToolResult::text(format!("✅ Removed display {id}."))
-                            .with_structured(json!({ "display_id": id }))
+                        Ok(Answer::new(
+                            format!("✅ Removed display {id}."),
+                            json!({ "display_id": id }),
+                        ))
                     }
-                    Err(error) => ToolResult::error(format!("agent_display: {error}")),
+                    Err(error) => Err(Refusal::failed(format!("agent_display: {error}"))),
                 },
-                None => ToolResult::error("agent_display: `remove` needs an integer `display_id`"),
+                None => Err(Refusal::failed(
+                    "agent_display: `remove` needs an integer `display_id`",
+                )),
             }
         }
-        _ => ToolResult::error("agent_display: `action` must be create, list or remove"),
+        _ => Err(Refusal::failed(
+            "agent_display: `action` must be create, list or remove",
+        )),
     }
 }

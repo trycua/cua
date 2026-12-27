@@ -164,26 +164,10 @@ pub fn offscreen_window_capture_report() -> AgentOverlayCapture {
     }
 }
 
-/// Record `report` in a `get_window_state` structured payload and return a
-/// plain-text caveat whenever Driver-owned overlay pixels may still appear in
-/// the screenshot.
-pub fn publish_window_overlay_report(
-    structured: &mut serde_json::Value,
-    report: &AgentOverlayCapture,
-) -> Option<String> {
-    structured["agent_overlay_capture"] = serde_json::json!(report);
-    let mut note = String::new();
-    cursor_overlay::capture_exclusion::append_summary_note(&mut note, report);
-    let trimmed = note.trim_start_matches("; ");
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    #[cfg(target_os = "linux")]
     fn tile(pixels: Vec<u8>) -> cursor_overlay::Tile {
         cursor_overlay::Tile {
             session: "residue".into(),
@@ -206,7 +190,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn leftover_artwork_is_told_from_a_white_page() {
         let artwork = tile([[94, 192, 232, 255], [255; 4], [0; 4], [94, 192, 232, 255]].concat());
@@ -218,20 +201,5 @@ mod tests {
         // Only the bottom row is on screen.
         assert!(artwork_left(&artwork, (0, 1), 2, &screen[8..]));
         assert!(!artwork_left(&artwork, (0, 1), 2, &white[8..]));
-    }
-
-    #[test]
-    fn a_window_report_is_published_with_a_caveat_only_when_pixels_may_remain() {
-        let mut structured = json!({"window_id": 7});
-        let clean = AgentOverlayCapture::excluded(HIDDEN_METHOD);
-        assert_eq!(publish_window_overlay_report(&mut structured, &clean), None);
-        assert_eq!(
-            structured["agent_overlay_capture"],
-            json!({"status": "excluded", "method": HIDDEN_METHOD})
-        );
-        let unclean = AgentOverlayCapture::not_excluded("the window did not repaint");
-        let note = publish_window_overlay_report(&mut structured, &unclean).unwrap();
-        assert!(note.contains("the window did not repaint"), "{note}");
-        assert!(!note.starts_with(';'));
     }
 }

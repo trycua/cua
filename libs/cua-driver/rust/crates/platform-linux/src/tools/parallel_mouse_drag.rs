@@ -2,30 +2,19 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use anyhow::{ensure, Context, Result};
-use async_trait::async_trait;
 use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
+    action_record::{ActionTransport, ActualDelivery},
+    os_backend::{DeliveryOutcome, Refusal},
+    tool::ToolDef,
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::impl_::{
-    foreground_budget, linux_input_error, parse_mouse_button, spawn_blocking_bounded,
+    foreground_budget, linux_input_refusal, parse_mouse_button, spawn_blocking_bounded,
     window_local_to_screen, ToolState,
 };
-
-pub struct ParallelMouseDragTool {
-    def: ToolDef,
-    state: Arc<ToolState>,
-}
-
-impl ParallelMouseDragTool {
-    pub(super) fn new(state: Arc<ToolState>) -> Self {
-        Self { def: def(), state }
-    }
-}
 
 fn local_path(item: &Value) -> Result<Vec<(f64, f64)>> {
     if let Some(points) = item["path"].as_array() {
@@ -145,7 +134,7 @@ fn run(
     result.map(drop)
 }
 
-fn def() -> ToolDef {
+pub(super) fn def() -> ToolDef {
     ToolDef {
         name: "parallel_mouse_drag".into(),
         description: "Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. \
@@ -176,53 +165,59 @@ fn def() -> ToolDef {
     }
 }
 
-#[async_trait]
-impl Tool for ParallelMouseDragTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
+pub(super) async fn drag_all(
+    state: Arc<ToolState>,
+    args: Value,
+) -> Result<DeliveryOutcome, Refusal> {
+    let inject = crate::wayland::is_inject_mode();
+    if !inject && crate::wayland::is_wayland() {
+        return Err(Refusal::failed(
+            "parallel_mouse_drag requires the cua-compositor inject socket on Wayland \
+             (set CUA_INJECT_SOCKET to the cua-compositor control socket), \
+             or run the target under X11.",
+        ));
     }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let inject = crate::wayland::is_inject_mode();
-        if !inject && crate::wayland::is_wayland() {
-            return ToolResult::error(
-                "parallel_mouse_drag requires the cua-compositor inject socket on Wayland \
-                 (set CUA_INJECT_SOCKET to the cua-compositor control socket), \
-                 or run the target under X11.",
-            );
-        }
-        let Some(items) = args["drags"].as_array() else {
-            return ToolResult::error("drags[] is required.");
-        };
-        let n = items.len();
-        if n < 2 {
-            return ToolResult::error("parallel_mouse_drag requires at least two drag items.");
-        }
-        // X11 derives the default step count from translated screen positions.
-        // Allow the largest valid path when it has not been translated yet.
-        let budget = items
-            .iter()
-            .map(|item| {
-                foreground_budget(item["steps"].as_u64().unwrap_or(300).min(300) as usize)
-                    + std::time::Duration::from_millis(duration_ms(item))
-            })
-            .max()
-            .unwrap_or_default();
-        let state = self.state.clone();
-        match spawn_blocking_bounded("parallel_mouse_drag", budget, move |req| {
-            run(req, &state, args["drags"].as_array().unwrap(), inject)
+    let Some(items) = args["drags"].as_array() else {
+        return Err(Refusal::failed("drags[] is required."));
+    };
+    let n = items.len();
+    if n < 2 {
+        return Err(Refusal::failed(
+            "parallel_mouse_drag requires at least two drag items.",
+        ));
+    }
+    // X11 derives the default step count from translated screen positions.
+    // Allow the largest valid path when it has not been translated yet.
+    let budget = items
+        .iter()
+        .map(|item| {
+            foreground_budget(item["steps"].as_u64().unwrap_or(300).min(300) as usize)
+                + std::time::Duration::from_millis(duration_ms(item))
         })
-        .await
-        {
-            Ok(Ok(())) if inject => ToolResult::text(format!(
-                "Ran {n} concurrent drags (multi-cursor via cua-compositor)."
-            )),
-            Ok(Ok(())) => ToolResult::text(format!("✅ Ran {n} MPX drag gesture(s) concurrently."))
-                .with_structured(json!({"count": n})),
-            Ok(Err(error)) => linux_input_error(error),
-            Err(error) => ToolResult::error(format!("Task error: {error}")),
-        }
-    }
+        .max()
+        .unwrap_or_default();
+    spawn_blocking_bounded("parallel_mouse_drag", budget, move |req| {
+        run(req, &state, args["drags"].as_array().unwrap(), inject)
+    })
+    .await
+    .map_err(Refusal::task)?
+    .map_err(linux_input_refusal)?;
+    let (transport, text) = if inject {
+        (
+            ActionTransport::LinuxCuaCompositorInject,
+            format!("Ran {n} concurrent drags (multi-cursor via cua-compositor)."),
+        )
+    } else {
+        (
+            ActionTransport::LinuxX11MpxUinput,
+            format!("✅ Ran {n} MPX drag gesture(s) concurrently."),
+        )
+    };
+    Ok(DeliveryOutcome::sent(
+        transport,
+        ActualDelivery::Unknown,
+        text,
+    ))
 }
 
 #[cfg(test)]

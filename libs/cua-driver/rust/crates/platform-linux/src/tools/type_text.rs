@@ -1,29 +1,31 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::typed_text::ReadbackVerdict;
+use cua_driver_core::{
+    action_record::{ActionEffect, ActionTransport, ActualDelivery},
+    desktop_state::spawn_blocking,
+    os_backend::{DeliveryOutcome, Refusal},
+    typed_text::ReadbackVerdict,
+};
 use serde_json::json;
-#[cfg(test)]
-use serde_json::Value;
 use std::fs;
 
+use crate::input::delivery::{background_unavailable_error, BackgroundUnavailable, DeliveryMode};
 use crate::type_text_readback::{
-    type_text_key_events_verdict_result, type_text_structured, type_text_verdict_result,
-    AxTypeContext,
+    type_text_key_events_verdict_result, type_text_verdict_result, AxTypeContext,
 };
 use crate::wayland::gate::{self, InputGate};
 
 use super::impl_::{
-    announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, atspi_write,
-    attach_focus_guard, background_keyboard_refusal, background_virtual_text, focus_by_pixel,
-    focus_nested_inject_target, foreground_structured, inject_terminal_input, input_error_result,
-    is_chromium_embedder, is_popup_keyboard_grab, is_terminal_process, is_webkitgtk_embedder,
-    keys_refused_for_focused_app_while_action_runs, position_named_session_keyboard_cursor,
-    prove_token_element, refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded,
-    stale_observed_element, text_typing_budget, unavailable_chromium_background,
-    unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
-    with_cleanup_warning, KeyRoute,
+    admit_chromium_background, admit_desktop_keys, admit_wayland_focused_input_background,
+    admit_webkit_keyboard_background, announce_keyboard_target, atspi_text_outcome_unknown,
+    atspi_up, atspi_write, background_keyboard_refusal, background_virtual_text, focus_by_pixel,
+    focus_nested_inject_target, inject_terminal_input, input_refusal, is_chromium_embedder,
+    is_popup_keyboard_grab, is_terminal_process, is_webkitgtk_embedder, keyboard_window,
+    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
+    resolve_cursor_key, spawn_blocking_bounded, stale_observed_element, text_typing_budget,
+    with_cleanup_warning, with_focus_guard, with_foreground_report, with_guard_evidence, worked,
+    KeyRoute,
 };
 use super::seat_input;
 use crate::wayland::agent_seat::{
@@ -58,65 +60,61 @@ fn write_with_synthetic_focus<T>(
 /// landed ends the call; a failed FocusOut is a warning on that result.
 fn synthetic_focus_write_result<T>(
     written: SyntheticFocusWrite<T>,
-    delivery: crate::input::delivery::DeliveryMode,
-    delivered: impl FnOnce(T) -> ToolResult,
-) -> Option<ToolResult> {
+    delivered: impl FnOnce(T) -> DeliveryOutcome,
+) -> Option<Result<DeliveryOutcome, Refusal>> {
+    let warning = written.focus_out.map(|error| {
+        format!(
+            "the synthetic FocusOut sent after the write failed ({error:#}), so the \
+            window may still act as focused"
+        )
+    });
     let result = match written.write {
-        Ok(value) => delivered(value),
-        Err(ref error) if crate::atspi::input_may_have_landed(error) => {
-            atspi_text_outcome_unknown(delivery, error)
+        Ok(value) => Ok(delivered(value)),
+        Err(error) if crate::atspi::input_may_have_landed(&error) => {
+            Err(atspi_text_outcome_unknown(&error))
         }
         Err(_) => return None,
     };
-    let warning = written.focus_out.map(|error| {
-        format!("the synthetic FocusOut sent after the write failed ({error:#}), so the window may still act as focused")
-    });
     Some(with_cleanup_warning(result, warning))
 }
 
 #[cfg(test)]
 #[test]
 fn a_failed_focus_out_never_hides_a_write_that_was_sent() {
-    use crate::input::delivery::DeliveryMode;
     let failing_focus_out = || Err(anyhow::anyhow!("X11 connection lost"));
     let attempt = |write: anyhow::Result<()>| {
         let written = write_with_synthetic_focus(|| Ok(()), || write, failing_focus_out)
             .expect("the FocusOut error is kept beside the write, not returned");
         assert!(written.focus_out.is_some());
-        synthetic_focus_write_result(written, DeliveryMode::BackgroundPreferred, |()| {
-            ToolResult::text("Typed 5 character(s) (via AT-SPI with focus workaround).")
-                .with_structured(type_text_structured("ax", 5, false))
+        synthetic_focus_write_result(written, |()| {
+            DeliveryOutcome::sent(
+                ActionTransport::LinuxAtSpiValue,
+                ActualDelivery::Background,
+                "Typed 5 character(s) (via AT-SPI with focus workaround).",
+            )
         })
     };
-    let warned = |wire: &Value| {
-        let text = wire["content"][0]["text"].as_str().unwrap();
+    let warned = |text: &str| {
         assert!(text.contains("Warning: the synthetic FocusOut"), "{text}");
-        assert!(wire["structuredContent"]["warning"]
-            .as_str()
-            .is_some_and(|warning| warning.contains("X11 connection lost")));
+        assert!(text.contains("X11 connection lost"), "{text}");
     };
 
     // Delivered: still a success, so the caller never writes again.
     let delivered = attempt(Ok(())).expect("a delivered write ends the call");
-    assert_ne!(delivered.is_error, Some(true));
-    let wire = serde_json::to_value(&delivered).unwrap();
-    assert_eq!(wire["structuredContent"]["path"], "ax");
-    warned(&wire);
+    warned(&delivered.unwrap().summary);
 
     // Sent and failed: still the unknown outcome, never a plain X11 error.
     let sent = anyhow::Error::new(crate::atspi::InputMayHaveLanded(
         "EditableText.InsertText did not answer in time".into(),
     ));
     let unknown = attempt(Err(sent)).expect("input that may have landed ends the call");
-    assert_eq!(unknown.is_error, Some(true));
-    let wire = serde_json::to_value(&unknown).unwrap();
-    assert_eq!(wire["structuredContent"]["effect"], "unverifiable");
-    assert_eq!(
-        wire["structuredContent"]["delivery"],
-        json!({"mode": "unknown"})
-    );
-    assert!(wire["structuredContent"].get("escalation").is_none());
-    warned(&wire);
+    let unknown = unknown.unwrap_err();
+    warned(&unknown.to_string());
+    let fields = unknown.fields();
+    assert_eq!(fields["effect"], "unverifiable");
+    assert_eq!(fields["delivery"], json!({"mode": "unknown"}));
+    assert!(fields.get("escalation").is_none());
+    assert!(fields["warning"].is_string());
 
     // Nothing written: the next route may run.
     assert!(attempt(Err(anyhow::anyhow!("no editable exposed"))).is_none());
@@ -158,38 +156,34 @@ fn bounded_step(req: crate::input::Request<'_>, cap: std::time::Duration) -> std
 /// widget can be another field, so succeeding there would write into a control
 /// the caller did not name.
 fn targeted_type_failure(
-    delivery: crate::input::delivery::DeliveryMode,
+    delivery: DeliveryMode,
     index: usize,
     terminal: bool,
     error: anyhow::Error,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     if let Some(stale) = stale_observed_element("type_text", index, &error) {
         return Some(stale);
     }
     if crate::atspi::input_may_have_landed(&error) {
-        return Some(atspi_text_outcome_unknown(delivery, &error));
+        return Some(atspi_text_outcome_unknown(&error));
     }
     if delivery.is_foreground() || terminal {
         return None;
     }
-    let unavailable = if error.is::<crate::atspi::native::QtLineEditSetsText>() {
-        crate::input::delivery::BackgroundUnavailable::QtLineEditSetsText
+    let qt = error.is::<crate::atspi::native::QtLineEditSetsText>();
+    Some(background_unavailable_error(if qt {
+        BackgroundUnavailable::QtLineEditSetsText
     } else {
-        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly
-    };
-    Some(crate::input::delivery::background_unavailable_error(
-        unavailable,
-    ))
+        BackgroundUnavailable::FocusedInputOnly
+    }))
 }
 
 /// Whether the target window belongs to a terminal emulator.
 async fn is_terminal_target(pid: u32, xid: u64) -> bool {
     is_terminal_process(pid)
-        || cua_driver_core::desktop_state::spawn_blocking(move || {
-            crate::terminal::is_terminal_window(xid)
-        })
-        .await
-        .unwrap_or(false)
+        || spawn_blocking(move || crate::terminal::is_terminal_window(xid))
+            .await
+            .unwrap_or(false)
 }
 
 struct GatedReadbackHost<'a> {
@@ -289,8 +283,8 @@ fn verify_gated_typing(
 }
 
 /// Poll the written AT-SPI accessible briefly (so async toolkits such as
-/// Firefox/Gecko e10s can post their updated text cache) and build an honest
-/// `ToolResult` from the read-back verdict. Chromium embedders skip trusting
+/// Firefox/Gecko e10s can post their updated text cache) and tell honestly
+/// what the read-back shows. Chromium embedders skip trusting
 /// positive read-back because their bridge can echo writes the renderer never
 /// observed.
 async fn type_text_ax_result_verified(
@@ -300,18 +294,16 @@ async fn type_text_ax_result_verified(
     text: &str,
     route: &str,
     foreground: bool,
-) -> ToolResult {
+) -> DeliveryOutcome {
     let text_len = text.chars().count();
     let chromium_embedder = is_chromium_embedder(pid);
     let verdict = if chromium_embedder {
         ReadbackVerdict::Unverifiable
     } else {
         let text_owned = text.to_owned();
-        cua_driver_core::desktop_state::spawn_blocking(move || {
-            crate::atspi::verify_typed(&written, &text_owned)
-        })
-        .await
-        .unwrap_or(ReadbackVerdict::Unverifiable)
+        spawn_blocking(move || crate::atspi::verify_typed(&written, &text_owned))
+            .await
+            .unwrap_or(ReadbackVerdict::Unverifiable)
     };
     type_text_verdict_result(
         AxTypeContext {
@@ -323,6 +315,23 @@ async fn type_text_ax_result_verified(
         },
         verdict,
     )
+}
+
+/// Real key events on native Wayland: read back where the input gate allows it.
+fn wayland_typed(
+    text_len: usize,
+    route: Option<crate::wayland::keyboard_route::KeyboardVia>,
+    verdict: Option<ReadbackVerdict>,
+) -> DeliveryOutcome {
+    let via = crate::wayland::keyboard_route::via(route);
+    match verdict {
+        Some(verdict) => type_text_key_events_verdict_result(text_len, &via, verdict),
+        None => DeliveryOutcome::sent(
+            ActionTransport::LinuxLibei,
+            ActualDelivery::Foreground,
+            format!("Typed {text_len} character(s){via}."),
+        ),
+    }
 }
 
 /// Qt5 maps its own GUI library; only then is the synthetic-FocusIn bridge
@@ -345,7 +354,7 @@ fn type_text_routes_isolated_background_before_generic_wayland_refusal() {
         .find("seat == Some(Background)")
         .expect("type_text must select agent-seat background delivery");
     let generic = invoke
-        .find("unavailable_wayland_focused_input_background")
+        .find("admit_wayland_focused_input_background")
         .expect("type_text must retain the generic Wayland refusal");
     assert!(
         isolated < generic,
@@ -390,7 +399,7 @@ impl super::backend::Native {
     pub(super) async fn deliver_type_text(
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Text>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let resolved_elem_idx = input.index();
         let cua_driver_core::os_backend::Input {
             call,
@@ -405,13 +414,10 @@ impl super::backend::Native {
         let cua_driver_core::os_backend::Text { text, delay_ms, .. } = action;
         let pacing = crate::input::TypePacing::requested(delay_ms);
         if desktop {
-            if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
-                return refusal;
-            }
+            admit_desktop_keys().await?;
             position_named_session_keyboard_cursor(&self.state, &call, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
-            let path = if wayland { "wayland_focused" } else { "xtest" };
             let result = spawn_blocking_bounded(
                 "desktop type_text",
                 text_typing_budget(&text) + paced_extra(text.chars().count(), pacing),
@@ -424,63 +430,53 @@ impl super::backend::Native {
                 },
             )
             .await;
-            return match result {
-                Ok(Ok(())) => cua_driver_core::os_backend::desktop_input_result(
-                    "Typed text into the focused desktop application.",
-                    path,
-                ),
-                Ok(Err(error)) => input_error_result(error),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
+            worked(result)?;
+            return Ok(DeliveryOutcome::untargeted(
+                if wayland {
+                    ActionTransport::LinuxLibei
+                } else {
+                    ActionTransport::LinuxXTest
+                },
+                "Typed text into the focused desktop application.",
+            ));
         }
         let xid_opt = window_id;
-        let (pid, xid) = match super::impl_::keyboard_window(pid, window_id).await {
-            Ok(target) => target,
-            Err(refusal) => return refusal,
-        };
-        let token = match prove_token_element(pid, &resolved, "type_text").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
-        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
-            return refusal;
-        }
+        let (pid, xid) = keyboard_window(pid, window_id).await?;
+        let token = prove_token_element(pid, &resolved, "type_text").await?;
+        refuse_if_disabled(pid, &resolved, "type_text").await?;
 
         let seat = seat_input::route(delivery);
         if seat == Some(Background) && resolved_elem_idx.is_none() && point.is_none() {
             if xid_opt.is_none() {
-                return seat_input::refusal(
+                return Err(seat_input::refusal(
                     Background,
                     "an exact window_id is required for isolated text",
-                );
+                ));
             }
-            let input = match Input::text(&text, Background) {
-                Ok(input) => input,
-                Err(error) => return seat_input::refusal(Background, error.to_string()),
-            };
+            let input = Input::text(&text, Background)
+                .map_err(|error| seat_input::refusal(Background, error.to_string()))?;
             position_named_session_keyboard_cursor(&self.state, &call, pid, xid, None, None, true)
                 .await;
             return seat_input::send(&call, pid, xid, Background, move || Ok(input)).await;
         }
-        if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-            return refusal;
-        }
+        admit_chromium_background(pid, delivery)?;
         if resolved_elem_idx.is_none() {
-            if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, true) {
-                return refusal;
-            }
+            admit_wayland_focused_input_background(delivery, true)?;
         }
 
         if seat == Some(Foreground) {
             if xid_opt.is_none() {
-                return seat_input::refusal(Foreground, "an exact window_id is required");
+                return Err(seat_input::refusal(
+                    Foreground,
+                    "an exact window_id is required",
+                ));
             }
             // Native editables retain their verifiable, addressed AT-SPI route.
             if !is_chromium_embedder(pid) && !is_webkitgtk_embedder(pid) {
                 if let Some(element) = token.clone() {
                     let idx = element.index;
                     let text_ax = text.clone();
-                    let written = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    let written = spawn_blocking(move || {
                         crate::atspi::type_into_token_target(
                             crate::input::Request::default(),
                             pid,
@@ -492,7 +488,7 @@ impl super::backend::Native {
                     // Sent and failed: typing keys on top would type twice.
                     if let Ok(Err(error)) = &written {
                         if crate::atspi::input_may_have_landed(error) {
-                            return atspi_text_outcome_unknown(delivery, error);
+                            return Err(atspi_text_outcome_unknown(error));
                         }
                     }
                     if let Ok(Ok(written)) = written {
@@ -506,27 +502,21 @@ impl super::backend::Native {
                             true,
                         )
                         .await;
-                        return type_text_ax_result_verified(
+                        return Ok(type_text_ax_result_verified(
                             pid,
                             Some(idx),
                             written,
                             &text,
                             "via targeted AT-SPI",
-                            delivery.is_foreground(),
+                            true,
                         )
-                        .await;
+                        .await);
                     }
                 }
             }
-            let input = match Input::text(&text, Foreground) {
-                Ok(input) => input,
-                Err(error) => return seat_input::refusal(Foreground, error.to_string()),
-            };
-            if let Err(error) =
-                seat_input::focus(&self.state, &call, pid, xid, token.clone(), point).await
-            {
-                return error;
-            }
+            let input = Input::text(&text, Foreground)
+                .map_err(|error| seat_input::refusal(Foreground, error.to_string()))?;
+            seat_input::focus(&self.state, &call, pid, xid, token.clone(), point).await?;
             if call.named_cursor().is_some() {
                 if point.is_none() {
                     position_named_session_keyboard_cursor(
@@ -569,7 +559,7 @@ impl super::backend::Native {
         }) {
             let text_at = text.clone();
             let target = element.clone();
-            let targeted = cua_driver_core::desktop_state::spawn_blocking(move || {
+            let targeted = spawn_blocking(move || {
                 crate::atspi::type_into_token_target(
                     crate::input::Request::default(),
                     pid,
@@ -581,11 +571,11 @@ impl super::backend::Native {
             // Sent and failed: injected keys on top would type twice.
             if let Ok(Err(error)) = &targeted {
                 if crate::atspi::input_may_have_landed(error) {
-                    return atspi_text_outcome_unknown(delivery, error);
+                    return Err(atspi_text_outcome_unknown(error));
                 }
             }
             if let Ok(Ok(written)) = targeted {
-                return type_text_ax_result_verified(
+                return Ok(type_text_ax_result_verified(
                     pid,
                     Some(element.index),
                     written,
@@ -593,35 +583,29 @@ impl super::backend::Native {
                     "via targeted AT-SPI",
                     delivery.is_foreground(),
                 )
-                .await;
+                .await);
             }
         }
         // The private nested compositor can target the owning Wayland client
         // directly. Establish widget-local focus first, without changing the
         // compositor's focused toplevel, so keys reach the addressed control.
         if crate::wayland::is_inject_mode() {
-            if let Err(error) =
-                focus_nested_inject_target(&self.state, &call, pid, xid, token.clone(), point).await
-            {
-                return error;
-            }
+            focus_nested_inject_target(&self.state, &call, pid, xid, token.clone(), point).await?;
             let text_w = text.clone();
-            let result = cua_driver_core::desktop_state::spawn_blocking(move || {
+            spawn_blocking(move || {
                 crate::wayland::inject_type_text(crate::input::Request::default(), pid, &text_w)
             })
-            .await;
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) (focus-free via cua-compositor)."
-                ))
-                .with_structured(type_text_structured(
-                    "key_events",
-                    text_len,
-                    false,
-                )),
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
-            };
+            .await
+            .map_err(Refusal::task)??;
+            return Ok(DeliveryOutcome::sent(
+                if delivery.is_foreground() {
+                    ActionTransport::LinuxCuaCompositorInject
+                } else {
+                    ActionTransport::LinuxXSendEvent
+                },
+                delivery,
+                format!("Typed {text_len} character(s) (focus-free via cua-compositor)."),
+            ));
         }
 
         // ── px form: focus by pixel-click, then type into the now-focused element ──
@@ -631,30 +615,15 @@ impl super::backend::Native {
         // escalates AT-SPI → key events and lands once focused). Reuses the click handler's
         // exact coordinate translation + delivery_mode.
         if let Some(point) = point {
-            if let Some(refusal) = unavailable_webkit_keyboard_background(pid, delivery) {
-                return refusal;
-            }
-
-            if let Err(e) = focus_by_pixel(
-                &self.state,
-                pid,
-                Some(xid),
-                point,
-                delivery.is_foreground(),
-                &call,
-            )
-            .await
-            {
-                return e;
-            }
+            admit_webkit_keyboard_background(pid, delivery)?;
+            let foreground = delivery.is_foreground();
+            focus_by_pixel(&self.state, pid, Some(xid), point, foreground, &call).await?;
             // resolved_elem_idx stays None → the type path below writes to the now-
             // focused element via the background key / AT-SPI rung.
         }
 
         if resolved_elem_idx.is_some() {
-            if let Some(refusal) = unavailable_webkit_keyboard_background(pid, delivery) {
-                return refusal;
-            }
+            admit_webkit_keyboard_background(pid, delivery)?;
         }
 
         // Renderer EditableText writes can update the accessible value without
@@ -700,22 +669,13 @@ impl super::backend::Native {
                         )
                     },
                 )
-                .await;
-                return match result {
-                    Ok(Ok((route, Some(verdict)))) => type_text_key_events_verdict_result(
-                        text_len,
-                        &crate::wayland::keyboard_route::via(route),
-                        verdict,
-                    ),
-                    Ok(Ok((route, None))) => ToolResult::text(format!(
-                        "Typed {text_len} character(s){}.",
-                        crate::wayland::keyboard_route::via(route)
-                    ))
-                    .with_structured(type_text_structured("key_events", text_len, false)),
-                    Ok(Err(error)) => stale_observed_element("type_text", idx, &error)
-                        .unwrap_or_else(|| input_error_result(error)),
-                    Err(error) => ToolResult::error(format!("Task error: {error}")),
-                };
+                .await
+                .map_err(Refusal::task)?;
+                let (route, verdict) = result.map_err(|error| {
+                    stale_observed_element("type_text", idx, &error)
+                        .unwrap_or_else(|| input_refusal(error))
+                })?;
+                return Ok(wayland_typed(text_len, route, verdict));
             }
         }
 
@@ -726,7 +686,7 @@ impl super::backend::Native {
         if let Some(element) = token.clone() {
             let text_at = text.clone();
             let target = element.clone();
-            let (targeted, guard) = match atspi_write(
+            let (targeted, guard) = atspi_write(
                 "type_text",
                 text_typing_budget(&text),
                 delivery,
@@ -734,11 +694,7 @@ impl super::backend::Native {
                 xid,
                 move |req| crate::atspi::type_into_token_target(req, pid, &target, &text_at),
             )
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => return error,
-            };
+            .await?;
             match targeted {
                 Ok(written) => {
                     let result = type_text_ax_result_verified(
@@ -750,7 +706,7 @@ impl super::backend::Native {
                         delivery.is_foreground(),
                     )
                     .await;
-                    return attach_focus_guard(result, guard.as_ref());
+                    return Ok(with_focus_guard(result, guard.as_ref()));
                 }
                 Err(error) => {
                     // VTE has no EditableText, so this write always fails there.
@@ -758,10 +714,10 @@ impl super::backend::Native {
                     terminal = !crate::wayland::is_wayland()
                         && element.observed.role.eq_ignore_ascii_case("terminal")
                         && is_terminal_target(pid, xid).await;
-                    if let Some(result) =
+                    if let Some(refusal) =
                         targeted_type_failure(delivery, element.index, terminal, error)
                     {
-                        return result;
+                        return Err(refusal);
                     }
                 }
             }
@@ -772,9 +728,9 @@ impl super::backend::Native {
         // with a prior `click`/`activate` to focus the intended window.
         if crate::wayland::is_wayland() {
             if !delivery.is_foreground() {
-                return crate::input::delivery::background_unavailable_error(
-                    crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                );
+                return Err(background_unavailable_error(
+                    BackgroundUnavailable::FocusedInputOnly,
+                ));
             }
             let text_w = text.clone();
             let element = token.clone();
@@ -840,27 +796,14 @@ impl super::backend::Native {
                     )
                 },
             )
-            .await;
-            return match result {
-                Ok(Ok((route, Some(verdict)))) => type_text_key_events_verdict_result(
-                    text_len,
-                    &crate::wayland::keyboard_route::via(route),
-                    verdict,
-                ),
-                Ok(Ok((route, None))) => ToolResult::text(format!(
-                    "Typed {text_len} character(s){}.",
-                    crate::wayland::keyboard_route::via(route)
-                ))
-                .with_structured(type_text_structured(
-                    "key_events",
-                    text_len,
-                    false,
-                )),
-                Ok(Err(e)) => resolved_elem_idx
-                    .and_then(|idx| stale_observed_element("type_text", idx, &e))
-                    .unwrap_or_else(|| input_error_result(e)),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
-            };
+            .await
+            .map_err(Refusal::task)?;
+            let (route, verdict) = result.map_err(|error| {
+                resolved_elem_idx
+                    .and_then(|idx| stale_observed_element("type_text", idx, &error))
+                    .unwrap_or_else(|| input_refusal(error))
+            })?;
+            return Ok(wayland_typed(text_len, route, verdict));
         }
 
         // Terminal short-circuit: when the target window's WM_CLASS marks it
@@ -869,60 +812,50 @@ impl super::backend::Native {
         // AT-SPI `insertText` would aim at, but the write never reaches the
         // pty, so the user sees "type acknowledged but nothing appeared".
         // Try pty-master injection first (most reliable), then XTest key
-        // synthesis. Either way the structured response reports
-        // `path: "key_events"` so callers can verify the route taken.
+        // synthesis.
         // A named terminal keeps its first answer: a second lookup that failed
         // would send the text on to the untargeted routes.
         if terminal || is_terminal_target(pid, xid).await {
-            let text_len = text.chars().count();
             let text_t = text.clone();
             let foreground = delivery.is_foreground();
             let cursor_id = resolve_cursor_key(&call);
             let result = spawn_blocking_bounded(
                 "type_text terminal",
                 text_typing_budget(&text) + paced_extra(text_len, pacing),
-                move |req| -> anyhow::Result<(
-                    &'static str,
-                    Option<crate::input::KeyboardDeliveryReport>,
-                )> {
+                move |req| -> anyhow::Result<Option<KeyRoute>> {
                     // pty-master injection is preferred — it skips the X event
                     // queue entirely. Falls through to key events if the terminal
                     // isn't reachable that way (descendant pty unresolvable).
                     if inject_terminal_input(pid, xid, &text_t)? {
-                        return Ok(("pty", None));
+                        return Ok(Some(KeyRoute::Terminal));
                     }
                     if foreground {
-                        crate::interaction::with_x11_foreground(
+                        return crate::interaction::with_x11_foreground(
                             req,
                             xid,
                             crate::input::ForegroundOptions::keyboard(),
                             crate::interaction::session_policy().typing,
                             |req| crate::input::send_type_text_xtest_paced(req, &text_t, pacing),
                         )
-                        .map(|(value, _report)| value)?;
-                        return Ok(("key_events_fg", None));
+                        .map(|((), report)| Some(KeyRoute::Foreground(report)));
                     }
                     // Background: real key events through the XI2 virtual master
                     // keyboard (xterm/gnome-terminal accept them like physical input).
-                    match background_text_route(req, &cursor_id, pid, xid, &text_t, pacing)? {
-                        Some(KeyRoute::Mpx(report)) => {
-                            Ok((crate::input::MPX_UINPUT_PATH, Some(*report)))
-                        }
-                        _ => Ok(("background_unavailable", None)),
-                    }
+                    background_text_route(req, &cursor_id, pid, xid, &text_t, pacing)
                 },
             )
             .await;
-            return match result {
-                Ok(Ok(("background_unavailable", _))) => background_keyboard_refusal(atspi_up()),
-                Ok(Ok((_, Some(report)))) => type_text_mpx_result(text_len, report),
-                Ok(Ok((path, None))) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) (terminal emulator: pty/XTest key events)."
-                ))
-                .with_structured(type_text_structured(path, text_len, false)),
-                Ok(Err(e)) => input_error_result(e),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+            let transport = match worked(result)? {
+                Some(KeyRoute::Mpx(report)) => return type_text_mpx_result(text_len, *report),
+                Some(KeyRoute::Terminal) => ActionTransport::LinuxPty,
+                Some(KeyRoute::Foreground(_)) => ActionTransport::LinuxXTest,
+                _ => return Err(background_keyboard_refusal(atspi_up())),
             };
+            return Ok(DeliveryOutcome::sent(
+                transport,
+                delivery,
+                format!("Typed {text_len} character(s) (terminal emulator: pty/XTest key events)."),
+            ));
         }
         // Foreground means the caller explicitly permits activation: behave like
         // a user. Activate the window and confirm it holds the input focus,
@@ -959,25 +892,18 @@ impl super::backend::Native {
                 },
             )
             .await;
-            return match result {
-                Ok(Ok(((), report))) => {
-                    let mut extra = serde_json::Map::new();
-                    extra.insert("characters".into(), json!(text_len));
-                    ToolResult::text(format!(
-                        "Typed {text_len} character(s) as real key events \
-                         (delivery_mode=foreground, focus_after={}); unconfirmed. Check the image.{}",
-                        report.focus_after.as_str(),
-                        report.focus_note()
-                    ))
-                    .with_structured(foreground_structured(
-                        "key_events_fg",
-                        report,
-                        extra,
-                    ))
-                }
-                Ok(Err(e)) => input_error_result(e),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
-            };
+            let ((), report) = worked(result)?;
+            let outcome = DeliveryOutcome::sent(
+                ActionTransport::LinuxXTest,
+                ActualDelivery::Foreground,
+                format!(
+                    "Typed {text_len} character(s) as real key events \
+                     (delivery_mode=foreground, focus_after={}); unconfirmed. Check the image.{}",
+                    report.focus_after.as_str(),
+                    report.focus_note()
+                ),
+            );
+            return Ok(with_foreground_report(outcome, &report));
         }
 
         // With a focus-free real keyboard available, type where the widget
@@ -986,10 +912,7 @@ impl super::backend::Native {
         // different editable of the app (it "succeeded" into GIMP's wrong entry
         // and VS Code's search box); it stays as the fallback for hosts without
         // the MPX route and for explicit element targets.
-        if !delivery.is_foreground()
-            && resolved_elem_idx.is_none()
-            && crate::input::real_keyboard_input_available()
-        {
+        if resolved_elem_idx.is_none() && crate::input::real_keyboard_input_available() {
             let text_b = text.clone();
             let cursor_id = resolve_cursor_key(&call);
             let result = spawn_blocking_bounded(
@@ -998,13 +921,8 @@ impl super::backend::Native {
                 move |req| background_text_route(req, &cursor_id, pid, xid, &text_b, pacing),
             )
             .await;
-            match result {
-                Ok(Ok(Some(KeyRoute::Mpx(report)))) => {
-                    return type_text_mpx_result(text_len, *report)
-                }
-                Ok(Err(e)) => return input_error_result(e),
-                Err(e) => return ToolResult::error(format!("Task error: {e}")),
-                Ok(Ok(_)) => {}
+            if let Some(KeyRoute::Mpx(report)) = worked(result)? {
+                return type_text_mpx_result(text_len, *report);
             }
         }
 
@@ -1016,82 +934,43 @@ impl super::backend::Native {
         // widget instead: terminals via pty injection, everything else via
         // XSendEvent to the focused window. A focused *editable* (Some(true)) or
         // nothing focused (None) falls through to the existing AT-SPI-first flow.
-        let focus_kind = cua_driver_core::desktop_state::spawn_blocking(move || {
-            crate::atspi::focused_is_editable(pid).ok().flatten()
-        })
-        .await
-        .ok()
-        .flatten();
+        let focus_kind =
+            spawn_blocking(move || crate::atspi::focused_is_editable(pid).ok().flatten())
+                .await
+                .ok()
+                .flatten();
         if focus_kind == Some(false) {
-            if !delivery.is_foreground() {
-                // A spreadsheet cell / canvas / terminal holds the widget focus:
-                // real key events aimed at this window are the only thing that
-                // types there. The XI2 virtual master keyboard delivers them
-                // without touching the user's focus; terminals take the pty.
-                let text_b = text.clone();
-                let cursor_id = resolve_cursor_key(&call);
-                let result = spawn_blocking_bounded(
-                    "background type_text",
-                    text_typing_budget(&text) + paced_extra(text_len, pacing),
-                    move |req| -> anyhow::Result<Option<KeyRoute>> {
-                        if inject_terminal_input(pid, xid, &text_b)? {
-                            return Ok(Some(KeyRoute::Terminal));
-                        }
-                        background_text_route(req, &cursor_id, pid, xid, &text_b, pacing)
-                    },
-                )
-                .await;
-                return match result {
-                    Ok(Ok(Some(KeyRoute::Terminal))) => ToolResult::text(format!(
-                        "Typed {text_len} character(s) into the focused terminal (pty)."
-                    ))
-                    .with_structured(type_text_structured("key_events", text_len, false)),
-                    Ok(Ok(Some(KeyRoute::Mpx(report)))) => type_text_mpx_result(text_len, *report),
-                    Ok(Ok(_)) => background_keyboard_refusal(atspi_up()),
-                    Ok(Err(e)) => input_error_result(e),
-                    Err(e) => ToolResult::error(format!("Task error: {e}")),
-                };
-            }
-            let text_f = text.clone();
+            // A spreadsheet cell / canvas / terminal holds the widget focus:
+            // real key events aimed at this window are the only thing that
+            // types there. The XI2 virtual master keyboard delivers them
+            // without touching the user's focus; terminals take the pty.
+            let text_b = text.clone();
+            let cursor_id = resolve_cursor_key(&call);
             let result = spawn_blocking_bounded(
-                "foreground type_text",
+                "background type_text",
                 text_typing_budget(&text) + paced_extra(text_len, pacing),
-                move |req| {
-                    if inject_terminal_input(pid, xid, &text_f)? {
-                        return Ok(());
+                move |req| -> anyhow::Result<Option<KeyRoute>> {
+                    if inject_terminal_input(pid, xid, &text_b)? {
+                        return Ok(Some(KeyRoute::Terminal));
                     }
-                    // XTest (real input to the focused window), NOT XSendEvent: GTK/Qt
-                    // drop synthetic key events, so a spreadsheet cell / canvas would
-                    // stay empty. The click that gave this widget focus already put it
-                    // under the X input focus, so XTest-to-focus lands correctly.
-                    crate::interaction::with_x11_foreground(
-                        req,
-                        xid,
-                        crate::input::ForegroundOptions::keyboard(),
-                        crate::interaction::session_policy().typing,
-                        |req| crate::input::send_type_text_xtest_paced(req, &text_f, pacing),
-                    )
-                    .map(|(value, _report)| value)
+                    background_text_route(req, &cursor_id, pid, xid, &text_b, pacing)
                 },
             )
             .await;
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) into the focused widget."
-                ))
-                .with_structured(type_text_structured(
-                    "key_events",
-                    text_len,
-                    false,
+            return match worked(result)? {
+                Some(KeyRoute::Terminal) => Ok(DeliveryOutcome::sent(
+                    ActionTransport::LinuxPty,
+                    delivery,
+                    format!("Typed {text_len} character(s) into the focused terminal (pty)."),
                 )),
-                Ok(Err(e)) => input_error_result(e),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                Some(KeyRoute::Mpx(report)) => type_text_mpx_result(text_len, *report),
+                _ => Err(background_keyboard_refusal(atspi_up())),
             };
         }
 
         // Try AT-SPI EditableText first (focus-free, works for Qt6/GTK4).
         let text_clone = text.clone();
-        let (atspi_result, guard) = match atspi_write(
+        let (atspi_result, guard) = atspi_write(
             "type_text",
             text_typing_budget(&text),
             delivery,
@@ -1099,30 +978,20 @@ impl super::backend::Native {
             xid,
             move |req| crate::atspi::type_into_editable_target(req, pid, &text_clone),
         )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => return error,
-        };
+        .await?;
         match atspi_result {
             Ok(written) => {
                 // AT-SPI acknowledged the write; read the exact written
                 // accessible back before claiming the text landed (ATK's
                 // EditableText adaptor returns true unconditionally, so a
                 // silent drop in Firefox/Gecko would otherwise report "Typed").
-                let result = type_text_ax_result_verified(
-                    pid,
-                    None,
-                    written,
-                    &text,
-                    "via AT-SPI",
-                    delivery.is_foreground(),
-                )
-                .await;
-                return attach_focus_guard(result, guard.as_ref());
+                let result =
+                    type_text_ax_result_verified(pid, None, written, &text, "via AT-SPI", false)
+                        .await;
+                return Ok(with_focus_guard(result, guard.as_ref()));
             }
             Err(error) if crate::atspi::input_may_have_landed(&error) => {
-                return atspi_text_outcome_unknown(delivery, &error);
+                return Err(atspi_text_outcome_unknown(&error));
             }
             _ => {
                 // AT-SPI failed (no editable exposed). Qt5 doesn't expose widgets
@@ -1168,14 +1037,14 @@ impl super::backend::Native {
 
         if let Ok(Ok(written)) = qt5_result {
             if let Some(result) =
-                synthetic_focus_write_result(written, delivery, |(chromium_embedder, verdict)| {
+                synthetic_focus_write_result(written, |(chromium_embedder, verdict)| {
                     type_text_verdict_result(
                         AxTypeContext {
                             chromium_embedder,
                             element_index: None,
                             text_len,
                             route: "via AT-SPI with focus workaround",
-                            foreground: delivery.is_foreground(),
+                            foreground: false,
                         },
                         verdict,
                     )
@@ -1186,18 +1055,12 @@ impl super::backend::Native {
             // AT-SPI still didn't work. Fall back to X11 XSendEvent.
         }
 
-        // Track which path the final fallback chain took, so the
-        // structured response stays honest. The closure can't borrow
-        // a local mutably across `spawn_blocking`, so funnel the
-        // decision through the success type instead.
-        // delivery_mode: background (default) = focus-free AT-SPI / XSendEvent;
-        // foreground = activate the window (EWMH), then synthesize REAL key
-        // events to it via XTest — the escalation when background didn't land
-        // (e.g. a GTK dialog whose widget ignores synthetic XSendEvent keys).
+        // Last, the routes for a toolkit with no writable editable: focus-free
+        // all of them, since a foreground call has already typed real keys.
         enum FallbackOutcome {
             Ax(crate::atspi::WrittenEditable),
             Mpx(Box<crate::input::KeyboardDeliveryReport>),
-            Path(&'static str),
+            Sent(ActionTransport),
             BackgroundUnavailable,
         }
         let cursor_id = resolve_cursor_key(&call);
@@ -1208,7 +1071,7 @@ impl super::backend::Native {
             move |req| -> anyhow::Result<FallbackOutcome> {
                 // Terminals: write to the pty master (focus-free, below the toolkit).
                 if inject_terminal_input(pid, xid, &text_fallback)? {
-                    return Ok(FallbackOutcome::Path("key_events"));
+                    return Ok(FallbackOutcome::Sent(ActionTransport::LinuxPty));
                 }
                 // GUI apps: X11 only routes keystrokes to the *focused* toplevel's
                 // focused widget, so background XSendEvent typing doesn't land. Fill
@@ -1223,18 +1086,7 @@ impl super::backend::Native {
                 // Tk apps: use Tk's `send` command (no AT-SPI bridge, so AT-SPI above
                 // returned false). This is the Tk-specific override, like CDP for Chromium.
                 if crate::input::inject_tk_send(&text_fallback).unwrap_or(false) {
-                    return Ok(FallbackOutcome::Path("key_events"));
-                }
-                if delivery.is_foreground() {
-                    crate::interaction::with_x11_foreground(
-                        req,
-                        xid,
-                        crate::input::ForegroundOptions::keyboard(),
-                        crate::interaction::session_policy().typing,
-                        |req| crate::input::send_type_text_xtest_paced(req, &text_fallback, pacing),
-                    )
-                    .map(|(value, _report)| value)?;
-                    return Ok(FallbackOutcome::Path("key_events_fg"));
+                    return Ok(FallbackOutcome::Sent(ActionTransport::LinuxXSendEvent));
                 }
                 // No a11y editable, no pty: real key events through the XI2 virtual
                 // master keyboard are the last focus-free route.
@@ -1244,39 +1096,29 @@ impl super::backend::Native {
                 }
             },
         )
-        .await;
-        let mode_label = if delivery.is_foreground() {
-            "foreground"
-        } else {
-            "background"
-        };
-        match result {
+        .await
+        .map_err(Refusal::task)?;
+        let outcome = result.map_err(|error| {
+            if crate::atspi::input_may_have_landed(&error) {
+                atspi_text_outcome_unknown(&error)
+            } else {
+                input_refusal(error)
+            }
+        })?;
+        let route = "via X11, delivery_mode=background";
+        match outcome {
             // Verify the exact written accessible via read-back (and apply the
             // stricter Chromium AX-echo escalation where appropriate).
-            Ok(Ok(FallbackOutcome::Ax(written))) => {
-                type_text_ax_result_verified(
-                    pid,
-                    None,
-                    written,
-                    &text,
-                    &format!("via X11, delivery_mode={mode_label}"),
-                    delivery.is_foreground(),
-                )
-                .await
+            FallbackOutcome::Ax(written) => {
+                Ok(type_text_ax_result_verified(pid, None, written, &text, route, false).await)
             }
-            Ok(Ok(FallbackOutcome::BackgroundUnavailable)) => {
-                background_keyboard_refusal(atspi_up())
-            }
-            Ok(Ok(FallbackOutcome::Mpx(report))) => type_text_mpx_result(text_len, *report),
-            Ok(Ok(FallbackOutcome::Path(path))) => ToolResult::text(format!(
-                "Typed {text_len} character(s) (via X11, delivery_mode={mode_label})."
-            ))
-            .with_structured(type_text_structured(path, text_len, false)),
-            Ok(Err(e)) if crate::atspi::input_may_have_landed(&e) => {
-                atspi_text_outcome_unknown(delivery, &e)
-            }
-            Ok(Err(e)) => input_error_result(e),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+            FallbackOutcome::BackgroundUnavailable => Err(background_keyboard_refusal(atspi_up())),
+            FallbackOutcome::Mpx(report) => type_text_mpx_result(text_len, *report),
+            FallbackOutcome::Sent(transport) => Ok(DeliveryOutcome::sent(
+                transport,
+                delivery,
+                format!("Typed {text_len} character(s) ({route})."),
+            )),
         }
     }
 }
@@ -1311,47 +1153,57 @@ fn background_text_route(
     }
 }
 
-/// `type_text` result for a delivery through the virtual master keyboard.
+/// What a delivery through the virtual master keyboard typed. Text with skipped
+/// characters is not the text the caller asked for, so it is an error.
 fn type_text_mpx_result(
     text_len: usize,
     report: crate::input::KeyboardDeliveryReport,
-) -> ToolResult {
-    let mut structured = type_text_structured(report.path, text_len, false);
-    for (key, value) in report.to_json().as_object().into_iter().flatten() {
-        structured[key] = value.clone();
-    }
-    structured["delivery_mode"] = json!("background");
-    let outcome = if report.skipped_characters.is_empty() {
+) -> Result<DeliveryOutcome, Refusal> {
+    let skipped = &report.skipped_characters;
+    let typed = if skipped.is_empty() {
         format!("Typed {text_len} character(s)")
     } else {
         "Partial typing result".to_owned()
     };
     let mut text = format!(
-        "{outcome} as real key events {} (delivery_mode=background); \
+        "{typed} as real key events {} (delivery_mode=background); \
          unconfirmed. Check the image.",
         report.route_phrase()
     );
-    if !report.skipped_characters.is_empty() {
+    if !skipped.is_empty() {
         text.push_str(&format!(
             " {} character(s) had no keycode in the current keymap and were skipped: {:?}.",
-            report.skipped_characters.len(),
-            report.skipped_characters.iter().collect::<String>()
+            skipped.len(),
+            skipped.iter().collect::<String>()
         ));
     }
-    if !report.virtual_focus_held || !report.delivery_confirmed {
-        structured["effect"] = json!("suspected_noop");
+    let landed = report.virtual_focus_held && report.delivery_confirmed;
+    if !landed {
         text.push_str(
             " Warning: the target lost the virtual keyboard's focus or the server did \
              not confirm the last key; the text may not have landed.",
         );
     }
     text.push_str(&report.delivery_notes());
-    let result = if report.skipped_characters.is_empty() {
-        ToolResult::text(text)
+    let effect = if landed {
+        ActionEffect::Unverifiable
     } else {
-        ToolResult::error(text)
+        ActionEffect::SuspectedNoop
     };
-    result.with_structured(structured)
+    if !skipped.is_empty() {
+        let mut fields = report.to_json();
+        fields["characters"] = json!(text_len);
+        fields["verified"] = json!(false);
+        fields["effect"] = json!(effect);
+        fields["delivery_mode"] = json!("background");
+        return Err(Refusal::reported(text, fields));
+    }
+    let outcome =
+        DeliveryOutcome::sent(report.transport(), ActualDelivery::Background, text).effect(effect);
+    Ok(match &report.focus_guard {
+        Some(guard) => with_guard_evidence(outcome, guard),
+        None => outcome,
+    })
 }
 
 #[cfg(test)]
@@ -1368,21 +1220,16 @@ fn mpx_type_text_with_skipped_characters_is_an_error() {
         path: crate::input::MPX_UINPUT_PATH,
         grab_popup: None,
     };
-    assert_eq!(type_text_mpx_result(2, report(Vec::new())).is_error, None);
-    let skipped = type_text_mpx_result(2, report(vec!['約']));
-    assert_eq!(skipped.is_error, Some(true));
-    assert!(!format!("{:?}", skipped.content).contains("Typed 2 character(s)"));
-    assert_eq!(
-        skipped.structured_content.unwrap()["skipped_characters"],
-        "約"
-    );
+    assert!(type_text_mpx_result(2, report(Vec::new())).is_ok());
+    let skipped = type_text_mpx_result(2, report(vec!['約'])).unwrap_err();
+    assert!(!skipped.to_string().contains("Typed 2 character(s)"));
+    assert_eq!(skipped.fields()["skipped_characters"], "約");
+    assert_eq!(skipped.fields()["effect"], "unverifiable");
 }
 
 #[cfg(test)]
 #[test]
 fn a_targeted_background_type_failure_never_falls_through_to_another_field() {
-    use crate::input::delivery::DeliveryMode;
-
     let rejected = || anyhow::anyhow!("element 2 is not writable through AT-SPI EditableText");
     for mode in [
         DeliveryMode::BackgroundPreferred,
@@ -1390,8 +1237,7 @@ fn a_targeted_background_type_failure_never_falls_through_to_another_field() {
     ] {
         let result = targeted_type_failure(mode, 2, false, rejected())
             .expect("a rejected background write into the named element must end the call");
-        let structured = result.structured_content.unwrap();
-        assert_eq!(result.is_error, Some(true));
+        let structured = result.fields();
         assert_eq!(structured["code"], "background_unavailable");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["escalation"]["recommended"], "foreground");
@@ -1403,19 +1249,15 @@ fn a_targeted_background_type_failure_never_falls_through_to_another_field() {
         false,
         crate::atspi::native::QtLineEditSetsText.into(),
     )
-    .unwrap()
-    .structured_content
     .unwrap();
+    let qt = qt.fields();
     assert!(qt["detail"].as_str().unwrap().contains("setText"));
 
     let sent = anyhow::Error::new(crate::atspi::InputMayHaveLanded(
         "EditableText.InsertText did not answer in time".into(),
     ));
-    let unknown = targeted_type_failure(DeliveryMode::BackgroundStrict, 2, true, sent)
-        .unwrap()
-        .structured_content
-        .unwrap();
-    assert_eq!(unknown["effect"], "unverifiable");
+    let unknown = targeted_type_failure(DeliveryMode::BackgroundStrict, 2, true, sent).unwrap();
+    assert_eq!(unknown.fields()["effect"], "unverifiable");
 
     assert!(
         targeted_type_failure(DeliveryMode::Foreground, 2, false, rejected()).is_none(),

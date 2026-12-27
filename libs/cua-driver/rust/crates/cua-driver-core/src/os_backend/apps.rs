@@ -230,7 +230,7 @@ pub(super) async fn list<B: OsBackend>(os: &B) -> Result<ToolResult, ToolResult>
     let os = os.clone();
     let apps = crate::desktop_state::spawn_blocking(move || os.applications())
         .await
-        .map_err(super::task_error)?;
+        .map_err(super::Refusal::task)?;
     Ok(report(B::PLATFORM, apps))
 }
 

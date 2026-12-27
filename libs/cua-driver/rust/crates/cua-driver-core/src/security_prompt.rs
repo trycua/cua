@@ -35,10 +35,16 @@
 //!   modal dialog and Wayland layer-shell prompts are not yet enumerated and
 //!   are therefore not detected by this guard.
 
+use crate::{
+    authorization::{ModeBehavior, PermissionMode},
+    os_backend::{DesktopTool, OsBackend, Refusal},
+    protocol::ToolResult,
+    recording::DispatchClick,
+    tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
+};
+use async_trait::async_trait;
 use serde_json::{json, Value};
-
-use crate::authorization::{ModeBehavior, PermissionMode};
-use crate::protocol::ToolResult;
+use std::{future::Future, sync::Arc};
 
 /// The enforcement adapter that owns this refusal.
 pub const ADAPTER_ID: &str = "os_security_prompt";
@@ -314,19 +320,141 @@ pub fn is_consent_alert(content: Option<&AlertContent>, consent_labels: &[String
 
 /// The refusal for input aimed at a prompt of `owner` (its process name), in
 /// the authorization refusal shape.
-pub fn refusal(owner: &str) -> ToolResult {
+pub fn refusal(owner: &str) -> Refusal {
     let message = format!(
         "That window is a system security or consent prompt ({owner}), so nothing was sent. \
          Answering it grants or refuses access on the user's behalf: leave it to the user."
     );
-    ToolResult::error(&message).with_structured(json!({
+    let fields = json!({
         "status": "refused",
         "refusal": {
             "code": SECURITY_PROMPT_PROTECTED,
             "message": message,
             "owner": owner,
         },
-    }))
+    });
+    Refusal::reported(message, fields)
+}
+
+/// A tool the guard can stop. Only well-formed commands need the display-wide
+/// prompt check: polling `check` is the first operation that can enumerate
+/// windows.
+pub trait PromptTarget: Tool {
+    fn invoke_protected(
+        &self,
+        args: Value,
+        check: impl Future<Output = Result<(), Refusal>> + Send,
+        click: Option<Arc<DispatchClick>>,
+    ) -> impl Future<Output = ToolResult> + Send {
+        async move {
+            match check.await {
+                Ok(()) => self.invoke_recorded(args, click).await,
+                Err(refusal) => refusal.into(),
+            }
+        }
+    }
+}
+
+impl<B: OsBackend> PromptTarget for DesktopTool<B> {
+    async fn invoke_protected(
+        &self,
+        args: Value,
+        check: impl Future<Output = Result<(), Refusal>> + Send,
+        click: Option<Arc<DispatchClick>>,
+    ) -> ToolResult {
+        self.invoke_checked(args, check, click).await
+    }
+}
+
+/// Refuses input at tool entry on displays that can't keep synthetic input
+/// away from a prompt. The process check precedes validation, and the
+/// display-wide check follows it.
+pub struct SecurityPromptGuardTool<T> {
+    inner: T,
+    /// The prompt owner a process is, if it is one.
+    owner_of_pid: fn(u32) -> Option<String>,
+    /// The owner of a prompt that a call's input could reach, read on a
+    /// blocking worker. It names one when it can't tell.
+    owner_in_reach: fn(&Value) -> Option<String>,
+}
+
+impl<T: PromptTarget> SecurityPromptGuardTool<T> {
+    pub fn new(
+        inner: T,
+        owner_of_pid: fn(u32) -> Option<String>,
+        owner_in_reach: fn(&Value) -> Option<String>,
+    ) -> Self {
+        Self {
+            inner,
+            owner_of_pid,
+            owner_in_reach,
+        }
+    }
+}
+
+#[async_trait]
+impl<T: PromptTarget> Tool for SecurityPromptGuardTool<T> {
+    fn def(&self) -> &ToolDef {
+        self.inner.def()
+    }
+
+    fn has_independent_input_lane(&self, args: &Value) -> bool {
+        self.inner.has_independent_input_lane(args)
+    }
+
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> ProtectedResourceOwnership {
+        self.inner
+            .protected_resource_ownership(adapter_id, args)
+            .await
+    }
+
+    async fn protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, ProtectedResourceScopeError> {
+        self.inner.protected_resource_scope(adapter_id, args).await
+    }
+
+    async fn validate_protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+        approved_scope: &Value,
+    ) -> Result<(), ProtectedResourceScopeError> {
+        self.inner
+            .validate_protected_resource_scope(adapter_id, args, approved_scope)
+            .await
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        self.invoke_recorded(args, None).await
+    }
+
+    async fn invoke_recorded(&self, args: Value, click: Option<Arc<DispatchClick>>) -> ToolResult {
+        if PromptInput::from_args(&args) == PromptInput::Allow {
+            return self.inner.invoke_recorded(args, click).await;
+        }
+        let pid = args["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+        if let Some(owner) = pid.and_then(self.owner_of_pid) {
+            return refusal(&owner).into();
+        }
+        let (owner_in_reach, checked) = (self.owner_in_reach, args.clone());
+        let check = async move {
+            let owner = crate::desktop_state::spawn_blocking(move || owner_in_reach(&checked))
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::error!("security prompt guard task failed closed: {error}");
+                    Some("linux_security_prompt_check_failed".into())
+                });
+            owner.map_or(Ok(()), |owner| Err(refusal(&owner)))
+        };
+        self.inner.invoke_protected(args, check, click).await
+    }
 }
 
 #[cfg(test)]
@@ -580,10 +708,187 @@ mod tests {
     #[test]
     fn the_refusal_uses_the_authorization_shape() {
         let result = refusal("SecurityAgent");
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.unwrap();
+        let structured = result.fields();
         assert_eq!(structured["status"], "refused");
         assert_eq!(structured["refusal"]["code"], SECURITY_PROMPT_PROTECTED);
         assert_eq!(structured["refusal"]["owner"], "SecurityAgent");
+    }
+
+    #[tokio::test]
+    async fn guard_wrapper_forwards_defaulted_tool_methods() {
+        struct CustomTool {
+            def: ToolDef,
+        }
+
+        #[async_trait]
+        impl Tool for CustomTool {
+            fn def(&self) -> &ToolDef {
+                &self.def
+            }
+
+            fn has_independent_input_lane(&self, args: &Value) -> bool {
+                args.get("independent").and_then(Value::as_bool) == Some(true)
+            }
+
+            async fn protected_resource_ownership(
+                &self,
+                _adapter_id: &str,
+                _args: &Value,
+            ) -> ProtectedResourceOwnership {
+                ProtectedResourceOwnership::DriverOwned
+            }
+
+            async fn protected_resource_scope(
+                &self,
+                _adapter_id: &str,
+                _args: &Value,
+            ) -> Result<Option<Value>, ProtectedResourceScopeError> {
+                Ok(Some(json!({"pid": 77})))
+            }
+
+            async fn validate_protected_resource_scope(
+                &self,
+                _adapter_id: &str,
+                _args: &Value,
+                approved_scope: &Value,
+            ) -> Result<(), ProtectedResourceScopeError> {
+                if approved_scope == &json!({"custom_ok": true}) {
+                    Ok(())
+                } else {
+                    Err("custom validation failure".into())
+                }
+            }
+
+            async fn invoke(&self, _args: Value) -> ToolResult {
+                ToolResult::text("ok")
+            }
+        }
+
+        impl PromptTarget for CustomTool {}
+        let wrapped = SecurityPromptGuardTool::new(
+            CustomTool {
+                def: ToolDef {
+                    name: "drag".into(),
+                    description: "test".into(),
+                    input_schema: json!({"type": "object"}),
+                    read_only: false,
+                    destructive: true,
+                    idempotent: false,
+                    open_world: false,
+                },
+            },
+            |_| None,
+            |_| None,
+        );
+
+        assert!(wrapped.has_independent_input_lane(&json!({"independent": true})));
+        assert!(!wrapped.has_independent_input_lane(&json!({"independent": false})));
+        assert_eq!(
+            wrapped
+                .protected_resource_ownership("adapter", &json!({}))
+                .await,
+            ProtectedResourceOwnership::DriverOwned
+        );
+        assert_eq!(
+            wrapped
+                .protected_resource_scope("adapter", &json!({}))
+                .await,
+            Ok(Some(json!({"pid": 77})))
+        );
+        assert_eq!(
+            wrapped
+                .validate_protected_resource_scope(
+                    "adapter",
+                    &json!({}),
+                    &json!({"custom_ok": true})
+                )
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            wrapped
+                .validate_protected_resource_scope("adapter", &json!({}), &json!({"pid": 77}))
+                .await,
+            Err(ProtectedResourceScopeError::from(
+                "custom validation failure"
+            ))
+        );
+    }
+
+    /// The guard checks the process, then the tool its arguments, and only then
+    /// anything looks at the display. The fakes read their verdicts from the
+    /// call: `display` is what the display check finds.
+    #[tokio::test]
+    async fn the_guard_orders_process_arguments_and_display_checks() {
+        struct Recording(ToolDef);
+
+        #[async_trait]
+        impl Tool for Recording {
+            fn def(&self) -> &ToolDef {
+                &self.0
+            }
+            async fn invoke(&self, _args: Value) -> ToolResult {
+                ToolResult::text("ok")
+            }
+        }
+
+        impl PromptTarget for Recording {
+            async fn invoke_protected(
+                &self,
+                args: Value,
+                check: impl Future<Output = Result<(), Refusal>> + Send,
+                _click: Option<Arc<DispatchClick>>,
+            ) -> ToolResult {
+                if args["element_token"].is_null() {
+                    return ToolResult::error("no token");
+                }
+                match check.await {
+                    Ok(()) => self.invoke(args).await,
+                    Err(refusal) => refusal.into(),
+                }
+            }
+        }
+
+        let guard = SecurityPromptGuardTool::new(
+            Recording(ToolDef {
+                name: "set_value".into(),
+                description: "test".into(),
+                input_schema: json!({"type": "object"}),
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
+            }),
+            |pid| (pid == 4242).then(|| "hyprpolkitagent".to_owned()),
+            |args| {
+                let found = args["display"].as_str().expect("the display was read");
+                assert_ne!(found, "panic");
+                (found != "clear").then(|| found.to_owned())
+            },
+        );
+        let blocked = |owner| serde_json::to_value(ToolResult::from(refusal(owner))).unwrap();
+        let ok = serde_json::to_value(ToolResult::text("ok")).unwrap();
+        let invalid = serde_json::to_value(ToolResult::error("no token")).unwrap();
+        for (args, expected) in [
+            // The display is not read for either of these.
+            (json!({"pid": 1}), invalid),
+            (json!({"pid": 4242}), blocked("hyprpolkitagent")),
+            (
+                json!({"pid": 1, "element_token": "1:0", "display": "gcr-prompter"}),
+                blocked("gcr-prompter"),
+            ),
+            (
+                json!({"pid": 1, "element_token": "1:0", "display": "panic"}),
+                blocked("linux_security_prompt_check_failed"),
+            ),
+            (
+                json!({"pid": 1, "element_token": "1:0", "display": "clear"}),
+                ok.clone(),
+            ),
+            (json!({"pid": 4242, ALLOW_ARG: true}), ok),
+        ] {
+            let result = guard.invoke(args.clone()).await;
+            assert_eq!(serde_json::to_value(result).unwrap(), expected, "{args}");
+        }
     }
 }

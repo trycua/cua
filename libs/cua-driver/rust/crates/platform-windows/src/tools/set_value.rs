@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery, EvidenceKind},
+    os_backend::{DeliveryOutcome, Refusal},
+};
 use serde_json::json;
 
 use super::impl_::{pin_overlay_above, resolve_cursor_key};
@@ -10,7 +13,7 @@ impl super::backend::Native {
     pub(super) async fn deliver_set_value(
         &self,
         input: cua_driver_core::os_backend::Input<Self, String>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Input {
             call,
             action: value,
@@ -27,22 +30,24 @@ impl super::backend::Native {
                 && delivery.is_background()
                 && crate::input::delivery::chromium_window_is_occluded(hwnd)
             {
-                return crate::input::delivery::background_occluded_chromium_error(
+                return Err(crate::input::delivery::background_occluded_chromium_error(
                     hwnd,
                     "set_value",
-                );
+                ));
             }
         }
         if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "set_value").await {
-            return refusal;
+            return Err(refusal);
         }
         let (Some(hwnd), Some(idx), Some(admitted)) = (window_id, index, admitted) else {
-            return ToolResult::error("set_value requires an admitted element target.");
+            return Err(Refusal::failed(
+                "set_value requires an admitted element target.",
+            ));
         };
         if !admitted.is_uia() {
-            return ToolResult::error(
+            return Err(Refusal::failed(
                 "set_value requires a UIA element; MSAA value writes are unsupported.",
-            );
+            ));
         }
 
         // No-raise guard: a WPF/XAML automation peer calls UIElement.Focus() →
@@ -50,11 +55,7 @@ impl super::backend::Native {
         // the target makes that a no-op while the value is still set, so a
         // background SetValue can't steal the user's foreground. Held across the
         // whole write. (No-op for delivery_mode:"foreground".)
-        let _noact =
-            match super::impl_::background_guard(Some(hwnd), delivery.is_background()).await {
-                Ok(guard) => guard,
-                Err(refusal) => return refusal,
-            };
+        let _noact = super::impl_::background_guard(Some(hwnd), delivery.is_background()).await?;
 
         // Glide the agent cursor onto the target element before writing its
         // value, so a value write gets the same visual feedback as a click —
@@ -69,7 +70,7 @@ impl super::backend::Native {
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, Some(&admitted), "set_value")
             {
-                return refusal;
+                return Err(refusal);
             }
             self.state
                 .cursor_registry
@@ -176,27 +177,46 @@ impl super::backend::Native {
             }
         })
         .await;
-        match result {
-            Ok(Ok(SetValueRoute::Pattern(pattern_name))) => {
-                ToolResult::text(format!("✅ Set AXValue on [{idx}] (UIA {pattern_name})."))
+        let uia =
+            |mode, summary| DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode, summary);
+        match result.map_err(Refusal::task)?? {
+            SetValueRoute::Pattern(name) => {
+                // Nothing shows that the provider kept its window back.
+                let mode = if delivery.is_foreground() {
+                    ActualDelivery::Foreground
+                } else {
+                    ActualDelivery::Unknown
+                };
+                let summary = format!("✅ Set AXValue on [{idx}] (UIA {name}).");
+                Ok(uia(mode, summary))
             }
-            Ok(Ok(SetValueRoute::ComboValuePattern)) => ToolResult::text(format!(
-                "Set the UIA value of combo box [{idx}] to '{value}'. This combo box is not a \
-                 native Win32 one, and a UIA value write may change the shown text without \
-                 the app treating it as a selection. Check with get_window_state; if the app \
-                 did not react, click the combo box and then the option."
-            ))
-            .with_structured(json!({ "path": "ax", "verified": false, "effect": "unverifiable" })),
-            Ok(Ok(SetValueRoute::Win32Combo { combo, write })) => {
-                win32_combo_set_value_result(idx, &value, combo, write, call.requested_delivery())
+            SetValueRoute::ComboValuePattern => {
+                let summary = format!(
+                    "Set the UIA value of combo box [{idx}] to '{value}'. This combo box is not a \
+                     native Win32 one, and a UIA value write may change the shown text without \
+                     the app treating it as a selection. Check with get_window_state; if the app \
+                     did not react, click the combo box and then the option."
+                );
+                Ok(uia(delivery.into(), summary))
             }
-            Ok(Ok(SetValueRoute::Win32Edit { edit, write })) => {
-                win32_edit_set_value_result(idx, &value, edit, write, call.requested_delivery())
+            SetValueRoute::Win32Combo { combo, write } => {
+                win32_combo_outcome(idx, &value, combo, write)
             }
-            Ok(Err(e)) => ToolResult::error(e.to_string()),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+            SetValueRoute::Win32Edit { edit, write } => {
+                win32_edit_outcome(idx, &value, edit, write)
+            }
         }
     }
+}
+
+/// Window messages reach a control without focusing or raising it.
+fn win32_message(text: String) -> DeliveryOutcome {
+    DeliveryOutcome::sent(
+        ActionTransport::WindowsPostMessage,
+        ActualDelivery::Background,
+        text.clone(),
+    )
+    .detail(text)
 }
 
 /// How `set_value` wrote the value.
@@ -217,17 +237,12 @@ enum SetValueRoute {
     },
 }
 
-fn win32_edit_set_value_result(
+fn win32_edit_outcome(
     idx: usize,
     value: &str,
     edit: crate::win32::edit::Edit,
     write: crate::win32::edit::EditWrite,
-    requested: cua_driver_core::action_record::RequestedDelivery,
-) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionEvidence, ActionExecutionRecordBuilder, ActionTransport,
-        ActualDelivery, EvidenceKind,
-    };
+) -> Result<DeliveryOutcome, Refusal> {
     let kind = if edit.multiline {
         "multiline edit control"
     } else {
@@ -239,53 +254,34 @@ fn win32_edit_set_value_result(
         // The edit took only part of the value (its text limit truncates
         // EM_REPLACESEL), or something else changed it. The old text is gone
         // either way, so this is a failure, not a success with a caveat.
-        return ToolResult::error(format!(
-            "set_value did not take: the {kind} [{idx}] was sent '{value}' (EM_REPLACESEL) \
-             but reads back '{seen}'. The control may limit its text length. Read the window \
-             before retrying."
-        ))
-        .with_structured(json!({
-            "code": "write_not_applied",
-            "path": "win32_edit",
-            "verified": false,
-            "effect": "mismatch",
-        }));
+        return Err(Refusal::other(
+            "write_not_applied",
+            format!(
+                "set_value did not take: the {kind} [{idx}] was sent '{value}' (EM_REPLACESEL) \
+                 but reads back '{seen}'. The control may limit its text length. Read the window \
+                 before retrying."
+            ),
+            json!({"path": "win32_edit", "verified": false, "effect": "mismatch"}),
+        ));
     }
     let text = if write.unchanged {
         format!("✅ The {kind} [{idx}] already reads '{seen}'; nothing was sent.")
     } else {
         format!("✅ Set {kind} [{idx}] (EM_REPLACESEL, EN_CHANGE). Read back '{seen}'.")
     };
-    let record = ActionExecutionRecordBuilder::new(
-        ActionEffect::Confirmed,
-        ActionTransport::WindowsPostMessage,
-        requested,
-    )
-    // Window messages reach the control without focusing or raising it.
-    .actual_delivery(ActualDelivery::Background)
-    .detail(text.clone())
-    .evidence(ActionEvidence {
-        kind: EvidenceKind::ValueReadback,
-        detail: format!("edit control reads back '{seen}'"),
-    });
-    match record.build() {
-        Ok(record) => ToolResult::text(text).with_action_record(record),
-        Err(error) => ToolResult::error(format!("set_value: invalid action record: {error:?}")),
-    }
+    Ok(win32_message(text).verified(
+        EvidenceKind::ValueReadback,
+        format!("edit control reads back '{seen}'"),
+    ))
 }
 
-fn win32_combo_set_value_result(
+fn win32_combo_outcome(
     idx: usize,
     value: &str,
     combo: crate::win32::combo::Combo,
     write: crate::win32::combo::ComboWrite,
-    requested: cua_driver_core::action_record::RequestedDelivery,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     use crate::win32::combo::ComboWrite;
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionEvidence, ActionExecutionRecordBuilder, ActionTransport,
-        ActualDelivery, EvidenceKind,
-    };
     let kind = if combo.editable {
         "editable combo box"
     } else {
@@ -297,11 +293,8 @@ fn win32_combo_set_value_result(
                 "set_value: the {kind} [{idx}] has no option '{value}'; nothing was changed. \
                  Options: {options:?}."
             );
-            return ToolResult::error(message).with_structured(json!({
-                "code": "option_not_found",
-                "effect": "none",
-                "options": options,
-            }));
+            let fields = json!({"effect": "none", "options": options});
+            return Err(Refusal::other("option_not_found", message, fields));
         }
         ComboWrite::Applied {
             selected,
@@ -335,24 +328,13 @@ fn win32_combo_set_value_result(
              (selected index {readback_index:?}). Check with get_window_state."
         )
     };
-    let effect = if verified {
-        ActionEffect::Confirmed
+    let sent = win32_message(text);
+    Ok(if verified {
+        sent.verified(
+            EvidenceKind::ValueReadback,
+            format!("combo box reads back '{seen}' (index {readback_index:?})"),
+        )
     } else {
-        ActionEffect::Unverifiable
-    };
-    let mut record =
-        ActionExecutionRecordBuilder::new(effect, ActionTransport::WindowsPostMessage, requested)
-            // Window messages reach the control without focusing or raising it.
-            .actual_delivery(ActualDelivery::Background)
-            .detail(text.clone());
-    if verified {
-        record = record.evidence(ActionEvidence {
-            kind: EvidenceKind::ValueReadback,
-            detail: format!("combo box reads back '{seen}' (index {readback_index:?})"),
-        });
-    }
-    match record.build() {
-        Ok(record) => ToolResult::text(text).with_action_record(record),
-        Err(error) => ToolResult::error(format!("set_value: invalid action record: {error:?}")),
-    }
+        sent
+    })
 }

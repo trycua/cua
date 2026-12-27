@@ -10,21 +10,31 @@ mod cursor;
 pub use cursor::CursorCommand;
 mod input;
 pub use input::{
-    desktop_input_result, invalid_pointer_arguments, scale_points, Click, Drag, FocusClick, Hover,
-    Input, Key, Scroll, Text, FOCUS_CLICK_SETTLE,
+    invalid_pointer_arguments, scale_points, Click, Drag, FocusClick, Hover, Input, Key, Scroll,
+    Text, FOCUS_CLICK_SETTLE,
 };
+#[cfg(test)]
+mod boundary_guard;
 mod observation;
+mod refusal;
 mod schema;
+mod types;
 mod window;
 
 pub use apps::{
     launched_process_running, AppList, Applications, Launch, WindowFilter, LAUNCH_EXITED,
     LAUNCH_WITHOUT_WINDOW,
 };
-pub use observation::{append_summary_note, DesktopImage, WindowImage, WindowRead, WindowView};
+pub use observation::{
+    append_summary_note, CapturedFrame, Delivered, DesktopImage, FrameFailure, FrameSize,
+    NativeTree, RawFrame, RawTree, RawWindowObservation, Report, WindowRead, WindowView,
+};
+pub use refusal::Refusal;
+pub use types::{Answer, DeliveryOutcome, Display, Monitors, Pid, WindowId, WindowTarget};
 pub use window::{menu_refusal, ActivateWindow, FrameReadback, Menu, WindowList};
 
 use crate::{
+    action_record::{ActualDelivery, RequestedDelivery},
     browser::platform::BrowserPlatform,
     call::Call,
     clipboard::{register_clipboard_tools, ClipboardBackend},
@@ -32,6 +42,7 @@ use crate::{
     image_utils::ScreenshotEncoding,
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
+    screen_lock::ScreenshotPublish,
     security_prompt::PromptInput,
     tool::{ProtectedResourceScopeError, Tool, ToolDef, ToolRegistry},
     tool_args::parse_typed_input,
@@ -77,22 +88,22 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
 
     /// Refuse a process that input may not reach, before anything about the
     /// target is resolved.
-    fn admit_pid(&self, _pid: u32, _prompt: PromptInput) -> Result<(), ToolResult> {
+    fn admit_pid(&self, _pid: u32, _prompt: PromptInput) -> Result<(), Refusal> {
         Ok(())
     }
 
     fn processes(&self) -> &dyn BrowserPlatform;
     fn applications(&self) -> AppList;
-    async fn launch(&self, launch: Launch) -> ToolResult;
-    async fn kill(&self, pid: u32) -> ToolResult;
-    fn windows(&self, filter: WindowFilter) -> Result<WindowList, ToolResult>;
-    async fn activate(&self, target: ActivateWindow) -> ToolResult;
+    async fn launch(&self, launch: Launch) -> Result<Answer, Refusal>;
+    async fn kill(&self, pid: u32) -> Result<Answer, Refusal>;
+    fn windows(&self, filter: WindowFilter) -> Result<WindowList, Refusal>;
+    async fn activate(&self, target: ActivateWindow) -> Result<Answer, Refusal>;
     fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String>;
     /// The window a menu call means when it names only the app.
     fn default_window(&self, _pid: u32) -> Option<u64> {
         None
     }
-    async fn menu(&self, menu: Menu) -> ToolResult;
+    async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal>;
     const WALK_LIMITS: crate::walk_defaults::WalkLimits;
     /// Capture the primary display and encode it as `encoding`.
     fn capture(
@@ -100,7 +111,7 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
         session: Option<&str>,
         cap: Option<u32>,
         encoding: ScreenshotEncoding,
-    ) -> Result<DesktopImage, ToolResult>;
+    ) -> Result<DesktopImage, Refusal>;
     /// Register an actionable PNG desktop capture and return its `capture_id`.
     fn publish_desktop(
         &self,
@@ -108,25 +119,47 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
         png: Vec<u8>,
         encoded: (u32, u32),
         native: (u32, u32),
-    ) -> Result<Option<String>, ToolResult>;
-    async fn display_info(&self) -> ToolResult;
-    async fn pointer_location(&self) -> ToolResult;
-    async fn observe(&self, request: WindowRead) -> ToolResult;
-    async fn cursor(&self, command: CursorCommand) -> ToolResult;
+    ) -> Result<Option<String>, Refusal>;
+    async fn display_info(&self) -> Result<Display, Refusal>;
+    async fn pointer_location(&self) -> Result<Answer, Refusal>;
+    /// Read one window. Core encodes the image, records the read and writes
+    /// the response.
+    async fn observe(
+        &self,
+        read: &WindowRead,
+    ) -> Result<RawWindowObservation<Self::Snapshot>, Refusal>;
+    /// Admit an encoded window image before any of it leaves the driver, and
+    /// register `png` as a capture actions may name. `png` is `None` when no
+    /// action may refer to the image.
+    fn publish_window(
+        &self,
+        call: &Call,
+        window: WindowTarget,
+        png: Option<Vec<u8>>,
+        size: FrameSize,
+    ) -> Result<ScreenshotPublish<Option<String>>, Refusal>;
+    /// The outcome of a read whose captured image could not be encoded or
+    /// saved: the failure it reports beside the tree, or the end of the call.
+    fn undelivered(
+        &self,
+        window: WindowTarget,
+        error: anyhow::Error,
+    ) -> Result<FrameFailure, Refusal>;
+    async fn cursor(&self, command: CursorCommand) -> Result<Answer, Refusal>;
 
-    async fn click(&self, input: Input<Self, Click>) -> ToolResult;
+    async fn click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal>;
     /// Wait until keys sent next reach the widget a focus click named. An
     /// adapter returns early only on proof that the click was handled or that
     /// the keys queue behind it; without one it waits [`FOCUS_CLICK_SETTLE`].
     async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {
         tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
     }
-    async fn hover(&self, hover: Hover) -> ToolResult;
-    async fn drag(&self, input: Drag) -> ToolResult;
-    async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult;
-    async fn press_key(&self, input: Input<Self, Key>) -> ToolResult;
-    async fn type_text(&self, input: Input<Self, Text>) -> ToolResult;
-    async fn set_value(&self, input: Input<Self, String>) -> ToolResult;
+    async fn hover(&self, hover: Hover) -> Result<DeliveryOutcome, Refusal>;
+    async fn drag(&self, input: Drag) -> Result<DeliveryOutcome, Refusal>;
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal>;
+    async fn press_key(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal>;
+    async fn type_text(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal>;
+    async fn set_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal>;
 
     /// Whether a background window drag can run beside other input.
     fn independent_drag(&self) -> bool {
@@ -155,7 +188,7 @@ impl<B: OsBackend> DesktopTool<B> {
     pub async fn invoke_checked(
         &self,
         args: Value,
-        check: impl Future<Output = Option<ToolResult>>,
+        check: impl Future<Output = Result<(), Refusal>>,
         recorded: Option<Arc<DispatchClick>>,
     ) -> ToolResult {
         self.dispatch(args, check, recorded)
@@ -166,54 +199,68 @@ impl<B: OsBackend> DesktopTool<B> {
     async fn dispatch(
         &self,
         args: Value,
-        check: impl Future<Output = Option<ToolResult>>,
+        check: impl Future<Output = Result<(), Refusal>>,
         recorded: Option<Arc<DispatchClick>>,
     ) -> Result<ToolResult, ToolResult> {
         use Operation::*;
         let os = &self.backend;
         Ok(match self.operation {
             Click => {
-                let mut input = admit(Input::click(os, &args)?, check).await?;
+                let mut input = Input::click(os, &args)?;
+                check.await?;
                 input.action.recorded = recorded;
-                os.click(input).await
+                let requested = input.call.requested_delivery();
+                types::delivered(os.click(input).await, requested)
             }
             Hover => {
                 let hover = input::Hover::parse(&args, B::PLATFORM)?;
                 if let Some(window) = &hover.window {
                     os.admit_pid(window.pid, hover.call.prompt)?;
                 }
-                os.hover(admit(hover, check).await?).await
+                check.await?;
+                let requested = hover.call.requested_delivery();
+                types::delivered(os.hover(hover).await, requested)
             }
             Drag => {
-                os.drag(admit(input::Drag::parse(os, &args)?, check).await?)
-                    .await
+                let drag = input::Drag::parse(os, &args)?;
+                check.await?;
+                let requested = drag.call.requested_delivery();
+                types::delivered(os.drag(drag).await, requested)
             }
             Scroll => {
-                os.scroll(admit(Input::scroll(os, &args)?, check).await?)
-                    .await
+                let input = Input::scroll(os, &args)?;
+                check.await?;
+                let requested = input.call.requested_delivery();
+                types::delivered(os.scroll(input).await, requested)
             }
             PressKey => {
-                os.press_key(admit(Input::key(os, &args)?, check).await?)
-                    .await
+                let input = Input::key(os, &args)?;
+                check.await?;
+                let requested = input.call.requested_delivery();
+                types::delivered(os.press_key(input).await, requested)
             }
             TypeText => {
-                os.type_text(admit(Input::text(os, &args)?, check).await?)
-                    .await
+                let input = Input::text(os, &args)?;
+                check.await?;
+                let requested = input.call.requested_delivery();
+                types::delivered(os.type_text(input).await, requested)
             }
             SetValue => {
-                os.set_value(admit(Input::value(os, &args)?, check).await?)
-                    .await
+                let input = Input::value(os, &args)?;
+                check.await?;
+                let requested = input.call.requested_delivery();
+                types::delivered(os.set_value(input).await, requested)
             }
-            SetCursor => os.cursor(CursorCommand::set(args)?).await,
-            CursorState => os.cursor(CursorCommand::get(&args)?).await,
+            SetCursor => os.cursor(CursorCommand::set(args)?).await?.into(),
+            CursorState => os.cursor(CursorCommand::get(&args)?).await?.into(),
             Desktop => observation::desktop(os, args).await?,
             Window => {
-                os.observe(WindowRead::parse(&args, B::PLATFORM, B::WALK_LIMITS)?)
-                    .await
+                let read = WindowRead::parse(&args, B::PLATFORM, B::WALK_LIMITS)?;
+                observation::window(os, read).await?
             }
             Activate => {
-                os.activate(ActivateWindow::parse(&args, B::PLATFORM)?)
-                    .await
+                let target = ActivateWindow::parse(&args, B::PLATFORM)?;
+                os.activate(target).await?.into()
             }
             ListApps => apps::list(os).await?,
             ListWindows => {
@@ -223,17 +270,24 @@ impl<B: OsBackend> DesktopTool<B> {
                     os.windows(filter).map(|list| list.finish(B::PLATFORM))
                 })
                 .await
-                .map_err(task_error)??
+                .map_err(Refusal::task)??
             }
             Launch => {
                 let launch = apps::Launch::parse(&args)?;
                 crate::desktop_state::desktop().note_activation();
-                os.launch(launch).await
+                os.launch(launch).await?.into()
             }
-            Kill => os.kill(apps::kill_target(os, &args).await?).await,
+            Kill => os.kill(apps::kill_target(os, &args).await?).await?.into(),
             Menu => {
                 let menu = window::Menu::parse(args, |pid| os.default_window(pid))?;
-                os.menu(admit(menu, check).await?).await
+                check.await?;
+                let sent = os.menu(menu).await?;
+                // The system picks how a menu command is delivered.
+                let requested = match sent.record.actual_delivery {
+                    Some(ActualDelivery::Foreground) => RequestedDelivery::Foreground,
+                    _ => RequestedDelivery::Background,
+                };
+                types::delivered(sent, requested)
             }
             SetFrame => window::set_frame(os, parse_typed_input("set_window_frame", args)?).await?,
         })
@@ -270,7 +324,7 @@ impl<B: OsBackend> Tool for DesktopTool<B> {
     }
 
     async fn invoke_recorded(&self, args: Value, click: Option<Arc<DispatchClick>>) -> ToolResult {
-        self.invoke_checked(args, std::future::ready(None), click)
+        self.invoke_checked(args, std::future::ready(Ok(())), click)
             .await
     }
 }
@@ -325,18 +379,4 @@ pub fn register<B: OsBackend>(
     );
     register_clipboard_tools(registry, clipboard);
     add(registry, &[Desktop, SetCursor, CursorState]);
-}
-
-async fn admit<T>(
-    input: T,
-    check: impl Future<Output = Option<ToolResult>>,
-) -> Result<T, ToolResult> {
-    match check.await {
-        Some(refusal) => Err(refusal),
-        None => Ok(input),
-    }
-}
-
-fn task_error(error: tokio::task::JoinError) -> ToolResult {
-    ToolResult::error(format!("Task error: {error}"))
 }

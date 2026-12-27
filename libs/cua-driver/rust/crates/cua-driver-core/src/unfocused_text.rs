@@ -11,8 +11,7 @@
 //! `background_unavailable` instead of reporting dropped characters as sent.
 //! The adapter only reports what it saw ([`UnfocusedTextProbe`]).
 
-use crate::delivery::background_unavailable_result_with_suggestion;
-use crate::protocol::ToolResult;
+use crate::os_backend::Refusal;
 use serde_json::json;
 
 /// Observation of a target window's UI-thread focus state and usable native
@@ -121,11 +120,11 @@ pub fn decide_untargeted_background_text_route(
 /// Build the structured `background_unavailable` refusal returned when an
 /// unfocused window has no unambiguous native text target for untargeted
 /// background `type_text`.
-pub fn unfocused_text_refusal_result(
+pub fn unfocused_text_refusal(
     window_id: u64,
     target_class: &str,
     refusal: UntargetedTextRefusal,
-) -> ToolResult {
+) -> Refusal {
     let (reason, message, suggestion, escalation_reason, usable_count) = match refusal {
         UntargetedTextRefusal::NoTextControl => (
             "unfocused_no_text_control",
@@ -198,20 +197,14 @@ pub fn unfocused_text_refusal_result(
     if let Some(count) = usable_count {
         fields["usable_text_controls"] = json!(count);
     }
-    background_unavailable_result_with_suggestion(
-        message,
-        "background_unavailable",
-        escalation_reason,
-        fields,
-        suggestion,
-    )
+    Refusal::background("background_unavailable", message, escalation_reason, fields)
+        .with("suggestion", suggestion)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::action_record::ActionExecutionRecord;
-    use crate::protocol::Content;
     use cua_driver_contract::ActionEffect;
 
     const FRAME: u64 = 0x100;
@@ -338,12 +331,8 @@ mod tests {
             ),
         ];
         for (refusal, expected_reason, expected_count) in cases {
-            let result = unfocused_text_refusal_result(FRAME, "CuaEditTest", refusal);
-            assert_eq!(result.is_error, Some(true), "{refusal:?}");
-            let structured = result
-                .structured_content
-                .as_ref()
-                .expect("structured refusal");
+            let result = unfocused_text_refusal(FRAME, "CuaEditTest", refusal);
+            let structured = result.fields();
             assert_eq!(structured["code"], "background_unavailable");
             assert_eq!(structured["effect"], "refused");
             assert_eq!(structured["event_kind"], "text_input");
@@ -373,9 +362,7 @@ mod tests {
                 Some("background_unavailable".to_owned())
             );
 
-            let Content::Text { text, .. } = &result.content[0] else {
-                panic!("expected text content");
-            };
+            let text = result.to_string();
             assert!(text.contains("No input was sent."), "{text}");
             assert!(text.contains("element_token"), "{text}");
             assert!(!text.contains("Sent "), "{text}");

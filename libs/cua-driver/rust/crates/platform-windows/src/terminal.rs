@@ -101,7 +101,7 @@ pub(crate) fn type_text_policy(_hwnd: u64, _foreground: bool) -> TypeTextPolicy 
 #[cfg(target_os = "windows")]
 pub(crate) fn native_consolehost_type_text_error(
     hwnd: u64,
-) -> cua_driver_core::protocol::ToolResult {
+) -> cua_driver_core::os_backend::Refusal {
     let class = crate::input::delivery::read_class_name(hwnd);
     native_consolehost_type_text_error_for_class(class)
 }
@@ -109,24 +109,26 @@ pub(crate) fn native_consolehost_type_text_error(
 #[cfg(any(test, target_os = "windows"))]
 fn native_consolehost_type_text_error_for_class(
     class: String,
-) -> cua_driver_core::protocol::ToolResult {
+) -> cua_driver_core::os_backend::Refusal {
     let suggestion = "Use a process or PTY execution channel for console setup, \
                       or launch a terminal host with a verifiable text-input route.";
-    cua_driver_core::protocol::ToolResult::error(format!(
-        "type_text is unavailable for native ConsoleHost window class '{class}': \
+    cua_driver_core::os_backend::Refusal::other(
+        "input_delivery_unavailable",
+        format!(
+            "type_text is unavailable for native ConsoleHost window class '{class}': \
          Windows can accept synthesized Unicode input without delivering it to \
          the prompt, so Cua Driver refuses rather than reporting a false success. \
          {suggestion}"
-    ))
-    .with_structured(serde_json::json!({
-        "code": "input_delivery_unavailable",
-        "target_class": class,
-        "event_kind": "text_input",
-        "effect": "refused",
-        "retryable": false,
-        "alternative_route": "process_or_pty",
-        "suggestion": suggestion,
-    }))
+        ),
+        serde_json::json!({
+            "target_class": class,
+            "event_kind": "text_input",
+            "effect": "refused",
+            "retryable": false,
+            "alternative_route": "process_or_pty",
+            "suggestion": suggestion,
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -170,8 +172,7 @@ mod tests {
 
         let refusal =
             native_consolehost_type_text_error_for_class("ConsoleWindowClass".to_string());
-        assert_eq!(refusal.is_error, Some(true));
-        let structured = refusal.structured_content.expect("structured refusal");
+        let structured = refusal.fields();
         assert_eq!(structured["code"], "input_delivery_unavailable");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["retryable"], false);

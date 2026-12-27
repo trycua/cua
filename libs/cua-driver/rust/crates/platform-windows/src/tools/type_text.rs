@@ -3,9 +3,11 @@
 
 use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::protocol::ToolResult;
 use cua_driver_core::typed_text::{retype_dropped_tail, typed_text_observed};
-use serde_json::json;
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
+    os_backend::{DeliveryOutcome, Refusal},
+};
 
 use super::impl_::{
     focus_cached_element_for_foreground, pin_overlay_above, position_keyboard_cursor,
@@ -16,7 +18,7 @@ impl super::backend::Native {
     pub(super) async fn deliver_type_text(
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Text>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Input {
             call,
             action,
@@ -33,12 +35,14 @@ impl super::backend::Native {
         if desktop {
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
-                Err(error) => return ToolResult::error(error.to_string()),
+                Err(error) => return Err(Refusal::failed(error.to_string())),
             };
             position_keyboard_cursor(&self.state, &call, hwnd, None).await;
             let text_len = text.chars().count();
             if point.is_none() {
-                if let Some(result) = try_focused_document_route(hwnd, None, &text, text_len).await
+                if let Some(result) =
+                    try_focused_document_route(hwnd, None, ActualDelivery::NotApplicable, &text)
+                        .await
                 {
                     return result;
                 }
@@ -46,26 +50,27 @@ impl super::backend::Native {
             return match spawn_blocking(move || crate::input::send_text_synthesized(hwnd, &text))
                 .await
             {
-                Ok(Ok(())) => ToolResult::text(format!(
+                Ok(Ok(())) => Ok(DeliveryOutcome::untargeted(
+                    ActionTransport::WindowsSendInput,
+                    format!(
                     "Typed {text_len} character(s) into the foreground application (scope:desktop)."
-                ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput", "characters": text_len,
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) => foreground_input_error(error, hwnd),
-                Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
+                ),
+                )),
+                Ok(Err(error)) => Err(foreground_input_error(error, hwnd)),
+                Err(error) => Err(Refusal::failed(format!(
+                    "desktop type task failed: {error}"
+                ))),
             };
         }
         use crate::input::delivery::DeliveryMode;
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
         if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "type_text").await {
-            return refusal;
+            return Err(refusal);
         }
 
         let delay_ms = cua_driver_core::pacing::delay(delay_ms);
         let px_focus = point.is_some();
-        let hwnd = match super::impl_::keyboard_target(
+        let hwnd = super::impl_::keyboard_target(
             self,
             pid,
             hwnd_opt,
@@ -73,26 +78,17 @@ impl super::backend::Native {
             &call,
             delivery.is_foreground(),
         )
-        .await
-        {
-            Ok(hwnd) => hwnd,
-            Err(error) => return error,
-        };
+        .await?;
         if elem_idx.is_none() && delivery.is_background() && !px_focus {
             if let Some(refusal) =
                 super::impl_::refuse_if_window_unanswered(hwnd, "type_text").await
             {
-                return refusal;
+                return Err(refusal);
             }
         }
         // SetWindowLongPtr can block on a hung app. Probe before arming this guard.
         let _noact =
-            match super::impl_::background_guard(hwnd_opt, delivery != DeliveryMode::Foreground)
-                .await
-            {
-                Ok(guard) => guard,
-                Err(refusal) => return refusal,
-            };
+            super::impl_::background_guard(hwnd_opt, delivery != DeliveryMode::Foreground).await?;
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
@@ -102,7 +98,7 @@ impl super::backend::Native {
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
             {
-                return refusal;
+                return Err(refusal);
             }
         } else if point.is_none() {
             // Untargeted text still gives a named session visible feedback:
@@ -117,13 +113,13 @@ impl super::backend::Native {
         // an explicit foreground retry cannot bypass the hard refusal.
         match crate::terminal::type_text_policy(hwnd, delivery.is_foreground()) {
             crate::terminal::TypeTextPolicy::Unsupported => {
-                return crate::terminal::native_consolehost_type_text_error(hwnd);
+                return Err(crate::terminal::native_consolehost_type_text_error(hwnd));
             }
             crate::terminal::TypeTextPolicy::ForegroundRequired => {
-                return crate::input::delivery::background_unavailable_error(
+                return Err(crate::input::delivery::background_unavailable_error(
                     hwnd,
                     EventKind::TextInput,
-                );
+                ));
             }
             crate::terminal::TypeTextPolicy::Supported => {}
         }
@@ -143,10 +139,10 @@ impl super::backend::Native {
                 || crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
                 || (elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd)))
         {
-            return crate::input::delivery::background_unavailable_error(
+            return Err(crate::input::delivery::background_unavailable_error(
                 hwnd,
                 EventKind::TextInput,
-            );
+            ));
         }
         // delivery_mode:"foreground" — explicit SendInput Unicode with a brief
         // foreground swap (send_text_synthesized), symmetric with press_key's
@@ -158,7 +154,8 @@ impl super::backend::Native {
         if delivery == DeliveryMode::Foreground {
             if elem_idx.is_none() && point.is_none() {
                 if let Some(result) =
-                    try_focused_document_route(hwnd, Some(pid), &text, text_len).await
+                    try_focused_document_route(hwnd, Some(pid), ActualDelivery::Foreground, &text)
+                        .await
                 {
                     return result;
                 }
@@ -170,22 +167,19 @@ impl super::backend::Native {
                 let (cx, cy) = match admitted.as_ref().map(|element| element.center) {
                     Some(center) => center,
                     None => {
-                        return ToolResult::error(format!(
+                        return Err(Refusal::failed(format!(
                         "Element {idx} not in cache for hwnd={hwnd}. Call get_window_state first."
-                    ))
+                    )))
                     }
                 };
-                let (cx, cy) = match resolve_onscreen_point_with_scroll(
+                let (cx, cy) = resolve_onscreen_point_with_scroll(
                     &admitted,
                     hwnd,
                     idx,
                     cx,
                     cy,
                     "foreground typing",
-                ) {
-                    Ok(point) => point,
-                    Err(result) => return result,
-                };
+                )?;
                 Some((idx, (cx, cy)))
             } else {
                 None
@@ -215,19 +209,11 @@ impl super::backend::Native {
             })
             .await;
             return match r {
-                Ok(Ok(())) => ToolResult::text(format!(
+                Ok(Ok(())) => Ok(DeliveryOutcome::sent(ActionTransport::WindowsSendInput, delivery, format!(
                     "✅ Typed {text_len} char(s) on pid {pid} via SendInput (delivery_mode:foreground)."
-                ))
-                .with_structured(serde_json::json!({
-                    "path": "key_events",
-                    "characters": text_len,
-                    // Foreground SendInput delivered, but with no read-back the
-                    // driver can't confirm the effect → unverifiable. No escalation:
-                    // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
-                    "effect": "unverifiable",
-                })),
-                Ok(Err(e)) => foreground_input_error(e, hwnd),
-                Err(e)     => ToolResult::error(format!("Task error: {e}")),
+                ))),
+                Ok(Err(e)) => Err(foreground_input_error(e, hwnd)),
+                Err(e)     => Err(Refusal::task(e)),
             };
         }
 
@@ -243,7 +229,7 @@ impl super::backend::Native {
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
             {
-                return refusal;
+                return Err(refusal);
             }
             self.state
                 .cursor_registry
@@ -324,9 +310,10 @@ impl super::backend::Native {
             })
             .await;
             let Ok(set_result) = set_result else {
-                return ToolResult::error(
-                    "UIA write task failed. The text may have been applied. Take a fresh snapshot before retrying.",
-                );
+                return Err(Refusal::failed(
+                    "UIA write task failed. The text may have been applied. Take a fresh \
+                    snapshot before retrying.",
+                ));
             };
             if let Some(attempt) = set_result {
                 let ValueAttempt::Written(ValueWrite {
@@ -335,10 +322,10 @@ impl super::backend::Native {
                     provider_failed,
                 }) = attempt
                 else {
-                    return crate::input::delivery::background_unavailable_error(
+                    return Err(crate::input::delivery::background_unavailable_error(
                         hwnd,
                         EventKind::TextInput,
-                    );
+                    ));
                 };
                 let ValueInsertion {
                     value: expected,
@@ -412,30 +399,26 @@ impl super::backend::Native {
                             .to_string(),
                     )
                 };
-                return ToolResult::text(format!(
-                    "{mark} {text_len} char(s) on pid {pid} via UIA ValuePattern \
+                let outcome = value_written(
+                    verified,
+                    delivery,
+                    format!(
+                        "{mark} {text_len} char(s) on pid {pid} via UIA ValuePattern \
                      (element_index=[{idx}]; verify: {verify}).{note}"
-                ))
-                .with_structured({
-                    // `effect` mirrors the UIA read-back: a TRUSTED positive
-                    // read-back is "confirmed"; a deferred provider or an Electron UIA echo
-                    // that we refuse to trust is "unverifiable". Only the echo
-                    // recommends pixel escalation.
-                    let mut s = value_write_structured_result(text_len, verify, verified);
-                    if ax_echo_surface && !provider_failed {
-                        // Electron UIA echo → the element px action is the next rung,
-                        // not foreground (it's a renderer-focus problem, not an
-                        // activation one).
-                        s["escalation"] = serde_json::json!({
-                            "recommended": "px",
-                            "reason": "Electron/web surface — the UIA write was echoed \
-                                       but the renderer may not have observed it. \
-                                       Confirm via the screenshot; if it didn't land, \
-                                       re-type with the element px action (pass x,y to \
-                                       pixel-focus the field, then type)."
-                        });
-                    }
-                    s
+                    ),
+                );
+                // The UIA echo is a renderer-focus problem, not an activation
+                // one: the element px action is the next rung.
+                return Ok(if ax_echo_surface && !provider_failed {
+                    outcome.escalate(
+                        EscalationKind::RetryWithPixelTarget,
+                        "Electron/web surface — the UIA write was echoed but the \
+                            renderer may not have observed it. Confirm via the \
+                            screenshot; if it didn't land, re-type with the element px \
+                            action (pass x,y to pixel-focus the field, then type).",
+                    )
+                } else {
+                    outcome
                 });
             }
             // ValuePattern unavailable or read-only → fall through to the WM_CHAR path.
@@ -448,10 +431,10 @@ impl super::backend::Native {
         //    never raises); otherwise surface background_unavailable so the agent
         //    escalates to delivery_mode:"foreground".
         if elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd) {
-            return crate::input::delivery::background_unavailable_error(
+            return Err(crate::input::delivery::background_unavailable_error(
                 hwnd,
                 EventKind::TextInput,
-            );
+            ));
         }
 
         // 3. Legacy Win32 / GDI / Chromium-IME — PostMessage WM_CHAR, no focus steal.
@@ -569,11 +552,11 @@ impl super::backend::Native {
         .await;
         match result {
             Ok(BackgroundTextOutcome::Refused(refusal, target_class)) => {
-                cua_driver_core::unfocused_text::unfocused_text_refusal_result(
+                Err(cua_driver_core::unfocused_text::unfocused_text_refusal(
                     hwnd,
                     &target_class,
                     refusal,
-                )
+                ))
             }
             Ok(BackgroundTextOutcome::Posted {
                 post_res: Ok(()),
@@ -593,63 +576,82 @@ impl super::backend::Native {
                 // unknowable on WM_CHAR. Keep the action unverifiable so callers
                 // prove final state from a fresh snapshot before any retry.
                 match (&before, &after) {
-                    (Some(_), Some(_)) if observed => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage \
+                    (Some(_), Some(_)) if observed => Ok(DeliveryOutcome::sent(
+                        ActionTransport::WindowsPostMessage,
+                        delivery,
+                        format!(
+                            "📨 Sent {text_len} char(s) to pid {pid} via PostMessage \
                          ({delay_ms}ms delay; the field now contains the \
                          requested text, but the insertion point is not known). Take a \
                          fresh snapshot to verify the intended final value before retrying."
-                    ))
-                    .with_structured(changed_contains_post_message_result(text_len)),
-                    (Some(b), Some(a)) if b == a => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage, but \
+                        ),
+                    )),
+                    (Some(b), Some(a)) if b == a => Ok(DeliveryOutcome::sent(
+                        ActionTransport::WindowsPostMessage,
+                        delivery,
+                        format!(
+                            "📨 Sent {text_len} char(s) to pid {pid} via PostMessage, but \
                          the focused field's value is unchanged: the text was dropped, or it \
                          replaced an identical selection. Take a fresh snapshot before \
                          retrying; if it did not land, retry with delivery_mode:\"foreground\"."
-                    ))
-                    .with_structured(unchanged_post_message_result(text_len)),
-                    (Some(_), Some(_)) => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage, but \
+                        ),
+                    )
+                    .escalate(
+                        EscalationKind::RetryWithForegroundDelivery,
+                        "the field kept its value: re-call with \
+                        delivery_mode:\"foreground\" if a fresh snapshot shows the text \
+                        did not land.",
+                    )),
+                    (Some(_), Some(_)) => Ok(DeliveryOutcome::sent(
+                        ActionTransport::WindowsPostMessage,
+                        delivery,
+                        format!(
+                            "📨 Sent {text_len} char(s) to pid {pid} via PostMessage, but \
                          the focused field's value did not contain the requested text \
                          after dispatch — delivery was incomplete or dropped (e.g. a \
                          VCL/LibreOffice grid not in cell-edit mode). \
                          Retry with delivery_mode:\"foreground\"."
-                    ))
-                    .with_structured(serde_json::json!({
-                        "path": "key_events", "characters": text_len,
-                        "verified": false, "verify": "missing",
-                        "effect": "unverifiable",
-                        "escalation": {
-                            "recommended": "foreground",
-                            "reason": "background insert could not be confirmed — re-call \
-                                       with delivery_mode:\"foreground\" if a screenshot \
-                                       shows the text didn't land."
-                        },
-                    })),
-                    _ => ToolResult::text(format!(
-                        "📨 Sent {text_len} char(s) to pid {pid} via PostMessage \
+                        ),
+                    )
+                    .escalate(EscalationKind::RetryWithForegroundDelivery, UNCONFIRMED)),
+                    _ => Ok(DeliveryOutcome::sent(
+                        ActionTransport::WindowsPostMessage,
+                        delivery,
+                        format!(
+                            "📨 Sent {text_len} char(s) to pid {pid} via PostMessage \
                          ({delay_ms}ms delay; not verified — could not read \
                          the focused field back, e.g. the target isn't foreground or \
                          exposes no ValuePattern). If it didn't land, retry with \
                          delivery_mode:\"foreground\"."
-                    ))
-                    .with_structured(serde_json::json!({
-                        "path": "key_events", "characters": text_len,
-                        "verified": false, "verify": "unreadable",
-                        "effect": "unverifiable",
-                        "escalation": {
-                            "recommended": "foreground",
-                            "reason": "background insert could not be confirmed — re-call \
-                                       with delivery_mode:\"foreground\" if a screenshot \
-                                       shows the text didn't land."
-                        },
-                    })),
+                        ),
+                    )
+                    .escalate(EscalationKind::RetryWithForegroundDelivery, UNCONFIRMED)),
                 }
             }
             Ok(BackgroundTextOutcome::Posted {
                 post_res: Err(e), ..
-            }) => ToolResult::error(e.to_string()),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+            }) => Err(Refusal::failed(e.to_string())),
+            Err(e) => Err(Refusal::task(e)),
         }
+    }
+}
+
+/// Why unconfirmed posted text offers the foreground.
+const UNCONFIRMED: &str =
+    "background insert could not be confirmed — re-call with delivery_mode:\"foreground\" \
+    if a screenshot shows the text didn't land.";
+
+/// A UIA value write; `verified` when the target reads it back.
+fn value_written(
+    verified: bool,
+    mode: impl Into<ActualDelivery>,
+    summary: String,
+) -> DeliveryOutcome {
+    let outcome = DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode, summary);
+    if verified {
+        outcome.verified(EvidenceKind::AccessibilityReadback, "confirmed")
+    } else {
+        outcome
     }
 }
 
@@ -710,12 +712,13 @@ mod exact_text_target_tests {
 async fn try_focused_document_route(
     hwnd: u64,
     expected_pid: Option<u32>,
+    mode: ActualDelivery,
     text: &str,
-    text_len: usize,
-) -> Option<ToolResult> {
+) -> Option<Result<DeliveryOutcome, Refusal>> {
     if crate::input::is_chromium_target_window(hwnd) {
         return None;
     }
+    let text_len = text.chars().count();
     let text = text.to_owned();
     let outcome = spawn_blocking(move || {
         crate::uia::focused_document::try_type_focused_document_append(hwnd, expected_pid, &text)
@@ -726,169 +729,60 @@ async fn try_focused_document_route(
             "focused UIA task failed",
         ),
     );
-    focused_document_tool_result(outcome, text_len)
+    focused_document_typed(outcome, mode, text_len)
 }
 
-fn focused_document_tool_result(
+fn focused_document_typed(
     outcome: crate::uia::focused_document::FocusedDocumentTypeOutcome,
+    mode: ActualDelivery,
     text_len: usize,
-) -> Option<ToolResult> {
+) -> Option<Result<DeliveryOutcome, Refusal>> {
     use crate::uia::focused_document::FocusedDocumentTypeOutcome;
 
-    match outcome {
-        FocusedDocumentTypeOutcome::NotApplicable => None,
-        FocusedDocumentTypeOutcome::Unanswered => Some(ToolResult::error(
+    let (verified, summary) = match outcome {
+        FocusedDocumentTypeOutcome::NotApplicable => return None,
+        FocusedDocumentTypeOutcome::Unanswered => return Some(Err(Refusal::failed(
             "The target did not answer UI Automation in time; nothing was written and no keys were sent. Retry when the app responds.",
+        ))),
+        FocusedDocumentTypeOutcome::Confirmed => (true, format!(
+            "Wrote and verified {text_len} character(s) in the focused Document; caret is after the typed text."
         )),
-        FocusedDocumentTypeOutcome::Confirmed => Some(
-            ToolResult::text(format!(
-                "Wrote and verified {text_len} character(s) in the focused Document; caret is after the typed text."
-            ))
-            .with_structured(json!({
-                "path": "ax",
-                "characters": text_len,
-                "verified": true,
-                "verify": "confirmed",
-                "effect": "confirmed",
-            })),
-        ),
-        FocusedDocumentTypeOutcome::Unknown(stage) => Some(
-            ToolResult::text(format!(
-                "Focused Document text may have been written but could not be verified ({stage}). Inspect the current document before retrying."
-            ))
-            .with_structured(json!({
-                "path": "ax",
-                "characters": text_len,
-                "verified": false,
-                "verify": "unverifiable",
-                "effect": "unverifiable",
-                "retryable": false,
-            })),
-        ),
-    }
+        FocusedDocumentTypeOutcome::Unknown(stage) => (false, format!(
+            "Focused Document text may have been written but could not be verified \
+                ({stage}). Inspect the current document before retrying."
+        )),
+    };
+    Some(Ok(value_written(verified, mode, summary)))
 }
 
 #[cfg(test)]
-mod focused_document_result_tests {
-    use super::focused_document_tool_result;
+mod value_written_tests {
+    use super::*;
     use crate::uia::focused_document::FocusedDocumentTypeOutcome;
     use cua_driver_contract::{ActionEffect, ActionRoute};
-    use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport};
-    use cua_driver_core::protocol::ToolResult;
-    use serde_json::json;
-
-    fn normalize(result: ToolResult) -> cua_driver_contract::ActionResult {
-        let structured = result
-            .structured_content
-            .expect("focused-document result includes structured evidence");
-        let record = ActionExecutionRecord::from_legacy(
-            "type_text",
-            &json!({"scope": "desktop"}),
-            &structured,
-        )
-        .expect("the action dispatcher recognizes the UIA value transport");
-        assert_eq!(record.transport, ActionTransport::WindowsUiaValue);
-        record
-            .public_result()
-            .expect("focused-document action result normalizes")
-    }
 
     #[test]
-    fn focused_document_results_normalize_to_accessibility_with_truthful_effects() {
-        let confirmed = focused_document_tool_result(FocusedDocumentTypeOutcome::Confirmed, 12)
-            .expect("confirmed focused-document output");
-        let confirmed = normalize(confirmed);
-        assert_eq!(confirmed.route, ActionRoute::Accessibility);
-        assert_eq!(confirmed.effect, ActionEffect::Confirmed);
-
-        let unanswered = focused_document_tool_result(FocusedDocumentTypeOutcome::Unanswered, 12)
-            .expect("unanswered focused-document output");
-        assert_eq!(unanswered.is_error, Some(true));
-
-        let unknown = focused_document_tool_result(
-            FocusedDocumentTypeOutcome::Unknown("value read-back failed"),
-            12,
-        )
-        .expect("unknown focused-document output");
-        assert_eq!(
-            unknown.structured_content.as_ref().unwrap()["retryable"],
-            false
-        );
-        let unknown = normalize(unknown);
-        assert_eq!(unknown.route, ActionRoute::Accessibility);
-        assert_eq!(unknown.effect, ActionEffect::Unverifiable);
-    }
-}
-
-fn value_write_structured_result(
-    text_len: usize,
-    verify: &str,
-    verified: bool,
-) -> serde_json::Value {
-    serde_json::json!({
-        "path": "ax",
-        "characters": text_len,
-        "verified": verified,
-        "verify": verify,
-        "effect": if verified { "confirmed" } else { "unverifiable" },
-    })
-}
-
-fn unchanged_post_message_result(text_len: usize) -> serde_json::Value {
-    serde_json::json!({
-        "path": "key_events",
-        "characters": text_len,
-        "verified": false,
-        "verify": "unchanged",
-        "effect": "unverifiable",
-        "escalation": {
-            "recommended": "foreground",
-            "reason": "the field kept its value: re-call with delivery_mode:\"foreground\" if a \
-                       fresh snapshot shows the text did not land."
-        },
-    })
-}
-
-fn changed_contains_post_message_result(text_len: usize) -> serde_json::Value {
-    serde_json::json!({
-        "path": "key_events",
-        "characters": text_len,
-        "verified": false,
-        "verify": "changed_contains",
-        "effect": "unverifiable",
-    })
-}
-
-#[cfg(test)]
-mod post_message_readback_tests {
-    use super::{changed_contains_post_message_result, unchanged_post_message_result};
-
-    #[test]
-    fn an_unchanged_value_is_unverifiable() {
-        let unchanged = unchanged_post_message_result(2);
-        assert_eq!(unchanged["verify"], "unchanged");
-        assert_eq!(unchanged["effect"], "unverifiable");
-    }
-
-    #[test]
-    fn changed_contains_remains_unverifiable_without_retry_escalation() {
-        let result = changed_contains_post_message_result(5);
-        assert_eq!(result["effect"], "unverifiable");
-        assert_eq!(result["verify"], "changed_contains");
-        assert_eq!(result["verified"], false);
-        assert!(result.get("escalation").is_none());
-
-        let record = cua_driver_core::action_record::ActionExecutionRecord::from_legacy(
-            "type_text",
-            &serde_json::json!({"delivery_mode": "background"}),
-            &result,
-        )
-        .expect("changed-and-contains PostMessage result should normalize");
-        let public = serde_json::to_value(record.public_result().expect("valid ActionResult"))
-            .expect("serialize ActionResult");
-        assert_eq!(public["effect"], "unverifiable");
-        assert!(public.get("escalation").is_none());
-        assert!(public.get("evidence").is_none());
+    fn focused_document_results_are_accessibility_with_truthful_effects() {
+        let typed = |outcome| {
+            focused_document_typed(outcome, ActualDelivery::NotApplicable, 12)
+                .expect("an outcome other than NotApplicable answers the call")
+        };
+        for (outcome, effect) in [
+            (
+                FocusedDocumentTypeOutcome::Confirmed,
+                ActionEffect::Confirmed,
+            ),
+            (
+                FocusedDocumentTypeOutcome::Unknown("value read-back failed"),
+                ActionEffect::Unverifiable,
+            ),
+        ] {
+            let public = typed(outcome).unwrap().record.public_result().unwrap();
+            assert_eq!(public.route, ActionRoute::Accessibility);
+            assert_eq!(public.effect, effect);
+            assert!(public.escalation.is_none());
+        }
+        assert!(typed(FocusedDocumentTypeOutcome::Unanswered).is_err());
     }
 }
 
@@ -1102,10 +996,7 @@ fn read_focused_value_uia(expect_pid: u32) -> Option<String> {
 
 #[cfg(test)]
 mod value_write_readback_tests {
-    use super::{
-        classify_value_write_readback, plan_value_insertion, value_write_structured_result,
-        ValueInsertion,
-    };
+    use super::{classify_value_write_readback, plan_value_insertion, ValueInsertion};
 
     #[test]
     fn set_value_error_after_applying_text_still_requires_readback() {
@@ -1216,18 +1107,6 @@ mod value_write_readback_tests {
     fn a_guessed_insertion_point_is_never_confirmed() {
         let verify = classify_value_write_readback(Some("reportx"), "report", "reportx", false);
         assert_eq!(verify, "insertion_point_unknown");
-        let result = value_write_structured_result(1, verify, verify == "confirmed");
-        assert_eq!(result["effect"], "unverifiable");
-        let record = cua_driver_core::action_record::ActionExecutionRecord::from_legacy(
-            "type_text",
-            &serde_json::json!({"delivery_mode": "background"}),
-            &result,
-        )
-        .expect("guessed-insertion ValuePattern result should normalize");
-        let public = serde_json::to_value(record.public_result().expect("valid ActionResult"))
-            .expect("serialize ActionResult");
-        assert_eq!(public["effect"], "unverifiable");
-        assert!(public.get("escalation").is_none());
     }
 
     #[test]
@@ -1253,27 +1132,6 @@ mod value_write_readback_tests {
             classify_value_write_readback(None, "old value", "old valueinserted", true),
             "pending"
         );
-    }
-
-    #[test]
-    fn deferred_publication_remains_unverifiable_without_retry_escalation() {
-        let result = value_write_structured_result(8, "pending", false);
-        assert_eq!(result["effect"], "unverifiable");
-        assert_eq!(result["verify"], "pending");
-        assert_eq!(result["verified"], false);
-        assert!(result.get("escalation").is_none());
-
-        let record = cua_driver_core::action_record::ActionExecutionRecord::from_legacy(
-            "type_text",
-            &serde_json::json!({"delivery_mode": "background"}),
-            &result,
-        )
-        .expect("deferred ValuePattern result should normalize");
-        let public = serde_json::to_value(record.public_result().expect("valid ActionResult"))
-            .expect("serialize ActionResult");
-        assert_eq!(public["effect"], "unverifiable");
-        assert!(public.get("escalation").is_none());
-        assert!(public.get("evidence").is_none());
     }
 
     #[test]

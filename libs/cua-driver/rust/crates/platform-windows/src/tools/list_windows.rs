@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::{protocol::ToolResult, window_target::z_index_from_front_to_back};
+use cua_driver_core::os_backend::{Refusal, WindowFilter, WindowList};
+use cua_driver_core::window_target::z_index_from_front_to_back;
 use serde_json::json;
 
-#[cfg(test)]
-use super::impl_::exact_window_ownership_result;
-
-use cua_driver_core::os_backend::{WindowFilter, WindowList};
-
-pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
+pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, Refusal> {
     let filter_pid = filter.pid;
     let on_screen_only = filter.on_screen_only;
     let mut windows = crate::win32::list_windows(filter_pid);
@@ -90,27 +86,8 @@ fn drop_own_windows(windows: &mut Vec<crate::win32::WindowInfo>, own_pid: u32) {
 
 #[cfg(test)]
 mod list_windows_z_index_tests {
-    use super::{drop_own_windows, exact_window_ownership_result, z_index_from_front_to_back};
+    use super::{drop_own_windows, z_index_from_front_to_back};
     use crate::win32::WindowInfo;
-
-    #[test]
-    fn explicit_pid_hwnd_guard_refuses_wrong_or_stale_owners() {
-        assert!(exact_window_ownership_result(42, 7, Some(42)).is_ok());
-
-        let wrong = exact_window_ownership_result(42, 7, Some(99)).unwrap_err();
-        assert_eq!(wrong.is_error, Some(true));
-        assert_eq!(
-            wrong.structured_content.as_ref().unwrap()["code"],
-            "window_target_mismatch"
-        );
-        assert_eq!(wrong.structured_content.as_ref().unwrap()["owner_pid"], 99);
-
-        let stale = exact_window_ownership_result(42, 7, None).unwrap_err();
-        assert_eq!(
-            stale.structured_content.as_ref().unwrap()["code"],
-            "window_target_not_found"
-        );
-    }
 
     fn window(hwnd: u64, pid: u32) -> WindowInfo {
         WindowInfo {

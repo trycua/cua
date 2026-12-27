@@ -350,17 +350,21 @@ impl BrowserTool {
         let prepared = self.engine.prepare(&caller, ask).await;
         let (prepared, window) = prepared.map_err(|refusal| {
             if refusal.code != Code::BackgroundUnavailable {
-                return refusal.into();
+                return ToolResult::from(refusal);
             }
-            crate::delivery::background_unavailable_result_with_suggestion(
-                format!("browser_prepare refused: {}", refusal.message),
+            crate::os_backend::Refusal::background(
                 refusal.code.as_str(),
+                format!("browser_prepare refused: {}", refusal.message),
                 refusal.message.clone(),
                 json!({"status":"refused", "refusal":refusal}),
+            )
+            .with(
+                "suggestion",
                 "Not blocked: use get_window_state on this window and act through the \
                  accessibility tree (set_value, click by element token). Use \
                  delivery_mode:\"foreground\" only if that fails and nobody is using the screen.",
             )
+            .into()
         })?;
         let (action, done, bound, next) = match prepared {
             Prepared::Already => (

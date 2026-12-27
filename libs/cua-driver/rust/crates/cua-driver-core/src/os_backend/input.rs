@@ -4,7 +4,7 @@
 //! Resolve a command once, before the adapter can move the pointer or send
 //! keys. The retained element stays in its native snapshot representation.
 
-use super::OsBackend;
+use super::{OsBackend, Refusal};
 use crate::{
     call::{Call, Pixels},
     delivery::DeliveryMode,
@@ -194,12 +194,6 @@ impl<B: OsBackend> Input<B, String> {
         }
         Ok(input)
     }
-}
-
-/// Desktop injection is not a readback of the recipient.
-pub fn desktop_input_result(message: impl Into<String>, path: &str) -> ToolResult {
-    ToolResult::text(message.into())
-        .with_structured(json!({"scope":"desktop","path":path,"effect":"unverifiable"}))
 }
 
 pub fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
@@ -492,31 +486,27 @@ impl FocusClick<'_> {
         call
     }
 
-    pub async fn send<B: OsBackend>(&self, os: &B, foreground: bool) -> Result<(), ToolResult> {
+    pub async fn send<B: OsBackend>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
         let call = self.call(foreground);
         os.admit_pid(self.pid, call.prompt)?;
         let focus_only = B::PLATFORM == Platform::Macos && !foreground;
-        let result = os
-            .click(Input {
-                call,
-                action: Click {
-                    button: "left".into(),
-                    count: 1,
-                    modifiers: Vec::new(),
-                    action: if focus_only { "focus" } else { "press" }.into(),
-                    debug_image_out: None,
-                    recorded: None,
-                },
-                desktop: false,
-                pid: self.pid,
-                window_id: self.window_id,
-                element: ResolvedElement::None,
-                point: Some(self.point),
-            })
-            .await;
-        if result.is_error == Some(true) {
-            return Err(result);
-        }
+        os.click(Input {
+            call,
+            action: Click {
+                button: "left".into(),
+                count: 1,
+                modifiers: Vec::new(),
+                action: if focus_only { "focus" } else { "press" }.into(),
+                debug_image_out: None,
+                recorded: None,
+            },
+            desktop: false,
+            pid: self.pid,
+            window_id: self.window_id,
+            element: ResolvedElement::None,
+            point: Some(self.point),
+        })
+        .await?;
         if !crate::desktop_state::DesktopMode::foreground() {
             os.settle_focus_click(self.window_id, foreground).await;
         }

@@ -8,10 +8,12 @@ use cua_driver_core::{
     browser::platform::BrowserPlatform,
     image_utils::ScreenshotEncoding,
     os_backend::{
-        ActivateWindow, AppList, Click, CursorCommand, DesktopImage, Drag, FrameReadback, Hover,
-        Input, Key, Launch, Menu, OsBackend, Scroll, Text, WindowFilter, WindowList, WindowRead,
+        ActivateWindow, Answer, AppList, Click, CursorCommand, DeliveryOutcome, DesktopImage,
+        Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, Launch, Menu,
+        OsBackend, RawWindowObservation, Refusal, Scroll, Text, WindowFilter, WindowList,
+        WindowRead, WindowTarget,
     },
-    protocol::ToolResult,
+    screen_lock::ScreenshotPublish,
 };
 use std::sync::Arc;
 
@@ -58,20 +60,20 @@ impl OsBackend for Native {
         &self,
         pid: u32,
         prompt: cua_driver_core::security_prompt::PromptInput,
-    ) -> Result<(), ToolResult> {
+    ) -> Result<(), Refusal> {
         crate::security_prompt::refuse_pid(prompt, pid as i32)
     }
     fn processes(&self) -> &dyn BrowserPlatform {
         &crate::browser::MacOsBrowserPlatform
     }
-    async fn cursor(&self, command: CursorCommand) -> ToolResult {
+    async fn cursor(&self, command: CursorCommand) -> Result<Answer, Refusal> {
         let _invalidate = matches!(command, CursorCommand::Set { .. })
             .then(crate::windows::InvalidateWindowCacheGuard::new);
         super::cursor_tools::controls(&self.state)
             .apply(command)
             .await
     }
-    async fn click(&self, input: Input<Self, Click>) -> ToolResult {
+    async fn click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = if click_defers_window_cache_invalidation(
             input.desktop,
             input.index().is_some(),
@@ -85,11 +87,11 @@ impl OsBackend for Native {
     }
     /// The focus click already read the focused element back.
     async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {}
-    async fn hover(&self, hover: Hover) -> ToolResult {
+    async fn hover(&self, hover: Hover) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.move_pointer(hover).await
     }
-    async fn press_key(&self, input: Input<Self, Key>) -> ToolResult {
+    async fn press_key(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = if !input.desktop
             && input.point.is_none()
             && !input.call.delivery.is_foreground()
@@ -101,33 +103,63 @@ impl OsBackend for Native {
         };
         self.deliver_press_key(input).await
     }
-    async fn type_text(&self, input: Input<Self, Text>) -> ToolResult {
+    async fn type_text(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_type_text(input).await
     }
-    async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult {
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_scroll(input).await
     }
-    async fn drag(&self, drag: Drag) -> ToolResult {
+    async fn drag(&self, drag: Drag) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_drag(drag).await
     }
-    async fn set_value(&self, input: Input<Self, String>) -> ToolResult {
+    async fn set_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.deliver_set_value(input).await
     }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
         super::get_window_state::WALK_LIMITS;
-    async fn observe(&self, request: WindowRead) -> ToolResult {
-        self.observe_window(request).await
+    async fn observe(
+        &self,
+        read: &WindowRead,
+    ) -> Result<RawWindowObservation<Self::Snapshot>, Refusal> {
+        self.observe_window(read).await
+    }
+    fn publish_window(
+        &self,
+        call: &cua_driver_core::call::Call,
+        window: WindowTarget,
+        png: Option<Vec<u8>>,
+        size: FrameSize,
+    ) -> Result<ScreenshotPublish<Option<String>>, Refusal> {
+        let bindings = &self.state.capture_bindings;
+        png.map(|png| bindings.publish_window(call, window, png, size))
+            .transpose()
+            .map(ScreenshotPublish::Published)
+    }
+    fn undelivered(
+        &self,
+        window: WindowTarget,
+        error: anyhow::Error,
+    ) -> Result<FrameFailure, Refusal> {
+        let error = super::px_frame::PxFrameError::CaptureUnavailable {
+            window_id: window.window.0 as u32,
+            reason: error.to_string(),
+        };
+        tracing::warn!(
+            "Screenshot frame could not be delivered for window {}: {error:?}",
+            window.window.0
+        );
+        Ok(super::get_window_state::frame_failure(&error, false))
     }
     fn capture(
         &self,
         session: Option<&str>,
         cap: Option<u32>,
         encoding: ScreenshotEncoding,
-    ) -> Result<DesktopImage, ToolResult> {
+    ) -> Result<DesktopImage, Refusal> {
         self.capture_desktop(session, cap, encoding)
     }
     fn publish_desktop(
@@ -136,22 +168,22 @@ impl OsBackend for Native {
         png: Vec<u8>,
         encoded: (u32, u32),
         native: (u32, u32),
-    ) -> Result<Option<String>, ToolResult> {
+    ) -> Result<Option<String>, Refusal> {
         self.state
             .capture_bindings
             .publish_desktop(call, png, encoded, native)
             .map(Some)
     }
-    async fn display_info(&self) -> ToolResult {
-        super::get_desktop_state::display_metadata().await
+    async fn display_info(&self) -> Result<Display, Refusal> {
+        super::get_desktop_state::display_metadata()
     }
-    async fn pointer_location(&self) -> ToolResult {
+    async fn pointer_location(&self) -> Result<Answer, Refusal> {
         super::get_desktop_state::pointer_metadata().await
     }
-    fn windows(&self, filter: WindowFilter) -> Result<WindowList, ToolResult> {
+    fn windows(&self, filter: WindowFilter) -> Result<WindowList, Refusal> {
         super::list_windows::windows(filter)
     }
-    async fn activate(&self, target: ActivateWindow) -> ToolResult {
+    async fn activate(&self, target: ActivateWindow) -> Result<Answer, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.bring_to_front(target).await
     }
@@ -175,11 +207,11 @@ impl OsBackend for Native {
             })
             .collect()
     }
-    async fn launch(&self, launch: Launch) -> ToolResult {
+    async fn launch(&self, launch: Launch) -> Result<Answer, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::launch_app::launch(launch).await
     }
-    async fn kill(&self, pid: u32) -> ToolResult {
+    async fn kill(&self, pid: u32) -> Result<Answer, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::kill_app::kill(pid).await
     }
@@ -187,7 +219,7 @@ impl OsBackend for Native {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::set_window_frame::set_frame(input)
     }
-    async fn menu(&self, menu: Menu) -> ToolResult {
+    async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         super::invoke_menu::menu(menu).await
     }

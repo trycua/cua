@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::{Answer, Refusal};
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
 use serde_json::{json, Value};
 
-use super::impl_::{
-    attach_focus_guard, chromium_family_program, exec_basename, window_record_json,
-};
+use super::impl_::{chromium_family_program, exec_basename, window_record_json};
 
 /// Spawn a launcher command line (an executable plus arguments, e.g. an XDG
 /// `Exec=` value with field codes stripped) in the background and return the
@@ -274,13 +272,15 @@ mod launch_app_tests {
             webkit_inspector_port: None,
         })
         .await;
-        assert_eq!(result.is_error, Some(true));
-        let text = serde_json::to_value(&result.content).unwrap()[0]["text"].clone();
-        assert_eq!(text, "Provide at least one of: launch_path, name, or urls.");
+        let message = result.unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "Provide at least one of: launch_path, name, or urls."
+        );
     }
 }
 
-pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolResult {
+pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Result<Answer, Refusal> {
     let cua_driver_core::os_backend::Launch {
         launch_path: launch_path_opt,
         name: name_opt,
@@ -289,7 +289,9 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         ..
     } = launch;
     if launch_path_opt.is_none() && name_opt.is_none() && urls.is_empty() {
-        return ToolResult::error("Provide at least one of: launch_path, name, or urls.");
+        return Err(Refusal::failed(
+            "Provide at least one of: launch_path, name, or urls.",
+        ));
     }
 
     // X11 window managers activate a newly mapped window, which takes the
@@ -448,7 +450,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                             " The launcher handed the request to another process \
                                  (a wrapper or D-Bus activation); the window belongs to pid {pid}."
                         ));
-                        ToolResult::text(text).with_structured(structured)
+                        Ok(Answer::new(text, structured))
                     }
                     None => {
                         // The launcher exited (D-Bus activation or a failed
@@ -458,11 +460,11 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                         // have no pid, no window, and no way to know the app
                         // actually started. Report a typed refusal instead
                         // of a `pid: null` shape that reads as success.
-                        launch_handoff_timeout_result(
+                        Err(launch_handoff_timeout(
                             &name,
                             launcher_pid,
                             LAUNCH_HANDOFF_BUDGET.as_secs(),
-                        )
+                        ))
                     }
                 }
             } else {
@@ -470,28 +472,31 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                     text.push(' ');
                     text.push_str(cua_driver_core::os_backend::LAUNCH_WITHOUT_WINDOW);
                 }
-                ToolResult::text(text).with_structured(structured)
+                Ok(Answer::new(text, structured))
             };
-            let wait = launch_focus_wait(true, outcome.is_error == Some(true), has_windows);
+            let wait = launch_focus_wait(true, outcome.is_err(), has_windows);
             (outcome, wait)
         }
         Ok(Ok((message, None, name))) => (
-            ToolResult::text(message).with_structured(json!({
-                "pid": Value::Null,
-                "bundle_id": Value::Null,
-                "name": name,
-                "running": Value::Null,
-                "active": false,
-                "windows": [],
-            })),
+            Ok(Answer::new(
+                message,
+                json!({
+                    "pid": Value::Null,
+                    "bundle_id": Value::Null,
+                    "name": name,
+                    "running": Value::Null,
+                    "active": false,
+                    "windows": [],
+                }),
+            )),
             launch_focus_wait(true, false, false),
         ),
         Ok(Err(e)) => (
-            ToolResult::error(format!("Failed to launch: {e}")),
+            Err(Refusal::failed(format!("Failed to launch: {e}"))),
             launch_focus_wait(child_spawned, true, false),
         ),
         Err(e) => (
-            ToolResult::error(format!("Task error: {e}")),
+            Err(Refusal::task(e)),
             launch_focus_wait(child_spawned, true, false),
         ),
     };
@@ -501,7 +506,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     let until = (!focus_wait.is_zero())
         .then(|| cua_driver_core::desktop_state::foreground::operation_deadline(focus_wait));
     let focus_guard = restore_launch_focus(focus, until).await;
-    attach_launch_focus_guard(outcome, focus_guard.as_ref())
+    with_launch_focus(outcome, focus_guard.as_ref())
 }
 
 /// How long to wait for a newly mapped window or focus shift after an async
@@ -551,19 +556,38 @@ async fn restore_launch_focus(
     .ok()
 }
 
-fn attach_launch_focus_guard(
-    result: ToolResult,
+/// Say what the launch did to the user's focus. An error says so only when the
+/// focus moved or a popup grab appeared, so ordinary launch failures keep
+/// their plain message.
+fn with_launch_focus(
+    outcome: Result<Answer, Refusal>,
     report: Option<&crate::input::FocusGuardReport>,
-) -> ToolResult {
-    // On errors and hand-off timeouts, attach the report only when focus moved
-    // or a popup grab appeared so ordinary launch failures keep their existing
-    // payload shape (including `structured_content: None`).
-    let report = if result.is_error == Some(true) {
-        report.filter(|guard| guard.changed || guard.grab_held_by.is_some())
-    } else {
-        report
+) -> Result<Answer, Refusal> {
+    let Some(report) = report else {
+        return outcome;
     };
-    attach_focus_guard(result, report)
+    let note = report.summary().trim().to_owned();
+    match outcome {
+        Ok(mut answer) => {
+            report.add_to(&mut answer.facts);
+            Ok(if note.is_empty() {
+                answer
+            } else {
+                answer.note(note)
+            })
+        }
+        Err(refusal) if !report.changed && report.grab_held_by.is_none() => Err(refusal),
+        Err(refusal) => {
+            let mut refusal = match refusal {
+                Refusal::Failed(error) => Refusal::reported(error.to_string(), json!({})),
+                refusal => refusal,
+            };
+            if let Refusal::Blocked { fields, .. } = &mut refusal {
+                report.add_to(fields);
+            }
+            Err(refusal.note(note))
+        }
+    }
 }
 
 /// The `launch_app` D-Bus-activation hand-off timed out: the launcher exited
@@ -571,22 +595,24 @@ fn attach_launch_focus_guard(
 /// ever appeared within the deadline. This has no pid and no confirmed
 /// window, so it is a refusal (`code: "launch_handoff_timeout"`), never a
 /// `pid: null` shape that a caller could mistake for success.
-fn launch_handoff_timeout_result(name: &str, launcher_pid: u32, waited_secs: u64) -> ToolResult {
-    ToolResult::error(format!(
-        "'{name}' was handed off for D-Bus activation but no new window appeared within \
-         {waited_secs}s; the launch could not be confirmed. Call list_windows to check \
-         whether it started anyway, or retry."
-    ))
-    .with_structured(json!({
-        "code": "launch_handoff_timeout",
-        "effect": "refused",
-        "handoff": "dbus_activation",
-        "name": name,
-        "launcher_pid": launcher_pid,
-        "pid": Value::Null,
-        "running": Value::Null,
-        "waited_secs": waited_secs,
-    }))
+fn launch_handoff_timeout(name: &str, launcher_pid: u32, waited_secs: u64) -> Refusal {
+    Refusal::other(
+        "launch_handoff_timeout",
+        format!(
+            "'{name}' was handed off for D-Bus activation but no new window appeared within \
+             {waited_secs}s; the launch could not be confirmed. Call list_windows to check \
+             whether it started anyway, or retry."
+        ),
+        json!({
+            "effect": "refused",
+            "handoff": "dbus_activation",
+            "name": name,
+            "launcher_pid": launcher_pid,
+            "pid": Value::Null,
+            "running": Value::Null,
+            "waited_secs": waited_secs,
+        }),
+    )
 }
 
 /// What `launch_app` could attribute to the launch after the spawn.
@@ -952,13 +978,8 @@ mod launch_resolution_tests {
 
     #[test]
     fn a_handoff_timeout_is_a_refusal_not_a_null_pid_success() {
-        let result = launch_handoff_timeout_result("Nautilus", 4242, 8);
-        assert_eq!(
-            result.is_error,
-            Some(true),
-            "a hand-off timeout must be reported as an error, not success"
-        );
-        let s = result.structured_content.unwrap();
+        let result = launch_handoff_timeout("Nautilus", 4242, 8);
+        let s = result.fields();
         assert_eq!(s["code"], "launch_handoff_timeout");
         assert_eq!(s["effect"], "refused");
         assert_eq!(s["pid"], Value::Null);
@@ -972,42 +993,6 @@ mod launch_resolution_tests {
 mod launch_focus_tests {
     use super::*;
     use crate::input::FocusGuardReport;
-    use cua_driver_core::protocol::Content;
-
-    fn text_blocks(result: &ToolResult) -> Vec<&str> {
-        result
-            .content
-            .iter()
-            .filter_map(|item| match item {
-                Content::Text { text, .. } => Some(text.as_str()),
-                Content::Image { .. } => None,
-            })
-            .collect()
-    }
-
-    fn direct_success() -> ToolResult {
-        ToolResult::text("Launched mousepad (pid 1234) in background.").with_structured(json!({
-            "pid": 1234,
-            "bundle_id": Value::Null,
-            "name": "mousepad",
-            "running": true,
-            "active": false,
-            "windows": [],
-            "launcher_pid": 1234,
-        }))
-    }
-
-    fn xdg_open_success() -> ToolResult {
-        ToolResult::text("Opened 1 URL(s) via xdg-open.").with_structured(json!({
-            "pid": Value::Null,
-            "bundle_id": Value::Null,
-            "name": "xdg-open",
-            "running": Value::Null,
-            "active": false,
-            "windows": [],
-        }))
-    }
-
     #[tokio::test]
     async fn restore_launch_focus_without_snapshot_returns_none() {
         assert!(restore_launch_focus(None, None).await.is_none());
@@ -1062,87 +1047,63 @@ mod launch_focus_tests {
     }
 
     #[test]
-    fn success_results_attach_focus_guard_report_for_direct_and_xdg_open_launches() {
-        type MakeResult = fn() -> ToolResult;
-        let cases: [(MakeResult, &str); 2] = [
+    fn a_launch_says_what_it_did_to_the_focus() {
+        let launched = |report: Option<&FocusGuardReport>| {
+            let facts = json!({"pid": 1234, "running": true});
+            with_launch_focus(Ok(Answer::new("Launched mousepad.", facts)), report).unwrap()
+        };
+        let untouched = launched(None);
+        assert!(untouched.facts.get("focus_changed").is_none());
+        assert!(untouched.notes.is_empty());
+
+        let quiet = launched(Some(&FocusGuardReport::default()));
+        assert_eq!(quiet.facts["pid"], 1234);
+        assert_eq!(quiet.facts["focus_changed"], false);
+        assert_eq!(quiet.facts["focus_restored"], false);
+        assert!(quiet.facts.get("focus_outcome").is_none());
+        assert!(quiet.notes.is_empty());
+
+        let moved = FocusGuardReport {
+            changed: true,
+            changes: vec!["active 0x1->0x2".into()],
+            ..Default::default()
+        };
+        for (report, outcome) in [
             (
-                direct_success,
-                "Launched mousepad (pid 1234) in background.",
+                FocusGuardReport {
+                    restored: true,
+                    ..moved.clone()
+                },
+                "restored",
             ),
-            (xdg_open_success, "Opened 1 URL(s) via xdg-open."),
-        ];
-        for (make, headline) in cases {
-            let untouched = attach_launch_focus_guard(make(), None);
-            let s = untouched.structured_content.as_ref().unwrap();
-            assert!(s.get("focus_changed").is_none());
-            assert!(s.get("focus_restored").is_none());
-            assert_eq!(text_blocks(&untouched), [headline]);
-
-            let quiet_report = FocusGuardReport::default();
-            let quiet = attach_launch_focus_guard(make(), Some(&quiet_report));
-            let s = quiet.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_changed"], false);
-            assert_eq!(s["focus_restored"], false);
-            assert!(s.get("focus_outcome").is_none());
-            assert!(s.get("focus_changes").is_none());
-            assert_eq!(text_blocks(&quiet), [headline]);
-
-            let restored_report = FocusGuardReport {
-                changed: true,
-                restored: true,
-                changes: vec!["active 0x1->0x2".into()],
-                ..Default::default()
-            };
-            let restored = attach_launch_focus_guard(make(), Some(&restored_report));
-            let s = restored.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_changed"], true);
-            assert_eq!(s["focus_restored"], true);
-            assert_eq!(s["focus_outcome"], "restored");
-            assert_eq!(s["focus_changes"], json!(["active 0x1->0x2"]));
-            let texts = text_blocks(&restored);
-            assert_eq!(texts.len(), 2);
-            assert_eq!(texts[0], headline);
-            assert!(texts[1].contains("focus_outcome=restored"), "{}", texts[1]);
-
-            let user_report = FocusGuardReport {
-                changed: true,
-                user_selection: true,
-                ..Default::default()
-            };
-            let user = attach_launch_focus_guard(make(), Some(&user_report));
-            let s = user.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_changed"], true);
-            assert_eq!(s["focus_restored"], false);
-            assert_eq!(s["focus_outcome"], "user_selection");
-            assert!(text_blocks(&user)[1].contains("left in place"));
-
-            let failed_report = FocusGuardReport {
-                changed: true,
-                restored: false,
-                changes: vec!["active 0x1->0x2".into()],
-                ..Default::default()
-            };
-            let failed = attach_launch_focus_guard(make(), Some(&failed_report));
-            let s = failed.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_restored"], false);
-            assert_eq!(s["focus_outcome"], "not_restored");
-
-            let grab_report = FocusGuardReport {
-                changed: true,
-                grab_held_by: Some(99),
-                changes: vec!["active 0x1->0x2".into()],
-                ..Default::default()
-            };
-            let grab = attach_launch_focus_guard(make(), Some(&grab_report));
-            let s = grab.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_restored"], false);
-            assert_eq!(s["focus_outcome"], "grab_held");
-            assert_eq!(s["grab_held_by"], 99);
+            (
+                FocusGuardReport {
+                    user_selection: true,
+                    ..moved.clone()
+                },
+                "user_selection",
+            ),
+            (
+                FocusGuardReport {
+                    grab_held_by: Some(99),
+                    ..moved.clone()
+                },
+                "grab_held",
+            ),
+            (moved, "not_restored"),
+        ] {
+            let answer = launched(Some(&report));
+            assert_eq!(answer.summary, "Launched mousepad.");
+            assert_eq!(answer.facts["focus_changed"], true);
+            assert_eq!(answer.facts["focus_restored"], report.restored);
+            assert_eq!(answer.facts["focus_outcome"], outcome);
+            assert_eq!(answer.facts["focus_changes"], json!(["active 0x1->0x2"]));
+            assert_eq!(answer.notes.len(), 1);
         }
     }
 
     #[test]
-    fn error_and_timeout_results_attach_focus_guard_only_when_focus_was_disturbed() {
+    fn a_failed_launch_mentions_the_focus_only_when_it_moved() {
         let quiet = FocusGuardReport::default();
         let restored = FocusGuardReport {
             changed: true,
@@ -1154,65 +1115,25 @@ mod launch_focus_tests {
             grab_held_by: Some(77),
             ..Default::default()
         };
+        let boom = || Refusal::failed("Failed to launch: boom");
+        let failed = |refusal, report| with_launch_focus(Err(refusal), Some(report)).unwrap_err();
 
-        let plain_none =
-            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), None);
-        assert_eq!(plain_none.is_error, Some(true));
-        assert!(plain_none.structured_content.is_none());
-        assert_eq!(text_blocks(&plain_none), ["Failed to launch: boom"]);
+        assert!(matches!(failed(boom(), &quiet), Refusal::Failed(_)));
+        let moved = failed(boom(), &restored);
+        assert_eq!(moved.to_string(), "Failed to launch: boom");
+        assert_eq!(moved.fields()["focus_outcome"], "restored");
+        assert!(matches!(&moved, Refusal::Blocked { notes, .. } if notes.len() == 1));
+        let grabbed = failed(boom(), &grab_only);
+        assert_eq!(grabbed.fields()["focus_changed"], false);
+        assert_eq!(grabbed.fields()["grab_held_by"], 77);
 
-        let plain_quiet =
-            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), Some(&quiet));
-        assert_eq!(plain_quiet.is_error, Some(true));
-        assert!(plain_quiet.structured_content.is_none());
-        assert_eq!(text_blocks(&plain_quiet), ["Failed to launch: boom"]);
-
-        let plain_restored =
-            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), Some(&restored));
-        assert_eq!(plain_restored.is_error, Some(true));
-        let s = plain_restored.structured_content.as_ref().unwrap();
-        assert_eq!(s["focus_changed"], true);
-        assert_eq!(s["focus_restored"], true);
-        assert_eq!(s["focus_outcome"], "restored");
-        let texts = text_blocks(&plain_restored);
-        assert_eq!(texts.len(), 2);
-        assert_eq!(texts[0], "Failed to launch: boom");
-        assert!(texts[1].contains("focus_outcome=restored"), "{}", texts[1]);
-
-        let plain_grab = attach_launch_focus_guard(
-            ToolResult::error("Failed to launch: boom"),
-            Some(&grab_only),
-        );
-        assert_eq!(plain_grab.is_error, Some(true));
-        let s = plain_grab.structured_content.as_ref().unwrap();
-        assert_eq!(s["focus_changed"], false);
-        assert_eq!(s["focus_restored"], false);
-        assert_eq!(s["grab_held_by"], 77);
-        assert_eq!(text_blocks(&plain_grab).len(), 2);
-
-        let timeout_quiet = attach_launch_focus_guard(
-            launch_handoff_timeout_result("Nautilus", 4242, 8),
-            Some(&quiet),
-        );
-        let s = timeout_quiet.structured_content.as_ref().unwrap();
-        assert_eq!(s["code"], "launch_handoff_timeout");
-        assert_eq!(s["effect"], "refused");
-        assert!(s.get("focus_changed").is_none());
-        assert_eq!(text_blocks(&timeout_quiet).len(), 1);
-
-        let timeout_restored = attach_launch_focus_guard(
-            launch_handoff_timeout_result("Nautilus", 4242, 8),
-            Some(&restored),
-        );
-        assert_eq!(timeout_restored.is_error, Some(true));
-        let s = timeout_restored.structured_content.as_ref().unwrap();
-        assert_eq!(s["code"], "launch_handoff_timeout");
-        assert_eq!(s["effect"], "refused");
-        assert_eq!(s["launcher_pid"], 4242);
-        assert_eq!(s["focus_changed"], true);
-        assert_eq!(s["focus_restored"], true);
-        assert_eq!(s["focus_outcome"], "restored");
-        assert_eq!(text_blocks(&timeout_restored).len(), 2);
+        let timeout = || launch_handoff_timeout("Nautilus", 4242, 8);
+        let plain = failed(timeout(), &quiet);
+        assert_eq!(plain.fields(), timeout().fields());
+        let moved = failed(timeout(), &restored);
+        assert_eq!(moved.code(), Some("launch_handoff_timeout"));
+        assert_eq!(moved.fields()["launcher_pid"], 4242);
+        assert_eq!(moved.fields()["focus_restored"], true);
     }
 
     fn wait_for_window_viewable(

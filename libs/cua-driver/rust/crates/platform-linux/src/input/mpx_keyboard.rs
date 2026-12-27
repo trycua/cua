@@ -23,6 +23,7 @@
 
 use super::*;
 use crate::x11_mpx_pool::UINPUT_KEYBOARD_SUFFIX;
+use cua_driver_core::action_record::ActionTransport;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply};
 
 /// Structured `path` reported for a delivery through the virtual master keyboard.
@@ -229,12 +230,7 @@ impl KeyboardDeliveryReport {
             "skipped_characters": self.skipped_characters.iter().collect::<String>(),
         });
         if let Some(guard) = &self.focus_guard {
-            for (key, value) in guard.to_json().as_object().into_iter().flatten() {
-                json[key] = value.clone();
-            }
-            if let Some(item) = guard.evidence_item() {
-                json["evidence"] = serde_json::json!([item]);
-            }
+            guard.add_to(&mut json);
         }
         if !self.released_stuck.is_empty() {
             json["released_stuck_input"] = serde_json::json!(self.released_stuck);
@@ -243,6 +239,13 @@ impl KeyboardDeliveryReport {
             json["grab_popup"] = popup.to_json();
         }
         json
+    }
+
+    pub fn transport(&self) -> ActionTransport {
+        match self.grab_popup {
+            Some(_) => ActionTransport::LinuxXTest,
+            None => ActionTransport::LinuxX11MpxUinput,
+        }
     }
 
     /// How the keys travelled, for the tool text: the virtual master

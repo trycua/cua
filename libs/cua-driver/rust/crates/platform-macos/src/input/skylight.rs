@@ -2606,7 +2606,7 @@ impl std::fmt::Display for ForegroundTargetError {
 impl std::error::Error for ForegroundTargetError {}
 
 impl ForegroundTargetError {
-    pub(crate) fn to_tool_result(&self) -> cua_driver_core::protocol::ToolResult {
+    pub(crate) fn refusal(&self) -> cua_driver_core::os_backend::Refusal {
         let message = self.to_string();
         let structured = match self {
             Self::WindowNotFound { pid, window_id } => serde_json::json!({
@@ -2633,22 +2633,22 @@ impl ForegroundTargetError {
                 "message": message,
             }),
         };
-        cua_driver_core::protocol::ToolResult::error(format!(
-            "{message}; call list_windows for a current pid and window_id"
-        ))
-        .with_structured(structured)
+        cua_driver_core::os_backend::Refusal::reported(
+            format!("{message}; call list_windows for a current pid and window_id"),
+            structured,
+        )
     }
 }
 
 /// Extract the structured refusal when `error` carries a
 /// [`ForegroundTargetError`].
-pub(crate) fn foreground_target_tool_result(
+pub(crate) fn foreground_target_refusal(
     error: &anyhow::Error,
-) -> Option<cua_driver_core::protocol::ToolResult> {
+) -> Option<cua_driver_core::os_backend::Refusal> {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<ForegroundTargetError>())
-        .map(ForegroundTargetError::to_tool_result)
+        .map(ForegroundTargetError::refusal)
 }
 
 pub(crate) fn check_window_owner_from(
@@ -3077,10 +3077,8 @@ mod tests {
             start.elapsed() < Duration::from_millis(200),
             "closed window must fail fast without waiting for focus settle"
         );
-        let structured = foreground_target_tool_result(&err)
-            .expect("typed ForegroundTargetError")
-            .structured_content
-            .unwrap();
+        let structured = foreground_target_refusal(&err).expect("typed ForegroundTargetError");
+        let structured = structured.fields();
         assert_eq!(structured["code"], "window_not_found");
         assert_eq!(structured["pid"], 42);
         assert_eq!(structured["window_id"], 122);
@@ -3100,10 +3098,8 @@ mod tests {
             || panic!("action must not run for a foreign window"),
         )
         .unwrap_err();
-        let foreign = foreground_target_tool_result(&foreign_err)
-            .expect("typed ForegroundTargetError")
-            .structured_content
-            .unwrap();
+        let foreign = foreground_target_refusal(&foreign_err).expect("typed ForegroundTargetError");
+        let foreign = foreign.fields();
         assert_eq!(foreign["code"], "window_pid_mismatch");
         assert_eq!(foreign["pid"], 42);
         assert_eq!(foreign["window_id"], 122);

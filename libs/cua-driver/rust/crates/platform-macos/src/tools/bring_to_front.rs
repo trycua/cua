@@ -23,7 +23,7 @@ use core_graphics::display::CGDisplay;
 use cua_driver_core::tool::Tool;
 use cua_driver_core::{
     desktop_state::{desktop, DesktopSnapshot, Window},
-    protocol::ToolResult,
+    os_backend::{ActivateWindow, Answer, Refusal},
     tool::DesktopLease,
 };
 use objc2::rc::Retained;
@@ -63,7 +63,7 @@ enum AppMissing {
 }
 
 impl AppMissing {
-    fn result(self, pid: i32) -> ToolResult {
+    fn refusal(self, pid: i32) -> Refusal {
         let (code, message) = match self {
             Self::Exited => (
                 "bring_to_front_pid_not_found",
@@ -74,13 +74,15 @@ impl AppMissing {
                 format!("bring_to_front: pid {pid} is running but is not a registered application."),
             ),
         };
-        ToolResult::error(message).with_structured(json!({
-            "code": code,
-            "pid": pid,
-            "activated": false,
-            "request_accepted": false,
-        }))
+        not_requested(code, message, json!({"pid": pid}))
     }
+}
+
+/// `fields` say what the call named; nothing was activated.
+fn not_requested(code: &'static str, message: String, fields: Value) -> Refusal {
+    Refusal::other(code, message, fields)
+        .with("activated", false)
+        .with("request_accepted", false)
 }
 
 /// The running application for `pid`.
@@ -640,7 +642,7 @@ fn exact_result(
     path: &'static str,
     request_accepted: bool,
     observation: ExactWindowObservation,
-) -> ToolResult {
+) -> Result<Answer, Refusal> {
     let timed_out = observation.timed_out;
     let front = observation.front(pid, window_id);
     let outcome = front.outcome(request_accepted, timed_out);
@@ -715,24 +717,28 @@ fn exact_result(
                 occluder.window_id, occluder.pid
             ));
         }
-        ToolResult::text(text).with_structured(structured)
+        Ok(Answer::new(text, structured))
     } else if still_minimized {
-        ToolResult::error(format!(
+        Err(Refusal::reported(
+            format!(
             "bring_to_front: window {window_id} of pid {pid} is still minimized in the Dock: the \
              app did not restore it (process_activated={process_activated})."
+        ),
+            structured,
         ))
-        .with_structured(structured)
     } else {
-        ToolResult::error(format!(
-            "bring_to_front: exact window {window_id} for pid {pid} was not verified \
+        Err(Refusal::reported(
+            format!(
+                "bring_to_front: exact window {window_id} for pid {pid} was not verified \
              as the frontmost process's focused window and the front window of that process \
              on its display (request_accepted={request_accepted}, \
              process_activated={process_activated}, focused={exact_window_focused}, \
              front_in_process_on_display={exact_window_front_on_display}, \
              timed_out={timed_out}, failing={}).",
-            failing_predicates.join(",")
+                failing_predicates.join(",")
+            ),
+            structured,
         ))
-        .with_structured(structured)
     }
 }
 
@@ -743,7 +749,7 @@ fn process_result(
     request_accepted: bool,
     process_activated: bool,
     windows: Option<ProcessWindows>,
-) -> ToolResult {
+) -> Result<Answer, Refusal> {
     let seen = windows.unwrap_or_default();
     let (code, message) = match windows {
         Some(_) if !process_activated => (
@@ -853,17 +859,16 @@ fn process_result(
         "unminimized_window_id": seen.restored,
     });
     match message {
-        Ok(text) => ToolResult::text(text),
-        Err(text) => ToolResult::error(format!(
-            "bring_to_front: {text} (request_accepted={request_accepted})."
+        Ok(text) => Ok(Answer::new(text, structured)),
+        Err(text) => Err(Refusal::reported(
+            format!("bring_to_front: {text} (request_accepted={request_accepted})."),
+            structured,
         )),
     }
-    .with_structured(structured)
 }
 
-use cua_driver_core::os_backend::ActivateWindow;
 impl super::backend::Native {
-    pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> ToolResult {
+    pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> Result<Answer, Refusal> {
         cua_driver_core::desktop_state::desktop().note_activation();
         let pid = target.pid as i32;
         let window_id = target.window_id.map(|id| id as u32);
@@ -878,60 +883,44 @@ impl super::backend::Native {
         })
         .await
         .unwrap_or_else(|error| {
-            ToolResult::error(format!("bring_to_front: activation worker failed: {error}"))
+            Err(Refusal::failed(format!(
+                "bring_to_front: activation worker failed: {error}"
+            )))
         })
     }
 }
 
 impl super::backend::Native {
-    fn activate_blocking(pid: i32, window_id: Option<u32>) -> ToolResult {
-        let app = match running_application(pid) {
-            Ok(app) => app,
-            Err(missing) => return missing.result(pid),
-        };
+    fn activate_blocking(pid: i32, window_id: Option<u32>) -> Result<Answer, Refusal> {
+        let app = running_application(pid).map_err(|missing| missing.refusal(pid))?;
 
         if let Some(window_id) = window_id {
             let Some(window) = crate::windows::describe_window(window_id) else {
-                return ToolResult::error(format!(
+                return Err(not_requested(
+                    "bring_to_front_window_not_found",
+                    format!(
                     "bring_to_front: window_id {window_id} is stale or unknown; call list_windows \
                      for a current one."
-                ))
-                .with_structured(json!({
-                    "code": "bring_to_front_window_not_found",
-                    "pid": pid,
-                    "window_id": window_id,
-                    "activated": false,
-                    "request_accepted": false,
-                }));
+                ),
+                    json!({"pid": pid, "window_id": window_id}),
+                ));
             };
             if window.pid != pid {
-                return ToolResult::error(format!(
+                return Err(not_requested(
+                    "bring_to_front_window_pid_mismatch",
+                    format!(
                     "bring_to_front: window_id {window_id} is owned by pid {}, not pid {pid}; call \
                      list_windows for a current pair.",
                     window.pid
-                ))
-                .with_structured(json!({
-                    "code": "bring_to_front_window_pid_mismatch",
-                    "pid": pid,
-                    "window_id": window_id,
-                    "owner_pid": window.pid,
-                    "activated": false,
-                    "request_accepted": false,
-                }));
+                ),
+                    json!({"pid": pid, "window_id": window_id, "owner_pid": window.pid}),
+                ));
             }
             if window.layer != 0 {
-                return ToolResult::error(format!(
+                return Err(not_requested("bring_to_front_window_not_ordinary", format!(
                     "bring_to_front: window_id {window_id} is layer {}, not an ordinary layer-0 window.",
                     window.layer
-                ))
-                .with_structured(json!({
-                    "code": "bring_to_front_window_not_ordinary",
-                    "pid": pid,
-                    "window_id": window_id,
-                    "layer": window.layer,
-                    "activated": false,
-                    "request_accepted": false,
-                }));
+                ), json!({"pid": pid, "window_id": window_id, "layer": window.layer})));
             }
 
             let mut dock_window = DockWindow::new(pid, window_id);
@@ -1079,8 +1068,28 @@ impl super::backend::Native {
 mod tests {
     use super::*;
     use crate::focus::front::FRONT_TIMEOUT;
+    use cua_driver_core::protocol::ToolResult;
 
     const NO_WAIT: Duration = Duration::ZERO;
+
+    fn exact_result(
+        pid: i32,
+        window_id: u32,
+        path: &'static str,
+        request_accepted: bool,
+        observation: ExactWindowObservation,
+    ) -> ToolResult {
+        super::exact_result(pid, window_id, path, request_accepted, observation).into()
+    }
+
+    fn process_result(
+        pid: i32,
+        request_accepted: bool,
+        process_activated: bool,
+        windows: Option<ProcessWindows>,
+    ) -> ToolResult {
+        super::process_result(pid, request_accepted, process_activated, windows).into()
+    }
 
     #[test]
     fn a_live_app_that_appkit_reports_late_is_found() {
@@ -1138,9 +1147,8 @@ mod tests {
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id() as i32;
         child.wait().unwrap();
-        let result = super::super::backend::Native::activate_blocking(pid, None);
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structured refusal");
+        let result = super::super::backend::Native::activate_blocking(pid, None).unwrap_err();
+        let structured = result.fields();
         assert_eq!(structured["code"], "bring_to_front_pid_not_found");
         assert_eq!(structured["activated"], false);
     }

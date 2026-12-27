@@ -6,7 +6,7 @@
 use cua_driver_core::{
     call::Call,
     observations::{Observations, SnapshotPayload},
-    protocol::ToolResult,
+    os_backend::Refusal,
 };
 
 pub(super) fn window_bitmap_point<S: SnapshotPayload>(
@@ -16,7 +16,7 @@ pub(super) fn window_bitmap_point<S: SnapshotPayload>(
     window_id: u64,
     x: f64,
     y: f64,
-) -> Result<(i32, i32), ToolResult> {
+) -> Result<(i32, i32), Refusal> {
     let ratio = snapshots.screenshot_scale(pid as i32, Some(window_id), call)?;
     Ok(((x * ratio) as i32, (y * ratio) as i32))
 }
@@ -70,10 +70,7 @@ mod tests {
     fn scroll_refuses_missing_or_foreign_screenshot_context() {
         let snapshots = Observations::<Empty>::new();
         let refusal = window_bitmap_point(&snapshots, &args("a"), 42, 7, 10.0, 20.0).unwrap_err();
-        assert_eq!(
-            refusal.structured_content.unwrap()["code"],
-            "screenshot_context_missing"
-        );
+        assert_eq!(refusal.code(), Some("screenshot_context_missing"));
         snapshots.publish_for_session(42, 7, Empty, Some("b"), Some(2.0));
         assert!(window_bitmap_point(&snapshots, &args("a"), 42, 7, 10.0, 20.0).is_err());
     }

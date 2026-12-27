@@ -51,15 +51,6 @@ impl DocumentEdited {
             }
         }
     }
-
-    /// The structured value, `None` when the element is not in a document.
-    pub fn structured(self) -> Option<bool> {
-        match self {
-            DocumentEdited::NotADocument => None,
-            DocumentEdited::NotMarked => Some(false),
-            DocumentEdited::Marked => Some(true),
-        }
-    }
 }
 
 /// Whether `element` sits in a document window (its window has an

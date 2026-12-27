@@ -52,11 +52,21 @@ impl<T: Clone> EventCache<T> {
         }
     }
 
+    /// The kept value when changes are observed and it is younger than `ttl`,
+    /// without probing.
+    pub(crate) fn cached_with(&self, now: impl FnOnce() -> Instant, ttl: Duration) -> Option<T> {
+        let held = self.held();
+        if !held.observed {
+            return None;
+        }
+        let (value, read) = held.value.as_ref()?;
+        (now().saturating_duration_since(*read) < ttl).then(|| value.clone())
+    }
+
     /// The kept value, unless it is `ttl` old, else a new read.
     pub(crate) fn get(&self, ttl: Duration, probe: impl FnOnce() -> Option<T>) -> Option<T> {
-        let kept = self.held().value.clone();
-        match kept.filter(|(_, read)| read.elapsed() < ttl) {
-            Some((value, _)) => Some(value),
+        match self.cached_with(Instant::now, ttl) {
+            Some(value) => Some(value),
             None => self.refresh(probe),
         }
     }
@@ -72,9 +82,19 @@ impl<T: Clone> EventCache<T> {
         keep: impl FnOnce() -> bool,
         probe: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
+        self.refresh_if_with(Instant::now, keep, probe)
+    }
+
+    /// [`Self::refresh_if`] stamped with `now` when the read begins.
+    pub(crate) fn refresh_if_with(
+        &self,
+        now: impl FnOnce() -> Instant,
+        keep: impl FnOnce() -> bool,
+        probe: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
         let (generation, observed, started) = {
             let held = self.held();
-            (held.generation, held.observed, Instant::now())
+            (held.generation, held.observed, now())
         };
         let value = probe();
         if !observed {
@@ -91,6 +111,11 @@ impl<T: Clone> EventCache<T> {
             }
         }
         value
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> Option<(T, Instant)> {
+        self.held().value.clone()
     }
 }
 

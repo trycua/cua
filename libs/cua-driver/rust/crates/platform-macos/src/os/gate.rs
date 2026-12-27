@@ -194,6 +194,20 @@ impl Asked {
         decide_with_open_menu(target, facts, self.action, menu_open)
     }
 
+    /// [`Self::judge`] with only the incomplete-probe flags set, for peer-module tests.
+    #[cfg(test)]
+    pub(crate) fn judge_incomplete(
+        self,
+        facts: &BackgroundTargetFacts,
+        lock_timed_out: bool,
+        ax_timed_out: bool,
+        menu_open: impl FnOnce() -> bool,
+    ) -> BackgroundInputDecision {
+        let probe = Probe::default();
+        probe.incomplete(lock_timed_out, ax_timed_out);
+        self.judge(facts, &probe, menu_open)
+    }
+
     /// [`Self::decide`] off the async runtime. The worker keeps the element alive and stops at its
     /// next step when the wait ends.
     pub(crate) async fn admit(
@@ -427,7 +441,7 @@ pub(crate) async fn admit_background(
     asked.admit(element, None).await.map(drop)
 }
 
-const WINDOWSERVER_BUSY: &str = "windowserver_busy";
+pub(crate) const WINDOWSERVER_BUSY: &str = "windowserver_busy";
 
 /// Facts that never came prove nothing about the window, so nothing is advised.
 fn timed_out(stalled: Stalled) -> BackgroundRefusal {

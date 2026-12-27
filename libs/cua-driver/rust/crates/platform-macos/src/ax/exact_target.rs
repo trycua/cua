@@ -1211,7 +1211,7 @@ trait AxGatherOps {
         records: &[AxWindowRecord],
         ax_target: u32,
     ) -> Vec<WindowServerRow>;
-    fn screen_locked_cached(&mut self) -> bool;
+    fn screen_locked_cached_bounded(&mut self, timeout: Duration) -> Option<bool>;
     fn screen_locked_fresh_bounded(&mut self, timeout: Duration) -> Option<bool>;
     fn locked_on_screen_siblings(&mut self, window_id: u32) -> Option<usize>;
 }
@@ -1483,8 +1483,8 @@ impl AxGatherOps for LiveAxGatherOps {
         ax_mapped_window_rows(records, ax_target).collect()
     }
 
-    fn screen_locked_cached(&mut self) -> bool {
-        crate::session::screen_locked()
+    fn screen_locked_cached_bounded(&mut self, timeout: Duration) -> Option<bool> {
+        crate::session::screen_locked_cached_bounded(timeout)
     }
 
     fn screen_locked_fresh_bounded(&mut self, timeout: Duration) -> Option<bool> {
@@ -1770,7 +1770,13 @@ fn gather_ax_background_facts_with<O: AxGatherOps>(
         }
     } else {
         set_phase(phase, GATE_PHASE_SESSION_LOCK);
-        ops.screen_locked_cached()
+        match ops.screen_locked_cached_bounded(remaining_for_lock(ops.now())) {
+            Some(locked) => locked,
+            None => {
+                lock_probe_timed_out = true;
+                false
+            }
+        }
     };
     let lock_ms = ops
         .now()
@@ -2756,8 +2762,9 @@ mod tests {
             owning_calls: usize,
             lock_fresh: Option<bool>,
             lock_fresh_calls: usize,
-            lock_cached: bool,
+            lock_cached: Option<bool>,
             lock_cached_calls: usize,
+            last_lock_cached_timeout: Option<Duration>,
             sheets: Vec<(u32, Vec<u32>)>,
         }
 
@@ -2778,8 +2785,9 @@ mod tests {
                     owning_calls: 0,
                     lock_fresh: Some(false),
                     lock_fresh_calls: 0,
-                    lock_cached: false,
+                    lock_cached: Some(false),
                     lock_cached_calls: 0,
+                    last_lock_cached_timeout: None,
                     sheets: Vec::new(),
                 }
             }
@@ -2867,8 +2875,9 @@ mod tests {
             ) -> Vec<WindowServerRow> {
                 Vec::new()
             }
-            fn screen_locked_cached(&mut self) -> bool {
+            fn screen_locked_cached_bounded(&mut self, timeout: Duration) -> Option<bool> {
                 self.lock_cached_calls += 1;
+                self.last_lock_cached_timeout = Some(timeout);
                 self.lock_cached
             }
             fn screen_locked_fresh_bounded(&mut self, _: Duration) -> Option<bool> {
@@ -3077,5 +3086,123 @@ mod tests {
         assert_eq!(out.ipc_stop, Some(AxIpcStop::Timeout));
         assert!(out.ax.screen_locked);
         assert!(!out.lock_probe_timed_out);
+
+        // 10. Present unlocked target (`count_locked_siblings == false`, `target.is_some()`):
+        //     `None` from `screen_locked_cached_bounded` (timeout or zero budget) sets
+        //     `lock_probe_timed_out = true` and `Asked::judge` refuses fail-closed with
+        //     `windowserver_busy`.
+        let asked = crate::os::gate::Asked::new(
+            42,
+            10,
+            cua_driver_core::background_input::BackgroundAction::AxSemantic,
+        );
+        for (advance, expected_budget) in [
+            (Duration::ZERO, Duration::from_secs(2)),
+            (Duration::from_secs(2), Duration::ZERO),
+        ] {
+            let mut ops = FakeOps::new(t0);
+            ops.advance_on_hidden = advance;
+            ops.lock_cached = None;
+            let phase = std::sync::atomic::AtomicU8::new(super::GATE_PHASE_INIT);
+            let out = gather_ax_background_facts_with(
+                &mut ops,
+                42,
+                10,
+                false,
+                false,
+                false,
+                Some(t0 + Duration::from_secs(2)),
+                None,
+                Some(&phase),
+            );
+            assert!(out.ax.ax_window_present);
+            assert_eq!(ops.lock_cached_calls, 1);
+            assert_eq!(ops.lock_fresh_calls, 0);
+            assert_eq!(ops.last_lock_cached_timeout, Some(expected_budget));
+            assert!(out.lock_probe_timed_out);
+            assert!(!out.ax.screen_locked);
+            assert_eq!(
+                phase.load(std::sync::atomic::Ordering::Acquire),
+                super::GATE_PHASE_SESSION_LOCK
+            );
+            let facts = cua_driver_core::background_input::BackgroundTargetFacts {
+                window_server: cua_driver_core::background_input::WindowServerOwnership::SamePid,
+                ax_window_present: out.ax.ax_window_present,
+                target_minimized: out.ax.target_minimized,
+                app_hidden: out.ax.app_hidden,
+                competing_keyboard_destinations: out.ax.competing_keyboard_destinations,
+                element: out.ax.element,
+                screen_locked: out.ax.screen_locked,
+                locked_on_screen_siblings: out.ax.locked_on_screen_siblings,
+                app_unresponsive: out.ax.app_unresponsive,
+            };
+            let decision = asked.judge_incomplete(
+                &facts,
+                out.lock_probe_timed_out,
+                out.ipc_stop == Some(AxIpcStop::Timeout),
+                || panic!("menu lookup must be skipped when lock probe timed out"),
+            );
+            match decision {
+                cua_driver_core::background_input::BackgroundInputDecision::Refuse(refusal) => {
+                    assert_eq!(refusal.code, crate::os::gate::WINDOWSERVER_BUSY);
+                    assert_eq!(refusal.advice, None);
+                }
+                cua_driver_core::background_input::BackgroundInputDecision::Execute { .. } => {
+                    panic!("timed-out cached lock probe must refuse fail-closed");
+                }
+            }
+        }
+
+        // `Some(true)` from `screen_locked_cached_bounded` reports `screen_locked = true`
+        // without marking timeout; `deadline = None` passes `DEFAULT_SCREEN_LOCK_BOUND`.
+        let mut ops = FakeOps::new(t0);
+        ops.lock_cached = Some(true);
+        let out = gather_ax_background_facts_with(
+            &mut ops, 42, 10, false, false, false, None, None, None,
+        );
+        assert_eq!(ops.lock_cached_calls, 1);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert_eq!(
+            ops.last_lock_cached_timeout,
+            Some(super::DEFAULT_SCREEN_LOCK_BOUND)
+        );
+        assert!(out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+
+        // 11. `count_locked_siblings == true`, `app_unresponsive == true`, and
+        //     `target.is_none()` must continue calling live `screen_locked_fresh_bounded`
+        //     and never `screen_locked_cached_bounded`.
+        for (list, id_stop, locked_siblings) in [
+            (vec![10], None, true),
+            (vec![10], Some(AxIpcStop::AppUnresponsive), false),
+            (vec![], None, false),
+        ] {
+            let mut ops = FakeOps::new(t0);
+            ops.list_result = Some(Ok(list));
+            ops.id_stop = id_stop;
+            ops.lock_cached = Some(false);
+            ops.lock_fresh = Some(true);
+            let out = gather_ax_background_facts_with(
+                &mut ops,
+                42,
+                10,
+                false,
+                false,
+                locked_siblings,
+                Some(t0 + Duration::from_secs(2)),
+                None,
+                None,
+            );
+            assert_eq!(
+                ops.lock_fresh_calls, 1,
+                "expected fresh lock probe for locked_siblings={locked_siblings}, id_stop={id_stop:?}"
+            );
+            assert_eq!(
+                ops.lock_cached_calls, 0,
+                "must not use cached lock probe for locked_siblings={locked_siblings}, id_stop={id_stop:?}"
+            );
+            assert!(out.ax.screen_locked);
+            assert!(!out.lock_probe_timed_out);
+        }
     }
 }

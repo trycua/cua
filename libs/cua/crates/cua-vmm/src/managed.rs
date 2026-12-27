@@ -32,6 +32,9 @@
 //!   is in the VM. A VM that booted before it shared them (an older cua)
 //!   gets them at its next start: it is restarted at once when no Linux
 //!   Space runs, else a job member is refused until it stops by itself.
+//! * **Host CA certificates.** CAs this Mac trusts for TLS beyond the public
+//!   roots (a TLS-inspecting proxy's) are trusted in the VM too, so image
+//!   pulls work behind such a proxy ([`ca`]).
 //! * **Lifecycle.** Set up and booted on the first Linux Space that needs
 //!   it ([`ensure`]), with the downloads and the boot reported as the
 //!   create's progress. One VM for every Linux Space; [`ManagedContainers`]
@@ -55,6 +58,9 @@ pub mod wsl;
 
 #[path = "managed_hyperv.rs"]
 pub mod hyperv;
+
+#[path = "managed_ca.rs"]
+mod ca;
 
 use crate::error::{Result, VmmError};
 use crate::host;
@@ -771,20 +777,44 @@ fn colima(tools: &Tools) -> tokio::process::Command {
 }
 
 async fn run_colima(tools: &Tools, args: &[&str], secs: u64) -> Result<String> {
+    run_colima_with(tools, args, &[], secs).await
+}
+
+/// [`run_colima`] with `input` as its standard input.
+async fn run_colima_with(tools: &Tools, args: &[&str], input: &[u8], secs: u64) -> Result<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt as _;
     let mut c = colima(tools);
     c.args(["--profile", PROFILE]).args(args);
-    c.kill_on_drop(true);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(secs), c.output())
+    c.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if !input.is_empty() {
+        c.stdin(Stdio::piped());
+    }
+    // Without the rest of a script it may carry.
+    let what = args.join(" ");
+    let what = what.lines().next().unwrap_or_default();
+    let run = async {
+        let mut child = c.spawn()?;
+        let stdin = child.stdin.take();
+        let send = async {
+            if let Some(mut stdin) = stdin {
+                // A command that stops reading says why in its own exit.
+                let _ = stdin.write_all(input).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        tokio::join!(send, child.wait_with_output()).1
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(secs), run)
         .await
-        .map_err(|_| {
-            VmmError::other(format!("colima {} timed out after {secs}s", args.join(" ")))
-        })??;
+        .map_err(|_| VmmError::other(format!("colima {what} timed out after {secs}s")))??;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         Err(VmmError::other(format!(
-            "colima {}: {}",
-            args.join(" "),
+            "colima {what}: {}",
             last_error(&String::from_utf8_lossy(&out.stderr))
         )))
     }
@@ -841,13 +871,11 @@ pub async fn ensure() -> Result<String> {
     if cfg!(windows) {
         return ensure_windows().await;
     }
-    if running() {
-        trim_running_vm_once().await;
+    let Some(_one) = settled(&SETUP, || UPDATED.initialized() && running()).await else {
         return Ok(endpoint());
-    }
-    let _one = SETUP.lock().await;
+    };
     if running() {
-        trim_running_vm_once().await;
+        update_running_vm_once().await?;
         return Ok(endpoint());
     }
     if !supported() {
@@ -916,6 +944,9 @@ pub async fn ensure() -> Result<String> {
         )));
     }
     install_vfs_trim(&tools).await;
+    trust_host_cas(&tools, CaCheck::IfChanged).await?;
+    // Up to date: a later call must not restart Docker under this one's work.
+    let _ = UPDATED.set(());
     if let Some(d) = disk {
         // Lima unpacked it into the VM's own disk: the download and Lima's
         // copy of it are not needed again.
@@ -1198,16 +1229,144 @@ async fn install_vfs_trim(tools: &Tools) {
 #[cfg(not(feature = "lume"))]
 async fn install_vfs_trim(_: &Tools) {}
 
-/// A VM that booted before it had the trimmer (an older cua's) gets it
-/// once per process, when this process first finds it running.
-async fn trim_running_vm_once() {
-    static DONE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
-    DONE.get_or_init(|| async {
-        if let Some(tools) = installed_tools() {
-            install_vfs_trim(&tools).await;
+/// What syncing this Mac's CA certificates into the VM did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaSync {
+    /// The VM's engine already had exactly these.
+    Unchanged,
+    /// They changed, and Docker restarted to use them.
+    Restarted,
+    /// They changed, and Docker takes them once nothing uses it.
+    Deferred,
+}
+
+/// When [`sync_host_cas`] asks the VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaCheck {
+    /// The Mac's certificates are not the ones the VM is known to have.
+    IfChanged,
+    /// Also when they are: its engine refused a certificate all the same.
+    Again,
+    /// Never: other operations use the engine, and a restart would fail them.
+    Never,
+}
+
+/// Makes the VM trust the CA certificates this Mac trusts ([`ca`]), and
+/// waits for its engine when that restarted it. Whether the engine trusts
+/// some now: `false` when there are none, when the restart was put off, or
+/// when the sync failed (best effort: Spaces whose image is already there
+/// work either way). An error means the engine did not come back.
+async fn trust_host_cas(tools: &Tools, check: CaCheck) -> Result<bool> {
+    let synced = async {
+        let cas = ca::host_cas().await?;
+        Ok::<_, VmmError>((sync_host_cas(tools, &cas, check).await?, cas.is_empty()))
+    };
+    match synced.await {
+        Ok((CaSync::Restarted, none)) => {
+            wait_engine().await?;
+            Ok(!none)
         }
-    })
-    .await;
+        Ok((CaSync::Unchanged, none)) => Ok(!none),
+        Ok((CaSync::Deferred, _)) => Ok(false),
+        Err(e) => {
+            tracing::warn!(
+                "the built-in Linux runtime could not take this Mac's CA certificates: {e}"
+            );
+            // It may have failed partway through the restart.
+            wait_engine().await?;
+            Ok(false)
+        }
+    }
+}
+
+async fn sync_host_cas(tools: &Tools, cas: &ca::HostCas, check: CaCheck) -> Result<CaSync> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let marker = instance_dir().join(ca::MARKER);
+    let has = match std::fs::read_to_string(&marker) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if !ca::needed(has.as_deref(), cas, check == CaCheck::Again) {
+        return Ok(CaSync::Unchanged);
+    }
+    if check == CaCheck::Never {
+        tracing::info!(
+            "this Mac's CA certificates changed; the built-in Linux runtime takes them once no \
+             other operation uses it"
+        );
+        return Ok(CaSync::Deferred);
+    }
+    std::fs::write(&marker, ca::PENDING)?;
+    let args = ["ssh", "--", "sudo", "sh", "-c", ca::GUEST_SCRIPT];
+    let out = run_colima_with(tools, &args, &cas.payload(), 120).await?;
+    let done = ca_sync_answer(&out)?;
+    match done {
+        CaSync::Deferred => {
+            tracing::info!(
+                "this Mac's CA certificates changed; the built-in Linux runtime's engine uses \
+                 them once no Linux Space runs"
+            );
+            return Ok(done);
+        }
+        CaSync::Restarted if cas.is_empty() => tracing::info!(
+            "removed the CA certificates this Mac no longer trusts from the built-in Linux runtime"
+        ),
+        CaSync::Restarted => tracing::info!(
+            "the built-in Linux runtime now trusts the CA certificates this Mac trusts"
+        ),
+        CaSync::Unchanged => {
+            tracing::debug!("the built-in Linux runtime already had this Mac's CA certificates")
+        }
+    }
+    std::fs::write(&marker, cas.id())?;
+    Ok(done)
+}
+
+/// What [`ca::GUEST_SCRIPT`] printed.
+fn ca_sync_answer(out: &str) -> Result<CaSync> {
+    match out.trim() {
+        "unchanged" => Ok(CaSync::Unchanged),
+        "restarted" => Ok(CaSync::Restarted),
+        "deferred" => Ok(CaSync::Deferred),
+        other => Err(VmmError::other(format!("unexpected answer: {other}"))),
+    }
+}
+
+/// Set once this process booted the VM, or updated one it found running
+/// ([`update_running_vm_once`]).
+static UPDATED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+/// A VM that was already running gets the trimmer (an older cua booted it
+/// without) and the Mac's current CA certificates once per process, when
+/// this process first finds it running. Called with [`SETUP`] held.
+async fn update_running_vm_once() -> Result<()> {
+    UPDATED
+        .get_or_try_init(|| async {
+            if let Some(tools) = installed_tools() {
+                install_vfs_trim(&tools).await;
+                trust_host_cas(&tools, CaCheck::IfChanged).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map(drop)
+}
+
+/// `None` when the runtime is `up` and nothing is setting it up, stopping it
+/// or restarting its engine; else `setup`'s lock, once that is over. The
+/// engine's socket answers well before a boot is done, so `up` alone does
+/// not say the engine may be used.
+async fn settled<'a>(
+    setup: &'a tokio::sync::Mutex<()>,
+    up: impl FnOnce() -> bool,
+) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+    // `up` first: a boot it saw the socket of holds the lock, or is done.
+    if up() && setup.try_lock().is_ok() {
+        return None;
+    }
+    Some(setup.lock().await)
 }
 
 /// `colima start`, its log turned into boot progress. A VM left half-up
@@ -1281,7 +1440,6 @@ async fn start_once(tools: &Tools, disk: Option<&Path>) -> Result<()> {
 }
 
 /// Docker in the VM answers on the forwarded socket.
-#[cfg(feature = "lume")]
 async fn wait_engine() -> Result<()> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
@@ -1718,6 +1876,40 @@ mod engine_impl {
             self.connect(uri).await
         }
 
+        /// After an operation failed with `e`: whether to run it once more,
+        /// because its image pull did not trust the registry's certificate
+        /// and the VM trusts this Mac's CA certificates now (they changed
+        /// while it ran). Docker is not restarted while another operation
+        /// uses it: that one would fail.
+        async fn trusts_now(&self, e: &VmmError) -> bool {
+            if !cua_create_failure::untrusted_certificate(&e.to_string()) {
+                return false;
+            }
+            let Some(tools) = installed_tools().filter(|_| cfg!(target_os = "macos")) else {
+                return false;
+            };
+            // Held first: an operation that starts after the count below waits
+            // for this in [`ensure`], and one that started before is counted.
+            let _one = SETUP.lock().await;
+            let trusts = trust_host_cas(&tools, self.ca_check()).await;
+            // Its engine may have restarted: connect afresh.
+            *self.engine.lock().await = None;
+            trusts.unwrap_or_else(|e| {
+                tracing::warn!("{e}");
+                false
+            })
+        }
+
+        /// How an operation (itself counted as busy) whose pull was refused
+        /// may sync the CA certificates: not by a restart while others run.
+        fn ca_check(&self) -> CaCheck {
+            if self.idle.busy.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+                CaCheck::Never
+            } else {
+                CaCheck::Again
+            }
+        }
+
         /// On Windows: cua's job directories (a job member's work, data, cache
         /// and tools) are mounted into the distribution with `drvfs`
         /// (`/mnt/cua-host/<name>`), and the mounts of `spec` name them there.
@@ -1969,7 +2161,12 @@ mod engine_impl {
             base_name: &str,
         ) -> Result<CheckpointInfo> {
             let _busy = self.busy();
-            self.engine().await?.ensure_base(image, base_name).await
+            match self.engine().await?.ensure_base(image, base_name).await {
+                Err(e) if self.trusts_now(&e).await => {
+                    self.engine().await?.ensure_base(image, base_name).await
+                }
+                done => done,
+            }
         }
 
         async fn start(&self, spec: &StartSpec) -> Result<Instance> {
@@ -1988,7 +2185,10 @@ mod engine_impl {
             };
             let started = {
                 let _busy = self.busy();
-                self.engine().await?.start(spec).await
+                match self.engine().await?.start(spec).await {
+                    Err(e) if self.trusts_now(&e).await => self.engine().await?.start(spec).await,
+                    done => done,
+                }
             };
             // A warm-pool member is not a Space in use: once it is up, the
             // idle stop is checked again (a refill must not keep an idle
@@ -2047,6 +2247,7 @@ mod engine_impl {
         }
 
         async fn suspend(&self, name: &str) -> Result<()> {
+            let _busy = self.busy();
             self.engine().await?.suspend(name).await
         }
 
@@ -2066,6 +2267,7 @@ mod engine_impl {
         }
 
         async fn delete_checkpoint(&self, checkpoint: &str) -> Result<()> {
+            let _busy = self.busy();
             self.engine().await?.delete_checkpoint(checkpoint).await
         }
 
@@ -2190,6 +2392,17 @@ mod engine_impl {
             // Its end moves the counter again: a stop scheduled while it ran
             // is called off.
             assert_ne!(m.idle.activity.load(SeqCst), during);
+        }
+
+        #[tokio::test]
+        async fn docker_is_not_restarted_under_another_operation() {
+            let m = ManagedContainers::new(crate::container::ContainerConfig::default());
+            let _failed = m.busy();
+            assert_eq!(m.ca_check(), CaCheck::Again);
+            let other = m.busy();
+            assert_eq!(m.ca_check(), CaCheck::Never);
+            drop(other);
+            assert_eq!(m.ca_check(), CaCheck::Again);
         }
     }
 }
@@ -2529,6 +2742,61 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_boot_in_progress_is_waited_for_though_the_engine_answers() {
+        use futures::FutureExt as _;
+        let setup = tokio::sync::Mutex::new(());
+        // Up, and nobody is setting it up: no lock is kept.
+        assert!(settled(&setup, || true).await.is_none());
+        assert!(setup.try_lock().is_ok());
+        // The first caller is still booting it.
+        let boot = setup.lock().await;
+        let mut second = std::pin::pin!(settled(&setup, || true));
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(boot);
+        let held = second.await;
+        assert!(held.is_some() && setup.try_lock().is_err());
+        drop(held);
+        // Down: this caller sets it up, holding the lock.
+        assert!(settled(&setup, || false).await.is_some());
+    }
+
+    #[test]
+    fn the_guest_scripts_answers_are_told_apart() {
+        assert_eq!(ca_sync_answer("unchanged\n").unwrap(), CaSync::Unchanged);
+        assert_eq!(ca_sync_answer("restarted\n").unwrap(), CaSync::Restarted);
+        assert_eq!(ca_sync_answer("deferred\n").unwrap(), CaSync::Deferred);
+        assert!(ca_sync_answer("").is_err());
+        assert!(ca_sync_answer("restarted\nmore").is_err());
+    }
+
+    /// The VM's own trust store accepts a server certificate signed by a CA
+    /// the host trusts, and refuses it again once the host drops the CA.
+    #[cfg(all(feature = "container", feature = "lume", target_os = "macos"))]
+    async fn host_cas_reach_the_vm() {
+        let tools = installed_tools().unwrap();
+        let (cas, leaf) = ca::tests::sample();
+        let verify = async || {
+            let args = ["ssh", "--", "openssl", "verify"];
+            run_colima_with(&tools, &args, leaf.as_bytes(), 60).await
+        };
+        assert!(verify().await.is_err());
+        let sync =
+            async |cas: &ca::HostCas, check| sync_host_cas(&tools, cas, check).await.unwrap();
+        // Not while something else uses the engine.
+        assert_eq!(sync(&cas, CaCheck::Never).await, CaSync::Deferred);
+        assert!(verify().await.is_err());
+        assert_eq!(sync(&cas, CaCheck::IfChanged).await, CaSync::Restarted);
+        wait_engine().await.unwrap();
+        verify().await.unwrap();
+        // Asked again, the VM has nothing to do.
+        assert_eq!(sync(&cas, CaCheck::Again).await, CaSync::Unchanged);
+        let none = ca::HostCas::default();
+        assert_eq!(sync(&none, CaCheck::IfChanged).await, CaSync::Restarted);
+        wait_engine().await.unwrap();
+        assert!(verify().await.is_err());
+    }
+
     /// Opt-in (network, boots a VM, about 480 MB): sets up the built-in
     /// runtime in a temporary `CUA_HOME`, runs a container under runsc,
     /// stops and removes it.
@@ -2553,6 +2821,7 @@ mod tests {
         assert!(rt.runtimes().await.unwrap().iter().any(|r| r == "runsc"));
         let info = rt.docker().info().await.unwrap();
         assert_eq!(info.default_runtime.as_deref(), Some("runsc"));
+        host_cas_reach_the_vm().await;
         stop(&[]).await.unwrap();
         assert!(!running());
         remove().await.unwrap();

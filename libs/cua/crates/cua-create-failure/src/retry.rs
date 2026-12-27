@@ -173,6 +173,7 @@ const LASTING: &[&str] = &[
     "virtualization_unavailable",
     "image_pull_not_found",
     "image_pull_auth",
+    "image_pull_tls",
     "image_pull_rate_limited",
     "unauthenticated",
     "port_in_use",
@@ -361,6 +362,13 @@ mod tests {
                 Subclass::None,
             ),
             (
+                "container engine: pull ghcr.io/x/y:1: net/http: TLS handshake timeout",
+                "pulling",
+                "Runtime",
+                "image_pull_network",
+                Subclass::None,
+            ),
+            (
                 "The image download stopped before it finished (lume stopped). Try again; it picks up where it stopped.",
                 "pulling",
                 "Runtime",
@@ -451,6 +459,11 @@ mod tests {
                 "container engine: pull x: toomanyrequests: slow down",
                 "pulling",
                 "",
+            ),
+            (
+                "container engine: pull ghcr.io/x/y:1: tls: failed to verify certificate: x509: certificate signed by unknown authority",
+                "pulling",
+                "Runtime",
             ),
             ("VZErrorDomain virtualMachineLimitExceeded", "booting", ""),
             (

@@ -5160,17 +5160,29 @@ mod tests {
         assert!(inline.stdin.is_none());
     }
 
-    /// A live process named `cua-netgw` (a symlink to `sleep`, since a copied
-    /// `/bin/sleep` is killed on Apple Silicon macOS for its SSV `arm64e`
-    /// signature), recorded as the gateway of the VM in `dir`:
-    /// [`crate::netgw::gateway_running`]. Ended when dropped, so a failed
-    /// assertion leaves no process behind.
+    /// A live `cua-netgw` script started with `-config <dir>/netgw.json`
+    /// (matching [`crate::netgw::start`] without copying `/bin/sleep`, which
+    /// Apple Silicon macOS kills for its SSV `arm64e` signature), recorded as
+    /// the gateway of the VM in `dir` for [`crate::netgw::gateway_running`].
+    /// Ended when dropped, so a failed assertion leaves no process behind.
     #[cfg(unix)]
     fn fake_running_gateway(dir: &std::path::Path) -> FakeGateway {
-        let bin = dir.join("cua-netgw");
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = dir.join(crate::netgw::BIN);
+        let config = dir.join(crate::netgw::CONFIG_FILE);
         let _ = std::fs::remove_file(&bin);
-        std::os::unix::fs::symlink("/bin/sleep", &bin).unwrap();
-        let child = std::process::Command::new(&bin).arg("60").spawn().unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nwhile IFS= read -r _; do :; done\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&config, "{}").unwrap();
+        let child = std::process::Command::new(&bin)
+            .arg("-config")
+            .arg(&config)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         std::fs::write(dir.join(crate::netgw::PID_FILE), child.id().to_string()).unwrap();
         FakeGateway(child)
     }
@@ -5310,6 +5322,17 @@ mod tests {
         // Ended again: its port is never dialled, the old one neither.
         drop(gateway);
         assert!(not_running(&exec.login().unwrap_err()));
+        // A live gateway started for another VM's config must not satisfy this VM.
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other_gateway = fake_running_gateway(&other_dir);
+        std::fs::write(
+            vm_dir.join(crate::netgw::PID_FILE),
+            std::fs::read_to_string(other_dir.join(crate::netgw::PID_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(not_running(&exec.login().unwrap_err()));
+        drop(other_gateway);
         // No SSH forward any more: a clear error too.
         let _gateway = fake_running_gateway(&vm_dir);
         let only_spacesd = LumeGateway {

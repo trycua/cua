@@ -87,6 +87,37 @@ const OPT_BRIDGE_NAME: &str = "com.docker.network.bridge.name";
 /// Maximum byte length of a Linux network interface name (`IFNAMSIZ - 1`).
 const MAX_IFNAME_LEN: usize = 15;
 
+/// Prefix length of each IPv4 subnet allocated for a tree network (`/24` gives
+/// 253 usable container addresses per tree).
+const TREE_SUBNET_PREFIX: u8 = 24;
+
+/// Maximum attempts when creating a tree network whose chosen subnet overlaps
+/// a concurrently created network or an engine-host route.
+const TREE_SUBNET_MAX_ATTEMPTS: usize = 32;
+
+/// Slot stride added after an overlap rejection so retries jump across `/16`
+/// boundaries (256 `/24`s) while remaining coprime with 256.
+const TREE_SUBNET_RETRY_STRIDE: usize = 257;
+
+/// RFC 1918 IPv4 pools carved into `/24` subnets (5,376 total) for per-tree
+/// Docker bridge networks.
+///
+/// Excludes `172.16.0.0/16` (microVMs), `172.17.0.0/16` (default `docker0`),
+/// `172.31.0.0/16` (AWS default VPCs), `10.88.0.0/16` (Podman default bridge),
+/// `10.230.0.0/24` and `10.232.0.0/24` (managed Windows runtime), and
+/// `192.168.0.0/16` (common LANs, Docker Desktop, Lima, and macOS vmnet).
+const TREE_SUBNET_POOLS: &[(Ipv4Addr, u8)] = &[
+    (Ipv4Addr::new(172, 20, 0, 0), 14),
+    (Ipv4Addr::new(172, 24, 0, 0), 14),
+    (Ipv4Addr::new(172, 28, 0, 0), 15),
+    (Ipv4Addr::new(172, 30, 0, 0), 16),
+    (Ipv4Addr::new(172, 18, 0, 0), 15),
+    (Ipv4Addr::new(10, 231, 0, 0), 16),
+    (Ipv4Addr::new(10, 233, 0, 0), 16),
+    (Ipv4Addr::new(10, 234, 0, 0), 15),
+    (Ipv4Addr::new(10, 236, 0, 0), 14),
+];
+
 /// Host aliases of Docker Desktop's VM (`host.docker.internal`, the
 /// gateway), blocked when the engine host is on its network.
 const DESKTOP_ALIASES: [&str; 3] = ["192.168.65.254", "192.168.65.1", "192.168.65.2"];
@@ -324,13 +355,243 @@ pub(crate) fn tree_bridge_name(net: &str) -> Option<String> {
     egress::valid_ifname(&candidate).then_some(candidate)
 }
 
+/// Subnets currently being requested by in-flight `create_network` calls in
+/// this process, keyed by `(engine_uri, network_addr, prefix)` so concurrent
+/// tasks pick distinct subnets before Docker lists them.
+fn in_flight_subnets()
+-> &'static std::sync::Mutex<std::collections::HashSet<(String, Ipv4Addr, u8)>> {
+    static M: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, Ipv4Addr, u8)>>,
+    > = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Drops an in-flight subnet reservation once `create_network` finishes or is
+/// cancelled.
+struct SubnetLease {
+    key: (String, Ipv4Addr, u8),
+}
+
+impl Drop for SubnetLease {
+    fn drop(&mut self) {
+        in_flight_subnets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// Parses a non-default IPv4 CIDR string (`address/prefix` with `prefix > 0`,
+/// clearing host bits). IPv6 CIDRs, `/0` routes, and malformed strings
+/// (including bare addresses without `/`) return `None`.
+fn parse_ipv4_cidr(raw: &str) -> Option<Net> {
+    let trimmed = raw.trim();
+    if !trimmed.contains('/') {
+        return None;
+    }
+    match Net::parse(trimmed).ok()? {
+        net @ Net::V4(_, p) if p > 0 => Some(net),
+        _ => None,
+    }
+}
+
+/// Extracts every valid IPv4 subnet or IP range reported by `GET /networks`.
+fn collect_network_subnets(networks: &[bollard::models::Network]) -> Vec<Net> {
+    networks
+        .iter()
+        .filter_map(|n| n.ipam.as_ref()?.config.as_deref())
+        .flatten()
+        .flat_map(|c| [c.subnet.as_deref(), c.ip_range.as_deref()])
+        .flatten()
+        .filter_map(parse_ipv4_cidr)
+        .collect()
+}
+
+/// Parses active, directly-attached on-link IPv4 routes (prefix >= 8) from
+/// Linux's `/proc/net/route`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_route(contents: &str) -> Vec<Net> {
+    const RTF_UP: u32 = 0x1;
+    const RTF_GATEWAY: u32 = 0x2;
+    let mut out = Vec::new();
+    for line in contents.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let _iface = cols.next();
+        let Some(dest_hex) = cols.next() else {
+            continue;
+        };
+        let _gateway = cols.next();
+        let Some(flags_hex) = cols.next() else {
+            continue;
+        };
+        let Some(mask_hex) = cols.nth(3) else {
+            continue;
+        };
+        let (Ok(raw_dest), Ok(flags), Ok(raw_mask)) = (
+            u32::from_str_radix(dest_hex, 16),
+            u32::from_str_radix(flags_hex, 16),
+            u32::from_str_radix(mask_hex, 16),
+        ) else {
+            continue;
+        };
+        // Skip inactive routes and gateway routes so only directly-attached
+        // on-link routes hard-exclude subnets (matching Moby's SCOPE_LINK
+        // filter for moby/moby#42598).
+        if flags & RTF_UP == 0 || flags & RTF_GATEWAY != 0 {
+            continue;
+        }
+        let mask = u32::from_be_bytes(raw_mask.to_ne_bytes());
+        let prefix = mask.leading_ones();
+        // Skip default, split-default (such as OpenVPN/WireGuard 0.0.0.0/1 and
+        // 128.0.0.0/1 on tun/wg with RTF_UP only), super-broad routes (< /8),
+        // and non-contiguous masks.
+        if prefix < 8 || prefix + mask.trailing_zeros() != 32 {
+            continue;
+        }
+        let dest = u32::from_be_bytes(raw_dest.to_ne_bytes()) & mask;
+        out.push(Net::V4(Ipv4Addr::from(dest), prefix as u8));
+    }
+    out
+}
+
+fn pool_subnet_count(pool_prefix: u8, subnet_prefix: u8) -> usize {
+    if subnet_prefix == 0 || subnet_prefix > 32 || subnet_prefix < pool_prefix {
+        return 0;
+    }
+    let shift = u32::from(subnet_prefix - pool_prefix);
+    1usize.checked_shl(shift).unwrap_or(0)
+}
+
+fn total_tree_subnets(pools: &[(Ipv4Addr, u8)], subnet_prefix: u8) -> usize {
+    pools
+        .iter()
+        .map(|&(_, pool_prefix)| pool_subnet_count(pool_prefix, subnet_prefix))
+        .fold(0usize, usize::saturating_add)
+}
+
+fn subnet_at(pools: &[(Ipv4Addr, u8)], subnet_prefix: u8, mut index: usize) -> Option<Net> {
+    if subnet_prefix == 0 || subnet_prefix > 32 {
+        return None;
+    }
+    let step = 1u32 << (32 - u32::from(subnet_prefix));
+    for &(base, pool_prefix) in pools {
+        let count = pool_subnet_count(pool_prefix, subnet_prefix);
+        if index < count {
+            let base_mask = if pool_prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(pool_prefix))
+            };
+            let offset = u32::try_from(index).ok()?.checked_mul(step)?;
+            let addr = (u32::from(base) & base_mask).checked_add(offset)?;
+            return Some(Net::V4(Ipv4Addr::from(addr), subnet_prefix));
+        }
+        index -= count;
+    }
+    None
+}
+
+fn tree_subnet_start_index(net: &str, total_slots: usize) -> usize {
+    if total_slots == 0 {
+        return 0;
+    }
+    let digest = Sha256::digest(net.as_bytes());
+    let n = u64::from_be_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"));
+    (n % total_slots as u64) as usize
+}
+
+/// Returns the first `(slot_index, subnet)` in `pools` (starting at
+/// `start_index` and wrapping around) that does not overlap any CIDR in `used`.
+fn select_tree_subnet_index(
+    used: &[Net],
+    pools: &[(Ipv4Addr, u8)],
+    subnet_prefix: u8,
+    start_index: usize,
+) -> Option<(usize, Net)> {
+    let total = total_tree_subnets(pools, subnet_prefix);
+    if total == 0 {
+        return None;
+    }
+    let start = start_index % total;
+    for offset in 0..total {
+        let idx = (start + offset) % total;
+        let candidate = subnet_at(pools, subnet_prefix, idx)?;
+        if !used.iter().any(|u| u.overlaps(&candidate)) {
+            return Some((idx, candidate));
+        }
+    }
+    None
+}
+
+fn claim_tree_subnet(
+    endpoint_uri: &str,
+    base_used: &[Net],
+    pools: &[(Ipv4Addr, u8)],
+    subnet_prefix: u8,
+    start_index: usize,
+) -> Option<(usize, Net, SubnetLease)> {
+    let mut held = in_flight_subnets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut used = Vec::with_capacity(base_used.len() + held.len());
+    used.extend_from_slice(base_used);
+    for (uri, addr, prefix) in held.iter() {
+        if uri == endpoint_uri {
+            used.push(Net::V4(*addr, *prefix));
+        }
+    }
+    let (idx, subnet) = select_tree_subnet_index(&used, pools, subnet_prefix, start_index)?;
+    let Net::V4(addr, prefix) = subnet else {
+        return None;
+    };
+    let key = (endpoint_uri.to_string(), addr, prefix);
+    held.insert(key.clone());
+    Some((idx, subnet, SubnetLease { key }))
+}
+
+/// Whether a Docker or Podman `POST /networks/create` error indicates the
+/// requested IPAM subnet overlapped another network or an engine-host route.
+fn is_subnet_overlap_response(status_code: u16, message: &str) -> bool {
+    if !matches!(status_code, 400 | 403 | 409 | 500) {
+        return false;
+    }
+    let msg = message.to_ascii_lowercase();
+    msg.contains("pool overlaps")
+        || msg.contains("overlapping ipv4")
+        || msg.contains("conflicts with non-docker")
+        || (msg.contains("address space") && msg.contains("overlap"))
+        || (msg.contains("route") && msg.contains("overlap"))
+        || (msg.contains("subnet")
+            && (msg.contains("overlap") || msg.contains("already used") || msg.contains("in use")))
+}
+
+fn is_subnet_overlap_error(err: &bollard::errors::Error) -> bool {
+    matches!(
+        err,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message,
+        } if is_subnet_overlap_response(*status_code, message)
+    )
+}
+
+struct TreeSubnetPlan<'a> {
+    pools: &'a [(Ipv4Addr, u8)],
+    prefix: u8,
+    start_index: usize,
+    max_attempts: usize,
+}
+
 /// Builds the Docker-compatible network creation request for tree network `net`,
 /// pinning its Linux bridge name via [`OPT_BRIDGE_NAME`] and [`LABEL_BRIDGE`]
-/// so Docker and Podman both create a deterministic `br-*` device.
+/// so Docker and Podman both create a deterministic `br-*` device, and setting
+/// an explicit compact IPv4 IPAM subnet so stock Docker does not exhaust its
+/// default `/16` and `/20` address pools after ~31 networks.
 pub(crate) fn tree_network_request(
     net: &str,
     tree: &str,
     home_tag: &str,
+    subnet: Net,
 ) -> bollard::models::NetworkCreateRequest {
     let mut options = std::collections::HashMap::from([(
         "com.docker.network.bridge.enable_icc".to_string(),
@@ -344,10 +605,18 @@ pub(crate) fn tree_network_request(
         options.insert(OPT_BRIDGE_NAME.to_string(), bridge.clone());
         labels.insert(LABEL_BRIDGE.to_string(), bridge);
     }
+    let ipam = bollard::models::Ipam {
+        config: Some(vec![bollard::models::IpamConfig {
+            subnet: Some(subnet.cidr()),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
     bollard::models::NetworkCreateRequest {
         name: net.to_string(),
         driver: Some("bridge".into()),
         enable_ipv6: Some(false),
+        ipam: Some(ipam),
         options: Some(options),
         labels: Some(labels),
         ..Default::default()
@@ -1220,11 +1489,47 @@ impl ContainerRuntime {
             .map(|e| e.to_string())
     }
 
+    fn host_route_subnets(&self) -> Vec<Net> {
+        #[cfg(target_os = "linux")]
+        {
+            let local_socket =
+                self.endpoint.uri.starts_with("unix://") || self.endpoint.uri.starts_with('/');
+            if self.endpoint.kind == super::EngineKind::NativeLinux && local_socket {
+                return std::fs::read_to_string("/proc/net/route")
+                    .map(|s| parse_proc_net_route(&s))
+                    .unwrap_or_default();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = self;
+        Vec::new()
+    }
+
     /// The Docker network of `tree` (for container `name`), created when
     /// missing (a bridge with inter-container traffic on: the tree's members
     /// reach each other directly).
     pub(crate) async fn ensure_tree_network_for(&self, name: &str, tree: &str) -> Result<String> {
-        let net = tree_network(&super::home_tag(), tree);
+        let home_tag = super::home_tag();
+        let net = tree_network(&home_tag, tree);
+        let total = total_tree_subnets(TREE_SUBNET_POOLS, TREE_SUBNET_PREFIX);
+        let plan = TreeSubnetPlan {
+            pools: TREE_SUBNET_POOLS,
+            prefix: TREE_SUBNET_PREFIX,
+            start_index: tree_subnet_start_index(&net, total),
+            max_attempts: TREE_SUBNET_MAX_ATTEMPTS,
+        };
+        self.ensure_tree_network_with_plan(name, tree, &home_tag, plan)
+            .await
+    }
+
+    async fn ensure_tree_network_with_plan(
+        &self,
+        name: &str,
+        tree: &str,
+        home_tag: &str,
+        plan: TreeSubnetPlan<'_>,
+    ) -> Result<String> {
+        let net = tree_network(home_tag, tree);
         if self.docker.inspect_network(&net, None).await.is_ok() {
             return Ok(net);
         }
@@ -1233,20 +1538,67 @@ impl ContainerRuntime {
         if freed > 0 {
             tracing::info!(freed, "removed tree networks no container was on");
         }
-        let req = tree_network_request(&net, tree, &super::home_tag());
-        match self.docker.create_network(req).await {
-            Ok(_) => {
-                note_made(&net);
-                Ok(net)
-            }
-            // Another start made it first.
-            Err(e) => match self.docker.inspect_network(&net, None).await {
-                Ok(_) => Ok(net),
-                Err(_) => Err(VmmError::Engine(format!(
-                    "could not create the network of {name}'s tree ({net}): {e}"
-                ))),
-            },
+        let total_slots = total_tree_subnets(plan.pools, plan.prefix);
+        if total_slots == 0 {
+            return Err(VmmError::Engine(format!(
+                "could not create the network of {name}'s tree ({net}): \
+                 no candidate tree subnets configured"
+            )));
         }
+        let host_routes = self.host_route_subnets();
+        let mut rejected: Vec<Net> = Vec::new();
+        let mut cursor = plan.start_index % total_slots;
+        let max_attempts = plan.max_attempts.max(1);
+        for attempt in 0..max_attempts {
+            let listed = self.docker.list_networks(None).await.map_err(|e| {
+                VmmError::Engine(format!(
+                    "could not list networks for {name}'s tree ({net}): {e}"
+                ))
+            })?;
+            let mut used = collect_network_subnets(&listed);
+            used.extend_from_slice(&host_routes);
+            used.extend_from_slice(&rejected);
+            let Some((idx, subnet, lease)) =
+                claim_tree_subnet(&self.endpoint.uri, &used, plan.pools, plan.prefix, cursor)
+            else {
+                return Err(VmmError::Engine(format!(
+                    "could not create the network of {name}'s tree ({net}): \
+                     all {total_slots} candidate tree subnets are in use"
+                )));
+            };
+            let req = tree_network_request(&net, tree, home_tag, subnet);
+            match self.docker.create_network(req).await {
+                Ok(_) => {
+                    note_made(&net);
+                    drop(lease);
+                    return Ok(net);
+                }
+                Err(e) => {
+                    drop(lease);
+                    // Another start made this same tree network first.
+                    if self.docker.inspect_network(&net, None).await.is_ok() {
+                        note_made(&net);
+                        return Ok(net);
+                    }
+                    if is_subnet_overlap_error(&e) && attempt + 1 < max_attempts {
+                        tracing::debug!(
+                            network = %net,
+                            subnet = %subnet.cidr(),
+                            attempt = attempt + 1,
+                            error = %e,
+                            "tree network subnet overlapped; retrying with another subnet"
+                        );
+                        rejected.push(subnet);
+                        cursor = (idx + TREE_SUBNET_RETRY_STRIDE) % total_slots;
+                        continue;
+                    }
+                    return Err(VmmError::Engine(format!(
+                        "could not create the network of {name}'s tree ({net}): {e}"
+                    )));
+                }
+            }
+        }
+        unreachable!("loop always returns on or before the last attempt")
     }
 
     /// Removes every tree network of this home that no container is on. A container can be removed on paths that never
@@ -2625,9 +2977,15 @@ mod tests {
         assert_eq!(bridge.len(), MAX_IFNAME_LEN, "{bridge}");
         assert!(egress::valid_ifname(&bridge), "{bridge}");
 
-        let req = tree_network_request(&net, "local:root", "home1");
+        let subnet = Net::V4(Ipv4Addr::new(172, 20, 4, 0), TREE_SUBNET_PREFIX);
+        let req = tree_network_request(&net, "local:root", "home1", subnet);
         let opts = req.options.expect("options");
         let labels = req.labels.expect("labels");
+        let ipam = req.ipam.expect("ipam");
+        assert_eq!(ipam.driver, None);
+        let cfg = ipam.config.expect("ipam config");
+        assert_eq!(cfg.len(), 1);
+        assert_eq!(cfg[0].subnet.as_deref(), Some("172.20.4.0/24"));
         assert_eq!(opts.get(OPT_BRIDGE_NAME), Some(&bridge));
         assert_eq!(
             opts.get("com.docker.network.bridge.enable_icc")
@@ -3085,5 +3443,694 @@ mod tests {
                 "/v6.2.1/libpod/networks/podman/json",
             ]
         );
+    }
+
+    #[test]
+    fn tree_subnet_pools_are_compact_disjoint_rfc1918_and_avoid_reserved() {
+        assert_eq!(
+            total_tree_subnets(TREE_SUBNET_POOLS, TREE_SUBNET_PREFIX),
+            5376
+        );
+        let rfc1918_10 = Net::parse("10.0.0.0/8").unwrap();
+        let rfc1918_172 = Net::parse("172.16.0.0/12").unwrap();
+        let pool_nets: Vec<Net> = TREE_SUBNET_POOLS
+            .iter()
+            .map(|&(base, prefix)| {
+                let parsed = Net::parse(&format!("{base}/{prefix}")).unwrap();
+                assert_eq!(
+                    parsed,
+                    Net::V4(base, prefix),
+                    "pool {base}/{prefix} must be aligned"
+                );
+                assert!(
+                    rfc1918_10.covers(&parsed) || rfc1918_172.covers(&parsed),
+                    "pool {parsed:?} must stay inside RFC 1918"
+                );
+                parsed
+            })
+            .collect();
+        for (i, a) in pool_nets.iter().enumerate() {
+            for b in &pool_nets[i + 1..] {
+                assert!(!a.overlaps(b), "pools {a:?} and {b:?} overlap");
+            }
+        }
+        let excluded: Vec<Net> = [
+            "172.16.0.0/16",
+            "172.17.0.0/16",
+            "172.31.0.0/16",
+            "10.0.2.0/24",
+            "10.88.0.0/16",
+            "10.230.0.0/24",
+            "10.232.0.0/24",
+            "192.168.0.0/16",
+        ]
+        .into_iter()
+        .chain(crate::network::METADATA)
+        .chain(crate::network::DEFAULT_DENY_RESERVED)
+        .map(|s| Net::parse(s).unwrap())
+        .collect();
+        for pool in &pool_nets {
+            for bad in &excluded {
+                assert!(
+                    !pool.overlaps(bad),
+                    "pool {} overlaps excluded {}",
+                    pool.cidr(),
+                    bad.cidr()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_tree_subnet_avoids_overlaps_wraps_and_reports_exhaustion() {
+        let pools = &[(Ipv4Addr::new(172, 20, 0, 0), 22)]; // 4 /24s: .0, .1, .2, .3
+        assert_eq!(total_tree_subnets(pools, 24), 4);
+        assert_eq!(
+            select_tree_subnet_index(&[], pools, 24, 0),
+            Some((0, Net::parse("172.20.0.0/24").unwrap()))
+        );
+        // Larger existing (/23) skips .0 and .1; smaller existing (/28 and /32) skips .2.
+        let used = [
+            Net::parse("172.20.0.0/23").unwrap(),
+            Net::parse("172.20.2.16/28").unwrap(),
+        ];
+        assert_eq!(
+            select_tree_subnet_index(&used, pools, 24, 0),
+            Some((3, Net::parse("172.20.3.0/24").unwrap()))
+        );
+        // Wrap-around from a non-zero start index finds an earlier free slot.
+        let only_zero_free = [
+            Net::parse("172.20.1.0/24").unwrap(),
+            Net::parse("172.20.2.128/25").unwrap(),
+            Net::parse("172.20.3.9/32").unwrap(),
+        ];
+        assert_eq!(
+            select_tree_subnet_index(&only_zero_free, pools, 24, 2),
+            Some((0, Net::parse("172.20.0.0/24").unwrap()))
+        );
+        // Exhaustion via a covering CIDR or individual CIDRs returns None.
+        assert_eq!(
+            select_tree_subnet_index(&[Net::parse("172.20.0.0/16").unwrap()], pools, 24, 0),
+            None
+        );
+        let all_used = [
+            Net::parse("172.20.0.0/24").unwrap(),
+            Net::parse("172.20.1.0/24").unwrap(),
+            Net::parse("172.20.2.0/24").unwrap(),
+            Net::parse("172.20.3.0/24").unwrap(),
+        ];
+        assert_eq!(select_tree_subnet_index(&all_used, pools, 24, 1), None);
+        assert_eq!(select_tree_subnet_index(&[], &[], 24, 0), None);
+    }
+
+    #[test]
+    fn collect_network_subnets_ignores_ipv6_and_malformed_cidrs() {
+        let mk = |configs: Vec<bollard::models::IpamConfig>| bollard::models::Network {
+            ipam: Some(bollard::models::Ipam {
+                config: Some(configs),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let networks = vec![
+            bollard::models::Network::default(),
+            mk(vec![
+                bollard::models::IpamConfig {
+                    subnet: Some("172.20.1.5/24".into()),
+                    ip_range: Some("172.20.1.128/25".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("fd00:1234::/64".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("172.20.2.1".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("all".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("0.0.0.0/0".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("172.20.3.0/33".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("not-a-cidr".into()),
+                    ip_range: Some("".into()),
+                    ..Default::default()
+                },
+            ]),
+        ];
+        let got = collect_network_subnets(&networks);
+        assert_eq!(
+            got,
+            vec![
+                Net::parse("172.20.1.0/24").unwrap(),
+                Net::parse("172.20.1.128/25").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_proc_net_route_extracts_active_non_default_ipv4_routes() {
+        let hex = |octets: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(octets));
+        let table = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             eth0\t{zero}\t{gw}\t0003\t0\t0\t100\t{zero}\t0\t0\t0\n\
+             tun0\t{zero}\t{zero}\t0001\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             tun0\t{hi}\t{zero}\t0001\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             wg0\t{zero}\t{gw}\t0003\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             wg0\t{hi}\t{gw}\t0003\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             tun0\t{net172_7}\t{zero}\t0001\t0\t0\t0\t{m7}\t0\t0\t0\n\
+             eth0\t{net172_21}\t{gw}\t0003\t0\t0\t0\t{m16}\t0\t0\t0\n\
+             eth0\t{net172}\t{zero}\t0001\t0\t0\t0\t{m16}\t0\t0\t0\n\
+             br0\t{net172_21}\t{zero}\t0001\t0\t0\t0\t{m24}\t0\t0\t0\n\
+             eth1\t{net10}\t{zero}\t0000\t0\t0\t0\t{m24}\t0\t0\t0\n\
+             wg0\t{net10b}\t{zero}\t0001\t0\t0\t0\t{m24}\t0\t0\t0\n\
+             bad0\t{net10b}\t{zero}\t0001\t0\t0\t0\t{badm}\t0\t0\t0\n\
+             short\t0000\n",
+            zero = hex([0, 0, 0, 0]),
+            hi = hex([128, 0, 0, 0]),
+            gw = hex([10, 0, 0, 1]),
+            m1 = hex([128, 0, 0, 0]),
+            m7 = hex([254, 0, 0, 0]),
+            net172_7 = hex([172, 0, 0, 0]),
+            net172 = hex([172, 20, 0, 0]),
+            net172_21 = hex([172, 21, 0, 0]),
+            m16 = hex([255, 255, 0, 0]),
+            net10 = hex([10, 1, 0, 0]),
+            net10b = hex([10, 2, 0, 0]),
+            m24 = hex([255, 255, 255, 0]),
+            badm = hex([255, 0, 255, 0]),
+        );
+        let routes = parse_proc_net_route(&table);
+        assert_eq!(
+            routes,
+            vec![
+                Net::parse("172.20.0.0/16").unwrap(),
+                Net::parse("172.21.0.0/24").unwrap(),
+                Net::parse("10.2.0.0/24").unwrap(),
+            ]
+        );
+        // Split-default and RTF_GATEWAY routes (including 172.21.0.0/16) do not
+        // block allocation, while on-link 172.20.0.0/16 and 172.21.0.0/24 still
+        // exclude slots 0..=256.
+        assert_eq!(
+            select_tree_subnet_index(&routes, TREE_SUBNET_POOLS, TREE_SUBNET_PREFIX, 0),
+            Some((257, Net::parse("172.21.1.0/24").unwrap()))
+        );
+    }
+
+    #[test]
+    fn is_subnet_overlap_response_classifies_docker_and_podman_errors() {
+        for (code, msg) in [
+            (403, "Pool overlaps with other one on this address space"),
+            (400, "Pool overlaps with other one on this address space"),
+            (409, "Pool overlaps with other one on this address space"),
+            (500, "networks have overlapping IPv4"),
+            (
+                500,
+                "subnet 172.20.0.0/24 is already used on the host or by another config",
+            ),
+            (403, "network conflicts with non-docker network"),
+        ] {
+            assert!(is_subnet_overlap_response(code, msg), "{code}: {msg}");
+        }
+        for (code, msg) in [
+            (409, "network with name cua-t-0123456789ab already exists"),
+            (403, "permission denied"),
+            (500, "driver not found"),
+            (404, "Pool overlaps with other one on this address space"),
+            (400, "invalid subnet"),
+        ] {
+            assert!(!is_subnet_overlap_response(code, msg), "{code}: {msg}");
+        }
+    }
+
+    #[cfg(unix)]
+    async fn read_http_request<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+    ) -> (String, String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(
+                n > 0,
+                "EOF reading HTTP request: {:?}",
+                String::from_utf8_lossy(&buf)
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut first = header_text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace();
+        let method = first.next().unwrap_or_default().to_string();
+        let path = first.next().unwrap_or_default().to_string();
+        let content_len = header_text
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "EOF reading HTTP body");
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+        (method, path, body)
+    }
+
+    #[cfg(unix)]
+    async fn write_json_response<S: tokio::io::AsyncWrite + Unpin>(
+        stream: &mut S,
+        status: u16,
+        reason: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n\
+             {body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mock_runtime_for_socket(sock: &std::path::Path) -> ContainerRuntime {
+        let uri = format!("unix://{}", sock.display());
+        let docker =
+            bollard::Docker::connect_with_socket(&uri, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        ContainerRuntime {
+            docker,
+            endpoint: crate::container::EngineEndpoint {
+                kind: crate::container::EngineKind::Unknown,
+                uri,
+                source: "test".into(),
+            },
+            cfg: crate::container::ContainerConfig::default(),
+            oci_runtime: tokio::sync::Mutex::new(None),
+            engine_cpus: tokio::sync::Mutex::new(None),
+            snap: tokio::sync::OnceCell::new(),
+            runsc_files: tokio::sync::OnceCell::new(),
+            podman_version: tokio::sync::OnceCell::new(),
+            engine_caps: tokio::sync::Mutex::new(None),
+            claimed_creates: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_tree_network_retries_overlap_and_handles_bounds_and_concurrency() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Retries distinct subnets on 403/400 overlap responses until creation succeeds.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("retry.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let attempts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let attempts_srv = attempts.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (method, path, body) = read_http_request(&mut s).await;
+                    if method == "GET" && path.contains("filters=") {
+                        write_json_response(&mut s, 200, "OK", "[]").await;
+                    } else if method == "GET" && path.ends_with("/networks") {
+                        let existing = r#"[{"Name":"bridge","IPAM":{"Config":[{"Subnet":"172.17.0.0/16"}]}},{"Name":"other","IPAM":{"Config":[{"Subnet":"172.20.0.0/24"}]}}]"#;
+                        write_json_response(&mut s, 200, "OK", existing).await;
+                    } else if method == "GET" && path.contains("/networks/cua-t-") {
+                        write_json_response(&mut s, 404, "Not Found", r#"{"message":"not found"}"#)
+                            .await;
+                    } else if method == "POST" && path.ends_with("/networks/create") {
+                        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let subnet = doc["IPAM"]["Config"][0]["Subnet"]
+                            .as_str()
+                            .expect("explicit IPAM subnet")
+                            .to_string();
+                        let count = {
+                            let mut seen = attempts_srv.lock().unwrap();
+                            seen.push(subnet);
+                            seen.len()
+                        };
+                        match count {
+                            1 => {
+                                write_json_response(
+                                    &mut s,
+                                    403,
+                                    "Forbidden",
+                                    r#"{"message":"Pool overlaps with other one on this address space"}"#,
+                                )
+                                .await;
+                            }
+                            2 => {
+                                write_json_response(
+                                    &mut s,
+                                    400,
+                                    "Bad Request",
+                                    r#"{"message":"Pool overlaps with other one on this address space"}"#,
+                                )
+                                .await;
+                            }
+                            _ => {
+                                write_json_response(
+                                    &mut s,
+                                    201,
+                                    "Created",
+                                    r#"{"Id":"net-ok","Warning":""}"#,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    } else {
+                        panic!("unexpected request {method} {path}");
+                    }
+                }
+            });
+
+            let rt = mock_runtime_for_socket(&sock);
+            let plan = TreeSubnetPlan {
+                pools: TREE_SUBNET_POOLS,
+                prefix: TREE_SUBNET_PREFIX,
+                start_index: 0,
+                max_attempts: 4,
+            };
+            let net = rt
+                .ensure_tree_network_with_plan("sb1", "tree-retry", "home-test", plan)
+                .await
+                .unwrap();
+            assert_eq!(net, tree_network("home-test", "tree-retry"));
+            server.await.unwrap();
+            let seen = attempts.lock().unwrap().clone();
+            assert_eq!(seen.len(), 3, "{seen:?}");
+            assert!(!seen.contains(&"172.20.0.0/24".to_string()), "{seen:?}");
+            let unique: std::collections::HashSet<&str> = seen.iter().map(String::as_str).collect();
+            assert_eq!(
+                unique.len(),
+                3,
+                "each retry must pick a fresh subnet: {seen:?}"
+            );
+            // Jumping by 257 moves the second attempt out of 172.20.0.0/16.
+            assert!(seen[0].starts_with("172.20."), "{seen:?}");
+            assert!(seen[1].starts_with("172.21."), "{seen:?}");
+        }
+
+        // 2. Non-overlap errors fail fast without retrying, and bounded overlap retries stop.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("bounds.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let posts_srv = posts.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (method, path, _) = read_http_request(&mut s).await;
+                    if method == "GET" && path.contains("/networks/cua-t-") {
+                        write_json_response(&mut s, 404, "Not Found", r#"{"message":"not found"}"#)
+                            .await;
+                    } else if method == "GET" {
+                        write_json_response(&mut s, 200, "OK", "[]").await;
+                    } else if method == "POST" && path.ends_with("/networks/create") {
+                        let n = posts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            write_json_response(
+                                &mut s,
+                                403,
+                                "Forbidden",
+                                r#"{"message":"permission denied"}"#,
+                            )
+                            .await;
+                        } else {
+                            write_json_response(
+                                &mut s,
+                                403,
+                                "Forbidden",
+                                r#"{"message":"Pool overlaps with other one on this address space"}"#,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            });
+
+            let rt = mock_runtime_for_socket(&sock);
+            let err = rt
+                .ensure_tree_network_with_plan(
+                    "sb1",
+                    "tree-denied",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: TREE_SUBNET_POOLS,
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 4,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("permission denied"), "{err}");
+            assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+            let err = rt
+                .ensure_tree_network_with_plan(
+                    "sb1",
+                    "tree-overlap-cap",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: &[(Ipv4Addr::new(172, 20, 0, 0), 22)],
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 3,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Pool overlaps"), "{err}");
+            assert_eq!(posts.load(Ordering::SeqCst), 4);
+            server.abort();
+        }
+
+        // 3. Exhausted pool reports an explicit error without calling POST /networks/create.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("full.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let posts_srv = posts.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (method, path, _) = read_http_request(&mut s).await;
+                    if method == "GET" && path.contains("filters=") {
+                        write_json_response(&mut s, 200, "OK", "[]").await;
+                    } else if method == "GET" && path.ends_with("/networks") {
+                        let full = r#"[{"Name":"a","IPAM":{"Config":[{"Subnet":"172.20.0.0/24"}]}},{"Name":"b","IPAM":{"Config":[{"Subnet":"172.20.1.0/24"}]}}]"#;
+                        write_json_response(&mut s, 200, "OK", full).await;
+                    } else if method == "GET" && path.contains("/networks/cua-t-") {
+                        write_json_response(&mut s, 404, "Not Found", r#"{"message":"not found"}"#)
+                            .await;
+                    } else if method == "POST" {
+                        posts_srv.fetch_add(1, Ordering::SeqCst);
+                        write_json_response(&mut s, 500, "Error", r#"{"message":"unexpected"}"#)
+                            .await;
+                    }
+                }
+            });
+
+            let rt = mock_runtime_for_socket(&sock);
+            let err = rt
+                .ensure_tree_network_with_plan(
+                    "sb1",
+                    "tree-full",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: &[(Ipv4Addr::new(172, 20, 0, 0), 23)],
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 4,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("all 2 candidate tree subnets are in use"),
+                "{err}"
+            );
+            assert_eq!(posts.load(Ordering::SeqCst), 0);
+            server.abort();
+        }
+
+        // 4. Two concurrent in-process callers with the same start_index lease distinct subnets.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("concurrent.sock");
+            let listener = Arc::new(tokio::net::UnixListener::bind(&sock).unwrap());
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let l_srv = listener.clone();
+            let b_srv = barrier.clone();
+            let s_srv = seen.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = l_srv.accept().await {
+                    let b = b_srv.clone();
+                    let seen = s_srv.clone();
+                    tokio::spawn(async move {
+                        let (method, path, body) = read_http_request(&mut s).await;
+                        if method == "GET" && path.contains("/networks/cua-t-") {
+                            write_json_response(
+                                &mut s,
+                                404,
+                                "Not Found",
+                                r#"{"message":"not found"}"#,
+                            )
+                            .await;
+                        } else if method == "GET" {
+                            write_json_response(&mut s, 200, "OK", "[]").await;
+                        } else if method == "POST" && path.ends_with("/networks/create") {
+                            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let subnet = doc["IPAM"]["Config"][0]["Subnet"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                            seen.lock().unwrap().push(subnet);
+                            b.wait().await;
+                            write_json_response(
+                                &mut s,
+                                201,
+                                "Created",
+                                r#"{"Id":"net-ok","Warning":""}"#,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            });
+
+            let rt = Arc::new(mock_runtime_for_socket(&sock));
+            const POOL: &[(Ipv4Addr, u8)] = &[(Ipv4Addr::new(172, 20, 0, 0), 23)];
+            let (r1, r2) = tokio::join!(
+                rt.ensure_tree_network_with_plan(
+                    "a",
+                    "tree-a",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: POOL,
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 2,
+                    },
+                ),
+                rt.ensure_tree_network_with_plan(
+                    "b",
+                    "tree-b",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: POOL,
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 2,
+                    },
+                ),
+            );
+            r1.unwrap();
+            r2.unwrap();
+            let mut got = seen.lock().unwrap().clone();
+            got.sort();
+            assert_eq!(got, vec!["172.20.0.0/24", "172.20.1.0/24"]);
+            server.abort();
+        }
+
+        // 5. If a concurrent creator wins on the same tree network name, return Ok on first try.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("same-net.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let inspects = Arc::new(AtomicUsize::new(0));
+            let posts = Arc::new(AtomicUsize::new(0));
+            let i_srv = inspects.clone();
+            let p_srv = posts.clone();
+            let expected = tree_network("home-test", "tree-race");
+            let expected_srv = expected.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (method, path, _) = read_http_request(&mut s).await;
+                    if method == "GET" && path.contains("/networks/cua-t-") {
+                        let n = i_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            write_json_response(
+                                &mut s,
+                                404,
+                                "Not Found",
+                                r#"{"message":"not found"}"#,
+                            )
+                            .await;
+                        } else {
+                            let body = format!(r#"{{"Name":"{expected_srv}","Id":"net-winner"}}"#);
+                            write_json_response(&mut s, 200, "OK", &body).await;
+                            break;
+                        }
+                    } else if method == "GET" {
+                        write_json_response(&mut s, 200, "OK", "[]").await;
+                    } else if method == "POST" && path.ends_with("/networks/create") {
+                        p_srv.fetch_add(1, Ordering::SeqCst);
+                        write_json_response(
+                            &mut s,
+                            409,
+                            "Conflict",
+                            r#"{"message":"network already exists"}"#,
+                        )
+                        .await;
+                    }
+                }
+            });
+
+            let rt = mock_runtime_for_socket(&sock);
+            let got = rt
+                .ensure_tree_network_with_plan(
+                    "sb1",
+                    "tree-race",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: TREE_SUBNET_POOLS,
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 4,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(posts.load(Ordering::SeqCst), 1);
+            assert!(recently_made(&expected));
+            server.await.unwrap();
+        }
     }
 }

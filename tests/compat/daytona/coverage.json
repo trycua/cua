@@ -307,6 +307,24 @@
    "note": "Accessors and DTO fields; covered through the rows of the services they return and by the DTO checks of api.create_params."
   },
   {
+   "area": "Sandbox: multi-node gang membership and serialization (SDK >= 0.233.0)",
+   "py": [
+    "Sandbox.to_dict"
+   ],
+   "ts": [
+    "Sandbox.nodeCount",
+    "Sandbox.nodes"
+   ],
+   "status": "implemented",
+   "since": "0.233.0",
+   "cases": [
+    "api.create_params",
+    "rust:daytona_api::multi_node_sandbox_routes_return_native_error"
+   ],
+   "source": "daytona/_sync/sandbox.py to_dict; Sandbox.d.ts nodeCount/nodes; SandboxApi add/remove/replace node",
+   "note": "Each sandbox maps to a single Cua Space (nodeCount is 1, nodes holds only rank 0, and to_dict omits SDK-synthesized node membership). Multi-node routes (POST /sandbox/{id}/nodes, POST /sandbox/{id}/nodes/remove, POST /sandbox/{id}/nodes/{rank}/replace, GET /sandbox/{id}/membership-operations/{operationId}) answer with Daytona's 400 error explaining that multi-node sandboxes are not supported."
+  },
+  {
    "area": "Process: exec, code_run (python/javascript/typescript, argv, env, timeout), exit codes, timeout error",
    "py": [
     "Process.exec",

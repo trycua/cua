@@ -141,7 +141,7 @@ The gate determines the required sign-off from the pull request's source.
   `apps/cua-spaces-macos/BUNDLED_CUA_VERSION`, with the full file list read. If any check fails or errors,
   it needs the `local-ci` status like any other branch.
 - **The automated benchmark image catalog pull request**: after `cd-bench-images.yml` promotes an `osworld`
-  or `web` benchmark image, it opens a pull request from `chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7>`
+  or `web` benchmark image, it opens or updates a rolling pull request from `images/bench-(osworld|web)-catalog`
   that updates that benchmark's lockfile and catalog references. Its sign-off is likewise a successful
   `CI: Quick` run only when `.github/scripts/ci_gate_bench_image_catalog.py`, read from the base commit,
   confirms every point: the release App (`cua-release-bot[bot]`) opened it from a matching branch of this

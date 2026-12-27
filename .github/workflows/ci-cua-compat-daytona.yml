@@ -106,7 +106,8 @@ jobs:
       - name: Latest SDK surface is covered
         run: |
           python -m venv /tmp/latest
-          /tmp/latest/bin/pip install -q -U daytona
+          # SDK 2.x moved the v0 API this gateway speaks behind the v0-sdk extra.
+          /tmp/latest/bin/pip install -q -U "daytona[v0-sdk]"
           mkdir -p /tmp/tslatest && cp tests/compat/daytona/ts/package.json /tmp/tslatest/
           (cd /tmp/tslatest && npm install --no-audit --no-fund -q @daytonaio/sdk@latest)
           # the surface script reads node_modules next to it

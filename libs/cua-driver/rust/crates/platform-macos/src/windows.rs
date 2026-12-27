@@ -15,7 +15,11 @@ pub(crate) use covering::{
 };
 pub(crate) use services::{
     is_description_indicator_shaped, is_indicator_shaped, is_open_save_panel, panel_key_recipient,
-    window_sharing_indicator_ids, window_sharing_indicator_ids_in, PanelRoute,
+    panel_overlay_windows_for_host_checked, panel_service_overlay_from,
+    window_has_open_save_panel_service_overlay,
+    window_has_open_save_panel_service_overlay_in_snapshot, window_sharing_indicator_ids,
+    window_sharing_indicator_ids_in, PanelOverlayLookup, PanelOverlayWindows, PanelRoute,
+    PanelServiceOverlay,
 };
 
 use crate::input::skylight::SpaceQuery;
@@ -34,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     os::raw::c_void,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -166,10 +171,27 @@ fn parse_list(raw: CFArrayRef) -> Option<Vec<WindowDescription>> {
     Some(raw.iter().filter_map(|item| parse(*item)).collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    static THREAD_FULL_WINDOW_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_thread_ipc_counters_for_test() {
+    THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn thread_ipc_counters_for_test() -> (usize, usize) {
+    (THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.get()), 0)
+}
+
 /// Every window but the desktop's own, front to back; `None` when WindowServer
 /// does not answer. The list of all windows does not follow a raise (#3471);
 /// the one of on-screen windows does.
 fn read_list(on_screen_only: bool) -> Option<Vec<WindowDescription>> {
+    #[cfg(test)]
+    THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly
     } else {
@@ -265,6 +287,169 @@ fn text(row: &Row, key: &str) -> String {
         .unwrap_or_default()
 }
 
+type OnScreenFlightSlot<K, T> = Mutex<Option<Arc<OnScreenFlight<K, T>>>>;
+
+struct OnScreenFlight<K, T> {
+    fence_key: K,
+    /// `None` while running, `Some(Some(val))` on success, `Some(None)` if the
+    /// leader panicked so waiters retry and elect a new leader.
+    result: Mutex<Option<Option<T>>>,
+    done: Condvar,
+}
+
+fn run_single_flight_until<K, T>(
+    slot: &OnScreenFlightSlot<K, T>,
+    deadline: Option<Instant>,
+    mut current_fence: impl FnMut() -> K,
+    mut fetch: impl FnMut() -> T,
+) -> Option<T>
+where
+    K: Copy + Eq,
+    T: Clone,
+{
+    struct PanicCleanup<'a, K, T> {
+        slot: &'a OnScreenFlightSlot<K, T>,
+        flight: Arc<OnScreenFlight<K, T>>,
+        completed: bool,
+    }
+    impl<K, T> Drop for PanicCleanup<'_, K, T> {
+        fn drop(&mut self) {
+            if self.completed {
+                return;
+            }
+            {
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                {
+                    *guard = None;
+                }
+            }
+            let mut res = self.flight.result.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_none() {
+                *res = Some(None);
+            }
+            self.flight.done.notify_all();
+        }
+    }
+
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
+        let fence_key = current_fence();
+        let (flight, is_leader) = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref().filter(|f| f.fence_key == fence_key) {
+                (Arc::clone(existing), false)
+            } else {
+                // Re-check deadline before electing ourselves leader so an
+                // already-expired caller does not start a new IPC.
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return None;
+                }
+                let created = Arc::new(OnScreenFlight {
+                    fence_key,
+                    result: Mutex::new(None),
+                    done: Condvar::new(),
+                });
+                *guard = Some(Arc::clone(&created));
+                (created, true)
+            }
+        };
+        if is_leader {
+            let mut cleanup = PanicCleanup {
+                slot,
+                flight: Arc::clone(&flight),
+                completed: false,
+            };
+            let value = fetch();
+            {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &flight)) {
+                    *guard = None;
+                }
+            }
+            {
+                let mut res = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+                *res = Some(Some(value.clone()));
+            }
+            cleanup.completed = true;
+            flight.done.notify_all();
+            return Some(value);
+        }
+        let mut res = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+        while res.is_none() {
+            match deadline {
+                Some(d) => {
+                    let remaining = d.checked_duration_since(Instant::now())?;
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    let (guard, timeout) = flight
+                        .done
+                        .wait_timeout(res, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    res = guard;
+                    if res.is_none() && timeout.timed_out() {
+                        return None;
+                    }
+                }
+                None => {
+                    res = flight.done.wait(res).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        if let Some(Some(value)) = res.as_ref() {
+            return Some(value.clone());
+        }
+    }
+}
+
+type PanelOverlayFlightSlot =
+    OnScreenFlightSlot<(u64, u64, u64, u64), Option<Arc<[WindowDescription]>>>;
+
+static PANEL_OVERLAY_FLIGHT: PanelOverlayFlightSlot = Mutex::new(None);
+
+fn overlay_fence_key() -> (u64, u64, u64, u64) {
+    let snap = desktop().snapshot();
+    // When structural notifications are disconnected, never coalesce across
+    // threads behind a static epoch: give each caller a distinct monotonic key.
+    let unconnected = if snap.connected {
+        0
+    } else {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    (
+        unconnected,
+        snap.windows_epoch,
+        snap.epoch,
+        crate::os::screen::display_changes(),
+    )
+}
+
+fn all_non_desktop_descriptions_shared(
+    deadline: Option<Instant>,
+) -> Option<Arc<[WindowDescription]>> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return None;
+    }
+    run_single_flight_until(&PANEL_OVERLAY_FLIGHT, deadline, overlay_fence_key, || {
+        read_list(false).map(|parsed| Arc::from(parsed.into_boxed_slice()))
+    })
+    .flatten()
+}
+
+/// Like [`on_screen_descriptions`], returning `None` when
+/// `CGWindowListCopyWindowInfo` returned null so callers that gate AX scans on
+/// WindowServer visibility fail closed instead of treating a null reply as an
+/// empty window list.
+pub(crate) fn on_screen_descriptions_checked() -> Option<Arc<[WindowDescription]>> {
+    read_list(true).map(|parsed| Arc::from(parsed.into_boxed_slice()))
+}
+
 /// Every on-screen window, front to back.
 pub(crate) fn on_screen_descriptions() -> Vec<WindowDescription> {
     read_list(true).unwrap_or_default()
@@ -317,7 +502,7 @@ pub(crate) fn describe_window(window_id: u32) -> Option<WindowDescription> {
 
 /// `kCGModalPanelWindowLevel`: the layer of an app's alerts, open and save
 /// panels and other app-modal dialogs.
-const MODAL_PANEL_LAYER: i32 = 8;
+pub(crate) const MODAL_PANEL_LAYER: i32 = 8;
 
 /// Smallest edge, in points, of a layer-8 window that counts as a modal panel.
 /// The system keeps invisible helpers on that layer too (UserNotificationCenter
@@ -942,6 +1127,49 @@ mod tests {
         assert_eq!(window_owner(Some(panel), 900), WindowOwner::SamePid);
         // A stale id: the panel was dismissed.
         assert_eq!(window_owner(None, 900), WindowOwner::Unknown);
+    }
+
+    #[test]
+    fn single_flight_until_honors_expired_and_waiter_deadlines() {
+        let slot: OnScreenFlightSlot<u64, u32> = Mutex::new(None);
+        let past = Instant::now() - Duration::from_millis(1);
+        assert_eq!(
+            run_single_flight_until(
+                &slot,
+                Some(past),
+                || panic!("must not read fence when expired"),
+                || panic!("must not fetch when expired"),
+            ),
+            None
+        );
+
+        // Concurrent waiter with tight deadline times out without blocking on slow leader.
+        let slot = Arc::new(Mutex::new(None));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let leader_slot = Arc::clone(&slot);
+        let leader = std::thread::spawn(move || {
+            run_single_flight_until(
+                &leader_slot,
+                None,
+                || 1u64,
+                || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    42u32
+                },
+            )
+        });
+        entered_rx.recv().unwrap();
+        let timed_out = run_single_flight_until(
+            &slot,
+            Some(Instant::now() + Duration::from_millis(10)),
+            || 1u64,
+            || panic!("waiter must join leader instead of running fetch"),
+        );
+        assert_eq!(timed_out, None);
+        release_tx.send(()).unwrap();
+        assert_eq!(leader.join().unwrap(), Some(42));
     }
 
     #[test]

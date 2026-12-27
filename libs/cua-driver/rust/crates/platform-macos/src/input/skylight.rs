@@ -19,11 +19,11 @@ use crate::focus::held_app::ActivationLease;
 use crate::key_focus_guard::KEY_FOCUS;
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::{
-    desktop_state::{desktop, Dispatch, Mode, Window, Worker},
+    desktop_state::{desktop, Dispatch, Mode, Window, Worker, VALIDATE_LIMIT},
     os_backend::{Refusal, RefusalCode},
 };
 use libc::pid_t;
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_int;
@@ -1550,6 +1550,17 @@ impl SpaceQuery {
         self.current_space_id
     }
 
+    /// Return `true` when the event-invalidated managed-display Space cache is
+    /// already warm (within `MANAGED_SPACE_CACHE_TTL` with observers installed)
+    /// and reports that every managed display has exactly one Space.
+    ///
+    /// Performs zero WindowServer, SkyLight, or AppKit calls.
+    pub(crate) fn cached_all_displays_single_space() -> bool {
+        MANAGED_SPACES
+            .peek(MANAGED_SPACE_CACHE_TTL)
+            .is_some_and(|(_, managed)| managed.all_displays_single_space)
+    }
+
     /// True when every managed display has exactly one Space and it matches
     /// that display's active Space.
     pub(crate) fn all_displays_single_space(&self) -> bool {
@@ -2351,6 +2362,1980 @@ fn resolve_activation_psn_with(
     }
 }
 
+/// Bounded per-element AX messaging timeout for foreground sheet probes so a
+/// busy app cannot stall foreground delivery.
+const FOREGROUND_SHEET_PROBE_TIMEOUT_SECONDS: f32 = 0.2;
+
+/// Total wall-clock budget for one attached-sheet scan, computed fresh after
+/// reading `AXFocusedWindow` and `AXRole`.
+const FOREGROUND_SHEET_SCAN_BUDGET: Duration = Duration::from_millis(150);
+
+/// Maximum wait for a freshly attached sheet to finish becoming key and taking
+/// focus (clamped to the active dispatch/loan deadline).
+const ATTACHED_SHEET_SETTLE_TIMEOUT: Duration = Duration::from_millis(1_000);
+
+/// Short grace window when an attached sheet already holds `AXFocusedWindow`
+/// and reports `AXFocused == true` while `AXFocusedUIElement` is still absent
+/// (for example during initial first-responder handoff). Sheets without a
+/// focusable control still proceed once this grace passes.
+const ATTACHED_SHEET_ELEMENT_GRACE: Duration = Duration::from_millis(200);
+
+/// Fallback cadence between attached-sheet readiness reads when no desktop
+/// structural event wakes the wait sooner.
+const ATTACHED_SHEET_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Minimum gap enforced between consecutive attached-sheet readiness probes so
+/// bursts of unrelated `DesktopState` structural events cannot busy-spin AX
+/// reads.
+const ATTACHED_SHEET_MIN_POLL_GAP: Duration = Duration::from_millis(5);
+
+/// Maximum nested `AXSheet` depth checked when locating the innermost sheet,
+/// matching `ax::exact_target::MAX_SHEET_NESTING`.
+const MAX_ATTACHED_SHEET_NESTING: usize = 8;
+
+/// Outcome of scanning a window (or application) for a matching attached
+/// `AXSheet`. Distinct from a plain `Option` so budget exhaustion or a
+/// non-absent `AXError` never collapses into a false "no sheet" (`Clear`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SheetScan {
+    /// The scan completed and proved no matching `AXSheet` is attached.
+    Clear,
+    /// A matching `AXSheet` was found; carries the innermost sheet's non-zero
+    /// window id when known.
+    Found(Option<u32>),
+    /// The scan ran out of budget or hit a non-absent `AXError` before proving
+    /// whether a matching sheet is attached.
+    Incomplete,
+}
+
+/// Outcome of reading a boolean AX attribute (`AXFrontmost` on the
+/// application or `AXFocused` on a focused `AXSheet`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SheetFocusedRead {
+    Known(bool),
+    Absent,
+    TimedOut,
+}
+
+/// Where the application's `AXFocusedUIElement` sits relative to the active sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusedElementInSheet {
+    /// The focused element is the sheet itself or resolves to it.
+    Inside,
+    /// The focused element resolves to another window (such as the blocked parent).
+    Outside,
+    /// No focused element was reported or its owning window could not be resolved.
+    AbsentOrUnknown,
+    /// The scan deadline elapsed or an AX read failed before the focused
+    /// element's owner could be verified.
+    TimedOut,
+}
+
+/// Focused window and attached-sheet readiness observed for a requested `wid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForegroundTargetReadiness {
+    /// `focused` covers `wid` and no transitioning attached sheet blocks it.
+    Ready {
+        focused: crate::ax::exact_target::AxWindowId,
+    },
+    /// An attached sheet covering `wid` already holds `AXFocusedWindow` and
+    /// reports `AXFocused == true`, with no deeper nested sheet, while
+    /// `AXFocusedUIElement` is not yet reported inside it.
+    SheetKeyWithoutElement {
+        focused: crate::ax::exact_target::AxWindowId,
+    },
+    /// An attached sheet covering `wid` is still attaching or not yet key/ready.
+    SheetInTransition {
+        focused: Option<crate::ax::exact_target::AxWindowId>,
+        sheet_wid: Option<u32>,
+    },
+    /// `AXFocusedWindow` or the attached-sheet scan timed out or hit a
+    /// non-absent `AXError` before readiness could be proved. Waiters keep
+    /// waiting (preserving any previously observed `sheet_wid`) and fail closed
+    /// on timeout instead of aborting as `NotFocused` or flipping to `Ready`.
+    Indeterminate {
+        focused: Option<crate::ax::exact_target::AxWindowId>,
+        sheet_wid: Option<u32>,
+    },
+    /// `AXFocusedWindow` is absent or belongs to a window that does not cover
+    /// `wid`, and no attached sheet was detected for `wid`.
+    NotFocused {
+        focused: Option<crate::ax::exact_target::AxWindowId>,
+    },
+}
+
+impl ForegroundTargetReadiness {
+    fn focused_window(self) -> Option<crate::ax::exact_target::AxWindowId> {
+        match self {
+            Self::Ready { focused } | Self::SheetKeyWithoutElement { focused } => Some(focused),
+            Self::SheetInTransition { focused, .. }
+            | Self::Indeterminate { focused, .. }
+            | Self::NotFocused { focused } => focused,
+        }
+    }
+
+    fn sheet_window_id(self) -> Option<u32> {
+        match self {
+            Self::Ready { focused } | Self::SheetKeyWithoutElement { focused }
+                if focused.own != focused.root =>
+            {
+                Some(focused.own).filter(|&id| id != 0)
+            }
+            Self::SheetInTransition {
+                focused, sheet_wid, ..
+            }
+            | Self::Indeterminate {
+                focused, sheet_wid, ..
+            } => sheet_wid.filter(|&id| id != 0).or_else(|| {
+                focused
+                    .filter(|w| w.own != w.root && w.own != 0)
+                    .map(|w| w.own)
+            }),
+            Self::Ready { .. } | Self::SheetKeyWithoutElement { .. } | Self::NotFocused { .. } => {
+                None
+            }
+        }
+    }
+
+    fn with_fallback_sheet_wid(self, fallback: Option<u32>) -> Self {
+        let fallback = fallback.filter(|&id| id != 0);
+        match self {
+            Self::SheetInTransition { focused, sheet_wid } => Self::SheetInTransition {
+                focused,
+                sheet_wid: sheet_wid.filter(|&id| id != 0).or(fallback),
+            },
+            Self::Indeterminate { focused, sheet_wid } => Self::Indeterminate {
+                focused,
+                sheet_wid: sheet_wid.filter(|&id| id != 0).or(fallback),
+            },
+            other => other,
+        }
+    }
+
+    fn is_ready(self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    fn needs_sheet_wait(self) -> bool {
+        matches!(
+            self,
+            Self::SheetInTransition { .. }
+                | Self::SheetKeyWithoutElement { .. }
+                | Self::Indeterminate { .. }
+        )
+    }
+
+    /// Window id to make/raise when activating `wid`: prefer the innermost
+    /// attached sheet so activation never steals key focus back to a blocked
+    /// parent window.
+    fn preferred_key_wid(self, wid: u32) -> u32 {
+        self.sheet_window_id()
+            .or_else(|| self.focused_window().filter(|w| w.is(wid)).map(|w| w.own))
+            .filter(|&id| id != 0)
+            .unwrap_or(wid)
+    }
+}
+
+/// Outcome of waiting for a transitioning attached sheet to become key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SheetWaitOutcome {
+    /// No transitioning sheet blocks the target. `key_without_element` holds
+    /// the sheet's window id when a confirmed-key sheet (`AXFocused == true`)
+    /// proceeded after the element-focus grace without `AXFocusedUIElement`.
+    Ready {
+        focused: crate::ax::exact_target::AxWindowId,
+        key_without_element: Option<u32>,
+    },
+    /// The sheet went away or focus moved to a window not covering the target.
+    NotFocused {
+        focused: Option<crate::ax::exact_target::AxWindowId>,
+    },
+    /// Another process became frontmost while waiting.
+    FocusLost,
+    /// The wait budget expired while the sheet remained in transition (or
+    /// readiness stayed indeterminate).
+    TimedOut { sheet_wid: Option<u32> },
+}
+
+fn sheet_not_ready_message(sheet_wid: Option<u32>) -> String {
+    match sheet_wid.filter(|&id| id != 0) {
+        Some(id) => format!(
+            "attached sheet (window_id {id}) did not become key and focused for foreground delivery"
+        ),
+        None => "attached sheet did not become key and focused for foreground delivery".into(),
+    }
+}
+
+fn foreground_readiness_allows_delivery(
+    wid: u32,
+    hid: bool,
+    state: ForegroundTargetReadiness,
+    allow_key_without_element: Option<u32>,
+) -> Result<bool, String> {
+    match state {
+        ForegroundTargetReadiness::Ready { focused } => Ok(focused.is(wid)),
+        ForegroundTargetReadiness::SheetKeyWithoutElement { focused }
+            if allow_key_without_element == Some(focused.own) =>
+        {
+            Ok(focused.is(wid))
+        }
+        ForegroundTargetReadiness::SheetInTransition { .. }
+        | ForegroundTargetReadiness::SheetKeyWithoutElement { .. } => {
+            Err(sheet_not_ready_message(state.sheet_window_id()))
+        }
+        ForegroundTargetReadiness::Indeterminate { .. } => match state.sheet_window_id() {
+            Some(id) => Err(sheet_not_ready_message(Some(id))),
+            None => Err(
+                "attached sheet readiness could not be confirmed for foreground delivery".into(),
+            ),
+        },
+        ForegroundTargetReadiness::NotFocused { focused } => {
+            Ok(focused.map_or(!hid, |w| w.is(wid)))
+        }
+    }
+}
+
+/// Choose the `Window` id recorded on [`Worker::begin`].
+///
+/// When an attached sheet is the key destination (`key_wid != wid`), guarding
+/// `key_wid` keeps macOS's `Event::Focus(key_wid)` (published for
+/// `AXFocusedWindowChanged` on the `AXSheet`) aligned with the loan instead of
+/// revoking it with `FOCUS_MOVED`, and lets `Event::Close(key_wid)` retire the
+/// loan if the sheet closes. A subsequent request step addressed to the parent
+/// `wid` intentionally misses `Dispatch::prepare`'s `loan.target == target`
+/// reuse check and yields/drains the sheet loan before opening a fresh one so a
+/// closed sheet can never leave a loan guarding the wrong window. Conversely,
+/// if `Dispatch::prepare` already retained a foreground loan on `wid` right as
+/// a sheet appeared (before a revoking focus notice arrived), keep `wid` so
+/// `Worker::begin` matches that held loan instead of failing with a mismatch;
+/// any subsequent `Event::Focus(key_wid)` revokes it normally and validation
+/// still gates delivery on the sheet being ready.
+fn loan_target_window(pid: pid_t, wid: u32, key_wid: u32, held: Option<(Mode, Window)>) -> Window {
+    let pid_u32 = pid as u32;
+    let id = if key_wid != wid
+        && matches!(
+            held,
+            Some((mode, target))
+                if mode != Mode::Background
+                    && target.pid == pid_u32
+                    && target.id == u64::from(wid)
+        ) {
+        wid
+    } else {
+        key_wid
+    };
+    Window {
+        pid: pid_u32,
+        id: id.into(),
+    }
+}
+
+/// Classify foreground readiness for `wid` from `AXFocusedWindow` and lazy
+/// sheet probes. Non-sheet windows with no attached sheet return `Ready`
+/// without invoking `app_frontmost`, `sheet_focused`, `focused_element`, or
+/// `attached_sheet_for_target`.
+#[allow(clippy::too_many_arguments)]
+fn classify_foreground_focus(
+    wid: u32,
+    focused: Option<crate::ax::exact_target::AxWindowId>,
+    focused_is_sheet: bool,
+    focused_sheet_wid: Option<u32>,
+    attached_sheet_of_focused: impl FnOnce(Option<u32>) -> SheetScan,
+    app_frontmost: impl FnOnce() -> SheetFocusedRead,
+    sheet_focused: impl FnOnce() -> SheetFocusedRead,
+    focused_element: impl FnOnce() -> FocusedElementInSheet,
+    attached_sheet_for_target: impl FnOnce() -> SheetScan,
+) -> ForegroundTargetReadiness {
+    match focused {
+        Some(id) if id.is(wid) && !focused_is_sheet => match attached_sheet_of_focused(None) {
+            SheetScan::Clear => ForegroundTargetReadiness::Ready { focused: id },
+            SheetScan::Found(sheet_wid) => ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(id),
+                sheet_wid: sheet_wid.filter(|&s| s != 0),
+            },
+            SheetScan::Incomplete => ForegroundTargetReadiness::Indeterminate {
+                focused: Some(id),
+                sheet_wid: None,
+            },
+        },
+        Some(id) if id.is(wid) => {
+            let own_sheet = focused_sheet_wid.filter(|&s| s != 0);
+            // Check deeper nested sheets first so `sheet_wid` and
+            // `preferred_key_wid` always target the innermost sheet even while
+            // the app is still activating or the outer sheet is not yet key.
+            match attached_sheet_of_focused(None) {
+                SheetScan::Found(nested_wid) => {
+                    return ForegroundTargetReadiness::SheetInTransition {
+                        focused: Some(id),
+                        sheet_wid: nested_wid.filter(|&s| s != 0).or(own_sheet),
+                    };
+                }
+                SheetScan::Incomplete => {
+                    return ForegroundTargetReadiness::Indeterminate {
+                        focused: Some(id),
+                        sheet_wid: own_sheet,
+                    };
+                }
+                SheetScan::Clear => {}
+            }
+            // WindowServer switches the front process before AppKit completes
+            // activation (`NSApp.isActive` / `AXFrontmost`) and promotes an
+            // attached sheet to key, even when `AXFocusedWindow` and
+            // `AXFocusedUIElement` already name the sheet while inactive. Wait
+            // while the app explicitly reports `AXFrontmost == false` or the
+            // read fails; toolkits that omit `AXFrontmost` proceed to
+            // element-focus verification.
+            match app_frontmost() {
+                SheetFocusedRead::Known(false) => {
+                    return ForegroundTargetReadiness::SheetInTransition {
+                        focused: Some(id),
+                        sheet_wid: own_sheet,
+                    };
+                }
+                SheetFocusedRead::TimedOut => {
+                    return ForegroundTargetReadiness::Indeterminate {
+                        focused: Some(id),
+                        sheet_wid: own_sheet,
+                    };
+                }
+                SheetFocusedRead::Known(true) | SheetFocusedRead::Absent => {}
+            }
+            // On AppKit, an `NSWindow`/`AXSheet` reports `AXFocused == true`
+            // only when the sheet itself is first responder (such as an empty
+            // sheet or plain alert). Whenever a child control (`NSTextField`)
+            // or an out-of-process `NSRemoteView` (`NSSavePanel`/`NSOpenPanel`)
+            // is first responder, `AXFocused` on the `AXSheet` is `false` even
+            // while the sheet is key and active. Check `AXFocusedUIElement`
+            // first and fall back to `AXFocused` on the sheet only when no
+            // focused element is reported.
+            match focused_element() {
+                FocusedElementInSheet::Inside => ForegroundTargetReadiness::Ready { focused: id },
+                FocusedElementInSheet::Outside => ForegroundTargetReadiness::SheetInTransition {
+                    focused: Some(id),
+                    sheet_wid: own_sheet,
+                },
+                FocusedElementInSheet::TimedOut => ForegroundTargetReadiness::Indeterminate {
+                    focused: Some(id),
+                    sheet_wid: own_sheet,
+                },
+                FocusedElementInSheet::AbsentOrUnknown => match sheet_focused() {
+                    SheetFocusedRead::Known(true) => {
+                        ForegroundTargetReadiness::SheetKeyWithoutElement { focused: id }
+                    }
+                    SheetFocusedRead::Known(false) | SheetFocusedRead::Absent => {
+                        ForegroundTargetReadiness::SheetInTransition {
+                            focused: Some(id),
+                            sheet_wid: own_sheet,
+                        }
+                    }
+                    SheetFocusedRead::TimedOut => ForegroundTargetReadiness::Indeterminate {
+                        focused: Some(id),
+                        sheet_wid: own_sheet,
+                    },
+                },
+            }
+        }
+        Some(id) => {
+            // Caller targeted a sheet's own id (including a middle sheet in a
+            // nested chain) while its parent or enclosing sheet still holds
+            // `AXFocusedWindow` during the attach transition.
+            match attached_sheet_of_focused(Some(wid)) {
+                SheetScan::Found(deepest) => ForegroundTargetReadiness::SheetInTransition {
+                    focused: Some(id),
+                    sheet_wid: deepest.filter(|&s| s != 0).or((wid != 0).then_some(wid)),
+                },
+                SheetScan::Clear => ForegroundTargetReadiness::NotFocused { focused: Some(id) },
+                SheetScan::Incomplete => ForegroundTargetReadiness::Indeterminate {
+                    focused: Some(id),
+                    sheet_wid: None,
+                },
+            }
+        }
+        None => match attached_sheet_for_target() {
+            SheetScan::Found(sheet_wid) => ForegroundTargetReadiness::SheetInTransition {
+                focused: None,
+                sheet_wid: sheet_wid.filter(|&s| s != 0),
+            },
+            SheetScan::Clear => ForegroundTargetReadiness::NotFocused { focused: None },
+            SheetScan::Incomplete => ForegroundTargetReadiness::Indeterminate {
+                focused: None,
+                sheet_wid: None,
+            },
+        },
+    }
+}
+
+/// Bounded wait for a transitioning attached sheet to become key and focused.
+/// Returns immediately with zero closure calls when `initial` is already
+/// `Ready` or `NotFocused`.
+#[allow(clippy::too_many_arguments)]
+fn await_attached_sheet_ready_with(
+    initial: ForegroundTargetReadiness,
+    timeout: Duration,
+    element_grace: Duration,
+    poll_interval: Duration,
+    mut check_cancelled: impl FnMut() -> anyhow::Result<()>,
+    mut is_front: impl FnMut() -> bool,
+    mut read: impl FnMut() -> ForegroundTargetReadiness,
+    mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(Instant, Duration),
+) -> anyhow::Result<SheetWaitOutcome> {
+    match initial {
+        ForegroundTargetReadiness::Ready { focused } => {
+            return Ok(SheetWaitOutcome::Ready {
+                focused,
+                key_without_element: None,
+            });
+        }
+        ForegroundTargetReadiness::NotFocused { focused } => {
+            return Ok(SheetWaitOutcome::NotFocused { focused });
+        }
+        ForegroundTargetReadiness::SheetInTransition { .. }
+        | ForegroundTargetReadiness::SheetKeyWithoutElement { .. }
+        | ForegroundTargetReadiness::Indeterminate { .. } => {}
+    }
+    let deadline = now() + timeout;
+    let mut state = initial;
+    let mut last_sheet_wid = initial.sheet_window_id();
+    let mut key_without_element_since: Option<(u32, Instant)> = None;
+    loop {
+        check_cancelled()?;
+        if !is_front() {
+            return Ok(SheetWaitOutcome::FocusLost);
+        }
+        let t = now();
+        let expired = t >= deadline;
+        match state {
+            ForegroundTargetReadiness::Ready { focused } => {
+                return Ok(SheetWaitOutcome::Ready {
+                    focused,
+                    key_without_element: None,
+                });
+            }
+            ForegroundTargetReadiness::NotFocused { focused } => {
+                return Ok(SheetWaitOutcome::NotFocused { focused });
+            }
+            ForegroundTargetReadiness::SheetKeyWithoutElement { focused } => {
+                let own = focused.own;
+                if own != 0 {
+                    last_sheet_wid = Some(own);
+                }
+                let since = match key_without_element_since {
+                    Some((tracked, started)) if tracked == own => started,
+                    _ => {
+                        key_without_element_since = Some((own, t));
+                        t
+                    }
+                };
+                let grace_end = since + element_grace;
+                if t >= grace_end {
+                    return Ok(SheetWaitOutcome::Ready {
+                        focused,
+                        key_without_element: Some(own),
+                    });
+                }
+                if expired {
+                    return Ok(SheetWaitOutcome::TimedOut {
+                        sheet_wid: (own != 0).then_some(own).or(last_sheet_wid),
+                    });
+                }
+                let step_deadline = grace_end.min(deadline);
+                let step = step_deadline
+                    .saturating_duration_since(t)
+                    .min(poll_interval);
+                wait(step_deadline, step);
+            }
+            ForegroundTargetReadiness::SheetInTransition { sheet_wid, .. }
+            | ForegroundTargetReadiness::Indeterminate { sheet_wid, .. } => {
+                key_without_element_since = None;
+                let current_sheet = sheet_wid
+                    .filter(|&id| id != 0)
+                    .or_else(|| state.sheet_window_id());
+                if let Some(id) = current_sheet {
+                    last_sheet_wid = Some(id);
+                }
+                if expired {
+                    return Ok(SheetWaitOutcome::TimedOut {
+                        sheet_wid: current_sheet.or(last_sheet_wid),
+                    });
+                }
+                let step = deadline.saturating_duration_since(t).min(poll_interval);
+                wait(deadline, step);
+            }
+        }
+        check_cancelled()?;
+        state = read();
+    }
+}
+
+fn attached_sheet_wait_floor(started: Instant, wake_limit: Instant, min_gap: Duration) -> Instant {
+    wake_limit.min(started + min_gap)
+}
+
+fn ax_timeout_within(deadline: Instant) -> Option<f32> {
+    crate::ax::responsiveness::clamped_timeout_seconds(
+        deadline,
+        Instant::now(),
+        FOREGROUND_SHEET_PROBE_TIMEOUT_SECONDS,
+    )
+}
+
+fn fresh_scan_deadline(
+    now: Instant,
+    scan_budget: Duration,
+    scan_cap: Option<Instant>,
+    poll_deadline: Option<Instant>,
+    cancelled: bool,
+    limit: impl FnOnce(Instant) -> Instant,
+) -> Instant {
+    if cancelled {
+        return now;
+    }
+    let mut deadline = now + scan_budget;
+    if let Some(cap) = scan_cap {
+        deadline = deadline.min(cap);
+    }
+    match poll_deadline {
+        Some(poll) => deadline.min(poll),
+        None => limit(deadline),
+    }
+}
+
+fn cached_on_screen(
+    slot: &OnceCell<Option<Arc<[crate::windows::WindowDescription]>>>,
+) -> Option<&[crate::windows::WindowDescription]> {
+    slot.get_or_init(crate::windows::on_screen_descriptions_checked)
+        .as_deref()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelOverlapCheck {
+    No,
+    Yes,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SheetGate {
+    Clear,
+    MayHaveSheet,
+    Incomplete,
+}
+
+fn cached_overlay_windows(
+    slot: &OnceCell<crate::windows::PanelOverlayWindows>,
+    host_pid: pid_t,
+    scan_deadline: Instant,
+) -> &crate::windows::PanelOverlayWindows {
+    static UNAVAILABLE: crate::windows::PanelOverlayWindows =
+        crate::windows::PanelOverlayWindows::Unavailable;
+    if let Some(existing) = slot.get() {
+        return existing;
+    }
+    if ax_timeout_within(scan_deadline).is_none() {
+        return &UNAVAILABLE;
+    }
+    slot.get_or_init(|| {
+        crate::windows::panel_overlay_windows_for_host_checked(host_pid, scan_deadline)
+    })
+}
+
+fn window_overlaps_panel_service_from(
+    window: &crate::windows::WindowDescription,
+    overlay_windows: &crate::windows::PanelOverlayWindows,
+) -> PanelOverlapCheck {
+    match overlay_windows {
+        crate::windows::PanelOverlayWindows::NoServiceRunning => PanelOverlapCheck::No,
+        crate::windows::PanelOverlayWindows::Windows(all) => {
+            if crate::windows::window_has_open_save_panel_service_overlay_in_snapshot(all, window) {
+                PanelOverlapCheck::Yes
+            } else {
+                PanelOverlapCheck::No
+            }
+        }
+        crate::windows::PanelOverlayWindows::Unavailable => PanelOverlapCheck::Unavailable,
+    }
+}
+
+fn window_overlaps_panel_service(
+    window: &crate::windows::WindowDescription,
+    on_screen: &[crate::windows::WindowDescription],
+    slot: &OnceCell<crate::windows::PanelOverlayWindows>,
+    scan_deadline: Instant,
+) -> PanelOverlapCheck {
+    // Reuse the already-fetched `on_screen` slice (and single-PID panel service
+    // check) before touching `proc_listpids` or a full WindowServer snapshot.
+    if crate::windows::window_has_open_save_panel_service_overlay(on_screen, window) {
+        return PanelOverlapCheck::Yes;
+    }
+    if ax_timeout_within(scan_deadline).is_none() {
+        return PanelOverlapCheck::Unavailable;
+    }
+    window_overlaps_panel_service_from(
+        window,
+        cached_overlay_windows(slot, window.pid, scan_deadline),
+    )
+}
+
+fn candidate_may_be_attached_to(
+    candidate: &crate::windows::WindowDescription,
+    host_wid: u32,
+    pid: pid_t,
+    windows: &[crate::windows::WindowDescription],
+    parent_of: &mut impl FnMut(&crate::windows::WindowDescription) -> Option<Option<u32>>,
+    overlaps_panel_service: &mut impl FnMut(&crate::windows::WindowDescription) -> PanelOverlapCheck,
+) -> SheetGate {
+    if candidate.layer < 0 {
+        return SheetGate::Clear;
+    }
+    let mut current = candidate;
+    let mut visited = [0u32; MAX_ATTACHED_SHEET_NESTING];
+    for i in 0..MAX_ATTACHED_SHEET_NESTING {
+        visited[i] = current.window_id;
+        match parent_of(current).map(|p| p.filter(|&id| id != 0)) {
+            None => return SheetGate::MayHaveSheet,
+            Some(Some(parent_wid)) if parent_wid == host_wid => return SheetGate::MayHaveSheet,
+            Some(Some(parent_wid)) if visited[..=i].contains(&parent_wid) => {
+                return SheetGate::Clear;
+            }
+            Some(Some(parent_wid)) => {
+                match windows
+                    .iter()
+                    .find(|w| w.window_id == parent_wid && w.is_on_screen)
+                {
+                    Some(parent) if parent.pid == pid => current = parent,
+                    Some(_) => return SheetGate::Clear,
+                    None => return SheetGate::MayHaveSheet,
+                }
+            }
+            Some(None) => {
+                // Only treat an unparented root candidate as a possible sheet
+                // when it sits on the modal-panel layer or is shadowed by the
+                // Open/Save panel service; ordinary top-level siblings and
+                // sheets parented to a different sibling cannot be attached to
+                // `host_wid`.
+                if current.window_id != candidate.window_id {
+                    return SheetGate::Clear;
+                }
+                if candidate.layer == crate::windows::MODAL_PANEL_LAYER {
+                    return SheetGate::MayHaveSheet;
+                }
+                return match overlaps_panel_service(candidate) {
+                    PanelOverlapCheck::Yes => SheetGate::MayHaveSheet,
+                    PanelOverlapCheck::No => SheetGate::Clear,
+                    PanelOverlapCheck::Unavailable => SheetGate::Incomplete,
+                };
+            }
+        }
+    }
+    SheetGate::MayHaveSheet
+}
+
+/// Whether WindowServer evidence allows `parent_wid` (owned by `pid`) to have
+/// an attached sheet. On macOS, AppKit exposes no `AXSheets` attribute on
+/// `AXWindow` — sheets live inside `AXChildren` — and each attached sheet owns
+/// its own WindowServer window. Returning [`SheetGate::Clear`] skips the
+/// `AXChildren` scan completely; any missing/null snapshot or unavailable
+/// parent query fails closed ([`SheetGate::MayHaveSheet`]), while an expired
+/// deadline or unavailable overlay snapshot returns [`SheetGate::Incomplete`].
+fn window_may_have_attached_sheet_with(
+    pid: pid_t,
+    parent_wid: u32,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+    mut parent_of: impl FnMut(&crate::windows::WindowDescription) -> Option<Option<u32>>,
+    mut overlaps_panel_service: impl FnMut(&crate::windows::WindowDescription) -> PanelOverlapCheck,
+) -> SheetGate {
+    let Some(windows) = on_screen else {
+        return SheetGate::MayHaveSheet;
+    };
+    if parent_wid == 0 {
+        return SheetGate::MayHaveSheet;
+    }
+    let parent_visible = windows
+        .iter()
+        .any(|w| w.pid == pid && w.window_id == parent_wid && w.is_on_screen);
+    if !parent_visible {
+        return SheetGate::MayHaveSheet;
+    }
+    let mut incomplete = false;
+    for other in windows.iter().filter(|w| {
+        w.pid == pid
+            && w.window_id != parent_wid
+            && w.is_on_screen
+            && w.layer >= 0
+            && w.bounds.width > 1.0
+            && w.bounds.height > 1.0
+    }) {
+        match candidate_may_be_attached_to(
+            other,
+            parent_wid,
+            pid,
+            windows,
+            &mut parent_of,
+            &mut overlaps_panel_service,
+        ) {
+            SheetGate::MayHaveSheet => return SheetGate::MayHaveSheet,
+            SheetGate::Incomplete => incomplete = true,
+            SheetGate::Clear => {}
+        }
+    }
+    if incomplete {
+        SheetGate::Incomplete
+    } else {
+        SheetGate::Clear
+    }
+}
+
+fn window_may_have_attached_sheet(
+    pid: pid_t,
+    parent_wid: u32,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+    overlay_windows: &OnceCell<crate::windows::PanelOverlayWindows>,
+    scan_deadline: Instant,
+) -> SheetGate {
+    let slice = on_screen.unwrap_or(&[]);
+    window_may_have_attached_sheet_with(
+        pid,
+        parent_wid,
+        on_screen,
+        |window| query_window_parent(window.window_id),
+        |window| window_overlaps_panel_service(window, slice, overlay_windows, scan_deadline),
+    )
+}
+
+/// Whether `target_wid` could be an attached sheet (direct or nested) of
+/// `host_wid`. Skips scanning unrelated sibling windows' `AXChildren` when
+/// `target_wid` is a normal top-level window or attached to another host.
+fn target_may_be_sheet_attached_to_with(
+    pid: pid_t,
+    target_wid: u32,
+    host_wid: u32,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+    mut parent_of: impl FnMut(&crate::windows::WindowDescription) -> Option<Option<u32>>,
+    mut overlaps_panel_service: impl FnMut(&crate::windows::WindowDescription) -> PanelOverlapCheck,
+) -> SheetGate {
+    let Some(windows) = on_screen else {
+        return SheetGate::MayHaveSheet;
+    };
+    if target_wid == 0 || host_wid == 0 {
+        return SheetGate::MayHaveSheet;
+    }
+    if !windows
+        .iter()
+        .any(|w| w.pid == pid && w.window_id == host_wid && w.is_on_screen)
+    {
+        return SheetGate::MayHaveSheet;
+    }
+    if let Some(target) = windows
+        .iter()
+        .find(|w| w.pid == pid && w.window_id == target_wid && w.is_on_screen)
+    {
+        return candidate_may_be_attached_to(
+            target,
+            host_wid,
+            pid,
+            windows,
+            &mut parent_of,
+            &mut overlaps_panel_service,
+        );
+    }
+    window_may_have_attached_sheet_with(
+        pid,
+        host_wid,
+        Some(windows),
+        parent_of,
+        overlaps_panel_service,
+    )
+}
+
+fn target_may_be_sheet_attached_to(
+    pid: pid_t,
+    target_wid: u32,
+    host_wid: u32,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+    overlay_windows: &OnceCell<crate::windows::PanelOverlayWindows>,
+    scan_deadline: Instant,
+) -> SheetGate {
+    let slice = on_screen.unwrap_or(&[]);
+    target_may_be_sheet_attached_to_with(
+        pid,
+        target_wid,
+        host_wid,
+        on_screen,
+        |window| query_window_parent(window.window_id),
+        |window| window_overlaps_panel_service(window, slice, overlay_windows, scan_deadline),
+    )
+}
+
+/// Whether `target_wid` could be an attached sheet of any other window owned by
+/// `pid`. Used when `AXFocusedWindow` is absent to skip `AXWindows` sibling
+/// scans for ordinary standalone windows.
+fn target_may_be_any_attached_sheet_with(
+    pid: pid_t,
+    target_wid: u32,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+    mut parent_of: impl FnMut(&crate::windows::WindowDescription) -> Option<Option<u32>>,
+    mut overlaps_panel_service: impl FnMut(&crate::windows::WindowDescription) -> PanelOverlapCheck,
+) -> SheetGate {
+    let Some(windows) = on_screen else {
+        return SheetGate::MayHaveSheet;
+    };
+    if target_wid == 0 {
+        return SheetGate::MayHaveSheet;
+    }
+    let has_other_host = windows.iter().any(|w| {
+        w.pid == pid
+            && w.window_id != target_wid
+            && w.is_on_screen
+            && w.layer >= 0
+            && w.bounds.width > 1.0
+            && w.bounds.height > 1.0
+    });
+    match windows
+        .iter()
+        .find(|w| w.pid == pid && w.window_id == target_wid && w.is_on_screen)
+    {
+        Some(target) => {
+            if target.layer < 0 || !has_other_host {
+                return SheetGate::Clear;
+            }
+            match parent_of(target).map(|p| p.filter(|&id| id != 0)) {
+                None | Some(Some(_)) => SheetGate::MayHaveSheet,
+                Some(None) => {
+                    if target.layer == crate::windows::MODAL_PANEL_LAYER {
+                        return SheetGate::MayHaveSheet;
+                    }
+                    match overlaps_panel_service(target) {
+                        PanelOverlapCheck::Yes => SheetGate::MayHaveSheet,
+                        PanelOverlapCheck::No => SheetGate::Clear,
+                        PanelOverlapCheck::Unavailable => SheetGate::Incomplete,
+                    }
+                }
+            }
+        }
+        None => SheetGate::MayHaveSheet,
+    }
+}
+
+fn target_may_be_any_attached_sheet(
+    pid: pid_t,
+    target_wid: u32,
+    on_screen: Option<&[crate::windows::WindowDescription]>,
+    overlay_windows: &OnceCell<crate::windows::PanelOverlayWindows>,
+    scan_deadline: Instant,
+) -> SheetGate {
+    let slice = on_screen.unwrap_or(&[]);
+    target_may_be_any_attached_sheet_with(
+        pid,
+        target_wid,
+        on_screen,
+        |window| query_window_parent(window.window_id),
+        |window| window_overlaps_panel_service(window, slice, overlay_windows, scan_deadline),
+    )
+}
+
+enum SheetChildStep<E> {
+    Found(E),
+    None,
+    Incomplete,
+}
+
+enum SheetIdStep {
+    Id(Option<u32>),
+    Incomplete,
+}
+
+/// Pure chain walker behind [`attached_sheet_id_within`]. When `match_wid` is
+/// `None`, any attached sheet matches; when `Some(want)`, matches whenever
+/// `want` appears anywhere along the nested sheet chain (including a middle
+/// sheet) while still returning the innermost sheet's window id.
+fn scan_attached_sheet_chain_with<E>(
+    start: E,
+    max_depth: usize,
+    match_wid: Option<u32>,
+    mut find_child_sheet: impl FnMut(&E) -> SheetChildStep<E>,
+    mut window_id_of: impl FnMut(&E) -> SheetIdStep,
+) -> SheetScan {
+    let mut current = start;
+    let mut found_any = false;
+    let mut matched = match_wid.is_none();
+    let mut deepest_wid: Option<u32> = None;
+    for _ in 0..max_depth {
+        let next = match find_child_sheet(&current) {
+            SheetChildStep::Found(sheet) => sheet,
+            SheetChildStep::None => {
+                return if found_any && matched {
+                    SheetScan::Found(deepest_wid)
+                } else {
+                    SheetScan::Clear
+                };
+            }
+            SheetChildStep::Incomplete => {
+                return if found_any && matched {
+                    SheetScan::Found(deepest_wid)
+                } else {
+                    SheetScan::Incomplete
+                };
+            }
+        };
+        found_any = true;
+        match window_id_of(&next) {
+            SheetIdStep::Id(id) => {
+                let id = id.filter(|&s| s != 0);
+                if let (Some(want), Some(got)) = (match_wid, id) {
+                    if want != 0 && got == want {
+                        matched = true;
+                    }
+                }
+                deepest_wid = id;
+            }
+            SheetIdStep::Incomplete => {
+                return if matched {
+                    SheetScan::Found(deepest_wid)
+                } else {
+                    SheetScan::Incomplete
+                };
+            }
+        }
+        current = next;
+    }
+    if found_any && matched {
+        SheetScan::Found(deepest_wid)
+    } else {
+        SheetScan::Incomplete
+    }
+}
+
+unsafe fn attached_sheet_id_within(
+    window: crate::ax::bindings::AXUIElementRef,
+    match_wid: Option<u32>,
+    deadline: Instant,
+) -> SheetScan {
+    use crate::ax::bindings::{
+        ax_get_window_id_checked, copy_children_checked, is_absent_value_error, read_optional_attr,
+        string_of, Ax,
+    };
+    use crate::ax::responsiveness::{classify_ipc_error, ElementTimeoutReset, RawTimeoutReset};
+
+    let Some(start) = Ax::retain(window) else {
+        return SheetScan::Incomplete;
+    };
+    let _root_reset = RawTimeoutReset::new(window);
+    scan_attached_sheet_chain_with(
+        start,
+        MAX_ATTACHED_SHEET_NESTING,
+        match_wid,
+        |current| {
+            let Some(timeout) = ax_timeout_within(deadline) else {
+                return SheetChildStep::Incomplete;
+            };
+            let _cur_reset = ElementTimeoutReset::new(current);
+            current.set_timeout(timeout);
+            let children = match copy_children_checked(**current) {
+                Ok(children) => children,
+                Err(error) if is_absent_value_error(error) => return SheetChildStep::None,
+                Err(_) => return SheetChildStep::Incomplete,
+            };
+            // AppKit appends attached sheets near the end of `AXChildren`.
+            for child in children.into_iter().rev() {
+                let Some(timeout) = ax_timeout_within(deadline) else {
+                    return SheetChildStep::Incomplete;
+                };
+                let is_sheet = {
+                    let _child_reset = ElementTimeoutReset::new(&child);
+                    child.set_timeout(timeout);
+                    match read_optional_attr(*child, "AXRole") {
+                        Ok(Some(value)) if string_of(&value).as_deref() == Some("AXSheet") => true,
+                        Ok(_) => false,
+                        Err(_) => return SheetChildStep::Incomplete,
+                    }
+                };
+                if is_sheet {
+                    return SheetChildStep::Found(child);
+                }
+            }
+            SheetChildStep::None
+        },
+        |sheet| {
+            let Some(timeout) = ax_timeout_within(deadline) else {
+                return SheetIdStep::Incomplete;
+            };
+            let _sheet_reset = ElementTimeoutReset::new(sheet);
+            sheet.set_timeout(timeout);
+            let started = Instant::now();
+            match ax_get_window_id_checked(**sheet) {
+                Ok(id) => SheetIdStep::Id(id),
+                Err(error)
+                    if classify_ipc_error(
+                        error,
+                        started.elapsed(),
+                        timeout,
+                        Some(deadline),
+                        Instant::now(),
+                    )
+                    .is_some()
+                        || Instant::now() >= deadline =>
+                {
+                    SheetIdStep::Incomplete
+                }
+                Err(_) => SheetIdStep::Id(None),
+            }
+        },
+    )
+}
+
+unsafe fn attached_sheet_for_unfocused_target(
+    pid: pid_t,
+    app: &crate::ax::bindings::Ax,
+    wid: u32,
+    on_screen: &OnceCell<Option<Arc<[crate::windows::WindowDescription]>>>,
+    overlay_windows: &OnceCell<crate::windows::PanelOverlayWindows>,
+    deadline: Instant,
+    strict_errors: bool,
+) -> SheetScan {
+    use crate::ax::bindings::{
+        ax_get_window_id_checked, copy_ax_windows_or_error, is_absent_value_error,
+        read_optional_attr, string_of,
+    };
+    use crate::ax::responsiveness::{classify_ipc_error, ElementTimeoutReset};
+
+    let snapshot = cached_on_screen(on_screen);
+    let wid_may_have_sheet =
+        window_may_have_attached_sheet(pid, wid, snapshot, overlay_windows, deadline);
+    let wid_may_be_sheet =
+        target_may_be_any_attached_sheet(pid, wid, snapshot, overlay_windows, deadline);
+    if wid_may_have_sheet == SheetGate::Clear && wid_may_be_sheet == SheetGate::Clear {
+        return SheetScan::Clear;
+    }
+    if wid_may_have_sheet != SheetGate::MayHaveSheet && wid_may_be_sheet != SheetGate::MayHaveSheet
+    {
+        return SheetScan::Incomplete;
+    }
+
+    let Some(timeout) = ax_timeout_within(deadline) else {
+        return SheetScan::Incomplete;
+    };
+    let _app_reset = ElementTimeoutReset::new(app);
+    app.set_timeout(timeout);
+    let started = Instant::now();
+    let windows = match copy_ax_windows_or_error(**app) {
+        Ok(windows) => windows,
+        Err(error) if is_absent_value_error(error) => return SheetScan::Clear,
+        Err(error) => {
+            if strict_errors
+                || classify_ipc_error(
+                    error,
+                    started.elapsed(),
+                    timeout,
+                    Some(deadline),
+                    Instant::now(),
+                )
+                .is_some()
+                || Instant::now() >= deadline
+            {
+                return SheetScan::Incomplete;
+            }
+            return SheetScan::Clear;
+        }
+    };
+    let mut others = Vec::new();
+    for window in windows {
+        let Some(timeout) = ax_timeout_within(deadline) else {
+            return SheetScan::Incomplete;
+        };
+        let win_reset = ElementTimeoutReset::new(&window);
+        window.set_timeout(timeout);
+        let started = Instant::now();
+        let window_id = match ax_get_window_id_checked(*window) {
+            Ok(id) => id,
+            Err(error)
+                if classify_ipc_error(
+                    error,
+                    started.elapsed(),
+                    timeout,
+                    Some(deadline),
+                    Instant::now(),
+                )
+                .is_some()
+                    || Instant::now() >= deadline =>
+            {
+                return SheetScan::Incomplete;
+            }
+            Err(_) => None,
+        };
+        if window_id == Some(wid) {
+            if wid_may_have_sheet == SheetGate::MayHaveSheet {
+                match attached_sheet_id_within(*window, None, deadline) {
+                    SheetScan::Found(sheet) => return SheetScan::Found(sheet),
+                    SheetScan::Incomplete => return SheetScan::Incomplete,
+                    SheetScan::Clear => {}
+                }
+            }
+            // Short-circuit sibling scans once `wid` itself is confirmed to be
+            // an `AXWindow` with no attached sheet.
+            let done_for_wid = || {
+                if wid_may_have_sheet == SheetGate::Incomplete {
+                    SheetScan::Incomplete
+                } else {
+                    SheetScan::Clear
+                }
+            };
+            if wid_may_be_sheet == SheetGate::Clear {
+                return done_for_wid();
+            }
+            let Some(timeout) = ax_timeout_within(deadline) else {
+                return SheetScan::Incomplete;
+            };
+            window.set_timeout(timeout);
+            match read_optional_attr(*window, "AXRole") {
+                Ok(Some(value)) if string_of(&value).as_deref() == Some("AXWindow") => {
+                    return done_for_wid();
+                }
+                Ok(_) => {}
+                Err(_) => return SheetScan::Incomplete,
+            }
+        } else {
+            drop(win_reset);
+            others.push((window, window_id));
+        }
+    }
+    let mut incomplete =
+        wid_may_have_sheet == SheetGate::Incomplete || wid_may_be_sheet == SheetGate::Incomplete;
+    if wid_may_be_sheet != SheetGate::MayHaveSheet {
+        return if incomplete {
+            SheetScan::Incomplete
+        } else {
+            SheetScan::Clear
+        };
+    }
+    for (window, other_id) in others {
+        if let Some(oid) = other_id {
+            match target_may_be_sheet_attached_to(
+                pid,
+                wid,
+                oid,
+                snapshot,
+                overlay_windows,
+                deadline,
+            ) {
+                SheetGate::Clear => continue,
+                SheetGate::Incomplete => {
+                    incomplete = true;
+                    continue;
+                }
+                SheetGate::MayHaveSheet => {}
+            }
+        }
+        if ax_timeout_within(deadline).is_none() {
+            return SheetScan::Incomplete;
+        }
+        match attached_sheet_id_within(*window, Some(wid), deadline) {
+            SheetScan::Found(deepest) => {
+                return SheetScan::Found(deepest.or((wid != 0).then_some(wid)));
+            }
+            SheetScan::Incomplete => return SheetScan::Incomplete,
+            SheetScan::Clear => {}
+        }
+    }
+    if incomplete {
+        SheetScan::Incomplete
+    } else {
+        SheetScan::Clear
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxWidRead {
+    Known(u32),
+    Absent,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopLevelRead {
+    SameAsSheet,
+    WindowId(u32),
+    WindowRoleWithoutId,
+    Other,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostFocusedElement<E> {
+    Present(E),
+    Absent,
+    TimedOut,
+}
+
+unsafe fn read_optional_bool_within(
+    element: &crate::ax::bindings::Ax,
+    attr: &str,
+    deadline: Instant,
+) -> SheetFocusedRead {
+    use crate::ax::bindings::{bool_of, read_optional_attr};
+    use crate::ax::responsiveness::ElementTimeoutReset;
+
+    let Some(timeout) = ax_timeout_within(deadline) else {
+        return SheetFocusedRead::TimedOut;
+    };
+    let _reset = ElementTimeoutReset::new(element);
+    element.set_timeout(timeout);
+    match read_optional_attr(**element, attr) {
+        Ok(Some(value)) => match bool_of(&value) {
+            Some(flag) => SheetFocusedRead::Known(flag),
+            None => SheetFocusedRead::Absent,
+        },
+        Ok(None) => SheetFocusedRead::Absent,
+        Err(_) => SheetFocusedRead::TimedOut,
+    }
+}
+
+unsafe fn read_window_id_within(element: &crate::ax::bindings::Ax, deadline: Instant) -> AxWidRead {
+    use crate::ax::bindings::ax_get_window_id_checked;
+    use crate::ax::responsiveness::{classify_ipc_error, ElementTimeoutReset};
+
+    let Some(timeout) = ax_timeout_within(deadline) else {
+        return AxWidRead::TimedOut;
+    };
+    let _reset = ElementTimeoutReset::new(element);
+    element.set_timeout(timeout);
+    let started = Instant::now();
+    match ax_get_window_id_checked(**element) {
+        Ok(Some(id)) if id != 0 => AxWidRead::Known(id),
+        Ok(_) => AxWidRead::Absent,
+        Err(error)
+            if classify_ipc_error(
+                error,
+                started.elapsed(),
+                timeout,
+                Some(deadline),
+                Instant::now(),
+            )
+            .is_some()
+                || Instant::now() >= deadline =>
+        {
+            AxWidRead::TimedOut
+        }
+        Err(_) => AxWidRead::Absent,
+    }
+}
+
+/// Pure location classifier for a focused AX element relative to an attached
+/// sheet. In-process elements (`element_pid == Some(host_pid)` or `None`) never
+/// inspect `remote_overlay`. Cross-process elements match a remote
+/// `openAndSavePanelService` window only when `remote_overlay` uniquely binds
+/// that exact PID and window ID to `sheet_wid`. Any proven non-matching
+/// `TopLevelRead::WindowId` or unverified foreign PID (when `overlay` is
+/// `None`) fails closed as `Outside` rather than falling through to
+/// `AbsentOrUnknown`.
+#[allow(clippy::too_many_arguments)]
+fn classify_focused_element_in_sheet_with(
+    host_pid: pid_t,
+    sheet_wid: Option<u32>,
+    is_same_as_sheet: bool,
+    element_pid: Option<pid_t>,
+    remote_overlay: impl FnOnce() -> crate::windows::PanelOverlayLookup,
+    element_wid: impl FnOnce() -> AxWidRead,
+    top_level: impl FnOnce() -> TopLevelRead,
+    owner_window: impl FnOnce() -> AxWidRead,
+) -> FocusedElementInSheet {
+    if is_same_as_sheet {
+        return FocusedElementInSheet::Inside;
+    }
+    let sheet_wid = sheet_wid.filter(|&id| id != 0);
+    let is_foreign_pid = element_pid.is_some_and(|p| p != host_pid);
+    let overlay = if is_foreign_pid && sheet_wid.is_some() {
+        match remote_overlay() {
+            crate::windows::PanelOverlayLookup::Found(o) if Some(o.pid) == element_pid => Some(o),
+            crate::windows::PanelOverlayLookup::Found(_)
+            | crate::windows::PanelOverlayLookup::None => None,
+            crate::windows::PanelOverlayLookup::Unavailable => {
+                return FocusedElementInSheet::TimedOut;
+            }
+        }
+    } else {
+        None
+    };
+    let unverified_foreign = is_foreign_pid && overlay.is_none();
+    let matches_sheet = |id: u32| {
+        id != 0
+            && (sheet_wid == Some(id) || overlay.as_ref().is_some_and(|o| o.contains_window(id)))
+    };
+    let mut saw_other_window = false;
+    if overlay.is_some() {
+        match element_wid() {
+            AxWidRead::Known(id) if matches_sheet(id) => return FocusedElementInSheet::Inside,
+            AxWidRead::Known(id) if id != 0 => saw_other_window = true,
+            AxWidRead::TimedOut => return FocusedElementInSheet::TimedOut,
+            AxWidRead::Known(_) | AxWidRead::Absent => {}
+        }
+    }
+    match top_level() {
+        TopLevelRead::SameAsSheet => return FocusedElementInSheet::Inside,
+        TopLevelRead::WindowId(id) if matches_sheet(id) => return FocusedElementInSheet::Inside,
+        TopLevelRead::WindowId(id) if id != 0 => saw_other_window = true,
+        TopLevelRead::WindowRoleWithoutId if sheet_wid.is_none() => {
+            return FocusedElementInSheet::Outside;
+        }
+        TopLevelRead::TimedOut => return FocusedElementInSheet::TimedOut,
+        TopLevelRead::WindowId(_) | TopLevelRead::WindowRoleWithoutId | TopLevelRead::Other => {}
+    }
+    if sheet_wid.is_none() {
+        return if saw_other_window || unverified_foreign {
+            FocusedElementInSheet::Outside
+        } else {
+            FocusedElementInSheet::AbsentOrUnknown
+        };
+    }
+    match owner_window() {
+        AxWidRead::Known(id) if matches_sheet(id) => FocusedElementInSheet::Inside,
+        AxWidRead::Known(_) => FocusedElementInSheet::Outside,
+        AxWidRead::Absent if saw_other_window || unverified_foreign => {
+            FocusedElementInSheet::Outside
+        }
+        AxWidRead::Absent => FocusedElementInSheet::AbsentOrUnknown,
+        AxWidRead::TimedOut => FocusedElementInSheet::TimedOut,
+    }
+}
+
+/// Pure dispatch around [`classify_focused_element_in_sheet_with`]. Only when
+/// the host app reports no `AXFocusedUIElement` at all (never when it reports
+/// an element outside the sheet) may a strictly responsible
+/// `openAndSavePanelService` overlay's own `AXFocusedUIElement` vouch for the
+/// sheet.
+fn resolve_focused_element_location_in_sheet_with<E>(
+    host_focused: HostFocusedElement<E>,
+    remote_overlay: impl FnOnce() -> crate::windows::PanelOverlayLookup,
+    classify_host: impl FnOnce(E) -> FocusedElementInSheet,
+    classify_remote: impl FnOnce(crate::windows::PanelServiceOverlay) -> FocusedElementInSheet,
+) -> FocusedElementInSheet {
+    match host_focused {
+        HostFocusedElement::Present(element) => classify_host(element),
+        HostFocusedElement::TimedOut => FocusedElementInSheet::TimedOut,
+        HostFocusedElement::Absent => match remote_overlay() {
+            crate::windows::PanelOverlayLookup::Found(overlay) if overlay.strictly_responsible => {
+                classify_remote(overlay)
+            }
+            crate::windows::PanelOverlayLookup::Found(_)
+            | crate::windows::PanelOverlayLookup::None => FocusedElementInSheet::AbsentOrUnknown,
+            crate::windows::PanelOverlayLookup::Unavailable => FocusedElementInSheet::TimedOut,
+        },
+    }
+}
+
+/// Pure helper for the remote-service `HostFocusedElement::Absent` fallback.
+/// Requires the panel service's own `AXFocusedWindow` to resolve to one of
+/// `overlay`'s verified window IDs before reading `AXFocusedUIElement`.
+fn classify_remote_service_focus_with<E>(
+    overlay: &crate::windows::PanelServiceOverlay,
+    focused_window: impl FnOnce() -> Option<AxWidRead>,
+    focused_element: impl FnOnce() -> HostFocusedElement<E>,
+    classify_element: impl FnOnce(E) -> FocusedElementInSheet,
+) -> FocusedElementInSheet {
+    match focused_window() {
+        Some(AxWidRead::Known(id)) if overlay.contains_window(id) => {}
+        Some(AxWidRead::Known(_) | AxWidRead::Absent) => return FocusedElementInSheet::Outside,
+        Some(AxWidRead::TimedOut) => return FocusedElementInSheet::TimedOut,
+        None => return FocusedElementInSheet::AbsentOrUnknown,
+    }
+    match focused_element() {
+        HostFocusedElement::Present(element) => classify_element(element),
+        HostFocusedElement::Absent => FocusedElementInSheet::AbsentOrUnknown,
+        HostFocusedElement::TimedOut => FocusedElementInSheet::TimedOut,
+    }
+}
+
+fn lookup_remote_panel_overlay(
+    host_pid: pid_t,
+    sheet_wid: Option<u32>,
+    overlay_windows: &OnceCell<crate::windows::PanelOverlayWindows>,
+    scan_deadline: Instant,
+) -> crate::windows::PanelOverlayLookup {
+    let Some(sw) = sheet_wid.filter(|&id| id != 0) else {
+        return crate::windows::PanelOverlayLookup::None;
+    };
+    if ax_timeout_within(scan_deadline).is_none() {
+        return crate::windows::PanelOverlayLookup::Unavailable;
+    }
+    crate::windows::panel_service_overlay_from(
+        cached_overlay_windows(overlay_windows, host_pid, scan_deadline),
+        host_pid,
+        sw,
+    )
+}
+
+unsafe fn classify_single_element_in_sheet(
+    host_pid: pid_t,
+    element: &crate::ax::bindings::Ax,
+    sheet_el: &crate::ax::bindings::Ax,
+    sheet_wid: Option<u32>,
+    preloaded_overlay: Option<crate::windows::PanelServiceOverlay>,
+    overlay_windows: &OnceCell<crate::windows::PanelOverlayWindows>,
+    scan_deadline: Instant,
+) -> FocusedElementInSheet {
+    use crate::ax::bindings::{ax_get_pid, element_of, read_optional_attr, string_of};
+    use crate::ax::responsiveness::ElementTimeoutReset;
+
+    let sheet_wid = sheet_wid.filter(|&id| id != 0);
+    let element_pid = ax_get_pid(**element);
+    let _element_reset = ElementTimeoutReset::new(element);
+    classify_focused_element_in_sheet_with(
+        host_pid,
+        sheet_wid,
+        element == sheet_el,
+        element_pid,
+        || {
+            if let Some(overlay) = preloaded_overlay {
+                return crate::windows::PanelOverlayLookup::Found(overlay);
+            }
+            lookup_remote_panel_overlay(host_pid, sheet_wid, overlay_windows, scan_deadline)
+        },
+        || read_window_id_within(element, scan_deadline),
+        || {
+            let Some(timeout) = ax_timeout_within(scan_deadline) else {
+                return TopLevelRead::TimedOut;
+            };
+            element.set_timeout(timeout);
+            match read_optional_attr(**element, "AXTopLevelUIElement") {
+                Ok(Some(value)) => {
+                    let Some(top) = element_of(&value) else {
+                        return TopLevelRead::Other;
+                    };
+                    if top == *sheet_el {
+                        return TopLevelRead::SameAsSheet;
+                    }
+                    if sheet_wid.is_some() {
+                        match read_window_id_within(&top, scan_deadline) {
+                            AxWidRead::Known(id) => TopLevelRead::WindowId(id),
+                            AxWidRead::Absent => TopLevelRead::Other,
+                            AxWidRead::TimedOut => TopLevelRead::TimedOut,
+                        }
+                    } else {
+                        let Some(timeout) = ax_timeout_within(scan_deadline) else {
+                            return TopLevelRead::TimedOut;
+                        };
+                        let _top_reset = ElementTimeoutReset::new(&top);
+                        top.set_timeout(timeout);
+                        match read_optional_attr(*top, "AXRole") {
+                            Ok(Some(role)) if string_of(&role).as_deref() == Some("AXWindow") => {
+                                TopLevelRead::WindowRoleWithoutId
+                            }
+                            Ok(_) => TopLevelRead::Other,
+                            Err(_) => TopLevelRead::TimedOut,
+                        }
+                    }
+                }
+                Ok(None) => TopLevelRead::Other,
+                Err(_) => TopLevelRead::TimedOut,
+            }
+        },
+        || {
+            if ax_timeout_within(scan_deadline).is_none() {
+                return AxWidRead::TimedOut;
+            }
+            match crate::ax::exact_target::element_window_id_within(
+                **element,
+                Some(scan_deadline),
+                None,
+            ) {
+                Ok(Some(owner)) if owner.own != 0 => AxWidRead::Known(owner.own),
+                Ok(_) => AxWidRead::Absent,
+                Err(_) => AxWidRead::TimedOut,
+            }
+        },
+    )
+}
+
+unsafe fn focused_element_location_in_sheet(
+    host_pid: pid_t,
+    app: &crate::ax::bindings::Ax,
+    sheet_el: &crate::ax::bindings::Ax,
+    sheet_wid: Option<u32>,
+    overlay_windows: &OnceCell<crate::windows::PanelOverlayWindows>,
+    scan_deadline: Instant,
+) -> FocusedElementInSheet {
+    use crate::ax::bindings::{element_of, read_optional_attr, Ax};
+    use crate::ax::responsiveness::ElementTimeoutReset;
+
+    let sheet_wid = sheet_wid.filter(|&id| id != 0);
+    let Some(timeout) = ax_timeout_within(scan_deadline) else {
+        return FocusedElementInSheet::TimedOut;
+    };
+    let _app_reset = ElementTimeoutReset::new(app);
+    app.set_timeout(timeout);
+    let host_state = match read_optional_attr(**app, "AXFocusedUIElement") {
+        Ok(Some(value)) => match element_of(&value) {
+            Some(el) => HostFocusedElement::Present(el),
+            None => HostFocusedElement::Absent,
+        },
+        Ok(None) => HostFocusedElement::Absent,
+        Err(_) => HostFocusedElement::TimedOut,
+    };
+    resolve_focused_element_location_in_sheet_with(
+        host_state,
+        || lookup_remote_panel_overlay(host_pid, sheet_wid, overlay_windows, scan_deadline),
+        |element| {
+            classify_single_element_in_sheet(
+                host_pid,
+                &element,
+                sheet_el,
+                sheet_wid,
+                None,
+                overlay_windows,
+                scan_deadline,
+            )
+        },
+        |overlay| {
+            if ax_timeout_within(scan_deadline).is_none() {
+                return FocusedElementInSheet::TimedOut;
+            }
+            let Some(service_app) = Ax::app(overlay.pid) else {
+                return FocusedElementInSheet::AbsentOrUnknown;
+            };
+            let _svc_reset = ElementTimeoutReset::new(&service_app);
+            classify_remote_service_focus_with(
+                &overlay,
+                || {
+                    let Some(timeout) = ax_timeout_within(scan_deadline) else {
+                        return Some(AxWidRead::TimedOut);
+                    };
+                    service_app.set_timeout(timeout);
+                    match read_optional_attr(*service_app, "AXFocusedWindow") {
+                        Ok(Some(value)) => {
+                            element_of(&value).map(|win| read_window_id_within(&win, scan_deadline))
+                        }
+                        Ok(None) => None,
+                        Err(_) => Some(AxWidRead::TimedOut),
+                    }
+                },
+                || {
+                    let Some(timeout) = ax_timeout_within(scan_deadline) else {
+                        return HostFocusedElement::TimedOut;
+                    };
+                    service_app.set_timeout(timeout);
+                    match read_optional_attr(*service_app, "AXFocusedUIElement") {
+                        Ok(Some(value)) => match element_of(&value) {
+                            Some(el) => HostFocusedElement::Present(el),
+                            None => HostFocusedElement::Absent,
+                        },
+                        Ok(None) => HostFocusedElement::Absent,
+                        Err(_) => HostFocusedElement::TimedOut,
+                    }
+                },
+                |remote_el| {
+                    classify_single_element_in_sheet(
+                        host_pid,
+                        &remote_el,
+                        sheet_el,
+                        sheet_wid,
+                        Some(overlay.clone()),
+                        overlay_windows,
+                        scan_deadline,
+                    )
+                },
+            )
+        },
+    )
+}
+
+fn probe_foreground_focus(
+    pid: pid_t,
+    wid: u32,
+    poll_deadline: Option<Instant>,
+    scan_budget: Duration,
+    scan_cap: Option<Instant>,
+) -> ForegroundTargetReadiness {
+    use crate::ax::bindings::{
+        ax_get_window_id_checked, element_of, inline_editor_open_within, read_optional_attr,
+        string_of, Ax,
+    };
+    use crate::ax::exact_target::{owning_window_id, owning_window_id_with_timeout, AxWindowId};
+    use crate::ax::responsiveness::{
+        classify_ipc_error, ElementTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+
+    let context = Dispatch::current();
+    let strict_errors = poll_deadline.is_some();
+    let indeterminate = || ForegroundTargetReadiness::Indeterminate {
+        focused: None,
+        sheet_wid: None,
+    };
+    let on_screen = OnceCell::new();
+    let overlay_windows = OnceCell::new();
+
+    if strict_errors && context.check().is_err() {
+        return indeterminate();
+    }
+    let app = match poll_deadline {
+        Some(deadline) => {
+            let Some(timeout) = ax_timeout_within(deadline) else {
+                return indeterminate();
+            };
+            Ax::app_within(pid, timeout)
+        }
+        None => Ax::app(pid),
+    };
+    let Some(app) = app else {
+        return ForegroundTargetReadiness::NotFocused { focused: None };
+    };
+    let _app_reset = ElementTimeoutReset::new(&app);
+    let applied_app = match poll_deadline {
+        Some(deadline) => {
+            let Some(timeout) = ax_timeout_within(deadline) else {
+                return indeterminate();
+            };
+            app.set_timeout(timeout);
+            timeout
+        }
+        None => AX_MESSAGING_TIMEOUT_SECONDS,
+    };
+    let started = Instant::now();
+    let focused_el = match unsafe { read_optional_attr(*app, "AXFocusedWindow") } {
+        Ok(value) => value.and_then(|v| unsafe { element_of(&v) }),
+        Err(error) => {
+            if strict_errors
+                || classify_ipc_error(
+                    error,
+                    started.elapsed(),
+                    applied_app,
+                    poll_deadline,
+                    Instant::now(),
+                )
+                .is_some()
+                || poll_deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                return indeterminate();
+            }
+            None
+        }
+    };
+    if let Some(focused_el) = focused_el {
+        let _focused_reset = ElementTimeoutReset::new(&focused_el);
+        let applied_focused = match poll_deadline {
+            Some(deadline) => {
+                let Some(timeout) = ax_timeout_within(deadline) else {
+                    return indeterminate();
+                };
+                focused_el.set_timeout(timeout);
+                timeout
+            }
+            None => AX_MESSAGING_TIMEOUT_SECONDS,
+        };
+        let started = Instant::now();
+        let role = match unsafe { read_optional_attr(*focused_el, "AXRole") } {
+            Ok(value) => value.and_then(|v| string_of(&v)),
+            Err(error) => {
+                if strict_errors
+                    || classify_ipc_error(
+                        error,
+                        started.elapsed(),
+                        applied_focused,
+                        poll_deadline,
+                        Instant::now(),
+                    )
+                    .is_some()
+                    || poll_deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    return indeterminate();
+                }
+                None
+            }
+        };
+        let (focused_id, focused_is_sheet) = match role.as_deref() {
+            Some("AXWindow") => {
+                let applied_wid = match poll_deadline {
+                    Some(deadline) => {
+                        let Some(timeout) = ax_timeout_within(deadline) else {
+                            return indeterminate();
+                        };
+                        focused_el.set_timeout(timeout);
+                        timeout
+                    }
+                    None => AX_MESSAGING_TIMEOUT_SECONDS,
+                };
+                let started = Instant::now();
+                let id = match unsafe { ax_get_window_id_checked(*focused_el) } {
+                    Ok(id) => id,
+                    Err(error) => {
+                        if strict_errors
+                            || classify_ipc_error(
+                                error,
+                                started.elapsed(),
+                                applied_wid,
+                                poll_deadline,
+                                Instant::now(),
+                            )
+                            .is_some()
+                            || poll_deadline.is_some_and(|d| Instant::now() >= d)
+                        {
+                            return indeterminate();
+                        }
+                        None
+                    }
+                };
+                (id.map(AxWindowId::window), false)
+            }
+            other => {
+                let id = match poll_deadline {
+                    Some(deadline) => {
+                        let Some(timeout) = ax_timeout_within(deadline) else {
+                            return indeterminate();
+                        };
+                        let resolved =
+                            unsafe { owning_window_id_with_timeout(*focused_el, timeout) };
+                        if resolved.is_none()
+                            && (Instant::now() >= deadline || other == Some("AXSheet"))
+                        {
+                            return indeterminate();
+                        }
+                        resolved
+                    }
+                    None => unsafe { owning_window_id(*focused_el) },
+                };
+                let is_sheet =
+                    other == Some("AXSheet") || id.is_some_and(|window| window.own != window.root);
+                (id, is_sheet)
+            }
+        };
+        if let Some(id) = focused_id {
+            // Compute the sheet scan deadline fresh after `AXFocusedWindow` and
+            // `AXRole` (so slow initial reads do not silently exhaust the scan
+            // budget), while still clamping to `scan_cap` and `poll_deadline`.
+            let scan_deadline = fresh_scan_deadline(
+                Instant::now(),
+                scan_budget,
+                scan_cap,
+                poll_deadline,
+                context.check().is_err(),
+                |d| context.limit(d),
+            );
+            let focused_sheet_wid = if !focused_is_sheet {
+                None
+            } else if id.own != id.root {
+                Some(id.own).filter(|&s| s != 0)
+            } else {
+                let Some(timeout) = ax_timeout_within(scan_deadline) else {
+                    return ForegroundTargetReadiness::Indeterminate {
+                        focused: Some(id),
+                        sheet_wid: None,
+                    };
+                };
+                focused_el.set_timeout(timeout);
+                let started = Instant::now();
+                match unsafe { ax_get_window_id_checked(*focused_el) } {
+                    Ok(sheet_id) => sheet_id.filter(|&s| s != 0),
+                    Err(error)
+                        if classify_ipc_error(
+                            error,
+                            started.elapsed(),
+                            timeout,
+                            Some(scan_deadline),
+                            Instant::now(),
+                        )
+                        .is_some()
+                            || Instant::now() >= scan_deadline =>
+                    {
+                        return ForegroundTargetReadiness::Indeterminate {
+                            focused: Some(id),
+                            sheet_wid: None,
+                        };
+                    }
+                    Err(_) => None,
+                }
+            };
+            return classify_foreground_focus(
+                wid,
+                Some(id),
+                focused_is_sheet,
+                focused_sheet_wid,
+                |match_wid| {
+                    let gate = if !focused_is_sheet {
+                        let snapshot = cached_on_screen(&on_screen);
+                        match match_wid {
+                            Some(target) => target_may_be_sheet_attached_to(
+                                pid,
+                                target,
+                                id.own,
+                                snapshot,
+                                &overlay_windows,
+                                scan_deadline,
+                            ),
+                            None => window_may_have_attached_sheet(
+                                pid,
+                                id.own,
+                                snapshot,
+                                &overlay_windows,
+                                scan_deadline,
+                            ),
+                        }
+                    } else if let Some(target) = match_wid {
+                        let snapshot = cached_on_screen(&on_screen);
+                        target_may_be_sheet_attached_to(
+                            pid,
+                            target,
+                            id.own,
+                            snapshot,
+                            &overlay_windows,
+                            scan_deadline,
+                        )
+                    } else {
+                        SheetGate::MayHaveSheet
+                    };
+                    match gate {
+                        SheetGate::Clear => return SheetScan::Clear,
+                        SheetGate::Incomplete => return SheetScan::Incomplete,
+                        SheetGate::MayHaveSheet => {}
+                    }
+                    unsafe { attached_sheet_id_within(*focused_el, match_wid, scan_deadline) }
+                },
+                || unsafe { read_optional_bool_within(&app, "AXFrontmost", scan_deadline) },
+                || unsafe { read_optional_bool_within(&focused_el, "AXFocused", scan_deadline) },
+                || unsafe {
+                    focused_element_location_in_sheet(
+                        pid,
+                        &app,
+                        &focused_el,
+                        focused_sheet_wid,
+                        &overlay_windows,
+                        scan_deadline,
+                    )
+                },
+                || SheetScan::Clear,
+            );
+        }
+    }
+    if poll_deadline.is_some_and(|d| Instant::now() >= d || context.check().is_err()) {
+        return indeterminate();
+    }
+    // Finder's inline rename editor belongs to this window even when the
+    // app omits AXFocusedWindow. Keep the lookup bounded to `poll_deadline`
+    // (or `scan_cap`) so an expired probe never falls through to an unbounded
+    // read.
+    let inline_deadline = poll_deadline.or(scan_cap).map(|d| {
+        if poll_deadline.is_some() {
+            d
+        } else {
+            context.limit(d)
+        }
+    });
+    match inline_editor_open_within(pid, wid, inline_deadline) {
+        Ok(true) => {
+            return ForegroundTargetReadiness::Ready {
+                focused: AxWindowId::window(wid),
+            };
+        }
+        Ok(false) => {}
+        Err(_) => return indeterminate(),
+    }
+    let scan_deadline = fresh_scan_deadline(
+        Instant::now(),
+        scan_budget,
+        scan_cap,
+        poll_deadline,
+        context.check().is_err(),
+        |d| context.limit(d),
+    );
+    classify_foreground_focus(
+        wid,
+        None,
+        false,
+        None,
+        |_| SheetScan::Clear,
+        || SheetFocusedRead::Absent,
+        || SheetFocusedRead::Absent,
+        || FocusedElementInSheet::AbsentOrUnknown,
+        || unsafe {
+            attached_sheet_for_unfocused_target(
+                pid,
+                &app,
+                wid,
+                &on_screen,
+                &overlay_windows,
+                scan_deadline,
+                strict_errors,
+            )
+        },
+    )
+}
+
+fn await_attached_sheet_ready(
+    initial: ForegroundTargetReadiness,
+    initial_epoch: u64,
+    pid: pid_t,
+    wid: u32,
+    context: &Dispatch,
+    is_front: impl FnMut() -> bool,
+) -> anyhow::Result<SheetWaitOutcome> {
+    let now = Instant::now();
+    let deadline = context.limit(now + ATTACHED_SHEET_SETTLE_TIMEOUT);
+    let timeout = deadline.saturating_duration_since(now);
+    let before_epoch = Cell::new(initial_epoch);
+    await_attached_sheet_ready_with(
+        initial,
+        timeout,
+        ATTACHED_SHEET_ELEMENT_GRACE,
+        ATTACHED_SHEET_POLL_INTERVAL,
+        || context.check(),
+        is_front,
+        || {
+            before_epoch.set(desktop().snapshot().epoch);
+            let now = Instant::now();
+            if context.check().is_err() {
+                return ForegroundTargetReadiness::Indeterminate {
+                    focused: None,
+                    sheet_wid: None,
+                };
+            }
+            // Ensure the final probe executed at `deadline` still gets one
+            // minimum-bounded AX read; any timeout or incomplete scan inside it
+            // returns `Indeterminate` rather than false `Ready` or `NotFocused`.
+            let final_grace = Duration::from_secs_f32(
+                crate::ax::responsiveness::MIN_AX_MESSAGING_TIMEOUT_SECONDS,
+            );
+            let read_deadline = deadline.max(now + final_grace);
+            probe_foreground_focus(
+                pid,
+                wid,
+                Some(read_deadline),
+                FOREGROUND_SHEET_SCAN_BUDGET,
+                None,
+            )
+        },
+        Instant::now,
+        |step_deadline, step_tick| {
+            let started = Instant::now();
+            let wake_limit = step_deadline.min(started + step_tick);
+            let floor = attached_sheet_wait_floor(started, wake_limit, ATTACHED_SHEET_MIN_POLL_GAP);
+            desktop().changed_after(before_epoch.get(), wake_limit);
+            if context.check().is_ok() {
+                let after = Instant::now();
+                if after < floor {
+                    std::thread::sleep(floor - after);
+                }
+            }
+        },
+    )
+}
+
+fn read_foreground_focus(
+    pid: pid_t,
+    wid: u32,
+    poll_deadline: Option<Instant>,
+    scan_cap: Option<Instant>,
+) -> (ForegroundTargetReadiness, u64) {
+    let epoch = desktop().snapshot().epoch;
+    (
+        probe_foreground_focus(
+            pid,
+            wid,
+            poll_deadline,
+            FOREGROUND_SHEET_SCAN_BUDGET,
+            scan_cap,
+        ),
+        epoch,
+    )
+}
+
 /// One exact window to bring in front for one delivery.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ForegroundTarget {
@@ -2396,25 +4381,20 @@ enum Held {
     /// Without the private SPI a pid-addressed delivery still reaches the app.
     Unassisted,
     /// The desktop is the agent's: nothing is handed back.
-    Direct { exact: bool, psn: Psn },
+    Direct {
+        exact: bool,
+        psn: Psn,
+        allow_key_without_element: Option<u32>,
+    },
     /// Inside another hold of the same window.
     Nested,
     /// Dropped in this order: the handback, then the turn.
     Borrowed {
         worker: Worker,
         psn: Psn,
+        allow_key_without_element: Option<u32>,
         _turn: Option<Turn>,
     },
-}
-
-fn focused_window(pid: pid_t, wid: u32) -> Option<crate::ax::exact_target::AxWindowId> {
-    use crate::ax::bindings::{focused_window_id_of_pid, inline_editor_open};
-    // Finder's inline rename editor belongs to this window even when the
-    // app omits AXFocusedWindow. Never front an already exact Chromium
-    // renderer again, as that discards its current text responder.
-    focused_window_id_of_pid(pid).or_else(|| {
-        inline_editor_open(pid, wid).then(|| crate::ax::exact_target::AxWindowId::window(wid))
-    })
 }
 
 impl ForegroundHold {
@@ -2462,19 +4442,59 @@ impl ForegroundHold {
             anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
             return Ok(hold(Held::Unassisted));
         };
-        let current_key = focused_window(pid, wid);
-        let exact = keeps_exact_focus(previous, psn, current_key, wid);
+        // Never front an already exact Chromium renderer again, as that discards
+        // its current text responder. When an attached sheet is still attaching
+        // (AXSheet already present before it takes key focus), wait for it to
+        // settle before starting a focus loan or posting input so an
+        // AXFocusedWindowChanged transition neither drops input nor revokes the loan.
+        let (mut readiness, initial_epoch) = read_foreground_focus(pid, wid, None, None);
+        let mut allow_key_without_element = None;
+        if previous == psn && readiness.needs_sheet_wait() {
+            match await_attached_sheet_ready(readiness, initial_epoch, pid, wid, &context, || {
+                front_psn() == Some(psn)
+            })? {
+                SheetWaitOutcome::Ready {
+                    focused,
+                    key_without_element,
+                } => {
+                    readiness = ForegroundTargetReadiness::Ready { focused };
+                    allow_key_without_element = key_without_element;
+                }
+                SheetWaitOutcome::NotFocused { focused } => {
+                    readiness = ForegroundTargetReadiness::NotFocused { focused };
+                }
+                SheetWaitOutcome::FocusLost => {
+                    anyhow::bail!(Refusal::new(
+                        RefusalCode::ForegroundUnavailable,
+                        "focus changed before activation",
+                    ));
+                }
+                SheetWaitOutcome::TimedOut { sheet_wid } => {
+                    anyhow::bail!(Refusal::new(
+                        RefusalCode::ForegroundUnavailable,
+                        sheet_not_ready_message(sheet_wid),
+                    ));
+                }
+            }
+        }
+        let current_key = readiness.focused_window();
+        let exact = readiness.is_ready() && keeps_exact_focus(previous, psn, current_key, wid);
+        let key_wid = readiness.preferred_key_wid(wid);
         if direct {
-            // No handback, process inventory, previous key-window query or
-            // polling. A global HID event still needs an exact destination.
+            // No handback, process inventory, or previous key-window query. A global
+            // HID event still needs an exact destination, and only polls when an
+            // attached sheet is actively transitioning.
             if !exact {
-                let key = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
                 anyhow::ensure!(
-                    return_key_to(pid, key),
+                    return_key_to(pid, key_wid),
                     "WindowServer rejected foreground activation"
                 );
             }
-            return Ok(hold(Held::Direct { exact, psn }));
+            return Ok(hold(Held::Direct {
+                exact,
+                psn,
+                allow_key_without_element,
+            }));
         }
         if turn.as_ref().is_some_and(|turn| turn.nested) {
             anyhow::ensure!(exact, "nested foreground action changed window");
@@ -2491,10 +4511,7 @@ impl ForegroundHold {
             pid: previous_pid as u32,
             id: previous_key.map_or(0, |w| w.own.into()),
         };
-        let target = Window {
-            pid: pid as u32,
-            id: wid.into(),
-        };
+        let target = loan_target_window(pid, wid, key_wid, context.focus_guard());
         let worker = Worker::begin(
             target,
             prior,
@@ -2541,10 +4558,9 @@ impl ForegroundHold {
                 front_psn() == Some(previous),
                 "focus changed before activation"
             );
-            // When an attached sheet already holds key focus on `wid`, make/raise
-            // the sheet itself so we don't steal key status back to the blocked
+            // `key_wid` already names the innermost attached sheet when one is
+            // present on `wid`, so we don't steal key status back to the blocked
             // parent window.
-            let key_wid = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
             let front = || {
                 invalidate_primed_key_windows();
                 let status = unsafe { set(&psn, key_wid, 0x400) };
@@ -2554,20 +4570,70 @@ impl ForegroundHold {
                 crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
                 status == 0
             };
-            let fronted = || front_psn() == Some(psn) && window_focused(pid, wid);
+            let last_state = Cell::new(readiness);
+            let last_epoch = Cell::new(initial_epoch);
+            let known_sheet_wid = Cell::new(readiness.sheet_window_id());
+            let settle_cap = Cell::new(activation_end());
+            let fronted = || {
+                if front_psn() != Some(psn) {
+                    return false;
+                }
+                let (state, epoch) = read_foreground_focus(pid, wid, None, Some(settle_cap.get()));
+                if let Some(id) = state.sheet_window_id() {
+                    known_sheet_wid.set(Some(id));
+                }
+                last_state.set(state);
+                last_epoch.set(epoch);
+                state.is_ready() || state.needs_sheet_wait()
+            };
             anyhow::ensure!(front(), "WindowServer rejected foreground activation");
-            if !settles(activation_end(), fronted) {
+            let mut observed = settles(settle_cap.get(), fronted);
+            if !observed {
                 if hid {
                     check_window_owner_from(pid, wid, owner_of())?;
                 }
                 front();
-                settles(activation_end(), fronted);
+                settle_cap.set(activation_end());
+                observed = settles(settle_cap.get(), fronted);
+            }
+            if observed && last_state.get().needs_sheet_wait() {
+                match await_attached_sheet_ready(
+                    last_state
+                        .get()
+                        .with_fallback_sheet_wid(known_sheet_wid.get()),
+                    last_epoch.get(),
+                    pid,
+                    wid,
+                    &context,
+                    || front_psn() == Some(psn),
+                )? {
+                    SheetWaitOutcome::Ready {
+                        key_without_element,
+                        ..
+                    } => {
+                        allow_key_without_element = key_without_element;
+                    }
+                    SheetWaitOutcome::TimedOut { sheet_wid } => {
+                        anyhow::bail!(Refusal::new(
+                            RefusalCode::ForegroundUnavailable,
+                            sheet_not_ready_message(sheet_wid),
+                        ));
+                    }
+                    SheetWaitOutcome::FocusLost => {
+                        anyhow::bail!(Refusal::new(
+                            RefusalCode::ForegroundUnavailable,
+                            "focus changed before foreground delivery",
+                        ));
+                    }
+                    SheetWaitOutcome::NotFocused { .. } => {}
+                }
             }
         }
         context.check()?;
         Ok(hold(Held::Borrowed {
             worker,
             psn,
+            allow_key_without_element,
             _turn: turn,
         }))
     }
@@ -2587,29 +4653,82 @@ impl ForegroundHold {
         let context = Dispatch::current();
         match &self.held {
             Held::Unassisted => action(),
-            Held::Direct { exact, psn } => {
-                context.admit()?;
+            Held::Direct {
+                exact,
+                psn,
+                allow_key_without_element,
+            } => {
                 if !exact && hid {
+                    let (mut final_state, epoch) = read_foreground_focus(pid, window, None, None);
+                    if front_psn() == Some(*psn) && final_state.needs_sheet_wait() {
+                        match await_attached_sheet_ready(
+                            final_state,
+                            epoch,
+                            pid,
+                            window,
+                            &context,
+                            || front_psn() == Some(*psn),
+                        )? {
+                            SheetWaitOutcome::Ready { focused, .. } => {
+                                final_state = ForegroundTargetReadiness::Ready { focused };
+                            }
+                            SheetWaitOutcome::NotFocused { focused } => {
+                                final_state = ForegroundTargetReadiness::NotFocused { focused };
+                            }
+                            SheetWaitOutcome::FocusLost => {
+                                anyhow::bail!(not_focused(String::new()));
+                            }
+                            SheetWaitOutcome::TimedOut { sheet_wid } => {
+                                anyhow::bail!(Refusal::new(
+                                    RefusalCode::ForegroundUnavailable,
+                                    sheet_not_ready_message(sheet_wid),
+                                ));
+                            }
+                        }
+                    }
+                    let focused_ok = foreground_readiness_allows_delivery(
+                        window,
+                        hid,
+                        final_state,
+                        *allow_key_without_element,
+                    )
+                    .map_err(|msg| Refusal::new(RefusalCode::ForegroundUnavailable, msg))?;
                     anyhow::ensure!(
-                        front_psn() == Some(*psn)
-                            && focused_window(pid, window).is_some_and(|w| w.is(window)),
+                        front_psn() == Some(*psn) && focused_ok,
                         not_focused(String::new())
                     );
                 }
+                context.admit()?;
                 deliver_then_repin_overlay(action)
             }
             Held::Nested => {
                 context.admit()?;
                 action()
             }
-            Held::Borrowed { worker, psn, .. } => {
+            Held::Borrowed {
+                worker,
+                psn,
+                allow_key_without_element,
+                ..
+            } => {
                 context.check()?;
+                // Keep any attached-sheet scan inside `worker.validate` strictly within
+                // `VALIDATE_LIMIT` across retries.
+                let validate_deadline = Instant::now() + VALIDATE_LIMIT;
                 deliver_then_repin_overlay(|| {
                     worker
                         .validate(|| {
-                            let key = focused_window(pid, window);
+                            let (state, _) =
+                                read_foreground_focus(pid, window, None, Some(validate_deadline));
+                            let focused_ok = foreground_readiness_allows_delivery(
+                                window,
+                                hid,
+                                state,
+                                *allow_key_without_element,
+                            )
+                            .map_err(|msg| Refusal::new(RefusalCode::ForegroundUnavailable, msg))?;
                             anyhow::ensure!(
-                                front_psn() == Some(*psn) && key.map_or(!hid, |w| w.is(window)),
+                                front_psn() == Some(*psn) && focused_ok,
                                 not_focused(focus_failure_hint(pid, window))
                             );
                             Ok(())
@@ -2677,6 +4796,2131 @@ mod tests {
         assert!(!keeps_exact_focus(other, target, window(42), 42));
         assert!(!keeps_exact_focus(target, target, window(41), 42));
         assert!(!keeps_exact_focus(target, target, None, 42));
+    }
+
+    fn sheet_test_desc(
+        window_id: u32,
+        pid: i32,
+        layer: i32,
+        is_on_screen: bool,
+    ) -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn non_sheet_focused_window_is_ready_with_zero_extra_sheet_probes() {
+        let mut sheet_checks = 0usize;
+        let state = classify_foreground_focus(
+            42,
+            Some(AxWindowId::window(42)),
+            false,
+            None,
+            |match_wid| {
+                assert_eq!(match_wid, None);
+                sheet_checks += 1;
+                SheetScan::Clear
+            },
+            || panic!("must not read AXFrontmost on a non-sheet window"),
+            || panic!("must not read AXFocused on a non-sheet window"),
+            || panic!("must not read AXFocusedUIElement on a non-sheet window"),
+            || panic!("must not scan AXWindows when AXFocusedWindow is already clear"),
+        );
+        assert_eq!(sheet_checks, 1);
+        assert_eq!(
+            state,
+            ForegroundTargetReadiness::Ready {
+                focused: AxWindowId::window(42),
+            }
+        );
+        assert_eq!(state.preferred_key_wid(42), 42);
+        assert!(!state.needs_sheet_wait());
+
+        let outcome = await_attached_sheet_ready_with(
+            state,
+            ATTACHED_SHEET_SETTLE_TIMEOUT,
+            ATTACHED_SHEET_ELEMENT_GRACE,
+            ATTACHED_SHEET_POLL_INTERVAL,
+            || panic!("ready non-sheet window must not check cancellation inside wait"),
+            || panic!("ready non-sheet window must not poll front process"),
+            || panic!("ready non-sheet window must not re-read AX"),
+            || panic!("ready non-sheet window must not read clock"),
+            |_, _| panic!("ready non-sheet window must not wait"),
+        )
+        .expect("ready without waiting");
+        assert_eq!(
+            outcome,
+            SheetWaitOutcome::Ready {
+                focused: AxWindowId::window(42),
+                key_without_element: None,
+            }
+        );
+    }
+
+    #[test]
+    fn attached_sheet_readiness_classifies_transition_incomplete_and_nested_states() {
+        let parent = AxWindowId::window(42);
+        let sheet = AxWindowId::sheet(43, 42);
+
+        // Parent still holds AXFocusedWindow while sheet 43 is already attached.
+        let parent_blocked = classify_foreground_focus(
+            42,
+            Some(parent),
+            false,
+            None,
+            |_| SheetScan::Found(Some(43)),
+            || panic!("must not read AXFrontmost on blocked parent"),
+            || panic!("must not read AXFocused on blocked parent"),
+            || panic!("must not read AXFocusedUIElement on blocked parent"),
+            || panic!("must not run unfocused target scan"),
+        );
+        assert_eq!(
+            parent_blocked,
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(parent),
+                sheet_wid: Some(43),
+            }
+        );
+        assert_eq!(parent_blocked.preferred_key_wid(42), 43);
+
+        // Incomplete scan on focused parent stays Indeterminate, never false Ready.
+        let parent_incomplete = classify_foreground_focus(
+            42,
+            Some(parent),
+            false,
+            None,
+            |_| SheetScan::Incomplete,
+            || panic!("must not read AXFrontmost on non-sheet parent"),
+            || panic!("must not read AXFocused on non-sheet parent"),
+            || panic!("must not read AXFocusedUIElement on non-sheet parent"),
+            || panic!("must not run unfocused target scan"),
+        );
+        assert_eq!(
+            parent_incomplete,
+            ForegroundTargetReadiness::Indeterminate {
+                focused: Some(parent),
+                sheet_wid: None,
+            }
+        );
+        assert!(parent_incomplete.needs_sheet_wait());
+        assert!(foreground_readiness_allows_delivery(42, true, parent_incomplete, None).is_err());
+
+        // Sheet holds AXFocusedWindow while app has not finished activating
+        // (`AXFrontmost == false`): still checks nested sheets, skips
+        // AXFocusedUIElement and AXFocused.
+        let mut nested_checked = false;
+        let inactive = classify_foreground_focus(
+            42,
+            Some(sheet),
+            true,
+            Some(43),
+            |_| {
+                nested_checked = true;
+                SheetScan::Clear
+            },
+            || SheetFocusedRead::Known(false),
+            || panic!("must skip AXFocused while app reports AXFrontmost=false"),
+            || panic!("must skip AXFocusedUIElement while app reports AXFrontmost=false"),
+            || SheetScan::Clear,
+        );
+        assert!(nested_checked);
+        assert_eq!(
+            inactive,
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            }
+        );
+
+        // Outer sheet while app is inactive and deeper nested sheet 44 is
+        // attached: preferred_key_wid must target innermost sheet 44.
+        let grey_nested = classify_foreground_focus(
+            42,
+            Some(sheet),
+            true,
+            Some(43),
+            |_| SheetScan::Found(Some(44)),
+            || SheetFocusedRead::Known(false),
+            || SheetFocusedRead::Known(false),
+            || panic!("must skip AXFocusedUIElement while nested sheet is attached"),
+            || SheetScan::Clear,
+        );
+        assert_eq!(
+            grey_nested,
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet),
+                sheet_wid: Some(44),
+            }
+        );
+        assert_eq!(grey_nested.preferred_key_wid(42), 44);
+
+        // Active sheet with a focused descendant (child control or NSRemoteView)
+        // is Ready without reading AXFocused on the AXSheet (AppKit sets
+        // AXFocused == false on an AXSheet whenever a descendant is first
+        // responder), whether addressed by parent or sheet window_id.
+        for target_wid in [42, 43] {
+            let child_focused = classify_foreground_focus(
+                target_wid,
+                Some(sheet),
+                true,
+                Some(43),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || panic!("must not fail on AXSheet AXFocused when AXFocusedUIElement is inside"),
+                || FocusedElementInSheet::Inside,
+                || SheetScan::Clear,
+            );
+            assert_eq!(
+                child_focused,
+                ForegroundTargetReadiness::Ready { focused: sheet }
+            );
+        }
+
+        // Toolkit omitting AXFrontmost still succeeds when AXFocusedUIElement is inside.
+        assert_eq!(
+            classify_foreground_focus(
+                42,
+                Some(sheet),
+                true,
+                Some(43),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Absent,
+                || SheetFocusedRead::Known(false),
+                || FocusedElementInSheet::Inside,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::Ready { focused: sheet }
+        );
+
+        // Active sheet with no focused element AND AXFocused == false stays in transition.
+        assert_eq!(
+            classify_foreground_focus(
+                42,
+                Some(sheet),
+                true,
+                Some(43),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || SheetFocusedRead::Known(false),
+                || FocusedElementInSheet::AbsentOrUnknown,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            }
+        );
+
+        // AXFrontmost read timeout returns Indeterminate without probing focus.
+        let frontmost_timeout = classify_foreground_focus(
+            42,
+            Some(sheet),
+            true,
+            Some(43),
+            |_| SheetScan::Clear,
+            || SheetFocusedRead::TimedOut,
+            || panic!("must stop after AXFrontmost timed out"),
+            || panic!("must stop after AXFrontmost timed out"),
+            || SheetScan::Clear,
+        );
+        assert_eq!(
+            frontmost_timeout,
+            ForegroundTargetReadiness::Indeterminate {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            }
+        );
+
+        // AXFocused read timeout (when AXFocusedUIElement is absent) returns Indeterminate.
+        let focused_timeout = classify_foreground_focus(
+            42,
+            Some(sheet),
+            true,
+            Some(43),
+            |_| SheetScan::Clear,
+            || SheetFocusedRead::Known(true),
+            || SheetFocusedRead::TimedOut,
+            || FocusedElementInSheet::AbsentOrUnknown,
+            || SheetScan::Clear,
+        );
+        assert_eq!(
+            focused_timeout,
+            ForegroundTargetReadiness::Indeterminate {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            }
+        );
+
+        // Incomplete nested-sheet scan on a key sheet stays Indeterminate, never Ready.
+        let nested_incomplete = classify_foreground_focus(
+            42,
+            Some(sheet),
+            true,
+            Some(43),
+            |_| SheetScan::Incomplete,
+            || SheetFocusedRead::Known(true),
+            || SheetFocusedRead::Known(true),
+            || panic!("must not read AXFocusedUIElement after incomplete nested scan"),
+            || SheetScan::Clear,
+        );
+        assert_eq!(
+            nested_incomplete,
+            ForegroundTargetReadiness::Indeterminate {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            }
+        );
+
+        // Deeper nested sheet 44 attached to sheet 43 blocks sheet 43.
+        let nested = classify_foreground_focus(
+            42,
+            Some(sheet),
+            true,
+            Some(43),
+            |_| SheetScan::Found(Some(44)),
+            || SheetFocusedRead::Known(true),
+            || SheetFocusedRead::Known(true),
+            || FocusedElementInSheet::Inside,
+            || SheetScan::Clear,
+        );
+        assert_eq!(
+            nested,
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet),
+                sheet_wid: Some(44),
+            }
+        );
+        assert_eq!(nested.preferred_key_wid(42), 44);
+
+        // AXFocusedUIElement timeout never collapses into SheetKeyWithoutElement or Ready.
+        let element_timeout = classify_foreground_focus(
+            42,
+            Some(sheet),
+            true,
+            Some(43),
+            |_| SheetScan::Clear,
+            || SheetFocusedRead::Known(true),
+            || SheetFocusedRead::Known(true),
+            || FocusedElementInSheet::TimedOut,
+            || SheetScan::Clear,
+        );
+        assert_eq!(
+            element_timeout,
+            ForegroundTargetReadiness::Indeterminate {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            }
+        );
+
+        // AXFocusedUIElement still resides outside the sheet (on the parent).
+        let outside = classify_foreground_focus(
+            42,
+            Some(sheet),
+            true,
+            Some(43),
+            |_| SheetScan::Clear,
+            || SheetFocusedRead::Known(true),
+            || SheetFocusedRead::Known(true),
+            || FocusedElementInSheet::Outside,
+            || SheetScan::Clear,
+        );
+        assert_eq!(
+            outside,
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            }
+        );
+
+        // Settled sheet is ready whether addressed by parent id or sheet id.
+        for target_wid in [42, 43] {
+            let ready = classify_foreground_focus(
+                target_wid,
+                Some(sheet),
+                true,
+                Some(43),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || SheetFocusedRead::Known(true),
+                || FocusedElementInSheet::Inside,
+                || SheetScan::Clear,
+            );
+            assert_eq!(ready, ForegroundTargetReadiness::Ready { focused: sheet });
+            assert_eq!(ready.preferred_key_wid(target_wid), 43);
+        }
+
+        // Toolkit omitting AXFocused still succeeds when AXFocusedUIElement is inside.
+        assert_eq!(
+            classify_foreground_focus(
+                42,
+                Some(sheet),
+                true,
+                Some(43),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || SheetFocusedRead::Absent,
+                || FocusedElementInSheet::Inside,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::Ready { focused: sheet }
+        );
+
+        // Neither AXFocused nor AXFocusedUIElement confirmed -> still in transition.
+        assert_eq!(
+            classify_foreground_focus(
+                42,
+                Some(sheet),
+                true,
+                Some(43),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || SheetFocusedRead::Absent,
+                || FocusedElementInSheet::AbsentOrUnknown,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            }
+        );
+
+        // Confirmed-key sheet without AXFocusedUIElement enters grace state.
+        assert_eq!(
+            classify_foreground_focus(
+                42,
+                Some(sheet),
+                true,
+                Some(43),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || SheetFocusedRead::Known(true),
+                || FocusedElementInSheet::AbsentOrUnknown,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet }
+        );
+
+        // Targeting middle sheet 43 directly while parent 42 is focused and
+        // inner sheet 44 is attached to 43 passes match_wid=Some(43) and yields
+        // innermost sheet 44.
+        let middle_direct = classify_foreground_focus(
+            43,
+            Some(parent),
+            false,
+            None,
+            |match_wid| {
+                assert_eq!(match_wid, Some(43));
+                SheetScan::Found(Some(44))
+            },
+            || SheetFocusedRead::Absent,
+            || SheetFocusedRead::Absent,
+            || FocusedElementInSheet::AbsentOrUnknown,
+            || SheetScan::Clear,
+        );
+        assert_eq!(
+            middle_direct,
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(parent),
+                sheet_wid: Some(44),
+            }
+        );
+        assert_eq!(middle_direct.preferred_key_wid(43), 44);
+
+        // Incomplete scan on focused parent while targeting sheet 43 directly
+        // yields Indeterminate instead of aborting as NotFocused.
+        assert_eq!(
+            classify_foreground_focus(
+                43,
+                Some(parent),
+                false,
+                None,
+                |_| SheetScan::Incomplete,
+                || SheetFocusedRead::Absent,
+                || SheetFocusedRead::Absent,
+                || FocusedElementInSheet::AbsentOrUnknown,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::Indeterminate {
+                focused: Some(parent),
+                sheet_wid: None,
+            }
+        );
+
+        // Unrelated sibling window stays NotFocused.
+        assert_eq!(
+            classify_foreground_focus(
+                100,
+                Some(AxWindowId::window(200)),
+                false,
+                None,
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Absent,
+                || SheetFocusedRead::Absent,
+                || FocusedElementInSheet::AbsentOrUnknown,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::NotFocused {
+                focused: Some(AxWindowId::window(200)),
+            }
+        );
+
+        // Brief AXFocusedWindow == None gap while sheet 43 is attached to parent 42.
+        let gap = classify_foreground_focus(
+            42,
+            None,
+            false,
+            None,
+            |_| SheetScan::Clear,
+            || SheetFocusedRead::Absent,
+            || SheetFocusedRead::Absent,
+            || FocusedElementInSheet::AbsentOrUnknown,
+            || SheetScan::Found(Some(43)),
+        );
+        assert_eq!(
+            gap,
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: None,
+                sheet_wid: Some(43),
+            }
+        );
+        assert_eq!(gap.preferred_key_wid(42), 43);
+
+        // Incomplete unfocused-target scan stays Indeterminate.
+        assert_eq!(
+            classify_foreground_focus(
+                42,
+                None,
+                false,
+                None,
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Absent,
+                || SheetFocusedRead::Absent,
+                || FocusedElementInSheet::AbsentOrUnknown,
+                || SheetScan::Incomplete,
+            ),
+            ForegroundTargetReadiness::Indeterminate {
+                focused: None,
+                sheet_wid: None,
+            }
+        );
+
+        // Zero sheet id is ignored when selecting preferred key window.
+        let zero_sheet = ForegroundTargetReadiness::SheetInTransition {
+            focused: Some(parent),
+            sheet_wid: Some(0),
+        };
+        assert_eq!(zero_sheet.sheet_window_id(), None);
+        assert_eq!(zero_sheet.preferred_key_wid(42), 42);
+    }
+
+    #[test]
+    fn await_attached_sheet_ready_polls_until_key_without_sleeping() {
+        let parent = AxWindowId::window(42);
+        let sheet = AxWindowId::sheet(43, 42);
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let polls = Cell::new(0usize);
+        let sequence = [
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            },
+            ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet },
+            ForegroundTargetReadiness::Ready { focused: sheet },
+        ];
+        let outcome = await_attached_sheet_ready_with(
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(parent),
+                sheet_wid: Some(43),
+            },
+            Duration::from_millis(1_000),
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            || Ok(()),
+            || true,
+            || {
+                let idx = polls.get();
+                polls.set(idx + 1);
+                sequence[idx]
+            },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("sheet settled");
+        assert_eq!(
+            outcome,
+            SheetWaitOutcome::Ready {
+                focused: sheet,
+                key_without_element: None,
+            }
+        );
+        assert_eq!(polls.get(), 3);
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(45));
+    }
+
+    #[test]
+    fn await_attached_sheet_ready_element_grace_resets_on_flicker_and_gates_validation() {
+        let sheet = AxWindowId::sheet(43, 42);
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let polls = Cell::new(0usize);
+        let outcome = await_attached_sheet_ready_with(
+            ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet },
+            Duration::from_millis(1_000),
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            || Ok(()),
+            || true,
+            || {
+                let idx = polls.get();
+                polls.set(idx + 1);
+                if idx == 0 {
+                    // Revert to in-transition at +50 ms; grace must reset.
+                    ForegroundTargetReadiness::SheetInTransition {
+                        focused: Some(sheet),
+                        sheet_wid: Some(43),
+                    }
+                } else {
+                    ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet }
+                }
+            },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("grace completed");
+        assert_eq!(
+            outcome,
+            SheetWaitOutcome::Ready {
+                focused: sheet,
+                key_without_element: Some(43),
+            }
+        );
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(300));
+
+        // Validation accepts SheetKeyWithoutElement only for the exact sheet
+        // whose grace expired, and rejects SheetInTransition with its id.
+        let key_no_el = ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet };
+        assert_eq!(
+            foreground_readiness_allows_delivery(42, true, key_no_el, Some(43)),
+            Ok(true)
+        );
+        assert!(foreground_readiness_allows_delivery(42, true, key_no_el, None).is_err());
+        assert!(foreground_readiness_allows_delivery(42, true, key_no_el, Some(44)).is_err());
+        let err = foreground_readiness_allows_delivery(
+            42,
+            true,
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            },
+            Some(43),
+        )
+        .unwrap_err();
+        assert!(err.contains("window_id 43"), "{err}");
+        let indet_err = foreground_readiness_allows_delivery(
+            42,
+            true,
+            ForegroundTargetReadiness::Indeterminate {
+                focused: Some(sheet),
+                sheet_wid: Some(43),
+            },
+            Some(43),
+        )
+        .unwrap_err();
+        assert!(indet_err.contains("window_id 43"), "{indet_err}");
+        assert_eq!(
+            foreground_readiness_allows_delivery(
+                42,
+                true,
+                ForegroundTargetReadiness::NotFocused { focused: None },
+                None,
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            foreground_readiness_allows_delivery(
+                42,
+                false,
+                ForegroundTargetReadiness::NotFocused { focused: None },
+                None,
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn await_attached_sheet_ready_fails_closed_when_expired_before_grace_and_keys_grace_by_sheet() {
+        let sheet43 = AxWindowId::sheet(43, 42);
+        let sheet44 = AxWindowId::nested_sheet(44, 43, 42);
+        let t0 = Instant::now();
+
+        // Zero timeout on SheetKeyWithoutElement with non-zero grace must fail
+        // closed as TimedOut instead of failing open as Ready.
+        let expired_early = await_attached_sheet_ready_with(
+            ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet43 },
+            Duration::ZERO,
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            || Ok(()),
+            || true,
+            || panic!("must not re-read on zero timeout"),
+            || t0,
+            |_, _| panic!("must not wait on zero timeout"),
+        )
+        .expect("fail-closed timeout");
+        assert_eq!(
+            expired_early,
+            SheetWaitOutcome::TimedOut {
+                sheet_wid: Some(43)
+            }
+        );
+
+        // Entering SheetKeyWithoutElement with only 50 ms left of a 100 ms
+        // budget (grace 200 ms) must also fail closed at 100 ms.
+        let clock = Cell::new(t0);
+        let polls = Cell::new(0usize);
+        let partial_grace = await_attached_sheet_ready_with(
+            ForegroundTargetReadiness::SheetInTransition {
+                focused: Some(sheet43),
+                sheet_wid: Some(43),
+            },
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            || Ok(()),
+            || true,
+            || {
+                polls.set(polls.get() + 1);
+                ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet43 }
+            },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("partial grace timeout");
+        assert_eq!(
+            partial_grace,
+            SheetWaitOutcome::TimedOut {
+                sheet_wid: Some(43)
+            }
+        );
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(100));
+
+        // Switching directly from SheetKeyWithoutElement(43) to
+        // SheetKeyWithoutElement(44) resets the grace clock for sheet 44.
+        let clock = Cell::new(t0);
+        let polls = Cell::new(0usize);
+        let switched = await_attached_sheet_ready_with(
+            ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet43 },
+            Duration::from_millis(1_000),
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            || Ok(()),
+            || true,
+            || {
+                let idx = polls.get();
+                polls.set(idx + 1);
+                if idx < 2 {
+                    ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet43 }
+                } else {
+                    ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet44 }
+                }
+            },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("sheet 44 grace completed");
+        assert_eq!(
+            switched,
+            SheetWaitOutcome::Ready {
+                focused: sheet44,
+                key_without_element: Some(44),
+            }
+        );
+        // idx 0 at +50 (43), idx 1 at +100 (43), idx 2 at +150 (44 -> reset),
+        // then 200 ms grace -> +350 ms.
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(350));
+
+        // When deadline == grace_end exactly, Ready wins.
+        let clock = Cell::new(t0);
+        let exact_boundary = await_attached_sheet_ready_with(
+            ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet43 },
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(100),
+            || Ok(()),
+            || true,
+            || ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet43 },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("exact grace boundary");
+        assert_eq!(
+            exact_boundary,
+            SheetWaitOutcome::Ready {
+                focused: sheet43,
+                key_without_element: Some(43),
+            }
+        );
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn await_attached_sheet_ready_handles_indeterminate_timeout_focus_loss_dismissal_and_cancel() {
+        let sheet = AxWindowId::sheet(43, 42);
+        let in_transition = ForegroundTargetReadiness::SheetInTransition {
+            focused: Some(sheet),
+            sheet_wid: Some(43),
+        };
+
+        // Timeout clamps exactly at deadline without hanging.
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let waits = Cell::new(0usize);
+        let timed_out = await_attached_sheet_ready_with(
+            in_transition,
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(30),
+            || Ok(()),
+            || true,
+            || in_transition,
+            || clock.get(),
+            |_, step| {
+                waits.set(waits.get() + 1);
+                clock.set(clock.get() + step);
+            },
+        )
+        .expect("timeout outcome");
+        assert_eq!(
+            timed_out,
+            SheetWaitOutcome::TimedOut {
+                sheet_wid: Some(43)
+            }
+        );
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(100));
+        assert_eq!(waits.get(), 4);
+
+        // Mid-wait Indeterminate { focused: None, sheet_wid: None } keeps
+        // waiting instead of aborting as NotFocused, and preserves sheet_wid 43
+        // on timeout.
+        let clock = Cell::new(t0);
+        let indet_timeout = await_attached_sheet_ready_with(
+            in_transition,
+            Duration::from_millis(90),
+            Duration::from_millis(200),
+            Duration::from_millis(30),
+            || Ok(()),
+            || true,
+            || ForegroundTargetReadiness::Indeterminate {
+                focused: None,
+                sheet_wid: None,
+            },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("indeterminate timeout");
+        assert_eq!(
+            indet_timeout,
+            SheetWaitOutcome::TimedOut {
+                sheet_wid: Some(43)
+            }
+        );
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(90));
+
+        // Indeterminate recovers cleanly if a later probe returns Ready, and
+        // resets any accumulated SheetKeyWithoutElement grace in between.
+        let clock = Cell::new(t0);
+        let polls = Cell::new(0usize);
+        let recovered = await_attached_sheet_ready_with(
+            ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet },
+            Duration::from_millis(1_000),
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            || Ok(()),
+            || true,
+            || {
+                let idx = polls.get();
+                polls.set(idx + 1);
+                if idx == 0 {
+                    ForegroundTargetReadiness::Indeterminate {
+                        focused: None,
+                        sheet_wid: None,
+                    }
+                } else {
+                    ForegroundTargetReadiness::SheetKeyWithoutElement { focused: sheet }
+                }
+            },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("recovered after indeterminate");
+        assert_eq!(
+            recovered,
+            SheetWaitOutcome::Ready {
+                focused: sheet,
+                key_without_element: Some(43),
+            }
+        );
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(300));
+
+        // Zero timeout performs no wait.
+        let immediate_timeout = await_attached_sheet_ready_with(
+            in_transition,
+            Duration::ZERO,
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            || Ok(()),
+            || true,
+            || panic!("must not re-read on zero timeout"),
+            || t0,
+            |_, _| panic!("must not wait on zero timeout"),
+        )
+        .expect("immediate timeout");
+        assert_eq!(
+            immediate_timeout,
+            SheetWaitOutcome::TimedOut {
+                sheet_wid: Some(43)
+            }
+        );
+
+        // Focus loss stops immediately.
+        let clock = Cell::new(t0);
+        let front_checks = Cell::new(0usize);
+        let lost = await_attached_sheet_ready_with(
+            in_transition,
+            Duration::from_millis(1_000),
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            || Ok(()),
+            || {
+                let n = front_checks.get();
+                front_checks.set(n + 1);
+                n == 0
+            },
+            || in_transition,
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("focus lost outcome");
+        assert_eq!(lost, SheetWaitOutcome::FocusLost);
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(15));
+
+        // Dismissed sheet stops immediately as NotFocused.
+        let clock = Cell::new(t0);
+        let dismissed = await_attached_sheet_ready_with(
+            in_transition,
+            Duration::from_millis(1_000),
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            || Ok(()),
+            || true,
+            || ForegroundTargetReadiness::NotFocused {
+                focused: Some(AxWindowId::window(42)),
+            },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("dismissed outcome");
+        assert_eq!(
+            dismissed,
+            SheetWaitOutcome::NotFocused {
+                focused: Some(AxWindowId::window(42)),
+            }
+        );
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(15));
+
+        // A sheet that becomes ready on the very final read at `deadline` still succeeds.
+        let clock = Cell::new(t0);
+        let polls = Cell::new(0usize);
+        let at_deadline = await_attached_sheet_ready_with(
+            in_transition,
+            Duration::from_millis(30),
+            Duration::from_millis(200),
+            Duration::from_millis(30),
+            || Ok(()),
+            || true,
+            || {
+                polls.set(polls.get() + 1);
+                ForegroundTargetReadiness::Ready { focused: sheet }
+            },
+            || clock.get(),
+            |_, step| clock.set(clock.get() + step),
+        )
+        .expect("settled at deadline");
+        assert_eq!(
+            at_deadline,
+            SheetWaitOutcome::Ready {
+                focused: sheet,
+                key_without_element: None,
+            }
+        );
+        assert_eq!(polls.get(), 1);
+        assert_eq!(clock.get().duration_since(t0), Duration::from_millis(30));
+
+        // Cancellation propagates without waiting or reading, including when it
+        // fires while parked inside `wait`.
+        let cancelled = await_attached_sheet_ready_with(
+            in_transition,
+            Duration::from_millis(1_000),
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            || anyhow::bail!("cancelled"),
+            || panic!("must not check front process when cancelled"),
+            || panic!("must not read when cancelled"),
+            || t0,
+            |_, _| panic!("must not wait when cancelled"),
+        )
+        .unwrap_err();
+        assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
+
+        let cancel_flag = Cell::new(false);
+        let cancelled_during_wait = await_attached_sheet_ready_with(
+            in_transition,
+            Duration::from_millis(1_000),
+            Duration::from_millis(200),
+            Duration::from_millis(15),
+            || {
+                if cancel_flag.get() {
+                    anyhow::bail!("cancelled mid-wait")
+                } else {
+                    Ok(())
+                }
+            },
+            || true,
+            || panic!("must not issue read after cancellation during wait"),
+            || t0,
+            |_, _| cancel_flag.set(true),
+        )
+        .unwrap_err();
+        assert!(
+            cancelled_during_wait
+                .to_string()
+                .contains("cancelled mid-wait"),
+            "{cancelled_during_wait}"
+        );
+    }
+
+    #[test]
+    fn windowserver_sheet_gate_skips_unrelated_windows_and_fails_closed() {
+        let w42 = sheet_test_desc(42, 100, 0, true);
+        let w99 = sheet_test_desc(99, 100, 0, true);
+        let s43 = sheet_test_desc(43, 100, 0, true);
+        let s44 = sheet_test_desc(44, 100, 0, true);
+        let s100 = sheet_test_desc(100, 100, crate::windows::MODAL_PANEL_LAYER, true);
+        let modal = sheet_test_desc(55, 100, crate::windows::MODAL_PANEL_LAYER, true);
+        let other_pid = sheet_test_desc(77, 200, 0, true);
+        let neg_layer = sheet_test_desc(88, 100, -10, true);
+        let tiny = crate::windows::WindowDescription {
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            ..sheet_test_desc(89, 100, 0, true)
+        };
+
+        // Null WindowServer snapshot or missing parent window fails closed.
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                None,
+                |_| panic!("must not query parent on null snapshot"),
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::MayHaveSheet
+        );
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(std::slice::from_ref(&w99)),
+                |_| Some(None),
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::MayHaveSheet
+        );
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                0,
+                Some(std::slice::from_ref(&w42)),
+                |_| Some(None),
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::MayHaveSheet
+        );
+
+        // Single-window app (plus other-pid, negative-layer, 1x1 helpers): 0 parent queries.
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), other_pid, neg_layer, tiny]),
+                |_| panic!("single-window fast path must not query window parents"),
+                |_| panic!("single-window fast path must not check panel overlays"),
+            ),
+            SheetGate::Clear
+        );
+
+        // Two independent layer-0 sibling windows and a modal sheet attached to sibling 99.
+        let list = [w42.clone(), w99.clone(), s100];
+        let parents = |w: &crate::windows::WindowDescription| match w.window_id {
+            100 => Some(Some(99)),
+            _ => Some(None),
+        };
+        assert_eq!(
+            window_may_have_attached_sheet_with(100, 42, Some(&list), parents, |_| {
+                PanelOverlapCheck::No
+            },),
+            SheetGate::Clear
+        );
+        // Unrelated sibling 99 cannot be a sheet attached to 42.
+        assert_eq!(
+            target_may_be_sheet_attached_to_with(100, 99, 42, Some(&list), parents, |_| {
+                PanelOverlapCheck::No
+            },),
+            SheetGate::Clear
+        );
+        // Sheet 100 attached to 99 cannot be a sheet attached to 42.
+        assert_eq!(
+            target_may_be_sheet_attached_to_with(100, 100, 42, Some(&list), parents, |_| {
+                PanelOverlapCheck::No
+            },),
+            SheetGate::Clear
+        );
+        // Sheet 100 CAN be attached to 99.
+        assert_eq!(
+            target_may_be_sheet_attached_to_with(100, 100, 99, Some(&list), parents, |_| {
+                PanelOverlapCheck::No
+            },),
+            SheetGate::MayHaveSheet
+        );
+
+        // Nested sheet chain 44 -> 43 -> 42 triggers scan for 42.
+        let nested = [w42.clone(), s43.clone(), s44.clone()];
+        let nested_parents = |w: &crate::windows::WindowDescription| match w.window_id {
+            44 => Some(Some(43)),
+            43 => Some(Some(42)),
+            _ => Some(None),
+        };
+        assert_eq!(
+            window_may_have_attached_sheet_with(100, 42, Some(&nested), nested_parents, |_| {
+                PanelOverlapCheck::No
+            },),
+            SheetGate::MayHaveSheet
+        );
+        assert_eq!(
+            target_may_be_sheet_attached_to_with(
+                100,
+                44,
+                42,
+                Some(&nested),
+                nested_parents,
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::MayHaveSheet
+        );
+
+        // Unparented modal-layer window, panel-service overlay, or unavailable
+        // parent query all fail closed; unavailable overlay returns Incomplete.
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), modal]),
+                |_| Some(None),
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::MayHaveSheet
+        );
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), w99.clone()]),
+                |_| Some(None),
+                |w| {
+                    if w.window_id == 99 {
+                        PanelOverlapCheck::Yes
+                    } else {
+                        PanelOverlapCheck::No
+                    }
+                },
+            ),
+            SheetGate::MayHaveSheet
+        );
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), w99.clone()]),
+                |_| Some(None),
+                |_| PanelOverlapCheck::Unavailable,
+            ),
+            SheetGate::Incomplete
+        );
+        // A definite sheet candidate dominates an earlier Incomplete sibling.
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), w99.clone(), s43.clone()]),
+                |w| if w.window_id == 43 {
+                    Some(Some(42))
+                } else {
+                    Some(None)
+                },
+                |_| PanelOverlapCheck::Unavailable,
+            ),
+            SheetGate::MayHaveSheet
+        );
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), w99.clone()]),
+                |_| None,
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::MayHaveSheet
+        );
+
+        // Standalone 1-window app cannot be an attached sheet of another window.
+        assert_eq!(
+            target_may_be_any_attached_sheet_with(
+                100,
+                42,
+                Some(std::slice::from_ref(&w42)),
+                |_| panic!("sole window cannot be an attached sheet"),
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::Clear
+        );
+        // Ordinary sibling in a 2-window app is not an attached sheet either.
+        assert_eq!(
+            target_may_be_any_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), w99.clone()]),
+                |_| Some(None),
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::Clear
+        );
+        // Unavailable overlay on unparented candidate yields Incomplete.
+        assert_eq!(
+            target_may_be_any_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), w99]),
+                |_| Some(None),
+                |_| PanelOverlapCheck::Unavailable,
+            ),
+            SheetGate::Incomplete
+        );
+        // Child sheet IS a candidate.
+        assert_eq!(
+            target_may_be_any_attached_sheet_with(
+                100,
+                43,
+                Some(&[w42, s43]),
+                |w| if w.window_id == 43 {
+                    Some(Some(42))
+                } else {
+                    Some(None)
+                },
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::MayHaveSheet
+        );
+    }
+
+    #[test]
+    fn scan_attached_sheet_chain_handles_middle_targets_and_incomplete_steps() {
+        let next_sheet = |node: &u32| match *node {
+            42 => SheetChildStep::Found(43),
+            43 => SheetChildStep::Found(44),
+            _ => SheetChildStep::None,
+        };
+        let wid_of = |node: &u32| SheetIdStep::Id(Some(*node));
+
+        // Unfiltered returns deepest sheet 44.
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, None, next_sheet, wid_of),
+            SheetScan::Found(Some(44))
+        );
+        // Middle-sheet direct target 43 matches and returns innermost sheet 44.
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, Some(43), next_sheet, wid_of),
+            SheetScan::Found(Some(44))
+        );
+        // Innermost target 44 matches.
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, Some(44), next_sheet, wid_of),
+            SheetScan::Found(Some(44))
+        );
+        // Unrelated target 99 finishes as Clear.
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, Some(99), next_sheet, wid_of),
+            SheetScan::Clear
+        );
+        // Incomplete child scan before finding any sheet returns Incomplete.
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, None, |_| SheetChildStep::Incomplete, wid_of),
+            SheetScan::Incomplete
+        );
+        // Incomplete id read on first sheet returns Found(None) for unfiltered
+        // (never calling ax_get_window_id past deadline or flipping to Clear),
+        // and Incomplete when searching for a specific target wid.
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, None, next_sheet, |_| SheetIdStep::Incomplete,),
+            SheetScan::Found(None)
+        );
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, Some(43), next_sheet, |_| {
+                SheetIdStep::Incomplete
+            },),
+            SheetScan::Incomplete
+        );
+        // Incomplete deeper scan after matching 43 keeps Found(Some(43)); when
+        // still searching for 44, returns Incomplete.
+        let stop_at_43 = |node: &u32| match *node {
+            42 => SheetChildStep::Found(43),
+            43 => SheetChildStep::Incomplete,
+            _ => SheetChildStep::None,
+        };
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, Some(43), stop_at_43, wid_of),
+            SheetScan::Found(Some(43))
+        );
+        assert_eq!(
+            scan_attached_sheet_chain_with(42, 8, Some(44), stop_at_43, wid_of),
+            SheetScan::Incomplete
+        );
+    }
+
+    #[test]
+    fn sheet_scan_deadline_wait_floor_and_loan_target_invariants() {
+        let t0 = Instant::now();
+        let after_role = t0 + Duration::from_millis(120);
+        // Fresh scan deadline starts from `after_role`, not an earlier instant.
+        assert_eq!(
+            fresh_scan_deadline(
+                after_role,
+                Duration::from_millis(150),
+                None,
+                None,
+                false,
+                |d| d,
+            ),
+            after_role + Duration::from_millis(150)
+        );
+        // Clamped to `scan_cap` (e.g. VALIDATE_LIMIT) and `poll_deadline`.
+        let cap = after_role + VALIDATE_LIMIT;
+        assert_eq!(
+            fresh_scan_deadline(
+                after_role,
+                Duration::from_millis(150),
+                Some(cap),
+                None,
+                false,
+                |d| d,
+            ),
+            cap
+        );
+        let poll = after_role + Duration::from_millis(20);
+        assert_eq!(
+            fresh_scan_deadline(
+                after_role,
+                Duration::from_millis(150),
+                Some(cap),
+                Some(poll),
+                false,
+                |_| panic!("poll_deadline final probe must not be truncated by loan limit"),
+            ),
+            poll
+        );
+        // Cancelled collapses immediately to `now`.
+        assert_eq!(
+            fresh_scan_deadline(
+                after_role,
+                Duration::from_millis(150),
+                None,
+                Some(poll),
+                true,
+                |d| d,
+            ),
+            after_role
+        );
+
+        // Wait floor clamps to wake_limit and enforces min_gap otherwise.
+        assert_eq!(
+            attached_sheet_wait_floor(t0, t0 + Duration::from_millis(15), Duration::from_millis(5)),
+            t0 + Duration::from_millis(5)
+        );
+        assert_eq!(
+            attached_sheet_wait_floor(t0, t0 + Duration::from_millis(2), Duration::from_millis(5)),
+            t0 + Duration::from_millis(2)
+        );
+
+        // Loan target guards `key_wid` unless a foreground loan on `wid` is
+        // already retained by `Dispatch::prepare`.
+        assert_eq!(
+            loan_target_window(7, 42, 43, None),
+            Window { pid: 7, id: 43 }
+        );
+        assert_eq!(
+            loan_target_window(7, 42, 43, Some((Mode::Borrowed, Window { pid: 7, id: 42 }))),
+            Window { pid: 7, id: 42 }
+        );
+        assert_eq!(
+            loan_target_window(
+                7,
+                42,
+                43,
+                Some((Mode::Background, Window { pid: 7, id: 42 }))
+            ),
+            Window { pid: 7, id: 43 }
+        );
+        assert_eq!(
+            loan_target_window(7, 43, 43, Some((Mode::Active, Window { pid: 7, id: 43 }))),
+            Window { pid: 7, id: 43 }
+        );
+    }
+
+    #[test]
+    fn expired_deadlines_and_window_parent_edge_cases_fail_closed() {
+        let past = Instant::now() - Duration::from_millis(1);
+        let far = Instant::now() + Duration::from_secs(10);
+
+        // `ax_timeout_within` returns None once expired and caps at the probe ceiling.
+        assert_eq!(ax_timeout_within(past), None);
+        let capped = ax_timeout_within(far).expect("future deadline yields timeout");
+        assert!(
+            (crate::ax::responsiveness::MIN_AX_MESSAGING_TIMEOUT_SECONDS
+                ..=FOREGROUND_SHEET_PROBE_TIMEOUT_SECONDS)
+                .contains(&capped),
+            "unexpected timeout {capped}"
+        );
+
+        // Expired `poll_deadline` returns Indeterminate without falling through
+        // to `NotFocused` or `inline_editor_open`.
+        assert_eq!(
+            probe_foreground_focus(999_999, 42, Some(past), FOREGROUND_SHEET_SCAN_BUDGET, None,),
+            ForegroundTargetReadiness::Indeterminate {
+                focused: None,
+                sheet_wid: None,
+            }
+        );
+
+        // `inline_editor_open_within`, `focused_element_location_in_sheet`, and
+        // `element_window_id_within` all return Timeout immediately when expired.
+        assert_eq!(
+            crate::ax::bindings::inline_editor_open_within(999_999, 42, Some(past)),
+            Err(crate::ax::responsiveness::AxIpcStop::Timeout)
+        );
+        if let Some(app) = crate::ax::bindings::Ax::app(std::process::id() as i32) {
+            assert_eq!(
+                unsafe {
+                    focused_element_location_in_sheet(
+                        std::process::id() as pid_t,
+                        &app,
+                        &app,
+                        Some(43),
+                        &OnceCell::new(),
+                        past,
+                    )
+                },
+                FocusedElementInSheet::TimedOut
+            );
+            assert_eq!(
+                unsafe {
+                    crate::ax::exact_target::element_window_id_within(*app, Some(past), None)
+                },
+                Err(crate::ax::responsiveness::AxIpcStop::Timeout)
+            );
+        }
+
+        // `with_fallback_sheet_wid` preserves previously observed sheet id on
+        // Indeterminate without overriding an explicit id or mutating Ready.
+        let indet = ForegroundTargetReadiness::Indeterminate {
+            focused: None,
+            sheet_wid: None,
+        };
+        assert_eq!(
+            indet.with_fallback_sheet_wid(Some(43)),
+            ForegroundTargetReadiness::Indeterminate {
+                focused: None,
+                sheet_wid: Some(43),
+            }
+        );
+        assert_eq!(
+            indet
+                .with_fallback_sheet_wid(Some(43))
+                .with_fallback_sheet_wid(Some(99)),
+            ForegroundTargetReadiness::Indeterminate {
+                focused: None,
+                sheet_wid: Some(43),
+            }
+        );
+
+        // `candidate_may_be_attached_to` handles self-cycles, foreign-pid
+        // parents, and off-screen/missing intermediate parents cleanly.
+        let w42 = sheet_test_desc(42, 100, 0, true);
+        let c50 = sheet_test_desc(50, 100, 0, true);
+        let c51 = sheet_test_desc(51, 100, 0, true);
+        let foreign = sheet_test_desc(60, 200, 0, true);
+        // Self-cycle 50 -> 50 returns Clear without looping forever.
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), c50.clone()]),
+                |_| Some(Some(50)),
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::Clear
+        );
+        // 2-cycle 50 -> 51 -> 50 returns Clear.
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), c50.clone(), c51]),
+                |w| match w.window_id {
+                    50 => Some(Some(51)),
+                    51 => Some(Some(50)),
+                    _ => Some(None),
+                },
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::Clear
+        );
+        // Foreign-pid parent returns Clear.
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42.clone(), c50.clone(), foreign]),
+                |w| if w.window_id == 50 {
+                    Some(Some(60))
+                } else {
+                    Some(None)
+                },
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::Clear
+        );
+        // Missing/off-screen intermediate parent 77 fails closed (MayHaveSheet).
+        assert_eq!(
+            window_may_have_attached_sheet_with(
+                100,
+                42,
+                Some(&[w42, c50]),
+                |w| if w.window_id == 50 {
+                    Some(Some(77))
+                } else {
+                    Some(None)
+                },
+                |_| PanelOverlapCheck::No,
+            ),
+            SheetGate::MayHaveSheet
+        );
+
+        // Expired `scan_deadline` skips `proc_listpids` and WindowServer completely
+        // and leaves the `OnceCell` uninitialized while returning `Unavailable`.
+        crate::windows::reset_thread_ipc_counters_for_test();
+        let slot = OnceCell::new();
+        assert!(matches!(
+            cached_overlay_windows(&slot, 1200, past),
+            crate::windows::PanelOverlayWindows::Unavailable
+        ));
+        assert!(slot.get().is_none());
+        assert_eq!(
+            lookup_remote_panel_overlay(1200, Some(43), &slot, past),
+            crate::windows::PanelOverlayLookup::Unavailable
+        );
+        assert_eq!(crate::windows::thread_ipc_counters_for_test().0, 0);
+
+        // `window_may_have_attached_sheet` on a 2-window app with no matching panel
+        // service (`pid = 1`) or an expired deadline triggers zero full WindowServer
+        // list calls.
+        let w_a = sheet_test_desc(900_001, 1, 0, true);
+        let w_b = sheet_test_desc(900_002, 1, 0, true);
+        crate::windows::reset_thread_ipc_counters_for_test();
+        let gate = window_may_have_attached_sheet(
+            1,
+            900_001,
+            Some(&[w_a.clone(), w_b.clone()]),
+            &slot,
+            far,
+        );
+        assert!(matches!(gate, SheetGate::Clear | SheetGate::MayHaveSheet));
+        assert_eq!(
+            window_overlaps_panel_service(&w_b, &[w_a, w_b.clone()], &slot, past),
+            PanelOverlapCheck::Unavailable
+        );
+        assert_eq!(crate::windows::thread_ipc_counters_for_test().0, 0);
+        // Zero sheet_wid resolves to `None` even when expired.
+        assert_eq!(
+            lookup_remote_panel_overlay(1200, Some(0), &slot, past),
+            crate::windows::PanelOverlayLookup::None
+        );
+    }
+
+    #[test]
+    fn remote_open_save_panel_sheet_focus_is_accepted_only_for_verified_overlay() {
+        const HOST_PID: pid_t = 1200;
+        const SERVICE_PID: pid_t = 1300;
+        const OTHER_APP_PID: pid_t = 1400;
+        const PARENT_WID: u32 = 972;
+        const SHEET_WID: u32 = 975;
+        const SERVICE_WID: u32 = 976;
+        const HELPER_WID: u32 = 980;
+
+        let strict_overlay_val = crate::windows::PanelServiceOverlay {
+            pid: SERVICE_PID,
+            window_ids: vec![SERVICE_WID],
+            strictly_responsible: true,
+        };
+        let strict_overlay = || {
+            crate::windows::PanelOverlayLookup::Found(crate::windows::PanelServiceOverlay {
+                pid: SERVICE_PID,
+                window_ids: vec![SERVICE_WID],
+                strictly_responsible: true,
+            })
+        };
+        let shared_ancestor_overlay = || {
+            crate::windows::PanelOverlayLookup::Found(crate::windows::PanelServiceOverlay {
+                pid: SERVICE_PID,
+                window_ids: vec![SERVICE_WID],
+                strictly_responsible: false,
+            })
+        };
+
+        // 1. In-process element never queries remote_overlay.
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(HOST_PID),
+                || panic!("must not query panel service overlay for in-process element"),
+                || panic!("must not read direct element wid for in-process element"),
+                || TopLevelRead::WindowId(SHEET_WID),
+                || panic!("must stop once AXTopLevelUIElement matches sheet"),
+            ),
+            FocusedElementInSheet::Inside
+        );
+
+        // 2. Host AXFocusedUIElement pointing to a remote OpenAndSavePanelService
+        //    control whose own window_id matches the verified overlay (both
+        //    strict and shared-ancestor responsibility).
+        for overlay_fn in [strict_overlay, shared_ancestor_overlay] {
+            let loc = classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(SERVICE_PID),
+                overlay_fn,
+                || AxWidRead::Known(SERVICE_WID),
+                || panic!("must return Inside once verified remote element wid matches"),
+                || panic!("must not walk ancestry after verified remote element wid matches"),
+            );
+            assert_eq!(loc, FocusedElementInSheet::Inside);
+        }
+
+        // 3. Remote control with absent direct window_id matching via
+        //    AXTopLevelUIElement or element_window_id_within.
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(SERVICE_PID),
+                strict_overlay,
+                || AxWidRead::Absent,
+                || TopLevelRead::WindowId(SERVICE_WID),
+                || panic!("must stop after AXTopLevelUIElement matches overlay"),
+            ),
+            FocusedElementInSheet::Inside
+        );
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(SERVICE_PID),
+                strict_overlay,
+                || AxWidRead::Absent,
+                || TopLevelRead::Other,
+                || AxWidRead::Known(SERVICE_WID),
+            ),
+            FocusedElementInSheet::Inside
+        );
+
+        // 4. End-to-end classification for both parent_wid and sheet_wid when
+        //    AXSheet reports AXFocused == false (NSRemoteView is first responder)
+        //    and the remote field lives in SERVICE_WID.
+        let sheet = AxWindowId::sheet(SHEET_WID, PARENT_WID);
+        for target_wid in [PARENT_WID, SHEET_WID] {
+            let loc = classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(SERVICE_PID),
+                strict_overlay,
+                || AxWidRead::Known(SERVICE_WID),
+                || TopLevelRead::Other,
+                || AxWidRead::Known(SERVICE_WID),
+            );
+            assert_eq!(
+                classify_foreground_focus(
+                    target_wid,
+                    Some(sheet),
+                    true,
+                    Some(SHEET_WID),
+                    |_| SheetScan::Clear,
+                    || SheetFocusedRead::Known(true),
+                    || SheetFocusedRead::Known(false),
+                    || loc,
+                    || SheetScan::Clear,
+                ),
+                ForegroundTargetReadiness::Ready { focused: sheet }
+            );
+        }
+
+        // 5. Negative fail-closed: same service PID but unrelated window
+        //    (e.g. off-screen helper or sibling sheet) -> Outside, even if
+        //    AXTopLevelUIElement and AXWindow are absent.
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(SERVICE_PID),
+                strict_overlay,
+                || AxWidRead::Known(HELPER_WID),
+                || TopLevelRead::Other,
+                || AxWidRead::Absent,
+            ),
+            FocusedElementInSheet::Outside
+        );
+
+        // 6. Negative fail-closed: unrelated third-party PID (even if its
+        //    window_id equals SERVICE_WID) is rejected.
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(OTHER_APP_PID),
+                strict_overlay,
+                || panic!("must not trust direct wid for unverified foreign pid"),
+                || TopLevelRead::WindowId(SERVICE_WID),
+                || AxWidRead::Known(SERVICE_WID),
+            ),
+            FocusedElementInSheet::Outside
+        );
+
+        // 7. Negative fail-closed: no matching overlay (None / ambiguous) ->
+        //    remote SERVICE_WID is rejected as Outside (both when owner_window
+        //    is Known and when it is Absent).
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(SERVICE_PID),
+                || crate::windows::PanelOverlayLookup::None,
+                || panic!("must not trust direct wid without overlay"),
+                || TopLevelRead::WindowId(SERVICE_WID),
+                || AxWidRead::Known(SERVICE_WID),
+            ),
+            FocusedElementInSheet::Outside
+        );
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(SERVICE_PID),
+                || crate::windows::PanelOverlayLookup::None,
+                || panic!("must not trust direct wid without overlay"),
+                || TopLevelRead::WindowId(SERVICE_WID),
+                || AxWidRead::Absent,
+            ),
+            FocusedElementInSheet::Outside
+        );
+
+        // 8. Negative fail-closed: remote direct wid timeout -> TimedOut.
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(SERVICE_PID),
+                strict_overlay,
+                || AxWidRead::TimedOut,
+                || panic!("must stop on remote wid timeout"),
+                || panic!("must stop on remote wid timeout"),
+            ),
+            FocusedElementInSheet::TimedOut
+        );
+
+        // 9. Negative fail-closed: host AXFocusedUIElement still in parent
+        //    document (or sibling window) -> Outside, never bypassed.
+        assert_eq!(
+            resolve_focused_element_location_in_sheet_with(
+                HostFocusedElement::Present(77u32),
+                || panic!(
+                    "must not fall back to remote service when host reports a focused element"
+                ),
+                |el| {
+                    assert_eq!(el, 77u32);
+                    FocusedElementInSheet::Outside
+                },
+                |_| panic!("must not classify remote service when host element is present"),
+            ),
+            FocusedElementInSheet::Outside
+        );
+        for target_wid in [PARENT_WID, SHEET_WID] {
+            let state = classify_foreground_focus(
+                target_wid,
+                Some(sheet),
+                true,
+                Some(SHEET_WID),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || SheetFocusedRead::Known(false),
+                || FocusedElementInSheet::Outside,
+                || SheetScan::Clear,
+            );
+            assert_eq!(
+                state,
+                ForegroundTargetReadiness::SheetInTransition {
+                    focused: Some(sheet),
+                    sheet_wid: Some(SHEET_WID),
+                }
+            );
+            assert!(foreground_readiness_allows_delivery(target_wid, true, state, None).is_err());
+        }
+
+        // 10. Negative fail-closed: sheet not yet key while activating
+        //     (`AXFrontmost == false`) or while parent still holds
+        //     `AXFocusedWindow` is rejected for both parent and sheet targets.
+        for target_wid in [PARENT_WID, SHEET_WID] {
+            let inactive = classify_foreground_focus(
+                target_wid,
+                Some(sheet),
+                true,
+                Some(SHEET_WID),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(false),
+                || SheetFocusedRead::Known(true),
+                || FocusedElementInSheet::Inside,
+                || SheetScan::Clear,
+            );
+            assert_eq!(
+                inactive,
+                ForegroundTargetReadiness::SheetInTransition {
+                    focused: Some(sheet),
+                    sheet_wid: Some(SHEET_WID),
+                }
+            );
+            assert!(
+                foreground_readiness_allows_delivery(target_wid, true, inactive, None).is_err()
+            );
+        }
+
+        // 11. Host AXFocusedUIElement absent -> falls back only for strictly
+        //     responsible overlay, never for shared-ancestor or missing overlay;
+        //     Unavailable maps to TimedOut (-> Indeterminate).
+        assert_eq!(
+            resolve_focused_element_location_in_sheet_with(
+                HostFocusedElement::<()>::Absent,
+                strict_overlay,
+                |()| panic!("host element is absent"),
+                |ov| {
+                    assert_eq!(ov.pid, SERVICE_PID);
+                    FocusedElementInSheet::Inside
+                },
+            ),
+            FocusedElementInSheet::Inside
+        );
+        assert_eq!(
+            resolve_focused_element_location_in_sheet_with(
+                HostFocusedElement::<()>::Absent,
+                shared_ancestor_overlay,
+                |()| panic!("host element is absent"),
+                |_| panic!(
+                    "must not query non-strictly-responsible overlay when host focus is absent"
+                ),
+            ),
+            FocusedElementInSheet::AbsentOrUnknown
+        );
+        assert_eq!(
+            resolve_focused_element_location_in_sheet_with(
+                HostFocusedElement::<()>::Absent,
+                strict_overlay,
+                |()| panic!("host element is absent"),
+                |_| FocusedElementInSheet::Outside,
+            ),
+            FocusedElementInSheet::Outside
+        );
+        assert_eq!(
+            resolve_focused_element_location_in_sheet_with(
+                HostFocusedElement::<()>::Absent,
+                || crate::windows::PanelOverlayLookup::Unavailable,
+                |()| panic!("host element is absent"),
+                |_| panic!("must not classify remote service when overlay snapshot is unavailable"),
+            ),
+            FocusedElementInSheet::TimedOut
+        );
+        assert_eq!(
+            resolve_focused_element_location_in_sheet_with(
+                HostFocusedElement::<()>::TimedOut,
+                || panic!("must not query overlay after host timeout"),
+                |()| panic!("host element timed out"),
+                |_| panic!("host element timed out"),
+            ),
+            FocusedElementInSheet::TimedOut
+        );
+
+        // 12. Different parent/sibling window remains NotFocused even with a
+        //     key remote sheet on PARENT_WID.
+        assert_eq!(
+            classify_foreground_focus(
+                999,
+                Some(sheet),
+                true,
+                Some(SHEET_WID),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || SheetFocusedRead::Known(false),
+                || FocusedElementInSheet::Inside,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::NotFocused {
+                focused: Some(sheet),
+            }
+        );
+
+        // 13. PanelOverlayWindows gate: NoServiceRunning -> No,
+        //     Unavailable -> fail-closed Unavailable, missing window in T2 -> Yes.
+        let desc = sheet_test_desc(SHEET_WID, HOST_PID, 0, true);
+        assert_eq!(
+            window_overlaps_panel_service_from(
+                &desc,
+                &crate::windows::PanelOverlayWindows::NoServiceRunning,
+            ),
+            PanelOverlapCheck::No
+        );
+        assert_eq!(
+            window_overlaps_panel_service_from(
+                &desc,
+                &crate::windows::PanelOverlayWindows::Unavailable,
+            ),
+            PanelOverlapCheck::Unavailable
+        );
+        assert_eq!(
+            window_overlaps_panel_service_from(
+                &desc,
+                &crate::windows::PanelOverlayWindows::Windows(Arc::from([])),
+            ),
+            PanelOverlapCheck::Yes
+        );
+
+        // 14. P1-1 fail-closed: foreign PID with overlay == None and Absent
+        //     owner_window returns Outside (never AbsentOrUnknown -> SheetKeyWithoutElement),
+        //     both when top_level is a non-matching WindowId and when top_level is Other.
+        for top in [TopLevelRead::WindowId(PARENT_WID), TopLevelRead::Other] {
+            let loc = classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(OTHER_APP_PID),
+                || crate::windows::PanelOverlayLookup::None,
+                || panic!("must not trust direct wid for unverified foreign pid"),
+                || top,
+                || AxWidRead::Absent,
+            );
+            assert_eq!(loc, FocusedElementInSheet::Outside);
+            assert_eq!(
+                classify_foreground_focus(
+                    PARENT_WID,
+                    Some(sheet),
+                    true,
+                    Some(SHEET_WID),
+                    |_| SheetScan::Clear,
+                    || SheetFocusedRead::Known(true),
+                    || panic!("Outside must not consult AXFocused for SheetKeyWithoutElement"),
+                    || loc,
+                    || SheetScan::Clear,
+                ),
+                ForegroundTargetReadiness::SheetInTransition {
+                    focused: Some(sheet),
+                    sheet_wid: Some(SHEET_WID),
+                }
+            );
+        }
+        // Foreign PID when sheet_wid is None also fails closed as Outside.
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                None,
+                false,
+                Some(OTHER_APP_PID),
+                || panic!("must not query overlay when sheet_wid is None"),
+                || panic!("must not trust direct wid without overlay"),
+                || TopLevelRead::Other,
+                || panic!("must not read owner_window when sheet_wid is None"),
+            ),
+            FocusedElementInSheet::Outside
+        );
+
+        // 15. P1-1 fail-closed: in-process non-matching TopLevelRead::WindowId
+        //     with Absent owner_window returns Outside (and still returns Inside
+        //     when owner_window explicitly proves sheet_wid).
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(HOST_PID),
+                || panic!("must not query overlay for in-process element"),
+                || panic!("must not read direct element wid for in-process element"),
+                || TopLevelRead::WindowId(PARENT_WID),
+                || AxWidRead::Absent,
+            ),
+            FocusedElementInSheet::Outside
+        );
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                Some(SHEET_WID),
+                false,
+                Some(HOST_PID),
+                || panic!("must not query overlay for in-process element"),
+                || panic!("must not read direct element wid for in-process element"),
+                || TopLevelRead::WindowId(PARENT_WID),
+                || AxWidRead::Known(SHEET_WID),
+            ),
+            FocusedElementInSheet::Inside
+        );
+        // In-process non-matching TopLevelRead::WindowId when sheet_wid is None -> Outside.
+        assert_eq!(
+            classify_focused_element_in_sheet_with(
+                HOST_PID,
+                None,
+                false,
+                Some(HOST_PID),
+                || panic!("must not query overlay for in-process element"),
+                || panic!("must not read direct element wid for in-process element"),
+                || TopLevelRead::WindowId(PARENT_WID),
+                || panic!("must not read owner_window when sheet_wid is None"),
+            ),
+            FocusedElementInSheet::Outside
+        );
+
+        // 16. P1-1 / P2-3: PanelOverlayLookup::Unavailable on a foreign PID
+        //     returns TimedOut (-> Indeterminate) without issuing extra AX reads.
+        let unavail_loc = classify_focused_element_in_sheet_with(
+            HOST_PID,
+            Some(SHEET_WID),
+            false,
+            Some(SERVICE_PID),
+            || crate::windows::PanelOverlayLookup::Unavailable,
+            || panic!("must stop on unavailable overlay"),
+            || panic!("must stop on unavailable overlay"),
+            || panic!("must stop on unavailable overlay"),
+        );
+        assert_eq!(unavail_loc, FocusedElementInSheet::TimedOut);
+        assert_eq!(
+            classify_foreground_focus(
+                PARENT_WID,
+                Some(sheet),
+                true,
+                Some(SHEET_WID),
+                |_| SheetScan::Clear,
+                || SheetFocusedRead::Known(true),
+                || panic!("TimedOut must not consult AXFocused"),
+                || unavail_loc,
+                || SheetScan::Clear,
+            ),
+            ForegroundTargetReadiness::Indeterminate {
+                focused: Some(sheet),
+                sheet_wid: Some(SHEET_WID),
+            }
+        );
+
+        // 17. P2-2: remote-service `HostFocusedElement::Absent` fallback checks
+        //     `service_app`'s `AXFocusedWindow` before reading `AXFocusedUIElement`.
+        assert_eq!(
+            classify_remote_service_focus_with(
+                &strict_overlay_val,
+                || Some(AxWidRead::Known(SERVICE_WID)),
+                || HostFocusedElement::Present(5u32),
+                |el| {
+                    assert_eq!(el, 5u32);
+                    FocusedElementInSheet::Inside
+                },
+            ),
+            FocusedElementInSheet::Inside
+        );
+        assert_eq!(
+            classify_remote_service_focus_with(
+                &strict_overlay_val,
+                || Some(AxWidRead::Known(HELPER_WID)),
+                || panic!(
+                    "must not read remote AXFocusedUIElement when AXFocusedWindow mismatches"
+                ),
+                |()| panic!("unreachable"),
+            ),
+            FocusedElementInSheet::Outside
+        );
+        assert_eq!(
+            classify_remote_service_focus_with(
+                &strict_overlay_val,
+                || Some(AxWidRead::Absent),
+                || panic!("must not read remote AXFocusedUIElement when AXFocusedWindow has no id"),
+                |()| panic!("unreachable"),
+            ),
+            FocusedElementInSheet::Outside
+        );
+        assert_eq!(
+            classify_remote_service_focus_with(
+                &strict_overlay_val,
+                || None,
+                || panic!("must not read remote AXFocusedUIElement when AXFocusedWindow is absent"),
+                |()| panic!("unreachable"),
+            ),
+            FocusedElementInSheet::AbsentOrUnknown
+        );
+        assert_eq!(
+            classify_remote_service_focus_with(
+                &strict_overlay_val,
+                || Some(AxWidRead::TimedOut),
+                || panic!("must not read remote AXFocusedUIElement after AXFocusedWindow timeout"),
+                |()| panic!("unreachable"),
+            ),
+            FocusedElementInSheet::TimedOut
+        );
     }
 
     #[test]

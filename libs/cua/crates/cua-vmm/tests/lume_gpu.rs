@@ -246,7 +246,7 @@ async fn preparing_warm_states_keeps_foreign_vms_and_records_its_own() {
     temp_home();
     let (rt, state, _pref) = fake().await;
     let mut image = spec("warm");
-    let reference = "ghcr.io/trycua/macos:warm-test";
+    let reference = "ghcr.io/example/macos:warm-test";
     image.image = ImageSource::Oci {
         reference: reference.into(),
     };

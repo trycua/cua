@@ -911,7 +911,7 @@ fn master_key(profile: &Path) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{Ledger, LedgerStore, WipeReport};
+    use crate::ledger::{block_private_write, Ledger, LedgerStore, WipeReport};
     use cua_teleport_bundle::cookies::CookieExtra;
     use cua_teleport_bundle::firefox_nss::testing as nss;
 
@@ -1550,21 +1550,6 @@ mod tests {
         import_and_undo_under("BEGIN; SELECT count(*) FROM data", 2);
     }
 
-    /// Makes every write of `path` fail, even for root, while it can still be
-    /// read: directories sit on the names of the temp files that
-    /// [`write_private_atomic`] would rename over it. The names are numbered
-    /// per process; the range is more than all tests here use together.
-    fn block_writes(path: &Path) -> Vec<PathBuf> {
-        let pid = std::process::id();
-        (0..2000)
-            .map(|seq| {
-                let tmp = path.with_extension(format!("tmp-{pid}-{seq}"));
-                std::fs::create_dir(&tmp).unwrap();
-                tmp
-            })
-            .collect()
-    }
-
     #[test]
     fn an_import_that_cannot_save_the_undo_log_ledgers_nothing() {
         let s = Space::new();
@@ -1572,7 +1557,7 @@ mod tests {
         s.user_saves("{mine}", "https://mine.example", "me", "own");
         let (doc, rows) = (s.doc(), s.rows());
         let mut record = ImportRecord::default();
-        block_writes(&s.profile().join(UNDO_LOG));
+        let _blocked = block_private_write(&s.profile().join(UNDO_LOG));
         assert!(UndoLog::load(&s.profile()).is_ok(), "only saving fails");
         install_local_storage(&s.profile(), &items, &mut record).unwrap_err();
         let logins = [login("https://github.com", "octo", "gh")];
@@ -1602,7 +1587,7 @@ mod tests {
         let storage = s.profile().join("storage");
         std::fs::create_dir(&storage).unwrap();
         let mut record = ImportRecord::default();
-        block_writes(&s.profile().join(UNDO_LOG));
+        let _blocked = block_private_write(&s.profile().join(UNDO_LOG));
         assert!(UndoLog::load(&s.profile()).is_ok(), "only saving fails");
         install_local_storage(&s.profile(), &[stored("k", "v")], &mut record).unwrap_err();
         assert!(!s.db().exists());
@@ -1727,18 +1712,23 @@ mod tests {
 
     #[test]
     fn a_failed_wipe_keeps_the_ledger_and_a_retry_completes_it() {
-        type Block = fn(&Space) -> Vec<PathBuf>;
+        type Unblock = Box<dyn FnOnce()>;
+        type Block = fn(&Space) -> Unblock;
+        fn block_file(s: &Space, name: &str) -> Unblock {
+            let blocked = block_private_write(&s.profile().join(name));
+            Box::new(move || drop(blocked))
+        }
         // Each makes one write fail; how many of the two items that keeps.
         let cases: [(&str, Block, usize); 3] = [
             // Fails both stores, after their items are already out.
-            ("undo log", |s| block_writes(&s.profile().join(UNDO_LOG)), 2),
-            ("logins", |s| block_writes(&s.profile().join(LOGINS)), 1),
+            ("undo log", |s| block_file(s, UNDO_LOG), 2),
+            ("logins", |s| block_file(s, LOGINS), 1),
             (
                 "database journal",
                 |s| {
                     let journal = s.db().with_extension("sqlite-journal");
                     std::fs::create_dir(&journal).unwrap();
-                    vec![journal]
+                    Box::new(move || std::fs::remove_dir(journal).unwrap())
                 },
                 1,
             ),
@@ -1747,15 +1737,13 @@ mod tests {
         for (name, block, items) in cases {
             let s = Space::new();
             s.deliver("a", &logins, &[stored("token", "t")]);
-            let blockers = block(&s);
+            let unblock = block(&s);
             let report = s.wipe("a");
             assert!(!report.complete(), "{name}");
             assert_eq!(report.errors.len(), items, "{name}: {:?}", report.errors);
             let kept = s.ledgers.read("a").unwrap().expect("ledger kept");
             assert_eq!(kept.firefox_items.len(), items, "{name}");
-            for blocker in blockers {
-                std::fs::remove_dir(blocker).unwrap();
-            }
+            unblock();
 
             s.wipe_completely("a");
             assert!(!s.profile().join(LOGINS).exists());

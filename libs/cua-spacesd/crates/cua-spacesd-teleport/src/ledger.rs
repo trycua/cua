@@ -996,6 +996,13 @@ pub fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
 /// it, synced, then renamed over the old one, whose owner it keeps. Each call
 /// has its own temp file, so threads can write the same `path`.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if BLOCKED_WRITE.with_borrow(|blocked| blocked.as_deref() == Some(path)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "test blocked write",
+        ));
+    }
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
@@ -1016,6 +1023,39 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
         let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The path [`write_private_atomic`] refuses to write on this thread.
+    static BLOCKED_WRITE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes [`write_private_atomic`] fail for `path` on this thread, and only
+/// there, until the guard drops. Reads are not affected.
+#[cfg(test)]
+pub(crate) fn block_private_write(path: &Path) -> BlockedWriteGuard {
+    BlockedWriteGuard {
+        previous: BLOCKED_WRITE.replace(Some(path.to_path_buf())),
+        _this_thread: std::marker::PhantomData,
+    }
+}
+
+/// Puts back what [`block_private_write`] replaced, also when a test panics.
+#[cfg(test)]
+#[must_use = "the write is only blocked while the guard lives"]
+pub(crate) struct BlockedWriteGuard {
+    previous: Option<PathBuf>,
+    /// Not `Send`: it must drop on the thread whose state it restores.
+    _this_thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl Drop for BlockedWriteGuard {
+    fn drop(&mut self) {
+        BLOCKED_WRITE.set(self.previous.take());
+    }
 }
 
 /// Gives `new` the owner of the file at `path`, if there is one: a service

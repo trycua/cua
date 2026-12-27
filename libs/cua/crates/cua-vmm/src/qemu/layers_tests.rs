@@ -131,17 +131,52 @@ fn a_broken_disk_chain_keeps_every_layer() {
     // A header that makes no sense, one cut short, none, and no file.
     let mut broken = whole.clone();
     broken[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
-    for bad in [&broken[..], &whole[..24], b""] {
+    let mut zeroed_40 = whole[..40].to_vec();
+    zeroed_40[8..20].fill(0);
+    let mut zeroed_71 = whole[..71].to_vec();
+    zeroed_71[8..20].fill(0);
+    let mut off_only = whole.clone();
+    off_only[16..20].fill(0);
+    let mut len_only = whole.clone();
+    len_only[8..16].fill(0);
+    for bad in [
+        &whole[..4],
+        &whole[..12],
+        &whole[..24],
+        &zeroed_40[..],
+        &zeroed_71[..],
+    ] {
         std::fs::write(&middle, bad).unwrap();
+        assert_eq!(
+            next_backing(&middle).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
         refused(&r, "middle");
     }
+    for bad in [&broken[..], &off_only[..], &len_only[..]] {
+        std::fs::write(&middle, bad).unwrap();
+        assert_eq!(
+            next_backing(&middle).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        refused(&r, "middle");
+    }
+    for plain in [&b""[..], &b"QFI"[..], &b"12345\n"[..]] {
+        let probe = d.path().join("plain.pid");
+        std::fs::write(&probe, plain).unwrap();
+        assert_eq!(next_backing(&probe).unwrap(), None);
+    }
+    std::fs::write(&middle, b"").unwrap();
+    refused(&r, "middle");
     std::fs::remove_file(&middle).unwrap();
     refused(&r, "middle");
     std::fs::write(&middle, &whole).unwrap();
 
-    // The disk itself: emptied, or moved to the layers by a checkpoint that
-    // was cut short.
+    // The disk itself: truncated, emptied, or moved to the layers by a
+    // checkpoint that was cut short.
     let disk = std::fs::read(&st.disk).unwrap();
+    std::fs::write(&st.disk, &disk[..4]).unwrap();
+    refused(&r, "disk");
     std::fs::write(&st.disk, b"").unwrap();
     refused(&r, "'dev'");
     std::fs::rename(&st.disk, r.layers_dir().join("dev-1")).unwrap();
@@ -292,4 +327,110 @@ fn imported_files_in_use_are_kept() {
     std::fs::write(r.state_path("ck"), whole).unwrap();
     gc(&r).unwrap();
     assert!(named.exists() && below.exists() && !unused.exists());
+}
+
+/// A live fork whose snapshot disk is missing or empty keeps every layer below.
+#[test]
+fn a_missing_or_empty_live_fork_snapshot_disk_keeps_every_layer() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rt(&d.path().join("root"));
+    let low = layer(&r, "low", None);
+    let unused = layer(&r, "unused", None);
+    let snap = r.dir("fork").join("snapshot").join("disk.qcow2");
+    overlay(&low, &snap);
+    let snap_bytes = std::fs::read(&snap).unwrap();
+    let mut st = test_instance_state("fork", &r.dir("fork"), false);
+    st.disk = r.dir("fork").join("disk.qcow2");
+    overlay(&snap, &st.disk);
+    r.save(&st).unwrap();
+
+    std::fs::remove_file(&snap).unwrap();
+    refused(&r, "snapshot");
+    assert!(low.exists());
+
+    std::fs::write(&snap, b"").unwrap();
+    refused(&r, "snapshot");
+    assert!(low.exists());
+
+    std::fs::write(&snap, b"not-qcow2").unwrap();
+    refused(&r, "snapshot");
+    assert!(low.exists());
+
+    std::fs::write(&snap, snap_bytes).unwrap();
+    gc(&r).unwrap();
+    assert!(low.exists() && !unused.exists());
+}
+
+/// Root containment protects `_golden/` and `_imported/` while allowing a
+/// non-empty raw base in `_imported/` and external base images outside root.
+#[test]
+fn root_containment_handles_golden_imported_raw_and_external_bases() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rt(&d.path().join("root"));
+    let low = layer(&r, "low", None);
+    let golden = r.cfg.root.join("_golden/k1/disk.qcow2");
+    overlay(&low, &golden);
+    let golden_bytes = std::fs::read(&golden).unwrap();
+    vm(&r, "gvm", &golden);
+    std::fs::remove_file(&golden).unwrap();
+    refused(&r, "k1");
+    std::fs::write(&golden, b"").unwrap();
+    refused(&r, "k1");
+    std::fs::write(&golden, golden_bytes).unwrap();
+
+    let imp_dir = r.imported_dir("rawbase");
+    std::fs::create_dir_all(&imp_dir).unwrap();
+    let imp_raw = imp_dir.join("base.raw");
+    std::fs::write(&imp_raw, b"raw-disk-bytes").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    filetime::set_file_mtime(&imp_dir, old.into()).unwrap();
+    vm(&r, "ivm", &imp_raw);
+
+    let outside = d.path().join("outside.raw");
+    std::fs::write(&outside, b"external").unwrap();
+    vm(&r, "evm", &outside);
+
+    let unused = layer(&r, "unused", None);
+    gc(&r).unwrap();
+    assert!(low.exists() && imp_raw.exists() && !unused.exists());
+
+    // Empty raw file inside `_imported/` fails closed.
+    let imp_bytes = std::fs::read(&imp_raw).unwrap();
+    std::fs::write(&imp_raw, b"").unwrap();
+    refused(&r, "base.raw");
+    std::fs::write(&imp_raw, imp_bytes).unwrap();
+
+    // Missing external base image outside root remains exempt.
+    std::fs::remove_file(&outside).unwrap();
+    let unused2 = layer(&r, "unused2", None);
+    gc(&r).unwrap();
+    assert!(low.exists() && imp_raw.exists() && !unused2.exists());
+}
+
+/// An imported directory named by its canonical path stays even when the root
+/// is reached through a symlink.
+#[cfg(unix)]
+#[test]
+fn gc_imported_matches_canonical_path_in_state_json() {
+    let d = tempfile::tempdir().unwrap();
+    let real_root = d.path().join("real");
+    let link_root = d.path().join("link");
+    std::fs::create_dir_all(&real_root).unwrap();
+    std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+    let r = rt(&link_root);
+    let imp_dir = r.imported_dir("canon");
+    std::fs::create_dir_all(&imp_dir).unwrap();
+    let iso = imp_dir.join("seed.iso");
+    std::fs::write(&iso, b"iso").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    filetime::set_file_mtime(&imp_dir, old.into()).unwrap();
+
+    let real_iso = std::fs::canonicalize(&iso).unwrap();
+    let low = layer(&r, "low", None);
+    let mut st = vm(&r, "dev", &low);
+    st.seed_iso = Some(real_iso);
+    r.save(&st).unwrap();
+
+    gc(&r).unwrap();
+    assert!(iso.exists());
 }

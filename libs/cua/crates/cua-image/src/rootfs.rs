@@ -5,12 +5,14 @@
 use std::ffi::OsStr;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
-use crate::cache::ImageCache;
+use crate::cache::{CacheLock, ImageCache};
 use crate::digest::HashWriter;
 use crate::error::{ImageError, Result};
 use crate::layout::PackedImage;
@@ -22,6 +24,8 @@ use crate::registry::RegistryClient;
 const OPAQUE: &str = ".wh..wh..opq";
 /// In an unpacked rootfs: every layer was applied.
 const COMPLETE: &str = ".complete";
+/// How long an orphaned rootfs pull lock sits before another pull breaks it.
+const LOCK_STALE: Duration = Duration::from_secs(6 * 3600);
 
 /// Container config applied to a packed rootfs.
 #[derive(Clone, Debug, Default)]
@@ -296,7 +300,19 @@ pub async fn pull(
 ) -> Result<PathBuf> {
     let (pinned, manifest, digest) = client.resolve_platform(reference, arch).await?;
     let dest = cache.rootfs_dir(&digest)?;
-    if is_file(&dest.join(COMPLETE)) {
+    if is_complete(&dest) {
+        mark_used(&dest)?;
+        return Ok(dest);
+    }
+    let lock_path = sibling_path(&dest, "lock")?;
+    let done_dest = dest.clone();
+    let Some(_lock) =
+        CacheLock::acquire(&lock_path, move || is_complete(&done_dest), LOCK_STALE).await?
+    else {
+        mark_used(&dest)?;
+        return Ok(dest);
+    };
+    if is_complete(&dest) {
         mark_used(&dest)?;
         return Ok(dest);
     }
@@ -325,13 +341,121 @@ pub async fn pull(
         files.push(blob);
     }
     let d = dest.clone();
-    tokio::task::spawn_blocking(move || unpack_layers(&files, &d))
+    let dig = digest.clone();
+    tokio::task::spawn_blocking(move || unpack_staged(&files, &d, &dig))
         .await
         .map_err(|e| ImageError::Registry(e.to_string()))??;
-    mark_used(&dest)?;
-    write_marker(&dest.join(COMPLETE), digest.as_bytes())?;
     cache.record_ref(reference, &digest)?;
     Ok(dest)
+}
+
+/// Removes a staging directory on drop unless disarmed after rename.
+struct StageGuard(Option<PathBuf>);
+
+impl StageGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = remove(&dir);
+        }
+    }
+}
+
+fn sibling_path(dest: &Path, suffix: &str) -> Result<PathBuf> {
+    let name = dest
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| ImageError::Registry("rootfs cache path has no name".into()))?;
+    Ok(dest.with_file_name(format!(".{name}.{suffix}")))
+}
+
+fn unique_suffix() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    format!("{pid}-{seq}-{nanos:016x}")
+}
+
+fn create_staging_dir(dest: &Path) -> Result<PathBuf> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| ImageError::Registry("rootfs cache path has no parent".into()))?;
+    std::fs::create_dir_all(parent)?;
+    for _ in 0..64 {
+        let stage = sibling_path(dest, &format!("unpack-{}", unique_suffix()))?;
+        match std::fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "could not allocate a unique rootfs staging directory",
+    )
+    .into())
+}
+
+/// Unpacks `files` into a fresh sibling staging directory, writes `.last-used`
+/// and `.complete`, and atomically moves it into place at `dest`. Cleans up
+/// the staging directory on any error or when another caller already completed
+/// `dest`, and replaces any partial non-complete `dest` without following a
+/// symlink at `dest`.
+fn unpack_staged(files: &[PathBuf], dest: &Path, digest: &str) -> Result<()> {
+    let stage = create_staging_dir(dest)?;
+    let mut guard = StageGuard(Some(stage.clone()));
+    unpack_layers(files, &stage)?;
+    write_marker(&stage.join(cua_vmm::disk::LAST_USED), b"")?;
+    write_marker(&stage.join(COMPLETE), digest.as_bytes())?;
+    if is_complete(dest) {
+        mark_used(dest)?;
+        return Ok(());
+    }
+    match std::fs::rename(&stage, dest) {
+        Ok(()) => {
+            guard.disarm();
+            Ok(())
+        }
+        Err(_) if is_complete(dest) => {
+            mark_used(dest)?;
+            Ok(())
+        }
+        Err(first_err) => {
+            if present(std::fs::symlink_metadata(dest))?.is_none() {
+                return Err(first_err.into());
+            }
+            if is_complete(dest) {
+                mark_used(dest)?;
+                return Ok(());
+            }
+            remove(dest)?;
+            match std::fs::rename(&stage, dest) {
+                Ok(()) => {
+                    guard.disarm();
+                    Ok(())
+                }
+                Err(_) if is_complete(dest) => {
+                    mark_used(dest)?;
+                    Ok(())
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+}
+
+/// Whether `dir` is a directory itself (not a symlink) holding a regular
+/// `.complete` marker file.
+fn is_complete(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) && is_file(&dir.join(COMPLETE))
 }
 
 /// Whether `path` is a file itself, not a symlink to one.
@@ -941,6 +1065,250 @@ mod tests {
             assert_eq!(before.modified().unwrap(), after.modified().unwrap());
             assert!(is_file(&h.root().join(COMPLETE)) && is_file(&h.root().join(used)));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_to_a_symlink_leaf_does_not_follow_it() {
+        for split in [false, true] {
+            for relative in [false, true] {
+                let h = Host::new();
+                let abs = h.dir().join("secret").display().to_string();
+                let target = if relative { "../host/secret" } else { &abs };
+                let entries = [
+                    ("link", SYMLINK, target, &b""[..]),
+                    ("stolen", HARDLINK, "link", &b""[..]),
+                ];
+                let what = format!("split={split} relative={relative}");
+                if split {
+                    apply_layer(&raw_layer(&entries[..1])[..], &h.root()).unwrap();
+                    apply_layer(&raw_layer(&entries[1..])[..], &h.root()).unwrap();
+                } else {
+                    apply_layer(&raw_layer(&entries)[..], &h.root()).unwrap();
+                }
+                let stolen = h.root().join("stolen");
+                assert!(stolen.is_symlink(), "{what}");
+                assert_eq!(std::fs::read_link(&stolen).unwrap(), Path::new(target));
+                h.untouched(&what);
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_staged_replaces_partial_and_keeps_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let l = d.path().join("l.tar");
+        std::fs::write(&l, layer(&[("etc/ok", Some(b"ok"))])).unwrap();
+        let rootfs_root = d.path().join("rootfs");
+        let dest = rootfs_root.join("abc123");
+
+        // Partial directory left without `.complete` is replaced cleanly.
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("stale"), b"old").unwrap();
+        unpack_staged(std::slice::from_ref(&l), &dest, "sha256:abc123").unwrap();
+        assert!(!dest.join("stale").exists());
+        assert_eq!(std::fs::read(dest.join("etc/ok")).unwrap(), b"ok");
+        assert_eq!(
+            std::fs::read(dest.join(COMPLETE)).unwrap(),
+            b"sha256:abc123"
+        );
+        assert!(is_file(&dest.join(cua_vmm::disk::LAST_USED)));
+
+        // Already-complete destination is kept and staging dir is removed.
+        std::fs::write(dest.join("existing"), b"keep").unwrap();
+        unpack_staged(std::slice::from_ref(&l), &dest, "sha256:other").unwrap();
+        assert_eq!(std::fs::read(dest.join("existing")).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::read(dest.join(COMPLETE)).unwrap(),
+            b"sha256:abc123"
+        );
+        let names: Vec<_> = std::fs::read_dir(&rootfs_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["abc123"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_staged_replaces_symlink_dest_without_following() {
+        let h = Host::new();
+        std::fs::write(h.dir().join(COMPLETE), b"host").unwrap();
+        let l = h.0.path().join("l.tar");
+        std::fs::write(&l, layer(&[("etc/ok", Some(b"ok"))])).unwrap();
+        let rootfs_root = h.0.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs_root).unwrap();
+        let dest = rootfs_root.join("sym");
+        std::os::unix::fs::symlink(h.dir(), &dest).unwrap();
+        assert!(!is_complete(&dest));
+
+        unpack_staged(&[l], &dest, "sha256:sym").unwrap();
+        assert!(!dest.is_symlink() && is_complete(&dest));
+        assert_eq!(std::fs::read(dest.join("etc/ok")).unwrap(), b"ok");
+        assert_eq!(std::fs::read(h.dir().join(COMPLETE)).unwrap(), b"host");
+        assert!(!h.dir().join("etc").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_does_not_leave_complete_marker_after_refused_layer() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct RoomyProbe(PathBuf);
+        impl cua_vmm::disk::SpaceProbe for RoomyProbe {
+            fn space(&self, path: &Path) -> std::io::Result<cua_vmm::disk::Space> {
+                if path.starts_with(&self.0) {
+                    Ok(cua_vmm::disk::Space {
+                        available: 1 << 50,
+                        total: 1 << 50,
+                    })
+                } else {
+                    cua_vmm::disk::SystemProbe.space(path)
+                }
+            }
+        }
+        struct ResetProbe;
+        impl Drop for ResetProbe {
+            fn drop(&mut self) {
+                cua_vmm::disk::set_probe(None);
+            }
+        }
+
+        let gzip = |raw: &[u8]| {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(raw).unwrap();
+            gz.finish().unwrap()
+        };
+        let l1 = gzip(&layer(&[
+            (COMPLETE, Some(b"from-image")),
+            ("etc/ok", Some(b"ok")),
+        ]));
+        let l2 = gzip(&raw_layer(&[
+            ("link", SYMLINK, "../host", b""),
+            ("link/pwn", FILE, "", b"x"),
+        ]));
+        let cfg = br#"{"os":"linux","architecture":"amd64","config":{}}"#.to_vec();
+        let d_cfg = crate::digest::sha256_bytes(&cfg);
+        let d_l1 = crate::digest::sha256_bytes(&l1);
+        let d_l2 = crate::digest::sha256_bytes(&l2);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": crate::media_types::OCI_MANIFEST,
+            "config": {
+                "mediaType": crate::media_types::OCI_CONFIG,
+                "digest": d_cfg,
+                "size": cfg.len(),
+            },
+            "layers": [
+                {"mediaType": OCI_LAYER_GZIP, "digest": d_l1, "size": l1.len()},
+                {"mediaType": OCI_LAYER_GZIP, "digest": d_l2, "size": l2.len()},
+            ],
+        }))
+        .unwrap();
+        let digest = crate::digest::sha256_bytes(&manifest);
+
+        let mut docs: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+        for tag in ["1", digest.as_str()] {
+            docs.insert(
+                format!("/v2/bad/manifests/{tag}"),
+                (crate::media_types::OCI_MANIFEST.into(), manifest.clone()),
+            );
+        }
+        docs.insert(
+            format!("/v2/bad/blobs/{d_cfg}"),
+            ("application/octet-stream".into(), cfg),
+        );
+        docs.insert(
+            format!("/v2/bad/blobs/{d_l1}"),
+            ("application/octet-stream".into(), l1),
+        );
+        docs.insert(
+            format!("/v2/bad/blobs/{d_l2}"),
+            ("application/octet-stream".into(), l2),
+        );
+        let docs = Arc::new(docs);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            for _ in 0..100 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let docs = docs.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut buf = [0u8; 4096];
+                        match s.read(&mut buf).await {
+                            Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("");
+                    let ok = ("application/json".to_string(), b"{}".to_vec());
+                    let (status, (mime, body)) = match docs.get(path) {
+                        Some(d) => ("200 OK", d.clone()),
+                        None if path == "/v2/" => ("200 OK", ok),
+                        None => ("404 Not Found", ok),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nDocker-Content-Digest: {}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        crate::digest::sha256_bytes(&body),
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    if !req.starts_with("HEAD ") {
+                        let _ = s.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        cua_vmm::disk::set_probe(Some(Arc::new(RoomyProbe(tmp.path().to_path_buf()))));
+        let _reset = ResetProbe;
+        let cache = ImageCache::new(tmp.path().join("cache"));
+        let dest = cache.rootfs_dir(&digest).unwrap();
+        let host_dir = cache.root().join("rootfs/host");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::write(host_dir.join("secret"), b"secret").unwrap();
+
+        let client = RegistryClient::new(vec![host.clone()]);
+        let reference = format!("{host}/bad:1");
+        for attempt in [1, 2] {
+            let err = pull(&client, &cache, &reference, "amd64")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("refused image layer entry"),
+                "attempt {attempt}: {err}"
+            );
+            assert!(!dest.exists(), "attempt {attempt}: dest must not exist");
+            assert!(
+                !dest.join(COMPLETE).exists(),
+                "attempt {attempt}: .complete must not exist"
+            );
+            assert!(!host_dir.join("pwn").exists(), "attempt {attempt}");
+            assert_eq!(
+                std::fs::read(host_dir.join("secret")).unwrap(),
+                b"secret",
+                "attempt {attempt}"
+            );
+            let entries: Vec<_> = std::fs::read_dir(cache.root().join("rootfs"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(entries, vec!["host"], "attempt {attempt}: {entries:?}");
+        }
+        server.abort();
     }
 
     #[test]

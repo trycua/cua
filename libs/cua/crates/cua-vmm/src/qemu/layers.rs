@@ -19,24 +19,33 @@ use crate::error::{Result, VmmError};
 
 /// The disks reached so far, by canonical path.
 struct Chains {
-    layers: PathBuf,
-    layers_real: PathBuf,
+    root: PathBuf,
+    root_real: PathBuf,
+    imported: PathBuf,
+    imported_real: PathBuf,
     used: BTreeSet<PathBuf>,
 }
 
 impl Chains {
-    fn is_layer(&self, path: &Path) -> bool {
-        path.starts_with(&self.layers) || path.starts_with(&self.layers_real)
+    fn in_root(&self, path: &Path) -> bool {
+        path.starts_with(&self.root) || path.starts_with(&self.root_real)
+    }
+
+    fn is_imported_raw(&self, real: &Path) -> bool {
+        (real.starts_with(&self.imported) || real.starts_with(&self.imported_real))
+            && std::fs::metadata(real).is_ok_and(|m| m.is_file() && m.len() > 0)
     }
 
     /// Adds `top` and the backing files under it. For a disk that is `live`
-    /// (its entry has a state file) a layer that is missing or no qcow2 image
-    /// is an error: what was under it cannot be known.
+    /// (its entry has a state file) any backing file under the state root that
+    /// is missing or not a qcow2 image is an error: what was under it cannot be
+    /// known. A non-empty raw base file under `_imported/` and external base
+    /// images outside the state root are exempt.
     fn follow(&mut self, top: PathBuf, live: bool) -> Result<()> {
         let mut next = Some(top);
         while let Some(path) = next.take() {
             let Some(real) = present(&path, std::fs::canonicalize(&path))? else {
-                if live && self.is_layer(&path) {
+                if live && self.in_root(&path) {
                     return Err(unknown(&path, "this layer of a disk is missing"));
                 }
                 break;
@@ -44,8 +53,19 @@ impl Chains {
             if self.used.contains(&real) {
                 break;
             }
-            next = present(&real, next_backing(&real))?.flatten();
-            if live && next.is_none() && self.is_layer(&real) && !export::is_qcow2(&real) {
+            let Some(backing) = present(&real, next_backing(&real))? else {
+                if live && self.in_root(&real) {
+                    return Err(unknown(&real, "this layer of a disk is missing"));
+                }
+                break;
+            };
+            next = backing;
+            if live
+                && next.is_none()
+                && self.in_root(&real)
+                && !export::is_qcow2(&real)
+                && !self.is_imported_raw(&real)
+            {
                 return Err(unknown(&real, "this layer of a disk is no qcow2 image"));
             }
             self.used.insert(real);
@@ -118,10 +138,13 @@ impl QemuRuntime {
             live.extend(snapshots.map(|s| s.disk()));
             states.push(st);
         }
-        let layers = self.layers_dir();
+        let root = self.cfg.root.clone();
+        let imported = root.join(export::IMPORTED);
         let mut chains = Chains {
-            layers_real: resolved(&layers),
-            layers,
+            root_real: resolved(&root),
+            root,
+            imported_real: resolved(&imported),
+            imported,
             used: BTreeSet::new(),
         };
         // First, as a chain ends where another one went on.

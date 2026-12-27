@@ -395,9 +395,15 @@ impl QemuRuntime {
             let needle = serde_json::json!(p.display().to_string()).to_string();
             let needle = needle.trim_matches('"');
             let real = super::golden::resolved(&p);
+            let real_needle = serde_json::json!(real.display().to_string()).to_string();
+            let real_needle = real_needle.trim_matches('"');
             if young
-                || named.iter().any(|s| s.contains(needle))
-                || used.iter().any(|d| d.starts_with(&real))
+                || named
+                    .iter()
+                    .any(|s| s.contains(needle) || s.contains(real_needle))
+                || used
+                    .iter()
+                    .any(|d| d.starts_with(&real) || d.starts_with(&p))
             {
                 continue;
             }

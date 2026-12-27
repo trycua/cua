@@ -2115,7 +2115,7 @@ impl QemuRuntime {
                 Ok(Some(lock)) => break (g, Ok(lock)),
                 Ok(None) if tokio::time::Instant::now() < deadline => {}
                 Ok(None) => {
-                    let busy = "a VM is being created, forked, checkpointed or claimed";
+                    let busy = "a VM is being created, forked, checkpointed, claimed or imported";
                     break (g, Err(VmmError::other(busy)));
                 }
                 Err(e) => break (g, Err(e)),
@@ -2654,17 +2654,34 @@ pub fn usernet_established(table: &str, host_port: u16, guest_port: u16) -> bool
 fn next_backing(path: &Path) -> std::io::Result<Option<PathBuf>> {
     use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
-    let mut h = [0u8; 20];
-    match f.read_exact(&mut h) {
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-        other => other?,
+    let mut h = [0u8; disk_image::V2_HEADER];
+    let mut n = 0;
+    while n < h.len() {
+        match f.read(&mut h[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
-    if h[..4] != *b"QFI\xfb" {
+    if n < 4 || h[..4] != *b"QFI\xfb" {
         return Ok(None);
+    }
+    if n < h.len() {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof,
+            "its qcow2 header is truncated",
+        ));
     }
     let off = u64::from_be_bytes(h[8..16].try_into().expect("8 bytes"));
     let len = u32::from_be_bytes(h[16..20].try_into().expect("4 bytes")) as usize;
-    if off == 0 || len == 0 {
+    if (off == 0) != (len == 0) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "its qcow2 header has half a backing file reference",
+        ));
+    }
+    if off == 0 {
         return Ok(None);
     }
     if len > 4096 {

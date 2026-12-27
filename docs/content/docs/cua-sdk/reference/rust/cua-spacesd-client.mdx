@@ -1134,6 +1134,7 @@ impl SpacesdClient {
   fn channel(&self) -> GrpcChannel;
   fn system(&self) -> SystemServiceClient<GrpcChannel>;
   fn process(&self) -> ProcessServiceClient<GrpcChannel>;
+  fn agent_runs(&self) -> AgentRunsServiceClient<GrpcChannel>;
   fn filesystem(&self) -> FilesystemServiceClient<GrpcChannel>;
   fn computer(&self) -> ComputerServiceClient<GrpcChannel>;
   fn windows(&self) -> WindowsServiceClient<GrpcChannel>;
@@ -1202,6 +1203,7 @@ impl SpacesdClient {
   async fn attach(&self, selector: ProcessRef, replay: Replay) -> Result<ProcessHandle>;
   async fn signal_group(&self, selector: ProcessRef, signal: Signal) -> Result<()>;
   async fn list_processes(&self, include_exited: bool) -> Result<Vec<ProcessInfo>>;
+  async fn agent_run_records(&self) -> Result<Option<Vec<AgentRunRecord>>>;
   async fn record_screen(&self, opts: RecordOptions) -> Result<ScreenRecording>;
   async fn supports_tunnel_forward(&self) -> Result<bool>;
   async fn forward_tcp(&self, options: ForwardOptions) -> Result<TcpForward>;

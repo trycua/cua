@@ -29,10 +29,10 @@
 
 use crate::error::status_with_reason;
 use cua_proto::env::v1::{
-    self as pb, accessibility_service_server::*, computer_service_server::*,
-    filesystem_service_server::*, presence_service_server::*, process_service_server::*,
-    stream_service_server::*, system_service_server::*, teleport_service_server::*,
-    tunnel_service_server::*, windows_service_server::*,
+    self as pb, accessibility_service_server::*, agent_runs_service_server::*,
+    computer_service_server::*, filesystem_service_server::*, presence_service_server::*,
+    process_service_server::*, stream_service_server::*, system_service_server::*,
+    teleport_service_server::*, tunnel_service_server::*, windows_service_server::*,
 };
 use futures_util::StreamExt;
 use http::{Request, Response};
@@ -289,6 +289,9 @@ impl Proc {
     }
 }
 
+/// A page of agent runs for a request's `after_run_id`.
+pub type AgentRunsPage = fn(&str) -> pb::ListAgentRunsResponse;
+
 /// Shared mock state.
 #[derive(Default)]
 pub struct MockState {
@@ -374,6 +377,15 @@ pub struct MockState {
     /// Report `Diagnose` / `DiagnoseOnce` answer with (FAILED_PRECONDITION
     /// until set).
     diagnose_report: Mutex<Option<pb::DiagnoseReport>>,
+    /// What `AgentRunsService.ListAgentRuns` serves, one run a page (none:
+    /// UNIMPLEMENTED, like a spacesd that predates it).
+    pub agent_runs: Mutex<Option<Vec<pb::AgentRunRecord>>>,
+    /// Answers `AgentRunsService.ListAgentRuns` instead of `agent_runs`, from
+    /// the request's `after_run_id` (a server that misbehaves).
+    pub agent_runs_page: Mutex<Option<AgentRunsPage>>,
+    /// `(text, stdout)`: a process whose arguments contain `text` prints
+    /// `stdout` and exits 0, for scripts the mock does not simulate.
+    pub canned_output: Mutex<Vec<(String, String)>>,
 }
 
 #[derive(Clone)]
@@ -921,6 +933,7 @@ impl MockServer {
                         .max_decoding_message_size(64 << 20)
                         .max_encoding_message_size(64 << 20),
                 )
+                .add_service(AgentRunsServiceServer::new(svc.clone()))
                 .add_service(ComputerServiceServer::new(svc.clone()))
                 .add_service(WindowsServiceServer::new(svc.clone()))
                 .add_service(AccessibilityServiceServer::new(svc.clone()))
@@ -1657,7 +1670,14 @@ impl ProcessService for Svc {
             )));
         }
         let (user, run) = self.0.effective_user(&cfg)?;
-        let script = parse_script(&run, &user);
+        let canned = {
+            let canned = self.0.canned_output.lock().unwrap();
+            canned
+                .iter()
+                .find(|(text, _)| run.args.iter().any(|a| a.contains(text)))
+                .map(|(_, stdout)| Script::Printf(stdout.clone()))
+        };
+        let script = canned.unwrap_or_else(|| parse_script(&run, &user));
         let pid = self.0.next_pid.fetch_add(1, Ordering::Relaxed);
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         {
@@ -2008,6 +2028,33 @@ impl ProcessService for Svc {
 }
 
 // --------------------------------------------------------------- filesystem
+
+#[tonic::async_trait]
+impl AgentRunsService for Svc {
+    async fn list_agent_runs(
+        &self,
+        req: tonic::Request<pb::ListAgentRunsRequest>,
+    ) -> Result<tonic::Response<pb::ListAgentRunsResponse>, Status> {
+        let after = req.into_inner().after_run_id;
+        if let Some(page) = *self.0.agent_runs_page.lock().unwrap() {
+            return Ok(tonic::Response::new(page(&after)));
+        }
+        let runs = self.0.agent_runs.lock().unwrap();
+        let Some(runs) = runs.as_ref() else {
+            return Err(Status::unimplemented(""));
+        };
+        let mut rest = runs.iter().filter(|r| r.run_id > after);
+        let runs: Vec<_> = rest.next().cloned().into_iter().collect();
+        let next_run_id = match rest.next() {
+            Some(_) => runs[0].run_id.clone(),
+            None => String::new(),
+        };
+        Ok(tonic::Response::new(pb::ListAgentRunsResponse {
+            runs,
+            next_run_id,
+        }))
+    }
+}
 
 #[tonic::async_trait]
 impl FilesystemService for Svc {

@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package cua.env.v1;
+
+// Reads the records of the coding-agent runs on this machine.
+//
+// A run is a detached process (tag `cua-agent/<run>`) whose facts are files
+// under `~/.cua/agents/<run>/`. Clients poll the list to draw it, so this
+// service only reads those files and the table of managed processes: it
+// starts nothing, writes nothing, and a host records its calls as
+// background, never as someone connected. Starting, messaging and stopping a
+// run stay with `ProcessService` and `FilesystemService`.
+service AgentRunsService {
+  // The runs on this machine, by run id, one page at a time. A server that
+  // cannot read the acting user's files itself answers `UNIMPLEMENTED`, like
+  // one that predates the service: list through `ProcessService` there.
+  rpc ListAgentRuns(ListAgentRunsRequest) returns (ListAgentRunsResponse);
+}
+
+// Request for `AgentRunsService.ListAgentRuns`.
+message ListAgentRunsRequest {
+  // Runs after this one (`ListAgentRunsResponse.next_run_id` of the page
+  // before; empty: from the start).
+  string after_run_id = 1;
+}
+
+// One run's record.
+message AgentRunRecord {
+  // The run (`run-<hex>`): the name of its directory.
+  string run_id = 1;
+  // Its `meta.json`, as written when it started.
+  bytes meta_json = 2;
+  // Its `state.json`, as the runner last wrote it (empty: none yet, or not
+  // readable).
+  bytes state_json = 3;
+  // Its process is running.
+  bool alive = 4;
+}
+
+// Response for `AgentRunsService.ListAgentRuns`.
+message ListAgentRunsResponse {
+  // This page's runs, ordered by run id.
+  repeated AgentRunRecord runs = 1;
+  // Pass as `after_run_id` for the next page (empty: this is the last).
+  string next_run_id = 2;
+}

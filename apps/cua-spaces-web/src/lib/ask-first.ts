@@ -20,7 +20,7 @@ import { threadOpAvailable } from "@/bridge/ops/thread";
 import { t } from "@/i18n";
 
 import { isMachineDesktop, orderSpaces, spaceState } from "./spaces";
-import { thisComputerLabel, thisComputerText } from "./host-labels";
+import { hostOs, thisComputerLabel, thisComputerText } from "./host-labels";
 
 export type TaskEnding = "kept" | "thrown";
 
@@ -188,7 +188,7 @@ export function addImportedTask(chat: { agent: string; id: string; title: string
     {
       prompt: "",
       agent: chat.agent,
-      os: "macos",
+      os: hostOs(),
       onHost: true,
       imported: { sessionId: chat.id, title: chat.title, cwd: chat.cwd, lastActiveMs: chat.lastActiveMs },
     },
@@ -321,7 +321,7 @@ export function taskTarget(where: TaskWhere): TaskTarget {
 }
 
 export const whereOs = (where: TaskWhere): SpaceOs =>
-  where.kind === "new" ? where.os : where.kind === "space" ? where.space.os : where.kind === "agent" || where.kind === "machine" ? "linux" : "macos";
+  where.kind === "new" ? where.os : where.kind === "space" ? where.space.os : where.kind === "agent" || where.kind === "machine" ? "linux" : hostOs();
 
 /** A kept task's target, for Try again: its computer if it has one (the row, when listed, decides), else a new one. */
 export function retryTarget(task: Pick<AskTask, "spaceId" | "os" | "onHost">): TaskTarget {

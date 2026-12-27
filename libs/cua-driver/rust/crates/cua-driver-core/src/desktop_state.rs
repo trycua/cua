@@ -73,6 +73,10 @@ pub struct Dispatch {
     pub(crate) mode: DesktopMode,
     cursor_requested: bool,
     owner: Option<Arc<Owner>>,
+    /// See [`stoppable`].
+    aborts_seen: Option<u64>,
+    /// Who human preemption counts every call in this scope as.
+    preemption_caller: Option<Arc<str>>,
     call: Option<DesktopLease>,
     target: Window,
     pub(crate) step: Option<crate::pacing::StepPacing>,
@@ -81,6 +85,8 @@ pub struct Dispatch {
     pub(crate) previous_open: Option<Window>,
     pub(crate) report_end: Option<Arc<crate::window_observation::ReportEnd>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
+    /// See [`outside_stop`].
+    outside_stop: bool,
 }
 
 impl Dispatch {
@@ -96,6 +102,17 @@ impl Dispatch {
     /// registry can also take an idle lane without queuing behind a worker.
     pub fn try_lease(&self) -> Option<DesktopLease> {
         self.call.clone().or_else(DesktopLease::try_claim)
+    }
+
+    /// Count every call in this scope as one caller for human preemption,
+    /// whichever sessions it names: what one is told, all are told.
+    pub fn with_preemption_caller(mut self, caller: Arc<str>) -> Self {
+        self.preemption_caller = Some(caller);
+        self
+    }
+
+    pub(crate) fn preemption_caller(&self) -> Option<&str> {
+        self.preemption_caller.as_deref()
     }
 
     pub(crate) fn for_tool(mut self, name: &str, args: &serde_json::Value) -> Self {
@@ -164,4 +181,46 @@ pub fn spawn_blocking<T: Send + 'static>(
 ) -> tokio::task::JoinHandle<T> {
     let context = Dispatch::current();
     tokio::task::spawn_blocking(move || context.run(work))
+}
+
+/// [`Dispatch::check_abort`] for this thread's request, immediately before
+/// something is sent that needs no focus loan: an accessibility write, a menu
+/// action, an activation, a script or an app launch.
+pub fn check_abort() -> anyhow::Result<()> {
+    if !crate::preemption::ever_armed() {
+        return Ok(());
+    }
+    CURRENT
+        .try_with(Dispatch::check_abort)
+        .unwrap_or_else(|_| crate::preemption::admit_send_since(None))
+}
+
+/// Run `future` as one piece of work that a double Escape stops for good, also
+/// where it never holds an [`Owner`] of its own. Everything nested in it counts
+/// as part of it.
+pub async fn stoppable<F: Future>(future: F) -> F::Output {
+    if crate::preemption::armed().is_none() {
+        return future.await;
+    }
+    let mut context = Dispatch::current();
+    if context.began_at().is_none() {
+        context.aborts_seen = Some(crate::preemption::aborts_seen());
+    }
+    context.scope(future).await
+}
+
+/// Run `work` although the person stopped the agent: closing what the driver
+/// opened, giving focus back, or passing on input a person sends. Keep it
+/// around that alone. The checks on the request's focus loan still apply.
+pub fn outside_stop<T>(work: impl FnOnce() -> T) -> T {
+    if crate::preemption::armed().is_none() {
+        return work();
+    }
+    let mut context = Dispatch::current();
+    context.outside_stop = true;
+    context.run(work)
+}
+
+pub(crate) fn is_outside_stop() -> bool {
+    CURRENT.try_with(|d| d.outside_stop).unwrap_or(false)
 }

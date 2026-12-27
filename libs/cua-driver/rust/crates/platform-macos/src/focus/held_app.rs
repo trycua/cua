@@ -4,7 +4,7 @@
 //! An app that believes it is active while the user's app stays in front.
 
 use super::{unpoisoned, FocusState, State};
-use cua_driver_core::desktop_state::{desktop, Dispatch};
+use cua_driver_core::desktop_state::{check_abort, desktop, Dispatch};
 use std::time::{Duration, Instant};
 
 /// How long the activated state outlives the last action of a burst. A
@@ -32,6 +32,8 @@ pub enum NotActivated {
     Busy,
     /// The app never reported itself active.
     Unconfirmed,
+    /// The person stopped the agent first.
+    Stopped,
 }
 
 /// The one app held active across the actions of a burst, while the user's app
@@ -79,6 +81,9 @@ impl FocusState {
         let (mut state, wait) = unpoisoned(wait);
         if wait.timed_out() {
             return Err(NotActivated::Busy);
+        }
+        if check_abort().is_err() {
+            return Err(NotActivated::Stopped);
         }
         if let Some(app) = state.held_app.as_mut().filter(|app| app.pid == pid) {
             app.holders += 1;

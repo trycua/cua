@@ -11,6 +11,7 @@ use cua_driver_contract::{
 };
 use cua_driver_core::daemon::{request_daemon_metadata, DaemonMetadata};
 use cua_driver_core::pacing::BATCH_PACING_ENV;
+use cua_driver_core::pacing::FIXED_WAITS_ENV;
 use cua_driver_core::pacing::KEY_GAP_ENV;
 use cua_driver_core::pacing::{
     CLICK_GAP_ENV, MOUSE_PRIMER_ENV, MULTI_CLICK_GAP_ENV, WEBKIT_SETTLE_ENV,
@@ -1049,6 +1050,7 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
         || upper == MULTI_CLICK_GAP_ENV
         || upper == WEBKIT_SETTLE_ENV
         || upper == BATCH_PACING_ENV
+        || upper == FIXED_WAITS_ENV
         || matches!(
             upper.as_str(),
             "PATH"
@@ -1074,6 +1076,7 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "UMBRIEL_SOCKET"
                 | "HYPRLAND_INSTANCE_SIGNATURE"
                 | "CUA_DRIVER_RS_ENABLE_WAYLAND"
+                | "CUA_DRIVER_HUMAN_PREEMPTION"
                 | "XDG_RUNTIME_DIR"
                 | "XDG_SESSION_TYPE"
                 | "DBUS_SESSION_BUS_ADDRESS"
@@ -1532,6 +1535,7 @@ mod tests {
             "CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS"
         ));
         assert!(allowed_environment_name("CUA_DRIVER_WINDOW_CHANGE_POLL_MS"));
+        assert!(allowed_environment_name("CUA_DRIVER_HUMAN_PREEMPTION"));
     }
 
     #[test]

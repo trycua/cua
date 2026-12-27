@@ -6,6 +6,7 @@
 use super::MacOsBrowserPlatform;
 use crate::apps::{ProcessMetadataCache, ProcessStartStamp};
 use cua_driver_core::browser::{node_inspector_ws_url, BrowserPlatform, CdpConnection};
+use cua_driver_core::desktop_state::check_abort;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -87,7 +88,7 @@ pub(crate) async fn execute_main(javascript: &str, pid: i32) -> anyhow::Result<S
     let url = inspector(pid).await?;
     let connection = CdpConnection::connect(&url).await?;
     let reply = connection
-        .call_with_timeout(
+        .call_for_caller(
             None,
             "Runtime.evaluate",
             serde_json::json!({
@@ -134,6 +135,7 @@ fn request_inspector(pid: i32) -> anyhow::Result<()> {
     if !catches_signal(pid, libc::SIGUSR1) {
         anyhow::bail!("Electron pid {pid} does not open a Node inspector (the app may disable it)");
     }
+    check_abort()?;
     // SAFETY: kill takes no pointers.
     unsafe {
         libc::kill(pid, libc::SIGUSR1);

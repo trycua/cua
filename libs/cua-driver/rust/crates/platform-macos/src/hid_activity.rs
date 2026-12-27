@@ -7,6 +7,10 @@
 /// activation means the user may have caused it.
 const USER_SWITCH_WINDOW_S: f64 = 1.0;
 
+/// `kCGEventSourceStateHIDSystemState`: only events that entered through the
+/// HID layer (the hardware).
+const HID_SYSTEM_STATE: i32 = 1;
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
@@ -31,9 +35,6 @@ const USER_INPUT_EVENTS: [u32; 13] = [1, 2, 3, 4, 6, 7, 10, 11, 12, 22, 25, 26, 
 /// action that posts at the HID tap (foreground delivery, a desktop-scope
 /// click) is visible here; that errs toward waiting, never toward flashing.
 pub fn user_activity() -> cua_driver_core::user_activity::Activity {
-    const HID_SYSTEM_STATE: i32 = 1;
-    let button_held =
-        (0..3).any(|button| unsafe { CGEventSourceButtonState(HID_SYSTEM_STATE, button) });
     let since_last_input = USER_INPUT_EVENTS
         .into_iter()
         .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, kind) })
@@ -47,16 +48,20 @@ pub fn user_activity() -> cua_driver_core::user_activity::Activity {
         (since.is_finite() && since >= 0.0).then(|| std::time::Duration::from_secs_f64(since))
     };
     cua_driver_core::user_activity::Activity {
-        button_held,
+        button_held: user_button_held(),
         since_last_input,
         since_pointer_motion,
     }
 }
 
+/// Whether the user holds a mouse button on the real hardware right now.
+pub(crate) fn user_button_held() -> bool {
+    (0..3).any(|button| unsafe { CGEventSourceButtonState(HID_SYSTEM_STATE, button) })
+}
+
 /// Whether the user pressed a mouse button or a modifier key on the real
 /// hardware just now. Events the driver posts to a pid do not count.
 pub(crate) fn user_switched_recently() -> bool {
-    const HID_SYSTEM_STATE: i32 = 1;
     const LEFT_MOUSE_DOWN: u32 = 1;
     const RIGHT_MOUSE_DOWN: u32 = 3;
     const FLAGS_CHANGED: u32 = 12;

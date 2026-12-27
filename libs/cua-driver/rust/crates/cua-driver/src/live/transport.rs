@@ -618,7 +618,10 @@ async fn requests(
                     }
                     live.push = push;
                 }
-                Ok::<_, anyhow::Error>(run(live, call, desktop, &mut log).await)
+                // One request, however many tools it calls: a double Escape
+                // stops the rest of it for good.
+                let run = Box::pin(run(live, call, desktop, &mut log));
+                Ok::<_, anyhow::Error>(cua_driver_core::desktop_state::stoppable(run).await)
             };
             tokio::pin!(running);
             loop {

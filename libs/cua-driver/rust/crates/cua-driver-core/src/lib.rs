@@ -110,6 +110,7 @@ pub mod pointer_shape;
 pub mod pointer_shape_map;
 pub mod policy;
 pub mod post_action_wait;
+pub mod preemption;
 pub mod process;
 pub mod protocol;
 pub mod recording;

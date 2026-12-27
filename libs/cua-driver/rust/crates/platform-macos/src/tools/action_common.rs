@@ -153,6 +153,8 @@ pub(super) struct BackgroundPixelFocus {
     target_psn: Option<skylight::WindowPsn>,
     /// Whether the focus-without-raise recipe succeeded.
     pub(super) without_raise: bool,
+    /// Whether the target then reported itself active.
+    confirmed: bool,
 }
 
 impl BackgroundPixelFocus {
@@ -173,22 +175,22 @@ impl BackgroundPixelFocus {
             let prior_key_wid = prior_front.filter(|prior| *prior != pid).and_then(|prior| {
                 skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
             });
-            let (without_raise, target_psn) =
-                crate::input::mouse::prepare_background_pixel_click_with_focus(
-                    pid,
-                    wid,
-                    known.front,
-                    known.owner_verified,
-                    known.focused_window,
-                );
+            let activation = crate::input::mouse::prepare_background_pixel_click_with_focus(
+                pid,
+                wid,
+                known.front,
+                known.owner_verified,
+                known.focused_window,
+            );
             Self {
                 undo,
                 pid,
                 wid,
                 prior_front,
                 prior_key_wid,
-                target_psn,
-                without_raise,
+                target_psn: activation.target_psn,
+                without_raise: activation.posted,
+                confirmed: activation.confirmed,
             }
         })
         .await
@@ -230,16 +232,24 @@ impl BackgroundPixelFocus {
     /// finish can skip repeating `_SLPSGetFrontProcess`.
     pub(super) fn restore_blocking(self) -> Option<i32> {
         let user = self.prior_front.filter(|user| *user != self.pid)?;
-        // Keep this settle on quiet clicks too. The input is only queued, and
-        // nothing reports that the target handled it, so an unchanged front
-        // process or key focus now does not rule out a self-activation a moment
-        // later. The desktop's focus epoch can trail the change by a second.
-        // The order watch also undoes late activations, but not key focus that
-        // moved while the user's app stayed in front, and it may be absent.
-        // Restoring at the first sign of a shift is no better: the prologue
-        // causes one itself, and the target must handle the input before it
-        // loses its active state.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // A target that confirmed its activation has made whatever change the
+        // focus record causes, so the frontmost app can be read right away.
+        // The next action keeps the distance this wait gave it.
+        //
+        // Without that confirmation the settle stays in full. The input is
+        // only queued, and nothing reports that the target handled it, so an
+        // unchanged front process or key focus now does not rule out a
+        // self-activation a moment later. The desktop's focus epoch can trail
+        // the change by a second. The order watch also undoes late
+        // activations, but not key focus that moved while the user's app
+        // stayed in front, and it may be absent. Restoring at the first sign
+        // of a shift is no better: the prologue causes one itself, and the
+        // target must handle the input before it loses its active state.
+        if self.confirmed {
+            crate::input::order::FAST_CLICK.note();
+        } else {
+            std::thread::sleep(crate::input::order::SETTLE);
+        }
         apps::invalidate_frontmost_pid_cache();
         let observed_front = apps::frontmost_pid_fresh();
         let reactivated = observed_front == Some(self.pid)

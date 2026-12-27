@@ -1311,8 +1311,11 @@ pub(crate) fn frontmost_pid_fresh() -> Option<i32> {
 
 /// Activate the app with `pid` at the driver's request (see
 /// `BackgroundMachine::note_activation`). Returns `true` if the app was
-/// found and activate was attempted.
+/// found and activate was attempted, unless the person stopped the agent.
 pub fn activate_pid(pid: i32) -> bool {
+    if cua_driver_core::desktop_state::check_abort().is_err() {
+        return false;
+    }
     cua_driver_core::desktop_state::desktop().note_activation();
     reactivate_app(pid)
 }

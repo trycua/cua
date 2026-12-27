@@ -20,6 +20,8 @@ use crate::authorization::{
 #[cfg(test)]
 use crate::consent::ProtectedConsentProvider;
 use crate::consent::{ApprovalBroker, ProtectedResourceOwnershipStore};
+use crate::desktop_state::check_abort;
+use crate::preemption::PreemptionReason;
 use crate::protocol::ToolResult;
 use crate::session::{episode_status, EpisodeStatus, HookRegistration};
 use crate::session_manifest::SessionManifest;
@@ -74,6 +76,8 @@ pub enum BrowserRefusalCode {
     BrowserOriginOutsideScope,
     /// The request would bring the browser in front of the user's work.
     BackgroundUnavailable,
+    /// The person pressed Escape twice to stop the agent.
+    DoubleEscapeAbort,
 }
 
 impl BrowserRefusalCode {
@@ -90,6 +94,7 @@ impl BrowserRefusalCode {
             Self::BrowserActionUnavailable => "browser_action_unavailable",
             Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
             Self::BackgroundUnavailable => "background_unavailable",
+            Self::DoubleEscapeAbort => PreemptionReason::DoubleEscapeAbort.as_str(),
         }
     }
 }
@@ -112,6 +117,12 @@ pub(super) fn refuse(code: Code, message: impl Into<String>) -> BrowserRefusal {
     }
 }
 
+/// Refuse to start a browser or raise a prompt once the person stopped the
+/// agent. Checked immediately before each.
+fn check_stop() -> Refused<()> {
+    check_abort().map_err(|error| refuse(Code::DoubleEscapeAbort, error.to_string()))
+}
+
 impl BrowserRefusal {
     pub(super) fn with_detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
@@ -123,6 +134,11 @@ impl BrowserRefusal {
 impl From<BrowserRefusal> for ToolResult {
     fn from(refusal: BrowserRefusal) -> Self {
         let code = refusal.code.as_str();
+        if refusal.code == Code::DoubleEscapeAbort {
+            // The shape every other tool refuses a stopped call in.
+            return ToolResult::error(refusal.message)
+                .with_structured(json!({"code":code, "status":"refused"}));
+        }
         ToolResult::text(format!("refused ({code}): {}", refusal.message))
             .with_structured(json!({"status":"refused", "refusal":refusal}))
     }
@@ -682,6 +698,7 @@ impl BrowserEngine {
                     json!({"pid":pid, "window_id":window_id, "browser_product":product}),
                     format!("Attach Cua Driver to {product:?} window {window_id} using its logged-in profile"),
                 );
+                check_stop()?;
                 self.broker.approve(&consent).await.map_err(|error| {
                     let message =
                         format!("existing-profile authorization was not granted: {error}");
@@ -690,12 +707,7 @@ impl BrowserEngine {
                 ExistingProfileAuthSource::ApprovalHost
             }
         };
-        let limit = if prompts {
-            PROMPT_TIMEOUT
-        } else {
-            DIAL_TIMEOUT
-        };
-        let cdp = self.connect(&url, limit).await?;
+        let cdp = self.connect(&url, prompts).await?;
         let access = EndpointAccessClass::ExistingProfileApproved;
         self.try_add(caller, pid, access, Some(product), auth_source, url, cdp)?;
         let window = self.ready_window(caller, pid, window_id).await;
@@ -879,11 +891,18 @@ impl BrowserEngine {
         }
     }
 
-    async fn connect(&self, url: &str, limit: Duration) -> Refused<Arc<CdpConnection>> {
+    /// Dial `url`. `prompts` when the browser asks its person about it.
+    async fn connect(&self, url: &str, prompts: bool) -> Refused<Arc<CdpConnection>> {
         let _dialing = self.dialing.lock().await;
         if let Some(cdp) = self.shared(url) {
             return Ok(cdp);
         }
+        let limit = if prompts {
+            check_stop()?;
+            PROMPT_TIMEOUT
+        } else {
+            DIAL_TIMEOUT
+        };
         let error = match CdpConnection::connect_within(url, limit).await {
             Ok(cdp) => return Ok(Arc::new(cdp)),
             Err(error) => error,
@@ -919,7 +938,7 @@ impl BrowserEngine {
         let Ok(Some(url)) = self.endpoint(pid, process).await else {
             return Ok(None);
         };
-        let cdp = self.connect(&url, DIAL_TIMEOUT).await?;
+        let cdp = self.connect(&url, false).await?;
         let access = EndpointAccessClass::EmbeddedApplication;
         self.add(
             caller,
@@ -1722,6 +1741,7 @@ async fn launch(
         profile,
         temporary,
     };
+    check_stop()?;
     let child = platform.launch(command).map_err(not_started)?;
     let child = browser.child.insert(child);
     let deadline = Instant::now() + READY_TIMEOUT;

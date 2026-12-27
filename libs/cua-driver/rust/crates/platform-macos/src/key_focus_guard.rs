@@ -16,6 +16,7 @@
 //! lifts the parent window, and no client can reorder another app's windows:
 //! only that app's own `AXRaise`, or its activation, does.
 
+use cua_driver_core::desktop_state::outside_stop;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -143,7 +144,7 @@ impl KeyFocusNative for WindowServer {
     }
 
     fn raise(&self, pid: i32) -> bool {
-        crate::ax::bindings::raise_focused_window_of_pid(pid)
+        outside_stop(|| crate::ax::bindings::raise_focused_window_of_pid(pid))
     }
 
     fn reordered(&self) {

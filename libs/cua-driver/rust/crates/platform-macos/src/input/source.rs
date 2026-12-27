@@ -11,7 +11,8 @@ use core_graphics::{
 use foreign_types::ForeignType;
 
 /// Passive listeners can identify driver events by `kCGEventSourceUserData`.
-pub const AGENT_EVENT_SOURCE_USER_DATA: i64 = i64::from_be_bytes(*b"CUA_AGNT");
+/// Human preemption reads the same tag, so the core crate defines it.
+pub use cua_driver_core::preemption::AGENT_EVENT_SOURCE_USER_DATA;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {

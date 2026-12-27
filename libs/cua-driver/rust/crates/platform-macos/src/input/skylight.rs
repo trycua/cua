@@ -15,7 +15,9 @@ use crate::focus::front::Turn;
 use crate::focus::held_app::ActivationLease;
 use crate::key_focus_guard::KEY_FOCUS;
 use core_graphics::geometry::CGPoint;
-use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, Window, Worker, VALIDATE_LIMIT};
+use cua_driver_core::desktop_state::{
+    check_abort, desktop, outside_stop, Dispatch, Mode, Window, Worker, VALIDATE_LIMIT,
+};
 use cua_driver_core::pacing::poll_until;
 use libc::pid_t;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -316,7 +318,10 @@ impl WindowKeyScope {
         ) else {
             return;
         };
-        restore(self.primed, previous);
+        // Restoring the previous key window must not be aborted by the
+        // request that is being stopped: the person at the machine ends up
+        // with a window that never gave up its key status.
+        outside_stop(|| restore(self.primed, previous));
     }
 }
 
@@ -727,8 +732,12 @@ const KEY_RECORD_SETTLE: Duration = Duration::from_millis(120);
 ///    [`make_exact_window_key`] sends after fronting, here without fronting.
 ///
 /// Returns `true` when every record was posted. Whether the app acted on them
-/// is for the caller to confirm.
+/// is for the caller to confirm. If the person stops the agent on the way, the
+/// records already sent are undone.
 pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) -> bool {
+    if check_abort().is_err() {
+        return false;
+    }
     post_window_key_records_with_prime_token(pid, current, target, || None).0
 }
 
@@ -746,14 +755,13 @@ fn post_window_key_records_with_prime_token(
         crate::apps::invalidate_frontmost_pid_cache();
         return (false, None);
     };
-    let mut ok = true;
-    if let Some(current) = defocused(current, target) {
-        ok &= post_records_to_psn(&psn, &[app_activation_record(current, false)]);
-        std::thread::sleep(KEY_RECORD_SETTLE);
-    }
-    ok &= post_records_to_psn(&psn, &[app_activation_record(target, true)]);
-    std::thread::sleep(KEY_RECORD_SETTLE);
-    let primed = ok && post_records_to_psn(&psn, &make_key_window_records(target));
+    let primed = send_key_records(
+        defocused(current, target),
+        target,
+        || check_abort().is_ok(),
+        |records| post_records_to_psn(&psn, records),
+        || std::thread::sleep(KEY_RECORD_SETTLE),
+    );
     crate::apps::invalidate_frontmost_pid_cache();
     let valid_token = if primed {
         token.filter(|tok| lock_primed_key_windows().generation() == tok.generation)
@@ -768,6 +776,39 @@ fn post_window_key_records_with_prime_token(
         invalidate_primed_key_windows_for_pid(pid);
     }
     (primed, valid_token)
+}
+
+/// The records of [`post_window_key_records`], asking `may_send` again after
+/// each wait. `false` there undoes what was posted: the app is told that
+/// `target` is not active and `current` is.
+fn send_key_records(
+    current: Option<u32>,
+    target: u32,
+    may_send: impl Fn() -> bool,
+    post: impl Fn(&[Record]) -> bool,
+    settle: impl Fn(),
+) -> bool {
+    let give_back = || {
+        if let Some(current) = current {
+            post(&[app_activation_record(current, true)]);
+        }
+        false
+    };
+    let mut ok = true;
+    if let Some(current) = current {
+        ok &= post(&[app_activation_record(current, false)]);
+        settle();
+        if !may_send() {
+            return give_back();
+        }
+    }
+    ok &= post(&[app_activation_record(target, true)]);
+    settle();
+    if !may_send() {
+        post(&[app_activation_record(target, false)]);
+        return give_back();
+    }
+    ok && post(&make_key_window_records(target))
 }
 
 /// The window the key records defocus first: none when it is `target`, since a
@@ -1970,6 +2011,7 @@ pub fn activate_without_raise(pid: pid_t, wid: u32) -> bool {
 /// matching defocus record without repeating `SLSGetWindowOwner` and
 /// `SLSGetConnectionPSN`.
 pub(crate) fn activate_without_raise_with_psn(pid: pid_t, wid: u32) -> Option<WindowPsn> {
+    check_abort().ok()?;
     KEY_FOCUS.end_detached();
     invalidate_primed_key_windows_for_pid(pid);
     let psn = psn_of_window(wid, pid);
@@ -2222,6 +2264,9 @@ pub fn front_process_matches(target_pid: pid_t, target_wid: u32) -> Option<bool>
 /// Returns `true` only when the target PSN resolved and WindowServer accepted
 /// `SLPSSetFrontProcessWithOptions`.
 pub fn set_front_process_persistently(target_pid: pid_t, target_wid: u32) -> bool {
+    if check_abort().is_err() {
+        return false;
+    }
     desktop().note_activation();
     let (Some(set), Some(psn)) = (
         set_front_process_fn(),
@@ -2248,13 +2293,17 @@ pub fn set_front_process_persistently(target_pid: pid_t, target_wid: u32) -> boo
 /// make-key records for the requested WindowServer id, then let the caller
 /// raise the matching AX window. No other application window is addressed.
 pub fn make_exact_window_key(target_pid: pid_t, target_wid: u32) -> bool {
+    if check_abort().is_err() {
+        return false;
+    }
     desktop().note_activation();
     return_key_to(target_pid, target_wid)
 }
 
 /// Give the user's window `wid` of `pid` key and front back after a target
 /// took it, by the same sequence as [`make_exact_window_key`]. Not a driver
-/// activation: the watcher that undoes the target's change keeps running.
+/// activation: the watcher that undoes the target's change keeps running, and
+/// key goes back after the person stopped the agent too.
 pub fn return_key_to(pid: pid_t, wid: u32) -> bool {
     let (Some(set), Some(psn)) = (set_front_process_fn(), psn_of_window(wid, pid)) else {
         return false;
@@ -4257,6 +4306,7 @@ fn with_activation_using_owner(
         // HID event still needs an exact destination, and only polls when an
         // attached sheet is actively transitioning.
         if !exact {
+            context.check_abort()?;
             anyhow::ensure!(
                 return_key_to(pid, key_wid),
                 "WindowServer rejected foreground activation"
@@ -4344,8 +4394,10 @@ fn with_activation_using_owner(
             // AppKit's key window; restoring a sibling window of the same app
             // must explicitly make and raise the prior window key again.
             if status == 0 && prior.id != 0 && previous_pid == pid {
-                make_exact_window_key(previous_pid, prior.id as u32);
-                crate::ax::bindings::raise_exact_window_of_pid(previous_pid, prior.id as u32);
+                outside_stop(|| {
+                    make_exact_window_key(previous_pid, prior.id as u32);
+                    crate::ax::bindings::raise_exact_window_of_pid(previous_pid, prior.id as u32);
+                });
             }
             let restored = status == 0
                 && settles(Instant::now() + Duration::from_millis(250), || {
@@ -4368,14 +4420,15 @@ fn with_activation_using_owner(
         // `key_wid` already names the innermost attached sheet when one is
         // present on `wid`, so we don't steal key status back to the blocked
         // parent window.
-        let front = || {
+        let front = || -> anyhow::Result<bool> {
+            context.check_abort()?;
             invalidate_primed_key_windows();
             let status = unsafe { set(&psn, key_wid, 0x400) };
             invalidate_primed_key_windows();
             crate::apps::invalidate_frontmost_pid_cache();
             make_exact_window_key(pid, key_wid);
             crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
-            status == 0
+            anyhow::Ok(status == 0)
         };
         let last_state = Cell::new(readiness);
         let last_epoch = Cell::new(initial_epoch);
@@ -4393,13 +4446,13 @@ fn with_activation_using_owner(
             last_epoch.set(epoch);
             state.is_ready() || state.needs_sheet_wait()
         };
-        anyhow::ensure!(front(), "WindowServer rejected foreground activation");
+        anyhow::ensure!(front()?, "WindowServer rejected foreground activation");
         let mut observed = settles(settle_cap.get(), fronted);
         if !observed {
             if hid {
                 check_window_owner_from(pid, wid, owner_of())?;
             }
-            front();
+            front()?;
             settle_cap.set(activation_end());
             observed = settles(settle_cap.get(), fronted);
         }
@@ -4480,6 +4533,35 @@ fn keeps_exact_focus(
 mod tests {
     use super::*;
     use crate::ax::exact_target::AxWindowId;
+
+    #[test]
+    fn stopped_key_records_are_undone() {
+        let [active, inactive] = [true, false].map(|on| move |wid| app_activation_record(wid, on));
+        let key = make_key_window_records(7);
+        let all = [inactive(3), active(7), key[0], key[1]];
+        let after_defocus = [inactive(3), active(3)];
+        let after_focus = [inactive(3), active(7), inactive(7), active(3)];
+        for (waits, expected) in [
+            (2, &all[..]),
+            (1, &after_focus[..]),
+            (0, &after_defocus[..]),
+        ] {
+            let posted = RefCell::new(Vec::new());
+            let settled = std::cell::Cell::new(0);
+            let sent = send_key_records(
+                Some(3),
+                7,
+                || settled.get() <= waits,
+                |records| {
+                    posted.borrow_mut().extend_from_slice(records);
+                    true
+                },
+                || settled.set(settled.get() + 1),
+            );
+            assert_eq!(sent, waits == 2);
+            assert_eq!(*posted.borrow(), expected);
+        }
+    }
 
     #[test]
     fn exact_existing_focus_avoids_reactivation() {

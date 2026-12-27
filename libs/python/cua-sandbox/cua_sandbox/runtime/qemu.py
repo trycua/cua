@@ -33,11 +33,11 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._paths import cua_home, patched_or
 from cua_sandbox._qemu_args import (
     NO_MONITOR,
     opt_value,
-    validate_sandbox_name,
     vnc_args,
 )
 from cua_sandbox._qemu_args import win_to_wsl as _win_to_wsl

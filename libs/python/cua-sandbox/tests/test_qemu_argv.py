@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 from cua_sandbox import sandbox_state
+from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._qemu_args import (
     opt_value,
-    validate_sandbox_name,
     win_to_wsl,
     wsl_to_win,
 )

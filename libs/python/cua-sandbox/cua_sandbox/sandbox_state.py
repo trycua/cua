@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._paths import cua_home, guard_write, patched_or
 
 #: Import-time default; tests may patch it. Use :func:`state_dir`.
@@ -28,7 +29,7 @@ def state_dir() -> Path:
 
 
 def _state_path(name: str) -> Path:
-    return state_dir() / f"{name}.json"
+    return state_dir() / f"{validate_sandbox_name(name)}.json"
 
 
 def save(

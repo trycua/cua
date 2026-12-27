@@ -31,6 +31,7 @@ const DELTA: &[u8] = &[0, 0, 0, 1, 0x41, 4];
 #[derive(Default)]
 struct FakeCapture {
     sinks: Mutex<Vec<Arc<dyn CaptureSink>>>,
+    sink_ready: tokio::sync::Notify,
     keyframe_requests: AtomicU64,
     bitrate: AtomicU64,
     /// Last `set_paused` value (0 never called, 1 paused, 2 resumed).
@@ -108,6 +109,7 @@ impl CaptureProvider for CaptureProviderImpl {
         sink: Arc<dyn CaptureSink>,
     ) -> Result<Arc<dyn CaptureLease>, ProviderError> {
         self.0.sinks.lock().unwrap().push(sink);
+        self.0.sink_ready.notify_waiters();
         Ok(Arc::new(FakeLease(self.0.clone())))
     }
 }
@@ -399,7 +401,7 @@ fn params(target: MediaTargetSpec) -> OpenMediaParams {
         disable_video: false,
         audio: None,
         quic: false,
-        attach_deadline: Instant::now() + Duration::from_secs(60),
+        attach_deadline: tokio::time::Instant::now().into_std() + Duration::from_secs(60),
     }
 }
 
@@ -417,14 +419,33 @@ fn display() -> MediaTargetSpec {
 }
 
 /// Open on a blocking thread (open waits for the first frame) while the
-/// fake produces one.
+/// fake produces one. Waits on `sink_ready` instead of sleeping so paused-time
+/// tests do not stall behind `spawn_blocking`'s auto-advance guard and loaded
+/// runners cannot emit before capture registers its sink.
 async fn open(fixture: &Fixture, params: OpenMediaParams) -> OpenedMedia {
     let runtime = fixture.runtime.clone();
     let capture = fixture.capture.clone();
+    let before = capture.sinks.lock().unwrap().len();
     let opening = tokio::task::spawn_blocking(move || runtime.open(params));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::pin!(opening);
+    loop {
+        let notified = capture.sink_ready.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if capture.sinks.lock().unwrap().len() > before {
+            break;
+        }
+        tokio::select! {
+            result = &mut opening => return result.unwrap().unwrap(),
+            () = notified => {}
+        }
+    }
     capture.emit(true, 640, 480, 1);
-    opening.await.unwrap().unwrap()
+    let opened = opening.await.unwrap().unwrap();
+    // Let the maintenance task spawned by `open` arm its interval at the
+    // current instant before the caller advances virtual time.
+    tokio::task::yield_now().await;
+    opened
 }
 
 /// Hard bounds for draining a viewer: a runaway producer fails the test
@@ -556,7 +577,11 @@ async fn capture_pauses_with_no_socket_and_resumes_on_a_fresh_idr() {
     );
 }
 
-#[tokio::test]
+// Keep the maintenance ticker and idle-refresh timestamps on the same virtual
+// clock, independent of host load. Uses `sleep` (auto-advance) rather than a
+// single `advance` jump so every 100 ms tick runs instead of being collapsed by
+// `MissedTickBehavior::Skip`.
+#[tokio::test(start_paused = true)]
 async fn idle_session_refreshes_with_a_periodic_idr_and_active_one_does_not() {
     let fixture = fixture();
     fixture
@@ -564,30 +589,31 @@ async fn idle_session_refreshes_with_a_periodic_idr_and_active_one_does_not() {
         .set_idle_keyframe_interval(Some(Duration::from_millis(400)));
     let opened = open(&fixture, params(window())).await;
     let _viewer = opened.session.attach().unwrap();
-    // Active: frames every 100 ms, no idle refresh.
+    // Active: frames every 100 ms (t = 0..=700 ms), no idle refresh.
     let base = fixture.capture.keyframe_requests.load(Ordering::SeqCst);
     for _ in 0..8 {
         fixture.capture.emit(false, 640, 480, 1);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(opened.session.video.lock().unwrap().idle_keyframes, 0);
-    // Idle: one refresh per interval, while nothing is sent.
+    // Idle from t = 800 ms to t = 1_850 ms (last frame at t = 700 ms):
+    // refreshes fire at 1_100 ms and 1_500 ms; the third is due at 1_900 ms.
     tokio::time::sleep(Duration::from_millis(1_050)).await;
     let refreshes = opened.session.video.lock().unwrap().idle_keyframes;
-    assert!(
-        (2..=3).contains(&refreshes),
-        "{refreshes} refreshes in ~1.05 s at 400 ms"
+    assert_eq!(refreshes, 2, "{refreshes} refreshes in 1.05 s at 400 ms");
+    assert_eq!(
+        fixture.capture.keyframe_requests.load(Ordering::SeqCst),
+        base + refreshes
     );
-    assert!(fixture.capture.keyframe_requests.load(Ordering::SeqCst) >= base + refreshes);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn idle_refresh_can_be_disabled() {
     let fixture = fixture();
     fixture.runtime.set_idle_keyframe_interval(None);
     let opened = open(&fixture, params(window())).await;
     let _viewer = opened.session.attach().unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(session::DEFAULT_IDLE_KEYFRAME_INTERVAL + Duration::from_secs(1)).await;
     assert_eq!(opened.session.video.lock().unwrap().idle_keyframes, 0);
 }
 
@@ -954,14 +980,14 @@ async fn acking_clients_are_held_to_an_ack_window() {
 /// Emit deltas every 100 ms for `duration`, so the stream stays active and
 /// idle refresh never fires.
 async fn keep_streaming(fixture: &Fixture, duration: Duration) {
-    let until = Instant::now() + duration;
-    while Instant::now() < until {
+    let until = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < until {
         fixture.capture.emit(false, 640, 480, 1);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_viewer_dropped_by_the_ack_window_gets_a_keyframe_requested() {
     let fixture = fixture();
     fixture.runtime.set_idle_keyframe_interval(None);
@@ -1007,7 +1033,7 @@ async fn a_viewer_dropped_by_the_ack_window_gets_a_keyframe_requested() {
     assert!(recovered[0].keyframe);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_rate_limited_keyframe_request_is_retried_while_a_viewer_waits() {
     let fixture = fixture();
     fixture.runtime.set_idle_keyframe_interval(None);
@@ -1060,18 +1086,21 @@ async fn a_rate_limited_keyframe_request_is_retried_while_a_viewer_waits() {
     assert!(recovered[0].keyframe);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn concurrent_limited_keyframe_requests_reach_the_encoder_once() {
     let fixture = fixture();
     let opened = open(&fixture, params(display())).await;
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let before = fixture.capture.keyframe_requests.load(Ordering::SeqCst);
+    let handle = tokio::runtime::Handle::current();
     let start = Arc::new(std::sync::Barrier::new(8));
     let callers: Vec<_> = (0..8)
         .map(|_| {
             let session = opened.session.clone();
+            let handle = handle.clone();
             let start = start.clone();
             std::thread::spawn(move || {
+                let _guard = handle.enter();
                 start.wait();
                 session.request_keyframe_limited();
             })

@@ -20,6 +20,8 @@ sha2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# Paused (virtual) time for timing tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["NSPasteboard", "NSPasteboardItem"] }

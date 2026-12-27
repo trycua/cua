@@ -31,7 +31,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -235,6 +236,17 @@ async fn account(
     Ok((who, gate))
 }
 
+struct SpacesCaller(crate::oidc::Identity, Result<Gate, String>);
+
+impl FromRequestParts<Relay> for SpacesCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let (who, gate) = account(state, &parts.headers).await?;
+        Ok(Self(who, gate))
+    }
+}
+
 fn finish(relay: &Relay, gate: &Result<Gate, String>, mut response: Response) -> Response {
     if matches!(gate, Ok(Gate::Grace)) {
         flag_grace(relay, response.headers_mut());
@@ -242,11 +254,10 @@ fn finish(relay: &Relay, gate: &Result<Gate, String>, mut response: Response) ->
     response
 }
 
-async fn get_settings(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let (who, gate) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+async fn get_settings(
+    State(relay): State<Relay>,
+    SpacesCaller(who, gate): SpacesCaller,
+) -> Response {
     finish(
         &relay,
         &gate,
@@ -256,13 +267,9 @@ async fn get_settings(State(relay): State<Relay>, headers: HeaderMap) -> Respons
 
 async fn put_settings(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    SpacesCaller(who, gate): SpacesCaller,
     Json(put): Json<Put>,
 ) -> Response {
-    let (who, gate) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     if put.fallback.len() > MAX_FALLBACK {
         return error(
             StatusCode::BAD_REQUEST,
@@ -316,13 +323,9 @@ struct Entry {
 
 async fn resolve(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    SpacesCaller(who, gate): SpacesCaller,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let (who, gate) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let settings = relay.spaces.get(&who.account);
     // What the caller can use now: detached Spaces are out.
     let usable: Vec<(MachineRecord, Role)> = visible_machines(&relay, &who, relay.org.source())

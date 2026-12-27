@@ -21,7 +21,8 @@
 
 #![allow(clippy::result_large_err)]
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -211,6 +212,17 @@ async fn account(
     }
 }
 
+struct TeamCaller(Identity, Option<String>);
+
+impl FromRequestParts<Relay> for TeamCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let (who, device) = account(state, &parts.headers).await?;
+        Ok(Self(who, device))
+    }
+}
+
 fn device_name(relay: &Relay, device: Option<&str>) -> String {
     device
         .and_then(|d| relay.devices.get(d))
@@ -218,11 +230,7 @@ fn device_name(relay: &Relay, device: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+async fn list(State(relay): State<Relay>, TeamCaller(who, device): TeamCaller) -> Response {
     let teams: Vec<_> = relay
         .teams
         .teams_of(&who.account)
@@ -254,13 +262,9 @@ struct NameBody {
 
 async fn create(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    TeamCaller(who, device): TeamCaller,
     Json(body): Json<NameBody>,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -291,13 +295,9 @@ async fn create(
 
 async fn get_one(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     match relay.teams.get_for(&id, &who.account) {
         Ok((t, _)) => Json(team_view(&relay, &t, &who.account, device.as_deref())).into_response(),
         Err(e) => team_error(e),
@@ -306,14 +306,10 @@ async fn get_one(
 
 async fn rename(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<NameBody>,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -326,13 +322,9 @@ async fn rename(
 
 async fn remove(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -357,13 +349,9 @@ struct JoinBody {
 
 async fn join(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    TeamCaller(who, device): TeamCaller,
     Json(body): Json<JoinBody>,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     // A pasted link works as well as the bare code.
     let code = body.code.as_deref().map(|c| {
         let c = c.trim();
@@ -386,11 +374,11 @@ async fn join(
     }
 }
 
-async fn leave(State(relay): State<Relay>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+async fn leave(
+    State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
+    Path(id): Path<String>,
+) -> Response {
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -416,14 +404,11 @@ struct InviteBody {
 
 async fn invite(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<InviteBody>,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -457,13 +442,9 @@ async fn invite(
 
 async fn revoke_invite(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path((id, invite)): Path<(String, String)>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -481,14 +462,10 @@ struct RoleBody {
 
 async fn set_role(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path((id, member)): Path<(String, String)>,
-    headers: HeaderMap,
     Json(body): Json<RoleBody>,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -501,13 +478,9 @@ async fn set_role(
 
 async fn remove_member(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path((id, member)): Path<(String, String)>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -526,13 +499,9 @@ async fn remove_member(
 
 async fn request_device(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -549,15 +518,11 @@ async fn request_device(
 
 async fn decide(
     relay: Relay,
+    TeamCaller(who, device): TeamCaller,
     id: String,
     device_id: String,
-    headers: HeaderMap,
     approve: bool,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -584,18 +549,18 @@ async fn decide(
 
 async fn approve(
     State(relay): State<Relay>,
+    caller: TeamCaller,
     Path((id, device)): Path<(String, String)>,
-    headers: HeaderMap,
 ) -> Response {
-    decide(relay, id, device, headers, true).await
+    decide(relay, caller, id, device, true).await
 }
 
 async fn deny(
     State(relay): State<Relay>,
+    caller: TeamCaller,
     Path((id, device)): Path<(String, String)>,
-    headers: HeaderMap,
 ) -> Response {
-    decide(relay, id, device, headers, false).await
+    decide(relay, caller, id, device, false).await
 }
 
 #[derive(Deserialize)]
@@ -608,14 +573,10 @@ struct MachineBody {
 
 async fn add_machine(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(body): Json<MachineBody>,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     // Machines not visible to the caller are indistinguishable from
     // missing ones.
     let Some(record) = relay
@@ -643,13 +604,9 @@ async fn add_machine(
 
 async fn remove_machine(
     State(relay): State<Relay>,
+    TeamCaller(who, device): TeamCaller,
     Path((id, machine)): Path<(String, String)>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, device) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     let actor = Actor {
         who: &who,
         device: device.as_deref(),
@@ -678,14 +635,10 @@ struct AuditQuery {
 
 async fn audit(
     State(relay): State<Relay>,
+    TeamCaller(who, _): TeamCaller,
     Path(id): Path<String>,
     Query(q): Query<AuditQuery>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, _) = match account(&relay, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
     match relay
         .teams
         .audit(&id, &who.account, q.limit.unwrap_or(100).clamp(1, 5000))

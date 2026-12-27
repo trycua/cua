@@ -789,12 +789,7 @@ impl Relay {
             .merge(crate::api::routes())
             .merge(crate::device_api::routes())
             .merge(crate::push_api::routes())
-            .merge(
-                crate::pool::routes().layer(axum::middleware::from_fn_with_state(
-                    self.clone(),
-                    crate::pool::phone_guard,
-                )),
-            )
+            .merge(crate::pool::routes())
             .merge(crate::meter::routes())
             .merge(self.hosted_routes())
             .merge(crate::pairing::routes())

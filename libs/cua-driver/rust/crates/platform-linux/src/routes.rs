@@ -557,13 +557,6 @@ mod tests {
     }
 
     #[test]
-    fn xwayland_never_queues_an_overlay() {
-        for compositor in COMPOSITORS {
-            assert!(!Desktop::XWayland(compositor).dispatch(cursor_overlay::OverlayMsg::Wake));
-        }
-    }
-
-    #[test]
     fn only_hyprland_reads_the_real_wayland_pointer() {
         use CursorReadoutRoute::{LastSynthetic, X11};
         let mut x11 = vec![Desktop::X11];

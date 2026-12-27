@@ -13,8 +13,8 @@
 #   scripts/tests/embedded-driver-vm-check.sh [/Applications/Cua Spaces.app]
 #
 # Checks (each prints ok/FAIL; exit 1 on any FAIL):
-#   1. Contents/Helpers has cua-driver and cua-cursor-theme, signed by the
-#      Cua team; Contents/MacOS has no cua-driver.
+#   1. Contents/Helpers has cua-driver, signed by the Cua team;
+#      Contents/MacOS has no cua-driver.
 #   2. The driver login item starts `cua-driver serve --embedded` (on by
 #      default) and is its parent process, also after the item restarts.
 #   3. The coding-agent route (`cua-driver mcp --embedded --socket ...`)
@@ -48,13 +48,11 @@ ok() { echo "ok: $*"; }
 fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
 
 # 1. Bundle layout and signatures.
-for f in cua-driver cua-cursor-theme; do
-  if codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7"' "$helpers/$f" 2>/dev/null; then
-    ok "$f is in Contents/Helpers, signed by the Cua team"
-  else
-    fail "$helpers/$f is missing or not signed by the Cua team"
-  fi
-done
+if codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "YCK386LBJ7"' "$helpers/cua-driver" 2>/dev/null; then
+  ok "cua-driver is in Contents/Helpers, signed by the Cua team"
+else
+  fail "$helpers/cua-driver is missing or not signed by the Cua team"
+fi
 [ ! -e "$app/Contents/MacOS/cua-driver" ] && ok "no cua-driver in Contents/MacOS" || fail "cua-driver is in Contents/MacOS"
 
 # 2. Restart the driver login item: the driver comes back as its child.

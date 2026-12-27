@@ -955,6 +955,9 @@ pub const BACKGROUND_GRPC_METHODS: &[&str] = &[
     "/cua.env.v1.TunnelService/GetHotspotStatus",
     "/cua.env.v1.VolumeService/GetVolumeStatus",
     "/cua.env.v1.DriverService/ListTools",
+    // Reads run records only. `ProcessService` never belongs here: starting
+    // a process is someone using the machine.
+    "/cua.env.v1.AgentRunsService/ListAgentRuns",
 ];
 
 /// The suffix of a background call's `what` in the access log.

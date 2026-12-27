@@ -8,7 +8,7 @@ export function hashString(text: string): number {
   return h >>> 0;
 }
 
-/** mulberry32, bit-identical to the Rust crate and the motion lab. */
+/** mulberry32. The golden trajectories depend on its exact bits. */
 export class Rng {
   private state: number;
 

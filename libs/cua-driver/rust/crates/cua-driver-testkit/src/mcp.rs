@@ -130,7 +130,7 @@ impl McpDriver {
     }
 
     /// Spawn a named overlay-enabled driver with environment variables scoped
-    /// to this child (e.g. `CUA_OVERLAY_DEBUG=1` for visual regression checks).
+    /// to this child.
     pub fn spawn_named_with_overlay_and_env(
         recording_label: &str,
         env: &[(&str, &str)],
@@ -151,7 +151,7 @@ impl McpDriver {
         }
         Self::spawn_internal(
             &[],
-            &["mcp", "--socket", socket],
+            &["mcp", "--legacy-mcp", "--socket", socket],
             Some(recording_label),
             false,
             true,
@@ -166,7 +166,13 @@ impl McpDriver {
             eprintln!("[testkit] CuaDriver daemon not listening at {socket} — skipping");
             return None;
         }
-        Self::spawn_internal(&[], &["mcp", "--socket", socket], None, false, false)
+        Self::spawn_internal(
+            &[],
+            &["mcp", "--legacy-mcp", "--socket", socket],
+            None,
+            false,
+            false,
+        )
     }
 
     /// The socket of the daemon behind this driver, for another client of it.
@@ -254,7 +260,7 @@ impl McpDriver {
             // through `spawn_with_env` / `spawn_named_with_env` below.
             .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false");
         if let Some(daemon) = &daemon {
-            cmd.args(["mcp", "--socket", &daemon.socket]);
+            cmd.args(["mcp", "--legacy-mcp", "--socket", &daemon.socket]);
             daemon.apply_state_root(&mut cmd);
         } else {
             // Proxies to an externally owned daemon deliberately keep the

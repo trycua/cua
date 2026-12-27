@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.45.30](https://github.com/trycua/cua/compare/cua-spaces-v0.45.29...cua-spaces-v0.45.30) (2026-12-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.87.0 in Cua Spaces ([#10631](https://github.com/trycua/cua/issues/10631)) ([679d368](https://github.com/trycua/cua/commit/679d368e5b26c6d6366e4b9492d20559716586ba))
+
+## [0.45.29](https://github.com/trycua/cua/compare/cua-spaces-v0.45.28...cua-spaces-v0.45.29) (2026-12-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.14 in Cua Spaces ([#10626](https://github.com/trycua/cua/issues/10626)) ([4ef5575](https://github.com/trycua/cua/commit/4ef55757216d8aee148508416592f2ae57212178))
+
+## [0.45.28](https://github.com/trycua/cua/compare/cua-spaces-v0.45.27...cua-spaces-v0.45.28) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces-web:** use detected host OS in ask-first picker ([#10630](https://github.com/trycua/cua/issues/10630)) ([b436f89](https://github.com/trycua/cua/commit/b436f897544dd55aa4fbe384c5317b09c04772a2)), closes [#6214](https://github.com/trycua/cua/issues/6214)
+
+## [0.45.27](https://github.com/trycua/cua/compare/cua-spaces-v0.45.26...cua-spaces-v0.45.27) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-cluster:** use portable PCI fixture dir names in sysinfo test ([#10611](https://github.com/trycua/cua/issues/10611)) ([ed1651e](https://github.com/trycua/cua/commit/ed1651ec84dbf3780a24e9c22a2add2c85c5ed8a)), closes [#6744](https://github.com/trycua/cua/issues/6744)
+* **cua-spaces:** list agent runs without starting a process ([#10605](https://github.com/trycua/cua/issues/10605)) ([ce8d0dc](https://github.com/trycua/cua/commit/ce8d0dc4dcf1454bd52b59fdef205e8c38a8a8e2)), closes [#10341](https://github.com/trycua/cua/issues/10341)
+* **cua-spaces:** report real unreachable cause instead of missing cua-spacesd ([#10609](https://github.com/trycua/cua/issues/10609)) ([c59eef9](https://github.com/trycua/cua/commit/c59eef9ecf7db2a0edf806c9db6cbb01d9d26569)), closes [#6339](https://github.com/trycua/cua/issues/6339)
+* **spaces-macos:** bundle cua 0.35.13 in Cua Spaces ([#10610](https://github.com/trycua/cua/issues/10610)) ([e98ae2d](https://github.com/trycua/cua/commit/e98ae2dfa2b055c1c4591db6405977d8a819b784))
+
+## [0.45.26](https://github.com/trycua/cua/compare/cua-spaces-v0.45.25...cua-spaces-v0.45.26) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** stop agent menu settings sync loop ([#10603](https://github.com/trycua/cua/issues/10603)) ([332ddd3](https://github.com/trycua/cua/commit/332ddd3ae177f0d6f636d4819a4ffa1ad4ccbf66)), closes [#10423](https://github.com/trycua/cua/issues/10423)
+* **cua:** clean up orphaned Lume dirs on delete and Linux pre-create failure ([#10597](https://github.com/trycua/cua/issues/10597)) ([9716724](https://github.com/trycua/cua/commit/9716724769427ecaac00c6a1f308a05908708850)), closes [#10331](https://github.com/trycua/cua/issues/10331)
+
+## [0.45.25](https://github.com/trycua/cua/compare/cua-spaces-v0.45.24...cua-spaces-v0.45.25) (2026-12-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.12 in Cua Spaces ([#10584](https://github.com/trycua/cua/issues/10584)) ([99b2eaf](https://github.com/trycua/cua/commit/99b2eafcb2e11b1c71dffa1ee09e834abe34f302))
+
 ## [0.45.24](https://github.com/trycua/cua/compare/cua-spaces-v0.45.23...cua-spaces-v0.45.24) (2026-12-26)
 
 

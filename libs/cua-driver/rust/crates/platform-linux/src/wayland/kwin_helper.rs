@@ -21,6 +21,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use super::compositor_peer::{current_uid, parse_first_u32, parse_quoted_string};
+use crate::session_bus::Signals;
 use crate::x11::WindowInfo;
 
 const DEST: &str = "org.cua.KWinTarget";
@@ -156,6 +157,8 @@ const EFFECTS_PATH: &str = "/Effects";
 const EFFECTS_IFACE: &str = "org.kde.kwin.Effects";
 /// How long KWin gets to bring a loaded helper onto the bus.
 const START_TIMEOUT: Duration = Duration::from_secs(3);
+/// Pause between two looks when the bus cannot announce the helper.
+const START_RETRY: Duration = Duration::from_millis(100);
 
 /// Load the helper into the running KWin and have KWin start it with every
 /// session. Does nothing when KWin has no such effect installed.
@@ -166,8 +169,14 @@ pub(crate) fn turn_on() {
     }
     write_autostart(true);
     if loaded().is_none() {
+        // Watched from before the request, so the start cannot be missed.
+        let mut changes = crate::session_bus::owner_changes(DEST, CALL_TIMEOUT).ok();
         effects_call("loadEffect");
-        cua_driver_core::pacing::poll_until(START_TIMEOUT, Duration::from_millis(100), loaded);
+        cua_driver_core::pacing::await_until(
+            START_TIMEOUT,
+            |left| Signals::pause_blocking(&mut changes, START_RETRY, left),
+            loaded,
+        );
     }
 }
 

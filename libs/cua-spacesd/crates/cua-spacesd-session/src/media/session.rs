@@ -12,7 +12,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// Tokio's clock, so maintenance ticks and session timestamps share paused
+// (virtual) time in tests. Outside a paused runtime (including native capture
+// threads) it reads the system monotonic clock.
+use tokio::time::Instant;
 
 use cua_media_protocol::v2::{
     self, AudioCodecName, AudioConfig, AudioDirection, AudioSourceRef, AudioTrackState,
@@ -154,7 +159,7 @@ pub struct OpenMediaParams {
     pub quic: bool,
     /// New attaches are refused after this instant. A session with no viewer
     /// past it is reaped.
-    pub attach_deadline: Instant,
+    pub attach_deadline: std::time::Instant,
 }
 
 /// A negotiated downlink track.
@@ -626,7 +631,7 @@ pub struct MediaSession {
     pub(crate) geometry_control: WindowGeometryControl,
     pub(crate) codec: VideoCodec,
     pub(crate) video_enabled: bool,
-    attach_deadline: Instant,
+    attach_deadline: std::time::Instant,
     pub(crate) action_capabilities: Vec<ActionCapability>,
     closed: AtomicBool,
     pub(crate) max_fps: AtomicU16,
@@ -735,7 +740,7 @@ impl MediaSession {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub fn attach_deadline(&self) -> Instant {
+    pub fn attach_deadline(&self) -> std::time::Instant {
         self.attach_deadline
     }
 
@@ -1206,6 +1211,7 @@ impl MediaSession {
                 PixelFormat::Png => VideoCodec::Png,
                 PixelFormat::Bgra8 => VideoCodec::Bgra,
             };
+            let captured_at = Instant::now();
             let packet = Arc::new(VideoPacket {
                 descriptor: VideoFrameDescriptor {
                     session_id: WindowSessionId(self.id.clone()),
@@ -1221,11 +1227,11 @@ impl MediaSession {
                 },
                 payload: frame.bytes.clone(),
                 keyframe: frame.keyframe,
-                captured_at: Instant::now(),
+                captured_at,
             });
             video.frames_emitted += 1;
             video.bytes_emitted += frame.bytes.len() as u64;
-            video.last_frame_at = Some(Instant::now());
+            video.last_frame_at = Some(captured_at);
             if packet.keyframe {
                 video.gop.clear();
                 video.gop_bytes = 0;
@@ -1705,7 +1711,7 @@ impl MediaSession {
                 } else if !viewers.is_empty() {
                     session.refresh_if_idle();
                 }
-                if viewers.is_empty() && Instant::now() > session.attach_deadline {
+                if viewers.is_empty() && Instant::now().into_std() > session.attach_deadline {
                     tracing::debug!(target: "cua_spacesd_client::media", session = %session.id, "reaping unattached session");
                     if let Some(runtime) = session.runtime.upgrade() {
                         runtime.close(&session.id, v2::close_code::SESSION_CLOSED);

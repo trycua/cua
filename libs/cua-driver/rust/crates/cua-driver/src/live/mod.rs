@@ -1057,8 +1057,15 @@ impl Live {
             {
                 break;
             }
-            if let Some(miss) =
-                lookup::resolve(&self.driver, view, action, &mut step, deadline).await?
+            if let Some(miss) = lookup::resolve(
+                &self.driver,
+                view,
+                action,
+                &mut step,
+                deadline,
+                camera.streams(),
+            )
+            .await?
             {
                 log.push(format!("{n}. {} error: {miss}", action.name()));
                 log.receipt(false);
@@ -1421,6 +1428,9 @@ pub(crate) enum ProxyOutcome {
 
 /// Both MCP surfaces use the same v1 stdio adapter. Only a confirmed
 /// unversioned daemon can enter the released packed handshake below.
+/// Callers that fall back to the legacy proxy on `ProxyOutcome::Unsupported`
+/// must refuse the fallback when `grant != Grant::default()` so an explicit
+/// live grant is never dropped silently.
 pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcome> {
     check_transport()?;
     let surface = Surface::Live(grant);
@@ -1433,12 +1443,7 @@ pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcom
         cua_driver_core::ipc::ConnectPolicy::REQUEST,
     )
     .await?;
-    let outcome = proxy_io(stream, grant, tokio::io::stdin(), tokio::io::stdout()).await?;
-    ensure!(
-        outcome != ProxyOutcome::Unsupported || grant == Grant::default(),
-        "cannot preserve the live grant on this daemon, please restart it"
-    );
-    Ok(outcome)
+    proxy_io(stream, grant, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 pub(crate) async fn proxy_io<S, I, O>(

@@ -13,14 +13,13 @@
 use crate::ax::bindings::{
     ancestry, copy_element_attr, copy_string_attr, focused_element_of_pid, AXUIElementRef, Ax,
 };
-use cua_driver_core::pacing::poll_until;
+use crate::events::{AxSignal, AxWait};
 use std::time::Duration;
 
 /// The Name Box's accessibility identifier.
 const NAME_BOX_ID: &str = "pos_window";
 /// How long each step waits for its read-back.
 const STEP_WAIT: Duration = Duration::from_millis(1500);
-const POLL: Duration = Duration::from_millis(30);
 
 /// What a Calc `set_value` addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,11 +95,6 @@ pub(super) unsafe fn target_of(pid: i32, element: AXUIElementRef) -> Option<Calc
     .then_some(target)
 }
 
-/// Poll `check` until it holds or [`STEP_WAIT`] runs out.
-fn wait_for(mut check: impl FnMut() -> bool) -> bool {
-    poll_until(STEP_WAIT, POLL, || check().then_some(())).is_some()
-}
-
 /// The Name Box when it has keyboard focus. Focus sits on the combo box
 /// itself or on its text area.
 fn focused_name_box(pid: i32) -> Option<Ax> {
@@ -116,21 +110,24 @@ fn focused_name_box(pid: i32) -> Option<Ax> {
 /// window as the app's key window. Errors name the step that did not take.
 pub(super) fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> anyhow::Result<()> {
     use crate::input::keyboard::{press_key, type_text_with_delay};
+    let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
     press_key(pid, "f5", &["cmd", "shift"])?;
-    let Some(name_box) = poll_until(STEP_WAIT, POLL, || focused_name_box(pid)) else {
+    let Some(name_box) = wait.until(STEP_WAIT, |_| focused_name_box(pid)) else {
         anyhow::bail!("the Name Box did not take focus after Cmd+Shift+F5");
     };
     press_key(pid, "a", &["cmd"])?;
     for ch in address.chars() {
         press_key(pid, &ch.to_ascii_lowercase().to_string(), &[])?;
     }
+    let wait = AxWait::arm(pid, &[AxSignal::FocusedElement, AxSignal::Value]);
     press_key(pid, "return", &[])?;
     let shown = || unsafe { copy_string_attr(*name_box, "AXValue") };
-    let arrived = wait_for(|| {
-        focused_name_box(pid).is_none()
-            && shown().is_some_and(|shown| shown.eq_ignore_ascii_case(address))
+    let arrived = wait.until(STEP_WAIT, |_| {
+        (focused_name_box(pid).is_none()
+            && shown().is_some_and(|shown| shown.eq_ignore_ascii_case(address)))
+        .then_some(())
     });
-    if !arrived {
+    if arrived.is_none() {
         let shown = shown().unwrap_or_default();
         anyhow::bail!("the Name Box shows {shown:?} instead of {address} after Return");
     }
@@ -154,14 +151,18 @@ pub(super) fn go_to_and_type(pid: i32, address: &str, text: Option<&str>) -> any
 /// # Safety
 ///
 /// `element` must be a live `AXUIElementRef`.
-pub(super) unsafe fn read_back(element: AXUIElementRef, expected: &str) -> Option<String> {
+pub(super) unsafe fn read_back(
+    pid: i32,
+    element: AXUIElementRef,
+    expected: &str,
+) -> Option<String> {
     let mut last = None;
-    wait_for(|| {
+    AxWait::arm(pid, &[AxSignal::Value]).until(STEP_WAIT, |_| {
         last = cell_text(
             copy_string_attr(element, "AXValue"),
             copy_string_attr(element, "AXRole").is_some(),
         );
-        last.as_deref() == Some(expected)
+        (last.as_deref() == Some(expected)).then_some(())
     });
     last
 }

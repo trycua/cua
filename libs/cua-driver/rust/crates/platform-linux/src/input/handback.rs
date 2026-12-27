@@ -576,13 +576,22 @@ impl FocusGuardReport {
         v
     }
 
-    /// A `window_change` evidence item when the target application mapped or
-    /// focused one of its own windows, or closed the one holding the focus:
-    /// the public action contract keeps `evidence[]`, while the flat guard
-    /// fields are reduced away.
-    pub fn evidence_item(&self) -> Option<serde_json::Value> {
+    /// Publish the report beside the facts of a call or refusal.
+    pub fn add_to(&self, fields: &mut serde_json::Value) {
+        for (key, value) in self.to_json().as_object().into_iter().flatten() {
+            fields[key] = value.clone();
+        }
+        if let Some(detail) = self.evidence() {
+            fields["evidence"] = json!([{"kind": "window_change", "detail": detail}]);
+        }
+    }
+
+    /// The window change to publish as evidence when the target application
+    /// mapped or focused one of its own windows, or closed the one holding
+    /// the focus.
+    pub fn evidence(&self) -> Option<String> {
         let own = self.same_app_window.as_ref();
-        let detail = match (self.closed_window, self.modal_for) {
+        Some(match (self.closed_window, self.modal_for) {
             (Some(closed), _) => format!(
                 "window {closed}, which held the focus, was closed by the action{}",
                 own.map_or_else(String::new, |w| format!("; the focus moved to {w}"))
@@ -596,8 +605,7 @@ impl FocusGuardReport {
                 format!("the application opened and focused its own window {}", own?)
             }
             (None, None) => format!("the application opened its own window {}", own?),
-        };
-        Some(json!({ "kind": "window_change", "detail": detail }))
+        })
     }
 
     /// One sentence for the tool's text content; empty when nothing moved.
@@ -1077,7 +1085,7 @@ mod tests {
         assert_eq!(json["focus_outcome"], "restored");
         assert_eq!(json["grab_held_by"], 42);
         assert_eq!(json["focus_changes"][0], "focus 0x1->0x2");
-        assert!(report.evidence_item().is_none());
+        assert!(report.evidence().is_none());
         let summary = report.summary();
         assert!(summary.contains("restored"), "{summary}");
         assert!(summary.contains("pid 42"), "{summary}");
@@ -1110,12 +1118,8 @@ mod tests {
         assert_eq!(json["focus_outcome"], "same_app_dialog");
         assert_eq!(json["app_window_opened"]["window_id"], 2);
         assert_eq!(json["app_window_opened"]["focused"], true);
-        let evidence = report.evidence_item().expect("window_change evidence");
-        assert_eq!(evidence["kind"], "window_change");
-        assert!(evidence["detail"]
-            .as_str()
-            .unwrap()
-            .contains("Brightness-Contrast"));
+        let evidence = report.evidence().expect("window_change evidence");
+        assert!(evidence.contains("Brightness-Contrast"));
         let summary = report.summary();
         assert!(summary.contains("same_app_dialog"), "{summary}");
         assert!(summary.contains("Brightness-Contrast"), "{summary}");
@@ -1134,7 +1138,7 @@ mod tests {
         };
         assert!(report.outcome().is_none());
         assert!(report.summary().contains("Format Cells"));
-        assert!(report.evidence_item().is_some());
+        assert!(report.evidence().is_some());
     }
 
     #[test]
@@ -1154,8 +1158,8 @@ mod tests {
         assert_eq!(report.outcome(), Some("window_closed"));
         assert_eq!(report.to_json()["focus_outcome"], "window_closed");
         assert_eq!(report.to_json()["focus_window_closed"], 2);
-        let evidence = report.evidence_item().unwrap();
-        assert!(evidence["detail"].as_str().unwrap().contains("closed"));
+        let evidence = report.evidence().unwrap();
+        assert!(evidence.contains("closed"));
         assert!(report.summary().contains("window_closed"));
         assert!(!report.summary().contains("not_restored"));
     }
@@ -1178,8 +1182,8 @@ mod tests {
         let json = report.to_json();
         assert_eq!(json["focus_outcome"], "modal_dialog");
         assert_eq!(json["focus_modal_for"], 1);
-        let evidence = report.evidence_item().unwrap();
-        assert!(evidence["detail"].as_str().unwrap().contains("Confirm"));
+        let evidence = report.evidence().unwrap();
+        assert!(evidence.contains("Confirm"));
         let summary = report.summary();
         assert!(summary.contains("modal_dialog"), "{summary}");
         assert!(!summary.contains("not_restored"), "{summary}");

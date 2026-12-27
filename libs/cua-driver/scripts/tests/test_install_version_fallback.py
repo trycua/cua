@@ -179,7 +179,7 @@ def test_windows_installer_does_not_fall_back_for_an_explicit_version_pin() -> N
 
 
 def test_windows_installer_adopts_the_version_that_actually_downloaded() -> None:
-    """A fallback changes the install path and the cursor-theme capability check.
+    """A fallback changes the install path.
 
     Get-ReleaseAsset therefore returns the resolved version, and the caller must
     re-derive $versionedDir from it before staging anything.

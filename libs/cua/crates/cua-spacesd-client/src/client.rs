@@ -10,6 +10,7 @@ use crate::{
 };
 use cua_proto::env::v1::{
     self as pb, accessibility_service_client::AccessibilityServiceClient,
+    agent_runs_service_client::AgentRunsServiceClient,
     computer_service_client::ComputerServiceClient, driver_service_client::DriverServiceClient,
     filesystem_service_client::FilesystemServiceClient,
     host_snapshots_service_client::HostSnapshotsServiceClient,
@@ -417,6 +418,8 @@ impl SpacesdClient {
         system, SystemServiceClient);
     raw_client!(/// Raw `ProcessService` client.
         process, ProcessServiceClient);
+    raw_client!(/// Raw `AgentRunsService` client (the records of agent runs).
+        agent_runs, AgentRunsServiceClient);
     raw_client!(/// Raw `FilesystemService` client.
         filesystem, FilesystemServiceClient);
     raw_client!(/// Raw `ComputerService` client.

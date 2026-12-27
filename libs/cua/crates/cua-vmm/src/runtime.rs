@@ -193,6 +193,19 @@ pub trait Runtime: Send + Sync {
     /// Stop (if running) and permanently remove an instance and its state.
     async fn delete(&self, name: &str) -> Result<()>;
 
+    /// Remove orphaned per-instance host state for `name` (such as metadata
+    /// left behind by a failed create) after every backend has confirmed the
+    /// instance itself does not exist.
+    ///
+    /// Must never install, start, or spawn a stopped engine or daemon. Returns
+    /// `Ok(true)` if orphaned state was found and removed, or `Ok(false)` when
+    /// nothing was removed (including for backends without separate host-side
+    /// per-instance state).
+    async fn cleanup_orphan(&self, name: &str) -> Result<bool> {
+        let _ = name;
+        Ok(false)
+    }
+
     /// Stop (if running) and permanently remove `name` only when it was created
     /// or claimed by the attempt carrying `create_id` ([`crate::LABEL_CREATE`]).
     ///

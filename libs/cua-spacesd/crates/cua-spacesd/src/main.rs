@@ -464,9 +464,8 @@ fn main() {
     }
     // `serve` and `join` build the desktop provider, whose macOS driver
     // registry initializes the agent-cursor overlay when there is a GUI
-    // session. That overlay only runs (and only fires the arrivals an
-    // animated click waits for) on the OS main thread, so the daemon runs on
-    // a spawned thread and main enters the AppKit loop once the registry
+    // session. That overlay only runs on the OS main thread, so the daemon runs
+    // on a spawned thread and main enters the AppKit loop once the registry
     // exists, the same shape as `legacy::main`.
     #[cfg(target_os = "macos")]
     if matches!(command, Command::Serve(_) | Command::Join(_)) {

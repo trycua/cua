@@ -43,6 +43,7 @@ from cua_sandbox.image import Image
 from cua_sandbox.runtime.base import Runtime, RuntimeInfo
 from cua_sandbox.runtime.images import DEFAULT_API_PORT, SPACESD_PORT
 from cua_sandbox.runtime.native import NativeRuntime, is_native_state
+from cua_sandbox.runtime.qemu_installer import normalize_qemu_arch
 
 QEMU_VNC_PORT = 8006
 
@@ -90,21 +91,22 @@ _active_session_overlay: ContextVar[
 ] = ContextVar("_active_session_overlay", default=None)
 
 
-def _unlink_session_disk(session_disk: Path) -> None:
-    """Delete a single tracked session overlay, logging any OS error."""
+def _unlink_session_disk(session_disk: Path, *, label: str = "session disk") -> None:
+    """Delete a single tracked session file, logging any OS error."""
     try:
         session_disk.unlink(missing_ok=True)
-        logger.info(f"Removed session disk: {session_disk}")
+        logger.info(f"Removed {label}: {session_disk}")
     except OSError as exc:
-        logger.warning(f"Could not remove session disk {session_disk}: {exc}")
+        logger.warning(f"Could not remove {label} {session_disk}: {exc}")
 
 
 def _remove_session_disk(
     session_disks: dict[str, Path],
     name: str,
     retired_disks: Optional[dict[str, set[Path]]] = None,
+    session_sidecars: Optional[dict[Path, Path]] = None,
 ) -> None:
-    """Delete the overlay(s) recorded for ``name``, if any."""
+    """Delete the overlay(s) and owned sidecar(s) recorded for ``name``, if any."""
     paths: list[Path] = []
     session_disk = session_disks.pop(name, None)
     if session_disk is not None:
@@ -112,7 +114,10 @@ def _remove_session_disk(
     if retired_disks is not None:
         paths.extend(retired_disks.pop(name, ()))
     for path in paths:
+        sidecar = session_sidecars.pop(path, None) if session_sidecars is not None else None
         _unlink_session_disk(path)
+        if sidecar is not None:
+            _unlink_session_disk(sidecar, label="session sidecar")
 
 
 def _commit_session_disk(
@@ -120,10 +125,19 @@ def _commit_session_disk(
     name: str,
     created_overlay: Optional[Path],
     retired_disks: Optional[dict[str, set[Path]]] = None,
+    *,
+    session_sidecars: Optional[dict[Path, Path]] = None,
+    created_sidecar: Optional[Path] = None,
 ) -> None:
-    """Record ``created_overlay`` for ``name`` after a start completes."""
+    """Record ``created_overlay`` (and optional sidecar) for ``name`` after start completes."""
     if created_overlay is None:
-        session_disks.pop(name, None)
+        previous = session_disks.pop(name, None)
+        if session_sidecars is not None:
+            if previous is not None:
+                session_sidecars.pop(previous, None)
+            if retired_disks is not None:
+                for retired in retired_disks.get(name, ()):
+                    session_sidecars.pop(retired, None)
         if retired_disks is not None:
             retired_disks.pop(name, None)
         return
@@ -135,6 +149,11 @@ def _commit_session_disk(
         if not retired_disks[name]:
             retired_disks.pop(name, None)
     session_disks[name] = created_overlay
+    if session_sidecars is not None:
+        if created_sidecar is not None:
+            session_sidecars[created_overlay] = created_sidecar
+        else:
+            session_sidecars.pop(created_overlay, None)
 
 
 def _release_session_disk(
@@ -142,17 +161,35 @@ def _release_session_disk(
     name: str,
     created_overlay: Optional[Path],
     retired_disks: Optional[dict[str, set[Path]]] = None,
+    *,
+    session_sidecars: Optional[dict[Path, Path]] = None,
+    created_sidecar: Optional[Path] = None,
 ) -> None:
-    """Remove only the ``created_overlay`` owned by a failed ``start()`` call."""
+    """Remove only the overlay (and optional sidecar) owned by a failed ``start()`` call."""
     if created_overlay is None:
+        if created_sidecar is not None:
+            _unlink_session_disk(created_sidecar, label="session sidecar")
         return
+    removed = False
     if session_disks.get(name) == created_overlay:
         session_disks.pop(name, None)
+        removed = True
     if retired_disks is not None and name in retired_disks:
-        retired_disks[name].discard(created_overlay)
+        if created_overlay in retired_disks[name]:
+            retired_disks[name].discard(created_overlay)
+            removed = True
         if not retired_disks[name]:
             retired_disks.pop(name, None)
+    if session_sidecars is not None and (
+        removed
+        or (
+            created_sidecar is not None and session_sidecars.get(created_overlay) == created_sidecar
+        )
+    ):
+        session_sidecars.pop(created_overlay, None)
     _unlink_session_disk(created_overlay)
+    if created_sidecar is not None:
+        _unlink_session_disk(created_sidecar, label="session sidecar")
 
 
 def _owned_overlay_path(
@@ -215,10 +252,18 @@ def _set_vm_backend(owner: Any, name: str, *, native: bool) -> None:
 
 
 def _remove_native_session_disk(owner: Any, name: str) -> None:
-    """Delete any tracked overlay(s) for ``name`` on the cached native runtime."""
+    """Delete any tracked overlay(s) and ephemeral flag for ``name`` on the cached native runtime."""
     native = getattr(owner, "_native", None)
     if native is not None:
         native._remove_session_disk(name)
+        native._ephemeral_by_name.pop(name, None)
+
+
+def _clear_legacy_tracking(owner: Any, name: str) -> None:
+    """Remove tracked legacy overlays/sidecars and any stale native overlay for ``name``."""
+    owner._remove_session_disk(name)
+    _remove_native_session_disk(owner, name)
+    owner._legacy_names = getattr(owner, "_legacy_names", set()) - {name}
 
 
 def _close_process(proc: subprocess.Popen) -> None:
@@ -377,6 +422,21 @@ _UEFI_FIRMWARE_CANDIDATES: list[tuple[str, str]] = [
     ("/usr/share/qemu/edk2-x86_64-code.fd", "/usr/share/qemu/edk2-i386-vars.fd"),
 ]
 
+# UEFI firmware for aarch64 guests, in the order cua-vmm searches (firmware.rs).
+# Relative paths are tried against the QEMU prefix (<bin>/..) and then against the
+# directory of the binary. No vars template means the firmware boots with -bios.
+_AARCH64_UEFI_FIRMWARE_CANDIDATES: list[tuple[str, str]] = [
+    ("share/qemu/edk2-aarch64-code.fd", "share/qemu/edk2-arm-vars.fd"),
+    ("share/edk2-aarch64-code.fd", "share/edk2-arm-vars.fd"),
+    ("/usr/share/AAVMF/AAVMF_CODE.fd", "/usr/share/AAVMF/AAVMF_VARS.fd"),
+    ("/usr/share/qemu/edk2-aarch64-code.fd", "/usr/share/qemu/edk2-arm-vars.fd"),
+    (
+        "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",
+        "/usr/share/edk2/aarch64/vars-template-pflash.raw",
+    ),
+    ("/usr/share/qemu-efi-aarch64/QEMU_EFI.fd", ""),
+]
+
 
 def _netdev(forwards: str, *, restrict: bool = False) -> str:
     """The ``-netdev`` value: user-mode NAT with ``forwards`` (``hostfwd=...``).
@@ -408,8 +468,131 @@ def _find_free_vnc_display(start: int = 0, span: int = 64) -> int:
     return start
 
 
-def _locate_uefi_firmware(qemu_dir: Path) -> tuple[Optional[Path], Optional[Path]]:
-    """Return the first (OVMF code, matching vars template) pair present on this host."""
+def _accel_args(
+    arch: str, *, enable: bool = True, allow_whpx: bool = True
+) -> tuple[bool, list[str]]:
+    """Return (hardware accelerated, QEMU accelerator flags) for a guest of *arch*.
+
+    HVF, KVM and WHPX only virtualise the host's own architecture; every other
+    guest runs under TCG.
+    """
+    from cua_sandbox.runtime.compat import _has_kvm
+
+    host_machines = {"aarch64": ("arm64", "aarch64"), "x86_64": ("x86_64", "amd64")}
+    if enable and _plat.machine().lower() in host_machines.get(arch, ()):
+        system = _plat.system()
+        if system == "Darwin":
+            return True, ["-accel", "hvf"]
+        if system == "Windows":
+            if allow_whpx:
+                return True, ["-accel", "whpx"]
+        elif _has_kvm():
+            return True, ["-enable-kvm"]
+        else:
+            logger.warning("/dev/kvm is missing or not accessible; using slow TCG emulation")
+    return False, ["-accel", "tcg"]
+
+
+def _machine_args(arch: str, hw_accel: bool) -> list[str]:
+    """The ``-machine`` and ``-cpu`` flags for a guest of *arch* (as cua-vmm's args.rs)."""
+    if arch == "aarch64":
+        return ["-machine", "virt", "-cpu", "host" if hw_accel else "max"]
+    return ["-machine", "q35,smm=off", "-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"]
+
+
+def _aarch64_device_args(
+    disk_path: str | Path, disk_fmt: str, *, os_type: str, iso_path: Optional[str] = None
+) -> list[str]:
+    """Disk, display, input and install ISO for the ``virt`` machine (as cua-vmm's args.rs).
+
+    ``virt`` has no IDE, VGA or PS/2: without these devices VNC shows nothing and
+    takes no input, and ``-cdrom`` has no bus. Windows has no inbox virtio drivers,
+    so it gets NVMe, ramfb and a USB CD.
+    """
+    windows = os_type == "windows"
+    args = ["-drive", f"file={disk_path},if=none,id=disk0,format={disk_fmt}"]
+    if windows:
+        args += ["-device", "nvme,drive=disk0,serial=cua-disk0,bootindex=1", "-device", "ramfb"]
+    else:
+        args += [
+            "-device",
+            "virtio-blk-pci,drive=disk0,bootindex=1",
+            "-device",
+            "virtio-gpu-pci",
+            "-device",
+            "virtio-rng-pci",
+        ]
+    args += ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]
+    if iso_path:
+        args += [
+            "-drive",
+            f"file={iso_path},if=none,id=cd0,format=raw,readonly=on,media=cdrom",
+        ]
+        if windows:
+            args += ["-device", "usb-storage,drive=cd0,bus=xhci.0,bootindex=0"]
+        else:
+            args += [
+                "-device",
+                "virtio-scsi-pci,id=scsi0",
+                "-device",
+                "scsi-cd,drive=cd0,bootindex=0",
+            ]
+    return args
+
+
+def _require_aarch64_firmware(qemu_dir: Path) -> tuple[Path, Optional[Path]]:
+    """Locate aarch64 UEFI firmware; ``virt`` has no built-in BIOS to fall back to."""
+    code, vars_template = _locate_uefi_firmware(qemu_dir, "aarch64")
+    if code is None:
+        raise RuntimeError(
+            "No UEFI firmware for aarch64 guests was found, and they cannot boot without it. "
+            "Install it:\n"
+            "  Debian/Ubuntu:  sudo apt install qemu-efi-aarch64\n"
+            "  Fedora/RHEL:    sudo dnf install edk2-aarch64\n"
+            "  macOS:          brew install qemu"
+        )
+    return code, vars_template
+
+
+def _aarch64_firmware_args(code: Path, efivars: Optional[Path]) -> list[str]:
+    """Firmware flags: a pflash pair, or ``-bios`` when there is no variable store."""
+    if efivars is None:
+        return ["-bios", str(code)]
+    return [
+        "-drive",
+        f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
+        "-drive",
+        f"if=pflash,format=qcow2,unit=1,file={efivars}",
+    ]
+
+
+def _create_qcow2_efivars(template: Path, efivars: Path) -> None:
+    """Create an aarch64 variable store. qcow2, because savevm refuses writable raw pflash."""
+    from cua_sandbox.builder.overlay import _qemu_img
+
+    result = subprocess.run(
+        [_qemu_img(), "convert", "-f", "raw", "-O", "qcow2", str(template), str(efivars)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        efivars.unlink(missing_ok=True)
+        raise RuntimeError(f"Could not create the UEFI variable store: {result.stderr}")
+
+
+def _locate_uefi_firmware(
+    qemu_dir: Path, arch: str = "x86_64"
+) -> tuple[Optional[Path], Optional[Path]]:
+    """Return the first (UEFI code, matching vars template) pair present on this host."""
+    if arch == "aarch64":
+        for code_name, vars_name in _AARCH64_UEFI_FIRMWARE_CANDIDATES:
+            # Joining an absolute candidate onto a prefix yields the candidate itself.
+            for prefix in (qemu_dir.parent, qemu_dir):
+                code = prefix / code_name
+                if code.exists():
+                    template = prefix / vars_name if vars_name else None
+                    return code, template if template and template.exists() else None
+        return None, None
     for code_name, vars_name in _UEFI_FIRMWARE_CANDIDATES:
         code = Path(code_name) if code_name.startswith("/") else qemu_dir / code_name
         if not code.exists():
@@ -461,7 +644,7 @@ class QEMUBaremetalRuntime(Runtime):
         self.vnc_display = vnc_display
         self.memory_mb = memory_mb
         self.cpu_count = cpu_count
-        self.arch = arch
+        self.arch: str = normalize_qemu_arch(arch)
         self.qmp_port = qmp_port
         self.use_qmp_transport = use_qmp_transport
         self.extra_args = extra_args or []
@@ -470,6 +653,7 @@ class QEMUBaremetalRuntime(Runtime):
         # Overlays this runtime created for ephemeral VMs, the only disks it may delete.
         self._session_disks: dict[str, Path] = {}
         self._retired_session_disks: dict[str, set[Path]] = {}
+        self._session_sidecars: dict[Path, Path] = {}
         self._native: Optional[NativeQEMURuntime] = None
         self._native_names: set[str] = set()
         self._legacy_names: set[str] = set()
@@ -498,6 +682,15 @@ class QEMUBaremetalRuntime(Runtime):
                 raise RuntimeError(f"qemu-img create failed: {result.stderr}")
         return disk_path
 
+    def _check_arch(self, image: Image) -> None:
+        """Refuse guests this launcher has no machine definition for."""
+        supported = ("x86_64",) if image.os_type == "android" else ("x86_64", "aarch64")
+        if self.arch not in supported:
+            raise ValueError(
+                f"Bare-metal QEMU cannot boot {image.os_type} guests with arch={self.arch!r}; "
+                f"supported: {', '.join(supported)}"
+            )
+
     def _native_runtime(self) -> NativeQEMURuntime:
         return _get_native_runtime(self)
 
@@ -511,10 +704,11 @@ class QEMUBaremetalRuntime(Runtime):
             image, opts, use_qmp=self.use_qmp_transport, extra=bool(self.extra_args)
         ):
             native = self._native_runtime()
-            native.ephemeral = ephemeral
             info = await native.start(image, name, ephemeral=ephemeral, **opts)
             _set_vm_backend(self, name, native=True)
             return info
+
+        self._check_arch(image)
 
         # The SDK-backed path above takes the readiness budget; this one waits
         # on its own timeouts.
@@ -541,6 +735,7 @@ class QEMUBaremetalRuntime(Runtime):
             disk_path = opts.get("disk_path") or image._disk_path
 
         created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
+        created_efivars: Optional[Path] = None
 
         proc: Optional[subprocess.Popen] = None
         daemonized = False
@@ -596,21 +791,32 @@ class QEMUBaremetalRuntime(Runtime):
                 disk_ext, "raw"
             )
 
-            # Locate OVMF UEFI firmware for Windows VMs
+            # Locate UEFI firmware: every aarch64 guest needs it, and x86_64 Windows
             qemu_dir = Path(self._qemu_bin()).parent
-            ovmf_code, vars_template = (
-                _locate_uefi_firmware(qemu_dir) if image.os_type == "windows" else (None, None)
-            )
+            is_aarch64 = self.arch == "aarch64"
+            if is_aarch64:
+                ovmf_code, vars_template = _require_aarch64_firmware(qemu_dir)
+            elif image.os_type == "windows":
+                ovmf_code, vars_template = _locate_uefi_firmware(qemu_dir)
+            else:
+                ovmf_code, vars_template = None, None
+            # aarch64 firmware without a vars template boots with -bios
+            needs_efivars = ovmf_code and not (is_aarch64 and vars_template is None)
 
             # EFI vars - one pflash file per VM, named after its disk. A single shared
             # sessions/efivars.fd would be mapped writable into every concurrent UEFI
             # guest at once, so they would clobber each other's boot variables.
             efivars = Path(disk_path).with_suffix(".efivars.fd")
-            if ovmf_code and not efivars.exists():
-                import shutil as _shutil
-
-                if vars_template is not None:
-                    _shutil.copy2(vars_template, efivars)
+            if needs_efivars and not efivars.exists() and not efivars.is_symlink():
+                if (
+                    created_overlay is not None
+                    and Path(os.path.abspath(disk_path)) == created_overlay
+                ):
+                    created_efivars = Path(os.path.abspath(efivars))
+                if is_aarch64 and vars_template is not None:
+                    _create_qcow2_efivars(vars_template, efivars)
+                elif vars_template is not None:
+                    shutil.copy2(vars_template, efivars)
                 else:
                     efivars.write_bytes(b"\x00" * (256 * 1024))
 
@@ -631,22 +837,27 @@ class QEMUBaremetalRuntime(Runtime):
                     restrict=restrict,
                 )
             else:
+                # WHPX has MMIO bugs with OVMF pflash - use TCG for UEFI VMs
+                hw_accel, accel_args = _accel_args(
+                    self.arch, enable=enable_kvm, allow_whpx=not ovmf_code
+                )
                 cmd = [
                     self._qemu_bin(),
                     "-name",
                     name,
-                    "-machine",
-                    "q35,smm=off",
+                    *_machine_args(self.arch, hw_accel),
                     "-m",
                     str(memory),
                     "-smp",
                     str(cpus),
-                    "-cpu",
-                    "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
                 ]
 
-                # UEFI firmware (Windows requires this)
-                if ovmf_code:
+                if is_aarch64:
+                    cmd += _aarch64_firmware_args(ovmf_code, efivars if needs_efivars else None)
+                    cmd += _aarch64_device_args(
+                        disk_path, disk_fmt, os_type=image.os_type, iso_path=self._iso_path
+                    )
+                elif ovmf_code:
                     cmd += [
                         "-drive",
                         f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
@@ -654,9 +865,10 @@ class QEMUBaremetalRuntime(Runtime):
                         f"if=pflash,format=raw,file={efivars}",
                     ]
 
+                if not is_aarch64:
+                    cmd += ["-drive", f"file={disk_path},format={disk_fmt},if=virtio"]
+
                 cmd += [
-                    "-drive",
-                    f"file={disk_path},format={disk_fmt},if=virtio",
                     "-netdev",
                     _netdev(
                         f"hostfwd=tcp:127.0.0.1:{hostfwd_port}-:{guest_port}{extra_hostfwd}",
@@ -672,28 +884,13 @@ class QEMUBaremetalRuntime(Runtime):
                 if _plat.system() != "Windows":
                     cmd.append("-daemonize")
 
-                if enable_kvm:
-                    if _plat.system() == "Darwin":
-                        host_arm = _plat.machine() in ("arm64", "aarch64")
-                        guest_x86 = self.arch == "x86_64"
-                        if host_arm and guest_x86:
-                            # Apple Silicon can't HVF-accelerate x86_64 guests
-                            cmd += ["-accel", "tcg"]
-                        else:
-                            cmd += ["-accel", "hvf"]
-                    elif _plat.system() != "Windows":
-                        cmd.append("-enable-kvm")
-                    elif ovmf_code:
-                        # WHPX has MMIO bugs with OVMF pflash - use TCG for UEFI VMs
-                        cmd += ["-accel", "tcg"]
-                    else:
-                        cmd += ["-accel", "whpx"]
+                cmd += accel_args
 
                 # QMP socket - always enabled for VM management (suspend/resume)
                 cmd += ["-qmp", f"tcp:127.0.0.1:{qmp_port},server,nowait"]
 
-            # Attach ISO as CD-ROM if booting from an ISO file
-            if self._iso_path:
+            # Attach ISO as CD-ROM if booting from an ISO file (aarch64 attached it above)
+            if self._iso_path and not is_aarch64:
                 cmd += ["-cdrom", self._iso_path, "-boot", "d"]
 
             cmd.extend(self.extra_args)
@@ -749,6 +946,7 @@ class QEMUBaremetalRuntime(Runtime):
                     vnc_port=5900 + vnc_display,
                     qmp_port=qmp_port,
                     disk_path=str(disk_path) if disk_path else None,
+                    iso_path=str(self._iso_path) if self._iso_path else None,
                     os_type=image.os_type,
                     vnc_display=vnc_display,
                     memory_mb=memory,
@@ -766,14 +964,24 @@ class QEMUBaremetalRuntime(Runtime):
                     self._stop_daemonized(name)
             finally:
                 _release_session_disk(
-                    self._session_disks, name, created_overlay, self._retired_session_disks
+                    self._session_disks,
+                    name,
+                    created_overlay,
+                    self._retired_session_disks,
+                    session_sidecars=self._session_sidecars,
+                    created_sidecar=created_efivars,
                 )
             raise
 
         if proc is not None:
             self._processes[name] = proc
         _commit_session_disk(
-            self._session_disks, name, created_overlay, self._retired_session_disks
+            self._session_disks,
+            name,
+            created_overlay,
+            self._retired_session_disks,
+            session_sidecars=self._session_sidecars,
+            created_sidecar=created_efivars,
         )
         _set_vm_backend(self, name, native=False)
         return info
@@ -841,20 +1049,15 @@ class QEMUBaremetalRuntime(Runtime):
             str(cpus),
         ]
 
-        # CPU config — use HVF on macOS (aarch64 only), KVM on Linux, TCG fallback
-        if _plat.system() == "Darwin":
-            # HVF only works when host and guest arch match.
-            # Apple Silicon (arm64) can't HVF-accelerate x86_64 guests.
-            host_arm = _plat.machine() in ("arm64", "aarch64")
-            guest_x86 = self.arch == "x86_64"
-            if enable_kvm and not (host_arm and guest_x86):
-                cmd += ["-cpu", "host", "-accel", "hvf"]
-            else:
-                cmd += ["-cpu", "max", "-accel", "tcg"]
-        elif enable_kvm and _plat.system() != "Windows":
-            cmd += ["-cpu", "host", "-enable-kvm"]
+        # Android-x86 needs a newer CPU model under TCG on macOS
+        hw_accel, accel_args = _accel_args(self.arch, enable=enable_kvm, allow_whpx=False)
+        if hw_accel:
+            cmd += ["-cpu", "host"]
+        elif _plat.system() == "Darwin":
+            cmd += ["-cpu", "max"]
         else:
             cmd += ["-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"]
+        cmd += accel_args
 
         # Disk — Android-x86 image
         cmd += ["-drive", f"file={disk_path},format={disk_fmt},if=virtio"]
@@ -895,8 +1098,10 @@ class QEMUBaremetalRuntime(Runtime):
         return cmd
 
     def _remove_session_disk(self, name: str) -> None:
-        """Delete the overlay this runtime created for ``name``, if any."""
-        _remove_session_disk(self._session_disks, name, self._retired_session_disks)
+        """Delete the overlay and sidecar this runtime created for ``name``, if any."""
+        _remove_session_disk(
+            self._session_disks, name, self._retired_session_disks, self._session_sidecars
+        )
 
     def _stop_daemonized(self, name: str) -> None:
         try:
@@ -915,14 +1120,20 @@ class QEMUBaremetalRuntime(Runtime):
     async def stop(self, name: str) -> None:
         if self._is_native(name):
             try:
-                await self._native_runtime().delete(name)
+                await self._native_runtime().stop(name)
             finally:
                 if name not in getattr(self, "_legacy_names", set()):
                     self._remove_session_disk(name)
             return
+        proc = self._processes.get(name)
+
+        def _cleanup_legacy() -> None:
+            if proc is not None and self._processes.get(name) is proc:
+                self._processes.pop(name, None)
+            _clear_legacy_tracking(self, name)
+
         try:
             # Try to kill tracked process first
-            proc = self._processes.pop(name, None)
             if proc and proc.poll() is None:
                 _close_process(proc)
             else:
@@ -930,10 +1141,14 @@ class QEMUBaremetalRuntime(Runtime):
                     _close_process(proc)
                 # Fallback: find by name
                 self._stop_daemonized(name)
-        finally:
-            self._remove_session_disk(name)
-            _remove_native_session_disk(self, name)
-            self._legacy_names = getattr(self, "_legacy_names", set()) - {name}
+        except Exception:
+            _cleanup_legacy()
+            raise
+        # Let non-Exception BaseException (e.g. KeyboardInterrupt) propagate without
+        # unlinking files or dropping tracking while QEMU may still run, so a
+        # subsequent stop() call can safely retry cleanup.
+
+        _cleanup_legacy()
 
         from cua_sandbox import sandbox_state
 
@@ -993,6 +1208,7 @@ class QEMUBaremetalRuntime(Runtime):
 
         if self._is_native(name):
             return await self._native_runtime().resume(image, name, **opts)
+        self._check_arch(image)
         state = sandbox_state.load(name)
         if state is None:
             raise ValueError(f"No state file found for sandbox '{name}'. Cannot resume.")
@@ -1011,21 +1227,18 @@ class QEMUBaremetalRuntime(Runtime):
         qmp_port = state.get("qmp_port", self.qmp_port)
 
         # Rebuild minimal QEMU command with -loadvm
+        qemu_binary = self._qemu_bin()
+        hw_accel, accel_args = _accel_args(self.arch, allow_whpx=False)
         cmd = [
-            self._qemu_bin(),
+            qemu_binary,
             "-name",
             name,
-            "-machine",
-            "q35,smm=off",
+            *_machine_args(self.arch, hw_accel),
             "-m",
             str(memory),
             "-smp",
             str(cpus),
-            "-cpu",
-            "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
         ]
-
-        import platform as _platform
 
         disk_ext = Path(disk_path).suffix.lower()
         disk_fmt = {".qcow2": "qcow2", ".vhdx": "vhdx", ".raw": "raw", ".img": "raw"}.get(
@@ -1033,9 +1246,22 @@ class QEMUBaremetalRuntime(Runtime):
         )
         guest_port = SPACESD_PORT
 
+        if self.arch == "aarch64":
+            # The snapshot only loads into the machine start() built.
+            code, vars_template = _require_aarch64_firmware(Path(qemu_binary).parent)
+            efivars = Path(disk_path).with_suffix(".efivars.fd") if vars_template else None
+            if efivars is not None and not efivars.exists():
+                raise RuntimeError(
+                    f"Cannot resume '{name}': its UEFI variable store {efivars} is missing."
+                )
+            cmd += _aarch64_firmware_args(code, efivars)
+            cmd += _aarch64_device_args(
+                disk_path, disk_fmt, os_type=image.os_type, iso_path=state.get("iso_path")
+            )
+        else:
+            cmd += ["-drive", f"file={disk_path},format={disk_fmt},if=virtio"]
+
         cmd += [
-            "-drive",
-            f"file={disk_path},format={disk_fmt},if=virtio",
             "-netdev",
             _netdev(
                 f"hostfwd=tcp:127.0.0.1:{api_port}-:{guest_port}",
@@ -1051,18 +1277,10 @@ class QEMUBaremetalRuntime(Runtime):
             "cua-snapshot",
         ]
 
-        if _platform.system() != "Windows":
+        if _plat.system() != "Windows":
             cmd.append("-daemonize")
 
-        # Acceleration
-        if _platform.system() == "Darwin":
-            host_arm = _platform.machine() in ("arm64", "aarch64")
-            if host_arm and self.arch == "x86_64":
-                cmd += ["-accel", "tcg"]
-            else:
-                cmd += ["-accel", "hvf"]
-        elif _platform.system() != "Windows":
-            cmd.append("-enable-kvm")
+        cmd += accel_args
 
         logger.info(f"Resuming bare-metal QEMU from snapshot: {' '.join(cmd)}")
         if "-daemonize" in cmd:
@@ -1192,12 +1410,13 @@ class QEMUWSL2Runtime(Runtime):
         self.vnc_display = vnc_display
         self.memory_mb = memory_mb
         self.cpu_count = cpu_count
-        self.arch = arch
+        self.arch: str = normalize_qemu_arch(arch)
         self.extra_args = extra_args or []
         self._processes: dict[str, subprocess.Popen] = {}
         # Overlays this runtime created for ephemeral VMs, the only disks it may delete.
         self._session_disks: dict[str, Path] = {}
         self._retired_session_disks: dict[str, set[Path]] = {}
+        self._session_sidecars: dict[Path, Path] = {}
         self._native: Optional[NativeQEMURuntime] = None
         self._native_names: set[str] = set()
         self._legacy_names: set[str] = set()
@@ -1274,10 +1493,15 @@ class QEMUWSL2Runtime(Runtime):
         if _native_eligible(image, opts, extra=bool(self.extra_args)):
             # The SDK's QEMU backend runs natively on Windows (WHPX).
             native = self._native_runtime()
-            native.ephemeral = ephemeral
             info = await native.start(image, name, ephemeral=ephemeral, **opts)
             _set_vm_backend(self, name, native=True)
             return info
+
+        if self.arch != "x86_64":
+            raise ValueError(
+                f"QEMURuntime(mode='wsl2') boots x86_64 guests only, got arch={self.arch!r}; "
+                "use mode='bare-metal'"
+            )
 
         from cua_sandbox.builder.build import create_session_disk, has_build_work
 
@@ -1295,6 +1519,7 @@ class QEMUWSL2Runtime(Runtime):
             disk_path = opts.get("disk_path") or image._disk_path
 
         created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
+        created_efivars: Optional[Path] = None
 
         daemonized = False
         try:
@@ -1325,16 +1550,23 @@ class QEMUWSL2Runtime(Runtime):
                 else (None, None)
             )
 
-            # EFI vars - create in same dir as disk (WSL path)
-            efivars_win = Path(disk_path).parent / "efivars.fd"
+            # EFI vars - one pflash file per VM, named after its disk. A single shared
+            # sessions/efivars.fd would be mapped writable into every concurrent UEFI
+            # guest at once, so they would clobber each other's boot variables.
+            efivars_win = Path(disk_path).with_suffix(".efivars.fd")
             wsl_efivars = _win_to_wsl(efivars_win)
-            if ovmf_code and not efivars_win.exists():
+            if ovmf_code and not efivars_win.exists() and not efivars_win.is_symlink():
                 if vars_template is None:
                     raise RuntimeError(
                         f"WSL has UEFI firmware at {ovmf_code} but no matching variable store. "
                         "Install the OVMF package inside the WSL distribution "
                         "(apt install ovmf) so the two halves match."
                     )
+                if (
+                    created_overlay is not None
+                    and Path(os.path.abspath(disk_path)) == created_overlay
+                ):
+                    created_efivars = Path(os.path.abspath(efivars_win))
                 self._wsl(f"cp {vars_template} '{wsl_efivars}'")
 
             # Build QEMU command (runs inside WSL)
@@ -1396,19 +1628,31 @@ class QEMUWSL2Runtime(Runtime):
                     self._stop_daemonized(name)
             finally:
                 _release_session_disk(
-                    self._session_disks, name, created_overlay, self._retired_session_disks
+                    self._session_disks,
+                    name,
+                    created_overlay,
+                    self._retired_session_disks,
+                    session_sidecars=self._session_sidecars,
+                    created_sidecar=created_efivars,
                 )
             raise
 
         _commit_session_disk(
-            self._session_disks, name, created_overlay, self._retired_session_disks
+            self._session_disks,
+            name,
+            created_overlay,
+            self._retired_session_disks,
+            session_sidecars=self._session_sidecars,
+            created_sidecar=created_efivars,
         )
         _set_vm_backend(self, name, native=False)
         return info
 
     def _remove_session_disk(self, name: str) -> None:
-        """Delete the overlay this runtime created for ``name``, if any."""
-        _remove_session_disk(self._session_disks, name, self._retired_session_disks)
+        """Delete the overlay and sidecar this runtime created for ``name``, if any."""
+        _remove_session_disk(
+            self._session_disks, name, self._retired_session_disks, self._session_sidecars
+        )
 
     def _stop_daemonized(self, name: str) -> None:
         try:
@@ -1423,17 +1667,21 @@ class QEMUWSL2Runtime(Runtime):
     async def stop(self, name: str) -> None:
         if self._is_native(name):
             try:
-                await self._native_runtime().delete(name)
+                await self._native_runtime().stop(name)
             finally:
                 if name not in getattr(self, "_legacy_names", set()):
                     self._remove_session_disk(name)
             return
         try:
             self._stop_daemonized(name)
-        finally:
-            self._remove_session_disk(name)
-            _remove_native_session_disk(self, name)
-            self._legacy_names = getattr(self, "_legacy_names", set()) - {name}
+        except Exception:
+            _clear_legacy_tracking(self, name)
+            raise
+        # Let non-Exception BaseException (e.g. KeyboardInterrupt) propagate without
+        # unlinking files or dropping tracking while QEMU may still run, so a
+        # subsequent stop() call can safely retry cleanup.
+
+        _clear_legacy_tracking(self, name)
 
     async def is_ready(self, info: RuntimeInfo, timeout: float = 120) -> bool:
         # Daemon-agnostic: the VM process is up; the interfaces wait for

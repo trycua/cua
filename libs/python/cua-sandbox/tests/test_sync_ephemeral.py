@@ -328,3 +328,126 @@ async def test_sandbox_context_manager_inside_running_loop_keeps_loop_open(monke
     assert events.names == ["create", "body", "click", "destroy"]
     assert all(seen is loop for seen in events.loops)
     assert not loop.is_closed()
+
+
+@pytest.mark.parametrize(
+    "context_factory",
+    [
+        lambda: sync.Sandbox.ephemeral(Image.linux(), local=True),
+        lambda: _pool().ephemeral(),
+        lambda: sync.sandbox(image=Image.linux(), local=True),
+    ],
+)
+def test_proxy_misuse_inside_running_loop_closes_coroutine_without_warning(events, context_factory):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with context_factory() as sb:
+
+            async def call_from_inner_loop() -> None:
+                for call in (
+                    lambda: sb.screenshot(),
+                    lambda: sb.mouse.click(),
+                    lambda: sb.service("mcp").request(),
+                ):
+                    with pytest.raises(RuntimeError, match="running event loop"):
+                        call()
+
+            asyncio.run(call_from_inner_loop())
+        gc.collect()
+
+    assert caught == []
+    assert events.names == ["create", "destroy"]
+
+
+@pytest.mark.parametrize(
+    "context_factory",
+    [
+        lambda: sync.Sandbox.ephemeral(Image.linux(), local=True),
+        lambda: _pool().ephemeral(),
+        lambda: sync.sandbox(image=Image.linux(), local=True),
+    ],
+)
+def test_proxy_misuse_after_exit_closes_coroutine_without_warning(events, context_factory):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with context_factory() as sb:
+            pass
+        for call in (
+            lambda: sb.screenshot(),
+            lambda: sb.mouse.click(),
+            lambda: sb.service("mcp").request(),
+        ):
+            with pytest.raises(RuntimeError, match="closed"):
+                call()
+        gc.collect()
+
+    assert caught == []
+    assert events.names == ["create", "destroy"]
+
+
+def test_sync_proxy_closes_coroutine_when_runner_rejects_it():
+    class AsyncTarget:
+        async def ping(self) -> str:
+            return "pong"
+
+    def reject(_coro):
+        raise RuntimeError("runner refused")
+
+    proxy = sync._SyncProxy(AsyncTarget(), reject)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(RuntimeError, match="runner refused"):
+            proxy.ping()
+        gc.collect()
+
+    assert caught == []
+
+
+async def test_nest_asyncio_apply_failure_closes_coroutine(monkeypatch):
+    nest = types.ModuleType("nest_asyncio")
+
+    def boom() -> None:
+        raise RuntimeError("cannot patch loop")
+
+    nest.apply = boom
+    monkeypatch.setitem(sys.modules, "nest_asyncio", nest)
+
+    async def noop() -> None:
+        pass
+
+    coro = noop()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(RuntimeError, match="cannot patch loop"):
+            sync._run(coro)
+        assert coro.cr_frame is None
+        del coro
+        gc.collect()
+
+    assert caught == []
+
+
+def test_one_loop_runner_closes_unstarted_coroutine_on_rejection():
+    async def noop() -> None:
+        pass
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with sync._one_loop() as run:
+
+            async def call_inside_loop() -> None:
+                coro = noop()
+                with pytest.raises(RuntimeError, match="running event loop"):
+                    run(coro)
+                assert coro.cr_frame is None
+
+            asyncio.run(call_inside_loop())
+
+        after_coro = noop()
+        with pytest.raises(RuntimeError, match="closed"):
+            run(after_coro)
+        assert after_coro.cr_frame is None
+        del after_coro
+        gc.collect()
+
+    assert caught == []

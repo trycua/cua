@@ -420,6 +420,9 @@ fn detect_accelerators() -> Vec<String> {
 mod gpu_free_tests {
     use super::*;
 
+    // `nvidia_gpus_asleep` ignores directory basenames; callers pass hyphenated
+    // fixture names instead of Linux's colon-separated PCI addresses because
+    // `:` is invalid on Windows NTFS.
     fn pci(root: &std::path::Path, addr: &str, vendor: &str, class: &str, status: Option<&str>) {
         let dev = root.join(addr);
         std::fs::create_dir_all(dev.join("power")).unwrap();
@@ -437,23 +440,23 @@ mod gpu_free_tests {
         assert!(!nvidia_gpus_asleep(r), "no NVIDIA GPU at all");
         assert!(!nvidia_gpus_asleep(&r.join("missing")));
         // The integrated GPU drives the display and is awake: it does not count.
-        pci(r, "0000:00:02.0", "0x8086", "0x030000", Some("active"));
+        pci(r, "0000-00-02.0", "0x8086", "0x030000", Some("active"));
         // The NVIDIA GPU's audio function is not a display controller.
-        pci(r, "0000:01:00.1", "0x10de", "0x040300", Some("active"));
-        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("suspended"));
+        pci(r, "0000-01-00.1", "0x10de", "0x040300", Some("active"));
+        pci(r, "0000-01-00.0", "0x10de", "0x030200", Some("suspended"));
         assert!(nvidia_gpus_asleep(r));
-        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("suspending"));
+        pci(r, "0000-01-00.0", "0x10de", "0x030200", Some("suspending"));
         assert!(nvidia_gpus_asleep(r));
-        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("resuming"));
+        pci(r, "0000-01-00.0", "0x10de", "0x030200", Some("resuming"));
         assert!(!nvidia_gpus_asleep(r));
-        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("active"));
+        pci(r, "0000-01-00.0", "0x10de", "0x030200", Some("active"));
         assert!(!nvidia_gpus_asleep(r));
         // Asleep only when every NVIDIA GPU is: a query would wake them all.
-        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("suspended"));
-        pci(r, "0000:02:00.0", "0x10de", "0x030000", Some("active"));
+        pci(r, "0000-01-00.0", "0x10de", "0x030200", Some("suspended"));
+        pci(r, "0000-02-00.0", "0x10de", "0x030000", Some("active"));
         assert!(!nvidia_gpus_asleep(r));
         // No runtime power management: always awake.
-        pci(r, "0000:02:00.0", "0x10de", "0x030000", None);
+        pci(r, "0000-02-00.0", "0x10de", "0x030000", None);
         assert!(!nvidia_gpus_asleep(r));
     }
 

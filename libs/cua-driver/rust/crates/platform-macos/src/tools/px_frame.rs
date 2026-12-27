@@ -12,7 +12,7 @@
 //! window's origin there is nothing to add the local point to, so a missing or
 //! stale window is a refusal.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::Refusal;
 
 use crate::windows::WindowBounds;
 
@@ -42,11 +42,11 @@ pub fn refuse_outside(
     wid: u32,
     (lx, ly): (f64, f64),
     bounds: &WindowBounds,
-) -> Result<(), ToolResult> {
+) -> Result<(), Refusal> {
     if lx >= 0.0 && ly >= 0.0 && lx <= bounds.width && ly <= bounds.height {
         return Ok(());
     }
-    Err(ToolResult::error(format!(
+    Err(Refusal::failed(format!(
         "{tool}: window-local point ({lx:.1}, {ly:.1}) pt lies outside window {wid}'s \
          {:.0}×{:.0} pt frame; background delivery refused. Re-read coordinates from a fresh \
          get_window_state screenshot.",
@@ -395,21 +395,25 @@ fn capture_window_dimensions(
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
-pub fn refusal(error: &PxFrameError) -> ToolResult {
+pub fn refusal(error: &PxFrameError) -> Refusal {
     match error {
-        PxFrameError::WindowNotFound { window_id } => ToolResult::error(format!(
-            "window_id {window_id} has no live frame, so window-local pixels cannot be \
+        PxFrameError::WindowNotFound { window_id } => Refusal::reported(
+            format!(
+                "window_id {window_id} has no live frame, so window-local pixels cannot be \
              translated to screen coordinates. Refusing to dispatch — treating them as \
              screen-absolute would act on whatever is behind the closed window. Call \
              list_windows for a current window_id, then re-snapshot with get_window_state."
-        ))
-        .with_structured(error_structured(error)),
-        PxFrameError::CaptureUnavailable { window_id, reason } => ToolResult::error(format!(
-            "window_id {window_id}'s current capture is unavailable ({reason}), so its \
+            ),
+            error_structured(error),
+        ),
+        PxFrameError::CaptureUnavailable { window_id, reason } => Refusal::reported(
+            format!(
+                "window_id {window_id}'s current capture is unavailable ({reason}), so its \
                  pixel coordinate frame cannot be verified. Refusing to dispatch. Act by \
                  element_token, and call check_permissions if every capture fails."
-        ))
-        .with_structured(error_structured(error)),
+            ),
+            error_structured(error),
+        ),
         PxFrameError::FrameMismatch {
             window_id,
             bounds_width,
@@ -418,14 +422,16 @@ pub fn refusal(error: &PxFrameError) -> ToolResult {
             capture_height,
             scale_x,
             scale_y,
-        } => ToolResult::error(format!(
-            "window_id {window_id}'s capture is {capture_width}x{capture_height}, but its \
+        } => Refusal::reported(
+            format!(
+                "window_id {window_id}'s capture is {capture_width}x{capture_height}, but its \
              WindowServer bounds are {bounds_width:.2}x{bounds_height:.2} points \
              (scale_x={scale_x:.4}, scale_y={scale_y:.4}). These are not one coherent \
              1x/2x frame. Refusing to dispatch. Read the window again with get_window_state, or \
              act by element_token."
-        ))
-        .with_structured(error_structured(error)),
+            ),
+            error_structured(error),
+        ),
     }
 }
 
@@ -475,8 +481,8 @@ pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
 }
 
 /// Resolve the frame off the async path, mapping both the task error and the
-/// refusal onto a `ToolResult` the caller can return directly.
-pub async fn resolve_or_refuse(pid: i32, window_id: u32) -> Result<WindowPxFrame, ToolResult> {
+/// refusal onto a `Refusal` the caller can return directly.
+pub async fn resolve_or_refuse(pid: i32, window_id: u32) -> Result<WindowPxFrame, Refusal> {
     resolve_or_refuse_with_info_and_source(pid, window_id)
         .await
         .map(|(frame, _, _)| frame)
@@ -495,7 +501,7 @@ pub(crate) async fn resolve_or_refuse_with_info_and_source(
         PxFrameSource,
         crate::windows::WindowDescription,
     ),
-    ToolResult,
+    Refusal,
 > {
     match cua_driver_core::desktop_state::spawn_blocking(move || {
         resolve_with_info(Some(pid), window_id)
@@ -504,7 +510,7 @@ pub(crate) async fn resolve_or_refuse_with_info_and_source(
     {
         Ok(Ok(resolved)) => Ok(resolved),
         Ok(Err(e)) => Err(refusal(&e)),
-        Err(e) => Err(ToolResult::error(format!(
+        Err(e) => Err(Refusal::failed(format!(
             "window frame lookup for window_id {window_id} failed: {e}. Not dispatching."
         ))),
     }
@@ -601,8 +607,7 @@ mod tests {
     #[test]
     fn missing_window_refuses_instead_of_treating_local_as_screen_px() {
         let refused = refusal(&PxFrameError::WindowNotFound { window_id: 67340 });
-        assert_eq!(refused.is_error, Some(true));
-        let structured = refused.structured_content.expect("structured refusal");
+        let structured = refused.fields();
         assert_eq!(structured["code"], "px_window_not_found");
         assert_eq!(structured["window_id"], 67340);
         assert!(

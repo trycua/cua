@@ -445,11 +445,8 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
             let moving = scope.spawn(|| {
                 let snapshot = snapshot_elements(&mut peer, pid, wid);
                 assert!(!snapshot.is_error(), "peer snapshot: {}", snapshot.text());
-                let motion = peer.call(
-                    "set_agent_cursor",
-                    serde_json::json!({"motion": {"idle_hide_ms": 0, "glide_duration_ms": 0}}),
-                );
-                assert!(!motion.is_error(), "cursor motion: {}", motion.text());
+                let shown = peer.call("set_agent_cursor", serde_json::json!({"enabled": true}));
+                assert!(!shown.is_error(), "show cursor: {}", shown.text());
                 let deadline = std::time::Instant::now() + Duration::from_secs(60);
                 let mut first = true;
                 let mut x = 120;

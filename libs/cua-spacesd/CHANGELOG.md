@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.24.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.7...cua-spacesd-v0.24.8) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** settle machine joins under the machines lock ([#10647](https://github.com/trycua/cua/issues/10647)) ([54f8370](https://github.com/trycua/cua/commit/54f83700fc0e8e8c7310160ea0585b3c6cd81239))
+
+## [0.24.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.6...cua-spacesd-v0.24.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** bind TCP share listeners before returning 201 and use OS ports in tests ([#10640](https://github.com/trycua/cua/issues/10640)) ([e6116e5](https://github.com/trycua/cua/commit/e6116e5853dc3bb9bc670c06e80856a8519e301f)), closes [#6564](https://github.com/trycua/cua/issues/6564)
+
+## [0.24.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.5...cua-spacesd-v0.24.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** list agent runs without starting a process ([#10605](https://github.com/trycua/cua/issues/10605)) ([ce8d0dc](https://github.com/trycua/cua/commit/ce8d0dc4dcf1454bd52b59fdef205e8c38a8a8e2)), closes [#10341](https://github.com/trycua/cua/issues/10341)
+
+## [0.24.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.4...cua-spacesd-v0.24.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** add HTTP security headers and normalize error responses ([#10596](https://github.com/trycua/cua/issues/10596)) ([cfa03dd](https://github.com/trycua/cua/commit/cfa03dd5cf8412959e5b01daa043a5f49e8c1474))
+
 ## [0.24.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.3...cua-spacesd-v0.24.4) (2026-12-27)
 
 

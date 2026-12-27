@@ -35,6 +35,7 @@ pub(crate) mod set_window_frame;
 mod type_text;
 
 use cua_driver_core::config_tools::{DriverConfig, SessionConfigRegistry};
+use cua_driver_core::os_backend::Refusal;
 use cua_driver_core::{
     tool::{handler, Tool, ToolRegistry},
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
@@ -50,12 +51,11 @@ fn process_exists(pid: i32) -> bool {
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
-fn native_window_id(
-    window_id: Option<u64>,
-) -> Result<Option<u32>, cua_driver_core::protocol::ToolResult> {
-    window_id.map(u32::try_from).transpose().map_err(|_| {
-        cua_driver_core::protocol::ToolResult::error("window_id is out of range for macOS.")
-    })
+fn native_window_id(window_id: Option<u64>) -> Result<Option<u32>, Refusal> {
+    window_id
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| Refusal::failed("window_id is out of range for macOS."))
 }
 
 #[cfg(test)]
@@ -346,11 +346,11 @@ pub use cua_driver_core::delivery::DeliveryMode;
 /// Convert a pure background-input refusal into the structured refusal result
 /// shape shared by exact-target tools: `code`, `effect: "refused"`, the
 /// requested target, and the safe next route when one exists. No actuator ran.
-pub(crate) fn background_refusal_result(
+pub(crate) fn background_refusal(
     pid: i32,
     window_id: u32,
     refusal: &cua_driver_core::background_input::BackgroundRefusal,
-) -> cua_driver_core::protocol::ToolResult {
+) -> Refusal {
     let mut structured = serde_json::json!({
         "code": refusal.code,
         "effect": "refused",
@@ -364,11 +364,13 @@ pub(crate) fn background_refusal_result(
             "reason": refusal.reason,
         });
     }
-    cua_driver_core::protocol::ToolResult::error(format!(
-        "Background input refused ({}): {}",
-        refusal.code, refusal.reason
-    ))
-    .with_structured(structured)
+    Refusal::reported(
+        format!(
+            "Background input refused ({}): {}",
+            refusal.code, refusal.reason
+        ),
+        structured,
+    )
 }
 
 /// Structured `element_disabled` refusal: the control reported
@@ -377,12 +379,12 @@ pub(crate) fn background_refusal_result(
 /// Some controls (menu and toolbar items) are disabled only while their app is
 /// in the background, so a background call into an app that is not frontmost
 /// gets a foreground escalation. Otherwise fronting cannot help.
-pub(crate) fn element_disabled_result(
+pub(crate) fn element_disabled(
     pid: i32,
     window_id: u32,
     disabled: &crate::input::ax_actions::ElementDisabled,
     foreground: bool,
-) -> cua_driver_core::protocol::ToolResult {
+) -> Refusal {
     let suggest_foreground = !foreground && crate::apps::frontmost_pid() != Some(pid);
     disabled_refusal(pid, window_id, disabled, suggest_foreground)
 }
@@ -394,28 +396,21 @@ pub(crate) fn element_disabled_error(
     window_id: u32,
     error: &anyhow::Error,
     foreground: bool,
-) -> Option<cua_driver_core::protocol::ToolResult> {
+) -> Option<Refusal> {
     let disabled = error.downcast_ref::<crate::input::ax_actions::ElementDisabled>()?;
-    Some(element_disabled_result(
-        pid, window_id, disabled, foreground,
-    ))
+    Some(element_disabled(pid, window_id, disabled, foreground))
 }
 
 /// The `target_focus_unconfirmed` refusal for a dispatch error that is a
 /// [`crate::input::ax_actions::KeyFocusUnconfirmed`], or `None` for any other
 /// error.
-pub(crate) fn key_focus_unconfirmed_error(
-    error: &anyhow::Error,
-) -> Option<cua_driver_core::protocol::ToolResult> {
+pub(crate) fn key_focus_unconfirmed_error(error: &anyhow::Error) -> Option<Refusal> {
     error.downcast_ref::<crate::input::ax_actions::KeyFocusUnconfirmed>()?;
-    Some(
-        cua_driver_core::protocol::ToolResult::error(error.to_string()).with_structured(
-            serde_json::json!({
-                "code": "target_focus_unconfirmed", "effect": "refused", "dispatched": false,
-                "message": error.to_string(),
-            }),
-        ),
-    )
+    Some(Refusal::other(
+        "target_focus_unconfirmed",
+        error.to_string(),
+        serde_json::json!({"effect": "refused", "dispatched": false, "message": error.to_string()}),
+    ))
 }
 
 fn disabled_refusal(
@@ -423,7 +418,7 @@ fn disabled_refusal(
     window_id: u32,
     disabled: &crate::input::ax_actions::ElementDisabled,
     suggest_foreground: bool,
-) -> cua_driver_core::protocol::ToolResult {
+) -> Refusal {
     let mut text = disabled.to_string();
     let mut structured = serde_json::json!({
         "code": crate::input::ax_actions::ElementDisabled::CODE,
@@ -440,7 +435,7 @@ fn disabled_refusal(
         structured["escalation"] =
             serde_json::json!({ "recommended": "foreground", "reason": reason });
     }
-    cua_driver_core::protocol::ToolResult::error(text).with_structured(structured)
+    Refusal::reported(text, structured)
 }
 
 /// Chromium and Electron renderers often discard a background PID-routed key
@@ -452,20 +447,16 @@ pub(super) const CHROMIUM_BACKGROUND_KEY_NOTE: &str =
      have arrived. If the window shows no change, retry with delivery_mode:\"foreground\" \
      and window_id.";
 
-/// The `escalation` for an unverifiable key result: present only for a
-/// background post to a Chromium or Electron app, in the same shape as the
-/// Screen Sharing refusals.
-pub(super) fn chromium_background_key_escalation(
-    foreground: bool,
-    chromium_embedder: bool,
-) -> Option<serde_json::Value> {
-    (!foreground && chromium_embedder).then(|| {
-        serde_json::json!({
-            "recommended": "foreground",
-            "reason": CHROMIUM_BACKGROUND_KEY_NOTE,
-            "requires": ["window_id"]
-        })
-    })
+/// How this delivery mode posts pointer and key events.
+pub(super) fn event_transport(
+    mode: cua_driver_core::delivery::DeliveryMode,
+) -> cua_driver_core::action_record::ActionTransport {
+    use cua_driver_core::action_record::ActionTransport::{MacosCgEventHid, MacosCgEventPid};
+    if mode.is_foreground() {
+        MacosCgEventHid
+    } else {
+        MacosCgEventPid
+    }
 }
 
 /// Re-read `AXEnabled` on a token target and refuse a disabled one before any
@@ -479,7 +470,7 @@ pub(crate) async fn refuse_if_disabled(
     element: &crate::ax::snapshot::RetainedElement,
     action: &'static str,
     foreground: bool,
-) -> Option<cua_driver_core::protocol::ToolResult> {
+) -> Option<Refusal> {
     if foreground && crate::apps::frontmost_pid() != Some(pid) {
         return None;
     }
@@ -491,9 +482,7 @@ pub(crate) async fn refuse_if_disabled(
     .ok()?;
     let error = checked.err()?;
     let disabled = error.downcast_ref::<crate::input::ax_actions::ElementDisabled>()?;
-    Some(element_disabled_result(
-        pid, window_id, disabled, foreground,
-    ))
+    Some(element_disabled(pid, window_id, disabled, foreground))
 }
 
 /// Hint shown with every `windowserver_connection_invalid` refusal.
@@ -502,16 +491,13 @@ pub(crate) const WINDOWSERVER_INVALID_HINT: &str = "This daemon runs without its
 /// Structured refusal for a background action whose no-raise focus step got
 /// `SLPSPostEventRecordTo` status 1002 (invalid connection). Nothing was sent
 /// to the target.
-pub(crate) fn windowserver_connection_refusal(
-    pid: i32,
-    window_id: Option<u32>,
-) -> cua_driver_core::protocol::ToolResult {
-    cua_driver_core::delivery::background_unavailable_result(
+pub(crate) fn windowserver_connection_refusal(pid: i32, window_id: Option<u32>) -> Refusal {
+    Refusal::background(
+        "background_unavailable",
         format!(
             "Background input is not available for pid {pid}: the WindowServer connection is \
              invalid (SLPSPostEventRecordTo returned 1002). {WINDOWSERVER_INVALID_HINT}"
         ),
-        "background_unavailable",
         "the daemon has no valid WindowServer connection, so no-raise focus cannot work; \
          run the app-bundle daemon, or retry with delivery_mode:\"foreground\".",
         serde_json::json!({
@@ -1108,36 +1094,28 @@ pub(crate) fn gate_run_error_stop(err: GateRunError) -> &'static str {
     }
 }
 
-fn windowserver_busy_refusal(
-    pid: i32,
-    window_id: u32,
-    reason: &str,
-) -> cua_driver_core::protocol::ToolResult {
-    cua_driver_core::protocol::ToolResult::error(format!(
-        "Background input refused ({WINDOWSERVER_BUSY}): {reason}"
-    ))
-    .with_structured(serde_json::json!({
-        "code": WINDOWSERVER_BUSY,
-        "effect": "refused",
-        "retryable": true,
-        "pid": pid,
-        "window_id": window_id,
-        "reason": reason,
-    }))
+fn windowserver_busy_refusal(pid: i32, window_id: u32, reason: &str) -> Refusal {
+    Refusal::other(
+        WINDOWSERVER_BUSY,
+        format!("Background input refused ({WINDOWSERVER_BUSY}): {reason}"),
+        serde_json::json!({
+            "effect": "refused",
+            "retryable": true,
+            "pid": pid,
+            "window_id": window_id,
+            "reason": reason,
+        }),
+    )
 }
 
-pub(crate) fn gate_run_error_to_refusal(
-    pid: i32,
-    window_id: u32,
-    err: GateRunError,
-) -> cua_driver_core::protocol::ToolResult {
+pub(crate) fn gate_run_error_to_refusal(pid: i32, window_id: u32, err: GateRunError) -> Refusal {
     use crate::ax::exact_target::{GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK};
     use cua_driver_core::background_input::{refusal_codes, BackgroundRefusal};
     match err {
         GateRunError::Busy {
             phase,
             saw_unresponsive,
-        } if saw_unresponsive || phase == GATE_PHASE_AX => background_refusal_result(
+        } if saw_unresponsive || phase == GATE_PHASE_AX => background_refusal(
             pid,
             window_id,
             &BackgroundRefusal {
@@ -1151,7 +1129,7 @@ pub(crate) fn gate_run_error_to_refusal(
         GateRunError::TimedOut {
             phase,
             saw_unresponsive,
-        } if saw_unresponsive || phase == GATE_PHASE_AX => background_refusal_result(
+        } if saw_unresponsive || phase == GATE_PHASE_AX => background_refusal(
             pid,
             window_id,
             &BackgroundRefusal {
@@ -1238,7 +1216,7 @@ fn action_counts_competing_keyboard(
     )
 }
 
-impl From<BackgroundGateRefusal> for cua_driver_core::protocol::ToolResult {
+impl From<BackgroundGateRefusal> for Refusal {
     fn from(refused: BackgroundGateRefusal) -> Self {
         let target = refused.target;
         if refused.refusal.code == WINDOWSERVER_BUSY {
@@ -1248,7 +1226,7 @@ impl From<BackgroundGateRefusal> for cua_driver_core::protocol::ToolResult {
                 &refused.refusal.reason,
             );
         }
-        background_refusal_result(target.pid, target.window_id, &refused.refusal)
+        background_refusal(target.pid, target.window_id, &refused.refusal)
     }
 }
 
@@ -2081,7 +2059,7 @@ pub(crate) async fn acquire_key_scope(
     pid: i32,
     window_id: Option<u32>,
     foreground: bool,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, Refusal> {
     acquire_key_scope_with_hints(pid, window_id, foreground, KeyScopeHints::default())
         .await
         .map(|(scope, _)| scope)
@@ -2100,7 +2078,7 @@ pub(crate) async fn acquire_key_scope_with_hints(
         Option<crate::input::skylight::WindowKeyScope>,
         KeyScopeTimings,
     ),
-    cua_driver_core::protocol::ToolResult,
+    Refusal,
 > {
     let Some(wid) = window_id.filter(|_| !foreground) else {
         let _ = cua_driver_core::desktop_state::spawn_blocking(move || {
@@ -2115,7 +2093,7 @@ pub(crate) async fn acquire_key_scope_with_hints(
     .await
     {
         Ok(scope) => scope,
-        Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
+        Err(error) => Err(Refusal::failed(format!(
             "Could not prepare the key window for pid {pid}: {error}"
         ))),
     }
@@ -2126,7 +2104,7 @@ pub(crate) async fn acquire_key_scope_with_hints(
 pub(crate) fn key_scope_or_refusal(
     pid: i32,
     wid: u32,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, cua_driver_core::protocol::ToolResult> {
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, Refusal> {
     key_scope_or_refusal_with_hints(pid, wid, KeyScopeHints::default()).map(|(scope, _)| scope)
 }
 
@@ -2139,14 +2117,14 @@ fn key_scope_or_refusal_with_hints(
         Option<crate::input::skylight::WindowKeyScope>,
         KeyScopeTimings,
     ),
-    cua_driver_core::protocol::ToolResult,
+    Refusal,
 > {
     match key_scope_with_hints(pid, Some(wid), hints) {
         Ok(pair) => Ok(pair),
         Err(_) if crate::input::skylight::windowserver_connection_invalid() => {
             Err(windowserver_connection_refusal(pid, Some(wid)))
         }
-        Err(reason) => Err(background_refusal_result(
+        Err(reason) => Err(background_refusal(
             pid,
             wid,
             &cua_driver_core::background_input::BackgroundRefusal {
@@ -2172,7 +2150,7 @@ pub(crate) async fn refuse_point_under_own_popup_with_windows(
     x: f64,
     y: f64,
     mut windows: crate::windows::OnScreenWindows,
-) -> Result<crate::windows::OnScreenWindows, cua_driver_core::protocol::ToolResult> {
+) -> Result<crate::windows::OnScreenWindows, Refusal> {
     let (cover, windows) = tokio::task::spawn_blocking(move || {
         let cover = if let Some(slice) = windows.as_deref() {
             crate::windows::same_app_surface_over_in(slice, pid, window_id, x, y)
@@ -2211,7 +2189,7 @@ fn own_popup_refusal(
     y: f64,
     cover: &crate::windows::WindowDescription,
     cover_host_window: Option<u32>,
-) -> cua_driver_core::protocol::ToolResult {
+) -> Refusal {
     let snapshot_window = cover_host_window.unwrap_or(cover.window_id);
     let hint = format!(
         "A popup or menu of this app (window {}) covers that point, so a background click \
@@ -2240,12 +2218,14 @@ fn own_popup_refusal(
     if let Some(host) = cover_host_window {
         structured["covering_ax_host_window"] = serde_json::json!(host);
     }
-    cua_driver_core::protocol::ToolResult::error(format!(
-        "Background pointer press refused at screen ({x:.1}, {y:.1}): window {} of pid {pid} \
+    Refusal::reported(
+        format!(
+            "Background pointer press refused at screen ({x:.1}, {y:.1}): window {} of pid {pid} \
          is drawn over window {window_id} there. {hint}",
-        cover.window_id
-    ))
-    .with_structured(structured)
+            cover.window_id
+        ),
+        structured,
+    )
 }
 
 #[cfg(test)]
@@ -2270,11 +2250,8 @@ mod own_popup_refusal_tests {
         }
     }
 
-    fn structured(result: &cua_driver_core::protocol::ToolResult) -> serde_json::Value {
-        result
-            .structured_content
-            .clone()
-            .expect("structured refusal")
+    fn structured(refusal: &super::Refusal) -> serde_json::Value {
+        refusal.fields().clone()
     }
 
     /// #7672: the hint names the window whose tree holds the popup's items,
@@ -2318,7 +2295,7 @@ pub(crate) async fn gate_background_window_action(
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+) -> Result<(), Refusal> {
     gate_background_window(pid, window_id, element_ptr, action, false, None).await??;
     Ok(())
 }
@@ -2332,10 +2309,7 @@ pub(crate) async fn gate_background_window(
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
     initial_window: Option<crate::windows::WindowDescription>,
-) -> Result<
-    Result<BackgroundGateOutcome, BackgroundGateRefusal>,
-    cua_driver_core::protocol::ToolResult,
-> {
+) -> Result<Result<BackgroundGateOutcome, BackgroundGateRefusal>, Refusal> {
     gate_background_window_inner(
         pid,
         window_id,
@@ -2385,10 +2359,7 @@ async fn gate_background_window_inner(
     allow_cached_window: bool,
     budget_anchor: Option<std::time::Instant>,
     telemetry: Option<&mut GateTelemetry>,
-) -> Result<
-    Result<BackgroundGateOutcome, BackgroundGateRefusal>,
-    cua_driver_core::protocol::ToolResult,
-> {
+) -> Result<Result<BackgroundGateOutcome, BackgroundGateRefusal>, Refusal> {
     // Before the budget starts, so the wait does not count against it.
     crate::input::order::FAST_CLICK
         .passed(crate::input::order::SETTLE)
@@ -2502,7 +2473,7 @@ pub(crate) async fn gate_from_snapshot_with_cached_window(
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
     allow_cached_window: bool,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+) -> Result<bool, Refusal> {
     let mut telemetry = GateTelemetry::default();
     gate_from_snapshot_inner(
         snapshot,
@@ -2534,7 +2505,7 @@ pub(crate) async fn gate_from_snapshot_with_ax(
     allow_cached_window: bool,
     budget_anchor: Option<std::time::Instant>,
     telemetry: &mut GateTelemetry,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+) -> Result<bool, Refusal> {
     gate_from_snapshot_inner(
         snapshot,
         pid,
@@ -2562,7 +2533,7 @@ async fn gate_from_snapshot_inner(
     allow_cached_window: bool,
     budget_anchor: Option<std::time::Instant>,
     telemetry: &mut GateTelemetry,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+) -> Result<bool, Refusal> {
     let window = snapshot.cached_window_description(window_id).cloned();
     let gate = gate_background_window_inner(
         pid,
@@ -2618,11 +2589,8 @@ pub(crate) const LOCKED_KEYS_STOPPED: &str = "the screen unlocked, or another wi
 
 /// Refuses an `x`,`y` target under `locked_input`: the focus click is pointer
 /// input, which the lock leaves blind.
-pub(crate) fn locked_pixel_refusal(
-    pid: i32,
-    window_id: u32,
-) -> cua_driver_core::protocol::ToolResult {
-    background_refusal_result(
+pub(crate) fn locked_pixel_refusal(pid: i32, window_id: u32) -> Refusal {
+    background_refusal(
         pid,
         window_id,
         &cua_driver_core::background_input::BackgroundRefusal {
@@ -2690,7 +2658,7 @@ pub(crate) async fn focus_by_pixel(
     click: cua_driver_core::os_backend::FocusClick<'_>,
     foreground: bool,
     target: Option<&crate::ax::snapshot::RetainedElement>,
-) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
+) -> Result<PixelFocusOutcome, Refusal> {
     let pid = click.pid as i32;
     let window_id = click.window_id.map(|id| id as u32);
     let (x, y) = click.point;
@@ -2900,10 +2868,7 @@ mod pixel_focus_refusal_tests {
                     "session": "pixel-focus-refusal",
                 }))
                 .await;
-            let structured = expected
-                .structured_content
-                .as_ref()
-                .expect("structured refusal");
+            let structured = expected.structured_content.as_ref().unwrap();
             assert_eq!(structured["code"], "screenshot_context_missing");
             assert_eq!(structured["reason"], "window_never_read");
             let actual = focus_by_pixel(
@@ -2923,7 +2888,7 @@ mod pixel_focus_refusal_tests {
             .await
             .expect_err("unread screenshot coordinates must not reach keyboard delivery");
             assert_eq!(
-                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(ToolResult::from(actual)).unwrap(),
                 serde_json::to_value(expected).unwrap(),
                 "foreground={foreground}: preserve the entire refusal, including recovery guidance",
             );
@@ -2949,10 +2914,7 @@ mod pixel_focus_refusal_tests {
                 .tool(cua_driver_core::os_backend::Operation::Click)
                 .invoke(click_args)
                 .await;
-            let structured = expected
-                .structured_content
-                .as_ref()
-                .expect("structured refusal");
+            let structured = expected.structured_content.as_ref().unwrap();
             assert_eq!(structured["code"], "px_window_not_found");
             let actual = focus_by_pixel(
                 &state,
@@ -2971,7 +2933,7 @@ mod pixel_focus_refusal_tests {
             .await
             .expect_err("native pixels for a missing window must not reach keyboard delivery");
             assert_eq!(
-                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(ToolResult::from(actual)).unwrap(),
                 serde_json::to_value(expected).unwrap(),
                 "foreground={foreground}: preserve the native-pixel refusal verbatim",
             );
@@ -3030,10 +2992,7 @@ mod pixel_focus_refusal_tests {
                 "delivery_mode={delivery_mode}: refusal text must not be masked: {}",
                 first_text(&actual),
             );
-            let structured = actual
-                .structured_content
-                .as_ref()
-                .expect("structured refusal");
+            let structured = actual.structured_content.as_ref().unwrap();
             assert_eq!(structured["code"], "screenshot_context_missing");
             assert_eq!(structured["reason"], "window_never_read");
             assert!(
@@ -3082,10 +3041,7 @@ mod pixel_focus_refusal_tests {
             "refusal text must not be masked: {}",
             first_text(&actual),
         );
-        let structured = actual
-            .structured_content
-            .as_ref()
-            .expect("structured refusal");
+        let structured = actual.structured_content.as_ref().unwrap();
         assert_eq!(structured["code"], "px_window_not_found");
         assert!(
             first_text(&actual).contains("list_windows"),
@@ -3441,7 +3397,7 @@ impl ToolState {
         }
     }
 
-    pub(crate) fn cursor_overlay_unavailable(&self) -> cua_driver_core::protocol::ToolResult {
+    pub(crate) fn cursor_overlay_unavailable(&self) -> Refusal {
         self.cursor_overlay_unavailable_reason
             .unwrap_or(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost)
             .refusal(cua_driver_contract::Platform::Macos)
@@ -3453,10 +3409,9 @@ pub(super) fn screenshot_scale(
     call: &cua_driver_core::call::Call,
     pid: i32,
     window_id: Option<u32>,
-) -> Result<f64, cua_driver_core::protocol::ToolResult> {
-    state
-        .snapshots
-        .screenshot_scale(pid, window_id.map(u64::from), call)
+) -> Result<f64, Refusal> {
+    let window_id = window_id.map(u64::from);
+    Ok(state.snapshots.screenshot_scale(pid, window_id, call)?)
 }
 
 /// Register all macOS tools into the registry.
@@ -3498,13 +3453,7 @@ pub(crate) fn register_all_with_overlay_reason(
         host_bundle_id,
     ));
     registry.set_observations(state.snapshots.clone());
-    cursor_overlay::tools::bind_sessions(
-        registry,
-        state.cursor_registry.clone(),
-        &crate::cursor::overlay::OVERLAY,
-        crate::cursor::overlay::remove_cursor,
-        crate::cursor::overlay::revive_cursor,
-    );
+    cursor_overlay::tools::bind_sessions(registry, state.cursor_registry.clone());
     if cua_driver_core::tool::current_dispatch_runtime_scope().is_some() {
         let bindings = state.capture_bindings.clone();
         registry.retain_runtime_cleanup(move || bindings.retire_runtime());
@@ -3531,7 +3480,7 @@ pub(crate) fn register_all_with_overlay_reason(
         Arc::new(clipboard::MacosClipboard::new()),
         (
             Kill,
-            handler(agent_display::def(), agent_display::agent_display),
+            Box::new(handler(agent_display::def(), agent_display::agent_display)),
         ),
         |tool| match tool.operation {
             TypeText | PressKey => pid_keyboard_guarded(tool, &pid_window_candidates),
@@ -3541,9 +3490,12 @@ pub(crate) fn register_all_with_overlay_reason(
             _ => Box::new(tool),
         },
     );
-    registry.register(Box::new(check_permissions::CheckPermissionsTool::new(
-        state.clone(),
-    )));
+    let permission_state = state.clone();
+    registry.register_permissions(
+        check_permissions::def(),
+        check_permissions::prompt_owner(state.host_owns_permission_ux),
+        move |args| check_permissions::check_permissions(permission_state.clone(), args),
+    );
     // `health_report` — single-call end-to-end diagnostics. Stable
     // schema_version="1" contract aimed at downstream consumers who must
     // not have to know cua-driver internals. Provider is platform-specific; tool plumbing is in
@@ -3559,14 +3511,14 @@ pub(crate) fn register_all_with_overlay_reason(
         state.config.clone(),
         Some(state.session_config.clone()),
         get_window_state::WALK_LIMITS,
-        cursor_overlay::cursor_options::SavedCursorDefaults,
+        cursor_overlay::settings::SavedCursorDefaults,
         move |args| {
             cursors
                 .get(&cursor_tools::resolve_cursor_key(
                     &cua_driver_core::call::Call::parse(args),
                 ))
                 .or_else(|| cursors.get("default"))
-                .is_none_or(|cursor| cursor.config.enabled)
+                .is_none_or(|cursor| cursor.enabled)
         },
     );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
@@ -3582,7 +3534,7 @@ pub(crate) fn register_all_with_overlay_reason(
 
 #[cfg(test)]
 mod open_menu_refusal_tests {
-    use super::{background_refusal_result, decide_with_open_menu};
+    use super::{background_refusal, decide_with_open_menu};
     use cua_driver_core::background_input::{
         decide_background_input, BackgroundAction, BackgroundInputDecision, BackgroundTargetFacts,
         ElementAncestry, ExactWindowTarget, WindowServerOwnership,
@@ -3624,8 +3576,8 @@ mod open_menu_refusal_tests {
         let BackgroundInputDecision::Refuse(refusal) = decision else {
             panic!("an unproven element must stay refused, got {decision:?}");
         };
-        let result = background_refusal_result(42, 7, &refusal);
-        let structured = result.structured_content.expect("structured refusal");
+        let result = background_refusal(42, 7, &refusal);
+        let structured = result.fields();
         assert_eq!(structured["code"], "element_outside_target_window");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["escalation"]["recommended"], "foreground");
@@ -3697,7 +3649,14 @@ mod security_prompt_target_tests {
             (
                 "drag",
                 Box::new(state.tool(cua_driver_core::os_backend::Operation::Drag)),
-                serde_json::json!({"pid": pid, "window_id": 1, "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2}),
+                serde_json::json!({
+                    "pid": pid,
+                    "window_id": 1,
+                    "from_x": 1,
+                    "from_y": 1,
+                    "to_x": 2,
+                    "to_y": 2,
+                }),
             ),
             (
                 "type_text",
@@ -4144,8 +4103,7 @@ mod windowserver_refusal_tests {
     #[test]
     fn refusal_names_the_reason_and_the_app_bundle_daemon() {
         let result = windowserver_connection_refusal(42, Some(7));
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structured");
+        let structured = result.fields();
         assert_eq!(structured["code"], "background_unavailable");
         assert_eq!(structured["reason"], "windowserver_connection_invalid");
         assert_eq!(structured["status"], 1002);
@@ -4171,8 +4129,7 @@ mod element_disabled_tests {
     #[test]
     fn background_app_refusal_is_coded_and_escalates_to_foreground() {
         let result = disabled_refusal(42, 7, &disabled(), true);
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structured");
+        let structured = result.fields();
         assert_eq!(structured["code"], "element_disabled");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["action"], "set_value");
@@ -4184,7 +4141,7 @@ mod element_disabled_tests {
     #[test]
     fn frontmost_app_refusal_does_not_suggest_fronting() {
         let result = disabled_refusal(42, 7, &disabled(), false);
-        let structured = result.structured_content.expect("structured");
+        let structured = result.fields();
         assert_eq!(structured["code"], "element_disabled");
         assert!(structured.get("escalation").is_none(), "{structured}");
     }
@@ -4296,7 +4253,7 @@ mod element_disabled_tests {
             .expect_err("blocked worker must time out");
             assert_eq!(gate_run_error_stop(err), expected_stop);
             let refusal = gate_run_error_to_refusal(pid, 77, err);
-            let body = refusal.structured_content.expect("structured refusal");
+            let body = refusal.fields();
             assert_eq!(body["code"], expected_code);
             assert_eq!(body["effect"], "refused");
             assert!(body.get("escalation").is_none());
@@ -4390,8 +4347,8 @@ mod element_disabled_tests {
             stop: Some("hard_timeout_lock"),
         };
         assert_eq!(refusal.refusal.advice, None);
-        let result: cua_driver_core::protocol::ToolResult = refusal.into();
-        let body = result.structured_content.expect("structured refusal");
+        let result: Refusal = refusal.into();
+        let body = result.fields();
         assert_eq!(body["code"], WINDOWSERVER_BUSY);
         assert_eq!(body["retryable"], true);
         assert!(body.get("escalation").is_none());
@@ -4809,9 +4766,7 @@ mod element_disabled_tests {
             GateRunError::Panicked,
         ] {
             let res = gate_run_error_to_refusal(42, 7, err);
-            let reason = res.structured_content.as_ref().unwrap()["reason"]
-                .as_str()
-                .unwrap();
+            let reason = res.fields()["reason"].as_str().unwrap();
             assert!(!reason.contains("  "), "double space in: {reason:?}");
         }
         assert!(!lock_probe_timeout_refusal().reason.contains("  "));
@@ -4853,7 +4808,7 @@ mod element_disabled_tests {
                 lock_ms: 45,
             };
             let mut telemetry = GateTelemetry::default();
-            let err = gate_background_window_inner(
+            let refused = gate_background_window_inner(
                 42,
                 7,
                 None,
@@ -4865,10 +4820,8 @@ mod element_disabled_tests {
                 Some(expired),
                 Some(&mut telemetry),
             )
-            .await
-            .err()
-            .expect("expired hard budget must return refusal");
-            assert_eq!(err.is_error, Some(true));
+            .await;
+            assert!(refused.is_err(), "expired hard budget must return refusal");
             assert_eq!(telemetry.gathers, 1);
             assert_eq!(telemetry.ax_ms, Some(123));
             assert_eq!(telemetry.lock_ms, Some(45));
@@ -4877,7 +4830,7 @@ mod element_disabled_tests {
 
         // Expired `budget_anchor` with `initial_ax = None` also refuses immediately.
         let mut telemetry = GateTelemetry::default();
-        let err = gate_background_window_inner(
+        let refused = gate_background_window_inner(
             42,
             7,
             None,
@@ -4889,10 +4842,8 @@ mod element_disabled_tests {
             Some(expired),
             Some(&mut telemetry),
         )
-        .await
-        .err()
-        .expect("expired anchor without initial_ax must return refusal");
-        assert_eq!(err.is_error, Some(true));
+        .await;
+        assert!(refused.is_err(), "expired anchor must return refusal");
         assert_eq!(telemetry.gathers, 0);
         assert_eq!(telemetry.stop, Some("hard_timeout_ws"));
     }

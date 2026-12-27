@@ -53,6 +53,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use crate::api::error;
 use crate::assertion::{now_secs, remove_stale_temps};
 use crate::auth_log::{self, Reason, Route};
 use crate::clock::Clock;
@@ -1428,10 +1429,6 @@ pub(crate) fn routes() -> Router<Relay> {
     Router::new()
         .route("/v1/usage", get(usage))
         .route("/relay/v1/usage", get(admin_usage))
-}
-
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
-    (status, Json(serde_json::json!({"error": message.into()}))).into_response()
 }
 
 /// `GET /v1/usage`: the caller's computers in use at once and relay hours against its

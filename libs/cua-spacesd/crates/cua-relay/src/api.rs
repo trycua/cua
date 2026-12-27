@@ -152,7 +152,16 @@ pub(crate) fn routes() -> Router<Relay> {
         .route("/v1/machines/{id}/leave", post(leave))
 }
 
+/// A standard JSON API error (`{"error": message}`).
+///
+/// `401 Unauthorized` also includes `"code": "unauthenticated"` so every
+/// `/v1/*` JSON route matches `device_api` and `push_api`. Other statuses omit
+/// `code` unless passed explicitly to [`coded_error`] (for example, `cua-host`
+/// attaches `code` suffixes to `403` errors).
 pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    if status == StatusCode::UNAUTHORIZED {
+        return coded_error(status, "unauthenticated", message);
+    }
     (status, Json(serde_json::json!({"error": message.into()}))).into_response()
 }
 
@@ -508,7 +517,8 @@ async fn register(
         );
     }
     // An id currently connected with a static relay token belongs to that
-    // (self-hosted) machine: an account cannot take it over.
+    // (self-hosted) machine: an account cannot take it over. Checked here to
+    // refuse early; `Relay::register_machine` settles it.
     if relay
         .machine(&body.id)
         .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
@@ -663,8 +673,7 @@ async fn register(
         .and_then(|p| p.name.clone())
         .or_else(|| body.name.clone());
     let registered = relay
-        .directory
-        .register(
+        .register_machine(
             &who,
             &body.id,
             name.as_deref(),

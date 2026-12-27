@@ -1155,6 +1155,17 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
             (None, Some(_)) => {}
         }
     }
+    // Apps refresh the list on their own, so it opens no agent runner, which
+    // runs commands in the Space.
+    if tool == "agent_list" {
+        let _: i::SpaceOnly = args(tool, a)?;
+        let runs = s.agent_runs().await?;
+        runs.iter().for_each(ag::telemetry::observe);
+        let runs: Vec<Value> = runs.iter().map(list_row).collect();
+        return Ok(ToolOutcome::json(
+            &json!({"space": s.id().to_string(), "runs": runs}),
+        ));
+    }
     let agents = match s.agents().await {
         Ok(agents) => agents,
         Err(e) => {
@@ -1352,15 +1363,7 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                 },
             })))
         }
-        _ => {
-            let _: i::SpaceOnly = args(tool, a)?;
-            let runs = agents.list().await?;
-            runs.iter().for_each(ag::telemetry::observe);
-            let runs: Vec<Value> = runs.iter().map(list_row).collect();
-            Ok(ToolOutcome::json(
-                &json!({"space": s.id().to_string(), "runs": runs}),
-            ))
-        }
+        _ => Err(Error::invalid(format!("{tool} is not an agent run tool"))),
     }
 }
 

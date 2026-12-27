@@ -17,10 +17,6 @@
 // host) but its native backends are cfg'd out, which strands the shared
 // helpers they call. They are live on Linux, where dead_code stays enforced.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error.
-#![allow(clippy::result_large_err)]
-
 use cua_driver_core::tool::ToolRegistry;
 
 pub mod health_report;
@@ -322,7 +318,6 @@ pub fn register_tools_with_cursor_and_provider(
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);
-        overlay::run_on_thread();
     }
     tools::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
 }

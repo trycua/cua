@@ -20,7 +20,6 @@
     "DesktopMetadata",
     "CuaDriverLike",
     "CuaDriverSessionLike",
-    "CursorTrajectoryLike",
     "DragInput",
     "DriverError",
     "DriverError_Tags",

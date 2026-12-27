@@ -13,9 +13,10 @@
 //! quit handler and is showing a "save before quitting?" dialog the
 //! agent can't interact with.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::{Answer, Refusal};
+use serde_json::Value;
 
-pub(super) async fn kill(pid: u32) -> ToolResult {
+pub(super) async fn kill(pid: u32) -> Result<Answer, Refusal> {
     let pid_i = pid as i32;
     // libc::kill is fast and synchronous; no need to spawn_blocking.
     // Returns 0 on success, -1 on error (errno).
@@ -23,14 +24,15 @@ pub(super) async fn kill(pid: u32) -> ToolResult {
     // is a thin syscall wrapper with no thread-safety concerns.
     let rc = unsafe { libc::kill(pid_i, libc::SIGKILL) };
     if rc == 0 {
-        ToolResult::text(format!("✅ Sent SIGKILL to pid {pid_i}."))
+        let summary = format!("✅ Sent SIGKILL to pid {pid_i}.");
+        Ok(Answer::new(summary, Value::Null))
     } else {
         // Capture errno before any allocation that might overwrite it.
         let err = std::io::Error::last_os_error();
-        ToolResult::error(format!(
+        Err(Refusal::failed(format!(
             "kill_app: kill(pid={pid_i}, SIGKILL) failed: {err}. \
                  The process may not exist, or the daemon lacks permission to signal it \
                  (cross-user or root-owned processes will return EPERM)."
-        ))
+        )))
     }
 }

@@ -5,7 +5,7 @@
 //! vary. Delivery, session state and operator grants never select a schema.
 
 use super::Operation::{self, *};
-use crate::{tool::ToolDef, tool_schema as schema};
+use crate::{image_utils::MAX_JPEG_QUALITY, tool::ToolDef, tool_schema as schema};
 use cua_driver_contract::Platform::{self, *};
 use serde_json::{json, Value};
 
@@ -864,10 +864,10 @@ impl Operation {
                     Macos => "Default true. False returns the tree only. screenshot_out_file still forces capture.",
                 })},
                 "screenshot_out_file": {"type": "string", "description": (match platform {
-                    Linux => "When set, write the PNG to this file path (~ expanded) instead of embedding \
-                        base64 in the response. The structured output carries screenshot_file_path instead.",
-                    Windows => "When set, write the PNG to this file path instead of embedding base64 in the \
-                        response. The structured output will contain `screenshot_file_path` instead.",
+                    Linux => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
+                        this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead.",
+                    Windows => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
+                        this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead.",
                     Macos => "When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to \
                         this file path (~ expanded) instead of embedding base64 in the response. The structured \
                         output will contain screenshot_file_path instead.",
@@ -897,12 +897,20 @@ impl Operation {
                 "timeout_ms": schema::timeout_ms_schema(),
                 "max_image_dimension": {"type": "integer", "minimum": 0,
                     "description": "Override the screenshot long-edge limit in pixels. 0 gives native resolution."},
+                "screenshot_format": screenshot_format_schema(),
+                "screenshot_quality": screenshot_quality_schema(),
             }),
             Desktop => json!({
                 "session": schema::session_schema(),
-                "screenshot_out_file": {"type": "string", "description": "Write PNG here instead of base64."},
+                "screenshot_out_file": {"type": "string", "description": "Write the screenshot (PNG, or \
+                    JPEG with screenshot_format:\"jpeg\") here instead of base64."},
                 "metadata_only": schema::desktop_metadata_schema(),
                 "max_image_dimension": schema::desktop_max_image_dimension_schema(),
+                "screenshot_format": screenshot_format_schema(),
+                "screenshot_quality": screenshot_quality_schema(),
+                "display_only": {"type": "boolean", "description": "Default false. Returns pixels for display \
+                    without registering an action capture or changing the frame of desktop-scope x/y. The image \
+                    cannot ground input actions."},
             }),
             ListWindows => json!({
                 "pid": {"type": "integer", "description": (match platform {
@@ -1054,12 +1062,6 @@ impl Operation {
                     properties["locked_input"] = locked_input_schema();
                 }
                 if matches!(self, Window) {
-                    properties["screenshot_format"] = json!({"type": "string", "enum": ["png","jpeg"],
-                        "description": "Encoding of the returned screenshot. Default \"png\". \"jpeg\" is \
-                        smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); \
-                        pixel coordinates are unchanged."});
-                    properties["screenshot_quality"] = json!({"type": "integer", "minimum": 1, "maximum": 95,
-                        "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."});
                     properties["capture_timeout_ms"] = schema::capture_timeout_ms_schema();
                 }
                 if matches!(self, Launch) {
@@ -1095,6 +1097,18 @@ impl Operation {
             schema
         }
     }
+}
+
+fn screenshot_format_schema() -> Value {
+    json!({"type": "string", "enum": ["png","jpeg"],
+        "description": "Encoding of the returned screenshot. Default \"png\". \"jpeg\" is \
+        smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); \
+        pixel coordinates are unchanged."})
+}
+
+fn screenshot_quality_schema() -> Value {
+    json!({"type": "integer", "minimum": 1, "maximum": MAX_JPEG_QUALITY,
+        "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."})
 }
 
 fn delivery_mode(platform: Platform) -> Value {
@@ -1143,6 +1157,101 @@ const DRAG_DELIVERY: &str = "Window-scoped drag on macOS: \"background\" (defaul
      the window, drives the physical pointer through the gesture, then restores the prior \
      frontmost app; use it only when a background drag had no effect. Desktop scope ignores \
      this field.";
+
+#[test]
+fn every_platform_advertises_the_same_screenshot_encoding_options() {
+    for operation in [Desktop, Window] {
+        for platform in [Linux, Windows, Macos] {
+            let schema = operation.definition(platform).input_schema;
+            let properties = &schema["properties"];
+            assert_eq!(properties["screenshot_format"], screenshot_format_schema());
+            assert_eq!(
+                properties["screenshot_quality"],
+                screenshot_quality_schema()
+            );
+            // T3 Code feature-detects the preview mode from this property.
+            assert_eq!(properties["display_only"]["type"], "boolean");
+            assert_eq!(schema["additionalProperties"], false);
+            assert!(properties["screenshot_out_file"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("JPEG with screenshot_format"));
+        }
+    }
+}
+
+#[test]
+fn window_reads_advertise_their_tree_and_image_controls() {
+    for platform in [Linux, Windows, Macos] {
+        let schema = Window.definition(platform).input_schema;
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.contains(&json!("pid")));
+        assert_eq!(required.contains(&json!("window_id")), platform != Linux);
+        let properties = &schema["properties"];
+        assert_eq!(
+            properties["tree_format"]["enum"],
+            json!(["markdown", "elements", "both"])
+        );
+        for name in [
+            "include_accessibility_tree",
+            "since",
+            "verbose",
+            "full_output",
+        ] {
+            assert!(properties[name].is_object(), "{platform:?} {name}");
+        }
+        // Zero asks for the native resolution.
+        assert_eq!(properties["max_image_dimension"]["minimum"], 0);
+        let timeout = &properties["capture_timeout_ms"];
+        assert_eq!(timeout.is_object(), platform == Macos);
+        if platform == Macos {
+            let bounds = ["type", "minimum", "maximum", "default"].map(|key| &timeout[key]);
+            assert_eq!(json!(bounds), json!(["integer", 500, 30_000, 5_000]));
+        }
+    }
+}
+
+#[test]
+fn a_click_advertises_its_capture_and_delivery_modes() {
+    for platform in [Linux, Windows, Macos] {
+        let schema = Click.definition(platform).input_schema;
+        let capture = &schema["properties"]["capture_id"];
+        assert_eq!(capture["type"], "string");
+        if platform == Windows {
+            assert_eq!(capture["minLength"], 1);
+        }
+        let mode = &schema["properties"]["delivery_mode"];
+        assert_eq!(mode["enum"], json!(["background", "foreground"]));
+        // The others name their default in the description only.
+        assert_eq!(mode["default"] == "background", platform == Linux);
+        // Lasting activation is not a way to deliver one click.
+        let description = mode["description"].as_str().unwrap();
+        assert!(!description.contains("bring_to_front"), "{platform:?}");
+    }
+}
+
+// The live schema and the typed SDK contract must accept the same fields.
+#[test]
+fn desktop_schema_matches_the_typed_contract_fields() {
+    let fields = |schema: &Value| -> std::collections::BTreeSet<String> {
+        schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let contract =
+        <cua_driver_contract::GetDesktopStateInput as cua_driver_contract::ToolInput>::input_schema(
+        );
+    for platform in [Linux, Windows, Macos] {
+        let live = Desktop.definition(platform);
+        let accepted = fields(&live.input_schema);
+        assert_eq!(accepted, fields(&contract), "{platform:?}");
+        assert!(!accepted.contains("pid") && !accepted.contains("window_id"));
+        assert!(live.read_only && !live.destructive && !live.idempotent && !live.open_world);
+    }
+}
 
 // Windows resolves the snapshot element and tries UIA ScrollPattern before the
 // window-level fallback, so the catalog must not call the token a no-op.

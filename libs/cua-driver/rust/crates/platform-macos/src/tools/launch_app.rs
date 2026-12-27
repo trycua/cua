@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::desktop_state::desktop;
+use cua_driver_core::os_backend::{Answer, Refusal};
 use serde_json::Value;
 use std::path::PathBuf;
 
-pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolResult {
+pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Result<Answer, Refusal> {
     // Every lease and demotion below belongs to this launch: a driver
     // activation after this point is not undone.
     let watch = cua_driver_core::desktop_state::UndoWatch::arm();
@@ -26,41 +27,36 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         .iter()
         .any(|argument| argument == super::check_permissions::PERMISSIONS_HOST_REQUEST_ARG)
     {
-        return protected_host_launch_refusal();
+        return Err(protected_host_launch_refusal());
     }
     if bundle_id.is_none() && name.is_none() {
-        return ToolResult::error(
+        return Err(Refusal::failed(
             "Provide either bundle_id or name to identify the app to launch.",
-        );
+        ));
     }
     if bundle_id.as_deref().is_some_and(is_cua_driver_bundle_id) {
-        return protected_host_launch_refusal();
+        return Err(protected_host_launch_refusal());
     }
     if let Some(ref bid) = bundle_id {
         if crate::apps::resolve_bundle_id_to_locator(bid).is_none() {
-            return structured_launch_error(
+            return Err(launch_refusal(
                 "APP_NOT_INSTALLED",
                 format!("No installed macOS app found for bundle_id '{bid}'."),
                 serde_json::json!({ "bundle_id": bid }),
-            );
+            ));
         }
     } else if let Some(n) = name.as_deref() {
-        let locator = match crate::apps::locate_by_name(n) {
-            Ok(locator) => locator,
-            Err(miss) => return name_miss_refusal(n, &miss),
-        };
+        let locator = crate::apps::locate_by_name(n).map_err(|miss| name_miss_refusal(n, &miss))?;
         response_bundle_id = locator.bundle_id();
         if response_bundle_id
             .as_deref()
             .is_some_and(is_cua_driver_bundle_id)
         {
-            return protected_host_launch_refusal();
+            return Err(protected_host_launch_refusal());
         }
         located = Some(locator);
     }
-    if let Some(err) = preflight_file_urls(&urls) {
-        return err;
-    }
+    preflight_file_urls(&urls)?;
 
     // Build env dict for webkit inspector.
     let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -179,7 +175,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
             );
 
             // The app can exit during the window poll or the focus guard.
-            launched(Launched {
+            Ok(launched(Launched {
                 pid,
                 running: crate::apps::process_exists(pid).is_ok(),
                 app_name,
@@ -187,10 +183,10 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                 port_summary,
                 windows,
                 self_activation_suppressed,
-            })
+            }))
         }
-        Ok(Err(e)) => structured_launch_failure(&e),
-        Err(e) => ToolResult::error(format!("Task error: {e}")),
+        Ok(Err(e)) => Err(launch_failure(&e)),
+        Err(e) => Err(Refusal::task(e)),
     }
 }
 
@@ -205,7 +201,7 @@ struct Launched {
     self_activation_suppressed: Option<bool>,
 }
 
-fn launched(launched: Launched) -> ToolResult {
+fn launched(launched: Launched) -> Answer {
     let Launched {
         pid,
         running,
@@ -262,15 +258,15 @@ fn launched(launched: Launched) -> ToolResult {
     if let Some(suppressed) = self_activation_suppressed {
         structured["self_activation_suppressed"] = serde_json::Value::Bool(suppressed);
     }
-    ToolResult::text(summary).with_structured(structured)
+    Answer::new(summary, structured)
 }
 
 fn is_cua_driver_bundle_id(bundle_id: &str) -> bool {
     matches!(bundle_id, "com.trycua.driver" | "com.trycua.driver.local")
 }
 
-fn protected_host_launch_refusal() -> ToolResult {
-    structured_launch_error(
+fn protected_host_launch_refusal() -> Refusal {
+    launch_refusal(
         "PROTECTED_HOST_ENTRYPOINT",
         "launch_app cannot launch Cua Driver's protected host; operating-system permission UI must originate outside the agent tool stream".to_owned(),
         serde_json::json!({}),
@@ -307,7 +303,17 @@ async fn protect_launch(
             break;
         }
         crate::apps::reactivate_app(prior);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Until the front moved back; the focus change wakes the read.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        loop {
+            let before = desktop().snapshot();
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() || crate::apps::frontmost_pid_fresh() != Some(pid) {
+                break;
+            }
+            let tick = left.min(Duration::from_millis(50));
+            desktop().changed_since(before, tick).await;
+        }
     }
     let suppressed = crate::apps::frontmost_pid_fresh() != Some(pid);
     if slow && watch.is_armed() {
@@ -339,19 +345,17 @@ async fn protect_launch(
 }
 
 fn resolve_windows_for_pid(pid: i32) -> Vec<crate::windows::WindowInfo> {
-    for attempt in 0..5 {
+    use std::time::Duration;
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    let listed = desktop().poll(deadline, Duration::from_millis(100), || {
         let mut found = crate::windows::pid_windows_with_space_snapshot(pid, false).windows;
         found.retain(|w| w.bounds.width > 1.0 && w.bounds.height > 1.0);
         crate::windows::prefer_layer0(&mut found);
-        if !found.is_empty() {
-            rank_launch_windows(&mut found);
-            return found;
-        }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-    vec![]
+        (!found.is_empty()).then_some(found)
+    });
+    let mut windows = listed.unwrap_or_default();
+    rank_launch_windows(&mut windows);
+    windows
 }
 
 fn rank_launch_windows(windows: &mut [crate::windows::WindowInfo]) {
@@ -360,8 +364,8 @@ fn rank_launch_windows(windows: &mut [crate::windows::WindowInfo]) {
 
 /// A name that resolves to no app is `APP_NOT_INSTALLED`, one that fits
 /// several equally well `APP_NAME_AMBIGUOUS`; both carry the closest names.
-fn name_miss_refusal(name: &str, miss: &cua_driver_core::app_names::NameMiss) -> ToolResult {
-    structured_launch_error(
+fn name_miss_refusal(name: &str, miss: &cua_driver_core::app_names::NameMiss) -> Refusal {
+    launch_refusal(
         if miss.ambiguous {
             "APP_NAME_AMBIGUOUS"
         } else {
@@ -372,25 +376,8 @@ fn name_miss_refusal(name: &str, miss: &cua_driver_core::app_names::NameMiss) ->
     )
 }
 
-fn structured_launch_error(code: &str, message: String, details: serde_json::Value) -> ToolResult {
-    let mut payload = serde_json::json!({
-        "error": code,
-    });
-
-    match details {
-        serde_json::Value::Object(details) => {
-            if let serde_json::Value::Object(payload) = &mut payload {
-                payload.extend(details);
-            }
-        }
-        details => {
-            if let serde_json::Value::Object(payload) = &mut payload {
-                payload.insert("details".to_string(), details);
-            }
-        }
-    }
-
-    ToolResult::error(message).with_structured(payload)
+fn launch_refusal(code: &'static str, message: String, details: Value) -> Refusal {
+    Refusal::reported(message, details).with("error", code)
 }
 
 fn launch_state(requested: bool, process_running: bool, window_ready: bool) -> serde_json::Value {
@@ -441,7 +428,7 @@ fn requested_app_name(requested_name: Option<&str>, requested_bundle_id: Option<
         .to_owned()
 }
 
-fn structured_launch_failure(error: &anyhow::Error) -> ToolResult {
+fn launch_failure(error: &anyhow::Error) -> Refusal {
     use crate::apps::nsworkspace::LaunchError;
 
     let (code, requested) = if let Some(launch_error) = error.downcast_ref::<LaunchError>() {
@@ -458,7 +445,7 @@ fn structured_launch_failure(error: &anyhow::Error) -> ToolResult {
         ("LAUNCH_FAILED", false)
     };
 
-    structured_launch_error(
+    launch_refusal(
         code,
         format!("Launch failed: {error:#}"),
         serde_json::json!({
@@ -467,13 +454,13 @@ fn structured_launch_failure(error: &anyhow::Error) -> ToolResult {
     )
 }
 
-fn preflight_file_urls(urls: &[String]) -> Option<ToolResult> {
+fn preflight_file_urls(urls: &[String]) -> Result<(), Refusal> {
     for raw in urls {
         let Some(path) = local_file_target(raw) else {
             continue;
         };
         if !path.exists() {
-            return Some(structured_launch_error(
+            return Err(launch_refusal(
                 "FILE_NOT_FOUND",
                 format!(
                     "Local launch_app url target does not exist: {}",
@@ -486,7 +473,7 @@ fn preflight_file_urls(urls: &[String]) -> Option<ToolResult> {
             ));
         }
     }
-    None
+    Ok(())
 }
 
 fn normalize_launch_url(raw: String) -> String {
@@ -557,9 +544,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_cua_driver_bundle_id, launched, local_file_target, name_miss_refusal,
+        is_cua_driver_bundle_id, launch_failure, launched, local_file_target, name_miss_refusal,
         normalize_launch_url, preflight_file_urls, rank_launch_windows, response_identity,
-        structured_launch_failure, Launched,
+        Launched,
     };
     use cua_driver_core::app_names::NameMiss;
     use cua_driver_core::tool::Tool;
@@ -575,8 +562,7 @@ mod tests {
                 suggestions: vec!["Adobe InDesign 2025".into(), "Adobe InDesign 2026".into()],
             },
         );
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structured error");
+        let structured = result.fields();
         assert_eq!(structured["error"], "APP_NAME_AMBIGUOUS");
         assert_eq!(
             structured["suggestions"],
@@ -590,7 +576,7 @@ mod tests {
                 suggestions: vec!["Keynote".into()],
             },
         );
-        let structured = result.structured_content.expect("structured error");
+        let structured = result.fields();
         assert_eq!(structured["error"], "APP_NOT_INSTALLED");
         assert_eq!(structured["suggestions"], json!(["Keynote"]));
     }
@@ -617,17 +603,17 @@ mod tests {
         // Gone before LaunchServices answered: it reports -1.
         for pid in [-1, exited] {
             let result = report(pid, vec![window(7, "Gone", 300., 200.)]);
-            let text = format!("{:?}", result.content);
+            let text = &result.summary;
             assert!(text.contains("already exited"), "{text}");
-            let data = result.structured_content.unwrap();
+            let data = &result.facts;
             assert_eq!(data["launch_state"]["process_running"], false, "{pid}");
             assert_eq!(data["launch_state"]["window_ready"], false, "{pid}");
             assert_eq!(data["windows"], json!([]), "{pid}");
         }
         let alive = report(std::process::id() as i32, vec![]);
-        let text = format!("{:?}", alive.content);
+        let text = &alive.summary;
         assert!(text.contains("list_windows"), "{text}");
-        let data = alive.structured_content.unwrap();
+        let data = &alive.facts;
         assert_eq!(data["launch_state"]["process_running"], true);
         assert_eq!(data["launch_state"]["window_ready"], false);
     }
@@ -728,9 +714,8 @@ mod tests {
     #[test]
     fn preflight_file_urls_returns_structured_file_not_found() {
         let missing = "/tmp/cua-driver-definitely-missing-file-for-test.md".to_string();
-        let result = preflight_file_urls(&[missing]).expect("missing file should error");
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structured error");
+        let result = preflight_file_urls(&[missing]).expect_err("missing file should error");
+        let structured = result.fields();
         assert_eq!(structured["error"], "FILE_NOT_FOUND");
         assert_eq!(
             structured["path"],
@@ -762,10 +747,9 @@ mod tests {
     fn launch_timeout_reports_requested_without_process_or_window() {
         let error = anyhow::Error::new(crate::apps::nsworkspace::LaunchError::Timeout)
             .context("Failed to launch com.example.App");
-        let result = structured_launch_failure(&error);
-        let structured = result.structured_content.expect("structured error");
+        let result = launch_failure(&error);
+        let structured = result.fields();
 
-        assert_eq!(result.is_error, Some(true));
         assert_eq!(structured["error"], "LAUNCH_CALLBACK_TIMEOUT");
         assert_eq!(structured["launch_state"]["requested"], true);
         assert_eq!(structured["launch_state"]["process_running"], false);
@@ -778,8 +762,8 @@ mod tests {
             "bad url".to_owned(),
         ))
         .context("Failed to launch com.example.App");
-        let result = structured_launch_failure(&error);
-        let structured = result.structured_content.expect("structured error");
+        let result = launch_failure(&error);
+        let structured = result.fields();
 
         assert_eq!(structured["error"], "APP_URL_INVALID");
         assert_eq!(structured["launch_state"]["requested"], false);
@@ -793,8 +777,8 @@ mod tests {
             "cannot start launch helper".to_owned(),
         ))
         .context("Failed to launch com.example.App");
-        let result = structured_launch_failure(&error);
-        let structured = result.structured_content.expect("structured error");
+        let result = launch_failure(&error);
+        let structured = result.fields();
 
         assert_eq!(structured["error"], "LAUNCH_HELPER_FAILED");
         assert_eq!(structured["launch_state"]["requested"], false);
@@ -831,7 +815,7 @@ mod tests {
             .await;
         assert_eq!(result.is_error, Some(true));
         assert_eq!(
-            result.structured_content.unwrap()["error"],
+            result.structured_content.as_ref().unwrap()["error"],
             "PROTECTED_HOST_ENTRYPOINT"
         );
 
@@ -841,7 +825,7 @@ mod tests {
             .await;
         assert_eq!(result.is_error, Some(true));
         assert_eq!(
-            result.structured_content.unwrap()["error"],
+            result.structured_content.as_ref().unwrap()["error"],
             "PROTECTED_HOST_ENTRYPOINT"
         );
     }

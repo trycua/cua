@@ -36,8 +36,9 @@ pub(crate) const CLIENT_PROBE_STEP_TIMEOUT: Duration = Duration::from_millis(100
 /// frame.
 pub(crate) const FOCUS_SNAPSHOT_BUDGET: Duration = Duration::from_millis(150);
 
-/// Interval between consecutive focus/gate probes while waiting for readiness
-/// or drain.
+/// Interval between consecutive probes of KWin's input gate, which reports its
+/// counts only when asked, and of a client whose AT-SPI signals cannot be
+/// watched.
 pub(crate) const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Maximum time to wait for KWin's input gate (`GetInputGate`) to observe all
@@ -131,7 +132,8 @@ pub(crate) trait ReadinessHost {
     fn outer_remaining(&mut self) -> Duration;
     fn compositor_focus(&mut self, timeout: Duration) -> Result<CompositorFocus, String>;
     fn client_focus(&mut self, timeout: Duration) -> ClientFocus;
-    fn sleep(&mut self, duration: Duration);
+    /// Wait until the client may report another focus, for at most `left`.
+    fn pause(&mut self, left: Duration);
 }
 
 fn recheck_compositor_focus(host: &mut impl ReadinessHost) -> Result<(), ClientReadinessError> {
@@ -156,7 +158,7 @@ fn recheck_compositor_focus(host: &mut impl ReadinessHost) -> Result<(), ClientR
 ///
 /// Re-checks KWin compositor focus on every poll and once more after the client
 /// reports [`ClientFocus::Ready`]. Already-active windows return immediately.
-/// Never sleeps after [`ClientFocus::Ready`], [`ClientFocus::Unavailable`], or
+/// Never pauses after [`ClientFocus::Ready`], [`ClientFocus::Unavailable`], or
 /// any error.
 ///
 /// If the readiness wait expires while the client is still answering AT-SPI
@@ -202,7 +204,7 @@ pub(crate) fn ensure_client_ready(
         if rem.is_zero() {
             break;
         }
-        host.sleep(FOCUS_POLL_INTERVAL.min(rem));
+        host.pause(rem);
     }
 
     let elapsed = initial.saturating_sub(host.remaining());
@@ -389,7 +391,7 @@ mod tests {
         outer_remaining: Duration,
         compositor: VecDeque<(Result<CompositorFocus, String>, Duration)>,
         client: VecDeque<(ClientFocus, Duration)>,
-        sleeps: Vec<Duration>,
+        pauses: Vec<Duration>,
         compositor_timeouts: Vec<Duration>,
         compositor_calls: usize,
         client_calls: usize,
@@ -402,7 +404,7 @@ mod tests {
                 outer_remaining: remaining,
                 compositor: VecDeque::new(),
                 client: VecDeque::new(),
-                sleeps: Vec::new(),
+                pauses: Vec::new(),
                 compositor_timeouts: Vec::new(),
                 compositor_calls: 0,
                 client_calls: 0,
@@ -450,9 +452,9 @@ mod tests {
             result
         }
 
-        fn sleep(&mut self, duration: Duration) {
-            self.sleeps.push(duration);
-            self.consume(duration);
+        fn pause(&mut self, left: Duration) {
+            self.pauses.push(left);
+            self.consume(FOCUS_POLL_INTERVAL.min(left));
         }
     }
 
@@ -506,7 +508,7 @@ mod tests {
         );
         assert_eq!(host.compositor_calls, 0);
         assert_eq!(host.client_calls, 0);
-        assert!(host.sleeps.is_empty());
+        assert!(host.pauses.is_empty());
     }
 
     #[test]
@@ -527,11 +529,12 @@ mod tests {
         );
         assert_eq!(host.client_calls, 2);
         assert_eq!(host.compositor_calls, 3);
-        assert_eq!(host.sleeps, vec![FOCUS_POLL_INTERVAL]);
+        // The whole wait is offered: 200 ms less one round of both probes.
+        assert_eq!(host.pauses, vec![Duration::from_millis(197)]);
     }
 
     #[test]
-    fn unavailable_atspi_returns_immediately_without_sleeping() {
+    fn unavailable_atspi_returns_immediately_without_a_pause() {
         let mut host = FakeReadinessHost::new(CLIENT_FOCUS_CONFIRM);
         host.compositor = VecDeque::from([(Ok(HELD), Duration::from_millis(1))]);
         host.client = VecDeque::from([(ClientFocus::Unavailable, Duration::from_millis(1))]);
@@ -540,7 +543,7 @@ mod tests {
             Ok(ClientReadiness::Unavailable)
         );
         assert_eq!(host.compositor_calls, 1);
-        assert!(host.sleeps.is_empty());
+        assert!(host.pauses.is_empty());
     }
 
     #[test]
@@ -698,7 +701,7 @@ mod tests {
             }
         );
         assert_eq!(hung.compositor_calls, 1);
-        assert!(hung.sleeps.is_empty());
+        assert!(hung.pauses.is_empty());
         let msg = format_client_readiness_error(7, &err);
         assert!(msg.contains("did not answer AT-SPI"), "{msg}");
         assert!(msg.ends_with("; no input was sent"), "{msg}");
@@ -794,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_remaining_and_compositor_errors_refuse_without_sleeping() {
+    fn zero_remaining_and_compositor_errors_refuse_without_a_pause() {
         let mut expired = FakeReadinessHost::new(Duration::ZERO);
         assert_eq!(
             ensure_client_ready(&mut expired, false),

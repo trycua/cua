@@ -1,6 +1,6 @@
 ---
 title: "Serve, configure and update"
-description: "Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver, telemetry and cursor; update and pick a release channel."
+description: "Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver and telemetry; update and pick a release channel."
 ---
 
 {/*
@@ -59,16 +59,6 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver telemetry status`](#cua-driver-telemetry-status) | Show the effective setting and redacted identity state. |
 | [`cua-driver telemetry reset-id`](#cua-driver-telemetry-reset-id) | Erase the installation ID and event markers. |
 | [`cua-driver telemetry inspect`](#cua-driver-telemetry-inspect) | Build a fixed event payload without sending it. |
-| [`cua-driver cursor-theme`](#cua-driver-cursor-theme) | Validate, compile, inspect, preview, install, or remove a local cursor theme. |
-| [`cua-driver cursor-theme validate`](#cua-driver-cursor-theme-validate) | Validate a bounded dotLottie source archive. |
-| [`cua-driver cursor-theme build`](#cua-driver-cursor-theme-build) | Compile a validated dotLottie archive into a bounded .cua-theme artifact. |
-| [`cua-driver cursor-theme inspect`](#cua-driver-cursor-theme-inspect) | Inspect metadata in a compiled .cua-theme artifact. |
-| [`cua-driver cursor-theme preview`](#cua-driver-cursor-theme-preview) | Render a compiled theme's representative still frames to a directory. |
-| [`cua-driver cursor-theme install`](#cua-driver-cursor-theme-install) | Install a compiled theme into the current user's theme store. |
-| [`cua-driver cursor-theme list`](#cua-driver-cursor-theme-list) | List the built-in and installed cursor themes. |
-| [`cua-driver cursor-theme uninstall`](#cua-driver-cursor-theme-uninstall) | Remove a custom theme from the current user's theme store. |
-| [`cua-driver cursor`](#cua-driver-cursor) | Configure a session's agent cursor from the command line. |
-| [`cua-driver cursor motion`](#cua-driver-cursor-motion) | Set the cursor's motion style, timing and effects. |
 | [`cua-driver check-update`](#cua-driver-check-update) | Check whether a newer cua-driver release is available. |
 | [`cua-driver update`](#cua-driver-update) | Check for an update and optionally apply it. |
 | [`cua-driver channel`](#cua-driver-channel) | Inspect or change the stable/nightly update channel. |
@@ -91,8 +81,7 @@ cua-driver mcp [OPTIONS]
 | --- | --- | --- | --- |
 | <span id="cua-driver-mcp--socket"></span>`--socket` | string |  | Select an explicit daemon socket or named-pipe endpoint. |
 | <span id="cua-driver-mcp--host-bundle-id"></span>`--host-bundle-id` | string |  | Advisory host bundle id label echoed in check_permissions output (embedded mode). |
-| <span id="cua-driver-mcp--cursor-theme"></span>`--cursor-theme` | string | `cua.default` | Select an installed cursor theme id. |
-| <span id="cua-driver-mcp--cursor-reduced-motion"></span>`--cursor-reduced-motion` | string | `auto` | Follow the OS setting, force still frames, or allow animation: auto, on, or off. |
+| <span id="cua-driver-mcp--cursor-reduced-motion"></span>`--cursor-reduced-motion` | string | `auto` | on moves the agent cursor without gliding; auto and off glide. |
 | <span id="cua-driver-mcp--grant"></span>`--grant` | string |  | Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile. |
 | <span id="cua-driver-mcp--image-format"></span>`--image-format` | string |  | Default screenshot format for computer and browser (png or jpeg). Overrides image.format for this connection. |
 | <span id="cua-driver-mcp--image-quality"></span>`--image-quality` | number |  | Default JPEG quality (1 to 95). Overrides image.quality for this connection. |
@@ -316,10 +305,7 @@ cua-driver serve [OPTIONS]
 | <span id="cua-driver-serve--grant"></span>`--grant` | string |  | Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile. |
 | <span id="cua-driver-serve--capability-manifest"></span>`--capability-manifest` | path |  | Optional narrow-only tool/resource ceiling; required in bounded mode. |
 | <span id="cua-driver-serve--host-bundle-id"></span>`--host-bundle-id` | string |  | Advisory host bundle id label echoed in check_permissions output (embedded mode). |
-| <span id="cua-driver-serve--cursor-theme"></span>`--cursor-theme` | string | `cua.default` | Installed cursor theme id for the agent cursor overlay. |
-| <span id="cua-driver-serve--cursor-reduced-motion"></span>`--cursor-reduced-motion` | string | `auto` | Agent cursor motion: auto follows the OS setting, on forces still frames, off allows animation. |
-| <span id="cua-driver-serve--glide-ms"></span>`--glide-ms` | number |  | Override the agent cursor glide duration, in milliseconds. |
-| <span id="cua-driver-serve--dwell-ms"></span>`--dwell-ms` | number |  | Override how long the agent cursor dwells after a click, in milliseconds. |
+| <span id="cua-driver-serve--cursor-reduced-motion"></span>`--cursor-reduced-motion` | string | `auto` | on moves the agent cursor without gliding; auto and off glide. |
 | <span id="cua-driver-serve--idle-hide-ms"></span>`--idle-hide-ms` | number |  | Override how long an idle agent cursor stays visible, in milliseconds. |
 | <span id="cua-driver-serve--dangerously-bypass-approvals"></span>`--dangerously-bypass-approvals` | boolean | `false` | Select unrestricted mode and acknowledge its risk. |
 | <span id="cua-driver-serve--approve-capability-manifest"></span>`--approve-capability-manifest` | boolean | `false` | Trusted-launcher confirmation that the exact capability manifest was reviewed. |
@@ -669,6 +655,7 @@ cua-driver permissions status [OPTIONS]
 
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="cua-driver-permissions-status--socket"></span>`--socket` | string |  | Override the daemon socket or named-pipe path. |
 | <span id="cua-driver-permissions-status--json"></span>`--json` | boolean | `false` | Emit machine-readable output. |
 
 **Examples**
@@ -985,7 +972,7 @@ cua-driver config get max_image_dimension
 
 Set one config key.
 
-New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.&lt;trail|glow|magnet|ripple|squish&gt; (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.
+New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.
 
 ```text output
 cua-driver config set <key> <value>
@@ -1008,17 +995,8 @@ cua-driver config set image.quality 75
 # Downscale screenshots to at most 1568 px
 cua-driver config set max_image_dimension 1568
 
-# Make magnetic the default cursor motion for new sessions
-cua-driver config set cursor.motion.style magnetic
-
-# Scale cursor move time with distance and target size
-cua-driver config set cursor.motion.timing fitts
-
-# Drop the 600 ms floor of the default steady timing
-cua-driver config set cursor.motion.timing native
-
-# Turn the cursor trail on by default
-cua-driver config set cursor.motion.effects.trail true
+# Always show the session name under the agent cursor
+cua-driver config set cursor.badges verbose
 
 # Walk up to 2000 nodes when a read omits max_elements
 cua-driver config set get_window_state.max_elements 2000
@@ -1147,224 +1125,6 @@ cua-driver telemetry inspect [OPTIONS] <event>
 ```bash test="cli-shape" id="ref-cua-driver-telemetry-inspect"
 # Show the payload of one event without sending it
 cua-driver telemetry inspect cua_driver_cli_completed --json
-```
-
-## `cua-driver cursor-theme`
-
-Validate, compile, inspect, preview, install, or remove a local cursor theme.
-
-This is a trusted local authoring workflow. Agent-facing tools may select an installed theme id, but cannot install source or compiled theme data.
-
-```text output
-cua-driver cursor-theme <COMMAND>
-```
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-theme"
-# List cursor themes
-cua-driver cursor-theme list
-```
-
-### `cua-driver cursor-theme validate`
-
-Validate a bounded dotLottie source archive.
-
-```text output
-cua-driver cursor-theme validate [OPTIONS] <source>
-```
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `<source>` | path | required | Path to the source .lottie archive. |
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="cua-driver-cursor-theme-validate--development"></span>`--development` | boolean | `false` | Allow the reserved com.example development namespace. |
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-theme-validate"
-# Validate a source archive
-cua-driver cursor-theme validate my-cursor.lottie
-```
-
-### `cua-driver cursor-theme build`
-
-Compile a validated dotLottie archive into a bounded .cua-theme artifact.
-
-```text output
-cua-driver cursor-theme build [OPTIONS] <source>
-```
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `<source>` | path | required | Path to the source .lottie archive. |
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="cua-driver-cursor-theme-build--output"></span>`--output` | path | required | Output .cua-theme path. |
-| <span id="cua-driver-cursor-theme-build--development"></span>`--development` | boolean | `false` | Allow the reserved com.example development namespace. |
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-theme-build"
-# Compile a theme
-cua-driver cursor-theme build my-cursor.lottie --output my-cursor.cua-theme
-```
-
-### `cua-driver cursor-theme inspect`
-
-Inspect metadata in a compiled .cua-theme artifact.
-
-```text output
-cua-driver cursor-theme inspect [OPTIONS] <theme>
-```
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `<theme>` | path | required | Path to the compiled .cua-theme artifact. |
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="cua-driver-cursor-theme-inspect--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON. |
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-theme-inspect"
-# Print a theme's metadata
-cua-driver cursor-theme inspect my-cursor.cua-theme --json
-```
-
-### `cua-driver cursor-theme preview`
-
-Render a compiled theme's representative still frames to a directory.
-
-```text output
-cua-driver cursor-theme preview [OPTIONS] <theme>
-```
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `<theme>` | path | required | Path to the compiled .cua-theme artifact. |
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="cua-driver-cursor-theme-preview--output"></span>`--output` | path | required | Preview output directory. |
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-theme-preview"
-# Render still frames
-cua-driver cursor-theme preview my-cursor.cua-theme --output preview
-```
-
-### `cua-driver cursor-theme install`
-
-Install a compiled theme into the current user's theme store.
-
-```text output
-cua-driver cursor-theme install <theme>
-```
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `<theme>` | path | required | Path to the compiled .cua-theme artifact. |
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-theme-install"
-# Install a theme
-cua-driver cursor-theme install my-cursor.cua-theme
-```
-
-### `cua-driver cursor-theme list`
-
-List the built-in and installed cursor themes.
-
-```text output
-cua-driver cursor-theme list [OPTIONS]
-```
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="cua-driver-cursor-theme-list--json"></span>`--json` | boolean | `false` | Emit machine-readable JSON. |
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-theme-list"
-# List themes as JSON
-cua-driver cursor-theme list --json
-```
-
-### `cua-driver cursor-theme uninstall`
-
-Remove a custom theme from the current user's theme store.
-
-The built-in cua.default theme cannot be removed.
-
-```text output
-cua-driver cursor-theme uninstall <theme-id>
-```
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `<theme-id>` | string | required | Installed custom theme id. |
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-theme-uninstall"
-# Remove an installed theme
-cua-driver cursor-theme uninstall com.example.my-cursor
-```
-
-## `cua-driver cursor`
-
-Configure a session's agent cursor from the command line.
-
-Forwards to the set_agent_cursor tool on the running daemon. Fields you leave out keep their current value.
-
-```text output
-cua-driver cursor <COMMAND>
-```
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor"
-# Use the magnetic cursor motion
-cua-driver cursor motion --session demo --style magnetic
-```
-
-### `cua-driver cursor motion`
-
-Set the cursor's motion style, timing and effects.
-
-Effects take on, off, or default (the style's own choice).
-
-```text output
-cua-driver cursor motion [OPTIONS]
-```
-
-| Flag | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="cua-driver-cursor-motion--session"></span>`--session` | string | required | Public label of the session that owns the cursor. |
-| <span id="cua-driver-cursor-motion--style"></span>`--style` | string |  | signature_arc, spring_settle, magnetic, comet_swoop, adaptive, or classic. |
-| <span id="cua-driver-cursor-motion--timing"></span>`--timing` | string |  | native, fitts, or fixed. |
-| <span id="cua-driver-cursor-motion--effects"></span>`--effects` | string |  | Comma-separated name=on\|off\|default for trail, glow, magnet, ripple, squish. |
-| <span id="cua-driver-cursor-motion--glide-ms"></span>`--glide-ms` | number |  | Move duration in milliseconds for fixed timing (1430 when 0). |
-| <span id="cua-driver-cursor-motion--socket"></span>`--socket` | path |  | Override the daemon socket path. |
-
-**Examples**
-
-```bash test="cli-shape" id="ref-cua-driver-cursor-motion"
-# Use the comet swoop cursor motion
-cua-driver cursor motion --session demo --style comet_swoop
-
-# Make every move take 900 ms
-cua-driver cursor motion --session demo --timing fixed --glide-ms 900
-
-# Turn off the trail and reset the click ripple
-cua-driver cursor motion --session demo --effects trail=off,ripple=default
 ```
 
 ## `cua-driver check-update`

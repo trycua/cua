@@ -6,11 +6,14 @@ use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
+    image_utils::ScreenshotEncoding,
     os_backend::{
-        ActivateWindow, AppList, Click, CursorCommand, DesktopImage, Drag, FrameReadback, Hover,
-        Input, Key, Launch, Menu, OsBackend, Scroll, Text, WindowFilter, WindowList, WindowRead,
+        ActivateWindow, Answer, AppList, Click, CursorCommand, DeliveryOutcome, DesktopImage,
+        Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, Launch, Menu,
+        OsBackend, RawWindowObservation, Refusal, Scroll, Text, WindowFilter, WindowList,
+        WindowRead, WindowTarget,
     },
-    protocol::ToolResult,
+    screen_lock::ScreenshotPublish,
 };
 use std::sync::Arc;
 
@@ -45,12 +48,12 @@ impl OsBackend for Native {
     fn processes(&self) -> &dyn BrowserPlatform {
         &crate::browser_platform::LinuxBrowserPlatform
     }
-    async fn cursor(&self, command: CursorCommand) -> ToolResult {
+    async fn cursor(&self, command: CursorCommand) -> Result<Answer, Refusal> {
         super::impl_::cursor_controls(&self.state)
             .apply(command)
             .await
     }
-    async fn click(&self, input: Input<Self, Click>) -> ToolResult {
+    async fn click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         self.deliver_click(input).await
     }
     async fn settle_focus_click(&self, window_id: Option<u64>, _foreground: bool) {
@@ -63,31 +66,56 @@ impl OsBackend for Native {
         })
         .await;
     }
-    async fn hover(&self, hover: Hover) -> ToolResult {
+    async fn hover(&self, hover: Hover) -> Result<DeliveryOutcome, Refusal> {
         self.move_pointer(hover).await
     }
-    async fn press_key(&self, input: Input<Self, Key>) -> ToolResult {
+    async fn press_key(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
         self.deliver_press_key(input).await
     }
-    async fn type_text(&self, input: Input<Self, Text>) -> ToolResult {
+    async fn type_text(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
         self.deliver_type_text(input).await
     }
-    async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult {
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
         self.deliver_scroll(input).await
     }
-    async fn drag(&self, drag: Drag) -> ToolResult {
+    async fn drag(&self, drag: Drag) -> Result<DeliveryOutcome, Refusal> {
         self.deliver_drag(drag).await
     }
-    async fn set_value(&self, input: Input<Self, String>) -> ToolResult {
+    async fn set_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
         self.deliver_set_value(input).await
     }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
         super::get_window_state::WALK_LIMITS;
-    async fn observe(&self, request: WindowRead) -> ToolResult {
-        self.observe_window(request).await
+    async fn observe(
+        &self,
+        read: &WindowRead,
+    ) -> Result<RawWindowObservation<Self::Snapshot>, Refusal> {
+        self.observe_window(read).await
     }
-    fn capture(&self, session: Option<&str>, cap: Option<u32>) -> Result<DesktopImage, ToolResult> {
-        self.capture_desktop(session, cap)
+    fn publish_window(
+        &self,
+        call: &cua_driver_core::call::Call,
+        window: WindowTarget,
+        png: Option<Vec<u8>>,
+        size: FrameSize,
+    ) -> Result<ScreenshotPublish<Option<String>>, Refusal> {
+        let service = &self.state.capture_service;
+        super::get_window_state::publish_window(service, call, window, png.as_deref(), size)
+    }
+    fn undelivered(
+        &self,
+        _window: WindowTarget,
+        error: anyhow::Error,
+    ) -> Result<FrameFailure, Refusal> {
+        Err(super::get_window_state::capture_error(error))
+    }
+    fn capture(
+        &self,
+        session: Option<&str>,
+        cap: Option<u32>,
+        encoding: ScreenshotEncoding,
+    ) -> Result<DesktopImage, Refusal> {
+        self.capture_desktop(session, cap, encoding)
     }
     fn publish_desktop(
         &self,
@@ -95,7 +123,7 @@ impl OsBackend for Native {
         png: Vec<u8>,
         encoded: (u32, u32),
         native: (u32, u32),
-    ) -> Result<Option<String>, ToolResult> {
+    ) -> Result<Option<String>, Refusal> {
         crate::capture_action_frame::publish_desktop(
             &self.state.capture_service,
             call,
@@ -104,33 +132,33 @@ impl OsBackend for Native {
             native,
         )
         .map(Some)
-        .map_err(|err| ToolResult::error(format!("Capture error: {err}")))
+        .map_err(|err| Refusal::failed(format!("Capture error: {err}")))
     }
-    async fn display_info(&self) -> ToolResult {
+    async fn display_info(&self) -> Result<Display, Refusal> {
         super::get_desktop_state::display_metadata().await
     }
-    async fn pointer_location(&self) -> ToolResult {
+    async fn pointer_location(&self) -> Result<Answer, Refusal> {
         super::get_desktop_state::pointer_metadata().await
     }
-    fn windows(&self, filter: WindowFilter) -> Result<WindowList, ToolResult> {
+    fn windows(&self, filter: WindowFilter) -> Result<WindowList, Refusal> {
         super::list_windows::windows(filter)
     }
-    async fn activate(&self, target: ActivateWindow) -> ToolResult {
+    async fn activate(&self, target: ActivateWindow) -> Result<Answer, Refusal> {
         self.bring_to_front(target).await
     }
     fn applications(&self) -> AppList {
         super::list_apps::applications()
     }
-    async fn launch(&self, launch: Launch) -> ToolResult {
+    async fn launch(&self, launch: Launch) -> Result<Answer, Refusal> {
         super::launch_app::launch(launch).await
     }
-    async fn kill(&self, pid: u32) -> ToolResult {
+    async fn kill(&self, pid: u32) -> Result<Answer, Refusal> {
         super::kill_app::kill(pid).await
     }
     fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String> {
         super::set_window_frame::set_frame(input)
     }
-    async fn menu(&self, menu: Menu) -> ToolResult {
+    async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal> {
         super::invoke_menu::menu(menu).await
     }
     fn independent_drag(&self) -> bool {

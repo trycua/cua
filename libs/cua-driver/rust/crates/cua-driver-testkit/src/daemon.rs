@@ -96,7 +96,10 @@ impl TestDaemon {
             .stdout(Stdio::null())
             .stderr(stderr)
             .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false");
-        if !overlay_enabled {
+        if overlay_enabled {
+            // A cursor at rest must not fade while a test looks for it.
+            command.args(["--idle-hide-ms", "0"]);
+        } else {
             command.arg("--no-overlay");
         }
         // Never let a test-owned daemon read the developer's installed-product

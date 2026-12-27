@@ -39,6 +39,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod signals;
+#[cfg(test)]
+pub(crate) use signals::AxSignals;
+pub(crate) use signals::{note_displays, AxSignal, AxWait};
+
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
 const AX_SUBSCRIBE_TIMEOUT_SECONDS: f32 = 0.25;
 const AX_TEARDOWN_TIMEOUT_SECONDS: f32 = 0.25;
@@ -63,6 +68,10 @@ const NOTIFICATIONS: &[&str] = &[
     "AXUIElementDestroyed",
     "AXMenuOpened",
     "AXMenuClosed",
+    "AXValueChanged",
+    "AXSelectedChildrenChanged",
+    "AXSelectedRowsChanged",
+    "AXTitleChanged",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,36 +145,6 @@ pub(crate) fn active_primed_observer_generation(pid: u32) -> Option<u64> {
                 && is_current_generation(active.generation)
         })
         .map(|active| active.generation)
-}
-
-/// `(pid, generation)` of the currently active, attached, subscribed
-/// `AXObserver` when it registered every stacking notification required to
-/// invalidate confirmed overlay pins (`AXWindowCreated`,
-/// `AXUIElementDestroyed`, and `AXFocusedWindowChanged` via `subscribed`, plus
-/// `AXMainWindowChanged`, `AXWindowMiniaturized`, `AXWindowDeminiaturized`,
-/// and `AXSheetCreated`), or `None` otherwise.
-pub(crate) fn current_stacking_observer() -> Option<(u32, u64)> {
-    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .filter(|active| {
-            active.subscribed
-                && active.attached
-                && active.main_window_registered
-                && active.miniaturized_registered
-                && active.deminiaturized_registered
-                && active.sheet_created_registered
-                && is_current_generation(active.generation)
-        })
-        .map(|active| (active.pid, active.generation))
-}
-
-/// Generation of the active, attached, subscribed `AXObserver` for `pid` when
-/// it registered every stacking notification required to invalidate confirmed
-/// overlay pins, or `None` otherwise.
-pub(crate) fn active_stacking_observer_generation(pid: u32) -> Option<u64> {
-    current_stacking_observer()
-        .filter(|&(active_pid, _)| active_pid == pid)
-        .map(|(_, generation)| generation)
 }
 
 /// `(pid, generation)` of the currently active, attached, subscribed
@@ -583,48 +562,49 @@ unsafe extern "C" fn changed(
                 invalidate_focused_ui_element_epoch();
                 crate::windows::invalidate_window_description_cache();
                 crate::input::skylight::invalidate_primed_key_windows();
-                crate::cursor::overlay::invalidate_confirmed_pin();
             });
         } else {
             invalidate_focused_ui_element_epoch();
             crate::windows::invalidate_window_description_cache();
             crate::input::skylight::invalidate_primed_key_windows();
-            crate::cursor::overlay::invalidate_confirmed_pin();
         }
     }));
 }
 
 /// Apply synchronous, non-IPC invalidations on `CFRunLoopGetMain()` so focus
 /// changes and primed-window invalidations do not wait behind queued blocking
-/// events on `cua-ax-dispatch`. Returns `true` when the notification is fully
-/// handled here and should not be enqueued (`AXFocusedUIElementChanged`).
+/// events on `cua-ax-dispatch`, and wake the [`AxWait`]s armed for it. Returns
+/// `true` when the notification is fully handled here and should not be
+/// enqueued: focused-element, value, selection and title changes.
 fn note_ax_notification_in_callback(pid: u32, name: &str) -> bool {
-    let own = pid == std::process::id();
-    if name == "AXFocusedUIElementChanged" {
-        if !own {
-            invalidate_focused_ui_element_epoch();
-        }
-        return true;
+    // Changes inside a window: no structure moves, so nothing is dispatched.
+    let content = matches!(
+        name,
+        "AXValueChanged" | "AXSelectedChildrenChanged" | "AXSelectedRowsChanged" | "AXTitleChanged"
+    );
+    let handled = content || name == "AXFocusedUIElementChanged";
+    if pid == std::process::id() {
+        return handled;
     }
-    if !own {
-        if !matches!(name, "AXMoved" | "AXResized") {
-            invalidate_focused_ui_element_epoch();
-        }
-        if matches!(
-            name,
-            "AXApplicationDeactivated"
-                | "AXFocusedWindowChanged"
-                | "AXMainWindowChanged"
-                | "AXWindowMiniaturized"
-                | "AXWindowDeminiaturized"
-                | "AXSheetCreated"
-                | "AXMenuOpened"
-                | "AXMenuClosed"
-        ) {
-            crate::input::skylight::invalidate_primed_key_windows();
-        }
+    if !content && !matches!(name, "AXMoved" | "AXResized") {
+        invalidate_focused_ui_element_epoch();
     }
-    false
+    if matches!(
+        name,
+        "AXApplicationDeactivated"
+            | "AXFocusedWindowChanged"
+            | "AXMainWindowChanged"
+            | "AXWindowMiniaturized"
+            | "AXWindowDeminiaturized"
+            | "AXSheetCreated"
+            | "AXMenuOpened"
+            | "AXMenuClosed"
+    ) {
+        crate::input::skylight::invalidate_primed_key_windows();
+    }
+    // Last, so a woken waiter never reads a cache this notice retires.
+    signals::note(pid, name);
+    handled
 }
 
 /// Ignore AX events for `cua-driver`'s own process or registered cursor-overlay
@@ -1815,8 +1795,6 @@ mod tests {
             ..full
         });
         assert_eq!(active_primed_observer_generation(42), None);
-        assert_eq!(active_stacking_observer_generation(42), None);
-        assert_eq!(current_stacking_observer(), None);
         assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
         assert_eq!(current_geometry_observer(), None);
@@ -1829,8 +1807,6 @@ mod tests {
         });
         mark_active_observer_attached(1, generation);
         assert_eq!(active_primed_observer_generation(42), None);
-        assert_eq!(active_stacking_observer_generation(42), None);
-        assert_eq!(current_stacking_observer(), None);
         assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
 
@@ -1842,9 +1818,6 @@ mod tests {
         mark_active_observer_attached(1, generation);
         assert_eq!(active_primed_observer_generation(42), Some(generation));
         assert_eq!(active_primed_observer_generation(43), None);
-        assert_eq!(active_stacking_observer_generation(42), Some(generation));
-        assert_eq!(active_stacking_observer_generation(43), None);
-        assert_eq!(current_stacking_observer(), Some((42, generation)));
         assert_eq!(active_geometry_observer_generation(42), Some(generation));
         assert_eq!(current_geometry_observer(), Some((42, generation)));
         let (obs_gen, focus_epoch_0) =
@@ -1905,60 +1878,9 @@ mod tests {
             active_focused_element_observer_state(42).expect("focused element observer active");
         assert_ne!(focus_epoch_0, focus_epoch_1);
 
-        // Clearing any single stacking notification disables stacking observer helpers.
-        for missing in [
-            ActiveObserver {
-                main_window_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                miniaturized_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                deminiaturized_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                sheet_created_registered: false,
-                ..full
-            },
-        ] {
-            *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(missing);
-            assert_eq!(active_stacking_observer_generation(42), None);
-            assert_eq!(current_stacking_observer(), None);
-        }
-
-        // Non-stacking optional flags do not disable stacking observer helpers.
-        for optional_missing in [
-            ActiveObserver {
-                deactivated_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                menus_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                geometry_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                focused_element_registered: false,
-                ..full
-            },
-        ] {
-            *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(optional_missing);
-            assert_eq!(active_stacking_observer_generation(42), Some(generation));
-            assert_eq!(current_stacking_observer(), Some((42, generation)));
-        }
-        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(full);
-
-        // Advancing CURRENT_GENERATION invalidates all helpers immediately.
+        // Advancing CURRENT_GENERATION invalidates all three helpers immediately.
         CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
         assert_eq!(active_primed_observer_generation(42), None);
-        assert_eq!(active_stacking_observer_generation(42), None);
-        assert_eq!(current_stacking_observer(), None);
         assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
 
@@ -2042,6 +1964,64 @@ mod tests {
                 before + 1,
                 "{note} must invalidate PrimedKeyWindows immediately in callback"
             );
+        }
+
+        // Content notices are handled here: no cache, no dispatch, and no
+        // desktop change, but the wait armed for them ends.
+        for (note, signals) in [
+            ("AXValueChanged", &[AxSignal::Value]),
+            ("AXSelectedChildrenChanged", &[AxSignal::Selection]),
+            ("AXSelectedRowsChanged", &[AxSignal::Selection]),
+        ] {
+            let caches = || {
+                (
+                    crate::input::skylight::thread_primed_invalidations_for_test(),
+                    crate::windows::thread_ipc_counters_for_test(),
+                )
+            };
+            let before = caches();
+            let wait = AxWait::arm(foreign_pid as i32, signals);
+            assert!(
+                note_ax_notification_in_callback(foreign_pid, note),
+                "{note}"
+            );
+            assert!(wait.arrived(Duration::ZERO), "{note} wakes its waiter");
+            assert_eq!(caches(), before, "{note}");
+            // Tests on other threads move this process-wide epoch too, so one
+            // undisturbed try is the proof; a bump of its own fails them all.
+            let epoch = || FOCUSED_UI_ELEMENT_EPOCH.load(Ordering::SeqCst);
+            assert!(
+                (0..50).any(|_| {
+                    let before = epoch();
+                    note_ax_notification_in_callback(foreign_pid, note);
+                    epoch() == before
+                }),
+                "{note} must not retire the focused element"
+            );
+            assert!(note_ax_notification_in_callback(std::process::id(), note));
+        }
+
+        // Focus and activation notices wake theirs, after the caches are gone.
+        for (note, signal, handled) in [
+            (
+                "AXFocusedUIElementChanged",
+                &[AxSignal::FocusedElement],
+                true,
+            ),
+            ("AXApplicationActivated", &[AxSignal::Activated], false),
+            ("AXApplicationDeactivated", &[AxSignal::Deactivated], false),
+            ("AXMainWindowChanged", &[AxSignal::KeyWindow], false),
+        ] {
+            let wait = AxWait::arm(foreign_pid as i32, signal);
+            assert_eq!(note_ax_notification_in_callback(foreign_pid, note), handled);
+            assert!(wait.arrived(Duration::ZERO), "{note} wakes its waiter");
+            // The driver's own windows never answer for another app.
+            let own = AxWait::arm(std::process::id() as i32, signal);
+            assert_eq!(
+                note_ax_notification_in_callback(std::process::id(), note),
+                handled
+            );
+            assert!(!own.arrived(Duration::ZERO), "{note}");
         }
 
         // Geometry notifications do not invalidate PrimedKeyWindows or focused element epoch.

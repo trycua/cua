@@ -638,6 +638,17 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindo
     unsafe { super::exact_target::owning_window_id(*copy_element_attr(*app, "AXFocusedWindow")?) }
 }
 
+/// Wait, for at most `within`, until `pid`'s main thread has turned its run
+/// loop: it answers accessibility requests there, between other work, so what
+/// it was handling when asked is done once it answers. This orders the caller
+/// after work the app already started, such as an activation it announced or an
+/// action it performed; input still on its way to the app is not covered.
+pub(crate) fn main_thread_turn(pid: i32, within: std::time::Duration) {
+    if let Some(app) = Ax::app_within(pid, within.as_secs_f32()) {
+        let _ = unsafe { copy_bool_attr(*app, "AXFrontmost") };
+    }
+}
+
 /// Put `pid`'s focused window (else its main window) back on top of the
 /// window order through the app's own `AXRaise`.
 ///
@@ -929,99 +940,31 @@ pub fn focused_element_window_id_of_pid(pid: i32) -> Option<u32> {
 /// Finder's rename field is one: its AX parent is the application (it has no
 /// `AXWindow`), so only WindowServer's parent record ties it to the window.
 pub fn inline_editor_open(pid: i32, target: u32) -> bool {
-    inline_editor_open_within(pid, target, None).unwrap_or(false)
-}
-
-/// Like [`inline_editor_open`], clamping every AX IPC to `deadline` (when set)
-/// and returning `Err(AxIpcStop)` when the deadline expires or an IPC times
-/// out instead of collapsing to `false`.
-pub(crate) fn inline_editor_open_within(
-    pid: i32,
-    target: u32,
-    deadline: Option<std::time::Instant>,
-) -> Result<bool, super::responsiveness::AxIpcStop> {
-    let (role, window) = focused_role_and_window_within(pid, deadline)?;
-    Ok(is_inline_editor(
+    let (role, window) = focused_role_and_window(pid);
+    is_inline_editor(
         role.as_deref(),
         window,
         target,
         crate::input::skylight::window_parent_id,
-    ))
+    )
 }
 
-/// The role and own WindowServer window of `pid`'s focused element, bounded by
-/// `deadline` when provided.
-fn focused_role_and_window_within(
-    pid: i32,
-    deadline: Option<std::time::Instant>,
-) -> Result<(Option<String>, Option<u32>), super::responsiveness::AxIpcStop> {
-    use super::responsiveness::{
-        apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset,
-    };
-    use std::time::Instant;
-
+/// The role and own WindowServer window of `pid`'s focused element.
+fn focused_role_and_window(pid: i32) -> (Option<String>, Option<u32>) {
     // Short reads: a busy app must not stretch foreground delivery.
     const READ_TIMEOUT_SECONDS: f32 = 0.2;
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        return Err(AxIpcStop::Timeout);
-    }
-    let Some(app) = Ax::app(pid) else {
-        return Ok((None, None));
-    };
-    let applied = unsafe { apply_messaging_timeout(*app, deadline, READ_TIMEOUT_SECONDS) }
-        .ok_or(AxIpcStop::Timeout)?;
-    let _app_reset = ElementTimeoutReset::new(&app);
-    let started = Instant::now();
-    let focused = match unsafe { read_optional_attr(*app, "AXFocusedUIElement") } {
-        Ok(value) => value.and_then(|v| unsafe { element_of(&v) }),
-        Err(error) => {
-            if let Some(stop) =
-                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
-            {
-                return Err(stop);
-            }
-            return Ok((None, None));
-        }
-    };
+    let focused = Ax::app_within(pid, READ_TIMEOUT_SECONDS)
+        .and_then(|app| unsafe { copy_element_attr(*app, "AXFocusedUIElement") });
     let Some(element) = focused else {
-        return Ok((None, None));
+        return (None, None);
     };
-    let applied = unsafe { apply_messaging_timeout(*element, deadline, READ_TIMEOUT_SECONDS) }
-        .ok_or(AxIpcStop::Timeout)?;
-    let _element_reset = ElementTimeoutReset::new(&element);
-    let started = Instant::now();
-    let role = match unsafe { read_optional_attr(*element, "AXRole") } {
-        Ok(value) => value.and_then(|v| string_of(&v)),
-        Err(error) => {
-            if let Some(stop) =
-                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
-            {
-                return Err(stop);
-            }
-            return Ok((None, None));
-        }
-    };
-    if role.as_deref() != Some("AXTextField") {
-        return Ok((role, None));
+    element.set_timeout(READ_TIMEOUT_SECONDS);
+    unsafe {
+        (
+            copy_string_attr(*element, "AXRole"),
+            ax_get_window_id(*element),
+        )
     }
-    let applied = unsafe { apply_messaging_timeout(*element, deadline, READ_TIMEOUT_SECONDS) }
-        .ok_or(AxIpcStop::Timeout)?;
-    let started = Instant::now();
-    let window = match unsafe { ax_get_window_id_checked(*element) } {
-        Ok(id) => id,
-        Err(error) => {
-            if let Some(stop) =
-                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
-            {
-                return Err(stop);
-            }
-            None
-        }
-    };
-    if window.is_none() && deadline.is_some_and(|d| Instant::now() >= d) {
-        return Err(AxIpcStop::Timeout);
-    }
-    Ok((role, window))
 }
 
 /// [`inline_editor_open`]'s decision, with an injectable WindowServer parent
@@ -1088,7 +1031,7 @@ pub(crate) unsafe fn elements_of(value: &CFType) -> Option<Vec<Ax>> {
 }
 
 /// A new reference to `value` when it is an AX element.
-pub(crate) unsafe fn element_of(value: &CFType) -> Option<Ax> {
+pub(super) unsafe fn element_of(value: &CFType) -> Option<Ax> {
     (value.type_of() == AXUIElementGetTypeID())
         .then(|| Ax::retain(value.as_CFTypeRef() as AXUIElementRef))
         .flatten()

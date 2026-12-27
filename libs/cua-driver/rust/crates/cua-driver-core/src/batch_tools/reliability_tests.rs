@@ -171,6 +171,47 @@ async fn an_explicit_background_step_is_never_sent_in_the_foreground() {
 }
 
 #[tokio::test]
+async fn a_background_refusal_without_escalation_is_not_retried_in_foreground() {
+    let harness = Harness::new();
+    let message = "Background and foreground delivery are both unavailable.";
+    let structured = json!({
+        "code": "background_unavailable",
+        "effect": "refused",
+        "suggestion": "Act on the element by its element_token if it has one.",
+    });
+
+    for foreground_fallback in [false, true] {
+        let before = harness.hits("click");
+        let result = harness
+            .run(json!({
+                "pid": 1,
+                "window_id": 2,
+                "foreground_fallback": foreground_fallback,
+                "steps": [{
+                    "tool": "click",
+                    "args": {
+                        "x": 3,
+                        "y": 4,
+                        "fail_message": message,
+                        "fail_structured": structured,
+                    }
+                }]
+            }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            harness.hits("click"),
+            before + 1,
+            "foreground_fallback={foreground_fallback}: {}",
+            text(&result)
+        );
+        let out = text(&result);
+        assert!(!out.contains("delivery_mode"), "{out}");
+        assert!(!out.contains("foreground_fallback"), "{out}");
+    }
+}
+
+#[tokio::test]
 async fn a_step_whose_input_may_have_landed_is_never_replayed() {
     let harness = Harness::new();
     let hint = "Retry this action with delivery_mode:\"foreground\".";

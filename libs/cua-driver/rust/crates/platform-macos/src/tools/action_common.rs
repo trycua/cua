@@ -4,10 +4,10 @@
 //! Steps that the macOS action tools share.
 
 use cua_driver_core::desktop_state::{spawn_blocking, UndoWatch};
-use cua_driver_core::pacing::poll_until;
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::Refusal;
 
 use crate::apps;
+use crate::events::{AxSignal, AxWait};
 use crate::focus::key_focus::WindowStack;
 use crate::input::skylight;
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
@@ -15,6 +15,7 @@ use crate::window_change_detector::{
     Changes, Snapshot as WindowChangeSnapshot, WindowChangeDetector,
 };
 use crate::windows::OnScreenWindows;
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct GuardedTimings {
@@ -23,9 +24,9 @@ pub(super) struct GuardedTimings {
 }
 
 /// The refusal an input error stands for, or `None` for a plain failure.
-pub(super) fn input_refusal(error: &anyhow::Error) -> Option<ToolResult> {
-    crate::security_prompt::tool_result(error)
-        .or_else(|| skylight::foreground_target_tool_result(error))
+pub(super) fn input_refusal(error: &anyhow::Error) -> Option<Refusal> {
+    crate::security_prompt::refusal(error)
+        .or_else(|| skylight::foreground_target_refusal(error))
         .or_else(|| super::key_focus_unconfirmed_error(error))
 }
 
@@ -34,13 +35,13 @@ pub(super) fn input_refusal(error: &anyhow::Error) -> Option<ToolResult> {
 pub(super) async fn run_input<T: Send + 'static>(
     label: &str,
     input: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> Result<T, ToolResult> {
+) -> Result<T, Refusal> {
     spawn_blocking(input)
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")))
         .map_err(|error| {
             input_refusal(&error)
-                .unwrap_or_else(|| ToolResult::error(format!("{label} failed: {error}")))
+                .unwrap_or_else(|| Refusal::failed(format!("{label} failed: {error}")))
         })
 }
 
@@ -169,7 +170,7 @@ impl BackgroundPixelFocus {
         known: KnownTarget,
         cursor_key: &str,
         on_screen: OnScreenWindows,
-    ) -> Result<Self, ToolResult> {
+    ) -> Result<Self, Refusal> {
         let focus = spawn_blocking(move || {
             let prior_key_wid = prior_front.filter(|prior| *prior != pid).and_then(|prior| {
                 skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
@@ -193,9 +194,7 @@ impl BackgroundPixelFocus {
             }
         })
         .await
-        .map_err(|error| {
-            ToolResult::error(format!("Background activation task failed: {error}"))
-        })?;
+        .map_err(|error| Refusal::failed(format!("Background activation task failed: {error}")))?;
         if !focus.without_raise && skylight::windowserver_connection_invalid() {
             return Err(super::windowserver_connection_refusal(pid, Some(wid)));
         }
@@ -204,10 +203,7 @@ impl BackgroundPixelFocus {
             known.pinned_window,
             cua_driver_core::desktop_state::Dispatch::draw_cursor(),
         ) {
-            crate::cursor::overlay::send_command(
-                cursor_key.to_owned(),
-                cursor_overlay::OverlayCommand::PinAbove(wid.into()),
-            );
+            OVERLAY.send(cursor_key, OverlayCommand::PinAbove(wid.into()));
         }
         Ok(focus)
     }
@@ -234,12 +230,22 @@ impl BackgroundPixelFocus {
     /// finish can skip repeating `_SLPSGetFrontProcess`.
     pub(super) fn restore_blocking(self) -> Option<i32> {
         let user = self.prior_front.filter(|user| *user != self.pid)?;
-        // A target that confirmed its activation has made whatever change the
-        // focus record causes, so the frontmost app can be read right away.
-        // The next action keeps the distance this wait gave it.
+        // A target that confirmed its activation has already made the change
+        // that the prologue causes. It takes the input before the record that
+        // ends its active state, because it handles both in the order they were
+        // posted. The next action keeps the distance this wait gave it.
         if self.confirmed {
             crate::input::order::FAST_CLICK.note();
         } else {
+            // Keep this settle on quiet clicks too. The input is only queued,
+            // and nothing reports that the target handled it, so an unchanged
+            // front process or key focus now does not rule out a self-activation
+            // a moment later. The desktop's focus epoch can trail the change by
+            // a second. The order watch also undoes late activations, but not
+            // key focus that moved while the user's app stayed in front, and it
+            // may be absent. Restoring at the first sign of a shift is no
+            // better: the prologue causes one itself, and the target must handle
+            // the input before it loses its active state.
             std::thread::sleep(crate::input::order::SETTLE);
         }
         apps::invalidate_frontmost_pid_cache();
@@ -249,9 +255,10 @@ impl BackgroundPixelFocus {
                 .undo
                 .may_undo(crate::hid_activity::user_switched_recently);
         let user_is_front = if reactivated {
+            // The target announces that it lost the front.
+            let wait = AxWait::arm(self.pid, &[AxSignal::Deactivated]);
             let _ = apps::reactivate_app(user);
-            let ms = std::time::Duration::from_millis;
-            poll_until(ms(300), ms(15), || {
+            wait.until(std::time::Duration::from_millis(300), |_| {
                 (apps::frontmost_pid_fresh() == Some(user)).then_some(())
             })
             .is_some()

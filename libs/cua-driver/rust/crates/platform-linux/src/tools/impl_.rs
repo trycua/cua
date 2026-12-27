@@ -4,7 +4,8 @@
 //! Real Linux tool implementations (compiled only on Linux).
 
 use cua_driver_core::{
-    protocol::ToolResult,
+    action_record::{ActionEffect, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
+    os_backend::{DeliveryOutcome, Refusal},
     tool::{Tool, ToolRegistry},
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
@@ -15,11 +16,16 @@ use std::sync::{Arc, RwLock};
 
 use crate::atspi::Snapshots;
 pub(crate) use crate::input::action::spawn_blocking_bounded;
-use crate::input::foreground::FocusAfter;
+use crate::input::{
+    delivery::{
+        background_unavailable_error, background_unavailable_error_for, BackgroundUnavailable,
+    },
+    foreground::FocusAfter,
+};
 pub(crate) use crate::wayland::AimedPoint;
-use cursor_overlay::CursorRegistry;
+use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
 
-use super::{check_permissions, parallel_mouse_drag::ParallelMouseDragTool};
+use super::{check_permissions, parallel_mouse_drag};
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::x11::WindowInfo>,
@@ -298,24 +304,12 @@ fn screen_lock_guarded<T: Tool + 'static>(tool: T) -> Box<dyn Tool> {
     ))
 }
 
-impl crate::security_prompt::PromptTarget for ParallelMouseDragTool {}
-
 pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
-    use crate::overlay;
-    use cursor_overlay::tools::{registry_sender, SessionCursors};
-    let cursors = state.cursor_registry.clone();
-    SessionCursors {
+    cursor_overlay::tools::SessionCursors {
         disabled: (!state.cursor_overlay_enabled)
             .then_some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost),
         platform: cua_driver_contract::Platform::Linux,
-        ensure_ready: || Box::pin(overlay::ensure_ready()),
-        set_enabled: |key, enabled| Box::pin(overlay::set_enabled_for(key, enabled)),
-        read: Box::new(move |key| {
-            let remembered = cursors.get(key).and_then(|c| c.x.zip(c.y));
-            (overlay::is_enabled_for(key), remembered)
-        }),
-        send: registry_sender(state.cursor_registry.clone(), overlay::send_command_for),
-        views: &overlay::OVERLAY,
+        registry: state.cursor_registry.clone(),
     }
 }
 
@@ -374,7 +368,7 @@ pub(crate) fn screenshot_scale(
     call: &cua_driver_core::call::Call,
     pid: u32,
     window_id: Option<u64>,
-) -> Result<f64, ToolResult> {
+) -> Result<f64, Refusal> {
     state
         .snapshots
         .screenshot_scale(pid as i32, window_id, call)
@@ -383,7 +377,7 @@ pub(crate) fn screenshot_scale(
             // of asking for the get_window_state read that cannot give one.
             window_id
                 .and_then(crate::wayland::compositor::unplaced_refusal)
-                .map_or(missing, input_error_result)
+                .map_or(missing.into(), input_refusal)
         })
 }
 
@@ -823,15 +817,13 @@ pub(crate) fn element_screen_center_and_rect(
         .ok_or_else(|| anyhow::anyhow!("element [{}] reports empty screen bounds", token.index))
 }
 
-pub(crate) fn window_scope_unproven_refusal(tool: &str, xid: u64, reason: &str) -> ToolResult {
+pub(crate) fn window_scope_unproven_refusal(tool: &str, xid: u64, reason: &str) -> Refusal {
     let message = format!(
         "{tool}: the element's membership in window_id {xid} is unproven ({reason}); \
          call get_window_state again"
     );
-    ToolResult::error(message.clone()).with_structured(json!({
-        "status": "refused",
-        "refusal": { "code": "window_scope_unproven", "message": message }
-    }))
+    let refusal = json!({ "code": "window_scope_unproven", "message": message });
+    Refusal::reported(message, json!({ "status": "refused", "refusal": refusal }))
 }
 
 /// Prove from a fresh walk that the token's observed element is still in the
@@ -844,7 +836,7 @@ pub(crate) async fn prove_token_element(
         crate::atspi::snapshot::CachedElement,
     >,
     tool: &str,
-) -> Result<Option<crate::atspi::TokenElement>, ToolResult> {
+) -> Result<Option<crate::atspi::TokenElement>, Refusal> {
     let cua_driver_core::element_token::ResolvedElement::Element {
         window_id,
         element_index,
@@ -877,35 +869,34 @@ pub(crate) async fn refuse_if_disabled(
         crate::atspi::snapshot::CachedElement,
     >,
     tool: &str,
-) -> Option<ToolResult> {
+) -> Result<(), Refusal> {
     let cua_driver_core::element_token::ResolvedElement::Element {
         window_id, element, ..
     } = resolved
     else {
-        return None;
+        return Ok(());
     };
-    let (window_id, observed) = (*window_id, element.clone());
+    let observed = element.clone();
     let enabled =
         tokio::task::spawn_blocking(move || crate::atspi::element_enabled_observed(&observed))
-            .await
-            .ok()?
-            .ok()?;
-    (enabled == Some(false)).then(|| element_disabled_refusal(pid, window_id, tool))
-}
-
-pub(crate) fn element_disabled_refusal(pid: u32, window_id: u64, tool: &str) -> ToolResult {
-    ToolResult::error(format!(
-        "refusing {tool}: the target reports it is not enabled (AT-SPI state has neither \
-         Enabled nor Sensitive), so the app would ignore it. Nothing was sent. Snapshot \
-         again and act once the element reports enabled"
+            .await;
+    if !matches!(enabled, Ok(Ok(Some(false)))) {
+        return Ok(());
+    }
+    Err(Refusal::other(
+        "element_disabled",
+        format!(
+            "refusing {tool}: the target reports it is not enabled (AT-SPI state has neither \
+             Enabled nor Sensitive), so the app would ignore it. Nothing was sent. Snapshot \
+             again and act once the element reports enabled"
+        ),
+        json!({
+            "effect": "refused",
+            "pid": pid,
+            "window_id": window_id,
+            "action": tool,
+        }),
     ))
-    .with_structured(json!({
-        "code": "element_disabled",
-        "effect": "refused",
-        "pid": pid,
-        "window_id": window_id,
-        "action": tool,
-    }))
 }
 
 pub(crate) fn token_element_for(
@@ -914,7 +905,7 @@ pub(crate) fn token_element_for(
     index: usize,
     observed: crate::atspi::snapshot::CachedElement,
     scoped: anyhow::Result<bool>,
-) -> Result<crate::atspi::TokenElement, ToolResult> {
+) -> Result<crate::atspi::TokenElement, Refusal> {
     scoped
         .map(|scoped| crate::atspi::TokenElement::new(index, observed, scoped))
         .map_err(|error| window_scope_unproven_refusal(tool, xid, &error.to_string()))
@@ -927,15 +918,18 @@ pub(crate) fn stale_observed_element(
     tool: &str,
     idx: usize,
     error: &anyhow::Error,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     error
         .is::<crate::atspi::native::CachedElementGone>()
         .then(|| {
-            ToolResult::error(format!(
-                "{tool}: stale_element_token: observed AT-SPI object [{idx}] is no longer \
-                 present ({error}); re-snapshot with get_window_state"
-            ))
-            .with_structured(json!({ "code": "stale_element_token", "effect": "none" }))
+            Refusal::other(
+                "stale_element_token",
+                format!(
+                    "{tool}: stale_element_token: observed AT-SPI object [{idx}] is no longer \
+                     present ({error}); re-snapshot with get_window_state"
+                ),
+                json!({ "effect": "none" }),
+            )
         })
 }
 
@@ -964,11 +958,11 @@ pub(crate) fn desktop_to_window_local(xid: u64, x: f64, y: f64) -> anyhow::Resul
 }
 
 /// A failed desktop-to-window mapping; a coded refusal keeps its structure.
-pub(crate) fn desktop_frame_unmapped(xid: u64, error: anyhow::Error) -> ToolResult {
+pub(crate) fn desktop_frame_unmapped(xid: u64, error: anyhow::Error) -> Refusal {
     if crate::input::foreground::error_code(&error).is_some() {
-        return input_error_result(error);
+        return input_refusal(error);
     }
-    ToolResult::error(format!(
+    Refusal::failed(format!(
         "desktop-frame coordinates could not be mapped into window {xid}: {error}"
     ))
 }
@@ -978,7 +972,7 @@ pub(crate) fn desktop_frame_unmapped(xid: u64, error: anyhow::Error) -> ToolResu
 fn a_niri_desktop_frame_window_refusal_is_structured() {
     let refused =
         desktop_frame_unmapped(31, crate::wayland::niri::desktop_frame_window_refusal(31));
-    let structured = refused.structured_content.unwrap();
+    let structured = refused.fields();
     assert_eq!(structured["code"], "foreground_unavailable");
     assert_eq!(structured["effect"], "none");
     assert!(structured["suggestion"]
@@ -1172,7 +1166,7 @@ pub(super) async fn atspi_write<T: Send + 'static>(
     pid: u32,
     window: u64,
     write: impl FnOnce(crate::input::Request<'_>) -> anyhow::Result<T> + Send + 'static,
-) -> Result<(anyhow::Result<T>, Option<crate::input::FocusGuardReport>), ToolResult> {
+) -> Result<(anyhow::Result<T>, Option<crate::input::FocusGuardReport>), Refusal> {
     let outcome = spawn_blocking_bounded(label, budget, move |req| {
         if !delivery.is_foreground()
             && crate::desktop::desktop() == crate::desktop::Desktop::X11
@@ -1184,155 +1178,147 @@ pub(super) async fn atspi_write<T: Send + 'static>(
         }
     })
     .await;
-    match outcome {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(error)) => Err(input_error_result(error)),
-        Err(error) => Err(ToolResult::error(format!("Task error: {error}"))),
-    }
+    worked(outcome)
 }
 
-/// The result for AT-SPI input that was sent and whose effect is unknown: an
-/// error with `effect: unverifiable` and `delivery.mode: unknown`. It has no
+/// Why input addressed to the desktop, and to no window, failed.
+pub(crate) fn desktop_refusal(error: anyhow::Error) -> Refusal {
+    if crate::input::foreground::error_code(&error).is_some() {
+        return input_refusal(error);
+    }
+    Refusal::Failed(error)
+}
+
+/// What a bounded input worker returned.
+pub(crate) fn worked<T>(
+    outcome: Result<anyhow::Result<T>, tokio::task::JoinError>,
+) -> Result<T, Refusal> {
+    outcome.map_err(Refusal::task)?.map_err(input_refusal)
+}
+
+/// AT-SPI input that was sent and whose effect is unknown: an error with
+/// `effect: unverifiable` and `delivery.mode: unknown`. It has no
 /// `background_unavailable` code and no foreground escalation, so neither the
 /// caller nor `run_steps` sends the input a second time.
-pub(crate) fn atspi_outcome_unknown(
+fn atspi_outcome_unknown(
+    transport: ActionTransport,
     summary: String,
-    transport: cua_driver_core::action_record::ActionTransport,
-    delivery: crate::input::delivery::DeliveryMode,
-    detail: Option<String>,
-) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionExecutionRecord, ActualDelivery, RequestedDelivery,
-    };
-    let requested = if delivery.is_foreground() {
-        RequestedDelivery::Foreground
-    } else {
-        RequestedDelivery::Background
-    };
-    let mut record =
-        ActionExecutionRecord::builder(ActionEffect::Unverifiable, transport, requested)
-            .actual_delivery(ActualDelivery::Unknown);
-    if let Some(detail) = detail {
-        record = record.detail(detail);
-    }
-    let record = record
-        .build()
-        .expect("uncertain semantic activation has no delivered count or replay");
-    let public = serde_json::to_value(record.public_result().unwrap()).unwrap();
-    ToolResult::error(summary)
-        .with_structured(public)
-        .with_action_record(record)
+    error: &anyhow::Error,
+) -> Refusal {
+    DeliveryOutcome::sent(transport, ActualDelivery::Unknown, summary)
+        .detail(error.to_string())
+        .lost()
 }
 
 /// [`atspi_outcome_unknown`] for a `doAction` that failed after it was sent
 /// ([`crate::atspi::InputMayHaveLanded`]).
-pub(crate) fn atspi_click_outcome_unknown(
-    target: &str,
-    delivery: crate::input::delivery::DeliveryMode,
-    error: &anyhow::Error,
-) -> ToolResult {
+pub(crate) fn atspi_click_outcome_unknown(target: &str, error: &anyhow::Error) -> Refusal {
     atspi_outcome_unknown(
+        ActionTransport::LinuxAtSpiAction,
         format!(
             "click: the AT-SPI action for {target} was sent, but {error}; whether it took \
              effect is unknown. Refresh state (get_window_state or a screenshot) before \
              clicking again."
         ),
-        cua_driver_core::action_record::ActionTransport::LinuxAtSpiAction,
-        delivery,
-        Some(error.to_string()),
+        error,
     )
 }
 
 /// [`atspi_outcome_unknown`] for an `EditableText` write that failed after it
 /// was sent ([`crate::atspi::InputMayHaveLanded`]).
-pub(crate) fn atspi_text_outcome_unknown(
-    delivery: crate::input::delivery::DeliveryMode,
-    error: &anyhow::Error,
-) -> ToolResult {
+pub(crate) fn atspi_text_outcome_unknown(error: &anyhow::Error) -> Refusal {
     atspi_outcome_unknown(
+        ActionTransport::LinuxAtSpiValue,
         format!(
             "type_text: the AT-SPI text write was sent, but {error}; whether the text \
              landed is unknown. Read the field back (get_window_state) before typing again."
         ),
-        cua_driver_core::action_record::ActionTransport::LinuxAtSpiValue,
-        delivery,
-        Some(error.to_string()),
+        error,
+    )
+}
+
+/// [`atspi_outcome_unknown`] for a menu command whose final action failed
+/// after it was sent: not a refusal, which would invite invoking the command
+/// again.
+pub(crate) fn atspi_menu_outcome_unknown(error: &anyhow::Error) -> Refusal {
+    atspi_outcome_unknown(
+        ActionTransport::LinuxAtSpiAction,
+        format!(
+            "invoke_menu: the final menu action was sent, but {error}. Whether the command \
+             ran is unknown. Refresh state (get_window_state or a screenshot) before invoking \
+             it again."
+        ),
+        error,
     )
 }
 
 /// Report a cleanup step that failed after the input was sent, without
 /// changing the input's own outcome: a sentence appended to the text and a
 /// `warning` field.
-pub(crate) fn with_cleanup_warning(mut result: ToolResult, warning: Option<String>) -> ToolResult {
+pub(crate) fn with_cleanup_warning(
+    mut result: Result<DeliveryOutcome, Refusal>,
+    warning: Option<String>,
+) -> Result<DeliveryOutcome, Refusal> {
     let Some(warning) = warning else {
         return result;
     };
-    if let Some(cua_driver_core::protocol::Content::Text { text, .. }) = result.content.first_mut()
-    {
-        text.push_str(&format!(" Warning: {warning}."));
-    }
-    if let Some(Value::Object(structured)) = result.structured_content.as_mut() {
-        structured.insert("warning".into(), json!(warning));
+    let sentence = format!(" Warning: {warning}.");
+    match &mut result {
+        Ok(outcome) => outcome.summary.push_str(&sentence),
+        Err(Refusal::Blocked { detail, fields, .. }) => {
+            detail.to_mut().push_str(&sentence);
+            fields["warning"] = json!(warning);
+        }
+        Err(_) => {}
     }
     result
 }
 
-/// Map an input-path error to a tool error, attaching the structured
-/// foreground `code` (`foreground_unavailable` / `foreground_timeout`) when the
-/// message carries one so the caller can branch instead of parsing prose.
-pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
+/// Why input failed, with the foreground `code` (`foreground_unavailable` /
+/// `foreground_timeout`) its message carries, so the caller can branch instead
+/// of parsing prose.
+pub(crate) fn input_refusal(e: anyhow::Error) -> Refusal {
     let text = e.to_string();
     if crate::input::is_uinput_unavailable(&e) {
         // The focus-free real-input route exists but this process cannot open
         // /dev/uinput: an honest refusal the operator can act on, not a bare
         // I/O error.
-        let mut refusal = with_uinput_hint(crate::input::delivery::background_unavailable_error(
-            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-        ));
-        if let Some(structured) = refusal.structured_content.as_mut() {
-            structured["cause"] = json!(crate::input::UINPUT_UNAVAILABLE_CODE);
-            structured["detail"] = json!(text);
-        }
-        return refusal;
+        return with_uinput_hint(background_unavailable_error(
+            BackgroundUnavailable::FocusedInputOnly,
+        ))
+        .with("cause", crate::input::UINPUT_UNAVAILABLE_CODE)
+        .with("detail", text);
     }
     if let Some(refusal) = cua_driver_core::screen_lock::refusal_from_message(&text) {
         return refusal;
     }
-    match crate::input::foreground::error_code(&e) {
-        Some(code) if text.ends_with(crate::wayland::NOTHING_TYPED) => {
-            ToolResult::error(text.clone()).with_structured(json!({
-                "code": code,
-                "detail": text,
-                "effect": "none",
-                "hint": "This text can't be typed right now, so nothing was sent. The detail says why.",
-                "suggestion": "Use set_value on the element, or clipboard_write and then press_key ctrl+v.",
-            }))
-        }
-        Some(code) => ToolResult::error(text.clone()).with_structured(json!({
-            "code": code,
-            "detail": text,
-            "effect": "none",
-            "suggestion": if code == crate::input::foreground::CODE_TIMEOUT {
-                "Take a screenshot (get_desktop_state) to confirm the desktop is responsive, then retry once."
-            } else {
-                crate::wayland::compositor::refusal_suggestion(&text).unwrap_or(
-                    "Call bring_to_front on the window (or its modal dialog), confirm with get_window_state, then retry.",
-                )
-            },
-        })),
-        None => linux_input_error(e),
-    }
+    let Some(code) = crate::input::foreground::error_code(&e) else {
+        return linux_input_refusal(e);
+    };
+    let mut fields = json!({ "detail": text, "effect": "none" });
+    fields["suggestion"] = json!(if text.ends_with(crate::wayland::NOTHING_TYPED) {
+        fields["hint"] =
+            json!("This text can't be typed right now, so nothing was sent. The detail says why.");
+        "Use set_value on the element, or clipboard_write and then press_key ctrl+v."
+    } else if code == crate::input::foreground::CODE_TIMEOUT {
+        "Take a screenshot (get_desktop_state) to confirm the desktop is responsive, then retry once."
+    } else {
+        crate::wayland::compositor::refusal_suggestion(&text).unwrap_or(
+            "Call bring_to_front on the window (or its modal dialog), confirm with get_window_state, then retry.",
+        )
+    });
+    Refusal::other(code, text, fields)
 }
 
 #[cfg(test)]
 #[test]
 fn a_refused_text_says_why_instead_of_blaming_a_window() {
-    let refused = input_error_result(
+    let refused = input_refusal(
         crate::wayland::type_text_focused(crate::input::Request::default(), "abc\u{8}")
             .unwrap_err(),
     );
     assert_eq!(
-        refused.structured_content.unwrap(),
+        *refused.fields(),
         json!({
             "code": "foreground_unavailable",
             "detail": "foreground_unavailable: control character U+0008 cannot be typed; nothing was typed",
@@ -1346,10 +1332,10 @@ fn a_refused_text_says_why_instead_of_blaming_a_window() {
 #[cfg(test)]
 #[test]
 fn a_niri_refusal_suggests_its_own_remedy_instead_of_bring_to_front() {
-    let refused = input_error_result(anyhow::anyhow!(
+    let refused = input_refusal(anyhow::anyhow!(
         "foreground_unavailable: the niri layout changed after the get_desktop_state screenshot, so its pixels may be elsewhere now; take a new screenshot"
     ));
-    let structured = refused.structured_content.unwrap();
+    let structured = refused.fields();
     assert_eq!(structured["code"], "foreground_unavailable");
     assert!(structured["suggestion"]
         .as_str()
@@ -1357,223 +1343,119 @@ fn a_niri_refusal_suggests_its_own_remedy_instead_of_bring_to_front() {
         .starts_with("Take a new screenshot"));
 }
 
-/// Structured payload for a completed foreground transaction.
-pub(crate) fn foreground_structured(
-    path: &str,
-    report: crate::input::ForegroundReport,
-    extra: serde_json::Map<String, Value>,
-) -> Value {
-    let mut v = json!({
-        "path": path,
-        "verified": false,
-        "delivery_mode": "foreground",
-        "effect": "unverifiable",
-    });
-    apply_foreground_report(&mut v, &report);
-    for (k, val) in extra {
-        v[k] = val;
-    }
-    v
-}
-
-/// Fold a foreground transaction's post-check into a result: the report
-/// itself, `focus_after` at the top level, and an `evidence` item so the
-/// observation survives the public-record reduction. A window of the target
-/// process that appeared or closed is `window_change` evidence and an
-/// `effect: confirmed` wherever the focus sits afterwards (the OK button of a
-/// dialog destroys the very window that held the focus, and closing the last
-/// window of a process leaves the focus to the window manager); a change
-/// among unattributed popups only counts while the focus stayed in the
-/// process (`ForegroundReport::window_change_confirms`). Otherwise, focus that
-/// left the process is a suspected no-op and anything else stays
-/// unverifiable with a `native_api_result` item.
-pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::ForegroundReport) {
-    v["foreground"] = report.to_json();
-    v["focus_after"] = json!(report.focus_after.as_str());
-    if report.keyboard_grabbed {
-        v["warning"] = json!(
-            "an active keyboard grab that could not be attributed to the target was \
-             observed before the keys were sent; they may have gone to the grab's owner \
-             instead. Verify with a screenshot."
+/// Fold a foreground transaction's post-check into an outcome. A window of the
+/// target process that appeared or closed confirms the effect wherever the
+/// focus sits afterwards (the OK button of a dialog destroys the very window
+/// that held the focus, and closing the last window of a process leaves the
+/// focus to the window manager); a change among unattributed popups only
+/// counts while the focus stayed in the process
+/// (`ForegroundReport::window_change_confirms`). Otherwise, focus that left
+/// the process is a suspected no-op and anything else stays unverifiable.
+pub(crate) fn with_foreground_report(
+    outcome: DeliveryOutcome,
+    report: &crate::input::ForegroundReport,
+) -> DeliveryOutcome {
+    let focus = report.focus_after.as_str();
+    let change = report.window_change.as_deref();
+    if let Some(change) = change.filter(|_| report.window_change_confirms()) {
+        return outcome.verified(
+            EvidenceKind::WindowChange,
+            format!("focus_after={focus}; {change}"),
         );
     }
-    let confirming_change = report
-        .window_change
-        .as_ref()
-        .filter(|_| report.window_change_confirms());
-    let evidence = match confirming_change {
-        Some(change) => {
-            v["effect"] = json!("confirmed");
-            v["verified"] = json!(true);
-            json!({
-                "kind": "window_change",
-                "detail": format!("focus_after={}; {change}", report.focus_after.as_str()),
-            })
-        }
-        None if report.focus_after == FocusAfter::Elsewhere && !report.keyboard_grabbed => {
-            v["effect"] = json!("suspected_noop");
-            v["warning"] = json!(
-                "input focus left the target process before the post-check; the input \
-                 may have reached another window. Verify with a screenshot."
-            );
-            return;
-        }
-        None => json!({
-            "kind": "native_api_result",
-            "detail": format!(
-                "{} (focus_after={}); {}",
-                if report.keyboard_grabbed {
-                    "real input sent after a keyboard grab of unknown owner was observed, \
-                     so its delivery to the activated window is unproven"
-                } else {
-                    "real input delivered to the activated window"
-                },
-                report.focus_after.as_str(),
-                match &report.window_change {
-                    Some(change) if report.window_change_owned => {
-                        format!("{change}, not attributed to this input")
-                    }
-                    Some(change) => format!("{change}, not attributed to the target process"),
-                    None => "no window change observed".to_owned(),
-                }
-            ),
-        }),
+    if report.focus_after == FocusAfter::Elsewhere && !report.keyboard_grabbed {
+        return outcome.effect(ActionEffect::SuspectedNoop);
+    }
+    let sent = if report.keyboard_grabbed {
+        "real input sent after a keyboard grab of unknown owner was observed, \
+         so its delivery to the activated window is unproven"
+    } else {
+        "real input delivered to the activated window"
     };
-    let mut items = v
-        .get("evidence")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    items.push(evidence);
-    v["evidence"] = json!(items);
+    let change = match change {
+        Some(change) if report.window_change_owned => {
+            format!("{change}, not attributed to this input")
+        }
+        Some(change) => format!("{change}, not attributed to the target process"),
+        None => "no window change observed".to_owned(),
+    };
+    outcome.evidence(
+        EvidenceKind::NativeApiResult,
+        format!("{sent} (focus_after={focus}); {change}"),
+    )
 }
 
 #[cfg(test)]
 mod foreground_evidence_tests {
     use super::*;
+    use crate::input::ForegroundReport;
+
+    fn check(
+        focus_after: FocusAfter,
+        window_change: Option<&str>,
+        window_change_owned: bool,
+        keyboard_grabbed: bool,
+    ) -> DeliveryOutcome {
+        with_foreground_report(
+            DeliveryOutcome::sent(
+                ActionTransport::LinuxXTest,
+                ActualDelivery::Foreground,
+                "sent",
+            ),
+            &ForegroundReport {
+                already_active: true,
+                retried_activation: false,
+                confirm_ms: 0,
+                focus_after,
+                window_change: window_change.map(str::to_owned),
+                window_change_owned,
+                menu_open: None,
+                keyboard_grabbed,
+            },
+        )
+    }
 
     #[test]
     fn foreground_report_becomes_evidence() {
-        let report = crate::input::ForegroundReport {
-            already_active: false,
-            retried_activation: false,
-            confirm_ms: 12,
-            focus_after: FocusAfter::SamePid,
-            window_change: Some("appeared: window 9 \"Brightness-Contrast\"".into()),
-            window_change_owned: true,
-            menu_open: None,
-            keyboard_grabbed: false,
-        };
-        let v = foreground_structured("x11_xtest_fg", report, serde_json::Map::new());
-        assert_eq!(v["effect"], "confirmed");
-        assert_eq!(v["focus_after"], "same_pid");
-        assert_eq!(v["evidence"][0]["kind"], "window_change");
-        let quiet = crate::input::ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 0,
-            focus_after: FocusAfter::Target,
-            window_change: None,
-            window_change_owned: false,
-            menu_open: None,
-            keyboard_grabbed: false,
-        };
-        let v = foreground_structured("x11_xtest_fg", quiet, serde_json::Map::new());
-        assert_eq!(v["effect"], "unverifiable");
-        assert_eq!(v["evidence"][0]["kind"], "native_api_result");
-        let closed = crate::input::ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 0,
-            focus_after: FocusAfter::Unknown,
-            window_change: Some("closed: window 3 \"Format Cells\"".into()),
-            window_change_owned: true,
-            menu_open: None,
-            keyboard_grabbed: false,
-        };
-        let v = foreground_structured("x11_xtest_fg", closed, serde_json::Map::new());
-        assert_eq!(v["effect"], "confirmed");
-        assert_eq!(v["evidence"][0]["kind"], "window_change");
+        use ActionEffect::{Confirmed, SuspectedNoop, Unverifiable};
+        use FocusAfter::{Elsewhere, SamePid, Target, Unknown};
+        let dialog = Some("appeared: window 9 \"Brightness-Contrast\"");
+        let closed = Some("closed: window 3 \"Format Cells\"");
         // A popup that names no pid is listed in the target's window set (a VCL
         // menu carries none), but it may be another client's: once the focus
         // left the target process its change is no confirmation.
-        let unattributed = |focus_after| crate::input::ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 0,
-            focus_after,
-            window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
-            window_change_owned: false,
-            menu_open: None,
-            keyboard_grabbed: false,
-        };
-        let v = foreground_structured(
-            "x11_xtest_fg",
-            unattributed(FocusAfter::Elsewhere),
-            serde_json::Map::new(),
-        );
-        assert_eq!(v["effect"], "suspected_noop");
-        let v = foreground_structured(
-            "x11_xtest_fg",
-            unattributed(FocusAfter::Unknown),
-            serde_json::Map::new(),
-        );
-        assert_eq!(v["effect"], "unverifiable");
-        assert_eq!(v["evidence"][0]["kind"], "native_api_result");
-        let v = foreground_structured(
-            "x11_xtest_fg",
-            unattributed(FocusAfter::SamePid),
-            serde_json::Map::new(),
-        );
-        assert_eq!(v["effect"], "confirmed");
-        let lost = crate::input::ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 0,
-            focus_after: FocusAfter::Elsewhere,
-            window_change: None,
-            window_change_owned: false,
-            menu_open: None,
-            keyboard_grabbed: false,
-        };
-        let v = foreground_structured("x11_xtest_fg", lost, serde_json::Map::new());
-        assert_eq!(v["effect"], "suspected_noop");
-        // Keys sent after a grab of unknown owner was observed are unproven: no
-        // delivery claim, and no window change confirms them, not even one
-        // of the target's own, which may change on its own.
-        let grabbed = |window_change_owned| crate::input::ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 0,
-            focus_after: FocusAfter::Target,
-            window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
-            window_change_owned,
-            menu_open: None,
-            keyboard_grabbed: true,
-        };
-        let v = foreground_structured("x11_xtest_fg", grabbed(false), serde_json::Map::new());
-        assert_eq!(v["effect"], "unverifiable");
-        assert_eq!(v["verified"], false);
-        assert_eq!(v["foreground"]["keyboard_grab"], "unattributed");
-        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
-        let detail = v["evidence"][0]["detail"].as_str().unwrap();
-        assert!(detail.contains("unproven"), "{detail}");
-        assert!(!detail.contains("delivered to"), "{detail}");
-        let v = foreground_structured("x11_xtest_fg", grabbed(true), serde_json::Map::new());
-        assert_eq!(v["effect"], "unverifiable");
-        assert_eq!(v["verified"], false);
-        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
-        // Focus that left the target does not hide the grab either: the
-        // keys still stay unproven, with the grab named, not a no-op.
-        let elsewhere = crate::input::ForegroundReport {
-            focus_after: FocusAfter::Elsewhere,
-            ..grabbed(false)
-        };
-        let v = foreground_structured("x11_xtest_fg", elsewhere, serde_json::Map::new());
-        assert_eq!(v["effect"], "unverifiable");
-        assert!(v["warning"].as_str().unwrap().contains("keyboard grab"));
-        let detail = v["evidence"][0]["detail"].as_str().unwrap();
-        assert!(detail.contains("unproven"), "{detail}");
+        let popup = Some("appeared: popup window 7 (200x300 at 1,2)");
+        for (focus_after, change, owned, grabbed, effect) in [
+            (SamePid, dialog, true, false, Confirmed),
+            (Unknown, closed, true, false, Confirmed),
+            (SamePid, popup, false, false, Confirmed),
+            (Target, None, false, false, Unverifiable),
+            (Unknown, popup, false, false, Unverifiable),
+            (Elsewhere, popup, false, false, SuspectedNoop),
+            (Elsewhere, None, false, false, SuspectedNoop),
+            // Keys sent after a grab of unknown owner was observed are
+            // unproven: no delivery claim, and no window change confirms them,
+            // not even one of the target's own, which may change on its own.
+            (Target, popup, false, true, Unverifiable),
+            (Target, popup, true, true, Unverifiable),
+            // Focus that left the target does not hide the grab either.
+            (Elsewhere, popup, false, true, Unverifiable),
+        ] {
+            let case = (focus_after.as_str(), change, owned, grabbed);
+            let record = check(focus_after, change, owned, grabbed).record;
+            assert_eq!(record.effect, effect, "{case:?}");
+            let kinds: Vec<_> = record.evidence.iter().map(|item| item.kind).collect();
+            match effect {
+                Confirmed => assert_eq!(kinds, [EvidenceKind::WindowChange], "{case:?}"),
+                SuspectedNoop => assert!(kinds.is_empty(), "{case:?}"),
+                _ => {
+                    assert_eq!(kinds, [EvidenceKind::NativeApiResult], "{case:?}");
+                    let detail = &record.evidence[0].detail;
+                    assert_eq!(detail.contains("unproven"), grabbed, "{detail}");
+                    assert_eq!(detail.contains("delivered to"), !grabbed, "{detail}");
+                }
+            }
+        }
     }
 }
 
@@ -1594,21 +1476,21 @@ pub(crate) fn parse_mouse_button(name: &str) -> u8 {
 /// focus — see `input::delivery`), and the pixel path itself routes through the
 /// same coordinate-free AT-SPI actuation that just no-op'd, so the move there is
 /// to bring the window to the foreground first (`foreground`).
-pub(crate) fn non_ax_escalation() -> Value {
+pub(crate) fn non_ax_escalation() -> (EscalationKind, &'static str) {
     if crate::wayland::is_wayland() {
-        json!({
-            "recommended": "foreground",
-            "reason": "non-AX surface on Wayland: a specific unfocused window can't be \
-                       pixel-targeted in the background (libei injects to the compositor's \
-                       focus). bring_to_front, then click by pixel off the screenshot \
-                       with delivery_mode:\"foreground\"."
-        })
+        (
+            EscalationKind::RetryWithForegroundDelivery,
+            "non-AX surface on Wayland: a specific unfocused window can't be \
+             pixel-targeted in the background (libei injects to the compositor's \
+             focus). bring_to_front, then click by pixel off the screenshot \
+             with delivery_mode:\"foreground\".",
+        )
     } else {
-        json!({
-            "recommended": "px",
-            "reason": "non-AX surface — act by pixel (x,y) off the screenshot \
-                       in this response (an element px action)."
-        })
+        (
+            EscalationKind::RetryWithPixelTarget,
+            "non-AX surface — act by pixel (x,y) off the screenshot \
+             in this response (an element px action).",
+        )
     }
 }
 
@@ -1750,31 +1632,33 @@ fn is_gtk_process(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn unavailable_webkit_background(
+pub(crate) fn admit_webkit_background(
     pid: u32,
     delivery: crate::input::delivery::DeliveryMode,
-) -> Option<ToolResult> {
-    (!delivery.is_foreground()
+) -> Result<(), Refusal> {
+    if !delivery.is_foreground()
         && is_webkitgtk_embedder(pid)
         && !crate::wayland::is_inject_mode()
-        && !crate::input::real_pointer_input_available())
-    .then(|| {
-        crate::input::delivery::background_unavailable_error(
-            crate::input::delivery::BackgroundUnavailable::WebKitSyntheticInput,
-        )
-    })
+        && !crate::input::real_pointer_input_available()
+    {
+        return Err(background_unavailable_error(
+            BackgroundUnavailable::WebKitSyntheticInput,
+        ));
+    }
+    Ok(())
 }
 
-pub(crate) fn unavailable_webkit_keyboard_background(
+pub(crate) fn admit_webkit_keyboard_background(
     pid: u32,
     delivery: crate::input::delivery::DeliveryMode,
-) -> Option<ToolResult> {
-    (!delivery.is_foreground() && is_webkitgtk_embedder(pid) && !crate::wayland::is_inject_mode())
-        .then(|| {
-            crate::input::delivery::background_unavailable_error(
-                crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-            )
-        })
+) -> Result<(), Refusal> {
+    if !delivery.is_foreground() && is_webkitgtk_embedder(pid) && !crate::wayland::is_inject_mode()
+    {
+        return Err(background_unavailable_error(
+            BackgroundUnavailable::FocusedInputOnly,
+        ));
+    }
+    Ok(())
 }
 
 /// Operator-facing hint attached to a background keyboard refusal on X11: the
@@ -1786,35 +1670,41 @@ const UINPUT_KEYBOARD_HINT: &str = "Background keyboard delivery on X11 needs a 
     'input' group and restart it) and retry. Xvfb/Xtigervnc cannot hot-add \
     input devices, so the route is unavailable there.";
 
-fn with_uinput_hint(mut refusal: ToolResult) -> ToolResult {
+fn with_uinput_hint(refusal: Refusal) -> Refusal {
     refusal
-        .content
-        .push(cua_driver_core::protocol::Content::text(
-            UINPUT_KEYBOARD_HINT,
-        ));
-    if let Some(structured) = refusal.structured_content.as_mut() {
-        structured["hint"] = json!(UINPUT_KEYBOARD_HINT);
+        .note(UINPUT_KEYBOARD_HINT)
+        .with("hint", UINPUT_KEYBOARD_HINT)
+}
+
+fn background_keyboard_refusal_with(atspi_ok: bool, foreground_available: bool) -> Refusal {
+    let refusal = background_unavailable_error_for(
+        BackgroundUnavailable::FocusedInputOnly,
+        foreground_available,
+    );
+    if atspi_ok {
+        return refusal;
     }
-    refusal
+    let bus = crate::health_report::START_ATSPI_BUS_HINT;
+    let foreground = if foreground_available {
+        " Or use delivery_mode \"foreground\"."
+    } else {
+        ""
+    };
+    refusal.note(format!("AT-SPI is unavailable. {bus}{foreground}"))
 }
 
 /// Honest refusal for a background keyboard action that has no focus-free
 /// actuator. Carries the uinput hint whenever the MPX route is missing only
 /// because `/dev/uinput` is not writable (the fixable case).
-pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> ToolResult {
-    let mut refusal = crate::input::delivery::background_unavailable_error(
-        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> Refusal {
+    let refusal = background_keyboard_refusal_with(
+        atspi_ok,
+        crate::wayland::agent_seat::foreground_input_available(),
     );
-    let bus = crate::health_report::START_ATSPI_BUS_HINT;
-    let hint = format!("AT-SPI is unavailable. {bus} Or use delivery_mode \"foreground\".");
-    refusal
-        .content
-        .extend((!atspi_ok).then(|| cua_driver_core::protocol::Content::text(hint)));
     if !crate::wayland::is_wayland() && !crate::input::uinput_accessible() {
-        with_uinput_hint(refusal)
-    } else {
-        refusal
+        return with_uinput_hint(refusal);
     }
+    refusal
 }
 
 pub(crate) fn atspi_up() -> bool {
@@ -1822,15 +1712,18 @@ pub(crate) fn atspi_up() -> bool {
     crate::wayland::is_wayland() || probe.join().unwrap_or(false)
 }
 
-pub(crate) fn unavailable_gtk_keyboard_background(
+pub(crate) fn admit_gtk_keyboard_background(
     pid: u32,
     delivery: crate::input::delivery::DeliveryMode,
-) -> Option<ToolResult> {
-    (!delivery.is_foreground()
+) -> Result<(), Refusal> {
+    if !delivery.is_foreground()
         && is_gtk_process(pid)
         && !crate::wayland::is_inject_mode()
-        && !crate::input::real_keyboard_input_available())
-    .then(|| background_keyboard_refusal(atspi_up()))
+        && !crate::input::real_keyboard_input_available()
+    {
+        return Err(background_keyboard_refusal(atspi_up()));
+    }
+    Ok(())
 }
 
 /// How long a key waits for the app's last element action to return. Most
@@ -1842,9 +1735,9 @@ const ACTION_RETURN_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// GTK 3 runs a dialog opened that way inside the accessibility call, and the
 /// first key event it gets deadlocks the app for good (#7931). A pointer
 /// click or closing the dialog's window is still safe.
-pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option<ToolResult> {
+pub(crate) async fn admit_keys(pid: u32, xid: u64) -> Result<(), Refusal> {
     if !crate::atspi::native::has_held_apps() {
-        return None;
+        return Ok(());
     }
     let resolved_pid = if pid != 0 {
         Some(pid)
@@ -1861,9 +1754,9 @@ pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option
     let Some(pid) = resolved_pid else {
         let running = crate::atspi::native::apps_still_running_action(ACTION_RETURN_WAIT).await;
         if running.is_empty() {
-            return None;
+            return Ok(());
         }
-        return Some(action_running_refusal(format!(
+        return Err(action_running_refusal(format!(
             "pid {} is still running the element action sent to it, most likely a dialog \
              that opened inside that accessibility call, and the target window's pid could not \
              be determined. No key was sent: a key event to that app would freeze it for good. \
@@ -1873,9 +1766,9 @@ pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option
         )));
     };
     if !crate::atspi::native::action_still_running(pid, ACTION_RETURN_WAIT).await {
-        return None;
+        return Ok(());
     }
-    Some(action_running_refusal(format!(
+    Err(action_running_refusal(format!(
         "pid {pid} is still running the element action sent to it, most likely a dialog \
          that opened inside that accessibility call. No key was sent: a key event now would \
          freeze the app for good. Close the dialog with a pointer click on its Cancel or \
@@ -1883,15 +1776,15 @@ pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option
     )))
 }
 
-/// [`keys_refused_while_action_runs`] for `scope:"desktop"` keys, which go to
+/// [`admit_keys`] for `scope:"desktop"` keys, which go to
 /// whichever app has keyboard focus. Checks whether any hold is active and
 /// resolves focus before waiting, so healthy focused apps pay zero wait and
 /// held focused apps wait at most once. When the focused app cannot be read
 /// while some app is still running an element action, the key may land in
 /// that app, so it is refused too.
-pub(crate) async fn keys_refused_for_focused_app_while_action_runs() -> Option<ToolResult> {
+pub(crate) async fn admit_desktop_keys() -> Result<(), Refusal> {
     if !crate::atspi::native::has_held_apps() {
-        return None;
+        return Ok(());
     }
     let focused = tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -1903,14 +1796,14 @@ pub(crate) async fn keys_refused_for_focused_app_while_action_runs() -> Option<T
     .flatten()
     .filter(|&pid| pid != 0);
     match focused {
-        Some(pid) if !crate::atspi::native::is_app_held(pid) => None,
-        Some(pid) => keys_refused_while_action_runs(pid, 0).await,
+        Some(pid) if !crate::atspi::native::is_app_held(pid) => Ok(()),
+        Some(pid) => admit_keys(pid, 0).await,
         None => {
             let running = crate::atspi::native::apps_still_running_action(ACTION_RETURN_WAIT).await;
             if running.is_empty() {
-                return None;
+                return Ok(());
             }
-            Some(action_running_refusal(format!(
+            Err(action_running_refusal(format!(
                 "pid {} is still running the element action sent to it, most likely a dialog \
                  that opened inside that accessibility call, and the app with keyboard focus \
                  could not be read. No key was sent: a key event to that app would freeze it for \
@@ -1922,18 +1815,22 @@ pub(crate) async fn keys_refused_for_focused_app_while_action_runs() -> Option<T
     }
 }
 
-fn action_running_refusal(message: String) -> ToolResult {
-    ToolResult::error(message.clone()).with_structured(json!({
+fn action_running_refusal(message: String) -> Refusal {
+    const CODE: &str = "app_running_element_action";
+    let fields = json!({
         "status": "refused",
         "effect": "refused",
-        "code": "app_running_element_action",
-        "refusal": { "code": "app_running_element_action", "message": message },
-    }))
+        "refusal": { "code": CODE, "message": message },
+    });
+    Refusal::other(CODE, message, fields)
 }
 
 /// Tell the caller when the element action it just sent is still running:
 /// the app then answers no accessibility read and must get no key (#7931).
-pub(crate) async fn note_action_still_running(result: ToolResult, pid: u32) -> ToolResult {
+pub(crate) async fn note_action_still_running(
+    result: Result<DeliveryOutcome, Refusal>,
+    pid: u32,
+) -> Result<DeliveryOutcome, Refusal> {
     if !crate::atspi::native::action_still_running(pid, ACTION_RETURN_WAIT).await {
         return result;
     }
@@ -1998,20 +1895,21 @@ fn qt_shortcut_synthetic_is_lost(pid: u32, xid: u64, modifiers: &[String]) -> bo
         )
 }
 
-pub(crate) fn unavailable_qt_shortcut_background(
+pub(crate) fn admit_qt_shortcut_background(
     pid: u32,
     xid: u64,
     modifiers: &[String],
     delivery: crate::input::delivery::DeliveryMode,
-) -> Option<ToolResult> {
-    (!delivery.is_foreground()
+) -> Result<(), Refusal> {
+    if !delivery.is_foreground()
         && !crate::input::real_keyboard_input_available()
-        && qt_shortcut_synthetic_is_lost(pid, xid, modifiers))
-    .then(|| {
-        crate::input::delivery::background_unavailable_error(
-            crate::input::delivery::BackgroundUnavailable::QtInactiveWindowShortcut,
-        )
-    })
+        && qt_shortcut_synthetic_is_lost(pid, xid, modifiers)
+    {
+        return Err(background_unavailable_error(
+            BackgroundUnavailable::QtInactiveWindowShortcut,
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2267,116 +2165,98 @@ fn is_grab_focus_failure(error: &anyhow::Error) -> bool {
     error.to_string().starts_with(GRAB_FOCUS_FAILURE_PREFIX)
 }
 
-/// Merge a background focus-guard report into a finished tool result: the
-/// structured `focus_changed` / `focus_restored` / `grab_held_by` fields plus
-/// one sentence of text when anything moved.
-pub(crate) fn attach_focus_guard(
-    mut result: ToolResult,
+/// Say in the outcome what the background focus guard saw move.
+pub(crate) fn with_focus_guard(
+    mut outcome: DeliveryOutcome,
     report: Option<&crate::input::FocusGuardReport>,
-) -> ToolResult {
+) -> DeliveryOutcome {
     let Some(report) = report else {
-        return result;
+        return outcome;
     };
     let summary = report.summary();
     if !summary.is_empty() {
-        result
-            .content
-            .push(cua_driver_core::protocol::Content::text(
-                summary.trim().to_owned(),
-            ));
+        outcome = outcome.note(summary.trim());
     }
-    let mut structured = result
-        .structured_content
-        .take()
-        .unwrap_or_else(|| json!({}));
-    for (key, value) in report.to_json().as_object().into_iter().flatten() {
-        structured[key] = value.clone();
-    }
-    if let Some(item) = report.evidence_item() {
-        push_evidence(&mut structured, item);
-    }
-    result.structured_content = Some(structured);
-    result
+    with_guard_evidence(outcome, report)
 }
 
-/// Append an `evidence[]` item to a structured payload (the public action
-/// contract keeps `evidence`, while flat diagnostic fields are reduced away).
-pub(crate) fn push_evidence(structured: &mut Value, item: Value) {
-    match structured.get_mut("evidence").and_then(Value::as_array_mut) {
-        Some(items) => items.push(item),
-        None => structured["evidence"] = json!([item]),
+pub(crate) fn with_guard_evidence(
+    outcome: DeliveryOutcome,
+    report: &crate::input::FocusGuardReport,
+) -> DeliveryOutcome {
+    match report.evidence() {
+        Some(change) => outcome.evidence(EvidenceKind::WindowChange, change),
+        None => outcome,
     }
 }
 
-/// Tool result for a completed keyboard route (`press_key` with optional modifiers).
-pub(crate) fn key_route_result(action: &str, route: KeyRoute, mode_label: &str) -> ToolResult {
-    match route {
-        KeyRoute::Foreground(report) => ToolResult::text(format!(
-            "{action} as a real key event (delivery_mode=foreground, focus_after={}); \
-             unconfirmed. Check the image.{}",
-            report.focus_after.as_str(),
-            report.focus_note()
-        ))
-        .with_structured(foreground_structured(
-            "key_events_fg",
-            report,
-            serde_json::Map::new(),
-        )),
-        KeyRoute::Mpx(report) => {
-            let mut structured = report.to_json();
-            structured["verified"] = json!(false);
-            structured["delivery_mode"] = json!(mode_label);
-            structured["effect"] = json!("unverifiable");
-            let mut text = format!(
-                "{action} as real key events {} (delivery_mode={mode_label}); unconfirmed. Check the image.",
-                report.route_phrase()
+/// What a completed keyboard route (`press_key` with optional modifiers) did.
+pub(crate) fn key_route_outcome(
+    action: &str,
+    route: KeyRoute,
+    delivery: crate::input::delivery::DeliveryMode,
+) -> DeliveryOutcome {
+    let mode_label = delivery.label();
+    let report = match route {
+        KeyRoute::Foreground(report) => {
+            let outcome = DeliveryOutcome::sent(
+                ActionTransport::LinuxXTest,
+                ActualDelivery::Foreground,
+                format!(
+                    "{action} as a real key event (delivery_mode=foreground, focus_after={}); \
+                     unconfirmed. Check the image.{}",
+                    report.focus_after.as_str(),
+                    report.focus_note()
+                ),
             );
-            let closed_target = report
-                .focus_guard
-                .as_ref()
-                .is_some_and(|guard| guard.closed_window.is_some());
-            let opened_window = report
-                .focus_guard
-                .as_ref()
-                .and_then(|guard| guard.same_app_window.as_ref())
-                .filter(|_| report.delivery_confirmed);
-            if closed_target && report.delivery_confirmed {
-                // The key closed the window that held the focus (Escape /
-                // Return on a dialog): the lost virtual focus is the effect,
-                // and the window change is evidence the contract publishes.
-                structured["effect"] = json!("confirmed");
-                structured["verified"] = json!(true);
-                text.push_str(" The window that held the focus closed after the key.");
-            } else if let Some(window) = opened_window {
-                // The key mapped a new top-level of the target (F4 -> Position
-                // and Size, ctrl+1 -> Format Cells): the window change is the
-                // effect; name it and the call that targets it.
-                structured["effect"] = json!("confirmed");
-                structured["verified"] = json!(true);
-                structured["window_opened"] = json!({
-                    "window_id": window.window,
-                    "title": window.title,
-                    "focused": window.focused,
-                });
-                text.push_str(&format!(
-                    " The key opened window {} \"{}\"; call get_window_state(pid, window_id={}) \
-                     to index it and act there.",
-                    window.window, window.title, window.window
-                ));
-            } else if !report.virtual_focus_held || !report.delivery_confirmed {
-                structured["effect"] = json!("suspected_noop");
-                text.push_str(
-                    " Warning: the target lost the virtual keyboard's focus or the server \
-                     did not confirm the last key; the keys may not have landed.",
-                );
-            }
-            text.push_str(&report.delivery_notes());
-            ToolResult::text(text).with_structured(structured)
+            return with_foreground_report(outcome, &report);
         }
         KeyRoute::Synthetic | KeyRoute::Terminal => {
-            ToolResult::text(format!("{action} (delivery_mode={mode_label})."))
-                .with_structured(json!({ "verified": false, "delivery_mode": mode_label }))
+            return DeliveryOutcome::sent(
+                ActionTransport::LinuxXSendEvent,
+                delivery,
+                format!("{action} (delivery_mode={mode_label})."),
+            )
         }
+        KeyRoute::Mpx(report) => report,
+    };
+    let mut text = format!(
+        "{action} as real key events {} (delivery_mode={mode_label}); unconfirmed. Check the image.",
+        report.route_phrase()
+    );
+    let guard = report.focus_guard.as_ref();
+    let closed_target = guard.is_some_and(|guard| guard.closed_window.is_some());
+    let opened_window = guard.and_then(|guard| guard.same_app_window.as_ref());
+    let effect = if closed_target && report.delivery_confirmed {
+        // The key closed the window that held the focus (Escape /
+        // Return on a dialog): the lost virtual focus is the effect,
+        // and the window change is evidence the contract publishes.
+        text.push_str(" The window that held the focus closed after the key.");
+        ActionEffect::Confirmed
+    } else if let Some(window) = opened_window.filter(|_| report.delivery_confirmed) {
+        // The key mapped a new top-level of the target (F4 -> Position
+        // and Size, ctrl+1 -> Format Cells): the window change is the
+        // effect; name it and the call that targets it.
+        text.push_str(&format!(
+            " The key opened window {} \"{}\"; call get_window_state(pid, window_id={}) \
+             to index it and act there.",
+            window.window, window.title, window.window
+        ));
+        ActionEffect::Confirmed
+    } else if !report.virtual_focus_held || !report.delivery_confirmed {
+        text.push_str(
+            " Warning: the target lost the virtual keyboard's focus or the server \
+             did not confirm the last key; the keys may not have landed.",
+        );
+        ActionEffect::SuspectedNoop
+    } else {
+        ActionEffect::Unverifiable
+    };
+    text.push_str(&report.delivery_notes());
+    let outcome = DeliveryOutcome::sent(report.transport(), delivery, text).effect(effect);
+    match guard {
+        Some(guard) => with_guard_evidence(outcome, guard),
+        None => outcome,
     }
 }
 
@@ -2387,20 +2267,20 @@ pub(crate) fn key_route_result(action: &str, route: KeyRoute, mode_label: &str) 
 /// left would report success while the toolkit drops the event, so refuse.
 /// Qt is the case trycua/cua#7369 caught: with XI 2.1 it reads the wheel only
 /// from XI2 scroll valuators and ignores core Button4/5 entirely.
-pub(crate) fn unavailable_synthetic_pointer_background(
+pub(crate) fn admit_synthetic_pointer_background(
     pid: u32,
     delivery: crate::input::delivery::DeliveryMode,
-) -> Option<ToolResult> {
-    synthetic_pointer_background_must_refuse(
+) -> Result<(), Refusal> {
+    if synthetic_pointer_background_must_refuse(
         delivery.is_foreground(),
         crate::wayland::is_inject_mode() || crate::input::real_pointer_input_available(),
         synthetic_pointer_is_dropped(pid),
-    )
-    .then(|| {
-        crate::input::delivery::background_unavailable_error(
-            crate::input::delivery::BackgroundUnavailable::SyntheticPointerDropped,
-        )
-    })
+    ) {
+        return Err(background_unavailable_error(
+            BackgroundUnavailable::SyntheticPointerDropped,
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn synthetic_pointer_background_must_refuse(
@@ -2437,41 +2317,31 @@ mod synthetic_pointer_tests {
     }
 }
 
-pub(crate) fn unavailable_wayland_focused_input_background(
+pub(crate) fn admit_wayland_focused_input_background(
     delivery: crate::input::delivery::DeliveryMode,
     focus_free_inject_supported: bool,
-) -> Option<ToolResult> {
-    (crate::wayland::is_wayland()
+) -> Result<(), Refusal> {
+    if crate::wayland::is_wayland()
         && !(focus_free_inject_supported && crate::wayland::is_inject_mode())
-        && !delivery.is_foreground())
-    .then(|| {
-        crate::input::delivery::background_unavailable_error(
-            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-        )
-    })
-}
-
-/// Preserve the native route refusal even if the screenshot is missing.
-pub(crate) fn coordinate_scale(
-    native_refusal: Option<ToolResult>,
-    scale: impl FnOnce() -> Result<f64, ToolResult>,
-) -> Result<f64, ToolResult> {
-    if let Some(refusal) = native_refusal {
-        return Err(refusal);
+        && !delivery.is_foreground()
+    {
+        return Err(background_unavailable_error(
+            BackgroundUnavailable::FocusedInputOnly,
+        ));
     }
-    scale()
+    Ok(())
 }
 
 /// Chromium's X11 renderer drops synthetic input sent to an unfocused
 /// toplevel. Returning success here would be a silent loss, so all input
 /// tools expose the same typed refusal and leave foreground activation as the
 /// explicit escalation. A plain left click still reaches it through AT-SPI.
-pub(crate) fn unavailable_chromium_background(
+pub(crate) fn admit_chromium_background(
     pid: u32,
     delivery: crate::input::delivery::DeliveryMode,
-) -> Option<ToolResult> {
+) -> Result<(), Refusal> {
     if delivery.is_foreground() || !is_chromium_embedder(pid) {
-        return None;
+        return Ok(());
     }
     // Chromium is an XInput2 client: real (non-synthetic) events from the MPX
     // virtual master pointer/keyboard reach its renderer like the private
@@ -2479,12 +2349,11 @@ pub(crate) fn unavailable_chromium_background(
     let focus_free_real_input =
         crate::wayland::is_inject_mode() || crate::input::real_pointer_input_available();
     if chromium_background_must_refuse(delivery.is_foreground(), focus_free_real_input, true) {
-        Some(crate::input::delivery::background_unavailable_error(
-            crate::input::delivery::BackgroundUnavailable::ChromiumInput,
-        ))
-    } else {
-        None
+        return Err(background_unavailable_error(
+            BackgroundUnavailable::ChromiumInput,
+        ));
     }
+    Ok(())
 }
 
 pub(crate) fn chromium_background_must_refuse(
@@ -2537,132 +2406,86 @@ impl PointerRoute {
         }
     }
 
-    /// Structured fields shared by `click` and `drag`:
-    /// `path`, `verified`, `effect`, and for the MPX route the post-checks
-    /// (`focus_unchanged`, `region_diff_pct`). `verified:true` + `effect:
-    /// "landed"` only when the screen around the point visibly reacted.
-    pub(crate) fn structured(&self, mode_label: &str) -> Value {
-        let mut v = json!({
-            "verified": false,
-            "effect": "unverifiable",
-            "delivery_mode": mode_label,
-        });
-        v["path"] = json!(self.path());
-        if let Self::Atspi(hit) = self {
-            v["hit"] = json!({
-                "role": hit.role,
-                "name": hit.name,
-                "action": hit.action,
-                "path": hit.path,
-            });
-            if let Some(selected) = &hit.selected {
-                v["selected"] = json!(selected);
-            }
+    fn transport(&self) -> ActionTransport {
+        match self {
+            Self::Mpx(_) => ActionTransport::LinuxX11MpxUinput,
+            Self::Atspi(_) => ActionTransport::LinuxAtSpiAction,
+            Self::Synthetic => ActionTransport::LinuxXSendEvent,
+        }
+    }
+
+    /// What the route delivered, with the evidence its cheap post-checks
+    /// found.
+    pub(crate) fn outcome(
+        &self,
+        mode: impl Into<ActualDelivery>,
+        summary: String,
+    ) -> DeliveryOutcome {
+        use EvidenceKind::{ScreenshotComparison, WindowChange};
+        let mut outcome = DeliveryOutcome::sent(self.transport(), mode, summary);
+        let effect = match self {
+            Self::Synthetic => return outcome,
             // The read-back of the container's selection state is real
             // accessibility evidence; a fired action is only a native call
             // whose effect the caller still confirms.
-            let evidence = if hit.selection_verified {
-                v["verified"] = json!(true);
-                v["effect"] = json!("confirmed");
-                json!({
-                    "kind": "accessibility_readback",
-                    "detail": hit.describe(),
-                })
-            } else {
-                json!({
-                    "kind": "native_api_result",
-                    "detail": hit.describe(),
-                })
-            };
-            v["evidence"] = json!([evidence]);
+            Self::Atspi(hit) if hit.selection_verified => {
+                return outcome.verified(EvidenceKind::AccessibilityReadback, hit.describe())
+            }
+            Self::Atspi(hit) => {
+                return outcome.evidence(EvidenceKind::NativeApiResult, hit.describe())
+            }
+            Self::Mpx(effect) => effect,
+        };
+        // A popup (menu, popover, combo list) appearing is a window change
+        // the public contract accepts for `effect: confirmed`; a
+        // screen-region change is recorded but, per the contract, cannot
+        // promote the effect on its own — the text still reports it.
+        if effect.popups_appeared > 0 {
+            outcome = outcome.evidence(
+                WindowChange,
+                format!(
+                    "{} appeared after the {} at ({}, {}); get_window_state(pid, \
+                        window_id=<popup window_id>) lists its items",
+                    popup_list(&effect.popups),
+                    self.path(),
+                    effect.x,
+                    effect.y
+                ),
+            );
         }
-        if let Self::Mpx(effect) = self {
-            v["focus_unchanged"] = json!(effect.focus_unchanged);
-            v["screen_point"] = json!([effect.x, effect.y]);
-            if let Some((wx, wy)) = effect.window_point {
-                v["window_point"] = json!([wx, wy]);
-            }
-            if let Some(pct) = effect.region_diff_pct {
-                v["region_diff_pct"] = json!((pct * 100.0).round() / 100.0);
-            }
-            v["popups_appeared"] = json!(effect.popups_appeared);
-            if let Some(popup) = effect.popups.last() {
-                v["popup"] = popup.to_json();
-            }
-            if !effect.popups.is_empty() {
-                v["popups"] = json!(effect
-                    .popups
-                    .iter()
-                    .map(|p| p.to_json())
-                    .collect::<Vec<_>>());
-            }
-            // Evidence the action record can publish. A popup (menu, popover,
-            // combo list) appearing is a window change the public contract
-            // accepts for `effect: confirmed`; a screen-region change is
-            // recorded but, per the contract, cannot promote the effect on
-            // its own — the text still reports it.
-            let mut evidence = Vec::new();
-            if effect.popups_appeared > 0 {
-                evidence.push(json!({
-                    "kind": "window_change",
-                    "detail": format!(
-                        "{} appeared after the {} at ({}, {}); get_window_state(pid, window_id=<popup window_id>) lists its items",
-                        popup_list(&effect.popups),
-                        self.path(),
-                        effect.x,
-                        effect.y
-                    ),
-                }));
-            }
-            if let Some(pct) = effect
-                .region_diff_pct
-                .filter(|pct| *pct >= crate::input::PointerEffect::LANDED_THRESHOLD_PCT)
-            {
-                evidence.push(json!({
-                    "kind": "screenshot_comparison",
-                    "detail": format!("{pct:.2}% of the screen region around ({}, {}) changed", effect.x, effect.y),
-                }));
-            }
-            // The background focus guard ran around the press train: report
-            // what the application moved and whether it was restored. An own
-            // window it opened is a window change the contract publishes.
-            if let Some(guard) = &effect.focus_guard {
-                for (key, value) in guard.to_json().as_object().into_iter().flatten() {
-                    v[key] = value.clone();
-                }
-                evidence.extend(guard.evidence_item());
-            }
-            if let Some(foreign) = &effect.foreign_window {
-                v["foreign_window"] = foreign.to_json();
-                if foreign.changed() {
-                    evidence.push(json!({
-                        "kind": "window_change",
-                        "detail": foreign.describe(),
-                    }));
-                }
-            }
-            if let Some(cover) = &effect.retargeted_to {
-                v["retargeted_to"] = json!({
-                    "window_id": cover.window,
-                    "title": cover.title,
-                });
-                evidence.push(json!({
-                    "kind": "window_change",
-                    "detail": format!(
-                        "the point was under the application's own window {} \"{}\"; the press went to it",
-                        cover.window, cover.title
-                    ),
-                }));
-            }
-            if !evidence.is_empty() {
-                v["evidence"] = json!(evidence);
-            }
-            if effect.landed() || effect.foreign_window.as_ref().is_some_and(|f| f.changed()) {
-                v["verified"] = json!(true);
-                v["effect"] = json!("confirmed");
-            }
+        let landed_pct = crate::input::PointerEffect::LANDED_THRESHOLD_PCT;
+        if let Some(pct) = effect.region_diff_pct.filter(|pct| *pct >= landed_pct) {
+            outcome = outcome.evidence(
+                ScreenshotComparison,
+                format!(
+                    "{pct:.2}% of the screen region around ({}, {}) changed",
+                    effect.x, effect.y
+                ),
+            );
         }
-        v
+        // The background focus guard ran around the press train: report
+        // what the application moved and whether it was restored. An own
+        // window it opened is a window change the contract publishes.
+        if let Some(guard) = &effect.focus_guard {
+            outcome = with_guard_evidence(outcome, guard);
+        }
+        let foreign = effect.foreign_window.as_ref().filter(|f| f.changed());
+        if let Some(foreign) = foreign {
+            outcome = outcome.evidence(WindowChange, foreign.describe());
+        }
+        if let Some(cover) = &effect.retargeted_to {
+            outcome = outcome.evidence(
+                WindowChange,
+                format!(
+                    "the point was under the application's own window {} \"{}\"; the press went to it",
+                    cover.window, cover.title
+                ),
+            );
+        }
+        if effect.landed() || foreign.is_some() {
+            outcome = outcome.effect(ActionEffect::Confirmed);
+        }
+        outcome
     }
 
     /// Human-readable tail for the result text.
@@ -2809,33 +2632,35 @@ fn popup_list(popups: &[crate::input::PopupWindow]) -> String {
 /// passed (window-local pixels after resize translation),
 /// `screen_point` is where that lands on the screen.
 pub(crate) fn with_pixel_points(
-    mut result: ToolResult,
+    result: Result<DeliveryOutcome, Refusal>,
     screen: Option<(i32, i32)>,
     window: (i32, i32),
-) -> ToolResult {
-    let mut structured = result
-        .structured_content
-        .take()
-        .unwrap_or_else(|| json!({}));
-    structured["window_point"] = json!([window.0, window.1]);
+) -> Result<DeliveryOutcome, Refusal> {
     let mut note = format!(" [window_point=({}, {})", window.0, window.1);
     if let Some((sx, sy)) = screen {
-        structured["screen_point"] = json!([sx, sy]);
         note.push_str(&format!(" screen_point=({sx}, {sy})"));
     }
     note.push(']');
-    result.structured_content = Some(structured);
-    if let Some(cua_driver_core::protocol::Content::Text { text, .. }) = result.content.first_mut()
-    {
-        text.push_str(&note);
-    } else {
-        result
-            .content
-            .push(cua_driver_core::protocol::Content::text(
-                note.trim().to_owned(),
-            ));
+    match result {
+        Ok(mut outcome) => {
+            outcome.summary.push_str(&note);
+            Ok(outcome)
+        }
+        Err(refusal) => {
+            let mut refusal = match refusal {
+                Refusal::Failed(error) => Refusal::reported(error.to_string(), json!({})),
+                refusal => refusal,
+            };
+            if let Refusal::Blocked { detail, fields, .. } = &mut refusal {
+                detail.to_mut().push_str(&note);
+                fields["window_point"] = json!([window.0, window.1]);
+                if let Some((sx, sy)) = screen {
+                    fields["screen_point"] = json!([sx, sy]);
+                }
+            }
+            Err(refusal)
+        }
     }
-    result
 }
 
 /// Keep the worker through the entire route, including an XSendEvent
@@ -2908,16 +2733,18 @@ pub(crate) fn x11_pixel_click_no_focus_steal(
     crate::input::send_click(req, xid, lx, ly, count, button).map(|()| PointerRoute::Synthetic)
 }
 
-/// Typed tool error for a Linux input failure: uinput permission, an occluded
+/// Why Linux input failed: uinput permission, an occluded
 /// target, or a real-pointer delivery that did not go through. Everything
 /// else keeps its full error chain in the text.
-pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
+pub(crate) fn linux_input_refusal(error: anyhow::Error) -> Refusal {
     if crate::input::is_uinput_unavailable(&error) {
-        return ToolResult::error(error.to_string()).with_structured(json!({
-            "code": crate::input::UINPUT_UNAVAILABLE_CODE,
-        }));
+        return Refusal::other(
+            crate::input::UINPUT_UNAVAILABLE_CODE,
+            error.to_string(),
+            json!({}),
+        );
     }
-    if let Some(refusal) = cua_driver_core::screen_lock::refusal_from_error(&error) {
+    if let Some(refusal) = cua_driver_core::screen_lock::refusal_from_message(&error.to_string()) {
         return refusal;
     }
     if let Some(occluded) = error.downcast_ref::<crate::input::TargetOccluded>() {
@@ -2943,17 +2770,20 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
                 .map(|pid| format!(" with pid {pid}"))
                 .unwrap_or_default(),
         );
-        return ToolResult::error(format!("{occluded}. {hint}")).with_structured(json!({
-            "code": "target_occluded",
-            "effect": "refused",
-            "path": crate::input::MPX_POINTER_PATH,
-            "target_window": occluded.target_window,
-            "covering_window": occluded.covering_window,
-            "covering_title": occluded.covering_title,
-            "covering_pid": occluded.covering_pid,
-            "screen_point": [occluded.x, occluded.y],
-            "hint": hint,
-        }));
+        return Refusal::other(
+            "target_occluded",
+            format!("{occluded}. {hint}"),
+            json!({
+                "effect": "refused",
+                "path": crate::input::MPX_POINTER_PATH,
+                "target_window": occluded.target_window,
+                "covering_window": occluded.covering_window,
+                "covering_title": occluded.covering_title,
+                "covering_pid": occluded.covering_pid,
+                "screen_point": [occluded.x, occluded.y],
+                "hint": hint,
+            }),
+        );
     }
     if let Some(grab) = error.downcast_ref::<crate::input::PopupKeyboardGrab>() {
         let hint = format!(
@@ -2968,14 +2798,17 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
             grab.pid,
             grab.popup.window
         );
-        return ToolResult::error(format!("{grab}. {hint}")).with_structured(json!({
-            "code": "popup_keyboard_grab",
-            "effect": "refused",
-            "verified": false,
-            "popup": grab.popup.to_json(),
-            "focus_owner_pid": grab.focus_owner,
-            "hint": hint,
-        }));
+        return Refusal::other(
+            "popup_keyboard_grab",
+            format!("{grab}. {hint}"),
+            json!({
+                "effect": "refused",
+                "verified": false,
+                "popup": grab.popup.to_json(),
+                "focus_owner_pid": grab.focus_owner,
+                "hint": hint,
+            }),
+        );
     }
     if let Some(outside) = error.downcast_ref::<crate::input::PointOutsideWindow>() {
         let (bx, by, bw, bh) = outside.bounds;
@@ -2985,39 +2818,48 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
              screenshot, or screen pixels with coordinate_frame:\"desktop\".",
             outside.target_window
         );
-        return ToolResult::error(format!("{outside}. {hint}")).with_structured(json!({
-            "code": "point_outside_window",
-            "effect": "refused",
-            "path": crate::input::MPX_POINTER_PATH,
-            "target_window": outside.target_window,
-            "screen_point": [outside.screen_x, outside.screen_y],
-            "window_point": [outside.window_x, outside.window_y],
-            "window_bounds": { "x": bx, "y": by, "width": bw, "height": bh },
-            "hint": hint,
-        }));
+        return Refusal::other(
+            "point_outside_window",
+            format!("{outside}. {hint}"),
+            json!({
+                "effect": "refused",
+                "path": crate::input::MPX_POINTER_PATH,
+                "target_window": outside.target_window,
+                "screen_point": [outside.screen_x, outside.screen_y],
+                "window_point": [outside.window_x, outside.window_y],
+                "window_bounds": { "x": bx, "y": by, "width": bw, "height": bh },
+                "hint": hint,
+            }),
+        );
     }
     if let Some(unusable) = error.downcast_ref::<ElementBoundsUnusable>() {
         let hint = "Re-snapshot with get_window_state and click by pixel (x/y) from the \
              screenshot, or pick a child element that reports a frame.";
-        return ToolResult::error(format!("{unusable}. {hint}")).with_structured(json!({
-            "code": "element_bounds_unavailable",
-            "effect": "none",
-            "element_index": unusable.idx,
-            "hint": hint,
-        }));
+        return Refusal::other(
+            "element_bounds_unavailable",
+            format!("{unusable}. {hint}"),
+            json!({
+                "effect": "none",
+                "element_index": unusable.idx,
+                "hint": hint,
+            }),
+        );
     }
     if let Some(failed) = error.downcast_ref::<BackgroundPointerFailed>() {
         let hint = "Click by element_token (AT-SPI action) or retry with \
              delivery_mode:\"foreground\".";
-        return ToolResult::error(format!("{failed}. {hint}")).with_structured(json!({
-            "code": "background_pointer_failed",
-            "effect": "none",
-            "path": crate::input::MPX_POINTER_PATH,
-            "reason": failed.reason,
-            "hint": hint,
-        }));
+        return Refusal::other(
+            "background_pointer_failed",
+            format!("{failed}. {hint}"),
+            json!({
+                "effect": "none",
+                "path": crate::input::MPX_POINTER_PATH,
+                "reason": failed.reason,
+                "hint": hint,
+            }),
+        );
     }
-    ToolResult::error(format!("{error:#}"))
+    Refusal::failed(format!("{error:#}"))
 }
 
 /// AT-SPI roles whose `activate`/`press` action does not move the widget
@@ -3089,22 +2931,24 @@ fn wm_chord_kind(key: &str, modifiers: &[String]) -> Option<WmChord> {
 }
 
 /// Background delivery of a WM-level chord: close the window for Alt+F4,
-/// refuse the rest (`wm_chord_unavailable`). `None` for ordinary chords.
+/// refuse the rest (`wm_chord_unavailable`). `Ok(None)` for ordinary chords.
 pub(crate) async fn wm_chord_background(
     pid: u32,
     xid: u64,
     key: &str,
     modifiers: &[String],
     delivery: crate::input::delivery::DeliveryMode,
-) -> Option<ToolResult> {
+) -> Result<Option<DeliveryOutcome>, Refusal> {
     if delivery.is_foreground() || crate::wayland::is_wayland() || crate::wayland::is_inject_mode()
     {
-        return None;
+        return Ok(None);
     }
-    let chord = wm_chord_kind(key, modifiers)?;
+    let Some(chord) = wm_chord_kind(key, modifiers) else {
+        return Ok(None);
+    };
     let display = format!("{}+{}", modifiers.join("+"), key);
     match chord {
-        WmChord::CloseWindow => Some(close_window_background(pid, xid, &display).await),
+        WmChord::CloseWindow => close_window_background(pid, xid, &display).await.map(Some),
         WmChord::Unavailable => {
             let hint = format!(
                 "{display} is a window-manager binding (mutter's passive grab on the core \
@@ -3113,24 +2957,28 @@ pub(crate) async fn wm_chord_background(
                  list_windows / bring_to_front to switch windows, press_key alt+F4 (or \
                  kill_app) to close one, or retry with delivery_mode:\"foreground\"."
             );
-            Some(
-                ToolResult::error(format!("Refused {display} on pid {pid}: {hint}"))
-                    .with_structured(json!({
-                        "code": "wm_chord_unavailable",
-                        "effect": "refused",
-                        "verified": false,
-                        "delivery_mode": "background",
-                        "chord": display,
-                        "hint": hint,
-                    })),
-            )
+            Err(Refusal::other(
+                "wm_chord_unavailable",
+                format!("Refused {display} on pid {pid}: {hint}"),
+                json!({
+                    "effect": "refused",
+                    "verified": false,
+                    "delivery_mode": "background",
+                    "chord": display,
+                    "hint": hint,
+                }),
+            ))
         }
     }
 }
 
 /// Alt+F4 in background mode: ask the WM to close the window
 /// (`_NET_CLOSE_WINDOW` -> `WM_DELETE_WINDOW`) and watch it go.
-async fn close_window_background(pid: u32, xid: u64, display: &str) -> ToolResult {
+async fn close_window_background(
+    pid: u32,
+    xid: u64,
+    display: &str,
+) -> Result<DeliveryOutcome, Refusal> {
     let before: Vec<crate::x11::WindowInfo> =
         tokio::task::spawn_blocking(move || crate::x11::list_windows(Some(pid)))
             .await
@@ -3140,22 +2988,19 @@ async fn close_window_background(pid: u32, xid: u64, display: &str) -> ToolResul
         .find(|w| w.xid == xid)
         .map(|w| w.title.clone())
         .unwrap_or_default();
-    let sent = tokio::task::spawn_blocking(move || crate::x11::close_window(xid, pid)).await;
-    match sent {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            return ToolResult::error(format!(
-                "{display} on pid {pid}: could not request the window manager to close \
-                 window {xid}: {error:#}"
-            ))
-            .with_structured(json!({
-                "code": "close_window_failed",
-                "effect": "none",
-                "detail": error.to_string(),
-            }))
-        }
-        Err(error) => return ToolResult::error(format!("Task error: {error}")),
-    }
+    tokio::task::spawn_blocking(move || crate::x11::close_window(xid, pid))
+        .await
+        .map_err(Refusal::task)?
+        .map_err(|error| {
+            Refusal::other(
+                "close_window_failed",
+                format!(
+                    "{display} on pid {pid}: could not request the window manager to close \
+                     window {xid}: {error:#}"
+                ),
+                json!({ "effect": "none", "detail": error.to_string() }),
+            )
+        })?;
     let ms = std::time::Duration::from_millis;
     let closed = cua_driver_core::pacing::poll_after(ms(2000), ms(20), || async move {
         let viewable =
@@ -3167,70 +3012,61 @@ async fn close_window_background(pid: u32, xid: u64, display: &str) -> ToolResul
         tokio::task::spawn_blocking(move || crate::x11::list_windows(Some(pid)))
             .await
             .unwrap_or_default();
-    let new_windows: Vec<&crate::x11::WindowInfo> = after
+    let opened = after
         .iter()
-        .filter(|w| w.is_on_screen && !before.iter().any(|old| old.xid == w.xid))
-        .collect();
+        .find(|w| w.is_on_screen && !before.iter().any(|old| old.xid == w.xid));
     let quoted = if title.is_empty() {
         String::new()
     } else {
         format!(" \"{title}\"")
     };
-    // The close request is an XSendEvent client message to the root (the
-    // transport the action contract knows as x11_xsendevent).
-    let mut structured = json!({
-        "path": "x11_xsendevent",
-        "mechanism": "_NET_CLOSE_WINDOW",
-        "delivery_mode": "background",
-        "chord": display,
-        "target_window": xid,
-        "window_closed": closed,
-    });
+    // The close request is an XSendEvent client message to the root.
+    let sent = |text: String| {
+        DeliveryOutcome::sent(
+            ActionTransport::LinuxXSendEvent,
+            ActualDelivery::Background,
+            text,
+        )
+    };
     if closed {
-        structured["verified"] = json!(true);
-        structured["effect"] = json!("confirmed");
-        structured["closed_window"] = json!(xid);
-        structured["evidence"] = json!([{
-            "kind": "window_change",
-            "detail": format!("window {xid}{quoted} of pid {pid} closed after _NET_CLOSE_WINDOW"),
-        }]);
         let mut text = format!(
             "Pressed {display} on pid {pid} as a window-manager close request \
              (_NET_CLOSE_WINDOW -> WM_DELETE_WINDOW; a virtual-keyboard Alt+F4 never reaches \
              mutter): window {xid}{quoted} closed."
         );
-        if let Some(w) = new_windows.first() {
+        if let Some(w) = opened {
             text.push_str(&format!(
                 " The application then opened window {} \"{}\".",
                 w.xid, w.title
             ));
-            structured["opened_window"] = json!({ "window_id": w.xid, "title": w.title });
         }
-        ToolResult::text(text).with_structured(structured)
-    } else {
-        structured["verified"] = json!(false);
-        structured["effect"] = json!("unverifiable");
-        let mut text = format!(
-            "Pressed {display} on pid {pid} as a window-manager close request \
-             (_NET_CLOSE_WINDOW -> WM_DELETE_WINDOW): window {xid}{quoted} is still mapped \
-             after 2 s."
-        );
-        if let Some(w) = new_windows.first() {
-            text.push_str(&format!(
-                " The application opened window {} \"{}\" instead (a save / confirm \
-                 dialog?); act on it with get_window_state / click.",
-                w.xid, w.title
-            ));
-            structured["opened_window"] = json!({ "window_id": w.xid, "title": w.title });
-            structured["evidence"] = json!([{
-                "kind": "window_change",
-                "detail": format!("the application opened window {} \"{}\" after the close request", w.xid, w.title),
-            }]);
-        } else {
-            text.push_str(" Confirm with list_windows; kill_app force-closes the application.");
-        }
-        ToolResult::text(text).with_structured(structured)
+        return Ok(sent(text).verified(
+            EvidenceKind::WindowChange,
+            format!("window {xid}{quoted} of pid {pid} closed after _NET_CLOSE_WINDOW"),
+        ));
     }
+    let text = format!(
+        "Pressed {display} on pid {pid} as a window-manager close request \
+         (_NET_CLOSE_WINDOW -> WM_DELETE_WINDOW): window {xid}{quoted} is still mapped \
+         after 2 s."
+    );
+    Ok(match opened {
+        Some(w) => sent(format!(
+            "{text} The application opened window {} \"{}\" instead (a save / confirm \
+             dialog?); act on it with get_window_state / click.",
+            w.xid, w.title
+        ))
+        .evidence(
+            EvidenceKind::WindowChange,
+            format!(
+                "the application opened window {} \"{}\" after the close request",
+                w.xid, w.title
+            ),
+        ),
+        None => sent(format!(
+            "{text} Confirm with list_windows; kill_app force-closes the application."
+        )),
+    })
 }
 
 /// `press_key` accepts `"alt+F4"` / `"ctrl+shift+t"` style keys: everything
@@ -3256,35 +3092,17 @@ pub(crate) fn split_key_combo(key: &str) -> (Vec<String>, String) {
 
 #[cfg(test)]
 #[test]
-fn background_keyboard_refusal_names_missing_atspi_bus() {
-    let plain = crate::input::delivery::background_unavailable_error(
-        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-    );
-    let text = |refusal: &ToolResult| -> String {
-        refusal
-            .content
-            .iter()
-            .filter_map(|content| match content {
-                cua_driver_core::protocol::Content::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect()
-    };
-    let (missing, reachable) = (
-        background_keyboard_refusal(false),
-        background_keyboard_refusal(true),
-    );
-    assert!(
-        text(&missing).contains("AT-SPI is unavailable"),
-        "{}",
-        text(&missing)
-    );
-    assert!(!text(&reachable).contains("AT-SPI is unavailable"));
-    for refusal in [missing, reachable] {
-        let structured = refusal.structured_content.unwrap();
-        let expected = plain.structured_content.as_ref().unwrap();
-        assert_eq!(structured["code"], expected["code"]);
-        assert_eq!(structured["escalation"], expected["escalation"]);
+fn background_keyboard_refusal_names_the_missing_bus_and_a_usable_foreground() {
+    for atspi_ok in [true, false] {
+        for foreground in [true, false] {
+            let refusal = background_keyboard_refusal_with(atspi_ok, foreground);
+            let offered = refusal.fields().get("escalation").is_some();
+            assert_eq!(offered, foreground);
+            let wire = serde_json::to_string(&cua_driver_core::protocol::ToolResult::from(refusal))
+                .unwrap();
+            assert_eq!(wire.contains("delivery_mode"), foreground, "{wire}");
+            assert_eq!(wire.contains("AT-SPI is unavailable"), !atspi_ok, "{wire}");
+        }
     }
 }
 
@@ -3295,10 +3113,7 @@ fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
     let call = cua_driver_core::call::Call::default();
     let refusal = nested_inject_focus_point(&state, &call, 41, 9, (387.0, 133.5))
         .expect_err("a point read off no screenshot must not be clicked");
-    assert_eq!(
-        refusal.structured_content.as_ref().unwrap()["code"],
-        "screenshot_context_missing"
-    );
+    assert_eq!(refusal.code(), Some("screenshot_context_missing"));
 
     // A screenshot downscaled to half the window's size: its pixels are
     // doubled into the window-local frame the compositor clicks in.
@@ -3318,70 +3133,12 @@ fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
 #[cfg(test)]
 #[test]
 fn uinput_failure_has_a_stable_structured_code() {
-    let result = linux_input_error(crate::input::uinput_unavailable("synthetic failure"));
-    assert_eq!(result.is_error, Some(true));
-    assert_eq!(
-        result
-            .structured_content
-            .as_ref()
-            .and_then(|value| value.get("code"))
-            .and_then(Value::as_str),
-        Some(crate::input::UINPUT_UNAVAILABLE_CODE)
-    );
+    let refusal = linux_input_refusal(crate::input::uinput_unavailable("synthetic failure"));
+    assert_eq!(refusal.code(), Some(crate::input::UINPUT_UNAVAILABLE_CODE));
 }
 
 pub(crate) fn resolve_cursor_key(call: &cua_driver_core::call::Call) -> String {
     call.cursor_key(cua_driver_contract::Platform::Linux)
-}
-
-pub(crate) fn overlay_snap_to_for(cursor_id: &str, sx: f64, sy: f64, heading: Option<f64>) {
-    crate::overlay::send_command_for(
-        cursor_id.to_owned(),
-        cursor_overlay::OverlayCommand::SnapTo {
-            x: sx,
-            y: sy,
-            heading_radians: heading,
-        },
-    );
-}
-
-/// Glide `cursor_id`'s cursor to the screen point `(sx, sy)` without holding up
-/// the calling action. `target` is the targeted element's screen rect
-/// `[x, y, width, height]`, or `None` for pixel actions.
-pub(crate) fn overlay_glide_to_for(cursor_id: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
-    if cursor_id.is_empty() {
-        return;
-    }
-    // Input always revives its agent cursor. Hiding it is useful while idle,
-    // but a hidden cursor must not make pointer or keyboard control invisible.
-    crate::overlay::send_command_for(
-        cursor_id.to_owned(),
-        cursor_overlay::OverlayCommand::SetEnabled(true),
-    );
-    // Every Wayland backend owns its animation loop. Send one destination and
-    // let the Linux overlay layer select the semantic helper, layer-shell, or
-    // older helper fallback without an interpolated stream fighting it.
-    if crate::wayland::is_wayland() {
-        crate::overlay::send_command_for(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::MoveTo {
-                x: sx,
-                y: sy,
-                end_heading_radians: std::f64::consts::FRAC_PI_4,
-                target,
-            },
-        );
-        return;
-    }
-    let pos = crate::overlay::current_position_for(cursor_id);
-    if pos.is_none() {
-        crate::overlay::send_command_for(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
-        );
-        return;
-    }
-    crate::overlay::animate_cursor_to_for(cursor_id.to_owned(), sx, sy, target);
 }
 
 /// The compositor snapshot a desktop-scope action is addressed in. One
@@ -3402,192 +3159,19 @@ pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::wayland::Desk
     .map_err(|error| anyhow::anyhow!("task error: {error}"))?
 }
 
-/// Whether a desktop click glides the agent cursor to its point and waits for
-/// the layer-shell frame before the input is sent. A session that draws no
-/// cursor (a human viewer's input, see `cua_driver_core::agent_cursor`) has no
-/// glide to wait for: it must neither enable, move nor reveal an agent cursor.
-pub(crate) fn desktop_click_awaits_cursor_arrival(layer_shell: bool, draws_cursor: bool) -> bool {
-    layer_shell && draws_cursor
-}
-
-pub(crate) async fn prepare_desktop_click_cursor(
-    layer_shell: bool,
-    wayland_arrival: impl std::future::Future<Output = anyhow::Result<()>>,
-    best_effort_reveal: impl std::future::Future<Output = ()>,
-) -> anyhow::Result<()> {
-    if layer_shell {
-        wayland_arrival.await
-    } else {
-        best_effort_reveal.await;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod desktop_click_arrival_tests {
-    use super::{desktop_click_awaits_cursor_arrival, prepare_desktop_click_cursor};
-    use std::cell::Cell;
-
-    #[test]
-    fn a_human_origin_session_draws_no_cursor() {
-        use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
-        let key = "desktop-click-human-origin-1";
-        assert!(crate::overlay::draws_cursor(key));
-        set_input_origin(key, InputOrigin::Human);
-        assert!(!crate::overlay::draws_cursor(key));
-        assert!(!desktop_click_awaits_cursor_arrival(
-            true,
-            crate::overlay::draws_cursor(key)
-        ));
-        set_input_origin(key, InputOrigin::Agent);
-    }
-
-    #[tokio::test]
-    async fn click_tool_delivers_when_wayland_overlay_probe_cannot_connect() {
-        const CHILD: &str = "CUA_TEST_UNAVAILABLE_CLICK_OVERLAY";
-        if std::env::var_os(CHILD).is_none() {
-            // Isolate process-wide Wayland environment and the cached probe from
-            // other tests. A nonexistent socket reproduces available() == false.
-            let directory = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tools::impl_::desktop_click_arrival_tests::click_tool_delivers_when_wayland_overlay_probe_cannot_connect",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env(crate::wayland::ENABLE_WAYLAND_ENV, "1")
-                .env("WAYLAND_DISPLAY", directory.path().join("missing-compositor"))
-                .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
-                .env_remove("NIRI_SOCKET")
-                .env_remove("CUA_INJECT_SOCKET")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            return;
-        }
-        assert!(crate::wayland::is_wayland());
-        assert!(!crate::wayland::overlay::available());
-        crate::overlay::init(cursor_overlay::CursorConfig::default());
-        let reveals = Cell::new(0);
-        let clicks = Cell::new(0);
-        prepare_desktop_click_cursor(
-            crate::overlay::wayland_overlay_backend()
-                == crate::overlay::WaylandOverlayBackend::LayerShell,
-            async { panic!("unavailable layer-shell must not gate clicks") },
-            async { reveals.set(reveals.get() + 1) },
-        )
-        .await
-        .unwrap();
-        clicks.set(clicks.get() + 1);
-        assert_eq!(reveals.get(), 1);
-        assert_eq!(clicks.get(), 1);
-    }
-
-    #[tokio::test]
-    async fn layer_shell_arrival_failure_refuses_click_without_fallback() {
-        let overlay_available = false;
-        let arrival_attempts = Cell::new(0);
-        let native_clicks = Cell::new(0);
-        let x11_reveals = Cell::new(0);
-        let result: anyhow::Result<()> = async {
-            prepare_desktop_click_cursor(
-                true,
-                async {
-                    arrival_attempts.set(arrival_attempts.get() + 1);
-                    anyhow::ensure!(overlay_available, "Wayland arrival renderer unavailable");
-                    Ok(())
-                },
-                async { x11_reveals.set(x11_reveals.get() + 1) },
-            )
-            .await?;
-            native_clicks.set(native_clicks.get() + 1);
-            Ok(())
-        }
-        .await;
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Wayland arrival renderer unavailable"
-        );
-        assert_eq!(arrival_attempts.get(), 1);
-        assert_eq!(native_clicks.get(), 0);
-        assert_eq!(x11_reveals.get(), 0);
-    }
-
-    #[tokio::test]
-    async fn layer_shell_click_waits_for_arrival_before_one_delivery() {
-        let (ack, arrived) = tokio::sync::oneshot::channel();
-        let native_clicks = Cell::new(0);
-        let arrival_authorized = Cell::new(false);
-        let action = async {
-            prepare_desktop_click_cursor(
-                true,
-                async {
-                    arrived.await?;
-                    arrival_authorized.set(true);
-                    Ok(())
-                },
-                async { panic!("native Wayland must never use X11 reveal") },
-            )
-            .await?;
-            assert!(arrival_authorized.get());
-            native_clicks.set(native_clicks.get() + 1);
-            Ok::<(), anyhow::Error>(())
-        };
-        tokio::pin!(action);
-        tokio::select! {
-            result = &mut action => panic!("click completed before arrival: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
-        assert_eq!(native_clicks.get(), 0);
-        ack.send(()).unwrap();
-        action.await.unwrap();
-        assert_eq!(native_clicks.get(), 1);
-    }
-}
-
-/// Keep the logical cursor position in sync with every visibly targeted
-/// pointer action. Overlay delivery is intentionally best-effort: registry
-/// state is still updated when no renderer is running or its queue is closed.
-pub(crate) async fn reveal_pointer_action_for(
+/// Show the session's cursor going to the point of a pointer action, and its
+/// click. The action itself never waits for the overlay.
+pub(crate) fn reveal_pointer_action_for(
     state: &ToolState,
     cursor_id: &str,
     sx: f64,
     sy: f64,
     click_pulse: bool,
 ) {
-    reveal_pointer_action_target_for(state, cursor_id, sx, sy, click_pulse, None).await;
-}
-
-/// [`reveal_pointer_action_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` (same space as `sx`/`sy`).
-pub(crate) async fn reveal_pointer_action_target_for(
-    state: &ToolState,
-    cursor_id: &str,
-    sx: f64,
-    sy: f64,
-    click_pulse: bool,
-    target: Option<[f64; 4]>,
-) {
-    if cursor_id.is_empty() {
-        return;
-    }
-    if !sx.is_finite() || !sy.is_finite() {
-        return;
-    }
-    state.cursor_registry.set_enabled(cursor_id, true);
-    state.cursor_registry.update_position(cursor_id, sx, sy);
-    overlay_glide_to_for(cursor_id, sx, sy, target);
+    state.cursor_registry.show(cursor_id);
+    state.cursor_registry.aim(cursor_id, sx, sy);
     if click_pulse {
-        CursorRegistry::emit_cursor_event(cursor_id, sx, sy, true);
-        crate::overlay::send_command_for(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
-        );
+        state.cursor_registry.click(cursor_id, sx, sy);
     }
 }
 
@@ -3699,12 +3283,9 @@ pub(crate) async fn position_named_session_keyboard_cursor(
         }
     };
 
-    let remembered = named_cursor_id.as_ref().and_then(|_| {
-        state
-            .cursor_registry
-            .get(&cursor_id)
-            .and_then(|cursor| cursor.x.zip(cursor.y))
-    });
+    let remembered = named_cursor_id
+        .as_ref()
+        .and_then(|_| state.cursor_registry.position(&cursor_id));
     let explicit = tokio::task::spawn_blocking(move || {
         explicit_keyboard_cursor_target(pid, xid, element.as_ref(), pixel_target)
     })
@@ -3733,12 +3314,9 @@ pub(crate) async fn position_named_session_keyboard_cursor(
         return;
     };
     if xid != 0 {
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
     }
-    reveal_pointer_action_for(state, &cursor_id, sx, sy, false).await;
+    reveal_pointer_action_for(state, &cursor_id, sx, sy, false);
 }
 
 fn process_name(pid: u32) -> Option<String> {
@@ -3860,33 +3438,28 @@ pub(crate) fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::R
     crate::tty::inject_via_master(pid, ptn, text)
 }
 
-pub(crate) fn capture_admission_error(error: anyhow::Error) -> ToolResult {
+pub(crate) fn capture_admission_error(error: anyhow::Error) -> Refusal {
     let code = cua_driver_core::capture_runtime::admission_error_code(&error);
+    let detail = format!("capture-bound click refused: {error}");
+    let effect = json!({ "effect": "refused" });
     match cua_driver_core::capture_runtime::admission_session_hint(&error) {
-        Some(hint) => ToolResult::error(format!("capture-bound click refused: {error}. {hint}"))
-            .with_structured(json!({ "code": code, "effect": "refused", "hint": hint })),
-        None => ToolResult::error(format!("capture-bound click refused: {error}"))
-            .with_structured(json!({ "code": code, "effect": "refused" })),
+        Some(hint) => Refusal::other(code, format!("{detail}. {hint}"), effect).with("hint", hint),
+        None => Refusal::other(code, detail, effect),
     }
 }
 
 // ── px-focus helper (keyboard family) ───────────────────────────────────────
 
-pub(super) async fn keyboard_window(
-    pid: u32,
-    window: Option<u64>,
-) -> Result<(u32, u64), ToolResult> {
+pub(super) async fn keyboard_window(pid: u32, window: Option<u64>) -> Result<(u32, u64), Refusal> {
     let (pid, xid) = input_window(pid, window).await?;
-    if let Some(refused) = keys_refused_while_action_runs(pid, xid).await {
-        return Err(refused);
-    }
+    admit_keys(pid, xid).await?;
     Ok((pid, xid))
 }
 
 pub(super) async fn input_window(
     mut pid: u32,
     xid_opt: Option<u64>,
-) -> Result<(u32, u64), ToolResult> {
+) -> Result<(u32, u64), Refusal> {
     let xid = match xid_opt {
         Some(x) => x,
         None => {
@@ -3928,7 +3501,7 @@ pub(super) async fn input_window(
                     w.xid
                 }
                 None => {
-                    return Err(ToolResult::error(format!(
+                    return Err(Refusal::failed(format!(
                         "No windows found for pid {pid}. Provide window_id."
                     )));
                 }
@@ -3945,7 +3518,7 @@ pub(crate) async fn focus_by_pixel(
     point: (f64, f64),
     foreground: bool,
     parent: &cua_driver_core::call::Call,
-) -> Result<(), ToolResult> {
+) -> Result<(), Refusal> {
     let click = cua_driver_core::os_backend::FocusClick {
         pid,
         window_id,
@@ -3961,10 +3534,7 @@ pub(crate) async fn focus_by_pixel(
             foreground,
         )
         .await?;
-    match keys_refused_while_action_runs(pid, window_id.unwrap_or(0)).await {
-        Some(refusal) => Err(refusal),
-        None => Ok(()),
-    }
+    admit_keys(pid, window_id.unwrap_or(0)).await
 }
 
 /// Map a keyboard tool's PX focus point into the window-local frame the
@@ -3977,7 +3547,7 @@ pub(crate) fn nested_inject_focus_point(
     pid: u32,
     window_id: u64,
     (x, y): (f64, f64),
-) -> Result<(f64, f64), ToolResult> {
+) -> Result<(f64, f64), Refusal> {
     if call.desktop_frame {
         return desktop_to_window_local(window_id, x, y)
             .map_err(|error| desktop_frame_unmapped(window_id, error));
@@ -3996,34 +3566,29 @@ pub(crate) async fn focus_nested_inject_target(
     window_id: u64,
     element: Option<crate::atspi::TokenElement>,
     pixel: Option<(f64, f64)>,
-) -> Result<(), ToolResult> {
+) -> Result<(), Refusal> {
     if let Some(element) = element {
         let index = element.index;
-        return match tokio::task::spawn_blocking(move || {
+        let focused = tokio::task::spawn_blocking(move || {
             crate::atspi::focus_token(crate::input::Request::default(), pid, &element)
         })
         .await
-        {
-            Ok(Ok(true)) => Ok(()),
-            Ok(Ok(false)) => Err(ToolResult::error(format!(
+        .map_err(Refusal::task)?
+        .map_err(|error| {
+            stale_observed_element("focus", index, &error).unwrap_or(Refusal::Failed(error))
+        })?;
+        if !focused {
+            return Err(Refusal::failed(format!(
                 "AT-SPI Component.GrabFocus returned false for element {index}"
-            ))),
-            Ok(Err(error)) => Err(stale_observed_element("focus", index, &error)
-                .unwrap_or_else(|| ToolResult::error(error.to_string()))),
-            Err(error) => Err(ToolResult::error(format!("Task error: {error}"))),
-        };
-    }
-    if let Some(pixel) = pixel {
+            )));
+        }
+    } else if let Some(pixel) = pixel {
         let (x, y) = nested_inject_focus_point(state, call, pid, window_id, pixel)?;
-        return match tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             crate::wayland::inject_click(crate::input::Request::default(), pid, x, y, 1, 1)
         })
         .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(ToolResult::error(error.to_string())),
-            Err(error) => Err(ToolResult::error(format!("Task error: {error}"))),
-        };
+        .map_err(Refusal::task)??;
     }
     Ok(())
 }
@@ -4087,8 +3652,9 @@ pub(crate) fn normalize_desktop_capture_for_action_frame(
     action_width: u32,
     action_height: u32,
     max_dim: u32,
+    encoding: cua_driver_core::image_utils::ScreenshotEncoding,
 ) -> anyhow::Result<(Vec<u8>, u32, u32, f64)> {
-    use cua_driver_core::image_utils::{CapturedImage, ScreenshotEncoding};
+    use cua_driver_core::image_utils::CapturedImage;
     if action_width == 0 || action_height == 0 {
         anyhow::bail!("desktop action frame is empty: {action_width}x{action_height}");
     }
@@ -4116,8 +3682,8 @@ pub(crate) fn normalize_desktop_capture_for_action_frame(
         CapturedImage::Rgba(crate::capture::rgba_frame(resized))
     };
     // Scale to the desktop action frame before applying the optional long-edge cap.
-    let (png, w, h) = image.encode(max_dim, ScreenshotEncoding::Png)?;
-    Ok((png, w, h, scale_x))
+    let (bytes, w, h) = image.encode(max_dim, encoding)?;
+    Ok((bytes, w, h, scale_x))
 }
 
 #[cfg(test)]
@@ -4147,13 +3713,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     let state = ToolState::new_with_capture_service(r.capture_service(), cursor_overlay_enabled);
     r.set_observations(state.snapshots.clone());
     cua_driver_core::video::set_video_backend(crate::video::start);
-    cursor_overlay::tools::bind_sessions(
-        &mut r,
-        state.cursor_registry.clone(),
-        &crate::overlay::OVERLAY,
-        crate::overlay::remove_cursor,
-        crate::overlay::revive_cursor,
-    );
+    cursor_overlay::tools::bind_sessions(&mut r, state.cursor_registry.clone());
     r.retain_hook(cua_driver_core::session::register_scoped_session_end_hook(
         |id| {
             crate::input::forget_master_pointer(id);
@@ -4175,6 +3735,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         state.snapshots.token_pid_resolver(),
     );
     use cua_driver_core::os_backend::{self, Operation::*};
+    let drag_state = state.clone();
+    let parallel_drag = cua_driver_core::tool::handler(parallel_mouse_drag::def(), move |args| {
+        parallel_mouse_drag::drag_all(drag_state.clone(), args)
+    });
     os_backend::register(
         &mut r,
         super::backend::Native {
@@ -4183,16 +3747,14 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         Arc::new(crate::clipboard::LinuxClipboard::new()),
         (
             Drag,
-            screen_lock_guarded(crate::security_prompt::SecurityPromptGuardTool::new(
-                ParallelMouseDragTool::new(state.clone()),
-            )),
+            screen_lock_guarded(crate::security_prompt::guard(parallel_drag)),
         ),
         |tool| match tool.operation {
             Activate => pid_window_guarded(tool, &pid_window_candidates),
-            Menu => screen_lock_guarded(crate::security_prompt::SecurityPromptGuardTool::new(tool)),
+            Menu => screen_lock_guarded(crate::security_prompt::guard(tool)),
             Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll => {
                 screen_lock_guarded(pid_window_guarded_tool(
-                    crate::security_prompt::SecurityPromptGuardTool::new(tool),
+                    crate::security_prompt::guard(tool),
                     &pid_window_candidates,
                 ))
             }
@@ -4216,11 +3778,11 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         state.config.clone(),
         None,
         super::get_window_state::WALK_LIMITS,
-        cursor_overlay::cursor_options::SavedCursorDefaults,
+        cursor_overlay::settings::SavedCursorDefaults,
         |args| {
-            crate::overlay::is_enabled_for(&resolve_cursor_key(
-                &cua_driver_core::call::Call::parse(args),
-            ))
+            OVERLAY.is_enabled(&resolve_cursor_key(&cua_driver_core::call::Call::parse(
+                args,
+            )))
         },
     );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
@@ -4269,6 +3831,7 @@ mod pid_window_target_tests {
 #[cfg(test)]
 mod desktop_capture_frame_tests {
     use super::{capture_admission_error, normalize_desktop_capture_for_action_frame};
+    use cua_driver_core::image_utils::ScreenshotEncoding::{Jpeg, Png};
 
     fn png(width: u32, height: u32) -> cua_driver_core::image_utils::CapturedImage {
         let rgba = vec![0x7f; (width * height * 4) as usize];
@@ -4287,7 +3850,7 @@ mod desktop_capture_frame_tests {
             rgba: [20, 60, 80, 255].repeat(80 * 60),
         });
         let (png, w, h, scale) =
-            normalize_desktop_capture_for_action_frame(image, 40, 30, 20).unwrap();
+            normalize_desktop_capture_for_action_frame(image, 40, 30, 20, Png).unwrap();
         assert_eq!((w, h, scale), (20, 15, 2.0));
         let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
         assert_eq!(decoded.dimensions(), (20, 15));
@@ -4297,7 +3860,7 @@ mod desktop_capture_frame_tests {
     #[test]
     fn native_wayland_capture_is_resized_to_the_reported_action_frame() {
         let (normalized, width, height, scale) =
-            normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1000, 0)
+            normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1000, 0, Png)
                 .expect("normalize 2x capture");
 
         assert_eq!((width, height), (1600, 1000));
@@ -4310,9 +3873,23 @@ mod desktop_capture_frame_tests {
 
     #[test]
     fn nonuniform_capture_mapping_fails_instead_of_distorting_coordinates() {
-        let error = normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1200, 0)
+        let error = normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1200, 0, Png)
             .expect_err("nonuniform mapping must fail closed");
         assert!(error.to_string().contains("cannot be mapped uniformly"));
+    }
+
+    #[test]
+    fn a_jpeg_desktop_capture_keeps_the_action_frame() {
+        let encode = |encoding| {
+            normalize_desktop_capture_for_action_frame(png(320, 200), 160, 100, 80, encoding)
+                .unwrap()
+        };
+        let (png_bytes, w, h, scale) = encode(Png);
+        let (jpeg_bytes, jpeg_w, jpeg_h, jpeg_scale) = encode(Jpeg { quality: 80 });
+        assert_eq!((w, h, scale), (80, 50, 2.0));
+        assert_eq!((jpeg_w, jpeg_h, jpeg_scale), (w, h, scale));
+        assert!(png_bytes.starts_with(b"\x89PNG"));
+        assert!(jpeg_bytes.starts_with(b"\xff\xd8\xff"));
     }
 
     #[test]
@@ -4320,7 +3897,7 @@ mod desktop_capture_frame_tests {
         let refusal = capture_admission_error(anyhow::Error::new(
             cua_driver_core::capture_runtime::CaptureActionError::NativeActionFrameMismatch,
         ));
-        let structured = refusal.structured_content.unwrap();
+        let structured = refusal.fields();
         assert_eq!(structured["code"], "capture_frame_mismatch");
         assert_eq!(structured["effect"], "refused");
         assert!(structured.get("hint").is_none());
@@ -4330,7 +3907,7 @@ mod desktop_capture_frame_tests {
                 cua_driver_core::capture_runtime::CaptureLookupError::Unknown,
             ),
         ));
-        let structured = refusal.structured_content.unwrap();
+        let structured = refusal.fields();
         assert_eq!(structured["code"], "capture_not_found");
         assert_eq!(
             structured["hint"],

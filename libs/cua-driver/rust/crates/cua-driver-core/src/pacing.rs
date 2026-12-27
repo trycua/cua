@@ -178,6 +178,23 @@ pub fn poll_until<T>(
     )
 }
 
+/// [`poll_until`] for a change that something announces: `pause` blocks until
+/// the announcement, for at most the time left that it is given.
+pub fn await_until<T>(
+    timeout: Duration,
+    pause: impl FnMut(Duration),
+    check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let start = Instant::now();
+    poll_until_with(
+        timeout,
+        Duration::MAX,
+        move || start.elapsed(),
+        pause,
+        check,
+    )
+}
+
 fn poll_until_held_with(
     timeout: Duration,
     poll: Duration,
@@ -199,8 +216,8 @@ fn poll_until_held_with(
     .is_some()
 }
 
-/// Host opt-out: `CUA_DRIVER_INPUT_PACING=fixed` sleeps every wait of
-/// [`confirm_within`] in full, as if no state could ever be confirmed.
+/// Host opt-out: `CUA_DRIVER_INPUT_PACING=fixed` keeps the fixed gaps between
+/// the events of a gesture, as if no state could ever be confirmed.
 pub const FIXED_WAITS_ENV: &str = "CUA_DRIVER_INPUT_PACING";
 
 fn fixed_waits_from_raw(raw: Option<&str>) -> bool {
@@ -211,25 +228,6 @@ fn fixed_waits_from_raw(raw: Option<&str>) -> bool {
 pub fn fixed_waits() -> bool {
     static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FIXED.get_or_init(|| fixed_waits_from_raw(std::env::var(FIXED_WAITS_ENV).ok().as_deref()))
-}
-
-/// Gap between two reads of [`confirm_within`].
-const CONFIRM_POLL: Duration = Duration::from_millis(1);
-
-/// Block until `ready()` reads true, for at most `cap`. Returns whether it
-/// did. When it never does, the caller has waited the whole `cap`, exactly as
-/// the fixed wait it replaces. Callers pick their event gaps from the answer,
-/// before any event is sent, so falling back never sends an event twice.
-pub fn confirm_within(cap: Duration, ready: impl FnMut() -> bool) -> bool {
-    confirm(fixed_waits(), cap, ready)
-}
-
-fn confirm(fixed: bool, cap: Duration, mut ready: impl FnMut() -> bool) -> bool {
-    if fixed {
-        std::thread::sleep(cap);
-        return false;
-    }
-    poll_until(cap, CONFIRM_POLL, || ready().then_some(())).is_some()
 }
 
 /// Wait until `ready()` has answered yes for `stable`, asking every `poll`,
@@ -610,20 +608,6 @@ mod tests {
     }
 
     #[test]
-    fn a_state_ends_the_wait_and_its_absence_costs_all_of_it() {
-        let run = |fixed, cap, state: bool| {
-            let started = Instant::now();
-            (confirm(fixed, ms(cap), || state), started.elapsed())
-        };
-        let (confirmed, spent) = run(false, 5000, true);
-        assert!(confirmed && spent < ms(5000));
-        for (fixed, state) in [(false, false), (true, false), (true, true)] {
-            let (confirmed, spent) = run(fixed, 30, state);
-            assert!(!confirmed && spent >= ms(30), "{fixed} {state} {spent:?}");
-        }
-    }
-
-    #[test]
     fn only_the_word_fixed_asks_for_the_fixed_waits() {
         assert!(fixed_waits_from_raw(Some(" Fixed\n")));
         for raw in [None, Some(""), Some("0"), Some("fast")] {
@@ -866,5 +850,34 @@ mod tests {
             resolve(StepPacing::Single, Some("full")),
             StepPacing::Single
         );
+    }
+
+    #[test]
+    fn an_announced_change_is_read_after_each_pause_and_once_more_at_the_end() {
+        let ms = Duration::from_millis;
+        let (pauses, reads) = (Cell::new(0), Cell::new(0));
+        // The announcement ends the pause at once: nothing else is slept.
+        let found = await_until(
+            Duration::from_secs(3600),
+            |left| {
+                assert!(left > Duration::from_secs(3000));
+                pauses.set(pauses.get() + 1);
+            },
+            || {
+                reads.set(reads.get() + 1);
+                (reads.get() == 3).then_some("shown")
+            },
+        );
+        assert_eq!((found, pauses.get(), reads.get()), (Some("shown"), 2, 3));
+
+        // Nothing announced: the one pause gets all the time there is.
+        reads.set(0);
+        let started = Instant::now();
+        let missed = await_until(ms(20), std::thread::sleep, || {
+            reads.set(reads.get() + 1);
+            None::<()>
+        });
+        assert!(missed.is_none() && started.elapsed() >= ms(20));
+        assert_eq!(reads.get(), 2);
     }
 }

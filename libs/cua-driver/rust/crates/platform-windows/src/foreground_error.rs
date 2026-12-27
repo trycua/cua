@@ -5,7 +5,7 @@
 //! was never sent can be sent again, and input that was sent must not be
 //! (#10297). Also when a turn of input may give the front back at all.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::Refusal;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ForegroundError {
@@ -52,7 +52,7 @@ macro_rules! refuse_foreground {
 pub(crate) use refuse_foreground;
 
 /// The tool result for a failed foreground input call on `window_id`.
-pub(crate) fn foreground_input_error(error: anyhow::Error, window_id: u64) -> ToolResult {
+pub(crate) fn foreground_input_error(error: anyhow::Error, window_id: u64) -> Refusal {
     let text = error.to_string();
     let kept = error.downcast_ref::<ForegroundNotRestored>();
     let failure = kept
@@ -67,11 +67,10 @@ pub(crate) fn foreground_input_error(error: anyhow::Error, window_id: u64) -> To
     if kept.is_some() {
         structured.insert("foreground_restored".into(), false.into());
     }
-    let result = ToolResult::error(text);
     if structured.is_empty() {
-        result
+        Refusal::failed(text)
     } else {
-        result.with_structured(structured.into())
+        Refusal::reported(text, structured.into())
     }
 }
 
@@ -172,16 +171,15 @@ mod tests {
             ),
         ] {
             let result = foreground_input_error(error.into(), 7);
-            assert_eq!(result.is_error, Some(true));
             assert_eq!(
-                result.structured_content,
-                Some(json!({"code": code, "effect": effect, "window_id": 7}))
+                result.fields(),
+                &json!({"code": code, "effect": effect, "window_id": 7})
             );
-            let text = format!("{:?}", result.content);
+            let text = result.to_string();
             assert!(text.contains(&format!("{code}: detail")), "{text}");
         }
         let other = foreground_input_error(anyhow::anyhow!("invalid target hwnd"), 7);
-        assert_eq!(other.structured_content, None);
+        assert!(matches!(other, Refusal::Failed(_)));
     }
 
     #[test]
@@ -191,7 +189,7 @@ mod tests {
             turn: TypingTurn::Undrained,
         };
         let result = foreground_input_error(stalled.into(), 7);
-        let text = format!("{:?}", result.content);
+        let text = result.to_string();
         assert!(
             text.contains("text_delivery_stalled: unit 3 of 5"),
             "{text}"
@@ -200,7 +198,7 @@ mod tests {
             text.contains("Focus was not restored: the target window stays in front"),
             "{text}"
         );
-        let data = result.structured_content.unwrap();
+        let data = result.fields();
         assert_eq!(data["code"], "text_delivery_stalled");
         assert_eq!(data["foreground_restored"], false);
     }

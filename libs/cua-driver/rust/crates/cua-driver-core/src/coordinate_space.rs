@@ -249,12 +249,21 @@ pub fn record_tool_result(tool: &str, args: &Value, structured: Option<&Value>) 
     }
     match tool {
         "get_window_state" => record_window_state(&mut map, key, args, structured),
-        "get_desktop_state" => record_desktop_state(&mut map, key, structured),
+        "get_desktop_state" => record_desktop_state(&mut map, key, args, structured),
         _ => {}
     }
     if map.get(key).is_some_and(SessionFrames::is_empty) {
         map.remove(key);
     }
+}
+
+/// Whether a read only shows pixels: it never becomes the frame an action's
+/// coordinates are measured in.
+fn is_observation_only(args: &Value, structured: Option<&Value>) -> bool {
+    let flag = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
+    flag(args, "display_only")
+        || flag(args, "_observation_only")
+        || structured.is_some_and(|s| flag(s, "display_only"))
 }
 
 fn record_window_state(
@@ -263,13 +272,7 @@ fn record_window_state(
     args: &Value,
     structured: Option<&Value>,
 ) {
-    let observation_only = args.get("display_only").and_then(Value::as_bool) == Some(true)
-        || args.get("_observation_only").and_then(Value::as_bool) == Some(true)
-        || structured
-            .and_then(|s| s.get("display_only"))
-            .and_then(Value::as_bool)
-            == Some(true);
-    if observation_only {
+    if is_observation_only(args, structured) {
         return;
     }
     let Some(structured) = structured else {
@@ -321,8 +324,12 @@ fn record_window_state(
 fn record_desktop_state(
     map: &mut HashMap<String, SessionFrames>,
     session: &str,
+    args: &Value,
     structured: Option<&Value>,
 ) {
+    if is_observation_only(args, structured) {
+        return;
+    }
     let dims = structured.and_then(|s| {
         positive_f64(s.get("screenshot_width")).zip(positive_f64(s.get("screenshot_height")))
     });
@@ -882,6 +889,50 @@ mod tests {
         .unwrap();
         approx(click["x"].as_f64().unwrap(), 100.0);
         approx(click["y"].as_f64().unwrap(), 50.0);
+        forget_session(sid);
+    }
+
+    #[test]
+    fn display_only_desktop_reads_never_touch_the_desktop_frame() {
+        let sid = "cs-test-desktop-display-only";
+        let desktop = || {
+            let map = store().lock().unwrap_or_else(|e| e.into_inner());
+            map.get(sid).and_then(|frames| frames.desktop)
+        };
+        let read = |extra: Value, structured: Option<Value>| {
+            let mut args = json!({"_session_id": sid});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            record_tool_result("get_desktop_state", &args, structured.as_ref());
+        };
+        let shot = |w: u32, h: u32| json!({"screenshot_width": w, "screenshot_height": h});
+        let mut marked = shot(400, 200);
+        marked["display_only"] = json!(true);
+        let previews = [
+            (json!({"display_only": true}), Some(shot(400, 200))),
+            (json!({"_observation_only": true}), Some(shot(400, 200))),
+            (json!({}), Some(marked)),
+            (json!({"display_only": true}), None),
+            (json!({"_observation_only": true}), None),
+        ];
+
+        // A preview before any capture does not establish a frame.
+        for (args, structured) in previews.clone() {
+            read(args, structured);
+            assert_eq!(desktop(), None);
+        }
+        // A preview after a capture neither replaces nor clears its frame. A
+        // JPEG that is not a preview does define the frame.
+        let mut jpeg = shot(1000, 500);
+        jpeg["screenshot_mime_type"] = json!("image/jpeg");
+        read(json!({"screenshot_format": "jpeg"}), Some(jpeg));
+        for (args, structured) in previews {
+            read(args, structured);
+            assert_eq!(desktop(), Some((1000.0, 500.0)));
+        }
+        read(json!({"display_only": false}), Some(shot(800, 400)));
+        assert_eq!(desktop(), Some((800.0, 400.0)));
         forget_session(sid);
     }
 

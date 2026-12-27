@@ -364,7 +364,7 @@ impl SingleFlightDeadline {
                 ticket, stalled, ..
             } => {
                 if *ticket == self.ticket {
-                    *stalled = Some(Instant::now());
+                    stalled.get_or_insert_with(Instant::now);
                 }
             }
             Gate::Open | Gate::Cooling { .. } => *gate = self.gate.after_timeout(),
@@ -824,6 +824,35 @@ mod tests {
                 ..
             }
         ));
+        drop(permit);
+        assert_eq!(state(&gate), Gate::Open);
+    }
+
+    #[test]
+    fn repeated_expire_preserves_initial_stalled_timestamp() {
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let permit = gate.try_acquire_for(7).expect("open gate admits");
+        let deadline = permit.deadline();
+        deadline.expire();
+        let first = match gate.try_acquire_for(8).unwrap_err() {
+            Refusal::Busy {
+                stalled: Some(since),
+                ..
+            } => since,
+            other => panic!("expected stalled refusal, got {other:?}"),
+        };
+        while Instant::now() <= first {
+            std::hint::spin_loop();
+        }
+        deadline.expire();
+        let second = match gate.try_acquire_for(8).unwrap_err() {
+            Refusal::Busy {
+                stalled: Some(since),
+                ..
+            } => since,
+            other => panic!("expected stalled refusal, got {other:?}"),
+        };
+        assert_eq!(second, first);
         drop(permit);
         assert_eq!(state(&gate), Gate::Open);
     }

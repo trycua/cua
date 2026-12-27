@@ -13,7 +13,6 @@ VERSION=$(awk -F '"' '/^\[workspace\.package\][[:space:]]*$/ { package=1; next }
 [[ -n $VERSION ]] || { echo "no [workspace.package] version in $R/Cargo.toml" >&2; exit 1; }
 rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources
 cp $R/target/release/cua-driver $A/Contents/MacOS/cua-driver
-cp $R/target/release/cua-cursor-theme $A/Contents/MacOS/cua-cursor-theme
 cp $OLD/Contents/Resources/AppIcon.icns $A/Contents/Resources/
 cp $OLD/Contents/Info.plist $A/Contents/Info.plist
 plutil -replace CFBundleIdentifier -string com.trycua.driver.benchmain $A/Contents/Info.plist
@@ -29,7 +28,6 @@ cat > $M/ent.plist <<PL
 <key>com.apple.security.device.screen-capture</key><true/>
 </dict></plist>
 PL
-codesign --force --sign - --identifier com.trycua.driver.benchmain --options runtime --entitlements $M/ent.plist $A/Contents/MacOS/cua-cursor-theme
 codesign --force --sign - --identifier com.trycua.driver.benchmain --options runtime --entitlements $M/ent.plist $A
 codesign --verify --strict $A && echo signed-ok
 rm -rf $M/skills; mkdir -p $M/skills; cp -R $R/Skills/cua-driver $M/skills/cua-driver

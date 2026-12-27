@@ -1292,8 +1292,9 @@ func withTimeout<T: Sendable>(seconds: Double, isolation: isolated (any Actor)? 
 /// finished, false when it was still running (it keeps running).
 @MainActor
 @discardableResult
-func withDeadline(seconds: Double, _ op: @escaping @MainActor () async -> Void) async -> Bool {
-    let result = await withTimeout(seconds: seconds) { await op() }
+func withDeadline(seconds: Double, deadline: DeadlineScheduler = dispatchDeadline,
+                  _ op: @escaping @MainActor () async -> Void) async -> Bool {
+    let result = await withTimeout(seconds: seconds, deadline: deadline) { await op() }
     if case .success = result { return true }
     return false
 }
@@ -1570,12 +1571,19 @@ public final class FixtureSpacesBackend: SpacesBackend, @unchecked Sendable {
     public var fixtureReaching: UInt32 = 0
     /// Spaces another computer is creating, as its relay meta says.
     public var fixtureCreating: [SpaceCreatingElsewhere] = []
+    /// Optional gate awaited on the main actor before returning the Nth
+    /// `listRead()` snapshot (tests suspend an in-flight read without sleeping).
+    var onListRead: (@MainActor (Int) async -> Void)?
     public func listRead() async throws -> AppListRead {
-        await MainActor.run {
+        let (count, hook, snapshot) = await MainActor.run {
             fixtureListReads += 1
-            return AppListRead(rows: fixtureRows, incomplete: fixtureIncomplete, reaching: fixtureReaching, stale: fixtureIncomplete,
-                                creating: fixtureCreating)
+            let snap = AppListRead(rows: fixtureRows, incomplete: fixtureIncomplete, reaching: fixtureReaching, stale: fixtureIncomplete,
+                                   creating: fixtureCreating)
+            return (fixtureListReads, onListRead, snap)
         }
+        guard let hook else { return snapshot }
+        await hook(count)
+        return snapshot
     }
 
     /// List reads so far (a push reads the list again).

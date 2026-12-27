@@ -41,17 +41,30 @@ impl Space {
     /// The agent runner for this Space. Runs get the Space's own MCP (the
     /// spacesd's `/mcp`, cua-driver tools) unless they opt out.
     pub async fn agents(&self) -> Result<Agents> {
-        if self.is_windows() {
-            return Err(Error::Agent(
-                "agent runs need a POSIX shell in the Space; Windows guests are not wired".into(),
-            ));
-        }
+        self.need_posix_for_agents()?;
         let guest = self.spacesd()?.clone();
         let agents = Agents::new(guest).await?;
         Ok(match self.env_token() {
             Some(t) => agents.with_guest_mcp(Some(t.to_string())).await,
             None => agents,
         })
+    }
+
+    /// The agent runs in this Space, newest first, without opening an
+    /// [`Agents`]: reading the list starts nothing in the Space, so an app
+    /// that refreshes it does not count as someone connected.
+    pub async fn agent_runs(&self) -> Result<Vec<RunInfo>> {
+        self.need_posix_for_agents()?;
+        Ok(Agents::list_on(self.spacesd()?).await?)
+    }
+
+    fn need_posix_for_agents(&self) -> Result<()> {
+        if self.is_windows() {
+            return Err(Error::Agent(
+                "agent runs need a POSIX shell in the Space; Windows guests are not wired".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

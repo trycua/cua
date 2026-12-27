@@ -2596,7 +2596,7 @@ impl Spaces {
         name: Option<&str>,
         record: Option<&dpb::Space>,
     ) -> Result<Space> {
-        self.connect_with(id, credential, name, record, self.inner.probe_timeout)
+        self.connect_with(id, credential, name, record, self.inner.probe_timeout, None)
             .await
     }
 
@@ -2613,9 +2613,12 @@ impl Spaces {
         name: Option<&str>,
         record: Option<&dpb::Space>,
         probe: Duration,
+        expect_spacesd: Option<bool>,
     ) -> Result<Space> {
         let mut services: BTreeMap<String, SpaceService> = BTreeMap::new();
         let mut image: Option<(String, String)> = None;
+        let mut local_image_spacesd: Option<bool> = None;
+        let mut local_injected = false;
         let mut platform: Option<(String, String)> = None;
         // The token the spacesd connection uses: the stored one, or for a
         // Local Space without one, the sandbox's own.
@@ -2777,9 +2780,11 @@ impl Spaces {
             }
             SpaceId::Local { name } => {
                 let sandbox = self.inner.sandboxes.connect(name).await?;
-                image = sandbox
-                    .image_info()
-                    .map(|i| (i.reference.clone(), i.digest.clone()));
+                if let Some(i) = sandbox.image_info() {
+                    image = Some((i.reference.clone(), i.digest.clone()));
+                    local_image_spacesd = i.spacesd;
+                    local_injected = i.injected;
+                }
                 let placed = sandbox.placement().0;
                 let runtime = sandbox.runtime_type().to_string();
                 platform = sandbox.image_info().map(|i| {
@@ -2888,8 +2893,25 @@ impl Spaces {
                             reason,
                         });
                     }
+                    let is_unreachable = matches!(id, SpaceId::Local { .. })
+                        && crate::space::unreachable_reason_label(&reason).is_some();
+                    let expected = expect_spacesd.unwrap_or_else(|| {
+                        local_injected
+                            || record_runs_spacesd(record)
+                            || match id {
+                                SpaceId::Local { name } => self.local_expects_spacesd(
+                                    name,
+                                    record,
+                                    image.as_ref().map(|(r, _)| r.as_str()),
+                                    local_image_spacesd,
+                                ),
+                                _ => false,
+                            }
+                    });
                     tracing::debug!(space = %id, %reason, "no cua-spacesd; a Space of declared services");
-                    unavailable = Some((endpoint, reason));
+                    if is_unreachable || expected {
+                        unavailable = Some((endpoint, reason));
+                    }
                     None
                 }
                 Err(e) => return Err(e.into()),
@@ -2951,12 +2973,48 @@ impl Spaces {
         Ok(space)
     }
 
+    /// Whether a local Space's image metadata or sandbox state indicates it
+    /// runs cua-spacesd (so a refused connect is treated as waking/unreachable
+    /// rather than an image without cua-spacesd).
+    fn local_expects_spacesd(
+        &self,
+        name: &str,
+        record: Option<&dpb::Space>,
+        image_ref: Option<&str>,
+        image_spacesd: Option<bool>,
+    ) -> bool {
+        if let Some(flag) = image_spacesd {
+            return flag;
+        }
+        let known = image_ref
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .or_else(|| record.map(|r| r.image.trim()).filter(|r| !r.is_empty()));
+        if let Some(r) = known {
+            return expects_spacesd(Some(r), None);
+        }
+        self.inner
+            .sandboxes
+            .state()
+            .load(name)
+            .and_then(|s| match s {
+                cua_sandbox_core::SandboxState::Local(l) => {
+                    let (img, _) = crate::resources::disk::image_of(&l);
+                    (!img.trim().is_empty()).then_some(img)
+                }
+                _ => None,
+            })
+            .is_some_and(|r| expects_spacesd(Some(&r), None))
+    }
+
     /// Connects once the sandbox is ready. When the image is expected to run
     /// cua-spacesd, retries until the driver answers or `budget` runs out
     /// (the driver may start a moment after the port is published; bounded:
-    /// at most `budget / 2s` attempts). Otherwise one bounded handshake, and
-    /// a Space of declared services when no driver answers. `name` is the
-    /// Space's name (without one, the guest's hostname).
+    /// at most `budget / 2s` attempts). Fails promptly after
+    /// [`cua_vmm::probe::unreachable_grace`] when a local Space remains blocked
+    /// by a route error (such as macOS Local Network privacy). Otherwise one
+    /// bounded handshake, and a Space of declared services when no driver
+    /// answers. `name` is the Space's name (without one, the guest's hostname).
     async fn connect_when_ready(
         &self,
         id: &SpaceId,
@@ -2972,33 +3030,34 @@ impl Spaces {
                 .inner
                 .probe_timeout
                 .min(budget.max(Duration::from_secs(1)));
-            return self.connect_with(id, credential, name, record, probe).await;
+            return self
+                .connect_with(id, credential, name, record, probe, Some(false))
+                .await;
         }
         let deadline = tokio::time::Instant::now() + budget;
-        let max_attempts = (budget.as_secs() / 2).max(1) + 1;
-        let mut last = None;
-        for _ in 0..max_attempts {
-            match self.connect(id, credential, name, record).await {
-                Ok(s) if s.has_spacesd() => {
-                    wait_serving(&s, deadline).await;
-                    return Ok(s);
-                }
-                Ok(_) => last = Some("cua-spacesd did not answer yet".to_string()),
-                Err(e @ Error::Env(cua_spacesd_client::Error::Unauthenticated(_))) => {
-                    return Err(e);
-                }
-                Err(e) => last = Some(e.to_string()),
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        Err(Error::Timeout(format!(
-            "{id}: spacesd did not answer within {budget:?} ({}); pass spacesd=false \
-             for an image without it",
-            last.unwrap_or_default()
-        )))
+        // Resolve the grace and final unreachable cause lazily on a blocking
+        // thread: on macOS both `unreachable_grace()` and
+        // `unreachable_error()` spawn `ioreg`, so neither runs on the happy
+        // path, during retries, or directly on Tokio worker threads.
+        let space = retry_connect_when_ready(
+            id,
+            budget,
+            cua_vmm::probe::unreachable_grace,
+            |endpoint, label| crate::space::format_unreachable_cause(&endpoint, label),
+            || {
+                self.connect_with(
+                    id,
+                    credential,
+                    name,
+                    record,
+                    self.inner.probe_timeout,
+                    Some(true),
+                )
+            },
+        )
+        .await?;
+        wait_serving(&space, deadline).await;
+        Ok(space)
     }
 
     // ---------------------------------------------------------- provisioning
@@ -4784,6 +4843,145 @@ fn record_runs_spacesd(record: Option<&dpb::Space>) -> bool {
     record.is_some_and(|r| !r.spacesd_version.is_empty() || !r.features.is_empty())
 }
 
+enum RouteFailure {
+    Route {
+        endpoint: String,
+        label: &'static str,
+    },
+    Error(Error),
+}
+
+async fn finish_route_failure<C>(id: &SpaceId, failure: RouteFailure, resolve_cause: C) -> Error
+where
+    C: FnOnce(String, &'static str) -> String + Send + 'static,
+{
+    match failure {
+        RouteFailure::Error(err) => err,
+        RouteFailure::Route { endpoint, label } => {
+            let fallback = endpoint.clone();
+            let reason =
+                match tokio::task::spawn_blocking(move || resolve_cause(endpoint, label)).await {
+                    Ok(cause) => format!("cua-spacesd is not reachable: {cause}"),
+                    Err(_) => crate::space::unavailable_reason(&fallback, label),
+                };
+            Error::SpacesdNotAvailable {
+                space: id.to_string(),
+                reason,
+            }
+        }
+    }
+}
+
+/// Retry loop for [`Spaces::connect_when_ready`] when cua-spacesd is expected.
+/// Preserves the recorded unavailability reason from `Ok(space)` instead of
+/// discarding it, omits the `pass spacesd=false` hint when cua-spacesd was
+/// unreachable rather than absent, and fails promptly once a local route error
+/// persists for `unreachable_grace` (or once `budget` ends while unreachable).
+///
+/// Both `unreachable_grace` and `resolve_cause` run on a blocking thread:
+/// `unreachable_grace` runs at most once on the first route error, and
+/// `resolve_cause` runs at most once when actually returning a route error.
+async fn retry_connect_when_ready<F, Fut>(
+    id: &SpaceId,
+    budget: Duration,
+    unreachable_grace: impl FnOnce() -> Duration + Send + 'static,
+    resolve_cause: impl FnOnce(String, &'static str) -> String + Send + 'static,
+    mut attempt: F,
+) -> Result<Space>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Space>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let max_attempts = (budget.as_secs() / 2).max(1) + 1;
+    let mut last: Option<String> = None;
+    let mut last_unreachable = false;
+    let mut last_route_error: Option<RouteFailure> = None;
+    let mut unreachable = cua_vmm::probe::UnreachableWatch::default();
+    let mut resolve_grace = Some(unreachable_grace);
+    let mut grace: Option<Duration> = None;
+    for attempt_idx in 0..max_attempts {
+        let now = tokio::time::Instant::now();
+        let route_failure = match attempt().await {
+            Ok(s) if s.has_spacesd() => return Ok(s),
+            Ok(s) => {
+                if let Some((endpoint, label)) = s.spacesd_unreachable_route() {
+                    Some(RouteFailure::Route { endpoint, label })
+                } else {
+                    unreachable.reset();
+                    last_route_error = None;
+                    if let Some(reason) = s.spacesd_unavailable_reason() {
+                        last = Some(reason);
+                        last_unreachable = true;
+                    } else {
+                        last = Some("cua-spacesd did not answer yet".to_string());
+                        last_unreachable = false;
+                    }
+                    None
+                }
+            }
+            Err(e @ Error::Env(cua_spacesd_client::Error::Unauthenticated(_))) => {
+                return Err(e);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let is_route = matches!(id, SpaceId::Local { .. })
+                    && crate::space::unreachable_reason_label(&msg).is_some();
+                if is_route {
+                    Some(RouteFailure::Error(e))
+                } else {
+                    unreachable.reset();
+                    last_route_error = None;
+                    last_unreachable = matches!(
+                        &e,
+                        Error::SpacesdNotAvailable { reason, .. }
+                            if crate::error::says_spacesd_unreachable(reason)
+                    );
+                    last = Some(msg);
+                    None
+                }
+            }
+        };
+        if let Some(blocked) = route_failure {
+            let current_grace = match grace {
+                Some(g) => g,
+                None => {
+                    let f = resolve_grace.take().expect("grace resolver used once");
+                    let g = tokio::task::spawn_blocking(f)
+                        .await
+                        .unwrap_or(cua_vmm::probe::UNREACHABLE_GRACE);
+                    grace = Some(g);
+                    g
+                }
+            };
+            if unreachable.observe(now) >= current_grace || tokio::time::Instant::now() >= deadline
+            {
+                return Err(finish_route_failure(id, blocked, resolve_cause).await);
+            }
+            last_route_error = Some(blocked);
+        }
+        let now = tokio::time::Instant::now();
+        if attempt_idx + 1 >= max_attempts || now >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2).min(deadline - now)).await;
+    }
+    if let Some(failure) = last_route_error {
+        return Err(finish_route_failure(id, failure, resolve_cause).await);
+    }
+    let detail = last.unwrap_or_default();
+    if last_unreachable {
+        Err(Error::Timeout(format!(
+            "{id}: cua-spacesd did not answer within {budget:?} ({detail})"
+        )))
+    } else {
+        Err(Error::Timeout(format!(
+            "{id}: spacesd did not answer within {budget:?} ({detail}); pass spacesd=false \
+             for an image without it"
+        )))
+    }
+}
+
 /// How long a new local Space's cua-spacesd has to accept the connection
 /// once its sandbox is ready. A chosen `timeout` is counted from `clock`
 /// (when the image was present), with at least 10 s left; the default gives
@@ -5416,5 +5614,188 @@ mod tests {
         ] {
             assert!(!is_generated_name(other), "{other}");
         }
+    }
+
+    fn local_space_without_spacesd(id: &SpaceId, unavailable: Option<(&str, &str)>) -> Space {
+        let s = Space::new(
+            id.clone(),
+            id.short_name().to_string(),
+            None,
+            Default::default(),
+            None,
+            None,
+            BTreeMap::new(),
+        );
+        if let Some((endpoint, reason)) = unavailable {
+            s.set_spacesd_unavailable(endpoint.into(), reason.into());
+        }
+        s
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_when_ready_fails_promptly_on_persistent_unreachable_route() {
+        let id = SpaceId::Local {
+            name: "blocked-vm".into(),
+        };
+        let started = tokio::time::Instant::now();
+        let mut attempts = 0usize;
+        let cause_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cause_calls_for_resolver = Arc::clone(&cause_calls);
+        let err = retry_connect_when_ready(
+            &id,
+            Duration::from_secs(120),
+            || Duration::from_secs(6),
+            move |endpoint, label| {
+                assert_eq!(
+                    cause_calls_for_resolver.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+                format!(
+                    "resolved unreachable cause for {} ({label})",
+                    endpoint.trim_start_matches("http://").trim_end_matches('/')
+                )
+            },
+            || {
+                assert_eq!(
+                    cause_calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "unreachable cause resolver must not run during retry attempts"
+                );
+                attempts += 1;
+                let s = local_space_without_spacesd(
+                    &id,
+                    Some((
+                        "http://192.0.2.20:3211/",
+                        "nothing answered at http://192.0.2.20:3211/: grpc: transport error \
+                         (No route to host (os error 65))",
+                    )),
+                );
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(elapsed, Duration::from_secs(6), "{err}");
+        assert_eq!(attempts, 4, "{err}");
+        assert_eq!(cause_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(err.tag(), "spacesd_not_available", "{err}");
+        assert!(matches!(err, Error::SpacesdNotAvailable { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("192.0.2.20:3211"), "{msg}");
+        assert!(msg.contains("No route to host"), "{msg}");
+        assert!(msg.contains("resolved unreachable cause"), "{msg}");
+        assert!(!msg.contains("pass spacesd=false"), "{msg}");
+        assert!(!msg.contains("has no cua-spacesd"), "{msg}");
+        assert!(!msg.contains("runs no cua-spacesd"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_when_ready_reports_route_cause_when_budget_shorter_than_grace() {
+        let id = SpaceId::Local {
+            name: "short-budget-vm".into(),
+        };
+        let cause_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cause_calls_for_resolver = Arc::clone(&cause_calls);
+        let err = retry_connect_when_ready(
+            &id,
+            Duration::from_secs(3),
+            || Duration::from_secs(20),
+            move |endpoint, label| {
+                cause_calls_for_resolver.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!(
+                    "resolved unreachable cause for {} ({label})",
+                    endpoint.trim_start_matches("http://").trim_end_matches('/')
+                )
+            },
+            || {
+                assert_eq!(
+                    cause_calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "unreachable cause resolver must not run during retry attempts"
+                );
+                let s = local_space_without_spacesd(
+                    &id,
+                    Some((
+                        "http://192.0.2.21:3211/",
+                        "grpc: transport error (Network is unreachable)",
+                    )),
+                );
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cause_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(err.tag(), "spacesd_not_available", "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("192.0.2.21:3211"), "{msg}");
+        assert!(msg.contains("Network is unreachable"), "{msg}");
+        assert!(!msg.contains("pass spacesd=false"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_when_ready_resets_unreachable_watch_and_keeps_refused_reason() {
+        let id = SpaceId::Local {
+            name: "waking-vm".into(),
+        };
+        let started = tokio::time::Instant::now();
+        let mut attempts = 0usize;
+        let err = retry_connect_when_ready(
+            &id,
+            Duration::from_secs(10),
+            || Duration::from_secs(4),
+            |_, _| panic!("unreachable cause resolver must not run on transient route errors"),
+            || {
+                attempts += 1;
+                let s = if attempts <= 2 {
+                    local_space_without_spacesd(
+                        &id,
+                        Some(("http://192.0.2.22:3211/", "No route to host")),
+                    )
+                } else {
+                    local_space_without_spacesd(
+                        &id,
+                        Some(("http://127.0.0.1:3211/", "connection refused")),
+                    )
+                };
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_secs(10), "{err}");
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("127.0.0.1:3211"), "{msg}");
+        assert!(msg.contains("connection refused"), "{msg}");
+        assert!(!msg.contains("No route to host"), "{msg}");
+        assert!(!msg.contains("pass spacesd=false"), "{msg}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_when_ready_keeps_spacesd_false_hint_when_spacesd_is_absent() {
+        let id = SpaceId::Local {
+            name: "plain-box".into(),
+        };
+        let err = retry_connect_when_ready(
+            &id,
+            Duration::from_secs(2),
+            || panic!("grace resolver must not run without a route error"),
+            |_, _| panic!("unreachable cause resolver must not run without a route error"),
+            || {
+                let s = local_space_without_spacesd(&id, None);
+                async move { Ok(s) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("cua-spacesd did not answer yet"), "{msg}");
+        assert!(
+            msg.contains("pass spacesd=false for an image without it"),
+            "{msg}"
+        );
     }
 }

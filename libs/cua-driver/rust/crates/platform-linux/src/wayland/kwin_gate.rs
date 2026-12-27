@@ -248,6 +248,7 @@ impl InputGate for Gate {
             handle,
             focus_target,
             frame,
+            changes: None,
             deadline: req.deadline(CLIENT_FOCUS_CONFIRM),
         };
         match ensure_client_ready(&mut host, !self.freshly_activated.get()) {
@@ -352,6 +353,7 @@ struct KwinReadinessHost<'a> {
     handle: &'a kwin_helper::GateHandle,
     focus_target: &'a str,
     frame: &'a crate::atspi::native::ObjectRef,
+    changes: Option<crate::atspi::Changes>,
     deadline: Instant,
 }
 
@@ -381,8 +383,10 @@ impl ReadinessHost for KwinReadinessHost<'_> {
         crate::atspi::probe_frame_focus(self.frame, timeout)
     }
 
-    fn sleep(&mut self, duration: Duration) {
-        std::thread::sleep(duration);
+    fn pause(&mut self, left: Duration) {
+        self.changes
+            .get_or_insert_with(|| crate::atspi::Changes::of_app(self.frame))
+            .pause(FOCUS_POLL_INTERVAL, left);
     }
 }
 

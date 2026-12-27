@@ -33,7 +33,7 @@ For missing software, use the installation instructions in [README.md](README.md
 
 For multi-call work, prefer a short public label and pass the same label on every call that accepts it. Passing it once is not sticky: omission uses the transport's implicit session. Named CLI state is shared only within the daemon's CLI namespace, not with arbitrary MCP connections or a new daemon generation.
 
-`start_session` is optional: actions can establish the run. Use it to configure the initial cursor theme or revive a name after `end_session`. The default idle TTL is five minutes. After an idle end, the next action or window read with the same label (or none) starts the session again, but its old snapshots and element tokens stay retired, so re-read the window state after a long wait. Only `end_session` makes a label refuse until `start_session`.
+`start_session` is optional: actions can establish the run. Use it to set the initial cursor badge or revive a name after `end_session`. The default idle TTL is five minutes. After an idle end, the next action or window read with the same label (or none) starts the session again, but its old snapshots and element tokens stay retired, so re-read the window state after a long wait. Only `end_session` makes a label refuse until `start_session`.
 
 ```bash
 cua-driver start_session '{"session":"run-1"}'
@@ -94,11 +94,9 @@ On Linux, ordinary `hover({x,y})` moves only this synthetic cursor. The explicit
 
 A pixel click already animates the cursor. Use `hover` to indicate a location without pressing a button.
 
-The default theme is a session-colored arrow with a soft halo (`cursor.halo`, on by default) that floats gently at rest and while moving (a slow sway, bob and tilt), settling to exactly zero before every click, drag, scroll and typing (`cursor.float`, on by default). While it moves its tip points along the path (`cursor.rotate`: `heading` by default, or `lean` or `off`); it is upright again on arrival, so clicks, typing and scrolling are upright. The cursor never draws action marks. The glow/ripple/squish motion effects are opt-in (off by default). Named sessions have stable palette colors. Native hosts own delivery/target badges separately from theme artwork; cursor state is scoped to the private lifecycle.
+The cursor is a session-colored arrow. It glides straight to each target in about 140 ms, shows a ring where it clicks, and fades out after a while without activity. Actions never wait for the glide. Named sessions have stable palette colors, and cursor state is scoped to the private lifecycle.
 
-Use `set_agent_cursor` with a session label to change any combination of `enabled`, `motion`, `theme` and `badge`. For example, `{"session":"run-1","enabled":true,"badge":{"show_session_label":false},"motion":{"style":"magnetic"}}`. Read the result with `get_agent_cursor_state`.
-
-The `motion` object takes `style` (`signature_arc` default, `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`), `timing` (`native`, `fitts`, `fixed`), `effects` (`trail`, `glow`, `magnet`, `ripple`, `squish` as `on`, `off`, or `default`; `default` restores the style default, and an omitted effect keeps its current setting), and the arc knobs `start_handle`, `end_handle`, `arc_size`, `arc_flow` (bezier styles) plus `spring` and `turn_radius` (`classic`) where advertised. Choose preinstalled artwork with `theme.theme_id`. Never supply inline theme code or arbitrary source paths through agent tools. The trusted local `cursor-theme` workflow owns validation, compilation, preview, installation, and removal.
+Use `set_agent_cursor` with a session label to change `enabled`, `badge` or both. For example, `{"session":"run-1","enabled":true,"badge":{"show_session_label":false}}`. Read the result with `get_agent_cursor_state`.
 
 Overlay operations need a suitable UI event loop. macOS direct SDK/MCP runtimes without a certified host main-thread adapter can return `facility_unavailable`; do not report that as a successful move. See [EMBEDDING.md](EMBEDDING.md).
 

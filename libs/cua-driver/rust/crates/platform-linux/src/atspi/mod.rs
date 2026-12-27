@@ -17,6 +17,7 @@ use anyhow::Result;
 use cua_driver_core::accessibility::{Frame, Node};
 
 pub mod native;
+pub(crate) use native::Changes;
 pub mod snapshot;
 pub use native::ensure_listener_active;
 pub use native::InputMayHaveLanded;

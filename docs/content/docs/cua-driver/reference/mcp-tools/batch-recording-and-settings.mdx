@@ -138,11 +138,7 @@ Update driver configuration. Changes to max_image_dimension take effect immediat
 
 Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
-`cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. `cursor.motion: "default"` clears every saved cursor motion default.
-
-`cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge for every cursor at once.
-
-`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once.
+`cursor.badges` (`minimal` default, `verbose`, or `off`) sets when agent cursors show their session name, for every cursor at once.
 
 `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 or more), or `0` to clear, are saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. They apply to every session at once.
 
@@ -160,11 +156,7 @@ Update driver configuration. Changes to max_image_dimension take effect immediat
 
 Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
-`cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. `cursor.motion: "default"` clears every saved cursor motion default.
-
-`cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge for every cursor at once.
-
-`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once.
+`cursor.badges` (`minimal` default, `verbose`, or `off`) sets when agent cursors show their session name, for every cursor at once.
 
 `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 or more), or `0` to clear, are saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. They apply to every session at once.
 
@@ -182,11 +174,7 @@ Update driver configuration. Changes to max_image_dimension take effect immediat
 
 Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
-`cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. `cursor.motion: "default"` clears every saved cursor motion default.
-
-`cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge for every cursor at once.
-
-`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once.
+`cursor.badges` (`minimal` default, `verbose`, or `off`) sets when agent cursors show their session name, for every cursor at once.
 
 `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 or more), or `0` to clear, are saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. They apply to every session at once.
 
@@ -204,18 +192,7 @@ Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="set_config--cursor-badges"></span>`cursor.badges` | `"minimal" \| "verbose" \| "off" \| "default"` |  | Agent cursor badge. minimal (default): no badge at rest; a brief chip for a foreground moment or a key combo, and the session name on hover or when two or more agent cursors are on screen. verbose: the earlier badge with the session name and delivery/target chips on every action. off: no badge. Applies immediately to every cursor. |
-| <span id="set_config--cursor-float"></span>`cursor.float` | `"on" \| "off" \| "default"` |  | Agent cursor float: a slow four-second sway, bob and slight tilt, at rest and while moving, that eases to zero on every arrival and holds there for the click, drag, drop, scroll or typing, so they land exactly upright on the hotspot. on (default). off: the cursor never floats and a resting overlay stops redrawing. Applies immediately to every cursor. |
-| <span id="set_config--cursor-halo"></span>`cursor.halo` | `"on" \| "off" \| "default"` |  | Agent cursor halo: a soft glow in the cursor's colour behind the arrow, so it is easier to follow on any background. on (default). off: no halo. Applies immediately to every cursor. |
-| <span id="set_config--cursor-motion"></span>`cursor.motion` | `"default"` |  | Pass `default` to clear every saved cursor motion default. |
-| <span id="set_config--cursor-motion-effects-glow"></span>`cursor.motion.effects.glow` | `"on" \| "off" \| "default"` |  | Saved default for the `glow` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
-| <span id="set_config--cursor-motion-effects-magnet"></span>`cursor.motion.effects.magnet` | `"on" \| "off" \| "default"` |  | Saved default for the `magnet` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
-| <span id="set_config--cursor-motion-effects-ripple"></span>`cursor.motion.effects.ripple` | `"on" \| "off" \| "default"` |  | Saved default for the `ripple` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
-| <span id="set_config--cursor-motion-effects-squish"></span>`cursor.motion.effects.squish` | `"on" \| "off" \| "default"` |  | Saved default for the `squish` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
-| <span id="set_config--cursor-motion-effects-trail"></span>`cursor.motion.effects.trail` | `"on" \| "off" \| "default"` |  | Saved default for the `trail` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
-| <span id="set_config--cursor-motion-style"></span>`cursor.motion.style` | `"signature_arc" \| "spring_settle" \| "magnetic" \| "comet_swoop" \| "adaptive" \| "classic"` |  | Saved default cursor motion style for new sessions. Overridden by start_session cursor_motion and set_agent_cursor; reduced motion always wins. Built-in default: signature_arc. |
-| <span id="set_config--cursor-motion-timing"></span>`cursor.motion.timing` | `"native" \| "fitts" \| "fixed" \| "relaxed" \| "steady" \| "calm" \| "deliberate"` |  | Saved default cursor move timing for new sessions. Built-in default: steady (a 600 ms floor on every move). |
-| <span id="set_config--cursor-rotate"></span>`cursor.rotate` | `"off" \| "lean" \| "heading" \| "on" \| "default"` |  | Agent cursor rotation while it moves: heading (default) points the tip along the path; lean tilts the arrow at most 30 degrees toward where it is going (on is the same as heading). Both return upright before arrival, so clicks, typing and scrolling stay upright. off: the arrow always stays upright. Applies immediately to every cursor. |
+| <span id="set_config--cursor-badges"></span>`cursor.badges` | `"minimal" \| "verbose" \| "off" \| "default"` |  | When an agent cursor shows its session name. minimal (default): while two or more agent cursors are on screen. verbose: always. off: never. Applies immediately to every cursor. |
 | <span id="set_config--get_window_state-timeout_ms"></span>`get_window_state.timeout_ms` | `integer` |  | Save the tree walk budget in milliseconds (100 to 120000, or 0 to clear). Applies immediately to every get_window_state read that omits timeout_ms, including the first read and run_steps observe. An explicit timeout_ms wins. Range: 0 to 120000. |
 | <span id="set_config--image-format"></span>`image.format` | `"png" \| "jpeg" \| "default"` |  | Screenshot format for new packed MCP sessions. Default png. |
 | <span id="set_config--image-quality"></span>`image.quality` | `integer` |  | JPEG quality for new packed MCP sessions. Default 85. Range: 1 to 95. |

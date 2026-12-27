@@ -448,7 +448,7 @@ impl OidcValidator {
         // A token that is not valid yet is not valid.
         validation.validate_nbf = self.config.validate_nbf;
         let data = jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation)
-            .map_err(|e| (jwt_reason(e.kind()), format!("account token: {e}")))?;
+            .map_err(|e| (jwt_reason(e.kind()), e.to_string()))?;
         let claims = data.claims;
         let azp = claims
             .get("azp")
@@ -462,7 +462,7 @@ impl OidcValidator {
         {
             return Err((
                 Reason::UnauthorizedParty,
-                "account token: this client may not use this relay".to_owned(),
+                "this client may not use this relay".to_owned(),
             ));
         }
         let text = |name: &str| {
@@ -472,8 +472,7 @@ impl OidcValidator {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
-        let user =
-            text("sub").ok_or((Reason::MissingClaim, "account token has no sub".to_owned()))?;
+        let user = text("sub").ok_or((Reason::MissingClaim, "missing sub".to_owned()))?;
         let account = text(&self.config.account_claim).unwrap_or_else(|| user.clone());
         // Sharing by email grants access, so only an address the issuer
         // verified counts (some issuers encode the flag as a string).
@@ -515,7 +514,8 @@ impl OidcValidator {
     }
 }
 
-/// A refused account token: the message (shown to the caller, as before)
+/// A refused account token: the bare reason message (without a leading
+/// `"account token: "` prefix; callers prepend `"invalid account token: "`)
 /// and the facts the relay logs about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenError {
@@ -841,10 +841,7 @@ mod tests {
         ] {
             let e = v.validate(&token).await.unwrap_err();
             assert_eq!(e.reason, Reason::UnauthorizedParty);
-            assert_eq!(
-                e.message,
-                "account token: this client may not use this relay"
-            );
+            assert_eq!(e.message, "this client may not use this relay");
         }
         // Not set: any client, as before.
         let any = OidcValidator::with_jwks(OidcConfig::new(issuer.issuer.clone()), issuer.jwks());
@@ -942,5 +939,83 @@ mod tests {
             .await
             .unwrap();
         assert!(!id.mfa);
+    }
+
+    #[tokio::test]
+    async fn error_messages_omit_account_token_prefix() {
+        let issuer = FakeIssuer::new("https://auth.example/realms/cua");
+        let mut config = OidcConfig::new(issuer.issuer.clone());
+        config.authorized_parties = vec!["allowed-client".into()];
+        let v = OidcValidator::with_jwks(config, issuer.jwks());
+
+        let valid = issuer.token_for_client("u1", None, "cua-relay", 300, "allowed-client");
+        let mut parts: Vec<&str> = valid.split('.').collect();
+        let mut sig = parts[2].as_bytes().to_vec();
+        sig[0] = if sig[0] == b'A' { b'B' } else { b'A' };
+        let bad_sig_part = String::from_utf8(sig).unwrap();
+        parts[2] = &bad_sig_part;
+        let bad_sig = parts.join(".");
+
+        let cases = [
+            (
+                v.validate("nope").await.unwrap_err(),
+                Reason::Malformed,
+                "not a JWT",
+            ),
+            (
+                v.validate(&bad_sig).await.unwrap_err(),
+                Reason::BadSignature,
+                "InvalidSignature",
+            ),
+            (
+                v.validate(&issuer.token_for_client(
+                    "u1",
+                    None,
+                    "cua-relay",
+                    -120,
+                    "allowed-client",
+                ))
+                .await
+                .unwrap_err(),
+                Reason::Expired,
+                "ExpiredSignature",
+            ),
+            (
+                v.validate(&issuer.token_for_client(
+                    "u1",
+                    None,
+                    "wrong-aud",
+                    300,
+                    "allowed-client",
+                ))
+                .await
+                .unwrap_err(),
+                Reason::WrongAudience,
+                "InvalidAudience",
+            ),
+            (
+                v.validate(&issuer.token_for_client("u1", None, "cua-relay", 300, "other"))
+                    .await
+                    .unwrap_err(),
+                Reason::UnauthorizedParty,
+                "this client may not use this relay",
+            ),
+            (
+                v.validate(&issuer.token_for_client("", None, "cua-relay", 300, "allowed-client"))
+                    .await
+                    .unwrap_err(),
+                Reason::MissingClaim,
+                "missing sub",
+            ),
+        ];
+        for (err, reason, expected) in cases {
+            assert_eq!(err.reason, reason, "{err:?}");
+            assert_eq!(err.message, expected);
+            assert!(
+                !err.message.to_ascii_lowercase().contains("account token"),
+                "unexpected prefix in {:?}",
+                err.message
+            );
+        }
     }
 }

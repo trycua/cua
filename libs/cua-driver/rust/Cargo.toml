@@ -13,13 +13,11 @@ members = [
     "crates/platform-windows",
     "crates/platform-linux",
     "crates/cursor-overlay",
-    "crates/cua-cursor-motion",
-    "crates/cursor-theme-cli",
     "crates/cua-perception",
 ]
 
 [workspace.package]
-version = "0.86.0"
+version = "0.87.0"
 edition = "2021"
 authors = ["trycua"]
 license = "MIT"

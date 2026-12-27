@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::OsBackend;
+use super::{OsBackend, Refusal};
 use crate::{
     action_record::{
         ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
@@ -28,7 +28,7 @@ impl Menu {
     pub(super) fn parse(
         mut args: Value,
         default_window: impl FnOnce(u32) -> Option<u64>,
-    ) -> Result<Self, ToolResult> {
+    ) -> Result<Self, Refusal> {
         let prompt = PromptInput::from_args(&args);
         let delivery = DeliveryMode::from_args(&args);
         if args["window_id"].is_null() {
@@ -40,7 +40,7 @@ impl Menu {
         let input: InvokeMenuInput = parse_typed_input("invoke_menu", args)?;
         if !(1..=16).contains(&input.path.len()) {
             return Err(menu_refusal(
-                "invoke_menu: path must contain between 1 and 16 segments".into(),
+                "invoke_menu: path must contain between 1 and 16 segments",
             ));
         }
         let path = input
@@ -68,11 +68,10 @@ impl Menu {
     }
 }
 
-pub fn menu_refusal(message: String) -> ToolResult {
-    ToolResult::error(message.clone()).with_structured(json!({
-        "status": "refused",
-        "refusal": { "code": "menu_path_unavailable", "message": message }
-    }))
+pub fn menu_refusal(message: impl Into<String>) -> Refusal {
+    let message = message.into();
+    let refusal = json!({"code": "menu_path_unavailable", "message": message});
+    Refusal::reported(message, json!({"status": "refused", "refusal": refusal}))
 }
 
 pub struct FrameReadback {

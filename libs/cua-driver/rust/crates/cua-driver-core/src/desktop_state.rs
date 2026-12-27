@@ -14,7 +14,7 @@ pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
     request, FocusCleanupError, Mode, OnDialog, PendingRelease, Release, Worker,
-    MAX_BORROW_DURATION, MAX_IDLE_GAP, VALIDATE_LIMIT,
+    MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
 pub use machine::{
     desktop, Bounds, DesktopSnapshot, DesktopState, Event, OpenWindowsForPid, Ready, Repaint,
@@ -79,7 +79,7 @@ pub struct Dispatch {
     pub(crate) observer: bool,
     pub(crate) step_result: Option<Arc<OnceLock<cua_driver_contract::ActionResult>>>,
     pub(crate) previous_open: Option<Window>,
-    pub(crate) report_end: Option<Arc<crate::window_observation::ReportEnd>>,
+    pub(crate) window_report: Option<Arc<crate::window_observation::WindowReport>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
 }
 

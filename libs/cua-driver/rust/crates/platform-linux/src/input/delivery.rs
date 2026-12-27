@@ -30,8 +30,10 @@
 //!   The agent's explicit last resort; a brief focus swap unless the target was
 //!   already active. Matches the macOS / Windows `foreground` rung.
 
+use crate::wayland::agent_seat;
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
+use cua_driver_core::os_backend::Refusal;
 
 /// Reason a `background` delivery cannot be performed on Wayland.
 #[derive(Copy, Clone, Debug)]
@@ -70,9 +72,12 @@ pub enum BackgroundUnavailable {
 }
 
 impl BackgroundUnavailable {
-    fn code(self) -> &'static str {
-        "background_unavailable"
+    /// Whether the foreground retry goes through the compositor's input
+    /// plugin. `invoke_menu` drives AT-SPI instead.
+    fn retry_needs_agent_seat(self) -> bool {
+        !matches!(self, Self::MenuOpenGrabsKeyboard)
     }
+
     fn detail(self) -> &'static str {
         match self {
             Self::NoLibeiBackend => {
@@ -117,21 +122,54 @@ impl BackgroundUnavailable {
     }
 }
 
-/// Build the structured `background_unavailable` error returned when a
-/// `delivery_mode:"background"` injection has no Wayland backend. Mirrors the
-/// Windows silent-drop error so callers branch on `code` identically.
-pub fn background_unavailable_error(
+/// The refusal of a `delivery_mode:"background"` call that no route can carry.
+pub fn background_unavailable_error(reason: BackgroundUnavailable) -> Refusal {
+    background_unavailable_error_for(
+        reason,
+        !reason.retry_needs_agent_seat() || agent_seat::foreground_input_available(),
+    )
+}
+
+/// Offers the foreground only when it can carry the retry.
+pub(crate) fn background_unavailable_error_for(
     reason: BackgroundUnavailable,
-) -> cua_driver_core::protocol::ToolResult {
+    foreground_available: bool,
+) -> Refusal {
     let detail = reason.detail();
-    cua_driver_core::delivery::background_unavailable_result(
+    if !foreground_available {
+        let unavailable = agent_seat::UNAVAILABLE_DETAIL;
+        let detail = match reason {
+            BackgroundUnavailable::FocusedInputOnly => format!(
+                "the requested target has no focus-free input backend, and foreground delivery \
+                 is also unavailable ({unavailable})"
+            ),
+            _ => format!("{detail}; foreground delivery is also unavailable ({unavailable})"),
+        };
+        return Refusal::other(
+            "background_unavailable",
+            format!(
+                "Background delivery is not available: {detail}. Act on the element by its \
+                 element_token from get_window_state if it has one. Foreground delivery cannot \
+                 run in this session until that input backend is available."
+            ),
+            serde_json::json!({
+                "effect": "refused",
+                "detail": detail,
+                "suggestion": format!(
+                    "Act on the element by its element_token from get_window_state if it has \
+                     one; foreground delivery is also unavailable ({unavailable})."
+                ),
+            }),
+        );
+    }
+    Refusal::background(
+        "background_unavailable",
         format!(
             "Background delivery is not available: {detail}. Act on the element by its \
              element_token from get_window_state if it has one. Retry this action with \
              delivery_mode:\"foreground\" otherwise; Cua Driver will activate the target \
              window, confirm it holds the input focus, and deliver real input to it."
         ),
-        reason.code(),
         "background input is unavailable on this surface; retry this \
          action with delivery_mode:\"foreground\".",
         serde_json::json!({ "detail": detail }),
@@ -144,50 +182,48 @@ mod tests {
 
     #[test]
     fn focused_input_refusal_does_not_claim_an_x11_backend() {
-        let result = background_unavailable_error(BackgroundUnavailable::FocusedInputOnly);
-        let structured = result.structured_content.as_ref().unwrap();
-        assert_eq!(structured["code"], "background_unavailable");
-        assert_eq!(result.is_error, Some(true));
-        assert_eq!(structured["escalation"]["recommended"], "foreground");
-        assert_eq!(
-            structured["suggestion"],
-            cua_driver_core::delivery::FOREGROUND_RETRY_SUGGESTION
-        );
-        let detail = structured["detail"].as_str().unwrap();
+        let refusal =
+            background_unavailable_error_for(BackgroundUnavailable::FocusedInputOnly, true);
+        assert_eq!(refusal.code(), Some("background_unavailable"));
+        let detail = refusal.fields()["detail"].as_str().unwrap();
         assert!(detail.contains("globally focused widget"));
-        assert!(!detail.contains("XTest"));
-        assert!(!detail.contains("X11"));
-        let text = result
-            .content
-            .iter()
-            .filter_map(|content| match content {
-                cua_driver_core::protocol::Content::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(!text.contains("XTest"));
-        assert!(!text.contains("X11"));
+        let text = refusal.to_string();
+        for said in [detail, &text] {
+            assert!(!said.contains("XTest") && !said.contains("X11"), "{said}");
+        }
         assert!(text.contains("delivery_mode:\"foreground\""));
     }
 
     #[test]
-    fn delivery_mode_schema_advertises_two_modes() {
-        let s = cua_driver_core::os_backend::Operation::Click
-            .definition(cua_driver_contract::Platform::Linux)
-            .input_schema["properties"]["delivery_mode"]
-            .clone();
-        let en: Vec<&str> = s["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert_eq!(en, vec!["background", "foreground"]);
-        assert_eq!(s["default"], "background");
-        let description = s["description"]
-            .as_str()
-            .expect("delivery_mode description");
-        assert!(!description.contains("bring_to_front"));
+    fn a_refusal_offers_no_foreground_retry_that_cannot_run() {
+        let unavailable = agent_seat::UNAVAILABLE_DETAIL;
+        for reason in [
+            BackgroundUnavailable::NoLibeiBackend,
+            BackgroundUnavailable::ChromiumInput,
+            BackgroundUnavailable::SyntheticPointerDropped,
+            BackgroundUnavailable::FocusedInputOnly,
+            BackgroundUnavailable::WebKitSyntheticInput,
+            BackgroundUnavailable::QtInactiveWindowShortcut,
+            BackgroundUnavailable::QtLineEditSetsText,
+        ] {
+            assert!(reason.retry_needs_agent_seat(), "{reason:?}");
+            let refusal = background_unavailable_error_for(reason, false);
+            assert_eq!(refusal.code(), Some("background_unavailable"));
+            let fields = refusal.fields();
+            assert_eq!(fields["effect"], "refused", "{reason:?}");
+            assert!(fields.get("escalation").is_none(), "{reason:?}: {fields}");
+            let detail = fields["detail"].as_str().unwrap();
+            let focused = matches!(reason, BackgroundUnavailable::FocusedInputOnly);
+            assert_eq!(detail.contains(reason.detail()), !focused, "{detail}");
+            let text = refusal.to_string();
+            assert!(text.contains("element_token"), "{text}");
+            for said in [detail, fields["suggestion"].as_str().unwrap(), &text] {
+                assert!(said.contains(unavailable), "{reason:?}: {said}");
+                for retry in ["delivery_mode", "Retry", "remaining input route"] {
+                    assert!(!said.contains(retry), "{reason:?}: {said}");
+                }
+            }
+        }
+        assert!(!BackgroundUnavailable::MenuOpenGrabsKeyboard.retry_needs_agent_seat());
     }
 }

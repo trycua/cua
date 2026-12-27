@@ -6,7 +6,8 @@
 //! `DISPLAY` has no server, so a click that turned to X11 would fail.
 
 use super::{
-    no_wayland_pointer, wayland_element_click, wayland_element_click_error, wayland_element_refusal,
+    admit_wayland_element_click, no_wayland_pointer, wayland_element_click,
+    wayland_element_click_error,
 };
 use crate::atspi::snapshot::CachedElement;
 use crate::atspi::{AtspiIdentity, TokenElement};
@@ -237,9 +238,7 @@ fn pointer_use(display: &mpsc::Receiver<Vec<VptrReq>>) -> Option<Vec<VptrReq>> {
 #[test]
 fn an_element_without_a_point_is_recorded_as_refused_and_a_failed_click_is_not() {
     let effect = |error| {
-        let result = wayland_element_click_error(error)
-            .structured_content
-            .unwrap();
+        let result = wayland_element_click_error(error).fields().clone();
         let args = json!({"pid": 1, "element_token": "s1:2", "button": "right", "delivery_mode": "foreground"});
         let record = ActionExecutionRecord::from_legacy("click", &args, &result).unwrap();
         (result, record.effect)
@@ -319,11 +318,8 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
     }
 
     let refused = |delivery, modified| {
-        wayland_element_refusal(delivery, modified).map(|refusal| {
-            let refusal = serde_json::to_value(refusal).unwrap();
-            assert_eq!(refusal["isError"], true);
-            refusal.to_string()
-        })
+        let refusal = admit_wayland_element_click(delivery, modified).err()?;
+        Some(format!("{refusal} {}", refusal.fields()))
     };
     assert!(refused(DeliveryMode::Foreground, false).is_none());
     assert!(refused(DeliveryMode::BackgroundStrict, false)
@@ -387,8 +383,8 @@ fn the_nested_compositor_clicks_elements_over_its_control_socket() {
 
     // No focus is needed, so background delivery is allowed; a modifier is
     // not, and a window without a place is not clicked.
-    assert!(wayland_element_refusal(DeliveryMode::BackgroundStrict, false).is_none());
-    assert!(wayland_element_refusal(DeliveryMode::BackgroundStrict, true).is_some());
+    assert!(admit_wayland_element_click(DeliveryMode::BackgroundStrict, false).is_ok());
+    assert!(admit_wayland_element_click(DeliveryMode::BackgroundStrict, true).is_err());
     assert_refused(self::click(Some(TARGET), ELEMENT, 1, 3), "geometry");
     assert!(sent.lock().unwrap().is_empty());
     assert!(pointer_use(&display).is_none());

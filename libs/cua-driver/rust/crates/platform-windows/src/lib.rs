@@ -20,8 +20,9 @@
 // shared helpers and parameters it uses. They are live on Windows, where these
 // lints stay enforced.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_variables))]
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error.
+// Tool helpers return `Result<_, Refusal>`: the error arm is the whole answer,
+// built once per call and handed to core, not an error that propagates through
+// a hot path.
 #![allow(clippy::result_large_err)]
 
 use cua_driver_core::tool::ToolRegistry;
@@ -226,7 +227,6 @@ pub fn register_tools_with_cursor_and_provider(
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);
-        overlay::run_on_thread();
     }
     tools::build_registry_with_provider_and_overlay(
         provider,

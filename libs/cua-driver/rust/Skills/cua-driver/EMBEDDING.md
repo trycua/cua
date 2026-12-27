@@ -239,8 +239,8 @@ protection have separate deadlines.
   the report closes. A timeout of `0` disables window evidence and late
   attribution. Input ownership, grab and restoration checks still apply.
 - On macOS a quiet comparison returns without waiting for a notification.
-  An open or dialog reported later by AX can appear in `earlier_new_windows`
-  on the next action if its caller, process and visible window still match.
+  An open or dialog reported later by AX can appear in the result text
+  of the next action if its caller, process and visible window still match.
   The focus-steal lease can outlast the response up to the host deadline.
   The next action or driver activation ends that lease. With `0`, the
   driver skips the report and releases this lease immediately. The

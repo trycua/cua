@@ -13,7 +13,7 @@
 //!   cua-driver <tool> [json-args]           → shorthand for call (snake_case names)
 //!   cua-driver perception parse ...         → parse a local PNG without action authority
 //!
-//! Cursor-overlay flags (--cursor-theme, --no-overlay, etc.) are consumed by
+//! Cursor-overlay flags (--no-overlay, --idle-hide-ms, etc.) are consumed by
 //! `CursorConfig::from_args()` and are ignored here.
 
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
@@ -150,12 +150,16 @@ pub enum Command {
         /// macOS: make LaunchServices forget every other copy of the app.
         fix: bool,
     },
-    /// `cua-driver permissions status|grant [--json]` — report TCC status
-    /// (with source attribution + a live capture probe) or raise the
-    /// correctly-attributed grant by launching CuaDriver via LaunchServices.
+    /// `cua-driver permissions status|grant [--json] [--socket <path>]` --
+    /// report TCC status (with source attribution + a live capture probe) or
+    /// raise the correctly-attributed grant by launching CuaDriver via
+    /// LaunchServices.
     Permissions {
         subcommand: String,
         json: bool,
+        /// Override the daemon socket/pipe path for `permissions status`.
+        /// Defaults to `serve::default_socket_path()` when None.
+        socket: Option<String>,
     },
     /// `cua-driver permissions vnc shot|click|type-env`: approve the
     /// permission prompts through the Mac's Screen Sharing (VNC) server.
@@ -223,12 +227,6 @@ pub enum Command {
     Perception {
         args: Vec<String>,
     },
-    /// Trusted local cursor-theme authoring and installation workflow. The
-    /// actual parser/compiler is a separate short-lived executable so Lottie,
-    /// ZIP, and JSON are not linked into the privileged daemon.
-    CursorTheme {
-        args: Vec<String>,
-    },
 }
 
 pub enum GrantSubcommand {
@@ -255,10 +253,7 @@ pub enum TelemetryCommand {
 /// Flags whose next token is a value (not a subcommand).
 /// We skip both the flag and its value when scanning for the subcommand.
 const VALUE_FLAGS: &[&str] = &[
-    "--cursor-theme",
     "--cursor-reduced-motion",
-    "--glide-ms",
-    "--dwell-ms",
     "--idle-hide-ms",
     "--screenshot-out-file",
     "--client",
@@ -283,10 +278,6 @@ const VALUE_FLAGS: &[&str] = &[
     "--image-format",
     "--image-quality",
     "--capture",
-    // `cursor motion` options.
-    "--style",
-    "--timing",
-    "--effects",
     // `permissions vnc` options.
     "--server",
     "--label",
@@ -408,7 +399,6 @@ fn finite_command_name(verb: &str) -> Option<&'static str> {
         "kwin-capture" => "kwin_capture",
         "skills" => "skills",
         "perception" => "perception",
-        "cursor-theme" => "cursor_theme",
         "config" => "config",
         _ => "call",
     })
@@ -505,10 +495,10 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
     }
 }
 
-/// `cua-driver mcp` without `--pid`. A direct runtime serves the packed
-/// desktop surface unless `--legacy-mcp`, `--text-only` or MCP envelopes ask
-/// for the legacy one. Explicit live permissions and image preferences
-/// require the packed surface.
+/// `cua-driver mcp` without `--pid`. Serves the packed desktop surface unless
+/// `--embedded`, `--legacy-mcp`, `--text-only`, or MCP envelopes ask for the
+/// legacy one. Explicit live permissions and image preferences require the
+/// packed surface.
 fn mcp_command(
     args: &[String],
     socket: Option<String>,
@@ -527,12 +517,8 @@ fn mcp_command(
     let image = image_options(args)?;
     let explicit = has("--live") || foreground || allow_foreground || !image.is_empty();
     if explicit {
-        if socket.is_some() {
-            return Err(if direct {
-                live_refusal("--socket")
-            } else {
-                "--socket selects the legacy tool surface and cannot be used with packed MCP options".into()
-            });
+        if socket.is_some() && direct {
+            return Err(live_refusal("--socket"));
         }
         if let Some(flag) = ["--legacy-mcp", "--text-only", "--embedded"]
             .into_iter()
@@ -644,6 +630,7 @@ pub fn parse_command() -> Command {
         println!("                                  and see your screen (Screen Recording). Never asks for anything. If Cua");
         println!("                                  Driver isn't running, it starts briefly in the background to check, so");
         println!("                                  the answer is Cua Driver's own, not your terminal's. Add --json for data.");
+        println!("    --socket <path>               Query this daemon socket or named pipe instead of the default.");
         println!("  cua-driver permissions grant    Open a short guide that walks you through both switches in System");
         println!("                                  Settings, one at a time, then takes a test screenshot to confirm.");
         println!("  cua-driver permissions vnc      For a Mac nobody is sitting at: screenshot, click and type through its");
@@ -775,32 +762,15 @@ pub fn parse_command() -> Command {
         println!("  glide, so it can be easy to miss — do a pixel click or hover first");
         println!("  for a visibly gliding demo. These flags tune the overlay on `serve`/`mcp`:");
         println!("  --no-overlay            Disable the cursor overlay entirely for this daemon.");
-        println!("  --cursor-theme <id>     Select an installed theme (default: cua.default).");
         println!("  --cursor-reduced-motion <auto|on|off>");
-        println!("                          Follow the OS setting, force stills, or allow motion.");
+        println!(
+            "                          On moves the cursor without gliding; auto and off glide."
+        );
+        println!(
+            "  --idle-hide-ms <ms>     Fade an idle cursor after this long; 0 never fades it."
+        );
         println!("  Set these on `cua-driver serve`; MCP and one-shot CLI processes are clients");
         println!("  and do not own the daemon's overlay configuration or UI runloop.");
-        println!();
-        println!("cursor-theme options (trusted local workflow):");
-        println!("  cua-driver cursor-theme validate <source.lottie>");
-        println!("  cua-driver cursor-theme build <source.lottie> --output <theme.cua-theme>");
-        println!("  cua-driver cursor-theme inspect <theme.cua-theme> [--json]");
-        println!("  cua-driver cursor-theme preview <theme.cua-theme> --output <directory>");
-        println!("  cua-driver cursor-theme install <theme.cua-theme>");
-        println!("  cua-driver cursor-theme list [--json]");
-        println!("  cua-driver cursor-theme uninstall <theme-id>");
-        println!("                                  Theme installation is local-only and is never an agent tool.");
-        println!();
-        println!("cursor options (forwards to set_agent_cursor on the daemon):");
-        println!(
-            "  cua-driver cursor motion --session <label> [--style <name>] [--timing <timing>]"
-        );
-        println!("                           [--effects trail=on,glow=off,...] [--glide-ms <ms>]");
-        println!("    --style     signature_arc (default), spring_settle, magnetic, comet_swoop,");
-        println!("                adaptive, or classic (the previous Dubins glide).");
-        println!("    --timing    native (the style's own), fitts (distance and target size), or");
-        println!("                fixed (--glide-ms, 1430 ms when 0).");
-        println!("    --effects   trail, glow, magnet, ripple, squish set to on, off, or default.");
         println!();
         println!("manifest options:");
         println!("  cua-driver manifest             Emit a stable JSON description of this CLI's surface");
@@ -1100,21 +1070,7 @@ pub fn parse_command() -> Command {
             let fix = args.iter().any(|a| a == "--fix");
             Command::Doctor { json, fix }
         }
-        Some("permissions") => {
-            let subcommand = pos.next().unwrap_or("status").to_string();
-            if subcommand == "vnc" {
-                let index = args
-                    .iter()
-                    .position(|value| value == "vnc")
-                    .expect("vnc positional is present");
-                Command::PermissionsVnc {
-                    args: args[index + 1..].to_vec(),
-                }
-            } else {
-                let json = args.iter().any(|a| a == "--json");
-                Command::Permissions { subcommand, json }
-            }
-        }
+        Some("permissions") => parse_permissions_command(&args, pos.next(), socket),
         Some("config") => {
             let subcommand = pos.next().map(str::to_owned);
             let key = pos.next().map(str::to_owned);
@@ -1243,35 +1199,6 @@ pub fn parse_command() -> Command {
                 args: args[index + 1..].to_vec(),
             }
         }
-        Some("cursor-theme") => {
-            let index = args
-                .iter()
-                .position(|value| value == "cursor-theme")
-                .expect("cursor-theme positional is present");
-            Command::CursorTheme {
-                args: args[index + 1..].to_vec(),
-            }
-        }
-        Some("cursor") => match pos.next() {
-            Some("motion") => match cursor_motion_args(&args) {
-                Ok(json_args) => Command::Call {
-                    tool: "set_agent_cursor".to_owned(),
-                    json_args: Some(json_args),
-                    screenshot_out_file,
-                    text: text_output,
-                    socket: socket.clone(),
-                },
-                Err(message) => {
-                    eprintln!("error: {message}");
-                    eprintln!("{CURSOR_MOTION_USAGE}");
-                    exit(64);
-                }
-            },
-            _ => {
-                eprintln!("{CURSOR_MOTION_USAGE}");
-                exit(64);
-            }
-        },
         Some(first) => {
             // Implicit call: unrecognised first positional → treat as tool name.
             // Same parse-error handling as the explicit `call` branch above. See #1637.
@@ -1309,76 +1236,8 @@ pub fn parse_command() -> Command {
     }
 }
 
-const CURSOR_MOTION_USAGE: &str = "Usage: cua-driver cursor motion --session <label> [--style <name>] [--timing native|fitts|fixed|relaxed|steady|calm|deliberate] [--effects trail=on,glow=off,...] [--glide-ms <ms>]";
-
-/// Build `set_agent_cursor` arguments from `cua-driver cursor motion`
-/// flags. Effects take `on`, `off` or `default` (the style's own choice).
-fn cursor_motion_args(args: &[String]) -> Result<serde_json::Value, String> {
-    let mut out = serde_json::Map::new();
-    let session = flag_value(args, "--session")
-        .filter(|value| !value.is_empty())
-        .ok_or("cursor motion needs --session <label>")?;
-    if let Some(style) = flag_value(args, "--style") {
-        let parsed: cua_driver_contract::CursorMotionStyle =
-            serde_json::from_value(style.clone().into()).map_err(|_| {
-                format!(
-                    "unknown style `{style}`; expected one of {}",
-                    cua_driver_contract::CursorMotionStyle::ALL
-                        .map(cua_driver_contract::CursorMotionStyle::as_str)
-                        .join(", ")
-                )
-            })?;
-        out.insert("style".into(), parsed.as_str().into());
-    }
-    if let Some(timing) = flag_value(args, "--timing") {
-        let parsed: cua_driver_contract::CursorMotionTiming =
-            serde_json::from_value(timing.clone().into()).map_err(|_| {
-                format!(
-                    "unknown timing `{timing}`; expected one of {}",
-                    cua_driver_contract::CursorMotionTiming::ALL
-                        .map(cua_driver_contract::CursorMotionTiming::as_str)
-                        .join(", ")
-                )
-            })?;
-        out.insert("timing".into(), parsed.as_str().into());
-    }
-    if let Some(effects) = flag_value(args, "--effects") {
-        let mut map = serde_json::Map::new();
-        for entry in effects.split(',').filter(|entry| !entry.trim().is_empty()) {
-            let (name, value) = entry
-                .split_once('=')
-                .ok_or_else(|| format!("effect `{entry}` must look like name=on|off|default"))?;
-            let name = name.trim();
-            if !matches!(name, "trail" | "glow" | "magnet" | "ripple" | "squish") {
-                return Err(format!(
-                    "unknown effect `{name}`; expected trail, glow, magnet, ripple or squish"
-                ));
-            }
-            let value = match value.trim() {
-                "on" | "true" => serde_json::Value::Bool(true),
-                "off" | "false" => serde_json::Value::Bool(false),
-                "default" => serde_json::Value::Null,
-                other => {
-                    return Err(format!(
-                        "effect `{name}` takes on, off or default, got `{other}`"
-                    ))
-                }
-            };
-            map.insert(name.to_owned(), value);
-        }
-        out.insert("effects".into(), map.into());
-    }
-    if let Some(ms) = flag_value(args, "--glide-ms") {
-        let ms: f64 = ms
-            .parse()
-            .map_err(|_| format!("--glide-ms takes a number of milliseconds, got `{ms}`"))?;
-        out.insert("glide_duration_ms".into(), ms.into());
-    }
-    Ok(serde_json::json!({"session":session,"motion":out}))
-}
-
 /// Commands that parse their own arguments and reject unknown options there.
-const SELF_PARSING_COMMANDS: &[&str] = &["perception", "cursor-theme"];
+const SELF_PARSING_COMMANDS: &[&str] = &["perception"];
 
 /// Options a command accepts that its `cli_docs_json` entry does not list.
 /// `(command, option, takes_value)`.
@@ -1389,8 +1248,6 @@ const UNLISTED_OPTIONS: &[(&str, &str, bool)] = &[
     ("mcp", "--live", false),
     // Direct MCP owns a runtime and reads these through `CursorConfig`.
     ("mcp", "--no-overlay", false),
-    ("mcp", "--glide-ms", true),
-    ("mcp", "--dwell-ms", true),
     ("mcp", "--idle-hide-ms", true),
 ];
 
@@ -1513,6 +1370,30 @@ fn check_against(
         }
     }
     Ok(())
+}
+
+fn parse_permissions_command(
+    args: &[String],
+    subcommand: Option<&str>,
+    socket: Option<String>,
+) -> Command {
+    let subcommand = subcommand.unwrap_or("status").to_string();
+    if subcommand == "vnc" {
+        let index = args
+            .iter()
+            .position(|value| value == "vnc")
+            .expect("vnc positional is present");
+        Command::PermissionsVnc {
+            args: args[index + 1..].to_vec(),
+        }
+    } else {
+        let json = args.iter().any(|a| a == "--json");
+        Command::Permissions {
+            subcommand,
+            json,
+            socket,
+        }
+    }
 }
 
 fn parse_expected_stop_pid(args: &[String], command: Option<&str>) -> Option<u32> {
@@ -2064,9 +1945,481 @@ where
     run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only, grants))
 }
 
+/// Short IPC timeout for stale-daemon version/session inspection and shutdown
+/// requests so MCP startup never hangs behind a wedged daemon.
+const STALE_DAEMON_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Maximum wait for an idle stale daemon to release its socket (or be replaced
+/// by a newer launchd-managed instance) after accepting a shutdown request.
+const STALE_DAEMON_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaleDaemonInfo {
+    driver_version: String,
+    pid: u32,
+    embedded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StaleDaemonDecision {
+    Restart { previous_version: String, pid: u32 },
+    Skip { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleDaemonStop {
+    Stopped,
+    AlreadyReplaced,
+}
+
+#[derive(Debug)]
+enum StaleDaemonRestart {
+    Restarted {
+        previous_version: String,
+    },
+    Skipped {
+        reason: String,
+    },
+    RestartStartFailed {
+        previous_version: String,
+        error: anyhow::Error,
+    },
+}
+
+fn active_session_count_from_value(result: &serde_json::Value) -> anyhow::Result<usize> {
+    let sessions = result
+        .get("sessions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("sessions_list response omitted sessions array"))?;
+    let reported_count = result
+        .get("count")
+        .and_then(serde_json::Value::as_u64)
+        .map(usize::try_from)
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("sessions_list count overflow"))?;
+    Ok(match reported_count {
+        Some(count) => count.max(sessions.len()),
+        None => sessions.len(),
+    })
+}
+
+fn read_daemon_active_session_count(
+    socket_path: &str,
+    timeout: std::time::Duration,
+) -> anyhow::Result<usize> {
+    let response = cua_driver_core::daemon::send_request_with_timeout(
+        socket_path,
+        &cua_driver_core::daemon::DaemonRequest {
+            method: "sessions_list".to_owned(),
+            name: None,
+            args: None,
+            session_id: None,
+            observation_origin: Some(cua_driver_core::daemon::ToolObservationOrigin::Direct),
+            client_kind: None,
+        },
+        timeout,
+    )?;
+    if !response.ok {
+        anyhow::bail!(
+            "{}",
+            response
+                .error
+                .unwrap_or_else(|| "sessions_list request failed".to_owned())
+        );
+    }
+    let result = response
+        .result
+        .ok_or_else(|| anyhow::anyhow!("sessions_list response omitted result"))?;
+    active_session_count_from_value(&result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_stale_daemon_restart(
+    explicit_socket: bool,
+    embedded: bool,
+    can_auto_restart: bool,
+    cli_version: &str,
+    read_metadata: impl FnOnce() -> anyhow::Result<StaleDaemonInfo>,
+    read_active_sessions: impl FnOnce() -> anyhow::Result<usize>,
+    preflight_blocker: impl FnOnce() -> Option<String>,
+) -> StaleDaemonDecision {
+    if explicit_socket {
+        return StaleDaemonDecision::Skip {
+            reason: "explicit --socket was provided; leaving the running daemon untouched"
+                .to_owned(),
+        };
+    }
+    if embedded {
+        return StaleDaemonDecision::Skip {
+            reason: "embedded mode does not auto-restart the host daemon".to_owned(),
+        };
+    }
+    if !can_auto_restart {
+        return StaleDaemonDecision::Skip {
+            reason:
+                "automatic daemon restart is only supported on macOS; restart the daemon manually"
+                    .to_owned(),
+        };
+    }
+    let metadata = match read_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return StaleDaemonDecision::Skip {
+                reason: format!("could not inspect daemon metadata ({error})"),
+            };
+        }
+    };
+    if metadata.embedded {
+        return StaleDaemonDecision::Skip {
+            reason: "running daemon is in embedded mode; leaving it untouched".to_owned(),
+        };
+    }
+    if metadata.pid <= 1 {
+        return StaleDaemonDecision::Skip {
+            reason: format!(
+                "running daemon reported an invalid pid ({}); leaving it untouched",
+                metadata.pid
+            ),
+        };
+    }
+    if !crate::version_check::is_newer(cli_version, &metadata.driver_version) {
+        return StaleDaemonDecision::Skip {
+            reason: format!(
+                "running daemon version {} is not older than CLI version {cli_version}",
+                metadata.driver_version
+            ),
+        };
+    }
+    let active_sessions = match read_active_sessions() {
+        Ok(count) => count,
+        Err(error) => {
+            return StaleDaemonDecision::Skip {
+                reason: format!(
+                    "could not verify active sessions on daemon {} ({error})",
+                    metadata.driver_version
+                ),
+            };
+        }
+    };
+    if active_sessions > 0 {
+        return StaleDaemonDecision::Skip {
+            reason: format!(
+                "daemon version {} has {active_sessions} active session(s); leaving it untouched",
+                metadata.driver_version
+            ),
+        };
+    }
+    if let Some(blocker) = preflight_blocker() {
+        return StaleDaemonDecision::Skip {
+            reason: format!(
+                "cannot auto-restart daemon version {}: {blocker}",
+                metadata.driver_version
+            ),
+        };
+    }
+    StaleDaemonDecision::Restart {
+        previous_version: metadata.driver_version,
+        pid: metadata.pid,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restart_preflight_blocker(grants: &[String]) -> Option<String> {
+    use std::process::{Command as Cmd, Stdio};
+
+    let label = launch_agent_label();
+    let uid = rustix::process::getuid().as_raw();
+    let service = format!("gui/{uid}/{label}");
+    let loaded = Cmd::new("/bin/launchctl")
+        .args(["print", &service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if loaded {
+        if !grants.is_empty() {
+            return Some(format!(
+                "the {label} LaunchAgent starts the daemon with its own arguments and cannot preserve `--grant` on auto-restart"
+            ));
+        }
+        return None;
+    }
+    let plist_installed = std::env::var_os("HOME").is_some_and(|home| {
+        std::path::PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist"))
+            .is_file()
+    });
+    if plist_installed {
+        return Some(format!(
+            "the {label} LaunchAgent is installed but not loaded"
+        ));
+    }
+    let app_path = crate::bundle::app_bundle_path();
+    if !std::path::Path::new(&app_path).exists() {
+        return Some(format!(
+            "{}.app is not installed at {app_path}",
+            crate::bundle::app_name()
+        ));
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restart_preflight_blocker(_grants: &[String]) -> Option<String> {
+    Some("automatic daemon restart is only supported on macOS".to_owned())
+}
+
+fn send_shutdown_if_pid(
+    socket_path: &str,
+    expected_pid: u32,
+) -> anyhow::Result<cua_driver_core::daemon::DaemonResponse> {
+    cua_driver_core::daemon::send_request_with_timeout(
+        socket_path,
+        &cua_driver_core::daemon::DaemonRequest {
+            method: "shutdown_if_pid".to_owned(),
+            name: None,
+            args: Some(serde_json::json!({"expected_pid": expected_pid})),
+            session_id: None,
+            observation_origin: None,
+            client_kind: None,
+        },
+        STALE_DAEMON_PROBE_TIMEOUT,
+    )
+}
+
+fn send_shutdown(socket_path: &str) -> anyhow::Result<cua_driver_core::daemon::DaemonResponse> {
+    cua_driver_core::daemon::send_request_with_timeout(
+        socket_path,
+        &cua_driver_core::daemon::DaemonRequest {
+            method: "shutdown".to_owned(),
+            name: None,
+            args: None,
+            session_id: None,
+            observation_origin: None,
+            client_kind: None,
+        },
+        STALE_DAEMON_PROBE_TIMEOUT,
+    )
+}
+
+fn daemon_endpoint_released(socket_path: &str, expected_pid: u32) -> Option<StaleDaemonStop> {
+    use cua_driver_core::daemon::DaemonPresence;
+    match cua_driver_core::daemon::probe_presence(socket_path) {
+        DaemonPresence::Serving { pid, .. } if pid == expected_pid => None,
+        DaemonPresence::Serving { .. } => Some(StaleDaemonStop::AlreadyReplaced),
+        DaemonPresence::Starting { .. } => None,
+        DaemonPresence::Absent | DaemonPresence::Stale { .. } => {
+            #[cfg(unix)]
+            {
+                match cua_driver_core::ipc::try_connect_unix(socket_path) {
+                    Ok(_) => None,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        Some(StaleDaemonStop::Stopped)
+                    }
+                    Err(_) => None,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if crate::serve::is_daemon_listening(socket_path) {
+                    None
+                } else {
+                    Some(StaleDaemonStop::Stopped)
+                }
+            }
+        }
+    }
+}
+
+fn wait_for_daemon_stopped_or_replaced(
+    socket_path: &str,
+    expected_pid: u32,
+    timeout: std::time::Duration,
+) -> anyhow::Result<StaleDaemonStop> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(outcome) = daemon_endpoint_released(socket_path, expected_pid) {
+            return Ok(outcome);
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("daemon (pid {expected_pid}) did not release socket within {timeout:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn stop_stale_daemon(
+    socket_path: &str,
+    expected_pid: u32,
+    timeout: std::time::Duration,
+) -> anyhow::Result<StaleDaemonStop> {
+    anyhow::ensure!(
+        expected_pid > 1,
+        "refusing to stop invalid daemon pid {expected_pid}"
+    );
+    match send_shutdown_if_pid(socket_path, expected_pid) {
+        Ok(response) if response.ok => {
+            wait_for_daemon_stopped_or_replaced(socket_path, expected_pid, timeout)
+        }
+        Ok(response) => {
+            let message = response
+                .error
+                .unwrap_or_else(|| "daemon shutdown request failed".to_owned());
+            if message.contains("daemon pid mismatch") {
+                return Ok(StaleDaemonStop::AlreadyReplaced);
+            }
+            if message.contains("Unknown method") {
+                // Older daemons without `shutdown_if_pid`: re-verify the same PID
+                // is still serving before requesting a graceful IPC shutdown.
+                match cua_driver_core::daemon::probe_presence(socket_path) {
+                    cua_driver_core::daemon::DaemonPresence::Serving { pid, .. }
+                        if pid == expected_pid => {}
+                    cua_driver_core::daemon::DaemonPresence::Serving { .. } => {
+                        return Ok(StaleDaemonStop::AlreadyReplaced);
+                    }
+                    _ => {
+                        return wait_for_daemon_stopped_or_replaced(
+                            socket_path,
+                            expected_pid,
+                            timeout,
+                        );
+                    }
+                }
+                let fallback = send_shutdown(socket_path)?;
+                if !fallback.ok {
+                    anyhow::bail!(
+                        "{}",
+                        fallback
+                            .error
+                            .unwrap_or_else(|| "daemon shutdown request failed".to_owned())
+                    );
+                }
+                return wait_for_daemon_stopped_or_replaced(socket_path, expected_pid, timeout);
+            }
+            anyhow::bail!("{message}");
+        }
+        Err(error) => {
+            if let Some(outcome) = daemon_endpoint_released(socket_path, expected_pid) {
+                return Ok(outcome);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn try_restart_stale_daemon(
+    socket_path: &str,
+    explicit_socket: bool,
+    embedded: bool,
+    grants: &[String],
+) -> StaleDaemonRestart {
+    let decision = evaluate_stale_daemon_restart(
+        explicit_socket,
+        embedded,
+        cfg!(target_os = "macos"),
+        env!("CARGO_PKG_VERSION"),
+        || {
+            let response = cua_driver_core::daemon::send_request_with_timeout(
+                socket_path,
+                &cua_driver_core::daemon::DaemonRequest::metadata(),
+                STALE_DAEMON_PROBE_TIMEOUT,
+            )?;
+            let metadata = response.into_metadata()?;
+            Ok(StaleDaemonInfo {
+                driver_version: metadata.driver_version,
+                pid: metadata.pid,
+                embedded: metadata.embedded,
+            })
+        },
+        || read_daemon_active_session_count(socket_path, STALE_DAEMON_PROBE_TIMEOUT),
+        || restart_preflight_blocker(grants),
+    );
+    let (previous_version, pid) = match decision {
+        StaleDaemonDecision::Restart {
+            previous_version,
+            pid,
+        } => (previous_version, pid),
+        StaleDaemonDecision::Skip { reason } => return StaleDaemonRestart::Skipped { reason },
+    };
+    if let Err(error) = stop_stale_daemon(socket_path, pid, STALE_DAEMON_STOP_TIMEOUT) {
+        return StaleDaemonRestart::Skipped {
+            reason: format!(
+                "could not cleanly stop stale daemon version {previous_version} ({error})"
+            ),
+        };
+    }
+    if let Err(error) = ensure_mcp_daemon(socket_path, grants, |_, _, _| {}) {
+        return StaleDaemonRestart::RestartStartFailed {
+            previous_version,
+            error,
+        };
+    }
+    StaleDaemonRestart::Restarted { previous_version }
+}
+
+async fn resolve_packed_mcp_proxy<ProxyFut, RestartFut, LegacyFut>(
+    grant: crate::live::Grant,
+    cli_name: &str,
+    cli_version: &str,
+    mut proxy_once: impl FnMut(crate::live::Grant) -> ProxyFut,
+    probe_and_restart: impl FnOnce() -> RestartFut,
+    run_legacy: impl FnOnce() -> LegacyFut,
+) -> anyhow::Result<()>
+where
+    ProxyFut: std::future::Future<Output = anyhow::Result<crate::live::ProxyOutcome>>,
+    RestartFut: std::future::Future<Output = anyhow::Result<StaleDaemonRestart>>,
+    LegacyFut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    match proxy_once(grant).await? {
+        crate::live::ProxyOutcome::Completed => return Ok(()),
+        crate::live::ProxyOutcome::Unsupported => {}
+    }
+
+    let fallback_reason = match probe_and_restart().await? {
+        StaleDaemonRestart::Restarted { previous_version } => {
+            eprintln!(
+                "{cli_name}: restarted idle stale daemon ({previous_version} < {cli_version}); retrying packed MCP mode."
+            );
+            match proxy_once(grant).await? {
+                crate::live::ProxyOutcome::Completed => return Ok(()),
+                crate::live::ProxyOutcome::Unsupported => format!(
+                    "restarted daemon (was {previous_version}) still lacks packed MCP support; ensure the installed daemon matches CLI version {cli_version}"
+                ),
+            }
+        }
+        StaleDaemonRestart::Skipped { reason } => reason,
+        StaleDaemonRestart::RestartStartFailed {
+            previous_version,
+            error,
+        } => {
+            return Err(error.context(format!(
+                "stopped stale daemon ({previous_version}) to enable packed MCP, but failed to start replacement daemon"
+            )));
+        }
+    };
+
+    anyhow::ensure!(
+        grant == crate::live::Grant::default(),
+        "cannot preserve the live grant on this daemon, please restart it"
+    );
+    eprintln!(
+        "{cli_name}: running daemon does not support packed MCP ({fallback_reason}); falling back to legacy MCP proxy."
+    );
+    run_legacy().await
+}
+
 /// Negotiate the live surface with the daemon so TCC attribution and
 /// ScreenCaptureKit stay inside the signed macOS app. Only a confirmed
-/// unversioned peer uses the old packed stream or registry proxy.
+/// unversioned peer uses the old packed stream or registry proxy. When using
+/// the default global daemon socket on macOS and an idle older daemon lacks
+/// packed support, cleanly restart it once via IPC shutdown before falling
+/// back to the legacy proxy.
 pub fn run_packed_mcp_via_daemon_proxy<F>(
     socket: Option<String>,
     grants: &[String],
@@ -2076,19 +2429,37 @@ pub fn run_packed_mcp_via_daemon_proxy<F>(
 where
     F: FnOnce(McpDaemonStartup, bool, &'static str),
 {
+    let explicit_socket = socket.is_some();
     let socket_path = socket.unwrap_or_else(crate::serve::default_socket_path);
     ensure_mcp_daemon(&socket_path, grants, on_startup)?;
     run_mcp_runtime(async move {
-        match crate::live::proxy(&socket_path, grant).await? {
-            crate::live::ProxyOutcome::Completed => Ok(()),
-            crate::live::ProxyOutcome::Unsupported => {
-                eprintln!(
-                    "{}: running daemon does not support packed_mcp_stream yet; falling back to legacy MCP proxy. Restart the daemon to enable packed mode.",
-                    crate::bundle::cli_name()
-                );
-                crate::proxy::run_proxy(socket_path, false, grants).await
-            }
-        }
+        let proxy_socket = socket_path.clone();
+        let restart_socket = socket_path.clone();
+        let restart_grants = grants.to_vec();
+        let embedded = cua_driver_core::embedded_mode();
+        resolve_packed_mcp_proxy(
+            grant,
+            crate::bundle::cli_name(),
+            env!("CARGO_PKG_VERSION"),
+            move |grant| {
+                let socket_path = proxy_socket.clone();
+                async move { crate::live::proxy(&socket_path, grant).await }
+            },
+            move || async move {
+                tokio::task::spawn_blocking(move || {
+                    try_restart_stale_daemon(
+                        &restart_socket,
+                        explicit_socket,
+                        embedded,
+                        &restart_grants,
+                    )
+                })
+                .await
+                .map_err(anyhow::Error::from)
+            },
+            move || crate::proxy::run_proxy(socket_path, false, grants),
+        )
+        .await
     })
 }
 
@@ -2466,6 +2837,7 @@ pub fn build_manifest() -> serde_json::Value {
               "args": [
                   { "name": "subcommand", "type": "positional-string", "description": "status | grant | vnc shot <out.png> | vnc click <x> <y> --label <text> | vnc type-env <NAME>" },
                   { "name": "--json", "type": "flag", "description": "Machine-readable payload." },
+                  { "name": "--socket", "type": "string", "description": "status: override the daemon socket path." },
                   { "name": "--server", "type": "string", "description": "vnc: the Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER." },
                   { "name": "--label", "type": "string", "description": "vnc click: what the click approves, written to the approval log." }
               ] },
@@ -2483,26 +2855,6 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "subcommand", "type": "positional-string", "description": "enable | disable | status | reset-id | inspect" },
                   { "name": "event", "type": "positional-string", "description": "Fixed event name for inspect." },
                   { "name": "--json", "type": "flag", "description": "Emit machine-readable status or inspection output." }
-              ] },
-            { "name": "cursor-theme",
-              "description": "Validate, compile, inspect, preview, install, list or remove a local cursor theme (trusted local authoring).",
-              "args": [
-                  { "name": "subcommand", "type": "positional-string", "description": "validate | build | inspect | preview | install | list | uninstall" },
-                  { "name": "path", "type": "positional-string", "description": "Source .lottie archive, compiled .cua-theme artifact, or theme id (uninstall)." },
-                  { "name": "--output", "type": "string", "description": "Output path (build, preview)." },
-                  { "name": "--development", "type": "flag", "description": "Allow the reserved com.example development namespace (validate, build)." },
-                  { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON (inspect, list)." }
-              ] },
-            { "name": "cursor",
-              "description": "Set a session cursor's motion style, timing and effects through set_agent_cursor.",
-              "args": [
-                  { "name": "subcommand", "type": "positional-string", "description": "motion" },
-                  { "name": "--session", "type": "string", "description": "Public label of the session that owns the cursor (required)." },
-                  { "name": "--style", "type": "string", "description": "signature_arc | spring_settle | magnetic | comet_swoop | adaptive | classic" },
-                  { "name": "--timing", "type": "string", "description": "native | fitts | fixed" },
-                  { "name": "--effects", "type": "string", "description": "Comma-separated name=on|off|default for trail, glow, magnet, ripple, squish." },
-                  { "name": "--glide-ms", "type": "string", "description": "Move duration in milliseconds for fixed timing." },
-                  { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
               ] },
             { "name": "autostart",
               "description": "Platform-native auto-start so `cua-driver serve` comes up on every logon.",
@@ -3842,10 +4194,19 @@ pub fn run_update_cmd(apply: bool, json: bool) {
 }
 
 /// `cua-driver permissions status|grant`.
-pub fn run_permissions_cmd(subcommand: &str, json: bool) {
+pub fn run_permissions_cmd(subcommand: &str, json: bool, socket: Option<&str>) {
     match subcommand {
-        "status" => run_permissions_status(json),
-        "grant" => run_permissions_grant(),
+        "status" => run_permissions_status(json, socket),
+        "grant" => {
+            if socket.is_some() {
+                eprintln!(
+                    "cua-driver permissions grant: unknown option '--socket'. \
+                     Run `cua-driver permissions grant --help` for the options it takes."
+                );
+                exit(64);
+            }
+            run_permissions_grant();
+        }
         other => {
             eprintln!("unknown permissions subcommand '{other}'. Valid: status, grant, vnc.");
             exit(64);
@@ -3853,25 +4214,37 @@ pub fn run_permissions_cmd(subcommand: &str, json: bool) {
     }
 }
 
-/// Report the Accessibility and Screen Recording status Cua Driver runs
-/// with — reliably, or not at all.
-///
-/// macOS attributes these permissions to the *responsible process*. When
-/// the background service is running, we ask it: its answer is the one its
-/// tool calls get, and its `source` names whose grants they are (Cua
-/// Driver's own, or the app that started it). When it isn't, we start the
-/// app briefly in the background (LaunchServices, so it is its own
-/// responsible process) to read the status, then it exits. We never fall
-/// back to an in-process check: that would report the *calling terminal's*
-/// grants and could print "on" while Cua Driver itself has none. If no
-/// reliable answer is possible we say so and give exactly one next step.
-/// Never raises a prompt.
-fn run_permissions_status(json: bool) {
-    let socket = crate::serve::default_socket_path();
-    let cli_name = crate::bundle::cli_name();
+#[derive(Debug, PartialEq)]
+enum PermissionStatusOutput {
+    RawText(Vec<String>),
+    Structured {
+        status: serde_json::Value,
+        daemon_running: bool,
+    },
+    Unavailable {
+        daemon_running: bool,
+    },
+}
 
-    let is_listening = crate::serve::is_daemon_listening(&socket);
-    let daemon_status: Option<serde_json::Value> = if is_listening {
+fn resolve_permissions_socket(socket: Option<&str>) -> String {
+    socket
+        .map(str::to_owned)
+        .unwrap_or_else(crate::serve::default_socket_path)
+}
+
+fn query_permissions_status(
+    socket_path: &str,
+    explicit_socket: bool,
+    json: bool,
+    is_listening: impl FnOnce(&str) -> bool,
+    send_request: impl FnOnce(
+        &str,
+        &crate::serve::DaemonRequest,
+    ) -> anyhow::Result<crate::serve::DaemonResponse>,
+    read_launchservices: impl FnOnce() -> Option<serde_json::Value>,
+) -> PermissionStatusOutput {
+    let daemon_running = is_listening(socket_path);
+    let daemon_status = if daemon_running {
         let req = crate::serve::DaemonRequest {
             method: "call".into(),
             name: Some("check_permissions".into()),
@@ -3880,7 +4253,7 @@ fn run_permissions_status(json: bool) {
             observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
             client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
         };
-        let result = crate::serve::send_request(&socket, &req)
+        let result = send_request(socket_path, &req)
             .ok()
             .filter(|r| r.ok)
             .and_then(|r| r.result);
@@ -3889,10 +4262,11 @@ fn run_permissions_status(json: bool) {
             .filter(|res| !json && res["structuredContent"].get("accessibility").is_none())
             .and_then(|res| res["content"].as_array())
         {
-            for text in content.iter().filter_map(|item| item["text"].as_str()) {
-                println!("{text}");
-            }
-            return;
+            let lines = content
+                .iter()
+                .filter_map(|item| item["text"].as_str().map(str::to_owned))
+                .collect();
+            return PermissionStatusOutput::RawText(lines);
         }
         result
             .as_ref()
@@ -3900,30 +4274,86 @@ fn run_permissions_status(json: bool) {
     } else {
         None
     };
-    // Not running (or not able to answer yet): read it from the app itself.
-    #[cfg(target_os = "macos")]
-    let daemon_status = daemon_status.or_else(read_permissions_via_launchservices);
+    // Not running (or not able to answer yet): read it from the app itself
+    // only when no explicit `--socket` was selected, so inspecting a custom
+    // or embedded daemon never reports the installed app's grants instead.
+    let daemon_status = if explicit_socket {
+        daemon_status
+    } else {
+        daemon_status.or_else(read_launchservices)
+    };
+    match daemon_status {
+        Some(status) => PermissionStatusOutput::Structured {
+            status,
+            daemon_running,
+        },
+        None => PermissionStatusOutput::Unavailable { daemon_running },
+    }
+}
 
-    let Some(mut structured) = daemon_status else {
-        // No reliable answer. Emit NO accessibility/screen_recording booleans —
-        // nothing downstream can misread a false "on".
-        let (reason, next_step) = permission_status_unavailable(cli_name, is_listening);
-        if json {
-            let payload = serde_json::json!({
-                "daemon_running": is_listening,
-                "status": "unknown",
-                "reason": reason,
-                "next_step": next_step,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-            );
+/// Report the Accessibility and Screen Recording status Cua Driver runs
+/// with, reliably or not at all.
+///
+/// macOS attributes these permissions to the *responsible process*. When
+/// the background service is running, we ask it: its answer is the one its
+/// tool calls get, and its `source` names whose grants they are (Cua
+/// Driver's own, or the app that started it). When it isn't, and no explicit
+/// `--socket` was selected, we start the app briefly in the background
+/// (LaunchServices, so it is its own responsible process) to read the status,
+/// then it exits. We never fall back to an in-process check: that would report
+/// the *calling terminal's* grants and could print "on" while Cua Driver itself
+/// has none. If no reliable answer is possible we say so and give exactly one
+/// next step. Never raises a prompt.
+fn run_permissions_status(json: bool, socket: Option<&str>) {
+    let explicit_socket = socket.is_some();
+    let socket_path = resolve_permissions_socket(socket);
+    let cli_name = crate::bundle::cli_name();
+
+    #[cfg(target_os = "macos")]
+    let read_fallback = read_permissions_via_launchservices;
+    #[cfg(not(target_os = "macos"))]
+    let read_fallback = || None;
+
+    let (mut structured, is_listening) = match query_permissions_status(
+        &socket_path,
+        explicit_socket,
+        json,
+        crate::serve::is_daemon_listening,
+        crate::serve::send_request,
+        read_fallback,
+    ) {
+        PermissionStatusOutput::RawText(lines) => {
+            for text in lines {
+                println!("{text}");
+            }
             return;
         }
-        println!("{reason}");
-        println!("Next: {next_step}");
-        return;
+        PermissionStatusOutput::Structured {
+            status,
+            daemon_running,
+        } => (status, daemon_running),
+        PermissionStatusOutput::Unavailable { daemon_running } => {
+            // No reliable answer. Emit NO accessibility/screen_recording
+            // booleans so nothing downstream can misread a false "on".
+            let (reason, next_step) =
+                permission_status_unavailable(cli_name, daemon_running, socket);
+            if json {
+                let payload = serde_json::json!({
+                    "daemon_running": daemon_running,
+                    "status": "unknown",
+                    "reason": reason,
+                    "next_step": next_step,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+                );
+                return;
+            }
+            println!("{reason}");
+            println!("Next: {next_step}");
+            return;
+        }
     };
 
     if json {
@@ -3938,7 +4368,7 @@ fn run_permissions_status(json: bool) {
         );
         return;
     }
-    print!("{}", permission_status_text(&structured, cli_name));
+    print!("{}", permission_status_text(&structured, cli_name, socket));
 }
 
 fn daemon_permission_status(result: &serde_json::Value, json: bool) -> Option<serde_json::Value> {
@@ -3975,10 +4405,32 @@ fn read_permissions_via_launchservices() -> Option<serde_json::Value> {
 }
 
 /// Why no reliable status is available, and the one thing to do next.
-fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String, String) {
+fn permission_status_unavailable(
+    cli_name: &str,
+    is_listening: bool,
+    explicit_socket: Option<&str>,
+) -> (String, String) {
+    if let Some(socket_path) = explicit_socket {
+        if is_listening {
+            return (
+                format!(
+                    "Cua Driver on {socket_path} is running but didn't report its permissions."
+                ),
+                format!(
+                    "run `{cli_name} status --socket {}` to check the connection.",
+                    shell_argument(socket_path)
+                ),
+            );
+        }
+        return (
+            format!(
+                "Couldn't read Cua Driver's permissions: nothing is listening on {socket_path}."
+            ),
+            daemon_start_hint(socket_path),
+        );
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = is_listening;
         let app_path = crate::bundle::app_bundle_path();
         if !std::path::Path::new(&app_path).exists() {
             return (
@@ -4010,7 +4462,11 @@ fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String,
 }
 
 /// The plain-words status a person reads.
-fn permission_status_text(structured: &serde_json::Value, cli_name: &str) -> String {
+fn permission_status_text(
+    structured: &serde_json::Value,
+    cli_name: &str,
+    explicit_socket: Option<&str>,
+) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let b = |k: &str| structured.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -4106,9 +4562,15 @@ fn permission_status_text(structured: &serde_json::Value, cli_name: &str) -> Str
              Cua Driver uses them for as long as it runs this way."
         );
         if !(ax && sr) {
+            let stop_cmd = match explicit_socket {
+                Some(socket_path) => {
+                    format!("{cli_name} stop --socket {}", shell_argument(socket_path))
+                }
+                None => format!("{cli_name} stop"),
+            };
             let _ = writeln!(
                 out,
-                "Next: turn them on for {starter}, or run `{cli_name} stop` and then \
+                "Next: turn them on for {starter}, or run `{stop_cmd}` and then \
                  `{cli_name} permissions grant` to use Cua Driver's own permissions."
             );
         }
@@ -4250,6 +4712,7 @@ pub fn run_permissions_host_request_if_requested() -> Option<i32> {
             probe_direct_capture,
         ),
     );
+    let result = cua_driver_core::protocol::ToolResult::from(result);
     let payload = match serde_json::to_vec(&result) {
         Ok(payload) => payload,
         Err(error) => {
@@ -4745,8 +5208,6 @@ const HELP_SUBCOMMANDS: &[&str] = &[
     "kwin-capture",
     "perception",
     "channel",
-    "cursor-theme",
-    "cursor",
     "sessions",
     "connect",
     "mcp-config",
@@ -4934,8 +5395,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "options": [
                     {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},
                     {"name":"host-bundle-id","short_name":null,"help":"Advisory host bundle id label echoed in check_permissions output (embedded mode).","type":"String","default_value":null,"is_optional":true},
-                    {"name":"cursor-theme","short_name":null,"help":"Select an installed cursor theme id.","type":"String","default_value":"cua.default","is_optional":true},
-                    {"name":"cursor-reduced-motion","short_name":null,"help":"Follow the OS setting, force still frames, or allow animation: auto, on, or off.","type":"String","default_value":"auto","is_optional":true},
+                    {"name":"cursor-reduced-motion","short_name":null,"help":"on moves the agent cursor without gliding; auto and off glide.","type":"String","default_value":"auto","is_optional":true},
                     {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
                     {"name":"image-format","short_name":null,"help":"Default screenshot format for computer and browser (png or jpeg). Overrides image.format for this connection.","type":"String","default_value":null,"is_optional":true},
                     {"name":"image-quality","short_name":null,"help":"Default JPEG quality (1 to 95). Overrides image.quality for this connection.","type":"Number","default_value":null,"is_optional":true},
@@ -4996,10 +5456,7 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
                     {"name":"capability-manifest","short_name":null,"help":"Optional narrow-only tool/resource ceiling; required in bounded mode.","type":"Path","default_value":null,"is_optional":true},
                     {"name":"host-bundle-id","short_name":null,"help":"Advisory host bundle id label echoed in check_permissions output (embedded mode).","type":"String","default_value":null,"is_optional":true},
-                    {"name":"cursor-theme","short_name":null,"help":"Installed cursor theme id for the agent cursor overlay.","type":"String","default_value":"cua.default","is_optional":true},
-                    {"name":"cursor-reduced-motion","short_name":null,"help":"Agent cursor motion: auto follows the OS setting, on forces still frames, off allows animation.","type":"String","default_value":"auto","is_optional":true},
-                    {"name":"glide-ms","short_name":null,"help":"Override the agent cursor glide duration, in milliseconds.","type":"Number","default_value":null,"is_optional":true},
-                    {"name":"dwell-ms","short_name":null,"help":"Override how long the agent cursor dwells after a click, in milliseconds.","type":"Number","default_value":null,"is_optional":true},
+                    {"name":"cursor-reduced-motion","short_name":null,"help":"on moves the agent cursor without gliding; auto and off glide.","type":"String","default_value":"auto","is_optional":true},
                     {"name":"idle-hide-ms","short_name":null,"help":"Override how long an idle agent cursor stays visible, in milliseconds.","type":"Number","default_value":null,"is_optional":true}
                 ],
                 "flags": [
@@ -5130,7 +5587,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "options": [],
                 "flags": [],
                 "subcommands": [
-                    {"name": "status", "abstract": "Show whether Cua Driver can use your mouse and keyboard (Accessibility) and see your screen (Screen Recording), read-only and without prompts. The default subcommand.", "discussion": "", "arguments": [], "options": [], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
+                    {"name": "status", "abstract": "Show whether Cua Driver can use your mouse and keyboard (Accessibility) and see your screen (Screen Recording), read-only and without prompts. The default subcommand.", "discussion": "", "arguments": [], "options": [{"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
                     {"name": "grant", "abstract": "Walk through the Accessibility and Screen Recording switches one at a time, then confirm with a test screenshot.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
                     {"name": "vnc", "abstract": "Approve the permission prompts through the Mac's Screen Sharing (VNC) server, for a Mac nobody is sitting at.", "discussion": "Screen Sharing input does not depend on Cua Driver's own permissions, so this works before they are granted, from this Mac or another computer. Run `permissions grant` on the Mac to raise the prompts, approve each one from screenshots, then check with `permissions status`; once both are on, Cua Driver works natively. Credentials come only from the environment: CUA_VNC_USER and CUA_VNC_PASSWORD for a macOS account (Apple Remote Desktop authentication), or CUA_VNC_PASSWORD alone for a VNC password. Clicks and typing are logged to $CUA_VNC_LOG, default ~/.cache/cua-driver/vnc-approvals.log. Only with the owner's authorization; see the macOS permissions reference.", "arguments": [], "options": [], "flags": [], "subcommands": [
                         {"name": "shot", "abstract": "Save a PNG of the whole screen, readable only by you.", "discussion": "", "arguments": [{"name": "out", "help": "PNG path to write.", "type": "Path", "is_optional": false}], "options": [{"name":"server","short_name":null,"help":"The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900.","type":"String","default_value":null,"is_optional":true}], "flags": [], "subcommands": []},
@@ -5219,7 +5676,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": [
                     {"name":"show","abstract":"Print the full config.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
                     {"name":"get","abstract":"Print one config key.","discussion":"","arguments":[{"name":"key","help":"Config key to read.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
                     {"name":"reset","abstract":"Reset config to defaults.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
                 ]
             },
@@ -5367,34 +5824,6 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": no_subcommands
             },
             {
-                "name": "cursor-theme",
-                "abstract": "Validate, compile, inspect, preview, install, or remove a local cursor theme.",
-                "discussion": "This is a trusted local authoring workflow. Agent-facing tools may select an installed theme id, but cannot install source or compiled theme data.",
-                "arguments": no_args,
-                "options": no_options,
-                "flags": no_flags,
-                "subcommands": [
-                    {"name":"validate","abstract":"Validate a bounded dotLottie source archive.","discussion":"","arguments":[{"name":"source","help":"Path to the source .lottie archive.","type":"Path","is_optional":false}],"options":[],"flags":[{"name":"development","short_name":null,"help":"Allow the reserved com.example development namespace.","default_value":false}],"subcommands":[]},
-                    {"name":"build","abstract":"Compile a validated dotLottie archive into a bounded .cua-theme artifact.","discussion":"","arguments":[{"name":"source","help":"Path to the source .lottie archive.","type":"Path","is_optional":false}],"options":[{"name":"output","short_name":null,"help":"Output .cua-theme path.","type":"Path","default_value":null,"is_optional":false}],"flags":[{"name":"development","short_name":null,"help":"Allow the reserved com.example development namespace.","default_value":false}],"subcommands":[]},
-                    {"name":"inspect","abstract":"Inspect metadata in a compiled .cua-theme artifact.","discussion":"","arguments":[{"name":"theme","help":"Path to the compiled .cua-theme artifact.","type":"Path","is_optional":false}],"options":[],"flags":[{"name":"json","short_name":null,"help":"Emit machine-readable JSON.","default_value":false}],"subcommands":[]},
-                    {"name":"preview","abstract":"Render a compiled theme's representative still frames to a directory.","discussion":"","arguments":[{"name":"theme","help":"Path to the compiled .cua-theme artifact.","type":"Path","is_optional":false}],"options":[{"name":"output","short_name":null,"help":"Preview output directory.","type":"Path","default_value":null,"is_optional":false}],"flags":[],"subcommands":[]},
-                    {"name":"install","abstract":"Install a compiled theme into the current user's theme store.","discussion":"","arguments":[{"name":"theme","help":"Path to the compiled .cua-theme artifact.","type":"Path","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"list","abstract":"List the built-in and installed cursor themes.","discussion":"","arguments":[],"options":[],"flags":[{"name":"json","short_name":null,"help":"Emit machine-readable JSON.","default_value":false}],"subcommands":[]},
-                    {"name":"uninstall","abstract":"Remove a custom theme from the current user's theme store.","discussion":"The built-in cua.default theme cannot be removed.","arguments":[{"name":"theme-id","help":"Installed custom theme id.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]}
-                ]
-            },
-            {
-                "name": "cursor",
-                "abstract": "Configure a session's agent cursor from the command line.",
-                "discussion": "Forwards to the set_agent_cursor tool on the running daemon. Fields you leave out keep their current value.",
-                "arguments": no_args,
-                "options": no_options,
-                "flags": no_flags,
-                "subcommands": [
-                    {"name":"motion","abstract":"Set the cursor's motion style, timing and effects.","discussion":"Effects take on, off, or default (the style's own choice).","arguments":[],"options":[{"name":"session","short_name":null,"help":"Public label of the session that owns the cursor.","type":"String","default_value":null,"is_optional":false},{"name":"style","short_name":null,"help":"signature_arc, spring_settle, magnetic, comet_swoop, adaptive, or classic.","type":"String","default_value":null,"is_optional":true},{"name":"timing","short_name":null,"help":"native, fitts, or fixed.","type":"String","default_value":null,"is_optional":true},{"name":"effects","short_name":null,"help":"Comma-separated name=on|off|default for trail, glow, magnet, ripple, squish.","type":"String","default_value":null,"is_optional":true},{"name":"glide-ms","short_name":null,"help":"Move duration in milliseconds for fixed timing (1430 when 0).","type":"Number","default_value":null,"is_optional":true},{"name":"socket","short_name":null,"help":"Override the daemon socket path.","type":"Path","default_value":null,"is_optional":true}],"flags":[],"subcommands":[]}
-                ]
-            },
-            {
                 "name": "dump-docs",
                 "abstract": "Output machine-readable CLI and MCP documentation JSON.",
                 "discussion": "Used by the docs generator to keep reference pages in sync with the live binary.",
@@ -5482,10 +5911,7 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ("cua-driver config set image.format jpeg", "Default to JPEG screenshots in new packed MCP sessions"),
         ("cua-driver config set image.quality 75", "Set the default JPEG quality"),
         ("cua-driver config set max_image_dimension 1568", "Downscale screenshots to at most 1568 px"),
-        ("cua-driver config set cursor.motion.style magnetic", "Make magnetic the default cursor motion for new sessions"),
-        ("cua-driver config set cursor.motion.timing fitts", "Scale cursor move time with distance and target size"),
-        ("cua-driver config set cursor.motion.timing native", "Drop the 600 ms floor of the default steady timing"),
-        ("cua-driver config set cursor.motion.effects.trail true", "Turn the cursor trail on by default"),
+        ("cua-driver config set cursor.badges verbose", "Always show the session name under the agent cursor"),
         ("cua-driver config set get_window_state.max_elements 2000", "Walk up to 2000 nodes when a read omits max_elements"),
     ]),
     ("config reset", &[("cua-driver config reset", "Restore the defaults")]),
@@ -5543,20 +5969,6 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("perception remove", &[("cua-driver perception remove", "Delete the installed bundle")]),
     ("perception parse", &[("cua-driver perception parse --image screen.png --capture capture.json --json", "Parse a PNG into visual regions")]),
     ("manifest", &[("cua-driver manifest --pretty", "Print the CLI surface as JSON")]),
-    ("cursor-theme", &[("cua-driver cursor-theme list", "List cursor themes")]),
-    ("cursor", &[("cua-driver cursor motion --session demo --style magnetic", "Use the magnetic cursor motion")]),
-    ("cursor motion", &[
-        ("cua-driver cursor motion --session demo --style comet_swoop", "Use the comet swoop cursor motion"),
-        ("cua-driver cursor motion --session demo --timing fixed --glide-ms 900", "Make every move take 900 ms"),
-        ("cua-driver cursor motion --session demo --effects trail=off,ripple=default", "Turn off the trail and reset the click ripple"),
-    ]),
-    ("cursor-theme validate", &[("cua-driver cursor-theme validate my-cursor.lottie", "Validate a source archive")]),
-    ("cursor-theme build", &[("cua-driver cursor-theme build my-cursor.lottie --output my-cursor.cua-theme", "Compile a theme")]),
-    ("cursor-theme inspect", &[("cua-driver cursor-theme inspect my-cursor.cua-theme --json", "Print a theme's metadata")]),
-    ("cursor-theme preview", &[("cua-driver cursor-theme preview my-cursor.cua-theme --output preview", "Render still frames")]),
-    ("cursor-theme install", &[("cua-driver cursor-theme install my-cursor.cua-theme", "Install a theme")]),
-    ("cursor-theme list", &[("cua-driver cursor-theme list --json", "List themes as JSON")]),
-    ("cursor-theme uninstall", &[("cua-driver cursor-theme uninstall com.example.my-cursor", "Remove an installed theme")]),
     ("dump-docs", &[("cua-driver dump-docs --type cli --pretty", "Print the CLI documentation JSON")]),
 ];
 
@@ -5721,7 +6133,7 @@ pub fn run_config_cmd(
                 Some(k) => k,
                 None => {
                     eprintln!("Usage: cua-driver config get <key>");
-                    eprintln!("Keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                    eprintln!("Keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.badges");
                     exit(64);
                 }
             };
@@ -5744,7 +6156,7 @@ pub fn run_config_cmd(
                 );
             } else {
                 eprintln!("Unknown config key: {key}");
-                eprintln!("Available keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                eprintln!("Available keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.badges");
                 exit(64);
             }
         }
@@ -5785,18 +6197,14 @@ pub fn run_config_cmd(
                 "max_image_dimension": 0
             });
             exit_on_tool_error(&call("set_config", defaults));
-            // Also clear the saved cursor motion defaults, badge mode,
-            // opt-in cursor extras, image and get_window_state walk defaults.
+            // Also clear the saved badge mode, image and get_window_state walk
+            // defaults.
             exit_on_tool_error(&call(
                 "set_config",
                 serde_json::json!({
                     "image.format": "default",
                     "image.quality": "default",
-                    "cursor.motion": "default",
                     "cursor.badges": "default",
-                    "cursor.float": "default",
-                    "cursor.halo": "default",
-                    "cursor.rotate": "default",
                     "get_window_state.max_elements": "default",
                     "get_window_state.max_depth": "default",
                     "get_window_state.timeout_ms": "default",
@@ -6186,71 +6594,6 @@ mod tests {
     }
 
     #[test]
-    fn cursor_motion_builds_set_agent_cursor_args() {
-        let argv = args(&[
-            "cursor",
-            "motion",
-            "--session",
-            "demo",
-            "--style",
-            "dubins-glide",
-            "--timing",
-            "fixed",
-            "--effects",
-            "trail=on,ripple=default",
-            "--glide-ms",
-            "900",
-        ]);
-        assert_eq!(
-            cursor_motion_args(&argv).unwrap(),
-            serde_json::json!({
-                "session": "demo",
-                "motion": {
-                "style": "classic",
-                "timing": "fixed",
-                "effects": {"trail": true, "ripple": null},
-                "glide_duration_ms": 900.0
-                }
-            })
-        );
-        assert_eq!(finite_command(&argv), Some("call"));
-        let parsed: cua_driver_contract::SetAgentCursorInput =
-            serde_json::from_value(cursor_motion_args(&argv).unwrap()).unwrap();
-        assert_eq!(
-            parsed.motion.unwrap().style,
-            Some(cua_driver_contract::CursorMotionStyle::Classic)
-        );
-    }
-
-    #[test]
-    fn cursor_motion_rejects_bad_flags() {
-        for argv in [
-            &["cursor", "motion", "--style", "magnetic"][..],
-            &["cursor", "motion", "--session", "s", "--style", "zigzag"],
-            &["cursor", "motion", "--session", "s", "--timing", "slow"],
-            &[
-                "cursor",
-                "motion",
-                "--session",
-                "s",
-                "--effects",
-                "sparkle=on",
-            ],
-            &[
-                "cursor",
-                "motion",
-                "--session",
-                "s",
-                "--effects",
-                "trail=maybe",
-            ],
-            &["cursor", "motion", "--session", "s", "--glide-ms", "fast"],
-        ] {
-            assert!(cursor_motion_args(&args(argv)).is_err(), "{argv:?}");
-        }
-    }
-
-    #[test]
     fn only_transports_skip_the_finite_broken_pipe_contract() {
         for transport in [
             &[][..],
@@ -6418,15 +6761,31 @@ mod tests {
                 .unwrap()
                 .is_err());
         }
-        for flag in [
-            "--legacy-mcp",
-            "--text-only",
-            "--embedded",
-            "--socket=/tmp/s",
-        ] {
+        for flag in ["--legacy-mcp", "--text-only", "--embedded"] {
             assert!(parse(&["mcp", flag, "--image-format", "jpeg"]).is_err());
             assert!(parse(&["mcp", flag, "--allow-foreground"]).is_err());
         }
+        let Command::Mcp {
+            socket: Some(socket),
+            live: Some(socket_grant),
+            direct,
+            legacy,
+            ..
+        } = parse(&[
+            "mcp",
+            "--socket=/tmp/s",
+            "--allow-foreground",
+            "--image-format",
+            "jpeg",
+            "--image-quality=75",
+        ])
+        .unwrap()
+        else {
+            panic!("expected packed MCP with explicit --socket");
+        };
+        assert_eq!(socket, "/tmp/s");
+        assert!(!direct && !legacy && socket_grant.allow_foreground && !socket_grant.foreground);
+        assert_eq!(socket_grant.image, grant.image);
         assert!(parse(&["mcp", "--image-quality=1", "--image-quality", "95"]).is_err());
     }
 
@@ -6692,6 +7051,559 @@ mod tests {
         assert!(!launch.contains(&"CuaDriver".to_owned()));
     }
 
+    #[test]
+    fn active_session_count_fails_closed_on_malformed_or_nonzero_payloads() {
+        assert_eq!(
+            active_session_count_from_value(&serde_json::json!({"sessions": [], "count": 0}))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            active_session_count_from_value(&serde_json::json!({"sessions": []})).unwrap(),
+            0
+        );
+        assert_eq!(
+            active_session_count_from_value(&serde_json::json!({"sessions": [], "count": 2}))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            active_session_count_from_value(&serde_json::json!({
+                "sessions": [{"state": "ending"}],
+                "count": 0
+            }))
+            .unwrap(),
+            1
+        );
+        assert!(active_session_count_from_value(&serde_json::json!({"count": 0})).is_err());
+        assert!(active_session_count_from_value(&serde_json::json!({"sessions": null})).is_err());
+    }
+
+    #[test]
+    fn stale_daemon_restart_decision_skips_explicit_socket_without_probing() {
+        let decision = evaluate_stale_daemon_restart(
+            true,
+            false,
+            true,
+            "0.86.0",
+            || panic!("explicit --socket must not probe metadata"),
+            || panic!("explicit --socket must not probe sessions"),
+            || panic!("explicit --socket must not run restart preflight"),
+        );
+        match decision {
+            StaleDaemonDecision::Skip { reason } => {
+                assert!(reason.contains("explicit --socket"), "{reason}");
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
+
+        let embedded = evaluate_stale_daemon_restart(
+            false,
+            true,
+            true,
+            "0.86.0",
+            || panic!("embedded mode must not probe metadata"),
+            || panic!("embedded mode must not probe sessions"),
+            || panic!("embedded mode must not run restart preflight"),
+        );
+        assert!(matches!(embedded, StaleDaemonDecision::Skip { .. }));
+
+        let unsupported_os = evaluate_stale_daemon_restart(
+            false,
+            false,
+            false,
+            "0.86.0",
+            || panic!("non-macos must not probe metadata"),
+            || panic!("non-macos must not probe sessions"),
+            || panic!("non-macos must not run restart preflight"),
+        );
+        assert!(matches!(unsupported_os, StaleDaemonDecision::Skip { .. }));
+    }
+
+    #[test]
+    fn stale_daemon_restart_decision_covers_version_sessions_embedded_and_blockers() {
+        let old = || {
+            Ok(StaleDaemonInfo {
+                driver_version: "0.79.0".to_owned(),
+                pid: 4242,
+                embedded: false,
+            })
+        };
+
+        assert_eq!(
+            evaluate_stale_daemon_restart(false, false, true, "0.86.0", old, || Ok(0), || None),
+            StaleDaemonDecision::Restart {
+                previous_version: "0.79.0".to_owned(),
+                pid: 4242,
+            }
+        );
+
+        let same_version = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            || {
+                Ok(StaleDaemonInfo {
+                    driver_version: "0.86.0".to_owned(),
+                    pid: 4242,
+                    embedded: false,
+                })
+            },
+            || panic!("same-version daemon should not be queried for sessions"),
+            || None,
+        );
+        assert!(matches!(same_version, StaleDaemonDecision::Skip { .. }));
+
+        let newer_version = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            || {
+                Ok(StaleDaemonInfo {
+                    driver_version: "0.87.0".to_owned(),
+                    pid: 4242,
+                    embedded: false,
+                })
+            },
+            || panic!("newer daemon should not be queried for sessions"),
+            || None,
+        );
+        assert!(matches!(newer_version, StaleDaemonDecision::Skip { .. }));
+
+        let embedded_daemon = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            || {
+                Ok(StaleDaemonInfo {
+                    driver_version: "0.79.0".to_owned(),
+                    pid: 4242,
+                    embedded: true,
+                })
+            },
+            || panic!("embedded daemon should not be queried for sessions"),
+            || None,
+        );
+        assert!(matches!(embedded_daemon, StaleDaemonDecision::Skip { .. }));
+
+        for bad_pid in [0, 1] {
+            let invalid = evaluate_stale_daemon_restart(
+                false,
+                false,
+                true,
+                "0.86.0",
+                || {
+                    Ok(StaleDaemonInfo {
+                        driver_version: "0.79.0".to_owned(),
+                        pid: bad_pid,
+                        embedded: false,
+                    })
+                },
+                || panic!("invalid pid should not be queried for sessions"),
+                || None,
+            );
+            assert!(matches!(invalid, StaleDaemonDecision::Skip { .. }));
+        }
+
+        let meta_err = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            || Err(anyhow::anyhow!("timeout")),
+            || panic!("metadata failure must fail closed before sessions query"),
+            || None,
+        );
+        assert!(matches!(meta_err, StaleDaemonDecision::Skip { .. }));
+
+        let busy = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            old,
+            || Ok(1),
+            || panic!("busy daemon must skip before preflight"),
+        );
+        match busy {
+            StaleDaemonDecision::Skip { reason } => {
+                assert!(reason.contains("1 active session"), "{reason}");
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
+
+        let sessions_err = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            old,
+            || Err(anyhow::anyhow!("Unknown method: sessions_list")),
+            || panic!("sessions_list failure must fail closed"),
+        );
+        assert!(matches!(sessions_err, StaleDaemonDecision::Skip { .. }));
+
+        let blocked = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            old,
+            || Ok(0),
+            || Some("LaunchAgent not loaded".to_owned()),
+        );
+        match blocked {
+            StaleDaemonDecision::Skip { reason } => {
+                assert!(reason.contains("LaunchAgent not loaded"), "{reason}");
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_packed_mcp_proxy_retries_once_after_restart_and_falls_back_safely() {
+        use crate::live::{Grant, ProxyOutcome};
+        use std::cell::Cell;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        // 1. Immediate packed success: never restarts or falls back.
+        let attempts = Cell::new(0);
+        rt.block_on(resolve_packed_mcp_proxy(
+            Grant::default(),
+            "cua-driver",
+            "0.86.0",
+            |_| {
+                attempts.set(attempts.get() + 1);
+                async { Ok(ProxyOutcome::Completed) }
+            },
+            || async { panic!("must not restart when packed proxy succeeds") },
+            || async { panic!("must not fall back when packed proxy succeeds") },
+        ))
+        .unwrap();
+        assert_eq!(attempts.get(), 1);
+
+        // 2. Unsupported -> restarted -> retry succeeds (even with non-default live grant).
+        let attempts = Cell::new(0);
+        let grant = Grant {
+            allow_foreground: true,
+            ..Default::default()
+        };
+        rt.block_on(resolve_packed_mcp_proxy(
+            grant,
+            "cua-driver",
+            "0.86.0",
+            |g| {
+                assert_eq!(g, grant);
+                let n = attempts.get();
+                attempts.set(n + 1);
+                async move {
+                    if n == 0 {
+                        Ok(ProxyOutcome::Unsupported)
+                    } else {
+                        Ok(ProxyOutcome::Completed)
+                    }
+                }
+            },
+            || async {
+                Ok(StaleDaemonRestart::Restarted {
+                    previous_version: "0.79.0".to_owned(),
+                })
+            },
+            || async { panic!("must not fall back when retry succeeds") },
+        ))
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+
+        // 3. Unsupported -> restarted -> still unsupported: retries once, then falls back.
+        let attempts = Cell::new(0);
+        let legacy_called = Cell::new(false);
+        rt.block_on(resolve_packed_mcp_proxy(
+            Grant::default(),
+            "cua-driver",
+            "0.86.0",
+            |_| {
+                attempts.set(attempts.get() + 1);
+                async { Ok(ProxyOutcome::Unsupported) }
+            },
+            || async {
+                Ok(StaleDaemonRestart::Restarted {
+                    previous_version: "0.79.0".to_owned(),
+                })
+            },
+            || {
+                legacy_called.set(true);
+                async { Ok(()) }
+            },
+        ))
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert!(legacy_called.get());
+
+        // 4. Non-default live grant refuses silent legacy fallback when restart is skipped.
+        let err = rt
+            .block_on(resolve_packed_mcp_proxy(
+                grant,
+                "cua-driver",
+                "0.86.0",
+                |_| async { Ok(ProxyOutcome::Unsupported) },
+                || async {
+                    Ok(StaleDaemonRestart::Skipped {
+                        reason: "explicit --socket was provided".to_owned(),
+                    })
+                },
+                || async { panic!("must not fall back with non-default live grant") },
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot preserve the live grant"), "{err}");
+
+        // 5. Skipped restart with default grant falls back cleanly without a second packed attempt.
+        let attempts = Cell::new(0);
+        let legacy_called = Cell::new(false);
+        rt.block_on(resolve_packed_mcp_proxy(
+            Grant::default(),
+            "cua-driver",
+            "0.86.0",
+            |_| {
+                attempts.set(attempts.get() + 1);
+                async { Ok(ProxyOutcome::Unsupported) }
+            },
+            || async {
+                Ok(StaleDaemonRestart::Skipped {
+                    reason: "1 active session".to_owned(),
+                })
+            },
+            || {
+                legacy_called.set(true);
+                async { Ok(()) }
+            },
+        ))
+        .unwrap();
+        assert_eq!(attempts.get(), 1);
+        assert!(legacy_called.get());
+
+        // 6. Restart stopped old daemon, replacement start failed: surfaces error without legacy fallback.
+        let err = rt
+            .block_on(resolve_packed_mcp_proxy(
+                Grant::default(),
+                "cua-driver",
+                "0.86.0",
+                |_| async { Ok(ProxyOutcome::Unsupported) },
+                || async {
+                    Ok(StaleDaemonRestart::RestartStartFailed {
+                        previous_version: "0.79.0".to_owned(),
+                        error: anyhow::anyhow!("app bundle missing"),
+                    })
+                },
+                || async { panic!("must not fall back when replacement failed to start") },
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to start replacement daemon"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_socket_skips_stale_daemon_restart_without_touching_socket() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("explicit.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_count = requests.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        if BufReader::new(&stream).read_line(&mut line).is_ok() {
+                            req_count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let outcome = try_restart_stale_daemon(sock.to_str().unwrap(), true, false, &[]);
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        match outcome {
+            StaleDaemonRestart::Skipped { reason } => {
+                assert!(reason.contains("explicit --socket"), "{reason}");
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_stale_daemon_uses_pid_bound_shutdown_and_handles_mismatch_and_legacy_fallback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        fn spawn_mock(
+            socket_path: &std::path::Path,
+            handler: impl Fn(&str) -> (serde_json::Value, bool) + Send + 'static,
+        ) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+            let listener = UnixListener::bind(socket_path).unwrap();
+            let path = socket_path.to_path_buf();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_ref = seen.clone();
+            let handle = std::thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                    let mut line = String::new();
+                    if BufReader::new(&stream)
+                        .read_line(&mut line)
+                        .is_ok_and(|n| n > 0)
+                    {
+                        seen_ref.lock().unwrap().push(line.trim().to_owned());
+                        let (reply, exit_now) = handler(&line);
+                        let _ = writeln!(stream, "{reply}");
+                        let _ = stream.flush();
+                        if exit_now {
+                            drop(stream);
+                            drop(listener);
+                            let _ = std::fs::remove_file(&path);
+                            return;
+                        }
+                    }
+                }
+            });
+            (seen, handle)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Invalid PIDs fail closed before touching any socket.
+        assert!(
+            stop_stale_daemon("/nonexistent", 0, std::time::Duration::from_millis(50)).is_err()
+        );
+        assert!(
+            stop_stale_daemon("/nonexistent", 1, std::time::Duration::from_millis(50)).is_err()
+        );
+
+        // Matching shutdown_if_pid stops the mock daemon cleanly.
+        let ok_sock = dir.path().join("ok-stop.sock");
+        let (seen, handle) = spawn_mock(&ok_sock, |line| {
+            if line.contains("\"shutdown_if_pid\"") && line.contains("4242") {
+                (
+                    serde_json::json!({"ok": true, "result": {"shutdown": true}}),
+                    true,
+                )
+            } else {
+                (
+                    serde_json::json!({"ok": false, "error": "unexpected"}),
+                    false,
+                )
+            }
+        });
+        let outcome = stop_stale_daemon(
+            ok_sock.to_str().unwrap(),
+            4242,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(outcome, StaleDaemonStop::Stopped);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // PID mismatch means another process already replaced the daemon.
+        let mismatch_sock = dir.path().join("mismatch.sock");
+        let (_seen, handle) = spawn_mock(&mismatch_sock, |_| {
+            (
+                serde_json::json!({
+                    "ok": false,
+                    "error": "daemon pid mismatch (expected 4242, found 9999)",
+                    "exit_code": 1
+                }),
+                true,
+            )
+        });
+        let outcome = stop_stale_daemon(
+            mismatch_sock.to_str().unwrap(),
+            4242,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(outcome, StaleDaemonStop::AlreadyReplaced);
+
+        // Pre-shutdown_if_pid daemon: re-verifies metadata pid and falls back to `shutdown`.
+        let legacy_sock = dir.path().join("legacy-stop.sock");
+        let (seen, handle) = spawn_mock(&legacy_sock, |line| {
+            if line.contains("\"shutdown_if_pid\"") {
+                (
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "Unknown method: shutdown_if_pid",
+                        "exit_code": 65
+                    }),
+                    false,
+                )
+            } else if line.contains("\"metadata\"") {
+                (
+                    serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "driver_version": "0.10.0",
+                            "contract_version": "1",
+                            "tools_list_schema_version": "1",
+                            "capability_version": "1",
+                            "mcp_protocol_version": "2025-06-18",
+                            "pid": 4242,
+                            "embedded": false
+                        }
+                    }),
+                    false,
+                )
+            } else if line.contains("\"shutdown\"") {
+                (
+                    serde_json::json!({"ok": true, "result": {"shutdown": true}}),
+                    true,
+                )
+            } else {
+                (
+                    serde_json::json!({"ok": false, "error": "unexpected"}),
+                    false,
+                )
+            }
+        });
+        let outcome = stop_stale_daemon(
+            legacy_sock.to_str().unwrap(),
+            4242,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(outcome, StaleDaemonStop::Stopped);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].contains("shutdown_if_pid"));
+        assert!(calls[1].contains("metadata"));
+        assert!(calls[2].contains("\"shutdown\""));
+    }
+
     fn options_error(values: &[&str]) -> Option<String> {
         let argv = args(values);
         check_options(&argv, &positional_args(&argv)).err()
@@ -6733,7 +7645,7 @@ mod tests {
                 "--host-bundle-id",
                 "com.example",
             ],
-            &["mcp", "--direct", "--no-overlay", "--glide-ms", "200"],
+            &["mcp", "--direct", "--no-overlay", "--idle-hide-ms", "200"],
             &["--socket", "/s"],
             &["status", "--socket", "/s", "--pid-file", "/p"],
             &["--pid-file=/p", "status", "--socket=/s"],
@@ -6752,18 +7664,8 @@ mod tests {
                 "a.png",
             ],
             &["get_window_state", "{}", "--screenshot-out-file", "a.png"],
-            &[
-                "cursor",
-                "motion",
-                "--session",
-                "demo",
-                "--style",
-                "magnetic",
-                "--glide-ms",
-                "0",
-            ],
             &["config", "set", "max_image_dimension", "-1"],
-            &["mcp", "--direct", "--glide-ms", "-1"],
+            &["mcp", "--direct", "--idle-hide-ms", "-1"],
             &["status", "--socket=-odd"],
             &[
                 "skills",
@@ -6786,7 +7688,12 @@ mod tests {
                 "--fast-forward",
             ],
             &["permissions", "--json"],
+            &["permissions", "--socket", "/s"],
+            &["permissions", "--socket=/s", "--json"],
             &["permissions", "status", "--json"],
+            &["permissions", "status", "--socket", "/s"],
+            &["--socket", "/s", "permissions", "status", "--json"],
+            &["--socket=/s", "permissions"],
             &[
                 "permissions",
                 "vnc",
@@ -6822,13 +7729,6 @@ mod tests {
                 "--capture",
                 "c.json",
                 "--json",
-            ],
-            &[
-                "cursor-theme",
-                "build",
-                "a.lottie",
-                "--output",
-                "t.cua-theme",
             ],
         ];
         for argv in accepted {
@@ -7010,6 +7910,34 @@ mod tests {
                 &["permissions", "status", "--label", "x"],
                 "cua-driver permissions status: unknown option '--label'",
             ),
+            (
+                &["permissions", "status", "--socket"],
+                "cua-driver permissions status: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "status", "--socket", "--json"],
+                "cua-driver permissions status: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "--socket"],
+                "cua-driver permissions: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "grant", "--socket", "/s"],
+                "cua-driver permissions grant: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "--socket", "/s", "grant"],
+                "cua-driver permissions grant: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "vnc", "--socket", "/s"],
+                "cua-driver permissions vnc: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "vnc", "shot", "s.png", "--socket", "/s"],
+                "cua-driver permissions vnc shot: unknown option '--socket'",
+            ),
             (&["--bogus"], "cua-driver mcp: unknown option '--bogus'"),
         ];
         for (argv, message) in rejected {
@@ -7185,13 +8113,13 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn permission_status_distinguishes_a_missing_reply_from_a_stopped_driver() {
-        let (reason, next) = permission_status_unavailable("cua-driver", true);
+        let (reason, next) = permission_status_unavailable("cua-driver", true, None);
         assert_eq!(
             reason,
             "Cua Driver is running but didn't report its permissions."
         );
         assert!(next.contains("cua-driver doctor"));
-        let (reason, next) = permission_status_unavailable("cua-driver", false);
+        let (reason, next) = permission_status_unavailable("cua-driver", false, None);
         assert!(reason.contains("isn't running"));
         assert!(next.contains("cua-driver serve"));
     }
@@ -7222,7 +8150,7 @@ mod tests {
             },
             "source": {"attribution": "driver-daemon"},
         });
-        let text = permission_status_text(&verified, "cua-driver-local");
+        let text = permission_status_text(&verified, "cua-driver-local", None);
         assert!(
             text.contains(
                 "Test screenshot:                             ✅ worked on 2026-08-05 \
@@ -7237,7 +8165,7 @@ mod tests {
             "screen_recording_capturable": null,
             "direct_capture_status": "not_checked",
         });
-        let text = permission_status_text(&unverified, "cua-driver-local");
+        let text = permission_status_text(&unverified, "cua-driver-local", None);
         assert!(text.contains("Test screenshot:                             not checked yet"));
         assert!(text.contains("Next: run `cua-driver-local permissions grant`."));
     }
@@ -7268,7 +8196,7 @@ mod tests {
             "screen_recording": false,
             "source": {"attribution": "driver-daemon"},
         });
-        let text = permission_status_text(&off, "cua-driver");
+        let text = permission_status_text(&off, "cua-driver", None);
         assert!(text.contains("Accessibility (use your mouse and keyboard): ✅ on"));
         assert!(text.contains("Screen Recording (see your screen):          ❌ off"));
         assert_eq!(text.matches("Next:").count(), 1);
@@ -7280,7 +8208,7 @@ mod tests {
             "screen_recording": true,
             "screen_recording_capturable": true,
         });
-        let text = permission_status_text(&on, "cua-driver");
+        let text = permission_status_text(&on, "cua-driver", None);
         assert!(!text.contains("Next:"));
         assert!(text.contains("Accessibility (use your mouse and keyboard): ✅ on\n"));
         assert!(text.contains("Test screenshot"));
@@ -7292,7 +8220,7 @@ mod tests {
             "screen_recording_capturable": true,
             "source": {"attribution": "driver-daemon"},
         });
-        let per_app_text = permission_status_text(&per_app, "cua-driver");
+        let per_app_text = permission_status_text(&per_app, "cua-driver", None);
         assert!(
             per_app_text.contains(
                 "Accessibility (use your mouse and keyboard): ✅ on (selected apps only)"
@@ -7308,11 +8236,11 @@ mod tests {
         assert!(!per_app_text.contains("Next:"));
 
         for text in [
-            permission_status_text(&off, "cua-driver"),
-            permission_status_text(&on, "cua-driver"),
+            permission_status_text(&off, "cua-driver", None),
+            permission_status_text(&on, "cua-driver", None),
             per_app_text,
-            permission_status_unavailable("cua-driver", false).0,
-            permission_status_unavailable("cua-driver", false).1,
+            permission_status_unavailable("cua-driver", false, None).0,
+            permission_status_unavailable("cua-driver", false, None).1,
         ] {
             for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
@@ -7386,7 +8314,7 @@ mod tests {
                 "responsible_bundle_id": "com.example.host",
             },
         });
-        let text = permission_status_text(&started_by_host, "cua-driver");
+        let text = permission_status_text(&started_by_host, "cua-driver", None);
         assert!(
             text.contains("These are the permissions of com.example.host, not the Cua Driver app."),
             "{text}"
@@ -7400,12 +8328,23 @@ mod tests {
         );
         assert_eq!(text.matches("Next:").count(), 1);
 
+        let custom_text =
+            permission_status_text(&started_by_host, "cua-driver", Some("/tmp/custom.sock"));
+        assert!(
+            custom_text.contains(
+                "Next: turn them on for com.example.host, or run \
+                 `cua-driver stop --socket /tmp/custom.sock` and then \
+                 `cua-driver permissions grant` to use Cua Driver's own permissions."
+            ),
+            "{custom_text}"
+        );
+
         let granted = serde_json::json!({
             "accessibility": true,
             "screen_recording": true,
             "source": {"attribution": "caller", "responsible_executable": "/opt/host/bin/agent"},
         });
-        let text = permission_status_text(&granted, "cua-driver");
+        let text = permission_status_text(&granted, "cua-driver", None);
         assert!(
             text.contains("permissions of /opt/host/bin/agent"),
             "{text}"
@@ -7417,7 +8356,7 @@ mod tests {
             "screen_recording": true,
             "source": {"attribution": "host"},
         });
-        let text = permission_status_text(&embedded, "cua-driver");
+        let text = permission_status_text(&embedded, "cua-driver", None);
         assert!(
             text.contains("Next: turn them on for the app Cua Driver runs inside."),
             "{text}"
@@ -7426,6 +8365,335 @@ mod tests {
         for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
             assert!(!text.contains(banned), "{text:?} contains {banned:?}");
         }
+    }
+
+    #[test]
+    fn parse_permissions_command_preserves_socket_before_or_after_subcommand() {
+        let parse = |values: &[&str]| {
+            let argv = args(values);
+            let positionals = positional_args(&argv);
+            assert_eq!(positionals.first().copied(), Some("permissions"));
+            parse_permissions_command(
+                &argv,
+                positionals.get(1).copied(),
+                flag_value(&argv, "--socket"),
+            )
+        };
+
+        for (argv, expected_sub, expected_json, expected_socket) in [
+            (&["permissions"][..], "status", false, None),
+            (
+                &["permissions", "--socket", "/tmp/custom.sock", "--json"],
+                "status",
+                true,
+                Some("/tmp/custom.sock"),
+            ),
+            (
+                &["permissions", "status", "--socket", "/tmp/custom.sock"],
+                "status",
+                false,
+                Some("/tmp/custom.sock"),
+            ),
+            (
+                &["--socket=/tmp/custom.sock", "permissions", "status"],
+                "status",
+                false,
+                Some("/tmp/custom.sock"),
+            ),
+            (
+                &["--socket", "/tmp/custom.sock", "permissions"],
+                "status",
+                false,
+                Some("/tmp/custom.sock"),
+            ),
+            (&["permissions", "grant"], "grant", false, None),
+        ] {
+            let Command::Permissions {
+                subcommand,
+                json,
+                socket,
+            } = parse(argv)
+            else {
+                panic!("expected Command::Permissions for {argv:?}");
+            };
+            assert_eq!(subcommand, expected_sub, "{argv:?}");
+            assert_eq!(json, expected_json, "{argv:?}");
+            assert_eq!(socket.as_deref(), expected_socket, "{argv:?}");
+        }
+
+        let Command::PermissionsVnc { args: vnc_args } =
+            parse(&["permissions", "vnc", "shot", "a"])
+        else {
+            panic!("expected Command::PermissionsVnc");
+        };
+        assert_eq!(vnc_args, args(&["shot", "a"]));
+    }
+
+    #[test]
+    fn permissions_status_resolves_and_queries_explicit_socket_without_fallback() {
+        assert_eq!(
+            resolve_permissions_socket(Some("/tmp/custom.sock")),
+            "/tmp/custom.sock"
+        );
+        assert_eq!(
+            resolve_permissions_socket(None),
+            crate::serve::default_socket_path()
+        );
+
+        let expected = serde_json::json!({
+            "accessibility": true,
+            "screen_recording": false,
+            "source": {"attribution": "host"},
+        });
+        let mut probed = None;
+        let mut requested = None;
+        let output = query_permissions_status(
+            "/tmp/custom.sock",
+            true,
+            true,
+            |path| {
+                probed = Some(path.to_owned());
+                true
+            },
+            |path, req| {
+                requested = Some((
+                    path.to_owned(),
+                    req.method.clone(),
+                    req.name.clone(),
+                    req.args.clone(),
+                ));
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(serde_json::json!({ "structuredContent": expected })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(probed.as_deref(), Some("/tmp/custom.sock"));
+        assert_eq!(
+            requested,
+            Some((
+                "/tmp/custom.sock".to_owned(),
+                "call".to_owned(),
+                Some("check_permissions".to_owned()),
+                Some(serde_json::json!({ "prompt": false })),
+            ))
+        );
+        assert_eq!(
+            output,
+            PermissionStatusOutput::Structured {
+                status: expected,
+                daemon_running: true,
+            }
+        );
+    }
+
+    #[test]
+    fn permissions_status_explicit_socket_never_falls_back_when_unavailable() {
+        // Nothing listening on the selected socket.
+        let mut probed = None;
+        let missing = query_permissions_status(
+            "/tmp/missing.sock",
+            true,
+            true,
+            |path| {
+                probed = Some(path.to_owned());
+                false
+            },
+            |_, _| panic!("send_request must not run when daemon is not listening"),
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(probed.as_deref(), Some("/tmp/missing.sock"));
+        assert_eq!(
+            missing,
+            PermissionStatusOutput::Unavailable {
+                daemon_running: false
+            }
+        );
+
+        // Selected socket is listening, but transport fails.
+        let transport_err = query_permissions_status(
+            "/tmp/broken.sock",
+            true,
+            true,
+            |_| true,
+            |_, _| Err(anyhow::anyhow!("connection reset")),
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(
+            transport_err,
+            PermissionStatusOutput::Unavailable {
+                daemon_running: true
+            }
+        );
+
+        // Selected socket is listening, but returns ok = false.
+        let rejected = query_permissions_status(
+            "/tmp/gated.sock",
+            true,
+            true,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: false,
+                    result: None,
+                    error: Some("permissions_pending".to_owned()),
+                    exit_code: Some(1),
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(
+            rejected,
+            PermissionStatusOutput::Unavailable {
+                daemon_running: true
+            }
+        );
+
+        // Non-macOS text-only response from an explicit socket is preserved.
+        let raw_text = query_permissions_status(
+            "/tmp/linux.sock",
+            true,
+            false,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(serde_json::json!({
+                        "content": [{"type": "text", "text": "Wayland ready"}],
+                        "structuredContent": {"x11": false, "wayland": true},
+                    })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(
+            raw_text,
+            PermissionStatusOutput::RawText(vec!["Wayland ready".to_owned()])
+        );
+    }
+
+    #[test]
+    fn permissions_status_default_socket_uses_fallback_only_when_needed() {
+        let mut fallback_called = false;
+        let fallback = serde_json::json!({
+            "accessibility": true,
+            "screen_recording": true,
+            "source": {"attribution": "driver-daemon"},
+        });
+        let output = query_permissions_status(
+            "/tmp/default.sock",
+            false,
+            true,
+            |_| false,
+            |_, _| panic!("send_request must not run when daemon is not listening"),
+            || {
+                fallback_called = true;
+                Some(fallback.clone())
+            },
+        );
+        assert!(fallback_called);
+        assert_eq!(
+            output,
+            PermissionStatusOutput::Structured {
+                status: fallback,
+                daemon_running: false,
+            }
+        );
+
+        let live = serde_json::json!({
+            "accessibility": false,
+            "screen_recording": true,
+            "source": {"attribution": "driver-daemon"},
+        });
+        let from_daemon = query_permissions_status(
+            "/tmp/default.sock",
+            false,
+            true,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(serde_json::json!({ "structuredContent": live })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run when daemon answered"),
+        );
+        assert_eq!(
+            from_daemon,
+            PermissionStatusOutput::Structured {
+                status: live,
+                daemon_running: true,
+            }
+        );
+    }
+
+    #[test]
+    fn permissions_status_unavailable_explicit_socket_names_the_socket() {
+        let (reason, next) =
+            permission_status_unavailable("cua-driver", false, Some("/tmp/custom.sock"));
+        assert_eq!(
+            reason,
+            "Couldn't read Cua Driver's permissions: nothing is listening on /tmp/custom.sock."
+        );
+        assert_eq!(next, daemon_start_hint("/tmp/custom.sock"));
+
+        let (reply_reason, reply_next) =
+            permission_status_unavailable("cua-driver", true, Some("/tmp/custom.sock"));
+        assert_eq!(
+            reply_reason,
+            "Cua Driver on /tmp/custom.sock is running but didn't report its permissions."
+        );
+        assert_eq!(
+            reply_next,
+            "run `cua-driver status --socket /tmp/custom.sock` to check the connection."
+        );
+
+        for text in [&reason, &next, &reply_reason, &reply_next] {
+            for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
+                assert!(!text.contains(banned), "{text:?} contains {banned:?}");
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let (_, quoted_next) =
+                permission_status_unavailable("cua-driver", true, Some("/tmp/my custom.sock"));
+            assert!(
+                quoted_next.contains("--socket '/tmp/my custom.sock'"),
+                "{quoted_next}"
+            );
+        }
+    }
+
+    #[test]
+    fn permissions_status_help_and_manifest_expose_socket_option() {
+        let status_help = command_help(&args(&["permissions", "status"])).expect("status help");
+        assert!(status_help.contains("--socket <string>"), "{status_help}");
+        assert!(status_help.contains("--json"), "{status_help}");
+
+        let grant_help = command_help(&args(&["permissions", "grant"])).expect("grant help");
+        assert!(!grant_help.contains("--socket"), "{grant_help}");
+
+        let manifest = build_manifest();
+        let permissions = manifest["subcommands"]
+            .as_array()
+            .expect("subcommands array")
+            .iter()
+            .find(|entry| entry["name"] == "permissions")
+            .expect("permissions entry in manifest");
+        let has_socket = permissions["args"]
+            .as_array()
+            .expect("permissions args")
+            .iter()
+            .any(|arg| arg["name"] == "--socket" && arg["type"] == "string");
+        assert!(has_socket, "{permissions}");
     }
 
     // ── Surface 8: manifest shape ───────────────────────────────────────────

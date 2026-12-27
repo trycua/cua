@@ -46,19 +46,16 @@ fn drop_schemars_numeric_format(schema: &mut Schema) {
     }
 }
 
-pub use cursor::CursorEffectSetting;
 pub use cursor::{
-    classify_cursor_semantics, CursorAction, CursorDelivery, CursorMotionEffects,
-    CursorMotionEffectsOutput, CursorMotionStyle, CursorMotionTiming, CursorPlayback,
-    CursorReducedMotion, CursorSemantics, CursorTarget, CursorThemeSelection,
+    classify_cursor_semantics, CursorAction, CursorDelivery, CursorSemantics, CursorTarget,
 };
 pub use inputs::{
     ActionTarget, ClickButton, ClickInput, ClickPosition, ClipboardReadInput, ClipboardWriteInput,
-    CursorBadgeSelection, CursorMotionSelection, DesktopMetadata, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, HoverInput, InputDeliveryMode,
-    InvokeMenuInput, LegacyClickInput, ListSessionsInput, PressKeyInput, ScrollBy, ScrollDirection,
-    ScrollInput, SetAgentCursorInput, SetWindowFrameInput, StartSessionInput, ToolInput,
-    TypeTextInput, MULTI_CALL_SESSION_DESCRIPTION,
+    CursorBadgeSelection, DesktopMetadata, DragInput, EndSessionInput, GetAgentCursorStateInput,
+    GetDesktopStateInput, GetSessionInput, HoverInput, InputDeliveryMode, InvokeMenuInput,
+    LegacyClickInput, ListSessionsInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
+    SetAgentCursorInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
+    MULTI_CALL_SESSION_DESCRIPTION,
 };
 pub use outputs::{
     advertised_output_schema, conforming_error_envelope, is_refusal_envelope,
@@ -66,11 +63,11 @@ pub use outputs::{
     ActionError, ActionEscalation, ActionEscalationReason, ActionEscalationTarget, ActionEvidence,
     ActionEvidenceKind, ActionNextCall, ActionResult, ActionResultValidationError, ActionRoute,
     AgentOverlayCapture, AgentOverlayCaptureStatus, ClipboardReadOutput, ClipboardWriteOutput,
-    CursorBadgeOutput, CursorMotionOutput, CursorPointOutput, CursorPositionOutput,
-    CursorThemeOutput, CursorVisualOutput, DesktopStateOutput, EndSessionOutput,
-    GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput, SessionClientKindOutput,
-    SessionLifecycleState, SessionOutput, SessionStateOutput, SessionTransportOutput,
-    SetAgentCursorOutput, StartSessionOutput, ToolOutput, TOOL_INVOCATION_FAILED_CODE,
+    CursorBadgeOutput, CursorPointOutput, CursorPositionOutput, DesktopStateOutput,
+    EndSessionOutput, GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput,
+    SessionClientKindOutput, SessionLifecycleState, SessionOutput, SessionStateOutput,
+    SessionTransportOutput, SetAgentCursorOutput, StartSessionOutput, ToolOutput,
+    TOOL_INVOCATION_FAILED_CODE,
 };
 pub use visual::{
     ParseVisualRegionsInput, ParseVisualRegionsOptions, ParseVisualRegionsOutput,

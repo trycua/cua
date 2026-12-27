@@ -504,15 +504,16 @@ pub(crate) fn prepare_background_pixel_click_with_focus(
             // current front process made the user's key window resign key, and
             // re-activating that process afterwards did not make the window key
             // again, so the user's typing was dropped until they clicked it.
-            let psn = super::skylight::activate_without_raise_with_psn(pid, wid);
-            let activated = psn.is_some();
-            if activated {
-                target_psn = psn;
-                confirmed = pacing::confirm_within(BACKGROUND_ACTIVATION_SETTLE, || {
-                    app_reports_active(pid) == Some(true)
-                });
-            }
-            activated
+            // AppKit updates its active/key-window routing before the mouseMoved
+            // + primer + target stream arrives.
+            target_psn = super::skylight::activate_without_raise_settled(
+                pid,
+                wid,
+                Duration::from_millis(50),
+            );
+            let posted = target_psn.is_some();
+            confirmed = posted && !pacing::fixed_waits() && app_reports_active(pid) == Some(true);
+            posted
         },
     );
     BackgroundActivation {
@@ -532,10 +533,6 @@ pub(crate) struct BackgroundActivation {
     /// The target's PSN, for the matching defocus record during restore.
     pub(crate) target_psn: Option<super::skylight::WindowPsn>,
 }
-
-/// Longest wait for AppKit to update its active/key-window routing before the
-/// mouseMoved + primer + target stream (Swift's fixed settle interval).
-const BACKGROUND_ACTIVATION_SETTLE: Duration = Duration::from_millis(50);
 
 /// How long one accessibility read of the target may take, so a hung app
 /// costs about the fixed wait and no more.

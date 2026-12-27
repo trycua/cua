@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Per-call input delivery mode and the shared `background_unavailable`
-//! refusal envelope.
-//!
-//! Every platform accepts the same two `delivery_mode` rungs, parsed the same
-//! way, and refuses an impossible background delivery with the same
-//! foreground-escalation contract. Platform adapters keep only the
-//! platform-specific reason text and fields.
+//! Per-call input delivery mode. Every platform accepts the same two
+//! `delivery_mode` rungs, parsed the same way.
 
-use serde_json::{json, Value};
-
-use crate::protocol::ToolResult;
+use serde_json::Value;
 
 /// Input delivery modality: the agent-selected rung of the
 /// best-effort-background ladder, passed per call (never a stored or
@@ -19,7 +12,7 @@ use crate::protocol::ToolResult;
 ///
 /// - `BackgroundPreferred` (default, `delivery_mode` omitted): inject without
 ///   activating or raising the target. When the platform cannot do that, the
-///   tool refuses with [`background_unavailable_result`] instead of fronting,
+///   tool refuses with [`crate::os_backend::Refusal::background`] instead of fronting,
 ///   unless the operator allowed a brief foreground step or `run_steps` was
 ///   given `foreground_fallback`.
 /// - `BackgroundStrict` (explicit `"background"`): the same injection, and the
@@ -57,6 +50,15 @@ impl DeliveryMode {
         matches!(self, Self::Foreground)
     }
 
+    /// The mode as calls spell it.
+    pub fn label(self) -> &'static str {
+        if self.is_foreground() {
+            "foreground"
+        } else {
+            "background"
+        }
+    }
+
     pub fn is_background(self) -> bool {
         !self.is_foreground()
     }
@@ -66,6 +68,16 @@ impl DeliveryMode {
     /// `foreground_fallback`. Only a call that left `delivery_mode` out may.
     pub fn allows_escalation(self) -> bool {
         matches!(self, Self::BackgroundPreferred)
+    }
+}
+
+/// The mode an action used that did what its call asked.
+impl From<DeliveryMode> for crate::action_record::ActualDelivery {
+    fn from(mode: DeliveryMode) -> Self {
+        match mode {
+            DeliveryMode::Foreground => Self::Foreground,
+            _ => Self::Background,
+        }
     }
 }
 
@@ -95,63 +107,6 @@ pub fn brief_foreground_flag(value: Option<&str>) -> bool {
     )
 }
 
-/// The `suggestion` every background refusal carries.
-pub const FOREGROUND_RETRY_SUGGESTION: &str =
-    "Retry this action with delivery_mode:\"foreground\".";
-
-/// Build a structured background-delivery refusal.
-///
-/// The result is an error with `message` as its text. Its structured content
-/// holds `code`, the shared [`FOREGROUND_RETRY_SUGGESTION`], and an
-/// `escalation` that recommends `foreground` for `escalation_reason`, plus
-/// every field of the `fields` object. `fields` cannot override those
-/// contract keys. `effect` is `refused` unless `fields` names the effect of
-/// input that was already sent.
-pub fn background_unavailable_result(
-    message: impl Into<String>,
-    code: &str,
-    escalation_reason: impl Into<String>,
-    fields: Value,
-) -> ToolResult {
-    background_unavailable_result_with_suggestion(
-        message,
-        code,
-        escalation_reason,
-        fields,
-        FOREGROUND_RETRY_SUGGESTION,
-    )
-}
-
-/// Like [`background_unavailable_result`], but `suggestion` replaces the
-/// foreground retry text. Use it when a working background route exists, so the
-/// refusal leads the caller to that route instead of implying the task is
-/// blocked. The foreground `escalation` is still included.
-pub fn background_unavailable_result_with_suggestion(
-    message: impl Into<String>,
-    code: &str,
-    escalation_reason: impl Into<String>,
-    fields: Value,
-    suggestion: &str,
-) -> ToolResult {
-    let mut structured = match fields {
-        Value::Object(fields) => fields,
-        _ => serde_json::Map::new(),
-    };
-    structured
-        .entry("effect")
-        .or_insert_with(|| json!("refused"));
-    structured.insert("code".to_owned(), json!(code));
-    structured.insert("suggestion".to_owned(), json!(suggestion));
-    structured.insert(
-        "escalation".to_owned(),
-        json!({
-            "recommended": "foreground",
-            "reason": escalation_reason.into(),
-        }),
-    );
-    ToolResult::error(message).with_structured(Value::Object(structured))
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -172,6 +127,7 @@ mod tests {
     }
 
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn delivery_mode_parse_fronts_only_on_explicit_foreground() {
@@ -209,76 +165,5 @@ mod tests {
         assert!(
             !DeliveryMode::from_args(&json!({"delivery_mode": "foreground"})).allows_escalation()
         );
-    }
-
-    #[test]
-    fn a_custom_suggestion_replaces_only_the_foreground_retry_text() {
-        let result = background_unavailable_result_with_suggestion(
-            "refused",
-            "background_unavailable",
-            "why",
-            json!({}),
-            "use get_window_state",
-        );
-        let structured = result.structured_content.unwrap();
-        assert_eq!(structured["suggestion"], "use get_window_state");
-        assert_eq!(structured["code"], "background_unavailable");
-        assert_eq!(structured["escalation"]["recommended"], "foreground");
-    }
-
-    #[test]
-    fn background_unavailable_result_is_recorded_as_a_refusal() {
-        let result = background_unavailable_result(
-            "Background delivery is not available.",
-            "background_unavailable",
-            "background input is dropped by this surface",
-            json!({"event_kind": "keystroke"}),
-        );
-        let record = crate::action_record::ActionExecutionRecord::from_legacy(
-            "press_key",
-            &json!({"pid": 1, "window_id": 2, "key": "f5", "delivery_mode": "background"}),
-            result.structured_content.as_ref().unwrap(),
-        )
-        .expect("a background refusal normalizes");
-        let public = record.public_result().expect("a refusal projects");
-        assert_eq!(public.effect, cua_driver_contract::ActionEffect::Refused);
-        assert_eq!(
-            public.error.map(|error| error.code),
-            Some("background_unavailable".to_owned())
-        );
-    }
-
-    #[test]
-    fn background_unavailable_result_carries_the_foreground_escalation() {
-        let result = background_unavailable_result(
-            "Background delivery is not available.",
-            "background_occluded",
-            "the target is occluded",
-            json!({
-                "event_kind": "mouse_click",
-                "code": "forged",
-                "suggestion": "forged",
-            }),
-        );
-        assert_eq!(result.is_error, Some(true));
-        assert_eq!(
-            result.structured_content,
-            Some(json!({
-                "effect": "refused",
-                "code": "background_occluded",
-                "event_kind": "mouse_click",
-                "suggestion": "Retry this action with delivery_mode:\"foreground\".",
-                "escalation": {
-                    "recommended": "foreground",
-                    "reason": "the target is occluded",
-                },
-            }))
-        );
-        match &result.content[0] {
-            crate::protocol::Content::Text { text, .. } => {
-                assert_eq!(text, "Background delivery is not available.")
-            }
-            _ => panic!("expected text content"),
-        }
     }
 }

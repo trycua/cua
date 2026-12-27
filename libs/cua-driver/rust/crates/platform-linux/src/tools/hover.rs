@@ -5,23 +5,24 @@
 
 use super::backend::Native;
 use cua_driver_core::{
-    action_record::{ActionExecutionRecord, ActionTransport},
-    protocol::ToolResult,
+    action_record::ActionTransport,
+    os_backend::{DeliveryOutcome, Refusal},
 };
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::impl_::{
-    foreground_budget, input_error_result, resolve_cursor_key, reveal_pointer_action_for,
-    screenshot_scale, spawn_blocking_bounded,
+    desktop_refusal, foreground_budget, input_refusal, linux_input_refusal, resolve_cursor_key,
+    reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded,
 };
 use super::seat_input;
 use crate::wayland::agent_seat::{self, Action, DeliveryRoute::Background};
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 impl Native {
     pub(super) async fn move_pointer(
         &self,
         hover: cua_driver_core::os_backend::Hover,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Hover {
             call,
             point: (x, y),
@@ -37,10 +38,10 @@ impl Native {
             // what the hover caused (the only way to see a GTK3 tooltip).
             if !wayland {
                 if let Some(dwell) = dwell_ms {
-                    return self.desktop_hover_x11(&call, (xi, yi), dwell).await;
+                    return desktop_hover_x11((xi, yi), dwell).await;
                 }
             }
-            let result = spawn_blocking_bounded("hover", foreground_budget(0), move |req| {
+            let transport = spawn_blocking_bounded("hover", foreground_budget(0), move |req| {
                 // Only the Wayland routes read the input space.
                 let space = if wayland {
                     crate::wayland::DesktopInputSpace::current()?
@@ -49,18 +50,13 @@ impl Native {
                 };
                 crate::desktop::desktop().move_cursor_desktop(req, &space, (xi, yi))
             })
-            .await;
-            return match result {
-                Ok(Ok(transport)) => {
-                    ToolResult::text(format!("Moved the real desktop pointer to ({xi}, {yi})."))
-                        .with_action_record(ActionExecutionRecord::cursor_move(transport, &call))
-                }
-                Ok(Err(error)) if crate::input::foreground::error_code(&error).is_some() => {
-                    input_error_result(error)
-                }
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
+            .await
+            .map_err(Refusal::task)?
+            .map_err(desktop_refusal)?;
+            return Ok(DeliveryOutcome::untargeted(
+                transport,
+                format!("Moved the real desktop pointer to ({xi}, {yi})."),
+            ));
         }
         if let Some(window) = window {
             return self
@@ -68,24 +64,21 @@ impl Native {
                 .await;
         }
         let cursor_id = resolve_cursor_key(&call);
-        crate::overlay::send_command_for(cursor_id.clone(), cursor_overlay::OverlayCommand::Unpin);
+        OVERLAY.send(&cursor_id, OverlayCommand::Unpin);
         // End pointing upper-left (45°) — matches Swift's
         // `AgentCursor.animateAndWait(endAngleDegrees: 45)` convention so the
         // overlay arrow settles to the natural macOS-style pose.
         // Use the acknowledged animation path so a first-ever move seeds and
         // displays the session cursor just as reliably as a coordinate click.
-        reveal_pointer_action_for(&self.state, &cursor_id, x, y, false).await;
-        ToolResult::text(format!(
-            "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1}); the user pointer was unchanged."
-        ))
-        .with_action_record(ActionExecutionRecord::cursor_move(
+        reveal_pointer_action_for(&self.state, &cursor_id, x, y, false);
+        Ok(DeliveryOutcome::untargeted(
             ActionTransport::AgentCursorOverlay,
-            &call,
+            format!(
+                "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1}); the user pointer was unchanged."
+            ),
         ))
     }
-}
 
-impl Native {
     /// `target: {kind: "window", pid, window_id}`: x/y are window screenshot
     /// pixels, as for `click`. Moves the agent cursor over that point and, on
     /// Hyprland, hovers the app there through the lane's agent seat (`HOVER`),
@@ -97,26 +90,20 @@ impl Native {
         xid: u64,
         (mut x, mut y): (f64, f64),
         dwell_ms: Option<u64>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let (shot_x, shot_y) = (x, y);
-        match screenshot_scale(&self.state, call, pid, Some(xid)) {
-            Ok(scale) => {
-                x *= scale;
-                y *= scale;
-            }
-            Err(refusal) => return refusal,
-        }
+        let scale = screenshot_scale(&self.state, call, pid, Some(xid))?;
+        x *= scale;
+        y *= scale;
         let screen = if crate::wayland::is_wayland() {
             let (lx, ly) = (x.round() as i32, y.round() as i32);
-            match tokio::task::spawn_blocking(move || {
+            let aimed = tokio::task::spawn_blocking(move || {
                 crate::wayland::window_local_to_output(xid, lx, ly)
             })
             .await
-            {
-                Ok(Ok(aimed)) => Some((aimed.point.0 as f64, aimed.point.1 as f64)),
-                Ok(Err(error)) => return input_error_result(error),
-                Err(error) => return ToolResult::error(format!("Task error: {error}")),
-            }
+            .map_err(Refusal::task)?
+            .map_err(input_refusal)?;
+            Some((aimed.point.0 as f64, aimed.point.1 as f64))
         } else {
             tokio::task::spawn_blocking(move || super::impl_::window_local_to_screen(xid, x, y))
                 .await
@@ -124,34 +111,27 @@ impl Native {
                 .and_then(Result::ok)
         };
         let cursor_id = resolve_cursor_key(call);
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
         if let Some((sx, sy)) = screen {
-            reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false).await;
+            reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false);
         }
-        let moved = format!(
+        let over = format!(
             "Agent cursor '{cursor_id}' moved over window {xid} at ({shot_x:.0}, {shot_y:.0})"
         );
-        let delivery = call.delivery;
         if !crate::wayland::is_wayland() {
-            if let Some((sx, sy)) = screen {
-                return self
-                    .hover_x11(call, pid, xid, (shot_x, shot_y), (sx, sy), dwell_ms, &moved)
-                    .await;
+            if let Some(screen) = screen {
+                return hover_x11(cursor_id, pid, xid, screen, dwell_ms, &over).await;
             }
         }
-        if seat_input::route(delivery) != Some(Background) {
-            return window_hover_result(&moved, call, HoverOutcome::Unavailable);
+        if seat_input::route(call.delivery) != Some(Background) {
+            return Ok(window_hover(&over, HoverOutcome::Unavailable));
         }
         let owner = call.named_cursor().map(str::to_owned);
         let hover = Action::Hover { x, y };
-        let (_cancellation, dispatch) = match seat_input::spawn(call, Background, move |cancel| {
+        let Ok((_cancellation, dispatch)) = seat_input::spawn(call, Background, move |cancel| {
             agent_seat::execute(owner, (pid, xid), hover.into(), Background, None, cancel)
-        }) {
-            Ok(dispatch) => dispatch,
-            Err(_) => return window_hover_result(&moved, call, HoverOutcome::Unavailable),
+        }) else {
+            return Ok(window_hover(&over, HoverOutcome::Unavailable));
         };
         let outcome = match dispatch.await {
             Ok(Ok(reply)) if reply["ok"] == true => HoverOutcome::Delivered,
@@ -159,92 +139,65 @@ impl Native {
             Ok(Err(error)) => HoverOutcome::Unknown(error.to_string()),
             Err(error) => HoverOutcome::Unknown(error.to_string()),
         };
-        window_hover_result(&moved, call, outcome)
+        Ok(window_hover(&over, outcome))
     }
+}
 
-    /// `scope: "desktop"` with `dwell_ms` on X11: a real-pointer hover with the
-    /// same atomic observation as the background hover.
-    async fn desktop_hover_x11(
-        &self,
-        call: &cua_driver_core::call::Call,
-        at: (i32, i32),
-        dwell_ms: u64,
-    ) -> ToolResult {
-        let hover = crate::input::VirtualPointerHover {
-            target_window: 0,
-            x: at.0,
-            y: at.1,
-            dwell_ms: crate::input::clamp_hover_dwell(Some(dwell_ms)),
-        };
-        let budget = foreground_budget(0) + std::time::Duration::from_millis(hover.dwell_ms);
-        let observed = spawn_blocking_bounded("hover", budget, move |req| {
-            crate::input::send_real_pointer_hover(req, &hover)
+/// `scope: "desktop"` with `dwell_ms` on X11: a real-pointer hover with the
+/// same atomic observation as the background hover.
+async fn desktop_hover_x11(at: (i32, i32), dwell_ms: u64) -> Result<DeliveryOutcome, Refusal> {
+    let hover = crate::input::VirtualPointerHover {
+        target_window: 0,
+        x: at.0,
+        y: at.1,
+        dwell_ms: crate::input::clamp_hover_dwell(Some(dwell_ms)),
+    };
+    let budget = foreground_budget(0) + std::time::Duration::from_millis(hover.dwell_ms);
+    let observed = spawn_blocking_bounded("hover", budget, move |req| {
+        crate::input::send_real_pointer_hover(req, &hover)
+    })
+    .await
+    .map_err(Refusal::task)?
+    .map_err(|error| hover_refusal(error, "desktop hover"))?;
+    let over = format!("Moved the real desktop pointer to ({}, {})", at.0, at.1);
+    Ok(x11_hover(&over, &observed, &[]))
+}
+
+/// X11: hover through a second XInput2 master pointer (background) or the
+/// user's real pointer (foreground), dwell, and return what it caused.
+async fn hover_x11(
+    cursor_id: String,
+    pid: u32,
+    xid: u64,
+    screen: (f64, f64),
+    dwell_ms: Option<u64>,
+    over: &str,
+) -> Result<DeliveryOutcome, Refusal> {
+    let hover = crate::input::VirtualPointerHover {
+        target_window: xid,
+        x: screen.0.round() as i32,
+        y: screen.1.round() as i32,
+        dwell_ms: crate::input::clamp_hover_dwell(dwell_ms),
+    };
+    let budget = foreground_budget(0) + std::time::Duration::from_millis(hover.dwell_ms);
+    let observed = spawn_blocking_bounded("hover", budget, move |req| {
+        crate::input::focus_guard::guarded(req, Some(pid), || {
+            crate::input::send_virtual_pointer_hover(req, &cursor_id, &hover)
         })
-        .await;
-        match observed {
-            Ok(Ok(obs)) => {
-                let moved = format!("Moved the real desktop pointer to ({}, {})", at.0, at.1);
-                x11_hover_result(
-                    &moved,
-                    call,
-                    (f64::from(at.0), f64::from(at.1)),
-                    (f64::from(at.0), f64::from(at.1)),
-                    &obs,
-                    &[],
-                )
-            }
-            Ok(Err(error)) => hover_error_result(error, "desktop hover"),
-            Err(error) => ToolResult::error(format!("Task error: {error}")),
-        }
-    }
-
-    /// X11: hover through a second XInput2 master pointer (background) or the
-    /// user's real pointer (foreground), dwell, and return what it caused.
-    #[allow(clippy::too_many_arguments)]
-    async fn hover_x11(
-        &self,
-        call: &cua_driver_core::call::Call,
-        pid: u32,
-        xid: u64,
-        shot: (f64, f64),
-        screen: (f64, f64),
-        dwell_ms: Option<u64>,
-        moved: &str,
-    ) -> ToolResult {
-        let hover = crate::input::VirtualPointerHover {
-            target_window: xid,
-            x: screen.0.round() as i32,
-            y: screen.1.round() as i32,
-            dwell_ms: crate::input::clamp_hover_dwell(dwell_ms),
-        };
-        let cursor_id = resolve_cursor_key(call);
-        let dwell = hover.dwell_ms;
-        let observed = spawn_blocking_bounded(
-            "hover",
-            foreground_budget(0) + std::time::Duration::from_millis(dwell),
-            move |req| {
-                crate::input::focus_guard::guarded(req, Some(pid), || {
-                    crate::input::send_virtual_pointer_hover(req, &cursor_id, &hover)
-                })
-                .map(|(observation, _)| observation)
-            },
-        )
-        .await;
-        let obs = match observed {
-            Ok(Ok(obs)) => obs,
-            Ok(Err(error)) => return hover_error_result(error, moved),
-            Err(error) => return ToolResult::error(format!("Task error: {error}")),
-        };
-        // Tooltip text from the accessibility tree, when a popup appeared.
-        let texts = if obs.popups.is_empty() {
-            Vec::new()
-        } else {
-            tokio::task::spawn_blocking(move || crate::atspi::tooltip_texts(pid))
-                .await
-                .unwrap_or_default()
-        };
-        x11_hover_result(moved, call, shot, screen, &obs, &texts)
-    }
+        .map(|(observation, _)| observation)
+    })
+    .await
+    .map_err(Refusal::task)?
+    .map_err(|error| hover_refusal(error, over))?;
+    // Tooltip text from the accessibility tree, when a popup appeared.
+    let texts = if observed.popups.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || crate::atspi::tooltip_texts(pid))
+            .await
+            .unwrap_or_default()
+    };
+    Ok(x11_hover(over, &observed, &texts))
 }
 
 #[derive(Debug, PartialEq)]
@@ -262,91 +215,61 @@ enum HoverOutcome {
 /// What to tell the agent after a window-target move. An app that saw no
 /// hover must be named as such: the 6 Nov Omarchy run showed agents trusting
 /// an overlay-only move and clicking without the hover the task needed.
-fn window_hover_result(
-    moved: &str,
-    call: &cua_driver_core::call::Call,
-    outcome: HoverOutcome,
-) -> ToolResult {
-    let delivered = match &outcome {
-        HoverOutcome::Delivered => Some(true),
-        HoverOutcome::Unavailable => Some(false),
-        HoverOutcome::Unknown(_) => None,
-    };
-    let (text, transport) = match outcome {
-        HoverOutcome::Delivered => (
+fn window_hover(over: &str, outcome: HoverOutcome) -> DeliveryOutcome {
+    match outcome {
+        HoverOutcome::Delivered => DeliveryOutcome::untargeted(
+            ActionTransport::LinuxHyprlandIsolatedInput,
             format!(
-                "{moved}, and hovered the app there through Cua's own input seat; the user's \
+                "{over}, and hovered the app there through Cua's own input seat; the user's \
                  pointer, focus and windows did not change. Hover styles, hover-only controls \
                  and tooltips react to it. Call get_window_state to see them."
             ),
-            ActionTransport::LinuxHyprlandIsolatedInput,
         ),
-        HoverOutcome::Unknown(error) => (
+        HoverOutcome::Unknown(error) => DeliveryOutcome::untargeted(
+            ActionTransport::LinuxHyprlandIsolatedInput,
             format!(
-                "{moved}. The background hover may or may not have reached the app ({error}); \
+                "{over}. The background hover may or may not have reached the app ({error}); \
                  read the window again before relying on it."
             ),
-            ActionTransport::LinuxHyprlandIsolatedInput,
         ),
-        HoverOutcome::Unavailable => (
-            format!("{moved}; the user's pointer did not move.{NO_HOVER_NOTE}"),
+        HoverOutcome::Unavailable => DeliveryOutcome::untargeted(
             ActionTransport::AgentCursorOverlay,
+            format!("{over}; the user's pointer did not move.{NO_HOVER_NOTE}"),
         ),
-    };
-    let structured = match delivered {
-        Some(true) => json!({"ok": true, "hover_delivered": true}),
-        Some(false) => json!({
-            "ok": true,
-            "hover_delivered": false,
-            "code": "hover_unavailable",
-            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, hover with scope=desktop and dwell_ms (moves the user's pointer)."
-        }),
-        None => json!({"ok": true, "hover_delivered": null}),
-    };
-    ToolResult::text(text)
-        .with_structured(structured)
-        .with_action_record(ActionExecutionRecord::cursor_move(transport, call))
+    }
 }
 
 /// Refusals of the X11 hover keep the click route's codes: an occluded or
 /// out-of-window point is refused before any input is sent.
-fn hover_error_result(error: anyhow::Error, moved: &str) -> ToolResult {
-    let mut result = super::impl_::linux_input_error(error);
-    if let Some(structured) = result.structured_content.as_mut() {
-        structured["hover_delivered"] = json!(false);
-        structured["moved_overlay"] = json!(moved);
-    } else {
-        result = result.with_structured(json!({"hover_delivered": false, "code": "hover_failed"}));
+fn hover_refusal(error: anyhow::Error, over: &str) -> Refusal {
+    match linux_input_refusal(error) {
+        Refusal::Failed(error) => Refusal::other(
+            "hover_failed",
+            error.to_string(),
+            json!({ "hover_delivered": false }),
+        ),
+        refusal => refusal
+            .with("hover_delivered", false)
+            .with("moved_overlay", over),
     }
-    result
 }
 
 /// What the agent reads after an X11 hover: one atomic observation, so no
 /// later call has to assume where a pointer was left.
-fn x11_hover_result(
-    moved: &str,
-    call: &cua_driver_core::call::Call,
-    shot: (f64, f64),
-    screen: (f64, f64),
+fn x11_hover(
+    over: &str,
     obs: &crate::input::HoverObservation,
     tooltip_text: &[String],
-) -> ToolResult {
-    use cua_driver_core::protocol::Content;
+) -> DeliveryOutcome {
     let foreground = obs.hover_device_id.is_none();
-    let popups: Vec<Value> = obs
-        .popups
-        .iter()
-        .map(|hover| hover.popup.to_json())
-        .collect();
-    let real_pointer_moved_by_driver = foreground;
     let mut text = if foreground {
         format!(
-            "{moved}; moved the user's REAL pointer there (scope desktop) and waited {} ms.",
+            "{over}; moved the user's REAL pointer there (scope desktop) and waited {} ms.",
             obs.dwelled_ms
         )
     } else {
         format!(
-            "{moved}, and hovered the app there through Cua's own second pointer, then waited {} ms; \
+            "{over}, and hovered the app there through Cua's own second pointer, then waited {} ms; \
              the user's pointer, focus and windows did not change.",
             obs.dwelled_ms
         )
@@ -394,40 +317,16 @@ fn x11_hover_result(
         " This pointer is not held for you: a later click or type call must carry its own target \
          (element_token or x/y); read hover-revealed controls with get_window_state now.",
     );
-    let mut structured = json!({
-        "ok": true,
-        "hover_delivered": true,
-        "path": obs.path,
-        "hover_pointer": if foreground { Value::Null } else { json!(obs.hover_device_id) },
-        "real_pointer_moved_by_driver": real_pointer_moved_by_driver,
-        "user_pointer_before": obs.core_pointer_before.map(|p| json!([p.0, p.1])),
-        "user_pointer_after": obs.core_pointer_after.map(|p| json!([p.0, p.1])),
-        "dwell_ms": obs.dwelled_ms,
-        "focus_unchanged": obs.effect.focus_unchanged,
-        "region_changed_pct": obs.effect.region_diff_pct,
-        "popups": popups,
-        "tooltip_text": tooltip_text,
-        "window_point": [shot.0.round() as i64, shot.1.round() as i64],
-        "screen_point": [screen.0.round() as i64, screen.1.round() as i64],
-    });
-    if obs.effect.focus_unchanged {
-        structured["focus_changed"] = json!(false);
-    }
     let transport = if foreground {
         ActionTransport::LinuxXTest
     } else {
         ActionTransport::LinuxX11MpxUinput
     };
-    let mut result = ToolResult::text(text).with_structured(structured);
-    use base64::Engine as _;
-    for popup in &obs.popups {
-        if let Some(png) = &popup.png {
-            result.content.push(Content::image_png(
-                base64::engine::general_purpose::STANDARD.encode(png),
-            ));
-        }
-    }
-    result.with_action_record(ActionExecutionRecord::cursor_move(transport, call))
+    let shown = obs.popups.iter().filter_map(|popup| popup.png.as_deref());
+    shown.fold(
+        DeliveryOutcome::untargeted(transport, text),
+        DeliveryOutcome::image,
+    )
 }
 
 /// What a window-target move that delivered no hover means for the agent.
@@ -437,8 +336,8 @@ const NO_HOVER_NOTE: &str = " The app saw no hover: only the drawn agent cursor 
      real pointer, so use it only when nobody is using this screen.";
 
 #[cfg(test)]
-mod x11_hover_result_tests {
-    use super::x11_hover_result;
+mod hover_outcome_tests {
+    use super::*;
     use crate::input::{HoverObservation, HoverPopup, PopupWindow};
 
     fn observation(foreground: bool) -> HoverObservation {
@@ -457,100 +356,62 @@ mod x11_hover_result_tests {
             }],
             dwelled_ms: 620,
             hover_device_id: (!foreground).then_some(14),
-            path: if foreground {
-                crate::input::REAL_HOVER_PATH
-            } else {
-                crate::input::MPX_HOVER_PATH
-            },
             ..Default::default()
         }
     }
 
-    fn text(result: &cua_driver_core::protocol::ToolResult) -> String {
-        serde_json::to_string(&result.content).unwrap()
-    }
-
     #[test]
     fn background_hover_reports_tooltip_text_and_never_the_users_pointer() {
-        let result = x11_hover_result(
-            "moved",
-            &Default::default(),
-            (10.0, 20.0),
-            (110.0, 220.0),
-            &observation(false),
-            &["AB-1234".to_owned()],
-        );
-        let text = text(&result);
-        assert!(text.contains("Tooltip text: \\\"AB-1234"), "{text}");
+        let outcome = x11_hover("moved", &observation(false), &["AB-1234".to_owned()]);
+        let text = &outcome.summary;
+        assert!(text.contains("Tooltip text: \"AB-1234"), "{text}");
         assert!(text.contains("did not change"), "{text}");
         assert!(text.contains("must carry its own target"), "{text}");
         assert!(!text.contains("REAL pointer"), "{text}");
         // The popup's pixels ride along as an image.
-        assert!(text.contains("\"image\""), "{text}");
-        let structured = result.structured_content.unwrap();
-        assert_eq!(structured["real_pointer_moved_by_driver"], false);
-        assert_eq!(structured["path"], crate::input::MPX_HOVER_PATH);
+        let shown = serde_json::to_string(&outcome.more).unwrap();
+        assert!(shown.contains("\"image\""), "{shown}");
+        assert_eq!(outcome.record.transport, ActionTransport::LinuxX11MpxUinput);
     }
 
     #[test]
     fn foreground_hover_says_it_moved_the_real_pointer() {
-        let result = x11_hover_result(
-            "moved",
-            &Default::default(),
-            (10.0, 20.0),
-            (110.0, 220.0),
-            &observation(true),
-            &[],
-        );
-        assert!(text(&result).contains("REAL pointer"));
-        let structured = result.structured_content.unwrap();
-        assert_eq!(structured["real_pointer_moved_by_driver"], true);
-    }
-}
-
-#[cfg(test)]
-mod window_hover_result_tests {
-    use super::{window_hover_result, HoverOutcome};
-    use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport};
-
-    fn text(outcome: HoverOutcome, transport: ActionTransport) -> String {
-        let result = window_hover_result("moved", &Default::default(), outcome);
-        assert_eq!(
-            result.action_record,
-            Some(ActionExecutionRecord::cursor_move(
-                transport,
-                &Default::default()
-            ))
-        );
-        serde_json::to_string(&result.content).unwrap()
+        let outcome = x11_hover("moved", &observation(true), &[]);
+        assert!(outcome.summary.contains("REAL pointer"));
+        assert_eq!(outcome.record.transport, ActionTransport::LinuxXTest);
     }
 
     #[test]
-    fn delivered_hover_names_its_route() {
-        let text = text(
-            HoverOutcome::Delivered,
-            ActionTransport::LinuxHyprlandIsolatedInput,
-        );
-        assert!(text.contains("through Cua's own input seat"), "{text}");
-    }
-
-    #[test]
-    fn an_overlay_only_move_says_the_app_saw_no_hover() {
-        let text = text(
-            HoverOutcome::Unavailable,
-            ActionTransport::AgentCursorOverlay,
-        );
-        assert!(text.contains("saw no hover"), "{text}");
-    }
-
-    #[test]
-    fn an_uncertain_dispatch_is_not_reported_as_no_hover() {
-        let text = text(
-            HoverOutcome::Unknown("timeout".into()),
-            ActionTransport::LinuxHyprlandIsolatedInput,
-        );
-        assert!(text.contains("may or may not have reached"), "{text}");
-        assert!(!text.contains("saw no hover"), "{text}");
+    fn a_window_hover_says_whether_the_app_saw_it() {
+        use ActionTransport::{AgentCursorOverlay, LinuxHyprlandIsolatedInput};
+        for (outcome, transport, said) in [
+            (
+                HoverOutcome::Delivered,
+                LinuxHyprlandIsolatedInput,
+                "through Cua's own input seat",
+            ),
+            (
+                HoverOutcome::Unavailable,
+                AgentCursorOverlay,
+                "saw no hover",
+            ),
+            (
+                HoverOutcome::Unknown("timeout".into()),
+                LinuxHyprlandIsolatedInput,
+                "may or may not have reached",
+            ),
+        ] {
+            let unavailable = outcome == HoverOutcome::Unavailable;
+            let hover = window_hover("moved", outcome);
+            assert_eq!(hover.record.transport, transport);
+            assert_eq!(
+                hover.record.actual_delivery,
+                Some(cua_driver_core::action_record::ActualDelivery::NotApplicable)
+            );
+            let text = &hover.summary;
+            assert!(text.contains(said), "{text}");
+            assert_eq!(text.contains("saw no hover"), unavailable, "{text}");
+        }
     }
 }
 
@@ -558,16 +419,16 @@ mod window_hover_result_tests {
 mod session_cursor_target_tests {
     use super::super::impl_::ToolState;
     use super::reveal_pointer_action_for;
-    #[tokio::test]
-    async fn pointer_position_survives_an_unavailable_overlay() {
+    #[test]
+    fn pointer_position_survives_an_unavailable_overlay() {
         let state = ToolState::new();
-        reveal_pointer_action_for(&state, "no-renderer", 123.0, 456.0, true).await;
+        reveal_pointer_action_for(&state, "no-renderer", 123.0, 456.0, true);
 
         let cursor = state
             .cursor_registry
             .get("no-renderer")
             .expect("pointer action records its position independently of rendering");
-        assert!(cursor.config.enabled, "input must revive its agent cursor");
-        assert_eq!(cursor.x.zip(cursor.y), Some((123.0, 456.0)));
+        assert!(cursor.enabled, "input must revive its agent cursor");
+        assert_eq!(cursor.position, Some((123.0, 456.0)));
     }
 }

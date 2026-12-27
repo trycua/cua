@@ -91,8 +91,6 @@ LANES = {
         "sample": "examples/infinite-canvas-swift",
         "inputs": COMMON + (
             "examples/infinite-canvas-swift/",
-            # scripts/sync-cursor-assets.sh --check compares the sample's copy.
-            "libs/cua-driver/rust/crates/cursor-overlay/assets/",
             ".github/workflows/ci-infinite-canvas-swift.yml",
         ),
     },

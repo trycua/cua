@@ -56,7 +56,6 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
 
     linux_runtime = (
         "cua-driver",
-        "cua-cursor-theme",
         "libcua_driver_sdk.so",
         "cua_driver_node_runtime.node",
         "cua_driver_abi.h",
@@ -69,10 +68,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
     )
     linux_payload = linux_runtime + linux_helper
     linux_binaries = linux_runtime[:-1]
-    linux_cli_runtime = (
-        "cua-driver",
-        "cua-cursor-theme",
-    )
+    linux_cli_runtime = ("cua-driver",)
     linux_cli_payload = linux_cli_runtime + linux_helper + ("LICENSE", "THIRD_PARTY_NOTICES.md")
     for arch in ("x86_64", "arm64"):
         stage = f"cua-driver-rs-{version}-linux-{arch}"
@@ -81,10 +77,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
                 ArchiveContract(
                     f"{stage}.tar.gz",
                     tuple(f"{stage}/{member}" for member in (*linux_payload, "LICENSE", "THIRD_PARTY_NOTICES.md")),
-                    (
-                        f"{stage}/cua-driver",
-                        f"{stage}/cua-cursor-theme",
-                    ),
+                    (f"{stage}/cua-driver",),
                     binary_members=tuple(
                         f"{stage}/{member}" for member in linux_binaries
                     ),
@@ -93,7 +86,7 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
                 ArchiveContract(
                     f"{stage}-binary.tar.gz",
                     linux_payload,
-                    ("cua-driver", "cua-cursor-theme"),
+                    ("cua-driver",),
                     binary_members=linux_binaries,
                     binary_format="elf",
                 ),
@@ -109,7 +102,6 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
 
     windows_payload = (
         "cua-driver.exe",
-        "cua-cursor-theme.exe",
         "cua-driver-uia.exe",
         "cua_driver_sdk.dll",
         "cua_driver_node_runtime.node",
@@ -117,7 +109,6 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
     )
     windows_cli_binaries = (
         "cua-driver.exe",
-        "cua-cursor-theme.exe",
         "cua-driver-uia.exe",
     )
     for arch in ("x86_64", "arm64"):
@@ -155,14 +146,12 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
 
     macos_payload = (
         "cua-driver",
-        "cua-cursor-theme",
         "libcua_driver_sdk.dylib",
         "cua_driver_node_runtime.node",
         "cua_driver_abi.h",
         "CuaDriver.app/Contents/Info.plist",
         "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
-        "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
         "CuaDriver.app/Contents/Resources/AppIcon.icns",
     )
     macos_optional = (
@@ -172,12 +161,10 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
     )
     macos_binaries = (
         "cua-driver",
-        "cua-cursor-theme",
         "libcua_driver_sdk.dylib",
         "cua_driver_node_runtime.node",
         "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
-        "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
     )
     for label in ("darwin-arm64", "darwin-x86_64", "darwin-universal"):
         stage = f"cua-driver-rs-{version}-{label}"
@@ -187,10 +174,8 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
                 tuple(f"{stage}/{member}" for member in (*macos_payload, "LICENSE", "THIRD_PARTY_NOTICES.md")),
                 (
                     f"{stage}/cua-driver",
-                    f"{stage}/cua-cursor-theme",
                     f"{stage}/CuaDriver.app/Contents/Helpers/cua-launch-helper",
                     f"{stage}/CuaDriver.app/Contents/MacOS/cua-driver",
-                    f"{stage}/CuaDriver.app/Contents/MacOS/cua-cursor-theme",
                 ),
                 tuple(f"{stage}/{member}" for member in macos_optional),
                 tuple(f"{stage}/{member}" for member in macos_binaries),
@@ -202,13 +187,11 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
         "CuaDriver.app/Contents/Info.plist",
         "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
-        "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
         "CuaDriver.app/Contents/Resources/AppIcon.icns",
     )
     macos_app_binaries = (
         "CuaDriver.app/Contents/Helpers/cua-launch-helper",
         "CuaDriver.app/Contents/MacOS/cua-driver",
-        "CuaDriver.app/Contents/MacOS/cua-cursor-theme",
     )
     for arch in ("arm64", "x86_64"):
         cli_stage = f"cua-driver-rs-{version}-darwin-{arch}-cli"
@@ -232,15 +215,13 @@ def release_contracts(version: str) -> tuple[ArchiveContract, ...]:
                 f"cua-driver-rs-{version}-darwin-{variant}-binary.tar.gz",
                 (
                     "cua-driver",
-                    "cua-cursor-theme",
                     "libcua_driver_sdk.dylib",
                     "cua_driver_node_runtime.node",
                     "cua_driver_abi.h",
                 ),
-                ("cua-driver", "cua-cursor-theme"),
+                ("cua-driver",),
                 binary_members=(
                     "cua-driver",
-                    "cua-cursor-theme",
                     "libcua_driver_sdk.dylib",
                     "cua_driver_node_runtime.node",
                 ),

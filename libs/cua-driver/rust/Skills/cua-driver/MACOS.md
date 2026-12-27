@@ -649,7 +649,7 @@ window that another app's window covers:
 - A native popup button (`AXPopUpButton`): AppKit lists its items only
   while the menu is open. `set_value` chooses the item by typing its title
   into the closed popup (AppKit type-select) when the app takes it, and
-  reads the popup back (`popup_route: "type_select"`). AppKit applies
+  reads the popup back. AppKit applies
   type-select only in an app it counts as active, which a background app
   usually is not, so for the length of the typing the driver makes it
   count itself active with AppKit's own activation event, sent to that app
@@ -681,8 +681,8 @@ If the user agrees to the window coming forward, call `bring_to_front`
 for it first; the menu then opens normally. A menu that is already open,
 or a window that already sits above every other app's window, is used as
 before. If an app still raises its window or activates itself during
-`set_value`, Cua Driver puts the user's window back and the result says so
-in `user_disturbance`.
+`set_value`, Cua Driver puts the user's window back and the result text
+says so.
 
 ### Apps that activate themselves
 
@@ -897,8 +897,8 @@ LibreOffice Calc cells ignore the write too, so `set_value` on a Calc cell
 does not write AXValue. It goes to the cell through the Name Box with keys
 posted to the window (Cmd+Shift+F5, the address, Return), types the value
 and Return, and reads the cell back, with LibreOffice left in the
-background. An empty value clears the cell. The result has `path:"keys"`,
-the `cell` address and `cell_value`, what the cell reads after the write.
+background. An empty value clears the cell. The result text names the cell
+and what it reads after the write.
 When Calc changes the entry (AutoCorrect capitalising a word, a number or
 date format, a formula's result) the result is `unverifiable`. `set_value` on the Name Box (the combo box named after the
 current cell) takes a cell address and goes there. One call fills one

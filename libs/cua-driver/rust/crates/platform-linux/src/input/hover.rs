@@ -141,12 +141,12 @@ fn crop_popup(popup: &PopupWindow) -> Option<Vec<u8>> {
     .ok()
 }
 
-/// New popups the hover may have caused: not the driver's own cursor overlay
-/// (a full-screen override-redirect window titled `Cua.AgentCursorOverlay.*`).
+/// New popups the hover may have caused: not the driver's own cursor windows,
+/// which are override-redirect like a popup.
 fn hover_popups(before: &[PopupWindow], after: Vec<PopupWindow>) -> Vec<PopupWindow> {
     new_popups(before, after)
         .into_iter()
-        .filter(|popup| !popup.title.starts_with("Cua."))
+        .filter(|popup| !crate::overlay::is_overlay_title(&popup.title))
         .collect()
 }
 
@@ -224,7 +224,7 @@ fn dwell_and_observe(
     let popups = effect
         .popups
         .iter()
-        .filter(|popup| !popup.title.starts_with("Cua."))
+        .filter(|popup| !crate::overlay::is_overlay_title(&popup.title))
         .cloned()
         .map(|popup| HoverPopup {
             png: crop_popup(&popup),
@@ -387,7 +387,7 @@ mod tests {
         let before = vec![popup(1, "menu")];
         let after = vec![
             popup(1, "menu"),
-            popup(2, "Cua.AgentCursorOverlay.default"),
+            popup(2, "Cua.AgentCursorOverlay"),
             popup(3, ""),
         ];
         let seen = hover_popups(&before, after);

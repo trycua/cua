@@ -495,6 +495,11 @@ impl Camera {
         }
     }
 
+    /// Whether the window's own repaints reach the desktop state.
+    pub fn streams(&self) -> bool {
+        self.backend != "sampled"
+    }
+
     pub fn ended(&self) -> bool {
         self.worker.is_finished()
             || self.film.borrow().ended

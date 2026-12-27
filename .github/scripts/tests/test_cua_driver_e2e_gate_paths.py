@@ -28,7 +28,6 @@ R = "libs/cua-driver/rust/crates/"
         R + "app/CHANGELOG\n",
         R + "app/notes.md\n",
         R + "app/README.MD",
-        R + "cua-cursor-motion/src/lib.rs",
         R + "platform-macos/src/cursor/mod.rs",
         R + "platform-macos/src/key_focus_guard.rs",
         R + "platform-macos/src/focus_steal.rs",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::events::AxWait;
 use crate::tools::set_window_frame::parking;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -10,7 +11,6 @@ use core_graphics::display::{
     CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
     CGConfigureOption, CGDisplay, CGDisplayBounds, CGDisplayConfigRef, CGDisplayMode, CGError,
 };
-use cua_driver_core::pacing::poll_until;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, msg_send_id, sel};
@@ -26,7 +26,6 @@ const VENDOR_ID: u32 = 0x0505;
 const PRODUCT_ID: u32 = 0x5678;
 const GLOBAL_QUEUE_PRIORITY_HIGH: isize = 2;
 const DISPLAY_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const DISPLAY_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 extern "C" {
     fn CGGetOnlineDisplayList(max_displays: u32, displays: *mut u32, count: *mut u32) -> i32;
@@ -647,13 +646,14 @@ fn saved_mode_matches(saved: Option<&CGDisplayMode>, current: Option<&CGDisplayM
 }
 
 fn wait_for_online(id: u32) -> Result<(), String> {
-    poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
-        let online = CGDisplay::new(id).is_online()
-            && bounds_of(id).width > 0.0
-            && bounds_of(id).height > 0.0;
-        online.then_some(())
-    })
-    .ok_or_else(|| format!("agent display {id} did not come online"))
+    AxWait::for_displays()
+        .until(DISPLAY_WAIT_TIMEOUT, |_| {
+            let online = CGDisplay::new(id).is_online()
+                && bounds_of(id).width > 0.0
+                && bounds_of(id).height > 0.0;
+            online.then_some(())
+        })
+        .ok_or_else(|| format!("agent display {id} did not come online"))
 }
 
 fn has_size(info: &DisplayInfo, width: u32, height: u32) -> bool {
@@ -667,18 +667,20 @@ fn ensure_size(handle: &Handle, id: u32, width: u32, height: u32) -> Result<(), 
     if has_size(&bounds_of(id), width, height) {
         return Ok(());
     }
+    let wait = AxWait::for_displays();
     unsafe { apply_mode(&handle.0, width, height)? };
-    poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
+    wait.until(DISPLAY_WAIT_TIMEOUT, |_| {
         has_size(&bounds_of(id), width, height).then_some(())
     })
     .ok_or_else(|| format!("agent display {id} did not switch to {width}x{height}"))
 }
 
 fn wait_for_offline(id: u32) -> bool {
-    poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
-        (!CGDisplay::new(id).is_online()).then_some(())
-    })
-    .is_some()
+    AxWait::for_displays()
+        .until(DISPLAY_WAIT_TIMEOUT, |_| {
+            (!CGDisplay::new(id).is_online()).then_some(())
+        })
+        .is_some()
 }
 
 fn round_coord(value: f64) -> i32 {
@@ -858,11 +860,12 @@ mod tests {
         remove(first.display_id).unwrap();
         restore.owned.clear();
         assert!(
-            poll_until(DISPLAY_WAIT_TIMEOUT, DISPLAY_WAIT_POLL, || {
-                let online = online_display_serials().ok()?;
-                (!online.contains(&serial)).then_some(())
-            })
-            .is_some(),
+            AxWait::for_displays()
+                .until(DISPLAY_WAIT_TIMEOUT, |_| {
+                    let online = online_display_serials().ok()?;
+                    (!online.contains(&serial)).then_some(())
+                })
+                .is_some(),
             "serial {serial} stayed in the online display list"
         );
 

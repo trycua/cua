@@ -48,18 +48,19 @@
 # Flags that take a value, copied from VALUE_FLAGS in
 # libs/cua-driver/rust/crates/cua-driver/src/cli.rs so the subcommand is
 # found the way the CLI finds it. A test keeps the two lists equal.
-CUA_DRIVER_VALUE_FLAGS=" --cursor-theme --cursor-reduced-motion --glide-ms --dwell-ms \
+CUA_DRIVER_VALUE_FLAGS=" --cursor-reduced-motion \
 --idle-hide-ms --screenshot-out-file --client --socket \
 --permission-mode --grant --browser --ttl --capability-manifest \
 --pid-file --expected-pid --type --host-bundle-id --pid --strategy \
 --window-id --session --profile-mode --profile-name --archive \
---image --image-format --image-quality --capture --style --timing \
---effects --server --label "
+--image --image-format --image-quality --capture \
+--server --label "
 
 # Value flags the CLI has since removed. A daemon an older release started
 # can still be running with one on its command line, and it must still be
 # found so upgrade and uninstall stop it.
-CUA_DRIVER_REMOVED_VALUE_FLAGS=" --session-policy --experimental-pip-geometry "
+CUA_DRIVER_REMOVED_VALUE_FLAGS=" --session-policy --experimental-pip-geometry \
+--cursor-theme --glide-ms --dwell-ms "
 
 # Linux: true when pid runs `cua-driver serve`, judged by its first
 # positional argument so an `mcp` client whose socket path contains

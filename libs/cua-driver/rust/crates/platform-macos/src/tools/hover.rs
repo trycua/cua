@@ -6,17 +6,18 @@
 use super::backend::Native;
 use crate::windows::Cover;
 use cua_driver_core::{
-    action_record::{ActionExecutionRecord, ActionTransport},
+    action_record::ActionTransport,
     background_input::refusal_codes::WINDOW_NOT_FOUND,
     desktop_state::{spawn_blocking, Window},
-    protocol::ToolResult,
+    os_backend::{DeliveryOutcome, Refusal},
 };
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 impl Native {
     pub(super) async fn move_pointer(
         &self,
         hover: cua_driver_core::os_backend::Hover,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Hover {
             call,
             point: (x, y),
@@ -26,11 +27,7 @@ impl Native {
         } = hover;
         if desktop {
             let (x, y) = super::desktop_screenshot_point(x, y);
-            if let Some(refusal) =
-                super::desktop_pointer_guard::check("hover", &call, vec![(x, y)]).await
-            {
-                return refusal;
-            }
+            super::desktop_pointer_guard::check("hover", &call, vec![(x, y)]).await?;
             let result =
                 spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y)).await;
             let note = spawn_blocking(move || inactive_app_under_point(x, y))
@@ -40,17 +37,16 @@ impl Native {
                 .map(|app| inactive_app_note(&app))
                 .unwrap_or_default();
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Moved the real desktop pointer to ({x:.1}, {y:.1}).{note}"
-                ))
-                .with_action_record(ActionExecutionRecord::cursor_move(
+                Ok(Ok(())) => Ok(DeliveryOutcome::untargeted(
                     ActionTransport::MacosCgEventHid,
-                    &call,
+                    format!("Moved the real desktop pointer to ({x:.1}, {y:.1}).{note}"),
                 )),
-                Ok(Err(error)) => {
-                    ToolResult::error(format!("desktop pointer move failed: {error}"))
-                }
-                Err(error) => ToolResult::error(format!("desktop pointer task failed: {error}")),
+                Ok(Err(error)) => Err(Refusal::failed(format!(
+                    "desktop pointer move failed: {error}"
+                ))),
+                Err(error) => Err(Refusal::failed(format!(
+                    "desktop pointer task failed: {error}"
+                ))),
             };
         }
         if let Some(window) = window {
@@ -59,29 +55,14 @@ impl Native {
                 .await;
         }
         if !self.state.cursor_overlay_available {
-            return self.state.cursor_overlay_unavailable();
+            return Err(self.state.cursor_overlay_unavailable());
         }
         let cursor_id = super::cursor_tools::resolve_cursor_key(&call);
-        crate::cursor::overlay::send_command(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::Unpin,
-        );
-
-        self.state.cursor_registry.update_position(&cursor_id, x, y);
-        // Drive the DRAWN cursor via the same path as click's animation. A raw
-        // `MoveTo` doesn't reliably bring a brand-new session cursor on-screen —
-        // it sits at the off-screen sentinel until a click seeds it, so the
-        // visible cursor wouldn't move (the reported position would, but the
-        // overlay wouldn't). `animate_cursor_to` seeds the sentinel on-screen
-        // then glides in, identical to `click`. No-op for an empty (anonymous)
-        // key or when the overlay is disabled for this cursor.
-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y, None);
-        ToolResult::text(format!(
-            "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
-        ))
-        .with_action_record(ActionExecutionRecord::cursor_move(
+        OVERLAY.send(&cursor_id, OverlayCommand::Unpin);
+        self.state.cursor_registry.aim(&cursor_id, x, y);
+        Ok(DeliveryOutcome::untargeted(
             ActionTransport::AgentCursorOverlay,
-            &call,
+            format!("Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."),
         ))
     }
 }
@@ -99,24 +80,16 @@ impl Native {
         pid: i32,
         wid: u32,
         (x, y): (f64, f64),
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         // The overlay only draws the agent cursor. Hover routes (the real
         // pointer on request, AXShowAlternateUI, an Electron page) do not
         // need it, so a runtime without one still hovers; it just draws
         // nothing.
         let overlay = self.state.cursor_overlay_available;
-        let ratio = match super::screenshot_scale(&self.state, call, pid, Some(wid)) {
-            Ok(ratio) => ratio,
-            Err(refusal) => return refusal,
-        };
-        let frame = match super::px_frame::resolve_or_refuse(pid, wid).await {
-            Ok(frame) => frame,
-            Err(refusal) => return refusal,
-        };
+        let ratio = super::screenshot_scale(&self.state, call, pid, Some(wid))?;
+        let frame = super::px_frame::resolve_or_refuse(pid, wid).await?;
         let ((screen_x, screen_y), local) = frame.to_screen(x * ratio, y * ratio);
-        if let Err(refusal) = super::px_frame::refuse_outside("hover", wid, local, &frame.bounds) {
-            return refusal;
-        }
+        super::px_frame::refuse_outside("hover", wid, local, &frame.bounds)?;
         let cursor_id = super::cursor_tools::resolve_cursor_key(call);
         let undrawn = undrawn_overlay_note(overlay);
         // An explicit foreground request hands over the real pointer: macOS
@@ -126,20 +99,19 @@ impl Native {
         // same way a click's does, so the caller needs no desktop coordinates.
         if call.delivery.is_foreground() {
             return self
-                .hover_with_real_pointer(call, pid, wid, (x, y), (screen_x, screen_y), &cursor_id)
+                .hover_with_real_pointer(pid, wid, (x, y), (screen_x, screen_y), &cursor_id)
                 .await;
         }
         self.move_overlay_cursor(&cursor_id, wid, screen_x, screen_y);
         if crate::apps::frontmost_pid() == Some(pid) {
-            return ToolResult::text(format!(
+            return Ok(DeliveryOutcome::untargeted(
+                ActionTransport::AgentCursorOverlay,
+                format!(
                 "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
                  pointer did not move. To hover (hover-only controls, tooltips), repeat this call \
                  with delivery_mode:\"foreground\": it moves the real pointer to the same point, \
                  so use it only when nobody is using this screen or the user agreed.{undrawn}"
-            ))
-            .with_action_record(ActionExecutionRecord::cursor_move(
-                ActionTransport::AgentCursorOverlay,
-                call,
+            ),
             ));
         }
         // Background app: try the hover routes that leave the real pointer alone.
@@ -164,7 +136,7 @@ impl Native {
             };
             let revealed = reveal.revealed_new_controls();
             if !revealed && chromium {
-                return browser_hover_result(&cursor_id, call, wid, x, y, undrawn);
+                return Ok(browser_hover(&cursor_id, wid, x, y, undrawn));
             }
             let outcome = if revealed {
                 format!(
@@ -182,13 +154,9 @@ impl Native {
                     reveal.role
                 )
             };
-            return ToolResult::text(format!(
+            return Ok(DeliveryOutcome::untargeted(ActionTransport::AgentCursorOverlay, format!(
                 "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}{undrawn}"
-            ))
-            .with_action_record(ActionExecutionRecord::cursor_move(
-                ActionTransport::AgentCursorOverlay,
-                call,
-            ));
+            )));
         }
         if tokio::task::spawn_blocking(move || crate::browser::is_electron(pid))
             .await
@@ -197,29 +165,27 @@ impl Native {
             let js = crate::input::hover::electron_hover_js(wid, local.0, local.1);
             if let Ok(reply) = crate::browser::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
-                    return ToolResult::text(format!(
+                    return Ok(DeliveryOutcome::untargeted(
+                        ActionTransport::AgentCursorOverlay,
+                        format!(
                         "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). \
                          Hovered the Electron page there with webContents.sendInputEvent, without \
                          the real pointer, focus or raise. Hover effects in the page update; \
                          native tooltips do not show.{undrawn}"
-                    ))
-                    .with_action_record(ActionExecutionRecord::cursor_move(
-                        ActionTransport::AgentCursorOverlay,
-                        call,
+                    ),
                     ));
                 }
             }
         }
         if chromium {
-            return browser_hover_result(&cursor_id, call, wid, x, y, undrawn);
+            return Ok(browser_hover(&cursor_id, wid, x, y, undrawn));
         }
-        ToolResult::text(format!(
-            "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-             pointer did not move.{BACKGROUND_HOVER_NOTE}{undrawn}"
-        ))
-        .with_action_record(ActionExecutionRecord::cursor_move(
+        Ok(DeliveryOutcome::untargeted(
             ActionTransport::AgentCursorOverlay,
-            call,
+            format!(
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
+             pointer did not move.{BACKGROUND_HOVER_NOTE}{undrawn}"
+            ),
         ))
     }
 }
@@ -232,14 +198,10 @@ impl Native {
         if !should_update_overlay(self.state.cursor_overlay_available, cursor_id) {
             return;
         }
-        crate::cursor::overlay::send_command(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::PinAbove(u64::from(wid)),
-        );
-        crate::cursor::overlay::animate_cursor_to(cursor_id.to_owned(), screen_x, screen_y, None);
+        OVERLAY.send(cursor_id, OverlayCommand::PinAbove(u64::from(wid)));
         self.state
             .cursor_registry
-            .update_position(cursor_id, screen_x, screen_y);
+            .aim(cursor_id, screen_x, screen_y);
     }
 
     /// `delivery_mode:"foreground"` with a window target: move the real
@@ -248,13 +210,12 @@ impl Native {
     /// path does not front the window).
     async fn hover_with_real_pointer(
         &self,
-        call: &cua_driver_core::call::Call,
         pid: i32,
         wid: u32,
         window_point: (f64, f64),
         screen_point: (f64, f64),
         cursor_id: &str,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = window_point;
         let (screen_x, screen_y) = screen_point;
         let moved = spawn_blocking(move || {
@@ -274,16 +235,11 @@ impl Native {
             )
         })
         .await;
-        match moved {
-            Ok(RealPointerHoverOutcome::Moved) => {}
-            Ok(RealPointerHoverOutcome::Refused(refusal)) => return *refusal,
-            Ok(RealPointerHoverOutcome::Failed(error)) => {
-                return ToolResult::error(format!("desktop pointer move failed: {error}"))
-            }
-            Err(error) => {
-                return ToolResult::error(format!("desktop pointer task failed: {error}"))
-            }
-        }
+        moved.unwrap_or_else(|error| {
+            Err(Refusal::failed(format!(
+                "desktop pointer task failed: {error}"
+            )))
+        })?;
         self.move_overlay_cursor(cursor_id, wid, screen_x, screen_y);
         let inactive = if crate::apps::frontmost_pid() == Some(pid) {
             String::new()
@@ -296,15 +252,14 @@ impl Native {
                 .unwrap_or_default()
         };
         let undrawn = undrawn_overlay_note(self.state.cursor_overlay_available);
-        ToolResult::text(format!(
-            "Moved the real pointer over window {wid} at ({x:.0}, {y:.0}) (screen point \
+        Ok(DeliveryOutcome::untargeted(
+            ActionTransport::MacosCgEventHid,
+            format!(
+                "Moved the real pointer over window {wid} at ({x:.0}, {y:.0}) (screen point \
              {screen_x:.0}, {screen_y:.0}). The app sees a hover now: hover-only controls \
              appear and tooltips show after about a second, so call get_window_state to read \
              them. The pointer stays there until you move it.{inactive}{undrawn}"
-        ))
-        .with_action_record(ActionExecutionRecord::cursor_move(
-            ActionTransport::MacosCgEventHid,
-            call,
+            ),
         ))
     }
 }
@@ -324,12 +279,6 @@ fn should_update_overlay(overlay: bool, cursor_id: &str) -> bool {
     overlay && !cursor_id.is_empty()
 }
 
-enum RealPointerHoverOutcome {
-    Moved,
-    Refused(Box<ToolResult>),
-    Failed(anyhow::Error),
-}
-
 /// Check occlusion on the blocking worker and invoke `move_pointer` only when
 /// the target window is `Cover::Uncovered`.
 fn deliver_real_pointer_hover(
@@ -339,7 +288,7 @@ fn deliver_real_pointer_hover(
     check_cover: impl FnOnce() -> Cover,
     describe_cover: impl FnOnce(Window) -> Option<String>,
     move_pointer: impl FnOnce() -> anyhow::Result<()>,
-) -> RealPointerHoverOutcome {
+) -> Result<(), Refusal> {
     let cover = check_cover();
     let covering_app = match cover {
         Cover::Covered(by) => describe_cover(by),
@@ -348,12 +297,9 @@ fn deliver_real_pointer_hover(
     if let Some(refusal) =
         hover_cover_refusal(pid, wid, screen_point, cover, covering_app.as_deref())
     {
-        return RealPointerHoverOutcome::Refused(Box::new(refusal));
+        return Err(refusal);
     }
-    match move_pointer() {
-        Ok(()) => RealPointerHoverOutcome::Moved,
-        Err(error) => RealPointerHoverOutcome::Failed(error),
-    }
+    move_pointer().map_err(|error| Refusal::failed(format!("desktop pointer move failed: {error}")))
 }
 
 /// Structured refusal for a real-pointer window hover that cannot reach `wid`
@@ -365,7 +311,7 @@ fn hover_cover_refusal(
     (screen_x, screen_y): (f64, f64),
     cover: Cover,
     covering_app: Option<&str>,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     let (code, reason, hint, message, extra) = match cover {
         Cover::Uncovered => return None,
         Cover::TargetMissing => {
@@ -442,29 +388,21 @@ fn hover_cover_refusal(
             structured["covering_app"] = serde_json::json!(app);
         }
     }
-    Some(ToolResult::error(message).with_structured(structured))
+    Some(Refusal::reported(message, structured))
 }
 
 /// A window-target move over a background Chromium browser: the page saw no
 /// hover, and the browser tools are the route that delivers one without the
 /// user's pointer. Bench v2 PR-03 agents read the generic note's desktop
 /// option as the way forward and moved the user's pointer.
-fn browser_hover_result(
-    cursor_id: &str,
-    call: &cua_driver_core::call::Call,
-    wid: u32,
-    x: f64,
-    y: f64,
-    undrawn: &str,
-) -> ToolResult {
-    ToolResult::text(format!(
-        "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-         pointer did not move and the page saw no hover. {BROWSER_HOVER_NOTE}{undrawn}"
-    ))
-    .with_action_record(ActionExecutionRecord::cursor_move(
+fn browser_hover(cursor_id: &str, wid: u32, x: f64, y: f64, undrawn: &str) -> DeliveryOutcome {
+    DeliveryOutcome::untargeted(
         ActionTransport::AgentCursorOverlay,
-        call,
-    ))
+        format!(
+            "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
+         pointer did not move and the page saw no hover. {BROWSER_HOVER_NOTE}{undrawn}"
+        ),
+    )
 }
 
 /// The browser route for hover on a background web page.
@@ -517,18 +455,11 @@ fn inactive_app_note(app: &str) -> String {
 mod tests {
     use super::{
         deliver_real_pointer_hover, hover_cover_refusal, should_update_overlay,
-        RealPointerHoverOutcome, UNDRAWN_OVERLAY_NOTE,
+        UNDRAWN_OVERLAY_NOTE,
     };
     use crate::windows::Cover;
     use cua_driver_core::desktop_state::{DesktopMode, Window};
     use std::cell::Cell;
-
-    fn result_text(result: &cua_driver_core::protocol::ToolResult) -> String {
-        serde_json::to_value(result).unwrap()["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
 
     #[test]
     fn the_background_hover_note_names_both_routes_and_the_alternatives() {
@@ -542,27 +473,16 @@ mod tests {
 
     #[test]
     fn the_browser_hover_note_routes_to_the_browser_tools_not_the_desktop() {
-        use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport};
-        let call = Default::default();
-        let result = super::browser_hover_result("default", &call, 659, 344.0, 450.0, "");
-        let text = result_text(&result);
+        let text = super::browser_hover("default", 659, 344.0, 450.0, "").summary;
         assert!(text.contains("the page saw no hover"));
         assert!(text.contains("get_browser_state"));
         assert!(text.contains("browser_cdp with Input.dispatchMouseEvent (mouseMoved)"));
         assert!(text.contains("detail.next_call"));
         assert!(!text.contains("scope:\"desktop\""));
         assert!(!text.contains("overlay is unavailable"));
-        assert_eq!(
-            result.action_record,
-            Some(ActionExecutionRecord::cursor_move(
-                ActionTransport::AgentCursorOverlay,
-                &call
-            ))
-        );
 
-        let without_overlay =
-            super::browser_hover_result("default", &call, 659, 344.0, 450.0, UNDRAWN_OVERLAY_NOTE);
-        assert!(result_text(&without_overlay).ends_with(UNDRAWN_OVERLAY_NOTE));
+        let undrawn = super::browser_hover("default", 659, 344.0, 450.0, UNDRAWN_OVERLAY_NOTE);
+        assert!(undrawn.summary.ends_with(UNDRAWN_OVERLAY_NOTE));
     }
 
     #[test]
@@ -578,28 +498,26 @@ mod tests {
 
         let missing = hover_cover_refusal(42, 7, (120.0, 240.0), Cover::TargetMissing, None)
             .expect("TargetMissing must refuse");
-        assert_eq!(missing.is_error, Some(true));
-        let missing_body = missing.structured_content.as_ref().unwrap();
+        let missing_body = missing.fields();
         assert_eq!(missing_body["code"], "window_not_found");
         assert_eq!(missing_body["reason"], "target_missing");
         assert_eq!(missing_body["effect"], "refused");
         assert_eq!(missing_body["dispatched"], false);
         assert_eq!(missing_body["window_id"], 7);
         assert_eq!(missing_body["target_window"], 7);
-        assert!(result_text(&missing).contains("not on screen"));
-        assert!(result_text(&missing).contains("not moved"));
-        assert!(result_text(&missing).contains("bring_to_front"));
+        assert!(missing.to_string().contains("not on screen"));
+        assert!(missing.to_string().contains("not moved"));
+        assert!(missing.to_string().contains("bring_to_front"));
 
         let outside = hover_cover_refusal(42, 7, (120.0, 240.0), Cover::PointOutsideTarget, None)
             .expect("PointOutsideTarget must refuse");
-        assert_eq!(outside.is_error, Some(true));
-        let outside_body = outside.structured_content.as_ref().unwrap();
+        let outside_body = outside.fields();
         assert_eq!(outside_body["code"], "point_outside_window");
         assert_eq!(outside_body["reason"], "point_outside_target");
         assert_eq!(outside_body["effect"], "refused");
         assert_eq!(outside_body["dispatched"], false);
-        assert!(result_text(&outside).contains("outside window 7"));
-        assert!(result_text(&outside).contains("not moved"));
+        assert!(outside.to_string().contains("outside window 7"));
+        assert!(outside.to_string().contains("not moved"));
 
         let covered_other = hover_cover_refusal(
             42,
@@ -609,8 +527,7 @@ mod tests {
             Some("Finder"),
         )
         .expect("Covered by another app must refuse");
-        assert_eq!(covered_other.is_error, Some(true));
-        let other_body = covered_other.structured_content.as_ref().unwrap();
+        let other_body = covered_other.fields();
         assert_eq!(other_body["code"], "target_occluded");
         assert_eq!(other_body["reason"], "occluded");
         assert_eq!(other_body["effect"], "refused");
@@ -618,7 +535,7 @@ mod tests {
         assert_eq!(other_body["covering_window"], 55);
         assert_eq!(other_body["covering_pid"], 99);
         assert_eq!(other_body["covering_app"], "Finder");
-        let other_text = result_text(&covered_other);
+        let other_text = covered_other.to_string();
         assert!(other_text.contains("another app's window"));
         assert!(other_text.contains("Finder (pid 99, window 55)"));
         assert!(other_text.contains("not moved"));
@@ -632,12 +549,12 @@ mod tests {
             Some(""),
         )
         .expect("Covered by same app must refuse");
-        let same_body = covered_same.structured_content.as_ref().unwrap();
+        let same_body = covered_same.fields();
         assert_eq!(same_body["code"], "target_occluded");
         assert_eq!(same_body["covering_window"], 9);
         assert_eq!(same_body["covering_pid"], 42);
         assert!(same_body.get("covering_app").is_none());
-        let same_text = result_text(&covered_same);
+        let same_text = covered_same.to_string();
         assert!(same_text.contains("another window of this app"));
         assert!(same_text.contains("window 9 (pid 42)"));
         assert!(same_text.contains("bring_to_front"));
@@ -663,7 +580,7 @@ mod tests {
                 },
             );
             assert!(
-                matches!(outcome, RealPointerHoverOutcome::Refused(_)),
+                outcome.is_err_and(|refusal| refusal.code().is_some()),
                 "cover={cover:?} must refuse"
             );
             assert!(!moved.get(), "cover={cover:?} must not move real pointer");
@@ -685,7 +602,7 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(matches!(outcome, RealPointerHoverOutcome::Moved));
+        assert!(outcome.is_ok());
         assert_eq!(moved.get(), 1);
         assert!(!described.get());
 
@@ -697,7 +614,7 @@ mod tests {
             |_| None,
             || Err(anyhow::anyhow!("input interrupted")),
         );
-        assert!(matches!(failed, RealPointerHoverOutcome::Failed(_)));
+        assert!(failed.is_err_and(|refusal| refusal.code().is_none()));
     }
 
     #[tokio::test]

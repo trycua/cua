@@ -201,12 +201,6 @@ pub(crate) fn token_target_pid(
         .ok_or_else(|| stale_token_without_pid(owner))
 }
 
-pub(crate) fn refusal(code: &str, message: String) -> ToolResult {
-    ToolResult::error(message.clone()).with_structured(serde_json::json!({
-        "status": "refused", "refusal": { "code": code, "message": message }
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

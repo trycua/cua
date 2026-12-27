@@ -9,12 +9,9 @@
 //! backend lives in the `serve` daemon selected at compile time.
 //!
 //! Extra CLI flags (consumed here, not by MCP):
-//!   --cursor-theme <installed-theme-id>   installed cursor theme
-//!   --cursor-reduced-motion <auto|on|off> accessibility motion preference
-//!   --no-overlay                          start with overlay disabled
-//!   --glide-ms     <f64>                  glide duration override
-//!   --dwell-ms     <f64>                  post-click dwell override
-//!   --idle-hide-ms <f64>                  idle-hide timeout override
+//!   --cursor-reduced-motion <auto|on|off> `on` moves the cursor without gliding
+//!   --no-overlay                          run without the cursor overlay
+//!   --idle-hide-ms <f64>                  idle time before the cursor fades, 0 for never
 //!
 //! Every OS runs the same `main` and command dispatch; `platform_main` holds
 //! the per-OS hooks. On macOS, `serve` keeps AppKit work on the main thread
@@ -184,40 +181,6 @@ fn run_telemetry_command(command: cli::TelemetryCommand) {
             }
         },
     }
-}
-
-fn run_cursor_theme_command(args: &[String]) -> ! {
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("cua-driver: cannot locate cursor-theme compiler: {error}");
-            cli::exit(1);
-        }
-    };
-    // On macOS, current_exe can retain the launch symlink. Find the compiler
-    // beside the actual driver rather than beside its PATH entry.
-    let executable = executable.canonicalize().unwrap_or(executable);
-    let binary_name = if cfg!(target_os = "windows") {
-        "cua-cursor-theme.exe"
-    } else {
-        "cua-cursor-theme"
-    };
-    let sidecar = executable
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join(binary_name);
-    let status = match std::process::Command::new(&sidecar).args(args).status() {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!(
-                "cua-driver: cursor-theme compiler is unavailable at {}: {error}",
-                sidecar.display()
-            );
-            eprintln!("Reinstall Cua Driver so the matching authoring sidecar is present.");
-            cli::exit(1);
-        }
-    };
-    cli::exit(status.code().unwrap_or(1));
 }
 
 // ── Public SDK runtime host ──────────────────────────────────────────────
@@ -436,17 +399,22 @@ mod mcp_runtime_selection_tests {
     #[test]
     fn default_mcp_on_all_oses_serves_the_packed_surface_unless_opted_out() {
         use super::mcp_serves_packed_surface as packed;
-        // Normal default `cua-driver mcp` (direct on Linux/Windows, CuaDriver.app daemon on macOS).
+        // Normal default `cua-driver mcp` and explicit `--socket <path>` serve packed by default.
         assert!(packed(None, false, false, false, false));
-        for (socket, embedded, legacy, text_only, envelopes) in [
-            // Explicit --socket, embedded host, --legacy-mcp, --text-only, envelopes.
-            (Some("service"), false, false, false, false),
-            (None, true, false, false, false),
-            (None, false, true, false, false),
-            (None, false, false, true, false),
-            (None, false, false, false, true),
-        ] {
-            assert!(!packed(socket, embedded, legacy, text_only, envelopes));
+        assert!(packed(Some("service"), false, false, false, false));
+        for socket in [None, Some("service")] {
+            for (embedded, legacy, text_only, envelopes) in [
+                // Embedded host, --legacy-mcp, --text-only, and envelopes keep legacy.
+                (true, false, false, false),
+                (false, true, false, false),
+                (false, false, true, false),
+                (false, false, false, true),
+            ] {
+                assert!(
+                    !packed(socket, embedded, legacy, text_only, envelopes),
+                    "socket={socket:?} embedded={embedded} legacy={legacy} text_only={text_only} envelopes={envelopes}"
+                );
+            }
         }
     }
 
@@ -721,8 +689,12 @@ fn dispatch() -> i32 {
             }
             cli::run_doctor_cmd(json, fix);
         }
-        cli::Command::Permissions { subcommand, json } => {
-            cli::run_permissions_cmd(&subcommand, json);
+        cli::Command::Permissions {
+            subcommand,
+            json,
+            socket,
+        } => {
+            cli::run_permissions_cmd(&subcommand, json, socket.as_deref());
         }
         cli::Command::PermissionsVnc { args } => {
             vnc_cli::run(&args);
@@ -741,9 +713,6 @@ fn dispatch() -> i32 {
         }
         cli::Command::Perception { args } => {
             perception_cli::run(&args);
-        }
-        cli::Command::CursorTheme { args } => {
-            run_cursor_theme_command(&args);
         }
         cli::Command::Config {
             subcommand,
@@ -801,18 +770,18 @@ fn run_private_worker(generation: String) -> i32 {
 
 /// The packed `apps` and `computer` surface is the default MCP surface across
 /// all three OSes: direct runtime on Linux/Windows, and stream-upgraded inside
-/// signed `CuaDriver.app` on macOS so TCC attribution and ScreenCaptureKit
-/// stay attached to the app bundle without re-prompting. Explicit legacy,
-/// embedded, `--socket`, `--text-only`, or envelope selectors
-/// keep the full legacy tool list.
+/// signed `CuaDriver.app` on macOS (or any explicit `--socket` daemon) so TCC
+/// attribution and ScreenCaptureKit stay attached to the app bundle without
+/// re-prompting. Explicit legacy, embedded, `--text-only`, or envelope
+/// selectors keep the full legacy tool list.
 fn mcp_serves_packed_surface(
-    socket: Option<&str>,
+    _socket: Option<&str>,
     embedded: bool,
     legacy: bool,
     text_only: bool,
     envelopes: bool,
 ) -> bool {
-    socket.is_none() && !embedded && !legacy && !text_only && !envelopes
+    !embedded && !legacy && !text_only && !envelopes
 }
 
 /// Returns the process exit status.

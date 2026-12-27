@@ -53,7 +53,7 @@ mod libei_input;
 pub(crate) mod libpipewire;
 pub(crate) mod logical_layout;
 pub mod niri;
-pub mod overlay;
+pub(crate) mod overlay;
 #[cfg(feature = "portal-capture")]
 mod pipewire_abi;
 mod pointer;
@@ -64,6 +64,7 @@ pub mod portal_screenshot;
 mod primary_seat;
 #[cfg(any(feature = "portal-input", test))]
 mod region_route;
+pub(crate) mod shell_cursor;
 pub mod shell_helper;
 mod shm;
 #[cfg(feature = "portal-capture")]

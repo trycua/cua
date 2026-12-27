@@ -17,6 +17,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+use crate::security_prompt::PromptTarget;
 use crate::{
     authority::{CallLease, CallRefusal},
     dispatch_identity::DispatchIdentity,
@@ -910,7 +911,6 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
 /// - `session.lifecycle.start`, `session.lifecycle.read`,
 ///   `session.lifecycle.list`, `session.lifecycle.end`
 /// - `agent_cursor.move`, `agent_cursor.set_enabled`,
-///   `agent_cursor.set_motion`, `agent_cursor.set_theme`,
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
 /// - `browser.state`, `browser.prepare`, `browser.cdp`
@@ -1398,28 +1398,55 @@ pub type RunningPidsResolver =
 pub fn handler<Fut>(
     def: ToolDef,
     run: impl Fn(Value) -> Fut + Send + Sync + 'static,
-) -> Box<dyn Tool>
+) -> impl PromptTarget
 where
-    Fut: std::future::Future<Output = ToolResult> + Send,
+    Fut: std::future::Future<Output: Into<ToolResult>> + Send,
 {
-    struct Handler<F>(ToolDef, F);
+    permission_handler(def, ProtectedResourceOwnership::UserOwned, run)
+}
+
+/// A [`handler`] whose permission prompts belong to `owner`.
+fn permission_handler<Fut>(
+    def: ToolDef,
+    owner: ProtectedResourceOwnership,
+    run: impl Fn(Value) -> Fut + Send + Sync + 'static,
+) -> impl PromptTarget
+where
+    Fut: std::future::Future<Output: Into<ToolResult>> + Send,
+{
+    struct Handler<F>(ToolDef, ProtectedResourceOwnership, F);
 
     #[async_trait]
     impl<F, Fut> Tool for Handler<F>
     where
         F: Fn(Value) -> Fut + Send + Sync,
-        Fut: std::future::Future<Output = ToolResult> + Send,
+        Fut: std::future::Future<Output: Into<ToolResult>> + Send,
     {
         fn def(&self) -> &ToolDef {
             &self.0
         }
 
+        async fn protected_resource_ownership(
+            &self,
+            _adapter_id: &str,
+            _args: &Value,
+        ) -> ProtectedResourceOwnership {
+            self.1
+        }
+
         async fn invoke(&self, args: Value) -> ToolResult {
-            (self.1)(args).await
+            (self.2)(args).await.into()
         }
     }
 
-    Box::new(Handler(def, run))
+    impl<F, Fut> PromptTarget for Handler<F>
+    where
+        F: Fn(Value) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output: Into<ToolResult>> + Send,
+    {
+    }
+
+    Handler(def, owner, run)
 }
 
 impl ToolRegistry {
@@ -1678,9 +1705,21 @@ impl ToolRegistry {
         def: ToolDef,
         run: impl Fn(Value) -> Fut + Send + Sync + 'static,
     ) where
-        Fut: std::future::Future<Output = ToolResult> + Send,
+        Fut: std::future::Future<Output: Into<ToolResult>> + Send + 'static,
     {
-        self.register(handler(def, run));
+        self.register(Box::new(handler(def, run)));
+    }
+
+    /// Register `check_permissions`, whose prompts belong to `owner`.
+    pub fn register_permissions<Fut>(
+        &mut self,
+        def: ToolDef,
+        owner: ProtectedResourceOwnership,
+        run: impl Fn(Value) -> Fut + Send + Sync + 'static,
+    ) where
+        Fut: std::future::Future<Output: Into<ToolResult>> + Send + 'static,
+    {
+        self.register(Box::new(permission_handler(def, owner, run)));
     }
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
@@ -3790,12 +3829,11 @@ mod runtime_isolation_tests {
             let result = crate::protocol::ToolResult::text("operation ran");
             // Hover producers attach their own record.
             if self.def.name == "hover" {
-                return result.with_action_record(
-                    crate::action_record::ActionExecutionRecord::cursor_move(
-                        crate::action_record::ActionTransport::MacosCgEventHid,
-                        &crate::call::Call::parse(&args),
-                    ),
-                );
+                return crate::os_backend::DeliveryOutcome::untargeted(
+                    crate::action_record::ActionTransport::MacosCgEventHid,
+                    "operation ran",
+                )
+                .into();
             }
             result
         }
@@ -7695,8 +7733,6 @@ mod capability_tests {
         // agent cursor
         "agent_cursor.move",
         "agent_cursor.set_enabled",
-        "agent_cursor.set_motion",
-        "agent_cursor.set_theme",
         "agent_cursor.set_badge",
         "agent_cursor.state",
         // recording
@@ -8330,17 +8366,7 @@ mod argument_shape_tests {
 
     #[test]
     fn set_config_key_value_alias_matches_the_direct_field_for_every_key() {
-        for key in [
-            "max_image_dimension",
-            "cursor.motion",
-            "cursor.motion.style",
-            "cursor.motion.timing",
-            "cursor.motion.effects.trail",
-            "cursor.motion.effects.glow",
-            "cursor.motion.effects.magnet",
-            "cursor.motion.effects.ripple",
-            "cursor.motion.effects.squish",
-        ] {
+        for key in ["max_image_dimension", "cursor.badges"] {
             let mut aliased = json!({"key": key, "value": "default"});
             normalize_argument_aliases("set_config", &mut aliased).unwrap();
             assert_eq!(aliased, json!({key: "default"}), "{key}");

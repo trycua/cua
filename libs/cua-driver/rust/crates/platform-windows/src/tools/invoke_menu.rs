@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery, EvidenceKind},
+    os_backend::{menu_refusal, DeliveryOutcome, Menu, Refusal},
+};
 
 /// The longest a window that just came forward may take to update its menu.
 const ACTIVATION_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
@@ -21,12 +24,7 @@ fn activate_window_for_menu(hwnd: windows::Win32::Foundation::HWND) -> Result<bo
     }
 }
 
-use cua_driver_core::os_backend::menu_refusal;
-pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
-        EvidenceKind, RequestedDelivery,
-    };
+pub(super) async fn menu(menu: Menu) -> Result<DeliveryOutcome, Refusal> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
@@ -36,19 +34,17 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
     let hwnd_value = menu.window_id;
     let hwnd = HWND(hwnd_value as usize as *mut _);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return menu_refusal(
+        return Err(menu_refusal(
             "invoke_menu: window_id is closed, stale, or invalid; call list_windows for a \
-             current one"
-                .into(),
-        );
+             current one",
+        ));
     }
     let mut owner_pid = 0_u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
     if owner_pid != menu.pid {
-        return menu_refusal(
-            "invoke_menu: window_id does not belong to pid; call list_windows for a current pair"
-                .into(),
-        );
+        return Err(menu_refusal(
+            "invoke_menu: window_id does not belong to pid; call list_windows for a current pair",
+        ));
     }
 
     let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
@@ -76,31 +72,22 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
     })
     .await;
 
-    match outcome {
-            Ok(Ok(used_activation_retry)) => ToolResult::text(
-                "Resolved the live native menu path and dispatched its final accessibility action; verify the command's semantic effect from fresh state.",
-            )
-            .with_action_record(
-                ActionExecutionRecord::builder(
-                    ActionEffect::Unverifiable,
-                    ActionTransport::WindowsUiaInvoke,
-                    RequestedDelivery::Foreground,
-                )
-                .actual_delivery(ActualDelivery::Foreground)
-                .evidence(ActionEvidence {
-                    kind: EvidenceKind::NativeApiResult,
-                    detail: "Every menu hop resolved uniquely and UI Automation accepted the final action"
-                        .into(),
-                })
-                .detail(if used_activation_retry {
-                    "target activation required a bounded reserved-key foreground-lock retry"
-                } else {
-                    "target was already foreground or activated without a foreground-lock retry"
-                })
-                .build()
-                .expect("invoke_menu record is valid"),
-            ),
-            Ok(Err(error)) => menu_refusal(error),
-            Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
-        }
+    let retried = outcome
+        .map_err(|error| menu_refusal(format!("invoke_menu: blocking task failed: {error}")))?
+        .map_err(menu_refusal)?;
+    Ok(DeliveryOutcome::sent(
+        ActionTransport::WindowsUiaInvoke,
+        ActualDelivery::Foreground,
+        "Resolved the live native menu path and dispatched its final accessibility \
+            action; verify the command's semantic effect from fresh state.",
+    )
+    .evidence(
+        EvidenceKind::NativeApiResult,
+        "Every menu hop resolved uniquely and UI Automation accepted the final action",
+    )
+    .detail(if retried {
+        "target activation required a bounded reserved-key foreground-lock retry"
+    } else {
+        "target was already foreground or activated without a foreground-lock retry"
+    }))
 }

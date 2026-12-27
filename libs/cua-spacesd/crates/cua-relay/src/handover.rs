@@ -111,7 +111,9 @@ impl StateLock {
 /// probe port, answering in standby too, when the main port does not
 /// accept yet.
 pub async fn serve_health(listener: tokio::net::TcpListener) -> std::io::Result<()> {
-    let router = Router::new().route("/healthz", get(crate::route_marker::healthz));
+    let router = Router::new()
+        .route("/healthz", get(crate::route_marker::healthz))
+        .layer(axum::middleware::from_fn(crate::server::security_headers));
     axum::serve(listener, router).await
 }
 

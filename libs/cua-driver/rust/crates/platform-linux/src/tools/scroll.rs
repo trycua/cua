@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
-use serde_json::json;
+use cua_driver_core::{
+    action_record::{ActionEffect, ActionTransport, ActualDelivery},
+    desktop_state::spawn_blocking,
+    os_backend::{DeliveryOutcome, Refusal},
+};
 
 use super::impl_::{
-    desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
-    explicit_keyboard_cursor_target, foreground_budget, input_error_result, is_webkitgtk_embedder,
-    keyboard_window_center, prove_token_element, resolve_cursor_key, resolve_element_local_coords,
+    admit_chromium_background, admit_synthetic_pointer_background,
+    admit_wayland_focused_input_background, admit_webkit_background, desktop_frame_unmapped,
+    desktop_input_space, desktop_refusal, desktop_to_window_local, explicit_keyboard_cursor_target,
+    foreground_budget, input_refusal, input_window, is_webkitgtk_embedder, keyboard_window_center,
+    prove_token_element, resolve_cursor_key, resolve_element_local_coords,
     reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded, stale_observed_element,
-    synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
-    unavailable_webkit_background, window_local_to_screen, window_screen_center,
+    synthetic_pointer_is_dropped, window_local_to_screen, window_screen_center, worked,
 };
 use super::seat_input;
+use crate::input::delivery::{background_unavailable_error, BackgroundUnavailable, DeliveryMode};
 use crate::wayland::agent_seat::{self, DeliveryRoute::Background};
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 /// Wheel detents for a compositor scroll: one per line, and per page as many
 /// as the compositor takes for one.
@@ -40,153 +45,96 @@ fn a_niri_page_scroll_sends_more_than_one_detent_per_page() {
     assert_eq!(wheel_ticks(2, ScrollBy::Page, 1), 2);
 }
 
-/// Pixel scroll shares click and drag's refusal order: an unsupported native
-/// background delivery must report `background_unavailable` before the
-/// screenshot frame is consulted, because native Wayland may legitimately
-/// withhold the screenshot (`surface_identity_unproven`) that the frame needs.
-fn coordinate_scroll_scale(
-    native_refusal: Option<ToolResult>,
-    resolve_scale: impl FnOnce() -> Result<f64, ToolResult>,
-) -> Result<f64, ToolResult> {
-    if let Some(refusal) = native_refusal {
-        return Err(refusal);
-    }
-    resolve_scale()
-}
-
-#[cfg(test)]
-#[test]
-fn coordinate_scroll_keeps_wayland_background_refusal_ahead_of_screenshot_context() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let resolved = AtomicBool::new(false);
-    let native_refusal = crate::input::delivery::background_unavailable_error(
-        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-    );
-    let result = coordinate_scroll_scale(Some(native_refusal), || {
-        resolved.store(true, Ordering::SeqCst);
-        Err(ToolResult::error(
-            "screenshot context must not be consulted",
-        ))
-    })
-    .expect_err("unsupported Wayland background delivery must refuse pixel scroll");
-
-    assert_eq!(
-        result.structured_content.as_ref().unwrap()["code"],
-        "background_unavailable"
-    );
-    assert!(
-        !resolved.load(Ordering::SeqCst),
-        "scroll snapshot context must not be consulted before the native refusal"
-    );
-    assert_eq!(coordinate_scroll_scale(None, || Ok(1.5)).unwrap(), 1.5);
-
-    let source = include_str!("scroll.rs");
-    let invoke = source
-        .rsplit_once("pub(super) async fn deliver_scroll(")
-        .unwrap()
-        .1;
-    let (before_scale, _) = invoke
-        .split_once("coordinate_scroll_scale(native_refusal")
-        .expect("pixel scroll must resolve its frame through the refusal-first helper");
-    assert!(
-        before_scale.contains("unavailable_wayland_focused_input_background(delivery, true)"),
-        "pixel scroll must compute the native Wayland refusal before its frame"
-    );
-    assert!(
-        !before_scale.contains("screenshot_scale("),
-        "pixel scroll must not consult the screenshot frame before the native refusal"
-    );
-}
-
-fn atspi_scroll_result(progress: crate::atspi::ScrollProgress, foreground: bool) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
-    };
-    let effect = if !progress.complete && progress.acknowledged > 0 {
-        ActionEffect::Partial
-    } else {
-        ActionEffect::Unverifiable
-    };
-    let mut record = ActionExecutionRecord::builder(
-        effect,
-        ActionTransport::LinuxAtSpiAction,
-        if foreground {
-            RequestedDelivery::Foreground
+/// What the AT-SPI scroll actions did. One that stopped early may have moved
+/// the view, so nobody may send it again unread.
+fn atspi_scroll(
+    progress: crate::atspi::ScrollProgress,
+    delivery: DeliveryMode,
+) -> Result<DeliveryOutcome, Refusal> {
+    let count = progress.acknowledged;
+    let sent = |mode, text: String| {
+        let outcome = DeliveryOutcome::sent(ActionTransport::LinuxAtSpiAction, mode, &text);
+        let outcome = outcome.detail(text);
+        if count > 0 {
+            outcome.counted(count)
         } else {
-            RequestedDelivery::Background
-        },
-    )
-    .actual_delivery(if !progress.complete {
-        ActualDelivery::Unknown
-    } else if foreground {
-        ActualDelivery::Foreground
-    } else {
-        ActualDelivery::Background
-    });
-    if progress.acknowledged > 0 {
-        record = record.delivered_count(progress.acknowledged);
+            outcome
+        }
+    };
+    if progress.complete {
+        return Ok(sent(
+            delivery.into(),
+            format!("AT-SPI acknowledged {count} scroll action(s); effect remains unverified."),
+        ));
     }
-    let text = if progress.complete {
+    let stopped = sent(
+        ActualDelivery::Unknown,
         format!(
-            "AT-SPI acknowledged {} scroll action(s); effect remains unverified.",
-            progress.acknowledged
-        )
+            "AT-SPI scroll stopped after {count} acknowledged action(s): {}. Refresh state before another action.",
+            progress.detail.as_deref().unwrap_or("unknown outcome")
+        ),
+    );
+    Err(if count > 0 {
+        stopped.effect(ActionEffect::Partial).lost()
     } else {
-        format!("AT-SPI scroll stopped after {} acknowledged action(s): {}. Refresh state before another action.", progress.acknowledged, progress.detail.as_deref().unwrap_or("unknown outcome"))
-    };
-    let record = record
-        .detail(text.clone())
-        .build()
-        .expect("AT-SPI scroll preserves acknowledged progress");
-    let public = serde_json::to_value(record.public_result().unwrap()).unwrap();
-    let result = if progress.complete {
-        ToolResult::text(text)
-    } else {
-        ToolResult::error(text)
-    };
-    result.with_structured(public).with_action_record(record)
+        stopped.lost()
+    })
 }
 
 #[test]
 fn atspi_scroll_outcomes_preserve_uncertainty_and_acknowledged_count() {
-    use cua_driver_core::action_record::ActionEffect;
-    for (complete, acknowledged, effect) in [
-        (false, 0, ActionEffect::Unverifiable),
-        (false, 1, ActionEffect::Partial),
-        (true, 2, ActionEffect::Unverifiable),
+    use serde_json::json;
+    let scroll = |complete, acknowledged| {
+        let progress = crate::atspi::ScrollProgress {
+            acknowledged,
+            complete,
+            detail: None,
+        };
+        atspi_scroll(progress, DeliveryMode::BackgroundPreferred)
+    };
+    let record = scroll(true, 2).unwrap().record;
+    assert_eq!(record.effect, ActionEffect::Unverifiable);
+    assert_eq!(record.actual_delivery, Some(ActualDelivery::Background));
+    assert_eq!(record.delivered_count, Some(2));
+    for (acknowledged, effect, delivery) in [
+        (0, "unverifiable", json!({"mode": "unknown"})),
+        (
+            1,
+            "partial",
+            json!({"mode": "unknown", "delivered_count": 1}),
+        ),
     ] {
-        let result = atspi_scroll_result(
-            crate::atspi::ScrollProgress {
-                acknowledged,
-                complete,
-                detail: None,
-            },
-            false,
-        );
-        let record = result.action_record.unwrap();
-        assert_eq!(record.effect, effect);
-        let public = serde_json::to_value(record.public_result().unwrap()).unwrap();
-        assert_eq!(
-            public["delivery"]["mode"],
-            if complete { "background" } else { "unknown" }
-        );
-        assert_eq!(
-            public["delivery"]["delivered_count"],
-            if acknowledged == 0 {
-                serde_json::Value::Null
-            } else {
-                json!(acknowledged)
-            }
-        );
+        let stopped = scroll(false, acknowledged).unwrap_err();
+        assert_eq!(stopped.fields()["effect"], effect);
+        assert_eq!(stopped.fields()["delivery"], delivery);
     }
+}
+
+/// The window-local centre of the element a wheel event must land over.
+async fn element_point(
+    pid: u32,
+    xid: u64,
+    element: crate::atspi::TokenElement,
+) -> Result<(f64, f64), Refusal> {
+    let idx = element.index;
+    let (_, x, y) = spawn_blocking(move || resolve_element_local_coords(pid, &element, Some(xid)))
+        .await
+        .map_err(|error| {
+            Refusal::failed(format!("Scroll element coordinate task failed: {error}"))
+        })?
+        .map_err(|error| {
+            Refusal::failed(format!(
+                "Could not resolve scroll element [{idx}] coordinates: {error}"
+            ))
+        })?;
+    Ok((x, y))
 }
 
 impl super::backend::Native {
     pub(super) async fn deliver_scroll(
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Scroll>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         use cua_driver_core::os_backend::{Input, Scroll};
         let Input {
             call,
@@ -218,12 +166,12 @@ impl super::backend::Native {
             let y = y.round() as i32;
 
             let ticks = wheel_ticks(amount, by, crate::wayland::compositor::page_detents());
-            let wayland = crate::wayland::is_wayland();
-            let path = if wayland { "wayland_desktop" } else { "xtest" };
-            let space = match desktop_input_space().await {
-                Ok(space) => space,
-                Err(error) => return ToolResult::error(error.to_string()),
+            let transport = if crate::wayland::is_wayland() {
+                ActionTransport::LinuxWaylandVirtualPointer
+            } else {
+                ActionTransport::LinuxXTest
             };
+            let space = desktop_input_space().await?;
             if call.named_cursor().is_some() {
                 let (overlay_x, overlay_y) = space.to_layout(x, y);
                 reveal_pointer_action_for(
@@ -232,10 +180,9 @@ impl super::backend::Native {
                     f64::from(overlay_x),
                     f64::from(overlay_y),
                     false,
-                )
-                .await;
+                );
             }
-            let result = spawn_blocking_bounded(
+            spawn_blocking_bounded(
                 "desktop scroll",
                 foreground_budget(ticks as usize),
                 move |req| {
@@ -249,64 +196,46 @@ impl super::backend::Native {
                     )
                 },
             )
-            .await;
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!("Scrolled desktop {direction} × {amount}."))
-                    .with_structured(
-                        json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
-                Ok(Err(error)) if crate::input::foreground::error_code(&error).is_some() => {
-                    input_error_result(error)
-                }
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
+            .await
+            .map_err(Refusal::task)?
+            .map_err(desktop_refusal)?;
+            return Ok(DeliveryOutcome::untargeted(
+                transport,
+                format!("Scrolled desktop {direction} × {amount}."),
+            ));
         }
-        let token = match prove_token_element(pid, &resolved, "scroll").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
+        let token = prove_token_element(pid, &resolved, "scroll").await?;
         let xid_opt = window_id;
-        let (pid, xid) = match super::impl_::input_window(pid, xid_opt).await {
-            Ok(target) => target,
-            Err(error) => return error,
-        };
+        let (pid, xid) = input_window(pid, xid_opt).await?;
         let seat = seat_input::route(delivery);
         let pixel_target = match point {
             Some((x, y)) if call.desktop_frame => {
                 // Desktop-frame pixels (from get_desktop_state) against a named
                 // window: map into the window-local frame the pipeline expects.
-                match cua_driver_core::desktop_state::spawn_blocking(move || {
-                    desktop_to_window_local(xid, x, y)
-                })
-                .await
-                {
-                    Ok(Ok(local)) => Some(local),
-                    Ok(Err(e)) => return desktop_frame_unmapped(xid, e),
-                    Err(e) => return ToolResult::error(format!("Task error: {e}")),
-                }
+                let local = spawn_blocking(move || desktop_to_window_local(xid, x, y))
+                    .await
+                    .map_err(Refusal::task)?
+                    .map_err(|error| desktop_frame_unmapped(xid, error))?;
+                Some(local)
             }
             Some((x, y)) => {
                 // Pixel targets use the latest screenshot's coordinate frame.
                 // Apply the same buffer-to-window ratio as click/drag before
                 // positioning either the agent cursor or the input device.
-                // An unsupported native background delivery refuses first.
-                let native_refusal = (seat != Some(Background))
-                    .then(|| unavailable_wayland_focused_input_background(delivery, true))
-                    .flatten();
-                let ratio = match coordinate_scroll_scale(native_refusal, || {
-                    screenshot_scale(&self.state, &call, pid, Some(xid))
-                }) {
-                    Ok(ratio) => ratio,
-                    Err(refusal) => return refusal,
-                };
+                // An unsupported native background delivery refuses first:
+                // native Wayland may legitimately withhold the screenshot
+                // (`surface_identity_unproven`) that the frame needs.
+                if seat != Some(Background) {
+                    admit_wayland_focused_input_background(delivery, true)?;
+                }
+                let ratio = screenshot_scale(&self.state, &call, pid, Some(xid))?;
                 Some((x * ratio, y * ratio))
             }
             None => None,
         };
         if call.named_cursor().is_some() {
             let element = token.clone();
-            let visual_target = cua_driver_core::desktop_state::spawn_blocking(move || {
+            let visual_target = spawn_blocking(move || {
                 explicit_keyboard_cursor_target(pid, xid, element.as_ref(), pixel_target)
                     .or_else(|| keyboard_window_center(xid))
             })
@@ -314,11 +243,8 @@ impl super::backend::Native {
             .ok()
             .flatten();
             if let Some((sx, sy)) = visual_target {
-                crate::overlay::send_command_for(
-                    cursor_id.clone(),
-                    cursor_overlay::OverlayCommand::PinAbove(xid),
-                );
-                reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false).await;
+                OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
+                reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false);
             }
         }
 
@@ -330,49 +256,44 @@ impl super::backend::Native {
             // success. Other AX targets keep their semantic route before any
             // coordinate-based compositor fallback.
             if !(crate::wayland::is_wayland() && is_webkitgtk_embedder(pid)) {
-                let ax_result = cua_driver_core::desktop_state::spawn_blocking(move || {
+                let ax_result = spawn_blocking(move || {
                     crate::atspi::scroll_token(pid, &element, direction, amount, by)
                 })
                 .await;
-                if let Ok(Err(error)) = &ax_result {
-                    // The observed element is gone: nothing was scrolled.
-                    if let Some(stale) = stale_observed_element("scroll", idx, error) {
-                        return stale;
-                    }
-                }
                 match ax_result {
-                    Ok(Ok(progress)) => {
-                        return atspi_scroll_result(progress, delivery.is_foreground())
+                    Ok(Ok(progress)) => return atspi_scroll(progress, delivery),
+                    // The observed element is gone: nothing was scrolled.
+                    Ok(Err(error)) => {
+                        if let Some(stale) = stale_observed_element("scroll", idx, &error) {
+                            return Err(stale);
+                        }
                     }
                     Err(error) => {
-                        return atspi_scroll_result(
+                        return atspi_scroll(
                             crate::atspi::ScrollProgress {
                                 acknowledged: 0,
                                 complete: false,
                                 detail: Some(error.to_string()),
                             },
-                            delivery.is_foreground(),
+                            delivery,
                         )
                     }
-                    Ok(Err(_)) => {}
                 }
             }
         }
         // The AT-SPI element route above is focus-free, as click's is; the
         // Chromium refusal guards only the raw pointer and wheel input below.
         if seat != Some(Background) {
-            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-                return refusal;
-            }
+            admit_chromium_background(pid, delivery)?;
         }
         // `by: "page"` is the documented 3-detent approximation, not an exact
         // viewport; large requests become several wheel packets.
         if let Some(route) = seat {
             if xid_opt.is_none() {
-                return seat_input::refusal(
+                return Err(seat_input::refusal(
                     route,
                     "an exact window_id or window-bound element token is required",
-                );
+                ));
             }
             let element = token.clone();
             let locate = move || match element {
@@ -384,28 +305,24 @@ impl super::backend::Native {
                 let scroll = move || agent_seat::Input::scroll(locate()?, direction, amount, by);
                 return seat_input::send(&call, pid, xid, route, scroll).await;
             }
-            let point = match cua_driver_core::desktop_state::spawn_blocking(locate).await {
-                Ok(Ok(point)) => point,
-                _ => {
-                    return seat_input::refusal(
-                        route,
-                        "could not resolve exact element coordinates",
-                    )
-                }
+            let Ok(Ok(point)) = spawn_blocking(locate).await else {
+                return Err(seat_input::refusal(
+                    route,
+                    "could not resolve exact element coordinates",
+                ));
             };
-            return match agent_seat::Input::scroll(point, direction, amount, by) {
-                Ok(input) => seat_input::send(&call, pid, xid, route, move || Ok(input)).await,
-                Err(error) => seat_input::refusal(route, error.to_string()),
-            };
+            let input = agent_seat::Input::scroll(point, direction, amount, by)
+                .map_err(|error| seat_input::refusal(route, error.to_string()))?;
+            return seat_input::send(&call, pid, xid, route, move || Ok(input)).await;
         }
 
         if crate::wayland::is_inject_mode() {
             let Some((x, y)) = pixel_target else {
-                return crate::input::delivery::background_unavailable_error(
-                    crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                );
+                return Err(background_unavailable_error(
+                    BackgroundUnavailable::FocusedInputOnly,
+                ));
             };
-            let result = cua_driver_core::desktop_state::spawn_blocking(move || {
+            spawn_blocking(move || {
                 crate::wayland::inject_scroll(
                     crate::input::Request::default(),
                     pid,
@@ -415,120 +332,61 @@ impl super::backend::Native {
                     amount as u32,
                 )
             })
-            .await;
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Scrolled {direction} {amount} ticks (focus-free via cua-compositor)."
-                ))
-                .with_structured(json!({
-                    "verified": false,
-                    "delivery_mode": if delivery.is_foreground() { "foreground" } else { "background" },
-                    "route": "cua_compositor_inject"
-                })),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
+            .await
+            .map_err(Refusal::task)??;
+            return Ok(DeliveryOutcome::sent(
+                ActionTransport::LinuxCuaCompositorInject,
+                delivery,
+                format!("Scrolled {direction} {amount} ticks (focus-free via cua-compositor)."),
+            ));
         }
 
         if crate::wayland::is_wayland() {
-            if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, false) {
-                return refusal;
-            }
-            let local_point = match (pixel_target, token.clone()) {
-                (Some(point), _) => Some(point),
-                (None, Some(element)) => {
-                    let idx = element.index;
-                    match cua_driver_core::desktop_state::spawn_blocking(move || {
-                        resolve_element_local_coords(pid, &element, Some(xid))
-                    })
-                    .await
-                    {
-                        Ok(Ok((_resolved_xid, x, y))) => Some((x, y)),
-                        Ok(Err(error)) => {
-                            return ToolResult::error(format!(
-                                "Could not resolve scroll element [{idx}] coordinates: {error}"
-                            ))
-                        }
-                        Err(error) => {
-                            return ToolResult::error(format!(
-                                "Scroll element coordinate task failed: {error}"
-                            ))
-                        }
-                    }
-                }
-                (None, None) => None,
+            admit_wayland_focused_input_background(delivery, false)?;
+            let local_point = match (pixel_target, token) {
+                (None, Some(element)) => Some(element_point(pid, xid, element).await?),
+                (point, _) => point,
             };
-            let output_point = match local_point
+            let output_point = local_point
                 .map(|(x, y)| {
                     crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32)
                 })
                 .transpose()
-            {
-                Ok(point) => point,
-                Err(error) => return input_error_result(error),
-            };
+                .map_err(input_refusal)?;
             let ticks = wheel_ticks(amount, by, crate::wayland::compositor::page_detents());
-            let result =
-                spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move |req| {
-                    crate::interaction::with_target_foreground(
-                        req,
-                        pid,
-                        xid,
-                        crate::interaction::session_policy().gesture,
-                        |req| crate::wayland::scroll_at(req, xid, output_point, direction, ticks),
-                    )
-                })
-                .await;
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Scrolled {direction} {ticks} ticks (delivery_mode=foreground)."
-                ))
-                .with_structured(json!({ "verified": false, "delivery_mode": "foreground" })),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
+            spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move |req| {
+                crate::interaction::with_target_foreground(
+                    req,
+                    pid,
+                    xid,
+                    crate::interaction::session_policy().gesture,
+                    |req| crate::wayland::scroll_at(req, xid, output_point, direction, ticks),
+                )
+            })
+            .await
+            .map_err(Refusal::task)??;
+            return Ok(DeliveryOutcome::sent(
+                ActionTransport::LinuxWaylandVirtualPointer,
+                ActualDelivery::Foreground,
+                format!("Scrolled {direction} {ticks} ticks (delivery_mode=foreground)."),
+            ));
         }
 
-        if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
-            return refusal;
-        }
-        if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
-            return refusal;
-        }
+        admit_webkit_background(pid, delivery)?;
+        admit_synthetic_pointer_background(pid, delivery)?;
 
         // An element-addressed scroll must land over the element. The old
         // fallback used (0, 0) in the window, which can report success while
         // Chromium/GTK routes the wheel to the toplevel instead of the
         // requested scroll region.
-        let element_point = match token {
-            Some(element) => {
-                let idx = element.index;
-                match cua_driver_core::desktop_state::spawn_blocking(move || {
-                    resolve_element_local_coords(pid, &element, Some(xid))
-                })
-                .await
-                {
-                    Ok(Ok((_resolved_xid, local_x, local_y))) => {
-                        let screen = window_local_to_screen(xid, local_x, local_y).ok();
-                        Some(((local_x, local_y), screen))
-                    }
-                    Ok(Err(e)) => {
-                        return ToolResult::error(format!(
-                            "Could not resolve scroll element [{idx}] coordinates: {e}"
-                        ))
-                    }
-                    Err(e) => {
-                        return ToolResult::error(format!(
-                            "Scroll element coordinate task failed: {e}"
-                        ))
-                    }
-                }
-            }
-            None => pixel_target.map(|local| {
-                let screen = window_local_to_screen(xid, local.0, local.1).ok();
-                (local, screen)
-            }),
+        let local = match token {
+            Some(element) => Some(element_point(pid, xid, element).await?),
+            None => pixel_target,
         };
+        let element_point = local.map(|local| {
+            let screen = window_local_to_screen(xid, local.0, local.1).ok();
+            (local, screen)
+        });
 
         // X11 scroll buttons: 4=up, 5=down, 6=left, 7=right
         // Note: "page" scroll is still per-click on X11; send more ticks for page.
@@ -640,23 +498,17 @@ impl super::backend::Native {
             },
         )
         .await;
-        let mode_label = if delivery.is_foreground() {
-            "foreground"
-        } else {
-            "background"
-        };
-        match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "Sent {amount} wheel detent(s) {direction} (delivery_mode={mode_label}); the \
-                 scroll position is not verified, so confirm it from fresh state."
-            ))
-            .with_structured(json!({
-                "verified": false,
-                "effect": "unverifiable",
-                "delivery_mode": mode_label,
-            })),
-            Ok(Err(e)) => input_error_result(e),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
-        }
+        worked(result)?;
+        // One transport for both modes: a background wheel does not say
+        // whether it fell back to synthetic events.
+        Ok(DeliveryOutcome::sent(
+            ActionTransport::LinuxXTest,
+            delivery,
+            format!(
+                "Sent {amount} wheel detent(s) {direction} (delivery_mode={}); the \
+                 scroll position is not verified, so confirm it from fresh state.",
+                delivery.label()
+            ),
+        ))
     }
 }

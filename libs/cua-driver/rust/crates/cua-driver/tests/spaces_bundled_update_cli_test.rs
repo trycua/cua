@@ -19,13 +19,15 @@ fn bundled_driver(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn run(driver: &std::path::Path, home: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(driver)
-        .args(args)
-        .env("HOME", home)
-        .env("CUA_DRIVER_RS_HOME", home)
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .output()
-        .unwrap()
+    cua_driver_testkit::retry_executable_file_busy(|| {
+        Command::new(driver)
+            .args(args)
+            .env("HOME", home)
+            .env("CUA_DRIVER_RS_HOME", home)
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .output()
+    })
+    .unwrap()
 }
 
 #[test]

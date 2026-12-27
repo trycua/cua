@@ -308,6 +308,31 @@ export function sharesDesktop(core: CoreClient | undefined, space: Space): boole
   return core?.tryCall<boolean | null>("spaces.sharesDesktop", { space }) ?? null;
 }
 
+/** Whether `space` is this machine, listed again because it was added like
+ * any other: through the relay under its own machine id, or by the address
+ * it shares itself at. A name proves nothing (two machines may share one). */
+export function isThisMachine(space: Pick<Space, "id">, host: Pick<HostStatus, "machineId" | "directUrl"> | null | undefined): boolean {
+  if (host?.machineId && space.id === `relay:${host.machineId}`) return true;
+  if (!host?.directUrl || !space.id.startsWith("direct:")) return false;
+  const address = space.id.slice("direct:".length);
+  // `host:port` and nothing else: a path or a login is another address.
+  if (/[/\\?#@\s]/.test(address)) return false;
+  const own = endpointOf(host.directUrl);
+  return own !== null && own === endpointOf(`http://${address}`);
+}
+
+/** `host:port` of an http(s) `url`, in one spelling and with the port its
+ * scheme implies; null for anything else. */
+function endpointOf(url: string): string | null {
+  try {
+    const { protocol, hostname, port } = new URL(url);
+    const implied = { "http:": "80", "https:": "443" }[protocol];
+    return implied && hostname ? `${hostname}:${port || implied}` : null;
+  } catch {
+    return null;
+  }
+}
+
 /* ---- Machines -------------------------------------------------------------- */
 
 export interface Machine {

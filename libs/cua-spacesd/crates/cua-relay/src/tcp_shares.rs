@@ -93,7 +93,8 @@ const DNS_TAG: &str = "cua-relay tcp-share";
 /// turns the feature off (the API answers 404).
 #[derive(Debug, Clone)]
 pub struct TcpShareConfig {
-    /// First and last port of the pool (inclusive).
+    /// First and last port of the pool (inclusive). `(0, 0)` lets the OS bind
+    /// an ephemeral port per allocation (rejected by [`Self::parse_ports`]).
     pub ports: (u16, u16),
     /// Address the listeners bind (inside the pod).
     pub listen: IpAddr,
@@ -394,6 +395,21 @@ fn now_secs() -> u64 {
     crate::assertion::now_secs()
 }
 
+struct ValidatedAllocate {
+    token: String,
+    service: Option<String>,
+    allow: Vec<String>,
+    name: Option<String>,
+    ttl: u64,
+}
+
+fn pool_exhausted() -> (StatusCode, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "every public TCP port of this relay is in use; try again later".to_owned(),
+    )
+}
+
 impl TcpShares {
     /// Opens the allocations file (`<state>.tcp.json`), when there is one.
     pub fn open(config: TcpShareConfig, file: Option<PathBuf>) -> std::io::Result<Self> {
@@ -521,13 +537,10 @@ impl TcpShares {
         }
     }
 
-    /// Allocates a port for `machine` (owned by `owner`).
-    pub fn allocate(
+    fn validate_allocate(
         &self,
-        machine: &str,
-        owner: &str,
         req: &AllocateRequest,
-    ) -> Result<Allocation, (StatusCode, String)> {
+    ) -> Result<ValidatedAllocate, (StatusCode, String)> {
         let bad = |m: &str| (StatusCode::BAD_REQUEST, m.to_owned());
         if req.token.len() != TOKEN_LEN || !req.token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(bad("token must be 40 hex characters"));
@@ -566,9 +579,29 @@ impl TcpShares {
         }
         let max_ttl = self.config.max_ttl.as_secs();
         let ttl = req.ttl_secs.unwrap_or(max_ttl).clamp(60, max_ttl);
-        let now = now_secs();
-        let mut g = self.allocations.lock().expect("allocations");
-        if g.values().any(|a| a.token == req.token) {
+        let name = req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| n.chars().take(64).collect());
+        Ok(ValidatedAllocate {
+            token: req.token.to_ascii_lowercase(),
+            service,
+            allow,
+            name,
+            ttl,
+        })
+    }
+
+    fn check_quota(
+        &self,
+        g: &BTreeMap<u16, Allocation>,
+        machine: &str,
+        owner: &str,
+        token: &str,
+    ) -> Result<(), (StatusCode, String)> {
+        if g.values().any(|a| a.token == token) {
             return Err((
                 StatusCode::CONFLICT,
                 "this share already has a port".to_owned(),
@@ -594,18 +627,19 @@ impl TcpShares {
                 ),
             ));
         }
-        let (first, last) = self.config.ports;
-        let free: Vec<u16> = (first..=last).filter(|p| !g.contains_key(p)).collect();
-        if free.is_empty() {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "every public TCP port of this relay is in use; try again later".to_owned(),
-            ));
-        }
-        // A random free port, so a port number says nothing about when (or
-        // whether) a share was made.
-        let port = free[rand::random::<u32>() as usize % free.len()];
-        let srv_name = match (&service, &self.config.srv_domain) {
+        Ok(())
+    }
+
+    fn build_allocation(
+        &self,
+        machine: &str,
+        owner: &str,
+        port: u16,
+        req: &AllocateRequest,
+        v: &ValidatedAllocate,
+    ) -> Allocation {
+        let now = now_secs();
+        let srv_name = match (&v.service, &self.config.srv_domain) {
             (Some(s), Some(domain)) => Some(format!(
                 "{}-{}.{domain}",
                 short_service(s),
@@ -613,27 +647,49 @@ impl TcpShares {
             )),
             _ => None,
         };
-        let a = Allocation {
+        Allocation {
             port,
             machine: machine.to_owned(),
             owner: owner.to_owned(),
-            token: req.token.to_ascii_lowercase(),
+            token: v.token.clone(),
             target_port: req.target_port,
-            service,
+            service: v.service.clone(),
             srv_name,
-            name: req
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(|n| n.chars().take(64).collect()),
+            name: v.name.clone(),
             created: now,
-            lease_until: (now + self.config.lease.as_secs()).min(now + ttl),
-            ends: now + ttl,
-            allow,
+            lease_until: (now + self.config.lease.as_secs()).min(now + v.ttl),
+            ends: now + v.ttl,
+            allow: v.allow.clone(),
             check_host: req.check_host,
             max_bytes: req.max_bytes.unwrap_or(0),
-        };
+        }
+    }
+
+    /// Allocates a port for `machine` (owned by `owner`).
+    pub fn allocate(
+        &self,
+        machine: &str,
+        owner: &str,
+        req: &AllocateRequest,
+    ) -> Result<Allocation, (StatusCode, String)> {
+        let v = self.validate_allocate(req)?;
+        let mut g = self.allocations.lock().expect("allocations");
+        self.check_quota(&g, machine, owner, &v.token)?;
+        let (first, last) = self.config.ports;
+        if first == 0 {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "TCP share port 0 requires binding a listener".to_owned(),
+            ));
+        }
+        let free: Vec<u16> = (first..=last).filter(|p| !g.contains_key(p)).collect();
+        if free.is_empty() {
+            return Err(pool_exhausted());
+        }
+        // A random free port, so a port number says nothing about when (or
+        // whether) a share was made.
+        let port = free[rand::random::<u32>() as usize % free.len()];
+        let a = self.build_allocation(machine, owner, port, req, &v);
         g.insert(port, a.clone());
         self.save(&g);
         Ok(a)
@@ -649,20 +705,20 @@ impl TcpShares {
         Some(a)
     }
 
-    /// Removes `port` from the table (the caller closes it).
-    fn take(&self, port: u16) -> Option<Allocation> {
+    /// Removes `port` from the table and stops its listener and connections.
+    /// Locks `allocations` then `live` (same order as `commit_bound` and
+    /// `start_listener`) so a concurrent listener attach cannot outlive removal.
+    fn remove_and_stop(&self, port: u16) -> Option<Allocation> {
         let mut g = self.allocations.lock().expect("allocations");
         let a = g.remove(&port)?;
         self.save(&g);
-        Some(a)
-    }
-
-    /// Stops the listener of `port` and every connection on it.
-    fn stop_listener(&self, port: u16) {
-        if let Some(l) = self.live.lock().expect("live").remove(&port) {
+        let live = self.live.lock().expect("live").remove(&port);
+        drop(g);
+        if let Some(l) = live {
             l.cut.cancel();
             l.task.abort();
         }
+        Some(a)
     }
 }
 
@@ -727,8 +783,7 @@ pub async fn reconcile(relay: &Relay, tcp: &Arc<TcpShares>) {
         }
     }
     for (a, reason) in ended {
-        if tcp.take(a.port).is_some() {
-            tcp.stop_listener(a.port);
+        if tcp.remove_and_stop(a.port).is_some() {
             audit(relay, &a, "tcp_share_closed", reason);
         }
     }
@@ -744,19 +799,15 @@ pub async fn reconcile(relay: &Relay, tcp: &Arc<TcpShares>) {
     }
 }
 
-async fn start_listener(relay: &Relay, tcp: &Arc<TcpShares>, a: &Allocation) {
-    let addr = SocketAddr::new(tcp.config.listen, a.port);
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!(port = a.port, error = %e, "tcp shares: cannot listen (retried next sweep)");
-            return;
-        }
-    };
+fn spawn_listener(
+    relay: &Relay,
+    tcp: &Arc<TcpShares>,
+    port: u16,
+    listener: tokio::net::TcpListener,
+) -> Live {
     let connections = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let bytes = Arc::new(ByteBucket::new(tcp.config.bytes_per_sec));
     let cut = tokio_util::sync::CancellationToken::new();
-    let port = a.port;
     let (relay2, tcp2, conns2, bytes2, cut2) = (
         relay.clone(),
         tcp.clone(),
@@ -787,15 +838,150 @@ async fn start_listener(relay: &Relay, tcp: &Arc<TcpShares>, a: &Allocation) {
         }
     })
     .abort_handle();
-    tcp.live.lock().expect("live").insert(
-        port,
-        Live {
-            task,
-            connections,
-            bytes,
-            cut,
-        },
-    );
+    Live {
+        task,
+        connections,
+        bytes,
+        cut,
+    }
+}
+
+async fn start_listener(relay: &Relay, tcp: &Arc<TcpShares>, a: &Allocation) {
+    let addr = SocketAddr::new(tcp.config.listen, a.port);
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(port = a.port, error = %e, "tcp shares: cannot listen (retried next sweep)");
+            return;
+        }
+    };
+    let g = tcp.allocations.lock().expect("allocations");
+    let still_same = g
+        .get(&a.port)
+        .is_some_and(|cur| cur.token == a.token && cur.created == a.created);
+    if !still_same {
+        return;
+    }
+    let mut live = tcp.live.lock().expect("live");
+    if live.contains_key(&a.port) {
+        return;
+    }
+    live.insert(a.port, spawn_listener(relay, tcp, a.port, listener));
+}
+
+enum Commit {
+    Added(Allocation),
+    Taken(tokio::net::TcpListener),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_bound(
+    relay: &Relay,
+    tcp: &Arc<TcpShares>,
+    machine: &str,
+    owner: &str,
+    req: &AllocateRequest,
+    v: &ValidatedAllocate,
+    port: u16,
+    listener: tokio::net::TcpListener,
+) -> Result<Commit, (StatusCode, String)> {
+    let mut g = tcp.allocations.lock().expect("allocations");
+    tcp.check_quota(&g, machine, owner, &v.token)?;
+    let mut live = tcp.live.lock().expect("live");
+    if g.contains_key(&port) || live.contains_key(&port) {
+        return Ok(Commit::Taken(listener));
+    }
+    let a = tcp.build_allocation(machine, owner, port, req, v);
+    g.insert(port, a.clone());
+    tcp.save(&g);
+    live.insert(port, spawn_listener(relay, tcp, port, listener));
+    Ok(Commit::Added(a))
+}
+
+/// Validates the request, binds a live listener, and records the allocation and
+/// listener together so `reconcile` never races on the same port and a port
+/// already bound elsewhere on the host is skipped rather than returned as 201.
+async fn allocate_and_listen(
+    relay: &Relay,
+    tcp: &Arc<TcpShares>,
+    machine: &str,
+    owner: &str,
+    req: &AllocateRequest,
+) -> Result<Allocation, (StatusCode, String)> {
+    let v = tcp.validate_allocate(req)?;
+    let ephemeral = tcp.config.ports == (0, 0);
+    let candidates = {
+        let g = tcp.allocations.lock().expect("allocations");
+        tcp.check_quota(&g, machine, owner, &v.token)?;
+        if ephemeral {
+            Vec::new()
+        } else {
+            let (first, last) = tcp.config.ports;
+            let mut free: Vec<u16> = (first..=last)
+                .filter(|p| *p != 0 && !g.contains_key(p))
+                .collect();
+            if free.is_empty() {
+                return Err(pool_exhausted());
+            }
+            // Shuffle so a port number says nothing about when (or whether) a
+            // share was made, and so occupied ports on the host are skipped.
+            use rand::seq::SliceRandom as _;
+            free.shuffle(&mut rand::thread_rng());
+            free
+        }
+    };
+    if ephemeral {
+        // Hold any collided listeners across attempts so the OS hands out a
+        // distinct port if an un-listening persisted allocation occupies one.
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let listener = tokio::net::TcpListener::bind(SocketAddr::new(tcp.config.listen, 0))
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "tcp shares: cannot bind ephemeral listener");
+                    pool_exhausted()
+                })?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "tcp shares: cannot read bound listener address");
+                    pool_exhausted()
+                })?
+                .port();
+            match commit_bound(relay, tcp, machine, owner, req, &v, port, listener)? {
+                Commit::Added(a) => return Ok(a),
+                Commit::Taken(listener) => held.push(listener),
+            }
+        }
+        return Err(pool_exhausted());
+    }
+    bind_candidates(relay, tcp, machine, owner, req, &v, candidates).await
+}
+
+async fn bind_candidates(
+    relay: &Relay,
+    tcp: &Arc<TcpShares>,
+    machine: &str,
+    owner: &str,
+    req: &AllocateRequest,
+    v: &ValidatedAllocate,
+    candidates: Vec<u16>,
+) -> Result<Allocation, (StatusCode, String)> {
+    for port in candidates {
+        let addr = SocketAddr::new(tcp.config.listen, port);
+        let listener = match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(port, error = %e, "tcp shares: cannot listen; trying another port");
+                continue;
+            }
+        };
+        if let Commit::Added(a) = commit_bound(relay, tcp, machine, owner, req, v, port, listener)?
+        {
+            return Ok(a);
+        }
+    }
+    Err(pool_exhausted())
 }
 
 /// Decrements the share's connection count when a connection ends.
@@ -1444,11 +1630,10 @@ async fn allocate_route(
             );
         }
     }
-    let a = match tcp.allocate(&id, &owner, &req) {
+    let a = match allocate_and_listen(&relay, &tcp, &id, &owner, &req).await {
         Ok(a) => a,
         Err((status, message)) => return error(status, message),
     };
-    start_listener(&relay, &tcp, &a).await;
     audit(
         &relay,
         &a,
@@ -1519,8 +1704,7 @@ async fn close_route(
             "no such TCP share (it may have ended)",
         );
     }
-    if let Some(a) = tcp.take(port) {
-        tcp.stop_listener(port);
+    if let Some(a) = tcp.remove_and_stop(port) {
         audit(&relay, &a, "tcp_share_closed", "stopped");
         let tcp = tcp.clone();
         tokio::spawn(async move {
@@ -1610,6 +1794,8 @@ mod tests {
             Ok((26000, 26063))
         );
         assert_eq!(TcpShareConfig::parse_ports("31000"), Ok((31000, 31000)));
+        assert!(TcpShareConfig::parse_ports("0").is_err());
+        assert!(TcpShareConfig::parse_ports("0-0").is_err());
         assert!(TcpShareConfig::parse_ports("0-10").is_err());
         assert!(TcpShareConfig::parse_ports("200-100").is_err());
         assert!(TcpShareConfig::parse_ports("1-5000").is_err());
@@ -1659,6 +1845,92 @@ mod tests {
             t.allocate("m5", "cy", &req('f', 7777)).unwrap_err().0,
             StatusCode::SERVICE_UNAVAILABLE
         );
+        // Ephemeral (0, 0) pools cannot allocate without binding a listener.
+        let eph = shares(TcpShareConfig {
+            ports: (0, 0),
+            ..TcpShareConfig::default()
+        });
+        assert_eq!(
+            eph.allocate("m1", "ada", &req('a', 25565)).unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn allocate_and_listen_skips_occupied_ports_and_binds_ephemeral() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy = occupied.local_addr().unwrap().port();
+
+        // A single-port pool whose port is already held must fail with 503 and
+        // leave no allocation or live listener behind.
+        let single = Arc::new(shares(TcpShareConfig {
+            ports: (busy, busy),
+            listen: IpAddr::from([127, 0, 0, 1]),
+            ..TcpShareConfig::default()
+        }));
+        let err = allocate_and_listen(&relay, &single, "m1", "ada", &req('a', 7777))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(single.list().is_empty());
+        assert!(single.live.lock().unwrap().is_empty());
+
+        // Trying `[busy, spare]` skips the occupied port first and binds `spare`
+        // instead; retry if another process took `spare` before we bound it.
+        let mut skipped = false;
+        let r = req('a', 7777);
+        for _ in 0..32 {
+            let spare = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            if spare == busy {
+                continue;
+            }
+            let pool = Arc::new(shares(TcpShareConfig {
+                ports: (busy.min(spare), busy.max(spare)),
+                listen: IpAddr::from([127, 0, 0, 1]),
+                ..TcpShareConfig::default()
+            }));
+            let v = pool.validate_allocate(&r).unwrap();
+            match bind_candidates(&relay, &pool, "m1", "ada", &r, &v, vec![busy, spare]).await {
+                Ok(a) => {
+                    assert_eq!(a.port, spare);
+                    assert!(pool.live.lock().unwrap().contains_key(&spare));
+                    assert!(pool.remove_and_stop(spare).is_some());
+                    assert!(pool.live.lock().unwrap().is_empty());
+                    skipped = true;
+                    break;
+                }
+                Err((status, _)) => assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE),
+            }
+        }
+        assert!(
+            skipped,
+            "failed to bind a free spare port after skipping busy"
+        );
+        drop(occupied);
+
+        // `(0, 0)` binds a non-zero OS-assigned port and attaches it atomically.
+        let eph = Arc::new(shares(TcpShareConfig {
+            ports: (0, 0),
+            listen: IpAddr::from([127, 0, 0, 1]),
+            ..TcpShareConfig::default()
+        }));
+        let a = allocate_and_listen(&relay, &eph, "m1", "ada", &req('b', 7777))
+            .await
+            .unwrap();
+        assert_ne!(a.port, 0);
+        assert!(eph.live.lock().unwrap().contains_key(&a.port));
+        assert!(eph.remove_and_stop(a.port).is_some());
+        assert!(eph.live.lock().unwrap().is_empty());
+
+        // `start_listener` must not attach a listener for a removed allocation.
+        start_listener(&relay, &eph, &a).await;
+        assert!(eph.live.lock().unwrap().is_empty());
     }
 
     #[test]

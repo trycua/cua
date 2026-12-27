@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::element_token::TokenOwner;
+use crate::os_backend::Refusal;
 use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef};
 
@@ -94,6 +95,34 @@ fn desktop_frame_point(args: &Value) -> Option<(f64, f64)> {
     ))
 }
 
+/// A window's owning pid, `None` when the window is gone. Runs on a blocking
+/// thread.
+pub type WindowOwner = Arc<dyn Fn(u64) -> Option<u32> + Send + Sync + 'static>;
+
+fn owned_window(pid: u64, window_id: u64, owner: Option<u32>) -> Result<(), Refusal> {
+    let fields = serde_json::json!({"effect": "refused", "pid": pid, "window_id": window_id});
+    Err(match owner {
+        Some(owner) if u64::from(owner) == pid => return Ok(()),
+        Some(owner) => Refusal::other(
+            "window_target_mismatch",
+            format!(
+                "window_id {window_id} belongs to pid {owner}, not pid {pid}; call list_windows \
+                 for a current pid and window_id."
+            ),
+            fields,
+        )
+        .with("owner_pid", owner),
+        None => Refusal::other(
+            "window_target_not_found",
+            format!(
+                "window_id {window_id} is closed, stale, or invalid; call list_windows for a \
+                 current pid and window_id."
+            ),
+            fields,
+        ),
+    })
+}
+
 /// Tool decorator that resolves PID-only calls before an action can send input.
 /// Explicit `window_id` and `element_token` targets pass through unchanged.
 pub struct PidOnlyWindowTargetGuard {
@@ -104,6 +133,7 @@ pub struct PidOnlyWindowTargetGuard {
     snapshot_resolver: Option<SnapshotWindowResolver>,
     token_pid_resolver: Option<TokenPidResolver>,
     not_found_note: Option<PidNotFoundNote>,
+    window_owner: Option<WindowOwner>,
 }
 
 impl PidOnlyWindowTargetGuard {
@@ -116,6 +146,7 @@ impl PidOnlyWindowTargetGuard {
             snapshot_resolver: None,
             token_pid_resolver: None,
             not_found_note: None,
+            window_owner: None,
         }
     }
 
@@ -123,6 +154,12 @@ impl PidOnlyWindowTargetGuard {
     /// `window_target_not_found` message.
     pub fn with_not_found_note(mut self, note: PidNotFoundNote) -> Self {
         self.not_found_note = Some(note);
+        self
+    }
+
+    /// Refuse a window-scoped `window_id` that another pid owns or that is gone.
+    pub fn with_owner_check(mut self, owner: WindowOwner) -> Self {
+        self.window_owner = Some(owner);
         self
     }
 
@@ -202,6 +239,18 @@ impl Tool for PidOnlyWindowTargetGuard {
         mut args: Value,
         click: Option<Arc<crate::recording::DispatchClick>>,
     ) -> ToolResult {
+        if let (Some(owner), Some(pid), Some(window_id)) = (
+            self.window_owner
+                .clone()
+                .filter(|_| args["scope"] != "desktop"),
+            args["pid"].as_u64(),
+            args["window_id"].as_u64(),
+        ) {
+            let owner = tokio::task::spawn_blocking(move || owner(window_id)).await;
+            if let Err(refusal) = owned_window(pid, window_id, owner.ok().flatten()) {
+                return refusal.into();
+            }
+        }
         if let Some(resolver) = &self.token_pid_resolver {
             if let Err(refusal) =
                 crate::element_token::fill_pid_from_token(&mut args, |args| resolver(args))
@@ -497,6 +546,38 @@ mod tests {
             resolve_pid_window_target([candidate(7), candidate(8)]),
             PidWindowTargetResolution::Ambiguous(vec![candidate(7), candidate(8)])
         );
+    }
+
+    #[tokio::test]
+    async fn an_owner_check_refuses_a_window_of_another_pid_or_none() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let guard = PidOnlyWindowTargetGuard::new(
+            Box::new(EchoTool {
+                calls: calls.clone(),
+            }),
+            Arc::new(|_| vec![]),
+        )
+        .with_owner_check(Arc::new(|window| (window == 7).then_some(99)));
+        let call = |args| guard.invoke(args);
+
+        let wrong = call(serde_json::json!({"pid": 42, "window_id": 7})).await;
+        assert_eq!(wrong.is_error, Some(true));
+        assert_eq!(
+            wrong.structured_content.unwrap(),
+            serde_json::json!({"code": "window_target_mismatch", "effect": "refused",
+                "pid": 42, "window_id": 7, "owner_pid": 99})
+        );
+        let stale = call(serde_json::json!({"pid": 42, "window_id": 8})).await;
+        assert_eq!(
+            stale.structured_content.unwrap()["code"],
+            "window_target_not_found"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        call(serde_json::json!({"pid": 99, "window_id": 7})).await;
+        // Desktop points name no window of the pid.
+        call(serde_json::json!({"pid": 42, "window_id": 7, "scope": "desktop"})).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     /// Attests an independent input lane only for calls that ask for it.

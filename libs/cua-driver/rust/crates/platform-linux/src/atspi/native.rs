@@ -33,7 +33,7 @@ use atspi_connection::AccessibilityConnection;
 use futures_util::StreamExt;
 
 use super::{AtspiIdentity, AtspiNode};
-use crate::session_bus::runtime;
+use crate::session_bus::{runtime, Signals};
 use crate::snapshot_queries::ReadAhead;
 use crate::type_text_readback::{
     readback_text_range, READBACK_POLL_INTERVAL, READBACK_SETTLE_BUDGET,
@@ -8166,7 +8166,7 @@ pub async fn apps_still_running_action(wait: Duration) -> Vec<u32> {
 }
 
 #[cfg(test)]
-mod input_dispatch_tests {
+pub(crate) mod input_dispatch_tests {
     use super::{
         accessible_role_name, bounded_for, do_action, run_menu_command, runtime,
         write_editable_text, InputMayHaveLanded,
@@ -8179,7 +8179,7 @@ mod input_dispatch_tests {
     const SERVICE: &str = "org.cua.FakeAccessible";
     const PATH: &str = "/org/a11y/atspi/accessible/1";
 
-    pub(super) struct PrivateBus {
+    pub(crate) struct PrivateBus {
         daemon: Child,
         _socket_dir: tempfile::TempDir,
     }
@@ -8301,7 +8301,7 @@ mod input_dispatch_tests {
 
     /// A private session bus and its address. `None` when dbus-daemon is
     /// missing.
-    pub(super) fn private_bus() -> Option<(PrivateBus, String)> {
+    pub(crate) fn private_bus() -> Option<(PrivateBus, String)> {
         // An explicit config: a sandbox (Nix) has no session.conf.
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("bus.conf");
@@ -8387,6 +8387,44 @@ mod input_dispatch_tests {
             (service, client)
         });
         Some((bus, service, client))
+    }
+
+    /// A write that shows up only after the field announced it, and a popup
+    /// elsewhere in the same application.
+    #[test]
+    fn a_change_is_waited_for_on_the_object_or_the_app_that_announces_it() {
+        let Some((_bus, service, client)) = fake_accessible(Arc::default()) else {
+            return;
+        };
+        runtime().block_on(async {
+            const HOUR: Duration = Duration::from_secs(3600);
+            const BRIEF: Duration = Duration::from_millis(30);
+            let object = super::ObjectRef {
+                bus: service.unique_name().unwrap().to_string(),
+                path: PATH.into(),
+            };
+            let announce = async |path: &str| {
+                let args = ("insert", 0, 1, "x");
+                let interface = "org.a11y.atspi.Event.Object";
+                let sent = service.emit_signal(None::<&str>, path, interface, "TextChanged", &args);
+                sent.await.unwrap();
+            };
+            for (mut changes, app_wide) in [
+                (super::Changes::of(&object), false),
+                (super::Changes::of_app(&object), true),
+            ] {
+                // The first pause only subscribes: read again at once.
+                let started = std::time::Instant::now();
+                changes.pause_on(&client, HOUR, HOUR).await;
+                let signals = changes.signals.as_mut().unwrap().as_mut().unwrap();
+                assert!(!signals.next(BRIEF).await);
+                let (noticed, ()) = tokio::join!(signals.next(HOUR), announce(PATH));
+                assert!(noticed);
+                let (noticed, ()) = tokio::join!(signals.next(BRIEF * 10), announce("/popup"));
+                assert_eq!(noticed, app_wide);
+                assert!(started.elapsed() < Duration::from_secs(60));
+            }
+        });
     }
 
     struct Container(i32, Arc<Mutex<Vec<String>>>);
@@ -11387,6 +11425,68 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
     )
 }
 
+/// The AT-SPI object signals of one accessible, or of a whole application, as
+/// reasons to read a fact again. Nothing is subscribed until a first read of
+/// the fact did not hold.
+pub(crate) struct Changes {
+    bus: String,
+    path: Option<String>,
+    /// `Some(None)` once a subscription failed.
+    signals: Option<Option<Signals>>,
+}
+
+impl Changes {
+    pub(crate) fn of(object: &ObjectRef) -> Self {
+        Self {
+            path: Some(object.path.clone()),
+            ..Self::of_app(object)
+        }
+    }
+
+    /// Changes anywhere in the application that owns `object`.
+    pub(crate) fn of_app(object: &ObjectRef) -> Self {
+        Self {
+            bus: object.bus.clone(),
+            path: None,
+            signals: None,
+        }
+    }
+
+    async fn subscribe(&self, connection: &zbus::Connection) -> zbus::Result<Signals> {
+        let mut rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(self.bus.as_str())?
+            .interface("org.a11y.atspi.Event.Object")?;
+        if let Some(path) = &self.path {
+            rule = rule.path(path.as_str())?;
+        }
+        Signals::subscribe(connection, rule.build()).await
+    }
+
+    /// Pause between two reads of the fact, for at most `left`, until a change
+    /// is announced. Without signals the pause is `unfed`. The first call only
+    /// subscribes, because the change may have come before the subscription.
+    async fn pause_on(&mut self, connection: &zbus::Connection, unfed: Duration, left: Duration) {
+        match &mut self.signals {
+            Some(signals) => Signals::pause(signals, unfed, left).await,
+            None => {
+                let signals = tokio::time::timeout(left, self.subscribe(connection)).await;
+                self.signals = Some(signals.ok().and_then(zbus::Result::ok));
+            }
+        }
+    }
+
+    /// [`Self::pause_on`] on the shared connection, blocking.
+    pub(crate) fn pause(&mut self, unfed: Duration, left: Duration) {
+        runtime().block_on(async {
+            match tokio::time::timeout(left, shared_connection()).await {
+                Ok(Ok(shared)) => self.pause_on(shared.connection(), unfed, left).await,
+                _ => tokio::time::sleep(unfed.min(left)).await,
+            }
+        });
+    }
+}
+
 /// Poll `object_ref` briefly after an accepted AT-SPI text write and classify
 /// whether `text` landed. Synchronous toolkits confirm on the first read with
 /// no sleep; async toolkits (such as Firefox/Gecko e10s) are given up to
@@ -11418,12 +11518,18 @@ pub(crate) fn verify_typed_ref(
                 anchor_caret: true,
             };
             let budget = READBACK_SETTLE_BUDGET.min(remaining_budget());
-            Ok(
-                poll_readback(text, before, budget, READBACK_POLL_INTERVAL, || {
-                    read_value_on(conn, &acc, &role, &proxies, None, opts)
-                })
-                .await,
+            let mut changes = Changes::of(object_ref);
+            Ok(poll_readback(
+                text,
+                before,
+                budget,
+                async |left| {
+                    let bus = conn.connection();
+                    changes.pause_on(bus, READBACK_POLL_INTERVAL, left).await;
+                },
+                || read_value_on(conn, &acc, &role, &proxies, None, opts),
             )
+            .await)
         },
         || Ok(ReadbackVerdict::Unverifiable),
     )

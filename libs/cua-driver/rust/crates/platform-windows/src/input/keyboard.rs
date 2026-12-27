@@ -1115,9 +1115,12 @@ fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
 pub(crate) fn settle_activation(target: HWND, cap: Duration) {
     let until = Instant::now() + cap;
     let left = || until.saturating_duration_since(Instant::now());
+    // The frame turns active just before the thread gives a child the focus,
+    // which the feed reports.
     let frame_active = || {
-        let poll = Duration::from_millis(5);
-        pacing::poll_until(left(), poll, || caption_active(target).then_some(())).is_some()
+        let ms = Duration::from_millis;
+        let active = || caption_active(target).then_some(());
+        desktop().await_fact(until, ms(5), ms(20), active).is_some()
     };
     let handled = wait_for_exact_foreground(target, left())
         && frame_active()

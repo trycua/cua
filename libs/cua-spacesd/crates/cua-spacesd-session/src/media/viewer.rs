@@ -26,7 +26,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// Tokio's clock, matching `session.rs` so queue-age, ack and action deadlines
+// stay on the same virtual clock in tests.
+use tokio::time::Instant;
 
 use cua_media_protocol::v2::{self, ClientMessage, ErrorCode, FrameAck, ServerMessage, Stats};
 use cua_media_protocol::{

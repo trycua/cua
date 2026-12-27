@@ -802,12 +802,15 @@ fn wait_for_cached_element_keyboard_focus(
     admitted: &Option<crate::uia::snapshot::RetainedElement>,
     timeout: std::time::Duration,
 ) -> bool {
-    let poll = std::time::Duration::from_millis(10);
-    cua_driver_core::pacing::poll_until(timeout, poll, || {
+    let ms = std::time::Duration::from_millis;
+    let deadline = std::time::Instant::now() + timeout;
+    let focused = || {
         let element = admitted.as_ref()?;
         element.element_has_keyboard_focus()?.then_some(())
-    })
-    .is_some()
+    };
+    cua_driver_core::desktop_state::desktop()
+        .await_fact(deadline, ms(10), ms(50), focused)
+        .is_some()
 }
 
 /// Establish exact UIA child focus after the owning top-level HWND is already

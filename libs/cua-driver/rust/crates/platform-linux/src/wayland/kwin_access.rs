@@ -152,6 +152,8 @@ pub fn save(setting: Setting) -> anyhow::Result<()> {
 
 /// KWin rereads its desktop-entry cache on its own schedule after
 /// `kbuildsycoca6` exits, so `on` returns once a fresh connection is granted.
+/// Nothing announces the grant: KWin keeps its bus name and sends no signal,
+/// and an open connection never gains the globals. So this asks again.
 fn wait_until_kwin_lists_windows() {
     cua_driver_core::pacing::poll_until(Duration::from_secs(5), Duration::from_millis(100), || {
         super::kwin_capture::list_windows().ok()

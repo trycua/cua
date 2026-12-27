@@ -3,6 +3,9 @@
 
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
+use std::os::fd::OwnedFd;
+use std::time::Duration;
+use tokio::io::{unix::AsyncFd, Interest};
 
 pub(super) async fn kill(pid: u32) -> ToolResult {
     let pid_i = pid as i32;
@@ -28,6 +31,7 @@ pub(super) async fn kill(pid: u32) -> ToolResult {
             )
         }
     };
+    let mut exit = ExitWatch::new(pid_i as u32);
     // SAFETY: libc::kill is a thin syscall wrapper, no thread-safety concerns.
     let rc = unsafe { libc::kill(pid_i, libc::SIGKILL) };
     if rc != 0 {
@@ -81,14 +85,40 @@ pub(super) async fn kill(pid: u32) -> ToolResult {
             }
             return result;
         }
-        tokio::time::sleep(KILL_CONFIRM_INTERVAL).await;
+        exit.pause().await;
+    }
+}
+
+/// The kernel's notice that a process exited.
+struct ExitWatch(Option<AsyncFd<OwnedFd>>);
+
+impl ExitWatch {
+    /// Longest trust in the notice. A sandbox may not send it.
+    const MISSED: Duration = Duration::from_millis(100);
+
+    fn new(pid: u32) -> Self {
+        let process = crate::tty::pidfd_open(pid);
+        Self(process.and_then(|fd| AsyncFd::with_interest(fd, Interest::READABLE).ok()))
+    }
+
+    /// Pause between two looks at the process, until it exits. Its exit is
+    /// told once. After that, or when it cannot be watched, the pause is
+    /// [`KILL_CONFIRM_INTERVAL`].
+    async fn pause(&mut self) {
+        let Some(process) = &self.0 else {
+            return tokio::time::sleep(KILL_CONFIRM_INTERVAL).await;
+        };
+        let exited = tokio::time::timeout(Self::MISSED, process.readable()).await;
+        if exited.is_ok() {
+            self.0 = None;
+        }
     }
 }
 
 /// How long `kill_app` waits for the signaled process to exit, and how often
-/// it re-reads `/proc/<pid>/stat` meanwhile.
-const KILL_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const KILL_CONFIRM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+/// it re-reads `/proc/<pid>/stat` when the exit cannot be watched.
+const KILL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+const KILL_CONFIRM_INTERVAL: Duration = Duration::from_millis(10);
 
 fn kill_app_failure(pid: i32, code: &str, message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(json!({
@@ -98,4 +128,35 @@ fn kill_app_failure(pid: i32, code: &str, message: String) -> ToolResult {
         "code": code,
         "message": message,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_exit_ends_the_pause_and_is_told_once() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let mut exit = ExitWatch::new(child.id());
+        assert!(exit.0.is_some(), "this kernel has pidfds");
+        // A live process: the pause is bounded and keeps watching.
+        let started = std::time::Instant::now();
+        exit.pause().await;
+        assert!(started.elapsed() >= ExitWatch::MISSED);
+        assert!(exit.0.is_some());
+
+        child.kill().unwrap();
+        while exit.0.is_some() {
+            exit.pause().await;
+        }
+        // Not reaped yet, so the notice came from the exit itself.
+        assert!(child.try_wait().unwrap().is_some());
+        // A told exit must not make a caller spin.
+        let started = std::time::Instant::now();
+        exit.pause().await;
+        assert!(started.elapsed() >= KILL_CONFIRM_INTERVAL);
+    }
 }

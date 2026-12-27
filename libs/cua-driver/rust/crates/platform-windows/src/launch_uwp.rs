@@ -169,7 +169,10 @@ fn restore_foreground_best_effort(prior: HWND) {
     }
 
     let ms = std::time::Duration::from_millis;
-    let restored = cua_driver_core::pacing::poll_until(ms(100), ms(50), || {
+    let deadline = std::time::Instant::now() + ms(100);
+    // Asked again as soon as another window takes the foreground.
+    let desktop = cua_driver_core::desktop_state::desktop();
+    let restored = desktop.await_fact(deadline, ms(50), ms(50), || {
         if !unsafe { IsWindow(Some(prior)) }.as_bool() {
             tracing::debug!(target: "launch_uwp", "prior foreground HWND no longer valid");
             return Some(());

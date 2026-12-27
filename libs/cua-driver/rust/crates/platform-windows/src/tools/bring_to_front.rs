@@ -36,9 +36,15 @@ impl super::backend::Native {
                 if was_minimized {
                     let _ = unsafe { ShowWindowAsync(target, SW_RESTORE) };
                     let ms = std::time::Duration::from_millis;
-                    let restored = cua_driver_core::pacing::poll_until(ms(500), ms(25), || {
-                        (!unsafe { IsIconic(target) }.as_bool()).then_some(())
-                    });
+                    let deadline = std::time::Instant::now() + ms(500);
+                    // The restore moves the window back from its iconic
+                    // position, which the feed reports.
+                    let restored = cua_driver_core::desktop_state::desktop().await_fact(
+                        deadline,
+                        ms(25),
+                        ms(50),
+                        || (!unsafe { IsIconic(target) }.as_bool()).then_some(()),
+                    );
                     if restored.is_none() {
                         return Err(format!(
                             "restore request did not complete for minimized hwnd 0x{hwnd:x}"

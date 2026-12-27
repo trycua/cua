@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use cua_microvm_init::{
     BootConfig, Exec, ExecFrame, Identity, PORT, Reply, Request, TOKEN_FILE, group_lookup,
-    passwd_lookup, split_user, table_listens,
+    has_symlink_parent, passwd_lookup, resolve_xattr_path, split_user, table_listens,
 };
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -176,10 +176,22 @@ fn apply_xattrs(root: &str) {
         Ok(e) => e,
         Err(e) => return log(format!("{list}: {e}")),
     };
+    let root_path = Path::new(root);
     for x in &entries {
+        let Some(resolved) = resolve_xattr_path(root, &x.path) else {
+            log(format!("xattr {} on {:?}: rejected path", x.name, x.path));
+            continue;
+        };
+        if has_symlink_parent(root_path, &resolved) {
+            log(format!(
+                "xattr {} on {:?}: rejected symlink parent",
+                x.name, x.path
+            ));
+            continue;
+        }
         let (Ok(value), Ok(path), Ok(name)) = (
             B64.decode(&x.value),
-            CString::new(format!("{root}/{}", x.path)),
+            CString::new(resolved.as_os_str().as_encoded_bytes()),
             CString::new(x.name.as_str()),
         ) else {
             continue;

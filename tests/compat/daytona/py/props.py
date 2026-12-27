@@ -11,6 +11,8 @@ import json
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness import load_env, load_v0_sdk, open_v0_client  # noqa: E402
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -32,17 +34,14 @@ _state: dict = {}
 
 
 def client():
-    from daytona import (  # noqa: F401
-        CreateSandboxFromSnapshotParams,
-        Daytona,
-        DaytonaConfig,
-    )
-
     if "d" not in _state:
-        _state["d"] = Daytona(DaytonaConfig())
+        sdk, d, owner = open_v0_client("sync")
+        _state["sdk"] = sdk
+        _state["d"] = d
+        _state["owner"] = owner
         _state["made"] = []
-        _state["main"] = _state["d"].create(
-            CreateSandboxFromSnapshotParams(labels={"props": "main"}, auto_stop_interval=0)
+        _state["main"] = d.create(
+            sdk.CreateSandboxFromSnapshotParams(labels={"props": "main"}, auto_stop_interval=0)
         )
         _state["made"].append(_state["main"])
     return _state["d"], _state["main"]
@@ -62,13 +61,13 @@ def prop_file_roundtrip(data, name):
 @SETTINGS
 @given(files=st.dictionaries(file_names, st.binary(max_size=2000), min_size=1, max_size=8))
 def prop_bulk_roundtrip(files):
-    from daytona import FileDownloadRequest, FileUpload
+    sdk = load_v0_sdk()
 
     _, sb = client()
     sb.fs.upload_files(
-        [FileUpload(source=v, destination=f"/tmp/propsb/{k}") for k, v in files.items()]
+        [sdk.FileUpload(source=v, destination=f"/tmp/propsb/{k}") for k, v in files.items()]
     )
-    got = sb.fs.download_files([FileDownloadRequest(source=f"/tmp/propsb/{k}") for k in files])
+    got = sb.fs.download_files([sdk.FileDownloadRequest(source=f"/tmp/propsb/{k}") for k in files])
     assert [(r.source, r.result, r.error) for r in got] == [
         (f"/tmp/propsb/{k}", v, None) for k, v in files.items()
     ]
@@ -80,11 +79,11 @@ def prop_bulk_roundtrip(files):
     labels=st.dictionaries(label_keys, label_vals, max_size=4),
 )
 def prop_create_keeps_env_and_labels(env, labels):
-    from daytona import CreateSandboxFromSnapshotParams
+    sdk = load_v0_sdk()
 
     d, _ = client()
     sb = d.create(
-        CreateSandboxFromSnapshotParams(env_vars=env, labels=labels, auto_stop_interval=0)
+        sdk.CreateSandboxFromSnapshotParams(env_vars=env, labels=labels, auto_stop_interval=0)
     )
     _state["made"].append(sb)
     try:
@@ -103,7 +102,7 @@ def prop_create_keeps_env_and_labels(env, labels):
     limit=st.integers(1, 5),
 )
 def prop_list_matches_a_model(sets, query, limit):
-    from daytona import CreateSandboxFromSnapshotParams, ListSandboxesQuery
+    sdk = load_v0_sdk()
 
     d, _ = client()
     tag = f"p{os.getpid()}{len(_state['made'])}{abs(hash(json.dumps(sets))) % 100000}"
@@ -111,11 +110,13 @@ def prop_list_matches_a_model(sets, query, limit):
     try:
         for s in sets:
             sb = d.create(
-                CreateSandboxFromSnapshotParams(labels={**s, "ptag": tag}, auto_stop_interval=0)
+                sdk.CreateSandboxFromSnapshotParams(labels={**s, "ptag": tag}, auto_stop_interval=0)
             )
             made.append((sb, s))
         want = {sb.id for sb, s in made if all(s.get(k) == v for k, v in query.items())}
-        got = [x.id for x in d.list(ListSandboxesQuery(labels={**query, "ptag": tag}, limit=limit))]
+        got = [
+            x.id for x in d.list(sdk.ListSandboxesQuery(labels={**query, "ptag": tag}, limit=limit))
+        ]
         assert sorted(got) == sorted(want) and len(got) == len(set(got)), (got, want)
     finally:
         for sb, _ in made:
@@ -132,7 +133,7 @@ PROPS = [
 
 def main():
     if "--env" in sys.argv:
-        os.environ.update(json.load(open(sys.argv[sys.argv.index("--env") + 1])))
+        load_env(sys.argv[sys.argv.index("--env") + 1])
     failed = []
     for p in PROPS:
         try:
@@ -145,6 +146,12 @@ def main():
     for sb in list(_state.get("made", [])):
         try:
             d.delete(sb)
+        except Exception:  # noqa: BLE001
+            pass
+    owner = _state.get("owner")
+    if owner is not None and hasattr(owner, "close"):
+        try:
+            owner.close()
         except Exception:  # noqa: BLE001
             pass
     print(f"{len(PROPS) - len(failed)} properties held, {len(failed)} failed {failed}")

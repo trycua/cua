@@ -48,7 +48,8 @@ fi
 
 status=0
 for spec in "${specs[@]}"; do
-    if [ "$spec" = latest ]; then pyspec="daytona"; tsspec="@daytonaio/sdk@latest"; else pyspec="daytona==$spec"; tsspec="@daytonaio/sdk@$spec"; fi
+    # SDK 2.x moved the v0 API this gateway speaks behind the v0-sdk extra.
+    if [ "$spec" = latest ]; then pyspec="daytona[v0-sdk]"; tsspec="@daytonaio/sdk@latest"; else pyspec="daytona==$spec"; tsspec="@daytonaio/sdk@$spec"; fi
     venv="${CUA_COMPAT_VENVS:-$WORK}/venv-${spec//[^a-zA-Z0-9]/_}"
     [ -x "$venv/bin/python" ] || python3 -m venv "$venv"
     "$venv/bin/pip" install -q --upgrade "$pyspec"

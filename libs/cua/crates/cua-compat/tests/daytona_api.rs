@@ -910,3 +910,66 @@ async fn the_live_session_limit_is_a_429_with_its_sentence() {
         "{b}"
     );
 }
+
+/// Multi-node gang membership routes added in Daytona SDK 0.233.0 answer with
+/// Daytona's native 400 error explaining that each sandbox is a single Cua Space.
+#[tokio::test]
+async fn multi_node_sandbox_routes_return_native_error() {
+    let g = start().await;
+    let sb = g.create(json!({})).await;
+    let id = sb["id"].as_str().unwrap();
+
+    // Unauthenticated requests still get 401.
+    let unauth = g
+        .http
+        .post(format!("{}/sandbox/{id}/nodes", g.api))
+        .json(&json!({"nodes": [{"cpu": 1, "memory": 1, "disk": 1}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // Unknown sandboxes still get 404.
+    let (s, b) = g
+        .post(
+            "/sandbox/no-such-sandbox/nodes",
+            json!({"nodes": [{"cpu": 1, "memory": 1, "disk": 1}]}),
+        )
+        .await;
+    assert_eq!(s, 404, "{b}");
+
+    for (s, b, label) in [
+        (
+            g.post(
+                &format!("/sandbox/{id}/nodes"),
+                json!({"nodes": [{"cpu": 1, "memory": 1, "disk": 1}]}),
+            )
+            .await,
+            "add",
+        ),
+        (
+            g.post(&format!("/sandbox/{id}/nodes/remove"), json!({"count": 1}))
+                .await,
+            "remove",
+        ),
+        (
+            g.post(&format!("/sandbox/{id}/nodes/0/replace"), json!({}))
+                .await,
+            "replace",
+        ),
+        (
+            g.get(&format!("/sandbox/{id}/membership-operations/op-1"))
+                .await,
+            "operation",
+        ),
+    ]
+    .into_iter()
+    .map(|((s, b), label)| (s, b, label))
+    {
+        assert_eq!(s, 400, "{label}: {b}");
+        assert_eq!(b["statusCode"], 400, "{label}: {b}");
+        assert_eq!(b["source"], "DAYTONA_API", "{label}: {b}");
+        let msg = b["message"].as_str().unwrap_or("");
+        assert!(msg.contains("Multi-node"), "{label}: {b}");
+    }
+}

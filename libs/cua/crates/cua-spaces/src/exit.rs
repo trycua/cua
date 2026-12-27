@@ -559,7 +559,7 @@ impl crate::Spaces {
                 keys.push(k);
             }
         }
-        keys.extend(self.inner.host_ports.lock().await.keys().cloned());
+        keys.extend(self.inner.host_ports.keys());
         keys.sort();
         keys.dedup();
         for key in keys {

@@ -489,7 +489,7 @@ wheels = [
 
 [[package]]
 name = "cua"
-version = "0.35.11"
+version = "0.35.12"
 source = { editable = "." }
 
 [package.optional-dependencies]

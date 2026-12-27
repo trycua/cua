@@ -2586,10 +2586,12 @@ dependencies = [
  "hyper-util",
  "libc",
  "pbjson-types",
+ "plist",
  "png 0.18.1",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -2599,6 +2601,7 @@ dependencies = [
  "tracing",
  "vnc-rs",
  "windows-sys 0.61.2",
+ "x509-parser",
 ]
 
 [[package]]

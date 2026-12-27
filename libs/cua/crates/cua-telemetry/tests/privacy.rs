@@ -1411,6 +1411,7 @@ fn activation_builders_keep_vocabulary_and_coarsen_the_rest() {
         // The cause words the app core sends as they are.
         ("image_pull_not_found", "image_pull_not_found"),
         ("image_pull_auth", "image_pull_auth"),
+        ("image_pull_tls", "image_pull_tls"),
         ("image_pull_network", "image_pull_network"),
         ("image_pull_rate_limited", "image_pull_rate_limited"),
         ("vm_boot_timeout", "vm_boot_timeout"),

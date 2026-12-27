@@ -769,7 +769,14 @@ impl ContainerRuntime {
                             attempt += 1;
                             continue 'attempts;
                         }
-                        return Err(VmmError::Engine(format!("pull {reference}: {message}")));
+                        let hint = if cua_create_failure::untrusted_certificate(&message) {
+                            format!(". {}", cua_create_failure::UNTRUSTED_CERTIFICATE_HINT)
+                        } else {
+                            String::new()
+                        };
+                        return Err(VmmError::Engine(format!(
+                            "pull {reference}: {message}{hint}"
+                        )));
                     }
                 };
                 if let Some(id) = info.id.as_deref() {
@@ -3798,7 +3805,7 @@ fn pull_error_is_transient(message: &str) -> bool {
         "toomanyrequests",
         "rate limit",
     ];
-    if PERMANENT.iter().any(|p| l.contains(p)) {
+    if PERMANENT.iter().any(|p| l.contains(p)) || cua_create_failure::untrusted_certificate(&l) {
         return false;
     }
     const TRANSIENT: &[&str] = &[
@@ -4089,6 +4096,8 @@ mod tests {
             "unauthorized: authentication required",
             "write /var/lib/docker/tmp: no space left on device",
             "toomanyrequests: You have reached your pull rate limit (timeout)",
+            // The digest has a 503 in it.
+            "sha256:1eb503: tls: failed to verify certificate: x509: certificate signed by unknown authority",
             "boom",
         ] {
             assert!(!pull_error_is_transient(m), "{m}");

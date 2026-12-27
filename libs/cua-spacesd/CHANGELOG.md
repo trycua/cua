@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.7...cua-spacesd-v0.24.8) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** settle machine joins under the machines lock ([#10647](https://github.com/trycua/cua/issues/10647)) ([54f8370](https://github.com/trycua/cua/commit/54f83700fc0e8e8c7310160ea0585b3c6cd81239))
+
 ## [0.24.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.6...cua-spacesd-v0.24.7) (2026-12-27)
 
 

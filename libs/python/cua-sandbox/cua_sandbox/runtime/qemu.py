@@ -33,6 +33,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+from cua_sandbox import _qmp
 from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._paths import cua_home, patched_or
 from cua_sandbox._qemu_args import (
@@ -84,7 +85,7 @@ async def _qmp_command(
     host: str, port: int, command: str, arguments: Optional[dict] = None
 ) -> dict:
     """Send a single QMP command and return the response."""
-    reader, writer = await asyncio.open_connection(host, port)
+    reader, writer = await _qmp.open_port(host, port)
     try:
         # Read greeting
         await asyncio.wait_for(reader.readline(), timeout=5)
@@ -692,7 +693,10 @@ class QEMUBaremetalRuntime(Runtime):
     ):
         """``use_sdk=False`` keeps the legacy in-process launcher, which boots
         the given disk in place (the image builder needs that: the SDK always
-        puts an instance overlay on top of the disk)."""
+        puts an instance overlay on top of the disk).
+
+        ``qmp_port`` is only for VMs an older release started: QMP listens on
+        a private UNIX socket now, never on TCP, where the guest could reach it."""
         self.api_port = api_port
         self.vnc_display = vnc_display
         self.memory_mb = memory_mb
@@ -799,6 +803,7 @@ class QEMUBaremetalRuntime(Runtime):
         daemonized = False
         processes = self._qemu_processes()
         pidfile = ""
+        qmp_port: Optional[int] = None
         try:
             if not disk_path:
                 raise ValueError(
@@ -817,12 +822,11 @@ class QEMUBaremetalRuntime(Runtime):
 
             memory = opts.get("memory_mb", self.memory_mb)
             cpus = opts.get("cpu_count", self.cpu_count)
-            # VNC and QMP need a free port each, the same way the API port does -
-            # the class defaults are only a starting point. Two concurrent local
-            # sandboxes would otherwise both claim :0 and 4444 and the second dies.
+            # VNC needs a free port, the same way the API port does - the class
+            # default is only a starting point. Two concurrent local sandboxes
+            # would otherwise both claim :0 and the second dies.
             vnc_display = _find_free_vnc_display(opts.get("vnc_display", self.vnc_display))
             hostfwd_port = int(opts.get("api_port") or _find_free_port(self.api_port))
-            qmp_port = int(opts.get("qmp_port") or _find_free_port(self.qmp_port))
             enable_kvm = opts.get("enable_kvm", True)
 
             # Guest agent port: the OSWorld Flask server, else cua-spacesd.
@@ -838,7 +842,7 @@ class QEMUBaremetalRuntime(Runtime):
                     exposed_ports[exposed] = hostfwd_port
                     continue
                 host_port = _find_free_port(exposed)
-                while host_port in exposed_ports.values() or host_port in (hostfwd_port, qmp_port):
+                while host_port in exposed_ports.values() or host_port == hostfwd_port:
                     host_port = _find_free_port(host_port + 1)
                 exposed_ports[exposed] = host_port
                 extra_hostfwd += f",hostfwd=tcp:127.0.0.1:{host_port}-:{exposed}"
@@ -879,6 +883,9 @@ class QEMUBaremetalRuntime(Runtime):
             if is_aarch64 and needs_efivars:
                 efivars = _admit_qcow2_efivars(efivars)
 
+            # QMP - always enabled for VM management (suspend/resume)
+            qmp_port, qmp_socket = _qmp.allocate(name, _find_free_port)
+
             # Build QEMU command - Android gets different machine/device config
             is_android = image.os_type == "android"
 
@@ -892,7 +899,7 @@ class QEMUBaremetalRuntime(Runtime):
                     hostfwd_port,
                     vnc_display,
                     enable_kvm,
-                    qmp_port,
+                    qmp_socket,
                     restrict=restrict,
                 )
             else:
@@ -948,8 +955,7 @@ class QEMUBaremetalRuntime(Runtime):
 
                 cmd += accel_args
 
-                # QMP socket - always enabled for VM management (suspend/resume)
-                cmd += ["-qmp", f"tcp:127.0.0.1:{qmp_port},server,nowait"]
+                cmd += _qmp.qmp_args(qmp_socket)
 
             # Attach ISO as CD-ROM if booting from an ISO file (aarch64 attached it above)
             if self._iso_path and not is_aarch64:
@@ -1031,6 +1037,8 @@ class QEMUBaremetalRuntime(Runtime):
             if proc is not None:
                 _close_process(proc)
             if not daemonized or _stop_failed_launch(processes, name, pidfile):
+                if qmp_port is not None:
+                    _qmp.release(qmp_port)
                 _release_session_disk(
                     self._session_disks,
                     name,
@@ -1063,7 +1071,7 @@ class QEMUBaremetalRuntime(Runtime):
 
         for attempt in range(15):
             try:
-                reader, writer = await asyncio.open_connection(info.host, info.qmp_port)
+                reader, writer = await _qmp.open_port(info.host, info.qmp_port)
                 await asyncio.wait_for(reader.readline(), timeout=3)
                 writer.write(b'{"execute":"qmp_capabilities"}\n')
                 await writer.drain()
@@ -1094,7 +1102,7 @@ class QEMUBaremetalRuntime(Runtime):
         hostfwd_port: int,
         vnc_display: int,
         enable_kvm: bool,
-        qmp_port: Optional[int] = None,
+        qmp_socket: str | Path,
         *,
         restrict: bool = False,
     ) -> list[str]:
@@ -1156,8 +1164,8 @@ class QEMUBaremetalRuntime(Runtime):
         # USB tablet for absolute pointer (touch input)
         cmd += ["-usb", "-device", "usb-tablet"]
 
-        # QMP socket for direct VM control (mouse/keyboard/screenshot without guest agent)
-        cmd += ["-qmp", f"tcp:127.0.0.1:{qmp_port or self.qmp_port},server,nowait"]
+        # QMP for direct VM control (mouse/keyboard/screenshot without guest agent)
+        cmd += _qmp.qmp_args(qmp_socket)
 
         # Daemonize on Unix
         if _plat.system() != "Windows":
@@ -1197,6 +1205,7 @@ class QEMUBaremetalRuntime(Runtime):
                 _close_process(proc)
             # By pidfile: a daemonized VM, or one another process started.
             self._stop_daemonized(name)
+            _qmp.release_sandbox(name)
         except QemuProcessUnverified:
             # QEMU may still use the disks; keep them, and stop() can be retried.
             raise
@@ -1251,7 +1260,8 @@ class QEMUBaremetalRuntime(Runtime):
             await self._native_runtime().suspend(name)
             return
         state = sandbox_state.load(name)
-        qmp_port = state["qmp_port"] if state else self.qmp_port
+        # Without a socket of ours, an older release started the VM, with QMP on TCP.
+        qmp_port = _qmp.port_of_sandbox(name) or (state or {}).get("qmp_port") or self.qmp_port
         try:
             await _qmp_command("localhost", qmp_port, "stop")
             await _qmp_command("localhost", qmp_port, "savevm", {"name": "cua-snapshot"})
@@ -1259,6 +1269,7 @@ class QEMUBaremetalRuntime(Runtime):
         except Exception as e:
             logger.warning(f"QMP savevm failed for {name}: {e}")
             raise
+        _qmp.release_sandbox(name)
         sandbox_state.update(name, status="suspended")
 
     async def resume(self, image: "Image", name: str, **opts) -> RuntimeInfo:
@@ -1286,7 +1297,6 @@ class QEMUBaremetalRuntime(Runtime):
         vnc_display = int(state.get("vnc_display", self.vnc_display))
         memory = state.get("memory_mb", self.memory_mb)
         cpus = state.get("cpu_count", self.cpu_count)
-        qmp_port = int(state.get("qmp_port", self.qmp_port))
 
         # Rebuild minimal QEMU command with -loadvm
         qemu_binary = self._qemu_bin()
@@ -1334,8 +1344,6 @@ class QEMUBaremetalRuntime(Runtime):
             "virtio-net-pci,netdev=net0,mac=52:55:00:d1:55:01",
             *vnc_args(vnc_display),
             *NO_MONITOR,
-            "-qmp",
-            f"tcp:127.0.0.1:{qmp_port},server,nowait",
             "-pidfile",
             self._qemu_processes().new_pidfile(name),
             "-loadvm",
@@ -1347,20 +1355,30 @@ class QEMUBaremetalRuntime(Runtime):
 
         cmd += accel_args
 
-        logger.info(f"Resuming bare-metal QEMU from snapshot: {' '.join(cmd)}")
-        if "-daemonize" in cmd:
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode != 0:
-                raise RuntimeError(f"QEMU resume failed: {result.stderr}")
-        else:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            self._processes[name] = proc
-            import time
+        from cua_sandbox.runtime.docker import _find_free_port
 
-            time.sleep(2)
-            if proc.poll() is not None:
-                stderr = proc.stderr.read().decode() if proc.stderr else ""
-                raise RuntimeError(f"QEMU resume failed (exit {proc.returncode}): {stderr}")
+        qmp_port, qmp_socket = _qmp.allocate(name, _find_free_port)
+        cmd += _qmp.qmp_args(qmp_socket)
+
+        logger.info(f"Resuming bare-metal QEMU from snapshot: {' '.join(cmd)}")
+        try:
+            if "-daemonize" in cmd:
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                if result.returncode != 0:
+                    raise RuntimeError(f"QEMU resume failed: {result.stderr}")
+            else:
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                self._processes[name] = proc
+                import time
+
+                time.sleep(2)
+                if proc.poll() is not None:
+                    stderr = proc.stderr.read().decode() if proc.stderr else ""
+                    raise RuntimeError(f"QEMU resume failed (exit {proc.returncode}): {stderr}")
+        except Exception:
+            # QEMU did not start. (An interrupt says nothing about it: stop() cleans up.)
+            _qmp.release(qmp_port)
+            raise
 
         info = RuntimeInfo(
             host="localhost",
@@ -1369,7 +1387,7 @@ class QEMUBaremetalRuntime(Runtime):
             name=name,
         )
         await self.is_ready(info)
-        sandbox_state.update(name, status="running")
+        sandbox_state.update(name, qmp_port=qmp_port, status="running")
         return info
 
     async def list(self) -> list[dict]:
@@ -1409,7 +1427,7 @@ class QEMUBaremetalRuntime(Runtime):
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
             try:
-                reader, writer = await asyncio.open_connection(info.host, info.qmp_port)
+                reader, writer = await _qmp.open_port(info.host, info.qmp_port)
                 # Read QMP greeting
                 greeting = await asyncio.wait_for(reader.readline(), timeout=3)
                 if greeting:

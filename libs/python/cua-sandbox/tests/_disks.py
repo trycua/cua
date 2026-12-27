@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import tempfile
 from pathlib import Path
 
 BACKING_FORMAT = 0xE2792ACA
@@ -103,6 +104,10 @@ class FakeProcesses:
             return Path(last).read_text()
         elif program in ("ls", "cat"):
             raise RuntimeError(f"{program}: {last}: No such file or directory")
+        elif program == "mktemp":
+            return tempfile.mkdtemp(prefix="cua-qmp-", dir="/tmp") + "\n"
+        elif program == "rmdir":
+            Path(last).rmdir()
         elif program == "rm":
             Path(last).unlink(missing_ok=True)
         elif program == "kill":

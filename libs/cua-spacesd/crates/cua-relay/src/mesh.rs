@@ -1845,21 +1845,29 @@ impl MachineUsage {
             // list, approved team device), and only as that peer's own
             // account: a machine cannot charge anyone else.
             let is_peer = allowed.read().expect("allowed").contains(&entry.peer);
-            let who = is_peer
-                .then(|| {
-                    mesh.nodes
-                        .lock()
-                        .expect("nodes")
-                        .get(&entry.peer)
-                        .and_then(Node::identity)
-                })
-                .flatten()
-                .filter(|who| who.user == entry.user);
-            let Some(who) = who else {
+            let node = || {
+                mesh.nodes
+                    .lock()
+                    .expect("nodes")
+                    .get(&entry.peer)
+                    .and_then(Node::identity)
+                    .filter(|who| who.user == entry.user)
+            };
+            let Some(who) = is_peer.then(node).flatten() else {
                 rejected += 1;
                 seen.remove(&entry.peer);
                 continue;
             };
+            // Nothing is metered for an account while it is erased, nor after:
+            // its node is gone by then, so it is looked up again. What the
+            // peer had open closes.
+            let hold = relay.erasures.try_hold_sync(&[&who.account, &who.user]);
+            let still = hold.is_some()
+                && node().is_some_and(|now| now.account == who.account && now.user == who.user);
+            if !still {
+                seen.remove(&entry.peer);
+                continue;
+            }
             let open = entry.open.min(MAX_OPEN_PER_PEER) as usize;
             let p = self.peers.entry(entry.peer).or_insert_with(|| MeteredPeer {
                 user: who.user.clone(),
@@ -3321,6 +3329,67 @@ mod tests {
         }
         recompute(&relay);
         assert!(machines[1].1.read().unwrap().contains(&ada.node_key));
+    }
+
+    /// A report about a peer whose account is being erased meters nothing and
+    /// closes what the peer had open. The other peers' sessions go on.
+    #[cfg(feature = "hosted")]
+    #[tokio::test]
+    async fn a_usage_report_does_not_bring_an_erased_account_back() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+        let account = |user: &str| Owner::Account {
+            user: user.into(),
+            account: format!("{user}-account"),
+            email: Some(format!("{user}@example.com")),
+            name: None,
+            device: None,
+        };
+        let ada = node(NodeKind::Client, account("ada"));
+        let bob = node(NodeKind::Client, account("bob"));
+        let machine = SecretKey::generate().public();
+        let allowed = RwLock::new(HashSet::from([ada.node_key, bob.node_key]));
+        for n in [&ada, &bob] {
+            mesh.nodes.lock().unwrap().insert(n.node_key, n.clone());
+        }
+        let mut usage = MachineUsage {
+            mesh: mesh.clone(),
+            machine: "machine-0".into(),
+            peers: HashMap::new(),
+            warned: false,
+        };
+        let report = || {
+            [(&ada, "ada"), (&bob, "bob")]
+                .map(|(n, user)| proto::PeerUsage {
+                    peer: n.node_key,
+                    user: user.into(),
+                    open: 1,
+                    live: true,
+                })
+                .to_vec()
+        };
+        let metered = || -> Vec<String> {
+            let rows = relay.meter.all();
+            rows.into_iter().map(|r| r.user).collect()
+        };
+        usage.apply(&relay, &allowed, &machine, report());
+        assert_eq!(metered(), ["ada", "bob"]);
+
+        // Either id keeps it out.
+        for id in ["bob", "bob-account"] {
+            let erasing = relay.begin_erase(id);
+            erasing.requests_done().await;
+            relay.meter.erase_user("bob").await.unwrap();
+            usage.apply(&relay, &allowed, &machine, report());
+            assert_eq!(metered(), ["ada"], "{id}");
+            assert_eq!(usage.streams(), 1, "{id}");
+            // No report is left holding it.
+            erasing.requests_done().await;
+        }
+        // Erased: its node is gone, though the machine still names it.
+        mesh.erase_account("bob-account", &[]).unwrap();
+        usage.apply(&relay, &allowed, &machine, report());
+        assert_eq!(metered(), ["ada"]);
     }
 
     fn machine_record(

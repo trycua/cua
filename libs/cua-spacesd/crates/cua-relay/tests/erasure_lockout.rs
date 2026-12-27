@@ -415,6 +415,74 @@ async fn the_accounts_other_credentials_are_refused_while_it_is_erased() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// A `GET` that may carry an account token.
+async fn get(env: &Env, path: &str, auth: Option<&str>) -> (StatusCode, Value) {
+    let mut r = Request::builder().uri(path);
+    if let Some(auth) = auth {
+        r = r.header("authorization", format!("Bearer {auth}"));
+    }
+    let r = r.body(Body::empty()).unwrap();
+    answer(env.relay.router().oneshot(r)).await
+}
+
+#[tokio::test]
+async fn a_ticket_does_not_stand_in_for_the_token_of_an_erased_account() {
+    for enrollment in [Enrollment::Off, Enrollment::Grace] {
+        let env = Env::new(enrollment);
+        let old = env.token(ADA);
+        env.register(BOB, BOBS, &[]).await;
+        env.erase(ADA).await;
+        let media = format!("/m/{BOBS}/media?ticket={}", ticket(BOB));
+        let (status, v) = get(&env, &media, Some(&old)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{enrollment:?}: {v}");
+        assert!(v.to_string().contains(ERASED), "{enrollment:?}: {v}");
+        // Other tokens that do not verify still leave it to the ticket.
+        let (status, _) = get(&env, &media, Some("not-a-token")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{enrollment:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_computer_whose_owner_is_erased_answers_like_an_unknown_one() {
+    let env = Env::new(Enrollment::Off);
+    env.register(ADA, HOST, &[BOB]).await;
+    let bob = env.token(BOB);
+    let _erasing = env.relay.begin_erase(ADA);
+    for (path, auth, expected) in [
+        ("probe".to_owned(), None, StatusCode::UNAUTHORIZED),
+        ("probe".to_owned(), Some(&bob), StatusCode::FORBIDDEN),
+        (
+            format!("media?ticket={}", ticket(BOB)),
+            None,
+            StatusCode::BAD_GATEWAY,
+        ),
+        ("media?sig=abc".to_owned(), None, StatusCode::BAD_GATEWAY),
+    ] {
+        let auth = auth.map(String::as_str);
+        let ask = |id: &'static str| {
+            let (env, url) = (&env, format!("/m/{id}/{path}"));
+            async move { get(env, &url, auth).await }
+        };
+        let (status, v) = ask(HOST).await;
+        assert_eq!(status, expected, "{path}: {v}");
+        let (unknown, u) = ask("machine-9999").await;
+        let v = v.to_string().replace(HOST, "machine-9999");
+        assert_eq!((status, v), (unknown, u.to_string()), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_public_share_stops_when_its_owners_erasure_begins() {
+    let env = Env::new(Enrollment::Grace);
+    env.register(ADA, HOST, &[]).await;
+    let share = format!("/m/{HOST}/share/pub/{}/x", "ab".repeat(20));
+    let (status, v) = get(&env, &share, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "ada is offline: {v}");
+    let _erasing = env.relay.begin_erase(ADA);
+    let (status, v) = get(&env, &share, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_let_in_before_the_erasure_writes_nothing_after_it() {
     for enrollment in [Enrollment::Off, Enrollment::Grace] {

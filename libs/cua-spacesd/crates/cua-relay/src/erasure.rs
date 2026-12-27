@@ -27,6 +27,11 @@
 //! the hold until it is done. Streams outlive their request; the erasure cuts
 //! them itself, and mesh connections have their own check when they join
 //! ([`crate::mesh`]).
+//!
+//! A request also writes about accounts it does not act as: whoever a stream
+//! is metered as, or the owner of a Space on a removed computer. Their erasure
+//! must not end somebody else's request, so it holds them only around the
+//! write ([`Erasures::try_hold_sync`]) and leaves the write out when refused.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -91,14 +96,40 @@ struct Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         let accounts = std::mem::take(&mut *self.accounts.lock().expect("held accounts"));
+        self.erasures.release(self.id, accounts);
+    }
+}
+
+tokio::task_local! {
+    static SCOPE: Arc<Scope>;
+}
+
+/// Accounts held around one write ([`Erasures::try_hold_sync`]).
+#[must_use = "the accounts are let go once this is dropped"]
+pub(crate) struct SyncHold<'a> {
+    erasures: &'a Erasures,
+    id: u64,
+    accounts: Vec<String>,
+}
+
+impl Drop for SyncHold<'_> {
+    fn drop(&mut self) {
+        self.erasures
+            .release(self.id, std::mem::take(&mut self.accounts));
+    }
+}
+
+impl Erasures {
+    /// Lets go of what `id` holds, and tells the erasures waiting for it.
+    fn release(&self, id: u64, accounts: Vec<String>) {
         if accounts.is_empty() {
             return;
         }
-        let mut state = self.erasures.state.lock().expect("erasures");
+        let mut state = self.state.lock().expect("erasures");
         let mut awaited = false;
         for account in accounts {
             if let Some(requests) = state.held.get_mut(&account) {
-                requests.remove(&self.id);
+                requests.remove(&id);
                 if requests.is_empty() {
                     state.held.remove(&account);
                 }
@@ -107,16 +138,44 @@ impl Drop for Scope {
         }
         drop(state);
         if awaited {
-            self.erasures.released.notify_waiters();
+            self.released.notify_waiters();
         }
     }
-}
 
-tokio::task_local! {
-    static SCOPE: Arc<Scope>;
-}
+    /// Holds `accounts` (empty ids are skipped) until the result is dropped.
+    /// `None` while any of them is being erased. Works outside [`Self::run`].
+    ///
+    /// Nothing ends this hold: an erasure waits for it. Keep it around one
+    /// write, never around a wait on a client or the network. Whoever learned
+    /// of the account before the hold looks again under it: the account may
+    /// have been erased in between.
+    pub(crate) fn try_hold_sync(&self, accounts: &[&str]) -> Option<SyncHold<'_>> {
+        let mut held: Vec<String> = Vec::with_capacity(accounts.len());
+        for account in accounts {
+            if !account.is_empty() && !held.iter().any(|h| h == account) {
+                held.push((*account).to_owned());
+            }
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().expect("erasures");
+        if held.iter().any(|a| state.erasing.contains_key(a)) {
+            return None;
+        }
+        for account in &held {
+            state
+                .held
+                .entry(account.clone())
+                .or_default()
+                .insert(id, CancellationToken::new());
+        }
+        drop(state);
+        Some(SyncHold {
+            erasures: self,
+            id,
+            accounts: held,
+        })
+    }
 
-impl Erasures {
     /// Runs `work`, letting it hold accounts. `Err` when one it held began to
     /// be erased: `work` was dropped where it waited, as when a client hangs
     /// up.
@@ -409,6 +468,51 @@ mod tests {
         assert!(early.is_err(), "the work still runs");
         finish.send(()).unwrap();
         guard.requests_done().await;
+    }
+
+    #[tokio::test]
+    async fn an_erasure_waits_for_a_sync_hold_and_refuses_new_ones() {
+        let erasures = Arc::new(Erasures::default());
+        let first = erasures.try_hold_sync(&["ada", "ada", ""]).unwrap();
+        let second = erasures.try_hold_sync(&["bob", "ada"]).unwrap();
+        let guard = erasures.begin("ada");
+        assert!(erasures.try_hold_sync(&["ada"]).is_none());
+        assert!(erasures.try_hold_sync(&["bob", "ada"]).is_none());
+        assert!(erasures.try_hold_sync(&["", "bob"]).is_some());
+
+        {
+            let done = guard.requests_done();
+            tokio::pin!(done);
+            assert!(futures_util::poll!(done.as_mut()).is_pending());
+            drop(first);
+            let still = futures_util::poll!(done.as_mut());
+            assert!(still.is_pending(), "the second one holds it");
+            drop(second);
+            assert!(futures_util::poll!(done.as_mut()).is_ready());
+        }
+        drop(guard);
+
+        drop(erasures.try_hold_sync(&["ada"]).unwrap());
+        let state = erasures.state.lock().unwrap();
+        assert!(state.held.is_empty() && state.erasing.is_empty());
+    }
+
+    /// The erasure of somebody a request only writes about does not end it.
+    #[tokio::test]
+    async fn a_sync_hold_does_not_end_the_request_around_it() {
+        let erasures = Arc::new(Erasures::default());
+        let ran = erasures
+            .run(async {
+                erasures.hold(&["ada"], Holds::Caller).unwrap();
+                let hold = erasures.try_hold_sync(&["bob"]).unwrap();
+                let guard = erasures.begin("bob");
+                tokio::task::yield_now().await;
+                drop(hold);
+                guard.requests_done().await;
+                "done"
+            })
+            .await;
+        assert_eq!(ran, Ok("done"));
     }
 
     #[test]

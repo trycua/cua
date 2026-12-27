@@ -45,6 +45,10 @@ const PRUNE: &[&str] = &[
 /// Separates the two listings in the guest manifest output.
 const RS: &str = "--cua-manifest-hashes--";
 
+/// The last line of the guest manifest output: without it, the listing was
+/// cut short and says nothing about the files it lacks.
+const END: &str = "--cua-manifest-end--";
+
 /// Largest home moved in one transfer.
 pub const MAX_HOME_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -70,7 +74,7 @@ pub(crate) struct Restored {
 }
 
 impl Restored {
-    fn path(dir: &Path, name: &str) -> PathBuf {
+    pub(super) fn path(dir: &Path, name: &str) -> PathBuf {
         dir.join("homes").join(format!("{name}.json"))
     }
 
@@ -166,7 +170,18 @@ async fn sh(guest: &SpacesdClient, script: &str, timeout: Duration) -> Result<Ve
             ),
         ));
     }
-    Ok(out.stdout.to_vec())
+    whole_output(out)
+}
+
+/// The command's stdout, unless some of its output never arrived.
+fn whole_output(out: cua_spacesd_client::Output) -> Result<Vec<u8>> {
+    if out.dropped_bytes > 0 {
+        return Err(Error::Transfer(format!(
+            "{} bytes of the Space's answer were lost on the way",
+            out.dropped_bytes
+        )));
+    }
+    Ok(out.stdout)
 }
 
 /// Checks that the agent's folder `dir` on the guest's mounted Cua Volume
@@ -211,7 +226,7 @@ fn manifest_script(dir: &str) -> String {
     let find = format!("find . \\( {prune} \\) -prune -o -type f");
     format!(
         r#"[ -d {d} ] || {{ echo "the home folder is missing: "{d} >&2; exit 66; }}
-cd {d} || exit
+cd -- {d} || exit
 if stat -c '%s' . >/dev/null 2>&1; then
     {find} -exec stat -c "$(printf '%s\t%s' '%s' '%n')" {{}} +
 else
@@ -222,15 +237,18 @@ if command -v sha256sum >/dev/null 2>&1; then
     {find} -exec sha256sum {{}} +
 else
     {find} -exec shasum -a 256 {{}} +
-fi"#,
+fi || exit
+echo {END}"#,
         d = quote(dir),
     )
 }
 
 fn parse_manifest(out: &[u8]) -> Result<BTreeMap<String, FileState>> {
     let text = String::from_utf8_lossy(out);
+    // The end counts only as the last line, never inside a file's name.
     let (sizes, hashes) = text
-        .split_once(RS)
+        .strip_suffix(&format!("\n{END}\n"))
+        .and_then(|t| t.split_once(RS))
         .ok_or_else(|| Error::Transfer("the list of the home's files is incomplete".into()))?;
     let mut size_of = std::collections::HashMap::new();
     for line in sizes.lines() {
@@ -328,7 +346,7 @@ pub async fn restore(
         sh(
             guest,
             &format!(
-                "cd {d} && tar -xf {t} && rm -f {t}",
+                "cd -- {d} && tar -xf {t} && rm -f -- {t}",
                 d = quote(dir),
                 t = quote(&tmp)
             ),
@@ -345,13 +363,60 @@ pub async fn restore(
             .join(" ");
         sh(
             guest,
-            &format!("cd {} && rm -f {list}", quote(dir)),
+            &format!("cd -- {} && rm -f -- {list}", quote(dir)),
             Duration::from_secs(60),
         )
         .await?;
     }
     report.millis = t0.elapsed().as_millis() as u64;
     Ok((report, pulled.held))
+}
+
+/// The list `tar -T` reads. GNU tar takes a line that starts with `-` as an
+/// option, so every path starts with `./`.
+fn archive_list(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("./{p}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The files `wanted` in the archive `tarball`. All of them, whole: an
+/// archive cut short at a block boundary still reads as a valid one, and a
+/// file recorded as saved without its bytes is lost.
+fn unpack(tarball: &[u8], wanted: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+    let bad = |e: std::io::Error| Error::Transfer(format!("read home archive: {e}"));
+    let name = |p: &Path| p.to_string_lossy().trim_start_matches("./").to_string();
+    let wanted: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for entry in tar::Archive::new(tarball).entries().map_err(bad)? {
+        let mut entry = entry.map_err(bad)?;
+        let rel = name(&entry.path().map_err(bad)?);
+        if !wanted.contains(rel.as_str()) {
+            continue;
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_hard_link() {
+            // A second name of a file archived before it.
+            let first = entry.link_name().map_err(bad)?.map(|p| name(&p));
+            if let Some(bytes) = first.and_then(|f| files.get(&f)).cloned() {
+                files.insert(rel, bytes);
+            }
+        } else if kind.is_file() {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(bad)?;
+            if buf.len() as u64 == entry.size() {
+                files.insert(rel, buf);
+            }
+        }
+    }
+    match wanted.iter().find(|w| !files.contains_key(**w)) {
+        Some(missing) => Err(Error::Transfer(format!(
+            "the home was not saved: its archive is incomplete ({missing} is missing)"
+        ))),
+        None => Ok(files),
+    }
 }
 
 /// Pushes what changed in `dir` in the guest into the drive's copy of
@@ -376,7 +441,7 @@ pub async fn save(
     }
     let remote = sync::manifest(session, &prefix).await.drive()?;
     let changed = sync::changed(&local, &remote);
-    let mut files = vec![];
+    let mut files = BTreeMap::new();
     if !changed.is_empty() {
         let id = cua_volume::new_id();
         let list = format!("{dir}/.cua-save-{id}.list");
@@ -384,7 +449,7 @@ pub async fn save(
         guest
             .upload(
                 &list,
-                changed.join("\n").into_bytes(),
+                archive_list(&changed).into_bytes(),
                 UploadOptions {
                     mode: pb::WriteMode::Overwrite,
                     create_parents: true,
@@ -397,7 +462,7 @@ pub async fn save(
         sh(
             guest,
             &format!(
-                "cd {d} && tar -cf {t} -T {l}",
+                "cd -- {d} && tar -cf {t} -T {l}",
                 d = quote(dir),
                 t = quote(&tarball),
                 l = quote(&list)
@@ -408,34 +473,14 @@ pub async fn save(
         let bytes = guest.download(&tarball).await.map_err(Error::Env);
         let _ = sh(
             guest,
-            &format!("rm -f {} {}", quote(&tarball), quote(&list)),
+            &format!("rm -f -- {} {}", quote(&tarball), quote(&list)),
             Duration::from_secs(30),
         )
         .await;
         let bytes = bytes?;
-        let mut ar = tar::Archive::new(bytes.as_ref());
-        for entry in ar
-            .entries()
-            .map_err(|e| Error::Transfer(format!("read home archive: {e}")))?
-        {
-            let mut entry =
-                entry.map_err(|e| Error::Transfer(format!("read home archive: {e}")))?;
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
-            let rel = entry
-                .path()
-                .map_err(|e| Error::Transfer(e.to_string()))?
-                .to_string_lossy()
-                .trim_start_matches("./")
-                .to_string();
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| Error::Transfer(e.to_string()))?;
-            files.push((rel, buf));
-        }
+        files = unpack(&bytes, &changed)?;
     }
+    let files = files.into_iter().collect();
     let pushed = sync::push(session, &prefix, &local, files, restored)
         .await
         .drive()?;

@@ -1276,6 +1276,31 @@ impl Persistent {
         Ok(t.unwrap_or_else(|| home::Transfer::mounted(t0.elapsed().as_millis() as u64)))
     }
 
+    /// Forgets the runs `rec` shows and how they kept the home: they are
+    /// saved and over, and their Space's copy of the home may be gone when
+    /// it wakes. A run started since is left alone.
+    fn forget_runs(&self, rec: &AgentRecord) -> Result<()> {
+        let ended = self.update(&rec.name, |r| {
+            for s in &mut r.session_runs {
+                if rec.session(s.k).run_id == s.run_id {
+                    s.run_id = None;
+                    s.activity = None;
+                }
+            }
+            let ended = r.run_id == rec.run_id;
+            if ended {
+                r.run_id = None;
+                r.activity = None;
+                r.home_route = None;
+            }
+            ended
+        })?;
+        if ended {
+            home::Restored::forget(&self.dir, &rec.name)?;
+        }
+        Ok(())
+    }
+
     /// Saves the agent's home from its Space into the drive now, the way its
     /// run keeps it: on the mounted volume, lands the writes still pending;
     /// a copied home is copied back. One never stands in for the other.
@@ -1885,8 +1910,13 @@ impl Persistent {
         }
         .await;
         let state = report.space_state;
+        // A home that was not saved keeps its route, so it still can be.
+        let saved = report.saved.is_some();
         self.update(name, |r| {
             r.space_state = state;
+            if saved {
+                r.home_route = None;
+            }
             r.run_id = None;
             r.activity = None;
             for s in &mut r.session_runs {
@@ -1895,6 +1925,9 @@ impl Persistent {
             }
             r.last_error = result.as_ref().err().map(|e| e.to_string());
         })?;
+        if saved {
+            home::Restored::forget(&self.dir, name)?;
+        }
         result?;
         report.millis = t0.elapsed().as_millis() as u64;
         Ok(report)

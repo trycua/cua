@@ -221,12 +221,7 @@ async fn start(mode: Mode) -> Server {
     }
 }
 
-async fn drain(mode: Mode, slow_first: bool) {
-    let skipped = match mode {
-        Mode::GoAwayThenSkip(_, lines) => lines,
-        _ => 0,
-    };
-    let server = start(mode).await;
+async fn connect(server: &Server) -> SpacesdClient {
     let opts = ConnectOptions::parse(&format!("http://{}", server.addr))
         .unwrap()
         .transport(TransportPreference::Native)
@@ -238,6 +233,16 @@ async fn drain(mode: Mode, slow_first: bool) {
         });
     let client = SpacesdClient::connect(opts).await.expect("connect");
     assert_eq!(client.transport(), Transport::Native);
+    client
+}
+
+async fn drain(mode: Mode, slow_first: bool) {
+    let skipped = match mode {
+        Mode::GoAwayThenSkip(_, lines) => lines,
+        _ => 0,
+    };
+    let server = start(mode).await;
+    let client = connect(&server).await;
     let mut handle = client
         .attach(ProcessRef::Tag("flood".into()), Replay::All)
         .await
@@ -324,4 +329,17 @@ async fn a_peer_goaway_enhance_your_calm_is_resumed_without_loss() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn output_the_space_no_longer_holds_is_counted_not_hidden() {
     drain(Mode::GoAwayThenSkip(60_000, 100), false).await;
+    // Output collected to the end says the same.
+    let server = start(Mode::GoAwayThenSkip(60_000, 100)).await;
+    let handle = connect(&server)
+        .await
+        .attach(ProcessRef::Tag("flood".into()), Replay::All)
+        .await
+        .expect("attach");
+    let out = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+        .await
+        .expect("stream stalled")
+        .expect("output");
+    assert_eq!(out.dropped_bytes, 100 * 12);
+    assert_eq!(out.stdout.len() as u64, (LINES - 100) * 12);
 }

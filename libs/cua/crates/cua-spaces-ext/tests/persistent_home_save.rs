@@ -7,18 +7,30 @@
 //! on a temporary folder that stands in for the guest's home.
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use cua_spaces::Spaces;
 use cua_spaces_ext::persistent::{AgentSpec, Persistent};
 use cua_spaces_ext::{SpacesDrive as _, SpacesPersistent as _};
 use cua_spacesd_client::Command;
-use cua_spacesd_client::testing::{MockAuth, MockServer, MockState};
+use cua_spacesd_client::testing::{MockAuth, MockServer};
 use serde_json::{Value, json};
 
-const GUEST_HOME: &str = "/home/cua";
-const HOME: &str = "/home/cua/cua-volume/agents/ada";
+#[path = "fixtures/guest_home.rs"]
+mod guest_home;
+
+use guest_home::{GUEST_HOME, run_home_script};
+
+/// What goes wrong between the Space and this computer.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// The list of files stops after its first hash, with exit code 0.
+    ListingCut,
+    /// The archive stops after its first file.
+    ArchiveCut,
+}
 
 struct Fx {
     srv: MockServer,
@@ -26,38 +38,15 @@ struct Fx {
     guest: tempfile::TempDir,
     spaces: Spaces,
     p: Persistent,
+    fault: Arc<Mutex<Fault>>,
 }
 
-/// Runs the scripts that touch agent homes on `root`. The archives and lists
-/// they exchange with the host go through the mock's own files.
-fn run_home_script(root: &Path, state: &MockState, line: &str) -> Option<(i32, Vec<u8>, Vec<u8>)> {
-    if !line.contains("/cua-volume/agents/") {
-        return None;
-    }
-    let real = |p: &str| PathBuf::from(p.replacen(GUEST_HOME, root.to_str().unwrap(), 1));
-    for (path, data) in state.files() {
-        // Only what this script reads: an older upload is long removed.
-        if path.starts_with(&format!("{HOME}/.cua-")) && line.contains(&path) {
-            std::fs::create_dir_all(real(&path).parent().unwrap()).unwrap();
-            std::fs::write(real(&path), data).unwrap();
-        }
-    }
-    let out = std::process::Command::new("sh")
-        .args(["-c", &line.replace(GUEST_HOME, root.to_str().unwrap())])
-        .output()
-        .unwrap();
-    for e in std::fs::read_dir(real(HOME)).into_iter().flatten() {
-        let name = e.unwrap().file_name().into_string().unwrap();
-        if name.starts_with(".cua-save-") && name.ends_with(".tar") {
-            let path = format!("{HOME}/{name}");
-            state.put_file(&path, std::fs::read(real(&path)).unwrap());
-        }
-    }
-    // The mock keeps its own record of the folders a start makes.
-    if line.contains("mkdir") {
-        return None;
-    }
-    Some((out.status.code().unwrap_or(-1), out.stdout, out.stderr))
+/// The archive up to the end of its first file, on a block boundary.
+fn first_entry(tarball: &[u8]) -> Vec<u8> {
+    let mut ar = tar::Archive::new(tarball);
+    let e = ar.entries().unwrap().next().unwrap().unwrap();
+    let end = (e.raw_file_position() + e.size()).next_multiple_of(512);
+    tarball[..end as usize].to_vec()
 }
 
 impl Fx {
@@ -67,8 +56,27 @@ impl Fx {
         let srv = MockServer::start(MockAuth::default()).await;
         let (home, guest) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let root = guest.path().to_path_buf();
+        let fault = Arc::new(Mutex::new(Fault::None));
+        let faults = fault.clone();
         *srv.state.script_handler.lock().unwrap() = Some(Arc::new(move |state, line| {
-            run_home_script(&root, state, line)
+            let (code, mut out, err) = run_home_script(&root, state, line)?;
+            match *faults.lock().unwrap() {
+                Fault::ListingCut if line.contains("--cua-manifest-hashes--") => {
+                    let text = String::from_utf8(out).unwrap();
+                    let (sizes, hashes) = text.split_once("--cua-manifest-hashes--\n").unwrap();
+                    let first = hashes.lines().next().unwrap();
+                    out = format!("{sizes}--cua-manifest-hashes--\n{first}\n").into_bytes();
+                }
+                Fault::ArchiveCut if line.contains("tar -cf") => {
+                    for (path, data) in state.files() {
+                        if path.ends_with(".tar") && line.contains(&path) {
+                            state.put_file(&path, first_entry(&data));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Some((code, out, err))
         }));
         let drive = cua_volume::Drive::open_local(home.path());
         let spaces =
@@ -91,6 +99,7 @@ impl Fx {
             guest,
             spaces,
             p,
+            fault,
         };
         fx.start().await;
         for f in ["keep.md", "edit.md", "drop.md"] {
@@ -133,14 +142,18 @@ impl Fx {
 
     /// Every file is stored and the manifest still records it.
     async fn assert_all_stored(&self) {
-        let session = self.spaces.drive().session(cua_volume::Context::user());
-        let manifest = cua_volume::sync::manifest(&session, "agents/ada/")
-            .await
-            .unwrap();
+        let manifest = self.manifest().await;
         for f in ["keep.md", "edit.md", "drop.md"] {
             assert_eq!(self.stored(f).await.as_deref(), Some(f), "{f} was lost");
             assert!(manifest.files.contains_key(f), "{f} is not recorded");
         }
+    }
+
+    async fn manifest(&self) -> cua_volume::sync::Manifest {
+        let session = self.spaces.drive().session(cua_volume::Context::user());
+        cua_volume::sync::manifest(&session, "agents/ada/")
+            .await
+            .unwrap()
     }
 
     fn edit_record(&self, f: impl FnOnce(&mut Value)) {
@@ -279,4 +292,86 @@ async fn a_restored_copy_saves_its_edits_and_deletions() {
     let t = fx.p.save("ada").await.unwrap();
     assert_eq!((t.files, t.removed, t.unchanged), (0, 1, 2), "{t:?}");
     assert_eq!(fx.stored("new.md").await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listing_cut_short_deletes_nothing() {
+    let fx = Fx::new().await;
+    let before = fx.manifest().await;
+    *fx.fault.lock().unwrap() = Fault::ListingCut;
+    let e = fx.p.save("ada").await.unwrap_err().to_string();
+    assert!(e.contains("incomplete"), "{e}");
+    fx.assert_all_stored().await;
+    assert_eq!(fx.manifest().await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_cut_short_records_nothing() {
+    let fx = Fx::new().await;
+    let before = fx.manifest().await;
+    fx.write("edit.md", "edited");
+    fx.write("new.md", "new");
+    std::fs::remove_file(fx.dir().join("drop.md")).unwrap();
+    *fx.fault.lock().unwrap() = Fault::ArchiveCut;
+    let e = fx.p.save("ada").await.unwrap_err().to_string();
+    assert!(e.contains("archive is incomplete"), "{e}");
+    fx.assert_all_stored().await;
+    assert_eq!(fx.manifest().await, before);
+    // The next save sends all of it.
+    *fx.fault.lock().unwrap() = Fault::None;
+    let t = fx.p.save("ada").await.unwrap();
+    assert_eq!((t.files, t.removed), (2, 1), "{t:?}");
+    assert_eq!(fx.stored("edit.md").await.as_deref(), Some("edited"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_named_like_options_are_saved_and_restored() {
+    let fx = Fx::new().await;
+    let names = [
+        "-flag",
+        "--checkpoint=1",
+        "--checkpoint-action=exec=touch pwned",
+    ];
+    for n in names {
+        fx.write(n, n);
+    }
+    assert_eq!(fx.p.save("ada").await.unwrap().files, 3);
+    for n in names {
+        assert_eq!(fx.stored(n).await.as_deref(), Some(n));
+    }
+    assert!(!fx.dir().join("pwned").exists());
+    // Every list sent to the Space names files, never options.
+    let files = fx.srv.state.files();
+    let mut lists = files
+        .iter()
+        .filter(|(p, _)| p.ends_with(".list"))
+        .peekable();
+    assert!(lists.peek().is_some());
+    for (_, list) in lists {
+        let list = std::str::from_utf8(list).unwrap();
+        assert!(list.lines().all(|l| l.starts_with("./")), "{list}");
+    }
+    fx.lose_folder();
+    fx.start().await;
+    for n in names {
+        assert_eq!(std::fs::read_to_string(fx.dir().join(n)).unwrap(), n);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_agent_forgets_how_its_run_kept_the_home() {
+    let fx = Fx::new().await;
+    fx.write("new.md", "new");
+    assert_eq!(fx.p.pause("ada").await.unwrap().saved.unwrap().files, 1);
+    let rec = fx.p.get("ada").unwrap();
+    assert_eq!((rec.run_id, rec.home_route), (None, None));
+    let list = fx.home.path().join("persistent/homes/ada.json");
+    assert!(!list.exists());
+    // Its folder is not the home any more: nothing is saved from it.
+    fx.lose_folder();
+    assert_eq!(fx.p.save("ada").await.unwrap(), Default::default());
+    fx.assert_all_stored().await;
+    // A resume fills it again.
+    fx.p.resume("ada", None).await.unwrap();
+    assert!(fx.dir().join("new.md").exists() && list.exists());
 }

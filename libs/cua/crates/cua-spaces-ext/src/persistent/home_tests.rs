@@ -106,3 +106,117 @@ fn a_restored_list_answers_only_for_its_own_run() {
     assert!(Restored::files(dir.path(), "ada", "one").is_empty());
     Restored::forget(dir.path(), "ada").unwrap();
 }
+
+#[test]
+fn a_listing_cut_short_is_an_error_never_a_shorter_home() {
+    let root = tempfile::tempdir().unwrap();
+    for f in ["a.md", "b.md", END] {
+        std::fs::write(root.path().join(f), f).unwrap();
+    }
+    let out = std::process::Command::new("sh")
+        .args(["-c", &manifest_script(root.path().to_str().unwrap())])
+        .output()
+        .unwrap()
+        .stdout;
+    // A file named like the end does not end the listing.
+    assert_eq!(parse_manifest(&out).unwrap().len(), 3);
+    for cut in 0..out.len() {
+        let e = parse_manifest(&out[..cut]).unwrap_err();
+        assert_eq!(
+            e.tag(),
+            Error::Transfer(String::new()).tag(),
+            "cut at {cut}"
+        );
+        assert!(e.to_string().contains("incomplete"), "cut at {cut}: {e}");
+    }
+}
+
+#[test]
+fn a_listing_that_lost_output_is_an_error() {
+    let out = |dropped_bytes| cua_spacesd_client::Output {
+        stdout: b"ok".to_vec(),
+        dropped_bytes,
+        ..Default::default()
+    };
+    assert_eq!(whole_output(out(0)).unwrap(), b"ok");
+    let e = whole_output(out(12)).unwrap_err().to_string();
+    assert!(e.contains("12 bytes"), "{e}");
+}
+
+/// `tar -T` on `names`, as a save runs it.
+fn archive(dir: &Path, names: &[String]) -> Vec<u8> {
+    let list = dir.join(".cua-save-t.list");
+    std::fs::write(&list, archive_list(names)).unwrap();
+    let out = std::process::Command::new("tar")
+        .current_dir(dir)
+        .env("COPYFILE_DISABLE", "1")
+        .args(["-cf", "-", "-T"])
+        .arg(&list)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn names_that_look_like_options_are_archived_as_files() {
+    let root = tempfile::tempdir().unwrap();
+    let names = [
+        "--checkpoint-action=exec=touch pwned",
+        "--checkpoint=1",
+        "-C",
+        "-flag",
+        "plain.md",
+    ]
+    .map(String::from);
+    for n in &names {
+        std::fs::write(root.path().join(n), n).unwrap();
+    }
+    assert!(archive_list(&names).lines().all(|l| l.starts_with("./")));
+    let files = unpack(&archive(root.path(), &names), &names).unwrap();
+    assert_eq!(files.len(), names.len());
+    for n in &names {
+        assert_eq!(files[n], n.as_bytes());
+    }
+    assert!(!root.path().join("pwned").exists());
+}
+
+#[test]
+fn a_file_with_two_names_is_archived_under_both() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.md"), "same").unwrap();
+    std::fs::hard_link(root.path().join("a.md"), root.path().join("b.md")).unwrap();
+    let names = ["a.md", "b.md"].map(String::from);
+    let files = unpack(&archive(root.path(), &names), &names).unwrap();
+    assert_eq!(
+        (&files["a.md"][..], &files["b.md"][..]),
+        (&b"same"[..], &b"same"[..])
+    );
+}
+
+#[test]
+fn an_archive_cut_at_any_block_is_an_error() {
+    let mut ar = tar::Builder::new(Vec::new());
+    let names = ["a.md", "b.md"].map(String::from);
+    for n in &names {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(700);
+        h.set_mode(0o600);
+        ar.append_data(&mut h, n, [7u8; 700].as_slice()).unwrap();
+    }
+    let whole = ar.into_inner().unwrap();
+    // Each file: a header and two blocks.
+    assert_eq!(unpack(&whole[..512 * 6], &names).unwrap().len(), 2);
+    for blocks in 0..6 {
+        let e = unpack(&whole[..512 * blocks], &names).unwrap_err();
+        assert_eq!(
+            e.tag(),
+            Error::Transfer(String::new()).tag(),
+            "{blocks}: {e}"
+        );
+    }
+}

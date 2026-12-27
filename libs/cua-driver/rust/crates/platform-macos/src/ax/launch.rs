@@ -57,6 +57,9 @@ pub enum LaunchStep {
 pub struct LaunchWait {
     limit: Option<Duration>,
     deadline: Option<Instant>,
+    /// A hard end the wait never passes, whenever its first unresolved
+    /// attempt starts. Set for a snapshot walk, whose whole budget is fixed.
+    cap: Option<Instant>,
 }
 
 impl LaunchWait {
@@ -66,6 +69,15 @@ impl LaunchWait {
         Self {
             limit,
             deadline: None,
+            cap: None,
+        }
+    }
+
+    /// [`LaunchWait::new`], but never waiting past `cap`.
+    pub fn capped(limit: Option<Duration>, cap: Option<Instant>) -> Self {
+        Self {
+            cap,
+            ..Self::new(limit)
         }
     }
 
@@ -84,7 +96,11 @@ impl LaunchWait {
         if !still_launching() {
             return LaunchStep::Proceed;
         }
-        let deadline = *self.deadline.get_or_insert(attempt_started + limit);
+        let cap = self.cap;
+        let deadline = *self.deadline.get_or_insert_with(|| {
+            let own = attempt_started + limit;
+            cap.map_or(own, |cap| own.min(cap))
+        });
         let attempt = now.saturating_duration_since(attempt_started);
         match deadline
             .checked_duration_since(now)
@@ -110,6 +126,27 @@ mod tests {
             panic!("a node-only walk must not query launch state")
         });
         assert_eq!(step, LaunchStep::Proceed);
+    }
+
+    #[test]
+    fn a_capped_wait_never_passes_its_cap() {
+        // A snapshot walk started 900 ms into a 1 s budget: the app turns out
+        // to be launching, but only 100 ms of the budget is left.
+        let start = Instant::now();
+        let cap = start + Duration::from_millis(100);
+        let mut wait = LaunchWait::capped(Some(Duration::from_secs(1)), Some(cap));
+        assert_eq!(
+            wait.step(start, start + FAST, || true),
+            LaunchStep::Retry(LAUNCH_POLL)
+        );
+        let late = start + Duration::from_millis(80);
+        assert_eq!(
+            wait.step(late, late + FAST, || true),
+            LaunchStep::Retry(Duration::from_millis(10)),
+            "the pause is cut to the cap, not to the 1 s budget"
+        );
+        let past = start + Duration::from_millis(100);
+        assert_eq!(wait.step(past, past + FAST, || true), LaunchStep::TimedOut);
     }
 
     #[test]

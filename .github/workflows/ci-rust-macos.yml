@@ -41,8 +41,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-rust-macos-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ci-rust-macos-${{ github.workflow }}-${{ github.ref }}
+  # Only superseded pull request runs are cancelled. Let the running main build
+  # finish and save its rust-cache while newer pushes coalesce to the latest commit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_NET_RETRY: "10"

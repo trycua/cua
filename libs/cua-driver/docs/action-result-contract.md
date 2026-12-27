@@ -51,7 +51,7 @@ an unconfirmed action.
 
 The action-result tools are:
 
-`click`, `scroll`, `drag`, `parallel_mouse_drag`, `type_text`, `press_key`, `set_value`,
+`click`, `hover`, `scroll`, `drag`, `parallel_mouse_drag`, `type_text`, `press_key`, `set_value`,
 `set_window_frame` and `invoke_menu`.
 
 Application launch, window activation and browser commands have their own
@@ -224,7 +224,7 @@ actuator details.
   `MoveCursorOutput` types with `ActionResult`.
 - Do not read coordinates, `scope`, `path`, `transport`, or request targets from
   an action response; retain request context in the caller if it is needed.
-- To hover, use `click` with `button: "none"`. Read the OS pointer position with
+- To hover, use `hover`. Read the OS pointer position with
   `get_desktop_state` and `metadata_only: "pointer"`.
 - Treat `unverifiable` as unknown action effect, not failure and not success.
 - Treat MCP `isError` as transport/tool failure; inspect a successful

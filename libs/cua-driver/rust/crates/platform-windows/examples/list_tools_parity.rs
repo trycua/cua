@@ -40,6 +40,7 @@ fn main() {
     // All core tools are present.
     let expected = [
         "click",
+        "hover",
         "type_text",
         "press_key",
         "scroll",

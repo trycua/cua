@@ -89,9 +89,9 @@ out="$(mktemp)"
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"vm-check","version":"1"}}}'
   printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_permissions","arguments":{"prompt":false}}}'
-  printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"click","arguments":{"button":"none","x":200,"y":200,"session":"vm-check"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hover","arguments":{"x":200,"y":200,"session":"vm-check"}}}'
   sleep 2
-  printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"click","arguments":{"button":"none","x":900,"y":500,"session":"vm-check"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hover","arguments":{"x":900,"y":500,"session":"vm-check"}}}'
   sleep 3
 } | "$helpers/cua-driver" mcp --embedded --socket "$socket" --host-bundle-id "$bundle_id" >"$out" 2>"$out.err"
 grep -q '"id":1,"result"' "$out" && ok "the agent route answers initialize" || fail "no initialize answer ($(tail -2 "$out.err"))"

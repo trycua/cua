@@ -618,8 +618,7 @@ impl DesktopBackend for ToolBackend {
                 arguments.insert("scope".into(), "desktop".into());
                 arguments.insert("x".into(), (point.0 * scale).into());
                 arguments.insert("y".into(), (point.1 * scale).into());
-                arguments.insert("button".into(), "none".into());
-                "click"
+                "hover"
             }
             PointerAction::Drag { path, button, modifiers } => {
                 let end = *path.last().ok_or_else(|| unsupported("a drag needs at least one further point"))?;
@@ -1438,8 +1437,8 @@ mod tests {
             )
             .unwrap();
         let (name, arguments) = last_call(&tools);
-        assert_eq!(name, "click");
-        assert_eq!(arguments["button"], "none");
+        assert_eq!(name, "hover");
+        assert!(arguments.get("button").is_none());
         assert!(arguments.get("count").is_none());
         assert_eq!(arguments["scope"], "desktop");
         assert_eq!(arguments["x"], 40.0);

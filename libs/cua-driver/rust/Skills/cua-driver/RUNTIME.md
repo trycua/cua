@@ -90,9 +90,9 @@ grant, caller identity, or bearer credential.
 
 Keep the agent overlay visible while controlling pointer or keyboard input. Cursor-bearing and keyboard actions re-show it automatically. The overlay indicates activity, not proof that input landed.
 
-On Linux, ordinary `click({x,y,button:"none"})` moves only this synthetic cursor. The explicit desktop-pointer escape hatch must not be used unless the user asked for real-pointer control. Check `describe click` for the supported target form.
+On Linux, ordinary `hover({x,y})` moves only this synthetic cursor. The explicit desktop-pointer escape hatch must not be used unless the user asked for real-pointer control. Check `describe hover` for the supported target form.
 
-A pixel click already animates the cursor. Use `button:"none"` to indicate a location without pressing a button. Omit `count`, modifiers and element tokens when hovering.
+A pixel click already animates the cursor. Use `hover` to indicate a location without pressing a button.
 
 The default theme is a session-colored arrow with a soft halo (`cursor.halo`, on by default) that floats gently at rest and while moving (a slow sway, bob and tilt), settling to exactly zero before every click, drag, scroll and typing (`cursor.float`, on by default). While it moves its tip points along the path (`cursor.rotate`: `heading` by default, or `lean` or `off`); it is upright again on arrival, so clicks, typing and scrolling are upright. The cursor never draws action marks. The glow/ripple/squish motion effects are opt-in (off by default). Named sessions have stable palette colors. Native hosts own delivery/target badges separately from theme artwork; cursor state is scoped to the private lifecycle.
 

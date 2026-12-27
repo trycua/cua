@@ -4,11 +4,12 @@
 //! Atomic, hashed file writes shared by `WriteFile`, resumable uploads, the
 //! `/files` PUT route and teleport file transfers.
 
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
 use cua_proto::env::v1::{EntryInfo, ErrorReason, WriteMode};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tonic::{Code, Status};
 
 use crate::error::{io_status, status, StatusBuilder};
@@ -58,6 +59,7 @@ pub struct AtomicWriter {
     file: OffWorker<tokio::fs::File>,
     hasher: Sha256,
     written: u64,
+    needs_rewind: bool,
 }
 
 fn parent_of(dest: &Path) -> PathBuf {
@@ -194,6 +196,7 @@ impl AtomicWriter {
             file,
             hasher: Sha256::new(),
             written: 0,
+            needs_rewind: false,
         })
     }
 
@@ -203,14 +206,58 @@ impl AtomicWriter {
     }
 
     /// Appends bytes.
+    ///
+    /// A `tokio::fs::File` write is buffered and flushed on a background
+    /// thread, so an I/O error from one `write_all` can surface only on the
+    /// next call, and a failing write can still leave part of its bytes on
+    /// disk. If that went unnoticed, `self.written` and the running hash
+    /// would count bytes the file never durably held, and `finish` would
+    /// publish a short or duplicated file while reporting the expected
+    /// size and checksum.
+    ///
+    /// Each write is flushed here so its own error is charged to it. For
+    /// atomic writes (backed by a temporary file), `needs_rewind` is armed
+    /// before awaiting so a dropped or cancelled future cannot leave stray
+    /// bytes past `self.written`. On error, or before the next write or
+    /// `finish` after cancellation, the file is truncated and rewound to
+    /// `self.written`. Append mode writes directly to a destination that
+    /// already holds prior content and is never rewound.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), Status> {
         let shown = self.tmp.clone().unwrap_or_else(|| self.target.dest.clone());
-        self.file
-            .write_all(data)
-            .await
-            .map_err(|e| io_status(&e, &shown))?;
+        let is_atomic = self.tmp.is_some();
+        if self.needs_rewind && is_atomic {
+            self.restore_to_written()
+                .await
+                .map_err(|e| io_status(&e, &shown))?;
+        }
+        self.needs_rewind = is_atomic;
+        if let Err(err) = self.write_flushed(data).await {
+            if is_atomic && self.restore_to_written().await.is_ok() {
+                self.needs_rewind = false;
+            }
+            return Err(io_status(&err, &shown));
+        }
+        self.needs_rewind = false;
         self.hasher.update(data);
         self.written += data.len() as u64;
+        Ok(())
+    }
+
+    async fn write_flushed(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.file.write_all(data).await?;
+        self.file.flush().await
+    }
+
+    /// Truncates and seeks back to `self.written` after a failed or cancelled
+    /// write, leaving the file length and cursor aligned with the counter and
+    /// hash.
+    async fn restore_to_written(&mut self) -> std::io::Result<()> {
+        // Wait for any cancelled in-flight `tokio::fs::File` write and clear
+        // its cached error so the next retry is not rejected with a stale
+        // failure from the discarded attempt.
+        let _ = self.file.flush().await;
+        self.file.set_len(self.written).await?;
+        self.file.seek(SeekFrom::Start(self.written)).await?;
         Ok(())
     }
 
@@ -227,13 +274,50 @@ impl AtomicWriter {
         expected_sha256: &str,
     ) -> Result<(EntryInfo, String), Status> {
         let dest = self.target.dest.clone();
-        self.file.flush().await.map_err(|e| io_status(&e, &dest))?;
-        self.file
-            .sync_all()
-            .await
-            .map_err(|e| io_status(&e, &dest))?;
-        let digest = hex_digest(self.hasher.clone().finalize());
+        if self.needs_rewind && self.tmp.is_some() {
+            if let Err(e) = self.restore_to_written().await {
+                self.abort().await;
+                return Err(io_status(&e, &dest));
+            }
+            self.needs_rewind = false;
+        }
+        if let Err(e) = self.file.flush().await {
+            self.abort().await;
+            return Err(io_status(&e, &dest));
+        }
+        if let Err(e) = self.file.sync_all().await {
+            self.abort().await;
+            return Err(io_status(&e, &dest));
+        }
         let written = self.written;
+        // Read the open file's own metadata once after `sync_all`: for atomic
+        // writes, verify the on-disk length matches the bytes counted and
+        // hashed before publishing, and reuse the metadata as the fallback if
+        // the destination cannot be looked up right after the rename.
+        let published_meta = if self.tmp.is_some() {
+            let meta = match self.file.metadata().await {
+                Ok(meta) => meta,
+                Err(e) => {
+                    self.abort().await;
+                    return Err(io_status(&e, &dest));
+                }
+            };
+            let on_disk = meta.len();
+            if on_disk != written {
+                self.abort().await;
+                return Err(status(
+                    Code::Internal,
+                    ErrorReason::Unspecified,
+                    format!(
+                        "upload was not durably written: {written} bytes accepted, {on_disk} bytes on disk; the transfer was discarded, retry it"
+                    ),
+                ));
+            }
+            Some(meta)
+        } else {
+            self.file.metadata().await.ok()
+        };
+        let digest = hex_digest(self.hasher.clone().finalize());
         if expected_size != 0 && expected_size != written {
             self.abort().await;
             return Err(StatusBuilder::new(
@@ -254,9 +338,6 @@ impl AtomicWriter {
             .meta("path", dest.display())
             .build());
         }
-        // The open file's own metadata, taken before it is renamed: what the
-        // entry reports if the destination cannot be looked up right after.
-        let published_meta = self.file.metadata().await.ok();
         // Closed on a blocking thread (the destination can be on the Cua
         // Volume), before the rename.
         self.file.close_in_place().await;
@@ -419,6 +500,116 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.code(), Code::AlreadyExists);
+    }
+
+    #[tokio::test]
+    async fn finish_refuses_a_file_shorter_on_disk_than_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        std::fs::write(&dest, b"original").unwrap();
+        let data: &[u8] = &[b'a'; 1024];
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::Overwrite))
+            .await
+            .unwrap();
+        w.write(data).await.unwrap();
+        let tmp = w.tmp.clone().expect("overwrite uses a temp file");
+        let short = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        short.set_len(1000).unwrap();
+        drop(short);
+
+        let sha = hex_digest(Sha256::digest(data));
+        let error = w.finish(1024, &sha).await.unwrap_err();
+        assert_eq!(error.code(), Code::Internal, "{error:?}");
+        assert!(
+            error
+                .message()
+                .contains("1024 bytes accepted, 1000 bytes on disk"),
+            "unexpected message: {}",
+            error.message()
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"original",
+            "a short file must not replace the target"
+        );
+        assert!(!tmp.exists(), "the temp file is discarded");
+    }
+
+    #[tokio::test]
+    async fn finish_refuses_a_file_longer_on_disk_than_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        std::fs::write(&dest, b"original").unwrap();
+        let data: &[u8] = &[b'a'; 1024];
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::Overwrite))
+            .await
+            .unwrap();
+        w.write(data).await.unwrap();
+        let tmp = w.tmp.clone().expect("overwrite uses a temp file");
+        let long = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        long.set_len(1100).unwrap();
+        drop(long);
+
+        let sha = hex_digest(Sha256::digest(data));
+        let error = w.finish(1024, &sha).await.unwrap_err();
+        assert_eq!(error.code(), Code::Internal, "{error:?}");
+        assert!(
+            error
+                .message()
+                .contains("1024 bytes accepted, 1100 bytes on disk"),
+            "unexpected message: {}",
+            error.message()
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"original",
+            "a longer file must not replace the target"
+        );
+        assert!(!tmp.exists(), "the temp file is discarded");
+    }
+
+    #[tokio::test]
+    async fn write_rewinds_and_recovers_after_stale_partial_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::Overwrite))
+            .await
+            .unwrap();
+        w.write(b"hello ").await.unwrap();
+        assert_eq!(w.written(), 6);
+        // Simulate a cancelled or failed write that left stray bytes on disk
+        // and advanced the fd cursor past `written` without updating state.
+        w.file.write_all(b"STALE_TAIL").await.unwrap();
+        w.file.flush().await.unwrap();
+        w.needs_rewind = true;
+
+        w.write(b"world").await.unwrap();
+        assert!(!w.needs_rewind);
+        assert_eq!(w.written(), 11);
+        let sha = hex_digest(Sha256::digest(b"hello world"));
+        let (entry, digest) = w.finish(11, &sha).await.unwrap();
+        assert_eq!(digest, sha);
+        assert_eq!(entry.size, 11);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello world");
+    }
+
+    #[tokio::test]
+    async fn finish_rewinds_stale_partial_bytes_before_committing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::Overwrite))
+            .await
+            .unwrap();
+        w.write(b"hello").await.unwrap();
+        w.file.write_all(b"STALE_TAIL").await.unwrap();
+        w.file.flush().await.unwrap();
+        w.needs_rewind = true;
+
+        let sha = hex_digest(Sha256::digest(b"hello"));
+        let (entry, digest) = w.finish(5, &sha).await.unwrap();
+        assert_eq!(digest, sha);
+        assert_eq!(entry.size, 5);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
     }
 
     #[tokio::test]

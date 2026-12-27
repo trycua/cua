@@ -84,17 +84,25 @@ pub(crate) fn seen(shared: &Shared) -> Option<Vec<super::reaper::Seen>> {
 /// provably gone for the grace period (each with everything below it).
 pub(crate) fn reap(shared: &Arc<Shared>) {
     use super::reaper::{Memory, Verdict, judge};
+    let home = shared.runtime.spaces().home_dir().to_path_buf();
+    if !home.is_dir() {
+        return;
+    }
     let Some(seen) = seen(shared) else {
         return;
     };
-    let home = shared.runtime.spaces().home_dir().to_path_buf();
-    let mut memory = Memory::load(&home);
+    let before = Memory::load(&home);
+    let mut memory = before.clone();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let verdicts = judge(&seen, &mut memory, now);
-    if let Err(e) = memory.save(&home) {
+    if memory != before
+        && home.join("spawn").is_dir()
+        && let Err(e) = memory.save(&home)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
         tracing::warn!(error = %e, "could not save the orphan records");
     }
     let links = super::api::links_of(shared.runtime.spaces());
@@ -138,6 +146,9 @@ pub(crate) fn reap(shared: &Arc<Shared>) {
 pub(crate) fn reap_runs(shared: &Arc<Shared>) {
     let spaces = shared.runtime.spaces();
     let home = spaces.home_dir().to_path_buf();
+    if !home.is_dir() {
+        return;
+    }
     let ledger = super::runs::Ledger::load(&home);
     if ledger.runs.is_empty() {
         return;
@@ -177,9 +188,11 @@ pub(crate) fn reap_runs(shared: &Arc<Shared>) {
                 // Canceled, or no such run any more: done either way.
                 Ok(_) => {
                     tracing::info!(%run, "canceled a run whose Space is gone");
-                    super::runs::Ledger::update(&home, |l| {
-                        l.runs.remove(&run);
-                    });
+                    if home.is_dir() {
+                        super::runs::Ledger::update(&home, |l| {
+                            l.runs.remove(&run);
+                        });
+                    }
                 }
                 Err(e) => tracing::warn!(%run, error = %e, "could not cancel an orphaned run"),
             }
@@ -194,6 +207,9 @@ pub(crate) fn reap_runs(shared: &Arc<Shared>) {
 pub(crate) async fn write_job_rows(shared: &Arc<Shared>) {
     use cua_proto::daemon::v1::space_service_server::SpaceService as _;
     let home = shared.runtime.spaces().home_dir().to_path_buf();
+    if !home.is_dir() {
+        return;
+    }
     let ledger = super::runs::Ledger::load(&home);
     let path = home.join("spawn").join("job-rows.json");
     if ledger.runs.is_empty() {
@@ -229,6 +245,9 @@ pub(crate) async fn write_job_rows(shared: &Arc<Shared>) {
         .iter()
         .filter_map(|(run, owned)| super::runs::job_row(run, owned, known.get(run)))
         .collect();
+    if !home.is_dir() {
+        return;
+    }
     let json = serde_json::to_vec_pretty(&rows).unwrap_or_default();
     if std::fs::read(&path).ok().as_deref() != Some(json.as_slice()) {
         let tmp = path.with_extension("tmp");
@@ -245,6 +264,8 @@ fn runs_here(id: &str) -> bool {
 
 /// The loop; ends with the daemon.
 pub(crate) fn spawn(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+    let home = shared.runtime.spaces().home_dir().to_path_buf();
+    let home_id = crate::DirIdentity::capture(&home);
     tokio::spawn(async move {
         if shared.children.is_none() {
             return;
@@ -252,14 +273,23 @@ pub(crate) fn spawn(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) ->
         let mut bridges: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
         let mut last_reap = std::time::Instant::now() - REAP_EVERY;
         loop {
-            reconcile(&shared, &mut bridges);
-            reap_runs(&shared);
-            write_job_rows(&shared).await;
-            if last_reap.elapsed() >= REAP_EVERY {
-                last_reap = std::time::Instant::now();
-                reap(&shared);
+            if *shutdown.borrow() {
+                break;
+            }
+            if home_id.is_intact(&home) {
+                reconcile(&shared, &mut bridges);
+                reap_runs(&shared);
+                write_job_rows(&shared).await;
+                if last_reap.elapsed() >= REAP_EVERY
+                    && !*shutdown.borrow()
+                    && home_id.is_intact(&home)
+                {
+                    last_reap = std::time::Instant::now();
+                    reap(&shared);
+                }
             }
             tokio::select! {
+                biased;
                 _ = shutdown.changed() => break,
                 _ = cua_spaces::children::CHANGED.notified() => {}
                 _ = tokio::time::sleep(EVERY) => {}
@@ -278,6 +308,9 @@ pub(crate) fn reconcile(shared: &Arc<Shared>, bridges: &mut BTreeMap<String, Joi
         return;
     };
     let spaces = shared.runtime.spaces();
+    if !spaces.home_dir().is_dir() {
+        return;
+    }
     let Some(registered) = known_space_ids(spaces) else {
         return;
     };

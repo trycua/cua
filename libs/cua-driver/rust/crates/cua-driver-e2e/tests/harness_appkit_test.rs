@@ -457,8 +457,8 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
                     && std::time::Instant::now() < deadline
                 {
                     let moved = peer.call(
-                        "click",
-                        serde_json::json!({"button":"none",
+                        "hover",
+                        serde_json::json!({
                             "target": {"kind": "window", "pid": pid, "window_id": wid},
                             "x": x,
                             "y": 100

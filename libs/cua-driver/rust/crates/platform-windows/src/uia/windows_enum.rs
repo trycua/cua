@@ -1054,6 +1054,70 @@ where
     .map_err(|_| ())
 }
 
+/// Live `IsEnabled` and center; `None` where the read failed.
+pub(crate) type EnabledCenter = (Option<bool>, Option<(i32, i32)>);
+
+/// Whether the retained element is enabled, and its live center when that lies
+/// inside `hwnd`, in one bounded call. Whether the element is off screen is not
+/// read: a covered window still takes posted clicks. A failed read never yields
+/// the cached center, which may now hold another control.
+pub(crate) fn enabled_center_bounded(
+    pid: u32,
+    hwnd: u64,
+    target: &RetainedElement,
+) -> Result<EnabledCenter, ()> {
+    read_element_bounded(
+        pid,
+        target,
+        "enabled and bounds read",
+        ELEMENT_READ_TIMEOUT,
+        move |retained| {
+            // SAFETY: read_element_bounded owns a reference on this COM thread.
+            let element = std::mem::ManuallyDrop::new(unsafe {
+                IUIAutomationElement::from_raw(retained.as_ptr() as *mut _)
+            });
+            Some((
+                retained.element_is_enabled(),
+                center_in_window(hwnd, &element),
+            ))
+        },
+    )
+    .map(Option::unwrap_or_default)
+}
+
+fn center_in_window(hwnd: u64, element: &IUIAutomationElement) -> Option<(i32, i32)> {
+    let (x, y) = control_center(unsafe { element.CurrentBoundingRectangle() }.ok()?)?;
+    crate::input::point_in_window_bounds(hwnd, x, y).then_some((x, y))
+}
+
+fn control_center(rect: windows::Win32::Foundation::RECT) -> Option<(i32, i32)> {
+    (rect.right > rect.left && rect.bottom > rect.top).then(|| {
+        (
+            rect.left.midpoint(rect.right),
+            rect.top.midpoint(rect.bottom),
+        )
+    })
+}
+
+#[test]
+fn button_center_tracks_the_settled_layout_and_rejects_empty_bounds() {
+    use windows::Win32::Foundation::RECT;
+    let initial = RECT {
+        left: -220,
+        top: 338,
+        right: -152,
+        bottom: 372,
+    };
+    let settled = RECT {
+        top: 302,
+        bottom: 336,
+        ..initial
+    };
+    assert_eq!(control_center(initial), Some((-186, 355)));
+    assert_eq!(control_center(settled), Some((-186, 319)));
+    assert_eq!(control_center(RECT::default()), None);
+}
+
 /// `element`'s live `IsEnabled` within [`ELEMENT_READ_TIMEOUT`].
 pub(crate) fn element_is_enabled_bounded(
     pid: u32,

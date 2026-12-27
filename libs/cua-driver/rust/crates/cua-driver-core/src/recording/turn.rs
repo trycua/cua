@@ -224,10 +224,6 @@ pub(super) fn capture_after(
     capture_turn(source, pending.window_id, pending.pid, plan, false)
 }
 
-pub(super) fn presses_button(tool_name: &str, args: &Value) -> bool {
-    tool_name == "click" && args["button"] != "none"
-}
-
 /// Where a click is aimed, in the pixels of the recorded image.
 pub(super) fn resolve_click_point(
     source: Option<&Arc<dyn EvidenceSource>>,
@@ -487,7 +483,7 @@ pub(super) fn write_turn(
     });
     std::fs::create_dir_all(&turn_dir)?;
     let now = now_ms();
-    let click_family = presses_button(&tool_name, &args);
+    let click_family = tool_name == "click";
     let action_refused = action_record.is_some_and(|record| record.effect == ActionEffect::Refused);
     let refused_before_target_resolution = click_family
         && result_is_error

@@ -8,10 +8,19 @@ use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
 use crate::apps;
+use crate::focus::key_focus::WindowStack;
 use crate::input::skylight;
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
-use crate::window_change_detector::{Changes, WindowChangeDetector};
+use crate::window_change_detector::{
+    Changes, Snapshot as WindowChangeSnapshot, WindowChangeDetector,
+};
 use crate::windows::OnScreenWindows;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct GuardedTimings {
+    pub(super) deliver_ms: u64,
+    pub(super) watch_detect_ms: u64,
+}
 
 /// The refusal an input error stands for, or `None` for a plain failure.
 pub(super) fn input_refusal(error: &anyhow::Error) -> Option<ToolResult> {
@@ -46,18 +55,69 @@ pub(super) async fn run_guarded<T: Send + 'static>(
     windows: &mut OnScreenWindows,
     action: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> (anyhow::Result<T>, Changes) {
-    let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, windows);
+    let mut owned_windows = std::mem::take(windows);
+    let (snapshot, owned_windows) = match spawn_blocking(move || {
+        let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, &mut owned_windows);
+        (snapshot, owned_windows)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            return (
+                Err(anyhow::anyhow!("task error: {error}")),
+                Changes::no_change(),
+            );
+        }
+    };
+    *windows = owned_windows;
     let stack = windows.as_deref().map(stacked);
+    let (result, changes, _) =
+        run_guarded_with_snapshot(suppressed_pid, prior_front, origin, snapshot, stack, action)
+            .await;
+    (result, changes)
+}
+
+/// Like [`run_guarded`], accepting a `WindowChangeDetector` snapshot already
+/// captured on a blocking worker and returning the per-phase durations.
+/// Keeps unconditional `frontmost_pid_cache` invalidation both after the
+/// mutating action and after window-change detection.
+pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
+    suppressed_pid: Option<i32>,
+    prior_front: Option<i32>,
+    origin: &'static str,
+    snapshot: WindowChangeSnapshot,
+    stack: Option<WindowStack>,
+    action: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> (anyhow::Result<T>, Changes, GuardedTimings) {
+    let deliver_started = std::time::Instant::now();
     let result = KEY_FOCUS
         .suppressed(suppressed_pid, prior_front, origin, stack, || {
             spawn_blocking(action)
         })
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")));
+    let deliver_ms = deliver_started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    crate::windows::invalidate_window_description_cache();
     apps::invalidate_frontmost_pid_cache();
+    let detect_started = std::time::Instant::now();
     let changes = snapshot.detect_async().await;
+    let watch_detect_ms = detect_started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
     apps::invalidate_frontmost_pid_cache();
-    (result, changes)
+    (
+        result,
+        changes,
+        GuardedTimings {
+            deliver_ms,
+            watch_detect_ms,
+        },
+    )
 }
 
 /// What the caller already read about a gesture's target, so that
@@ -261,5 +321,22 @@ mod tests {
         assert!(!should_pin_overlay_after_enter(42, Some(7), false));
         assert!(should_pin_overlay_after_enter(42, None, true));
         assert!(should_pin_overlay_after_enter(42, Some(7), true));
+    }
+
+    #[tokio::test]
+    async fn run_guarded_always_invalidates_frontmost_pid_cache() {
+        let before = crate::apps::frontmost_pid_cache_generation();
+        let mut windows = crate::windows::OnScreenWindows::default();
+        let (result, _changes) = cua_driver_core::desktop_state::DesktopMode::Foreground
+            .scope(async {
+                super::run_guarded(None, None, "test.press_key", &mut windows, || Ok(7usize)).await
+            })
+            .await;
+        assert_eq!(result.expect("guarded action ok"), 7);
+        let after = crate::apps::frontmost_pid_cache_generation();
+        assert!(
+            after.wrapping_sub(before) >= 2,
+            "run_guarded must unconditionally invalidate frontmost_pid_cache before and after detect"
+        );
     }
 }

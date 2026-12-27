@@ -169,7 +169,7 @@ jobs:
           path: perception-candidate
       - name: Verify package checksums before exposing the signing key
         run: python3 release-control/.github/scripts/perception_release.py verify-checksums perception-candidate/checksums.txt
-      - name: Sign extension-manager catalog with trusted Ed25519 key
+      - name: Sign catalog with trusted Ed25519 key
         env:
           PRIVATE_KEY_BASE64: ${{ secrets.PERCEPTION_ED25519_PRIVATE_KEY_BASE64 }}
           SOURCE_REF: ${{ inputs.source_ref }}

@@ -212,6 +212,13 @@
     counter = 0;
     $('lbl-counter').textContent = 'counter=0';
   });
+  // A right click puts Reset where Increment was, so a test can move a button
+  // after its snapshot and leave a decoy in the old place.
+  $('btn-reset').addEventListener('contextmenu', e => {
+    e.preventDefault();
+    e.target.style.order = '-1';
+    $('lbl-counter').textContent = 'counter=swapped';
+  });
 
   $('editor-save').addEventListener('click', () => {
     const value = $('editor-document').value;

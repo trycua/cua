@@ -183,12 +183,12 @@ async fn a_linux_space_on_the_builtin_runtime() {
     let moved = space
         .call_tool(
             None,
-            "click",
-            args(json!({"button": "none", "x": 211, "y": 157, "target": desktop})),
+            "hover",
+            args(json!({"x": 211, "y": 157, "target": desktop})),
             Some(Duration::from_secs(60)),
         )
         .await
-        .expect("click");
+        .expect("hover");
     assert!(!moved.is_error, "{:?}", moved.content);
     let pointer = space
         .bash(

@@ -147,7 +147,7 @@ fi
 # ── group 5: input synthesis ────────────────────────────────────────────────
 echo ""
 echo "=== group 5: input synthesis (against harness) ==="
-run_tool click "{\"session\":\"$SMOKE_SESSION\",\"button\":\"none\",\"x\":400,\"y\":400}"
+run_tool hover "{\"session\":\"$SMOKE_SESSION\",\"x\":400,\"y\":400}"
 if [[ -z "$WIN_ID" ]]; then
     for t in click drag scroll type_text press_key set_value bring_to_front; do
         record "$t" SKIP "no window_id"

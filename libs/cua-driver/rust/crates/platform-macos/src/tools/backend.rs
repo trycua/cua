@@ -14,6 +14,17 @@ use cua_driver_core::{
 };
 use std::sync::Arc;
 
+/// Non-desktop, non-element background pixel clicks defer cache invalidation
+/// until immediately before a mutating dispatch or guard drop so `aim_at_pixel`
+/// can inspect a fresh observer-backed entry and overlap pre-gather.
+pub(super) fn click_defers_window_cache_invalidation(
+    desktop: bool,
+    has_element: bool,
+    foreground: bool,
+) -> bool {
+    !desktop && !has_element && !foreground
+}
+
 #[derive(Clone)]
 pub(crate) struct Native {
     pub(crate) state: Arc<ToolState>,
@@ -60,7 +71,15 @@ impl OsBackend for Native {
             .await
     }
     async fn click(&self, input: Input<Self, Click>) -> ToolResult {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+        let _invalidate = if click_defers_window_cache_invalidation(
+            input.desktop,
+            input.index().is_some(),
+            input.call.delivery.is_foreground(),
+        ) {
+            crate::windows::InvalidateWindowCacheGuard::on_drop()
+        } else {
+            crate::windows::InvalidateWindowCacheGuard::new()
+        };
         self.deliver_click(input).await
     }
     /// The focus click already read the focused element back.
@@ -70,7 +89,15 @@ impl OsBackend for Native {
         self.move_pointer(hover).await
     }
     async fn press_key(&self, input: Input<Self, Key>) -> ToolResult {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
+        let _invalidate = if !input.desktop
+            && input.point.is_none()
+            && !input.call.delivery.is_foreground()
+            && !input.action.locked
+        {
+            crate::windows::InvalidateWindowCacheGuard::on_drop()
+        } else {
+            crate::windows::InvalidateWindowCacheGuard::new()
+        };
         self.deliver_press_key(input).await
     }
     async fn type_text(&self, input: Input<Self, Text>) -> ToolResult {

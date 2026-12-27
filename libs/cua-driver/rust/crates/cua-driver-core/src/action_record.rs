@@ -348,7 +348,7 @@ impl ActionExecutionRecord {
         let effect = legacy_effect(structured);
         // Every successful `hover` producer attaches its own record;
         // only its refusals still come through here.
-        if tool_name == "click" && args["button"] == "none" && effect != ActionEffect::Refused {
+        if tool_name == "hover" && effect != ActionEffect::Refused {
             return None;
         }
         let raw_path = structured["path"]
@@ -545,7 +545,7 @@ fn transport_from_legacy(tool_name: &str, args: &Value, path: &str) -> Option<Ac
         "pixel" => pointer,
         // Only hover refusals reach here: an agent-cursor or window
         // move was aimed at the overlay.
-        "" if tool_name == "click" && args["button"] == "none" && !desktop => AgentCursorOverlay,
+        "" if tool_name == "hover" && !desktop => AgentCursorOverlay,
         "" if desktop => global,
         "" => match tool_name {
             "type_text" | "press_key" if cfg!(target_os = "windows") && foreground => {
@@ -950,11 +950,11 @@ mod tests {
     #[test]
     fn hover_is_not_interpreted_from_legacy_payloads() {
         for args in [
-            serde_json::json!({"button":"none","x": 1, "y": 1}),
-            serde_json::json!({"button":"none","x": 1, "y": 1, "scope": "desktop"}),
+            serde_json::json!({"x": 1, "y": 1}),
+            serde_json::json!({"x": 1, "y": 1, "scope": "desktop"}),
         ] {
             assert_eq!(
-                ActionExecutionRecord::from_legacy("click", &args, &serde_json::Value::Null),
+                ActionExecutionRecord::from_legacy("hover", &args, &serde_json::Value::Null),
                 None,
                 "{args}"
             );
@@ -966,8 +966,8 @@ mod tests {
     #[test]
     fn hover_refusal_normalizes_on_the_overlay_route() {
         let record = ActionExecutionRecord::from_legacy(
-            "click",
-            &serde_json::json!({"button":"none","x": 10, "y": 20}),
+            "hover",
+            &serde_json::json!({"x": 10, "y": 20}),
             &serde_json::json!({
                 "status": "refused",
                 "refusal": {

@@ -92,6 +92,7 @@ pub fn spawn(sdk: Arc<crate::sdk_adapter::SdkAdapter>, port: u16) -> anyhow::Res
         let addr: SocketAddr = ([127, 0, 0, 1], port).into();
         match TcpListener::bind(addr).await {
             Ok(listener) => {
+                let local_addr = listener.local_addr().unwrap_or(addr);
                 info!("MCP HTTP transport listening on http://{addr}/mcp (one connection per agent → parallel)");
                 loop {
                     match listener.accept().await {
@@ -107,8 +108,13 @@ pub fn spawn(sdk: Arc<crate::sdk_adapter::SdkAdapter>, port: u16) -> anyhow::Res
                             });
                         }
                         Err(e) => {
-                            warn!("MCP HTTP accept error: {e}");
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            if crate::serve::is_fatal_accept_error(&e) {
+                                tracing::error!(
+                                    "accept on {local_addr} failed fatally: {e}; stopping listener"
+                                );
+                                break;
+                            }
+                            crate::serve::back_off_after_accept_error(local_addr, e).await;
                         }
                     }
                 }

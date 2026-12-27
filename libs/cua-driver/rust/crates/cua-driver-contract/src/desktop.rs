@@ -10,10 +10,10 @@
 use crate::{
     outputs::DesktopObservation, ActionResult, ClickInput, ClipboardReadInput, ClipboardReadOutput,
     ClipboardWriteInput, ClipboardWriteOutput, CursorAction, CursorSemantics, DragInput,
-    GetDesktopStateInput, GetWindowStateInput, InvokeMenuInput, ListAppsInput, ListAppsOutput,
-    ListWindowsInput, ListWindowsOutput, Platform, PressKeyInput, SchemaMode, ScrollInput,
-    SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput, ToolOutput, TypeTextInput,
-    WindowStateOutput,
+    GetDesktopStateInput, GetWindowStateInput, HoverInput, InvokeMenuInput, ListAppsInput,
+    ListAppsOutput, ListWindowsInput, ListWindowsOutput, Platform, PressKeyInput, SchemaMode,
+    ScrollInput, SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput, ToolOutput,
+    TypeTextInput, WindowStateOutput,
 };
 
 const ALL_PLATFORMS: [Platform; 3] = [Platform::Macos, Platform::Windows, Platform::Linux];
@@ -27,6 +27,7 @@ pub fn contracts() -> Vec<ToolContract> {
         set_window_frame(),
         invoke_menu(),
         click(),
+        hover(),
         drag(),
         scroll(),
         clipboard_read(),
@@ -199,14 +200,12 @@ fn invoke_menu() -> ToolContract {
 fn click() -> ToolContract {
     contract::<ClickInput, ActionResult>(
         "click",
-        "Click coordinates or a snapshot-bound element with an explicit target and delivery mode. Use count 2 for a double-click, button right for a context menu, or button none to hover at x/y without pressing.",
+        "Click coordinates or a snapshot-bound element with an explicit target and delivery mode. Use count 2 for a double-click or button right for a context menu.",
         &[
             "input.pointer.click",
             "input.pointer.click.left",
             "input.pointer.click.double",
             "input.pointer.click.right",
-            "input.pointer.move",
-            "agent_cursor.move",
             "accessibility.element_tokens",
             "input.delivery_mode",
         ],
@@ -217,6 +216,25 @@ fn click() -> ToolContract {
             open_world: true,
         },
         CursorAction::Click,
+    )
+}
+
+fn hover() -> ToolContract {
+    contract::<HoverInput, ActionResult>(
+        "hover",
+        "Move the pointer to x/y without pressing a button. A window target takes window screenshot pixels. A desktop target takes desktop screenshot pixels and moves the real pointer.",
+        &[
+            "input.pointer.move",
+            "agent_cursor.move",
+            "input.delivery_mode",
+        ],
+        ToolAnnotations {
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+        CursorAction::Navigate,
     )
 }
 

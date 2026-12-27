@@ -11,12 +11,95 @@ use cua_driver_core::{
 use libc;
 use serde_json::Value;
 
-use crate::ax::bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef};
-use crate::ax::exact_target::addressed_or_focused;
-use crate::key_focus_guard::menu_would_raise;
+use crate::ax::bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef, Ax};
+use crate::ax::exact_target::{addressed_or_focused, probe_focused_element_in_window, AxWindowId};
+use crate::key_focus_guard::{menu_would_raise, stacked};
 use cua_driver_core::pacing::poll_until;
 
-use super::action_common::{input_refusal, run_guarded, run_input};
+use super::action_common::{input_refusal, run_guarded_with_snapshot, run_input};
+
+const SLOW_PRESS_KEY_LOG_MS: u64 = 1_000;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct PressKeyTimings {
+    popup_check: u64,
+    menu_equiv: u64,
+    gate: u64,
+    toolkit_detect: u64,
+    key_scope_enter: u64,
+    cursor_pos: u64,
+    watch_snap: u64,
+    deliver: u64,
+    watch_detect: u64,
+    chromium_check: u64,
+    key_scope_drop: u64,
+    total: u64,
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn should_log_slow_press_key_timings(timings: &PressKeyTimings) -> bool {
+    timings.total > SLOW_PRESS_KEY_LOG_MS
+}
+
+fn log_press_key_timings(
+    pid: i32,
+    window_id: Option<u32>,
+    foreground: bool,
+    desktop: bool,
+    ok: bool,
+    timings: &PressKeyTimings,
+) {
+    if should_log_slow_press_key_timings(timings) {
+        let timings_json = serde_json::to_string(timings).unwrap_or_default();
+        tracing::warn!(
+            pid,
+            window_id = ?window_id,
+            foreground,
+            desktop,
+            ok,
+            popup_check_ms = timings.popup_check,
+            menu_equiv_ms = timings.menu_equiv,
+            gate_ms = timings.gate,
+            toolkit_detect_ms = timings.toolkit_detect,
+            key_scope_enter_ms = timings.key_scope_enter,
+            cursor_pos_ms = timings.cursor_pos,
+            watch_snap_ms = timings.watch_snap,
+            deliver_ms = timings.deliver,
+            watch_detect_ms = timings.watch_detect,
+            chromium_check_ms = timings.chromium_check,
+            key_scope_drop_ms = timings.key_scope_drop,
+            total_ms = timings.total,
+            timings_ms = %timings_json,
+            "press_key timing summary"
+        );
+    } else if tracing::enabled!(tracing::Level::DEBUG) {
+        let timings_json = serde_json::to_string(timings).unwrap_or_default();
+        tracing::debug!(
+            pid,
+            window_id = ?window_id,
+            foreground,
+            desktop,
+            ok,
+            popup_check_ms = timings.popup_check,
+            menu_equiv_ms = timings.menu_equiv,
+            gate_ms = timings.gate,
+            toolkit_detect_ms = timings.toolkit_detect,
+            key_scope_enter_ms = timings.key_scope_enter,
+            cursor_pos_ms = timings.cursor_pos,
+            watch_snap_ms = timings.watch_snap,
+            deliver_ms = timings.deliver,
+            watch_detect_ms = timings.watch_detect,
+            chromium_check_ms = timings.chromium_check,
+            key_scope_drop_ms = timings.key_scope_drop,
+            total_ms = timings.total,
+            timings_ms = %timings_json,
+            "press_key timing summary"
+        );
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AxKeyState {
@@ -49,10 +132,7 @@ fn validate_post_target(pid: i32) -> anyhow::Result<()> {
     })
 }
 
-fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Option<AxKeyState> {
-    if super::type_text::target_in_web_area(pid, Some(element_ptr), window_id) {
-        return None;
-    }
+fn read_native_ax_key_state(element_ptr: usize) -> Option<AxKeyState> {
     let element = element_ptr as AXUIElementRef;
     let state = AxKeyState {
         value: unsafe { copy_string_attr(element, "AXValue") },
@@ -61,29 +141,83 @@ fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Op
     (state.value.is_some() || state.selected.is_some()).then_some(state)
 }
 
+fn dispatch_with_ax_oracle_with<E>(
+    resolve_element: impl FnOnce() -> Option<E>,
+    mut classify_web_area: impl FnMut(&E) -> super::type_text::WebAreaClassification,
+    mut read_state: impl FnMut(&E) -> Option<AxKeyState>,
+    dispatch: impl FnOnce() -> anyhow::Result<()>,
+    poll: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+) -> anyhow::Result<bool> {
+    use super::type_text::{web_readback_is_untrusted, WebAreaClassification};
+
+    let element = resolve_element();
+    // Hoist definitive `WebContent` / `NonWebContent` classifications across
+    // the bounded 60 ms poll because the retained element handle does not
+    // change. Keep re-checking `Incomplete` (e.g. a transient `AXRole` read
+    // failure) so a later tick can still observe `WebContent` and suppress
+    // untrusted shim readback.
+    let mut cached_classification: Option<WebAreaClassification> = None;
+    let mut is_untrusted = |el: &E| match cached_classification {
+        Some(class) => web_readback_is_untrusted(class),
+        None => {
+            let class = classify_web_area(el);
+            if matches!(
+                class,
+                WebAreaClassification::WebContent | WebAreaClassification::NonWebContent
+            ) {
+                cached_classification = Some(class);
+            }
+            web_readback_is_untrusted(class)
+        }
+    };
+    let before = element
+        .as_ref()
+        .and_then(|el| (!is_untrusted(el)).then(|| read_state(el)).flatten());
+    let result = dispatch();
+    // Native controls normally publish their new value/selection on the next
+    // run-loop turn. Read the exact retained element until it changes, so a
+    // focus move cannot become false confirmation from a different control,
+    // and give up after the bound.
+    let changed = match (&before, element.as_ref()) {
+        (Some(before), Some(el)) => {
+            let mut check = || {
+                !is_untrusted(el)
+                    && read_state(el).is_some_and(|after| ax_state_changed(before, &after))
+            };
+            poll(&mut check)
+        }
+        _ => false,
+    };
+    result?;
+    Ok(changed)
+}
+
 fn dispatch_with_ax_oracle(
     pid: i32,
     window_id: Option<u32>,
     explicit_element_ptr: Option<usize>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    let element = addressed_or_focused(pid, window_id, explicit_element_ptr);
-    let element_ptr = element.as_ref().map(|element| **element as usize);
-    let before = element_ptr.and_then(|ptr| read_ax_key_state(pid, window_id, ptr));
-    let result = dispatch();
-    // Native controls normally publish their new value/selection on the next
-    // run-loop turn. Read the exact retained element until it changes, so a
-    // focus move cannot become false confirmation from a different control,
-    // and give up after the bound.
-    let changed = match (&before, element_ptr) {
-        (Some(before), Some(ptr)) => poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || {
-            read_ax_key_state(pid, window_id, ptr).filter(|after| ax_state_changed(before, after))
-        })
-        .is_some(),
-        _ => false,
-    };
-    result?;
-    Ok(changed)
+    dispatch_with_ax_oracle_cached(pid, window_id, explicit_element_ptr, None, dispatch)
+}
+
+fn dispatch_with_ax_oracle_cached(
+    pid: i32,
+    window_id: Option<u32>,
+    explicit_element_ptr: Option<usize>,
+    cached_focused: Option<Option<Ax>>,
+    dispatch: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    dispatch_with_ax_oracle_with(
+        || match (explicit_element_ptr, cached_focused) {
+            (None, Some(element)) => element,
+            _ => addressed_or_focused(pid, window_id, explicit_element_ptr),
+        },
+        |el| super::type_text::classify_target_web_area(pid, Some(**el as usize), window_id),
+        |el| read_native_ax_key_state(**el as usize),
+        dispatch,
+        |check| poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || check().then_some(())).is_some(),
+    )
 }
 
 /// Longest the oracle waits for the element to publish the key's effect.
@@ -183,36 +317,47 @@ fn key_may_open_background_popup(
 /// window another app covers. The popup is the addressed element, or without
 /// an `element_token` the window's focused element. A web menu button draws its
 /// menu in the page, which raises nothing, so its keys are sent.
-fn popup_key_refusal(
+type FocusedElementProbe = (Option<Ax>, Option<u32>);
+
+fn popup_key_refusal_with_focused(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element_ptr: Option<usize>,
     doing: &str,
     windows: Option<&mut crate::windows::OnScreenWindows>,
-) -> Option<ToolResult> {
-    let owned = addressed_or_focused(pid, Some(window_id), element_ptr)?;
-    let element = *owned;
-    (unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
-        && !super::popup::popup_menu_is_open(element)
-        && menu_would_raise(pid, window_id, windows)
-        && !super::popup::is_page_drawn_dropdown(pid, window_id, element))
-    .then(|| {
-        let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
-        let label = super::menu_raise::label(element);
-        let target = match element_index {
-            Some(_) => super::menu_raise::describe(element_index, "AXPopUpButton", &label),
-            None => format!("the focused AXPopUpButton \"{label}\""),
-        };
-        super::menu_raise::refusal(
-            pid,
-            window_id,
-            &target,
-            super::menu_raise::Menu::PopupOpen,
-            doing,
-            Some(&current),
-        )
-    })
+) -> (Option<ToolResult>, Option<FocusedElementProbe>) {
+    let (owned, observed) = match element_ptr {
+        Some(ptr) => (unsafe { Ax::retain(ptr as AXUIElementRef) }, None),
+        None => {
+            let (in_window, element_window) = probe_focused_element_in_window(pid, window_id);
+            (in_window.clone(), Some((in_window, element_window)))
+        }
+    };
+    let refusal = owned.and_then(|owned| {
+        let element = *owned;
+        (unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
+            && !super::popup::popup_menu_is_open(element)
+            && menu_would_raise(pid, window_id, windows)
+            && !super::popup::is_page_drawn_dropdown(pid, window_id, element))
+        .then(|| {
+            let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
+            let label = super::menu_raise::label(element);
+            let target = match element_index {
+                Some(_) => super::menu_raise::describe(element_index, "AXPopUpButton", &label),
+                None => format!("the focused AXPopUpButton \"{label}\""),
+            };
+            super::menu_raise::refusal(
+                pid,
+                window_id,
+                &target,
+                super::menu_raise::Menu::PopupOpen,
+                doing,
+                Some(&current),
+            )
+        })
+    });
+    (refusal, observed)
 }
 
 #[cfg(test)]
@@ -234,13 +379,16 @@ fn should_route_background_menu_equivalent(
 
 /// A background key for a sheet the Open and Save Panel Service draws goes to
 /// that service, as on the foreground path; any other window takes it itself.
-pub(super) fn press_background_key(
+fn press_background_key_with_focused(
     pid: i32,
     wid: u32,
     key: &str,
     modifiers: &[&str],
+    cached_focused: Option<AxWindowId>,
 ) -> anyhow::Result<()> {
-    let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) else {
+    let Some(route) =
+        crate::windows::PanelRoute::find_with_focused(pid, Some(wid), true, cached_focused)
+    else {
         return crate::input::keyboard::press_key_direct(pid, key, modifiers);
     };
     if !crate::input::keyboard::press_key_while(route.recipient, key, modifiers, || {
@@ -307,6 +455,40 @@ impl super::backend::Native {
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
     ) -> ToolResult {
+        let call_started = std::time::Instant::now();
+        let desktop = input.desktop;
+        let pid = input.pid as i32;
+        let foreground = input.call.delivery.is_foreground();
+        let mut logged_window_id = input.window_id.and_then(|wid| u32::try_from(wid).ok());
+        let mut timings = PressKeyTimings::default();
+        let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
+        let result = self
+            .deliver_press_key_inner(input, &mut logged_window_id, &mut key_scope, &mut timings)
+            .await;
+        if let Some(scope) = key_scope.take() {
+            let drop_started = std::time::Instant::now();
+            scope.release_async().await;
+            timings.key_scope_drop = elapsed_ms(drop_started);
+        }
+        timings.total = elapsed_ms(call_started);
+        log_press_key_timings(
+            pid,
+            logged_window_id,
+            foreground,
+            desktop,
+            result.is_error != Some(true),
+            &timings,
+        );
+        result
+    }
+
+    async fn deliver_press_key_inner(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
+        logged_window_id: &mut Option<u32>,
+        key_scope: &mut Option<crate::input::skylight::WindowKeyScope>,
+        timings: &mut PressKeyTimings,
+    ) -> ToolResult {
         let cua_driver_core::os_backend::Input {
             call,
             action,
@@ -323,13 +505,19 @@ impl super::backend::Native {
         } = action;
         if desktop {
             let key_for_input = key.clone();
+            let cursor_started = std::time::Instant::now();
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &call).await;
+            timings.cursor_pos = elapsed_ms(cursor_started);
             let prompt = call.prompt;
+            let deliver_started = std::time::Instant::now();
+            crate::input::skylight::invalidate_primed_key_windows();
             let pressed = run_input("desktop press_key", move || {
                 let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifiers)
             })
             .await;
+            timings.deliver = elapsed_ms(deliver_started);
+            crate::input::skylight::invalidate_primed_key_windows();
             crate::apps::invalidate_frontmost_pid_cache();
             return match pressed {
                 Ok(()) => cua_driver_core::os_backend::desktop_input_result(
@@ -348,6 +536,7 @@ impl super::backend::Native {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        *logged_window_id = window_id;
 
         if let Err(error) = validate_post_target(pid) {
             return delivery_failed(error);
@@ -384,6 +573,14 @@ impl super::backend::Native {
         }
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
         let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
+        let mut allow_cached_window = !fg && !locked_input && point.is_none();
+        if !fg {
+            // The reads below must not see the focus from before a click that
+            // was just sent.
+            crate::input::order::FAST_CLICK
+                .passed(crate::input::order::SETTLE)
+                .await;
+        }
 
         // An arrow, Space or Return on a closed popup button opens its menu,
         // and in a window another app covers that raises the window above the
@@ -392,11 +589,16 @@ impl super::backend::Native {
         if let Some(wid) = window_id {
             let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             if key_may_open_background_popup(fg, point.is_some(), &key, &modifier_refs) {
+                let popup_started = std::time::Instant::now();
                 let target = pre_focus_guard.clone();
                 let doing = format!("pressing \"{display_key}\"");
                 let mut windows = std::mem::take(action_snapshot.on_screen_mut());
                 let outcome = spawn_blocking(move || {
-                    let refusal = popup_key_refusal(
+                    let snap_before = cua_driver_core::desktop_state::desktop().snapshot();
+                    let focus_obs_before = u32::try_from(pid)
+                        .ok()
+                        .and_then(crate::events::active_focused_element_observer_state);
+                    let (refusal, observed) = popup_key_refusal_with_focused(
                         pid,
                         wid,
                         element_index,
@@ -404,15 +606,33 @@ impl super::backend::Native {
                         &doing,
                         Some(&mut windows),
                     );
-                    (refusal, windows)
+                    let cached = observed.and_then(|(in_window, element_window)| {
+                        let pid_u32 = u32::try_from(pid).ok()?;
+                        let (observer_generation, focus_epoch) = focus_obs_before?;
+                        snap_before.connected.then_some((
+                            in_window,
+                            element_window,
+                            crate::windows::FocusedElementStamp {
+                                pid: pid_u32,
+                                observer_generation,
+                                epoch: snap_before.epoch,
+                                focus_epoch,
+                            },
+                        ))
+                    });
+                    (refusal, windows, cached)
                 })
                 .await
                 .ok();
-                if let Some((refusal, windows)) = outcome {
+                timings.popup_check = elapsed_ms(popup_started);
+                if let Some((refusal, windows, cached)) = outcome {
                     if let Some(refusal) = refusal {
                         return refusal;
                     }
                     *action_snapshot.on_screen_mut() = windows;
+                    if let Some((in_window, element_window, stamp)) = cached {
+                        action_snapshot.seed_focused_element(wid, in_window, element_window, stamp);
+                    }
                 }
             }
         }
@@ -423,17 +643,19 @@ impl super::backend::Native {
         // combo runs its menu item through accessibility, or is refused when
         // macOS keeps the item disabled. The route takes its own lease, so it
         // runs before the gate below.
-        let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
         if should_route_background_menu_equivalent(fg, locked_input, window_id) {
             if let Some(wid) = window_id {
+                let menu_started = std::time::Instant::now();
                 if super::menu_equivalent::Combo::parse(&modifiers, &key).is_some() {
                     // Menu-equivalent lookup walks AX menus and may acquire a
                     // key scope or run focus_by_pixel; discard any earlier
                     // snapshot before entering it.
                     action_snapshot.invalidate_after_mutation();
+                    allow_cached_window = false;
+                    crate::windows::invalidate_window_description_cache();
                 }
                 let chord_display = super::menu_equivalent::format_chord_display(&modifiers, &key);
-                match super::menu_equivalent::try_run_background_menu_equivalent(
+                let dispatch = super::menu_equivalent::try_run_background_menu_equivalent(
                     super::menu_equivalent::BackgroundMenuTarget {
                         state: &self.state,
                         call: &call,
@@ -458,8 +680,9 @@ impl super::backend::Native {
                         .map_err(delivery_failed)
                     },
                 )
-                .await
-                {
+                .await;
+                timings.menu_equiv = elapsed_ms(menu_started);
+                match dispatch {
                     super::menu_equivalent::BackgroundMenuDispatch::Handled(result) => {
                         crate::apps::invalidate_frontmost_pid_cache();
                         return result;
@@ -467,9 +690,11 @@ impl super::backend::Native {
                     super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
                         if scope.is_some() {
                             action_snapshot.invalidate_after_mutation();
+                            allow_cached_window = false;
+                            crate::windows::invalidate_window_description_cache();
                             crate::apps::invalidate_frontmost_pid_cache();
                         }
-                        key_scope = scope;
+                        *key_scope = scope;
                     }
                 }
             }
@@ -484,6 +709,7 @@ impl super::backend::Native {
         // caller's explicit last resort and is not gated here.
         if !fg && point.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
             action_snapshot.on_screen_mut().clear();
+            allow_cached_window = false;
             if let Some(wid) = window_id {
                 let chrome = spawn_blocking(move || {
                     super::type_text::is_browser_pid(pid)
@@ -508,18 +734,22 @@ impl super::backend::Native {
 
         let under_lock = match window_id.filter(|_| !fg) {
             Some(wid) => {
+                let gate_started = std::time::Instant::now();
                 let action = super::window_keyboard_action(
                     cua_driver_core::background_input::BackgroundAction::GenericKey,
                 );
-                let gate = super::gate_from_snapshot(
+                let gate = super::gate_from_snapshot_with_cached_window(
                     &mut action_snapshot,
                     pid,
                     wid,
                     pre_focus_ptr,
                     action,
                     locked_input,
-                );
-                match gate.await {
+                    allow_cached_window,
+                )
+                .await;
+                timings.gate = elapsed_ms(gate_started);
+                match gate {
                     Ok(under_lock) => under_lock,
                     Err(refusal) => return refusal,
                 }
@@ -530,19 +760,35 @@ impl super::backend::Native {
         // The addressed window must be the app's confirmed key window before
         // any key (or focus click) goes out; otherwise refuse (window_not_key).
         // Under a lock it cannot be confirmed, and the caller accepted that.
-        let _key_scope = match key_scope {
-            Some(scope) => Some(scope),
-            None => match super::acquire_key_scope(pid, window_id, fg || under_lock).await {
-                Ok(scope) => scope,
+        if key_scope.is_none() {
+            let hints = match window_id.filter(|_| !fg && !under_lock) {
+                Some(wid) => super::KeyScopeHints {
+                    focused_window: action_snapshot.cached_focused_window_with_epoch(),
+                    focused_element_window: action_snapshot
+                        .cached_focused_element_window_with_stamp(pid, wid),
+                    on_screen: action_snapshot
+                        .on_screen()
+                        .as_deref()
+                        .is_some()
+                        .then(|| action_snapshot.on_screen().clone()),
+                },
+                None => super::KeyScopeHints::default(),
+            };
+            match super::acquire_key_scope_with_hints(pid, window_id, fg || under_lock, hints).await
+            {
+                Ok((scope, scope_timings)) => {
+                    timings.toolkit_detect = scope_timings.toolkit_detect_ms;
+                    timings.key_scope_enter = scope_timings.key_scope_enter_ms;
+                    *key_scope = scope;
+                }
                 Err(refusal) => return refusal,
-            },
-        };
-        if action_snapshot.on_screen().as_deref().is_some()
-            && _key_scope
-                .as_ref()
-                .is_some_and(|scope| scope.posted_records() || scope.has_activation())
+            }
+        }
+        if key_scope
+            .as_ref()
+            .is_some_and(|scope| scope.mutated_focus())
         {
-            action_snapshot.on_screen_mut().clear();
+            action_snapshot.clear_focus_after_scope_mutation();
         }
 
         if let (true, Some(wid), Some(_)) = (under_lock, window_id, point) {
@@ -599,6 +845,7 @@ impl super::backend::Native {
         // a named session's cursor on the element, or its remembered position,
         // or the window centre, so a keyboard-first session stays visible.
         if !px_focus {
+            let cursor_started = std::time::Instant::now();
             let known_bounds = window_id
                 .and_then(|wid| action_snapshot.cached_window_description(wid))
                 .map(|w| w.bounds.clone());
@@ -610,6 +857,7 @@ impl super::backend::Native {
                 known_bounds,
             )
             .await;
+            timings.cursor_pos = elapsed_ms(cursor_started);
         }
 
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
@@ -620,13 +868,48 @@ impl super::backend::Native {
         // The AX focus_element() pre-write also runs inside the closure
         // so any reflex activations it triggers are caught by both the
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
-        let prior_front = action_snapshot.prior_front();
+        // Run `prior_front()` and `WindowChangeDetector::snapshot_with_windows`
+        // off the Tokio async worker because both can issue synchronous
+        // WindowServer IPCs.
+        let watch_started = std::time::Instant::now();
+        let snap_result = spawn_blocking(move || {
+            let prior_front = action_snapshot.prior_front();
+            let watch_snapshot =
+                crate::window_change_detector::WindowChangeDetector::snapshot_with_windows(
+                    prior_front,
+                    action_snapshot.on_screen_mut(),
+                );
+            (action_snapshot, prior_front, watch_snapshot)
+        })
+        .await;
+        timings.watch_snap = elapsed_ms(watch_started);
+        let (action_snapshot, prior_front, watch_snapshot) = match snap_result {
+            Ok(tuple) => tuple,
+            Err(error) => {
+                return delivery_failed(anyhow::anyhow!(
+                    "window-change snapshot task failed: {error}"
+                ));
+            }
+        };
+        let stack = action_snapshot.on_screen().as_deref().map(stacked);
+        let reuse_cached_focus = !fg && !px_focus && !under_lock && pre_focus_guard.is_none();
+        let cached_focused_window = reuse_cached_focus
+            .then(|| action_snapshot.cached_focused_window_with_epoch())
+            .flatten();
+        let cached_focused_element = reuse_cached_focus
+            .then(|| {
+                window_id.and_then(|wid| {
+                    action_snapshot.cached_focused_element_in_window_with_stamp(pid, wid)
+                })
+            })
+            .flatten();
         let prompt = call.prompt;
-        let (result, changes) = run_guarded(
+        let (result, changes, guarded_timings) = run_guarded_with_snapshot(
             (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
-            action_snapshot.on_screen_mut(),
+            watch_snapshot,
+            stack,
             move || {
                 let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
                 let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
@@ -694,23 +977,53 @@ impl super::backend::Native {
                     }
                     return Ok(false);
                 }
+                // Re-validate cached intra-request AX focus observations after
+                // hopping onto the blocking worker thread.
+                let desktop_snap = cua_driver_core::desktop_state::desktop().snapshot();
+                let focus_obs = u32::try_from(pid)
+                    .ok()
+                    .and_then(crate::events::active_focused_element_observer_state);
+                let valid_focused_element = cached_focused_element.and_then(|(el, stamp)| {
+                    stamp
+                        .matches(pid, desktop_snap.connected, desktop_snap.epoch, focus_obs)
+                        .then_some(el)
+                });
+                let valid_focused_window = cached_focused_window.and_then(|(win, epoch)| {
+                    (desktop_snap.connected && desktop_snap.epoch == epoch).then_some(win)
+                });
                 // background (default): auth-envelope post, no raise.
-                dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
-                    crate::input::ax_actions::with_confirmed_key_focus(
-                        pre_focus_ptr,
-                        crate::input::ax_actions::focus_element,
-                        |target| crate::input::ax_actions::element_has_keyboard_focus(pid, target),
-                        || match window_id {
-                            Some(wid) if !fg && !locked_input => {
-                                press_background_key(pid, wid, &key, &m)
-                            }
-                            _ => crate::input::keyboard::press_key(pid, &key, &m),
-                        },
-                    )
-                })
+                dispatch_with_ax_oracle_cached(
+                    pid,
+                    window_id,
+                    pre_focus_ptr,
+                    valid_focused_element,
+                    || {
+                        crate::input::ax_actions::with_confirmed_key_focus(
+                            pre_focus_ptr,
+                            crate::input::ax_actions::focus_element,
+                            |target| {
+                                crate::input::ax_actions::element_has_keyboard_focus(pid, target)
+                            },
+                            || match window_id {
+                                Some(wid) if !fg && !locked_input => {
+                                    press_background_key_with_focused(
+                                        pid,
+                                        wid,
+                                        &key,
+                                        &m,
+                                        valid_focused_window,
+                                    )
+                                }
+                                _ => crate::input::keyboard::press_key(pid, &key, &m),
+                            },
+                        )
+                    },
+                )
             },
         )
         .await;
+        timings.deliver = guarded_timings.deliver_ms;
+        timings.watch_detect = guarded_timings.watch_detect_ms;
 
         match map_delivery_outcome(result) {
             outcome @ (PressKeyDeliveryOutcome::Confirmed
@@ -721,12 +1034,17 @@ impl super::backend::Native {
                 } else {
                     ""
                 };
-                let chromium_embedder = !fg
-                    && !confirmed
-                    && !under_lock
-                    && spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
-                        .await
-                        .unwrap_or(false);
+                let chromium_embedder = if !fg && !confirmed && !under_lock {
+                    let chromium_started = std::time::Instant::now();
+                    let is_chromium =
+                        spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
+                            .await
+                            .unwrap_or(false);
+                    timings.chromium_check = elapsed_ms(chromium_started);
+                    is_chromium
+                } else {
+                    false
+                };
                 let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
                 let note = if under_lock {
                     structured["locked_input"] = true.into();
@@ -751,7 +1069,6 @@ impl super::backend::Native {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::key_focus_guard::stacked;
 
     #[test]
     fn paste_combo_detection() {
@@ -1096,6 +1413,7 @@ mod tests {
         let policy = RetryPolicy {
             unproven_regathers: 3,
             unproven_pause: Duration::from_millis(100),
+            unproven_budget: Duration::from_millis(5_000),
             unresponsive_budget: Duration::from_millis(5_000),
             unresponsive_pause: Duration::from_millis(250),
         };
@@ -1155,5 +1473,202 @@ mod tests {
         });
         assert!(stacked(refreshed).raised(42, 10));
         assert_eq!(captures, 2);
+    }
+
+    #[test]
+    fn ax_oracle_checks_web_area_once_for_definitive_and_rechecks_incomplete() {
+        use super::super::type_text::WebAreaClassification;
+        use std::cell::Cell;
+
+        // Native control: polled 5 times before value changes; classification runs once.
+        let web_checks = Cell::new(0);
+        let state_reads = Cell::new(0);
+        let dispatched = Cell::new(false);
+        let changed = dispatch_with_ax_oracle_with(
+            || Some(99usize),
+            |&el| {
+                assert_eq!(el, 99);
+                web_checks.set(web_checks.get() + 1);
+                WebAreaClassification::NonWebContent
+            },
+            |_| {
+                let n = state_reads.get();
+                state_reads.set(n + 1);
+                Some(AxKeyState {
+                    value: Some(if n >= 5 { "after" } else { "before" }.into()),
+                    selected: None,
+                })
+            },
+            || {
+                dispatched.set(true);
+                Ok(())
+            },
+            |check| (0..10).any(|_| check()),
+        )
+        .expect("dispatch ok");
+        assert!(dispatched.get());
+        assert!(changed);
+        assert_eq!(
+            web_checks.get(),
+            1,
+            "definitive NonWebContent must be hoisted across poll ticks"
+        );
+        assert_eq!(state_reads.get(), 6, "1 initial read + 5 poll ticks");
+
+        // Native control that never changes: classification still runs once across 12 ticks.
+        let web_checks = Cell::new(0);
+        let state_reads = Cell::new(0);
+        let changed = dispatch_with_ax_oracle_with(
+            || Some(7usize),
+            |_| {
+                web_checks.set(web_checks.get() + 1);
+                WebAreaClassification::NonWebContent
+            },
+            |_| {
+                state_reads.set(state_reads.get() + 1);
+                Some(AxKeyState {
+                    value: None,
+                    selected: Some(false),
+                })
+            },
+            || Ok(()),
+            |check| {
+                for _ in 0..12 {
+                    if check() {
+                        return true;
+                    }
+                }
+                false
+            },
+        )
+        .expect("dispatch ok");
+        assert!(!changed);
+        assert_eq!(web_checks.get(), 1);
+        assert_eq!(state_reads.get(), 13);
+
+        // Web area element: skips both `read_state` and `poll`, still dispatches.
+        let web_checks = Cell::new(0);
+        let changed = dispatch_with_ax_oracle_with(
+            || Some(11usize),
+            |_| {
+                web_checks.set(web_checks.get() + 1);
+                WebAreaClassification::WebContent
+            },
+            |_| panic!("must not read AX state for web area element"),
+            || Ok(()),
+            |_| panic!("must not poll AX state for web area element"),
+        )
+        .expect("dispatch ok");
+        assert!(!changed);
+        assert_eq!(web_checks.get(), 1);
+
+        // Incomplete classification before dispatch is re-checked on poll ticks;
+        // once a tick resolves to WebContent, it suppresses readback and is cached.
+        let web_checks = Cell::new(0);
+        let state_reads = Cell::new(0);
+        let changed = dispatch_with_ax_oracle_with(
+            || Some(12usize),
+            |_| {
+                let n = web_checks.get();
+                web_checks.set(n + 1);
+                if n < 2 {
+                    WebAreaClassification::Incomplete
+                } else {
+                    WebAreaClassification::WebContent
+                }
+            },
+            |_| {
+                let n = state_reads.get();
+                state_reads.set(n + 1);
+                Some(AxKeyState {
+                    value: Some(if n >= 2 { "shim-echo" } else { "before" }.into()),
+                    selected: None,
+                })
+            },
+            || Ok(()),
+            |check| (0..6).any(|_| check()),
+        )
+        .expect("dispatch ok");
+        assert!(!changed, "late WebContent must suppress untrusted readback");
+        assert_eq!(web_checks.get(), 3, "before + tick 0 + tick 1 (cached)");
+        assert_eq!(state_reads.get(), 2, "before + tick 0 only");
+
+        // Incomplete -> NonWebContent caches NonWebContent for subsequent ticks.
+        let web_checks = Cell::new(0);
+        let state_reads = Cell::new(0);
+        let changed = dispatch_with_ax_oracle_with(
+            || Some(13usize),
+            |_| {
+                let n = web_checks.get();
+                web_checks.set(n + 1);
+                if n == 0 {
+                    WebAreaClassification::Incomplete
+                } else {
+                    WebAreaClassification::NonWebContent
+                }
+            },
+            |_| {
+                let n = state_reads.get();
+                state_reads.set(n + 1);
+                Some(AxKeyState {
+                    value: Some(if n >= 4 { "after" } else { "before" }.into()),
+                    selected: None,
+                })
+            },
+            || Ok(()),
+            |check| (0..8).any(|_| check()),
+        )
+        .expect("dispatch ok");
+        assert!(changed);
+        assert_eq!(web_checks.get(), 2, "before (Incomplete) + tick 0 (cached)");
+
+        // No focused element: skips web-area check, read_state, and poll.
+        let changed = dispatch_with_ax_oracle_with::<usize>(
+            || None,
+            |_| panic!("must not check web area when no element is focused"),
+            |_| panic!("must not read AX state when no element is focused"),
+            || Ok(()),
+            |_| panic!("must not poll when no element is focused"),
+        )
+        .expect("dispatch ok");
+        assert!(!changed);
+    }
+
+    #[test]
+    fn press_key_timings_threshold_and_serialization() {
+        let fast = PressKeyTimings {
+            popup_check: 1,
+            menu_equiv: 2,
+            gate: 3,
+            toolkit_detect: 4,
+            key_scope_enter: 5,
+            cursor_pos: 6,
+            watch_snap: 7,
+            deliver: 8,
+            watch_detect: 9,
+            chromium_check: 10,
+            key_scope_drop: 11,
+            total: SLOW_PRESS_KEY_LOG_MS,
+        };
+        assert!(!should_log_slow_press_key_timings(&fast));
+        let rendered = serde_json::to_value(fast).expect("serialize press_key timings");
+        assert_eq!(rendered["popup_check"], 1);
+        assert_eq!(rendered["menu_equiv"], 2);
+        assert_eq!(rendered["gate"], 3);
+        assert_eq!(rendered["toolkit_detect"], 4);
+        assert_eq!(rendered["key_scope_enter"], 5);
+        assert_eq!(rendered["cursor_pos"], 6);
+        assert_eq!(rendered["watch_snap"], 7);
+        assert_eq!(rendered["deliver"], 8);
+        assert_eq!(rendered["watch_detect"], 9);
+        assert_eq!(rendered["chromium_check"], 10);
+        assert_eq!(rendered["key_scope_drop"], 11);
+        assert_eq!(rendered["total"], SLOW_PRESS_KEY_LOG_MS);
+
+        let slow = PressKeyTimings {
+            total: SLOW_PRESS_KEY_LOG_MS + 1,
+            ..PressKeyTimings::default()
+        };
+        assert!(should_log_slow_press_key_timings(&slow));
     }
 }

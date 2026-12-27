@@ -717,9 +717,21 @@ fn display_candidate_from_id_and_frame(
     }
 }
 
-/// Safety TTL for cached active-display geometry in case a process does not
-/// spin a `CFRunLoop` to receive `CGDisplayRegisterReconfigurationCallback`.
+/// Safety TTL for cached active-display geometry when a process does not spin
+/// a `CFRunLoop` or cannot register `CGDisplayRegisterReconfigurationCallback`.
 const ACTIVE_DISPLAY_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Observer-backed TTL when `CGDisplayRegisterReconfigurationCallback` is
+/// registered and the main run loop is pumped (matching the Space and
+/// screen-lock caches).
+const ACTIVE_DISPLAY_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(60);
+
+fn active_display_cache_ttl(callback_registered: bool, main_queue_available: bool) -> Duration {
+    if callback_registered && main_queue_available {
+        ACTIVE_DISPLAY_CACHE_OBSERVER_TTL
+    } else {
+        ACTIVE_DISPLAY_CACHE_TTL
+    }
+}
 
 struct ActiveDisplaySnapshot {
     fetched_at: Instant,
@@ -761,11 +773,20 @@ fn lock_active_display_cache(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+static DISPLAY_RECONFIG_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic counter bumped on every `CGDisplayRegisterReconfigurationCallback`.
+pub(crate) fn display_reconfig_generation() -> u64 {
+    DISPLAY_RECONFIG_GENERATION.load(Ordering::Acquire)
+}
+
 fn invalidate_active_display_cache() {
     lock_active_display_cache(active_display_cache()).invalidate();
     invalidate_shareable_content_cache();
     crate::input::skylight::invalidate_space_cache();
     crate::windows::invalidate_window_description_cache();
+    invalidate_window_parent_cache();
 }
 
 unsafe extern "C" fn display_reconfiguration_callback(
@@ -773,7 +794,9 @@ unsafe extern "C" fn display_reconfiguration_callback(
     _flags: u32,
     _user_info: *const libc::c_void,
 ) {
+    DISPLAY_RECONFIG_GENERATION.fetch_add(1, Ordering::AcqRel);
     invalidate_active_display_cache();
+    crate::cursor::overlay::notify_display_reconfiguration();
 }
 
 pub(crate) fn ensure_display_reconfiguration_callback() -> bool {
@@ -870,10 +893,14 @@ fn fetch_active_display_snapshot() -> Option<(u32, Vec<DisplayCandidate>)> {
 }
 
 fn active_display_snapshot() -> (u32, Vec<DisplayCandidate>) {
-    ensure_display_reconfiguration_callback();
+    let callback_registered = ensure_display_reconfiguration_callback();
+    let ttl = active_display_cache_ttl(
+        callback_registered,
+        crate::ax::main_thread::main_queue_available(),
+    );
     active_display_snapshot_with(
         active_display_cache(),
-        ACTIVE_DISPLAY_CACHE_TTL,
+        ttl,
         Instant::now,
         fetch_active_display_snapshot,
     )
@@ -2877,7 +2904,55 @@ struct CachedWindowParent {
     pid: i32,
     windows_epoch: u64,
     fetched_at: Instant,
-    parent: Option<u32>,
+    /// Cached `query_window_parent` result, including `None` (unavailable or
+    /// omitted by WindowServer, which stays fail-closed until invalidated or
+    /// the TTL expires).
+    parent: Option<Option<u32>>,
+}
+
+struct WindowParentCache {
+    generation: u64,
+    entries: HashMap<u32, CachedWindowParent>,
+}
+
+impl WindowParentCache {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+    }
+
+    fn invalidate_window(&mut self, window_id: u32) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.remove(&window_id);
+    }
+}
+
+fn window_parent_cache() -> &'static Mutex<WindowParentCache> {
+    static CACHE: OnceLock<Mutex<WindowParentCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(WindowParentCache::new()))
+}
+
+pub(crate) fn invalidate_window_parent_cache() {
+    window_parent_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate_all();
+}
+
+pub(crate) fn invalidate_window_parent(window_id: u32) {
+    if window_id != 0 {
+        window_parent_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_window(window_id);
+    }
 }
 
 const WINDOW_PARENT_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -2893,7 +2968,7 @@ fn window_parent_cache_ttl(connected: bool) -> Duration {
 }
 
 fn cached_window_parent_with(
-    cache: &Mutex<HashMap<u32, CachedWindowParent>>,
+    cache: &Mutex<WindowParentCache>,
     window_id: u32,
     pid: i32,
     windows_epoch: u64,
@@ -2901,9 +2976,9 @@ fn cached_window_parent_with(
     now: Instant,
     query: impl FnOnce(u32) -> Option<Option<u32>>,
 ) -> Option<Option<u32>> {
-    {
+    let start_generation = {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&window_id) {
+        if let Some(entry) = guard.entries.get(&window_id) {
             if entry.pid == pid
                 && entry.windows_epoch == windows_epoch
                 && now
@@ -2911,27 +2986,36 @@ fn cached_window_parent_with(
                     .unwrap_or(Duration::ZERO)
                     < ttl
             {
-                return Some(entry.parent);
+                return entry.parent;
             }
         }
-    }
-    let result = query(window_id)?;
+        guard.generation
+    };
+    let result = query(window_id);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.contains_key(&window_id) && guard.len() >= MAX_WINDOW_PARENT_CACHE_ENTRIES {
-        if let Some((&oldest, _)) = guard.iter().min_by_key(|(_, entry)| entry.fetched_at) {
-            guard.remove(&oldest);
+    if guard.generation == start_generation {
+        if !guard.entries.contains_key(&window_id)
+            && guard.entries.len() >= MAX_WINDOW_PARENT_CACHE_ENTRIES
+        {
+            if let Some((&oldest, _)) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+            {
+                guard.entries.remove(&oldest);
+            }
         }
+        guard.entries.insert(
+            window_id,
+            CachedWindowParent {
+                pid,
+                windows_epoch,
+                fetched_at: now,
+                parent: result,
+            },
+        );
     }
-    guard.insert(
-        window_id,
-        CachedWindowParent {
-            pid,
-            windows_epoch,
-            fetched_at: now,
-            parent: result,
-        },
-    );
-    Some(result)
+    result
 }
 
 /// Look up `window`'s WindowServer parent id via the `(window_id, pid,
@@ -2941,11 +3025,9 @@ fn cached_window_parent_with(
 pub(crate) fn query_window_parent_cached(
     window: &crate::windows::WindowDescription,
 ) -> Option<Option<u32>> {
-    static CACHE: OnceLock<Mutex<HashMap<u32, CachedWindowParent>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let snap = cua_driver_core::desktop_state::desktop().snapshot();
     cached_window_parent_with(
-        cache,
+        window_parent_cache(),
         window.window_id,
         window.pid,
         snap.windows_epoch,
@@ -8605,10 +8687,12 @@ mod tests {
         assert_eq!(short_ttl, WINDOW_PARENT_CACHE_TTL);
         assert_eq!(long_ttl, WINDOW_PARENT_CACHE_CONNECTED_TTL);
 
-        let cache = Mutex::new(HashMap::new());
+        let cache = Mutex::new(WindowParentCache::new());
         let t0 = Instant::now();
         let queries = Cell::new(0u32);
-        // Failed query (None) is not cached.
+        // Unavailable/missing query (None) is cached fail-closed while
+        // (pid, windows_epoch) and TTL match, and invalidated on epoch/pid
+        // change, explicit invalidation, or TTL expiry.
         assert_eq!(
             cached_window_parent_with(&cache, 10, 50, 1, short_ttl, t0, |_| {
                 queries.set(queries.get() + 1);
@@ -8616,6 +8700,20 @@ mod tests {
             }),
             None
         );
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                10,
+                50,
+                1,
+                short_ttl,
+                t0 + Duration::from_secs(4),
+                |_| panic!("negative parent cache entry must hit when pid, epoch, and TTL match")
+            ),
+            None
+        );
+        // Explicit per-window invalidation clears the cached negative entry.
+        cache.lock().unwrap().invalidate_window(10);
         // Successful query (including titled child/modal windows) is cached
         // while (pid, windows_epoch) and TTL match.
         assert_eq!(
@@ -8669,7 +8767,8 @@ mod tests {
             ),
             Some(None)
         );
-        // Disconnected short TTL expiry refreshes.
+        // Disconnected short TTL expiry refreshes (and negative entry also
+        // expires and is invalidated by epoch bump).
         assert_eq!(
             cached_window_parent_with(
                 &cache,
@@ -8713,7 +8812,81 @@ mod tests {
             ),
             Some(Some(12))
         );
-        assert_eq!(queries.get(), 6);
+        // Mid-flight invalidation prevents storing a stale result.
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                11,
+                51,
+                2,
+                long_ttl,
+                t0 + Duration::from_secs(75),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    cache.lock().unwrap().invalidate_all();
+                    None
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            cached_window_parent_with(
+                &cache,
+                11,
+                51,
+                2,
+                long_ttl,
+                t0 + Duration::from_secs(75),
+                |_| {
+                    queries.set(queries.get() + 1);
+                    Some(None)
+                }
+            ),
+            Some(None)
+        );
+        // Capacity stays bounded by evicting the oldest entry.
+        cache.lock().unwrap().invalidate_all();
+        for i in 0..=(MAX_WINDOW_PARENT_CACHE_ENTRIES as u32) {
+            let _ = cached_window_parent_with(
+                &cache,
+                1000 + i,
+                51,
+                2,
+                long_ttl,
+                t0 + Duration::from_millis(u64::from(i)),
+                |_| None,
+            );
+        }
+        assert_eq!(
+            cache.lock().unwrap().entries.len(),
+            MAX_WINDOW_PARENT_CACHE_ENTRIES
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&1000));
+        assert_eq!(queries.get(), 8);
+    }
+
+    #[test]
+    fn active_display_cache_ttl_uses_observer_window_only_when_callback_and_main_queue_ready() {
+        assert_eq!(
+            active_display_cache_ttl(false, false),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(
+            active_display_cache_ttl(true, false),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(
+            active_display_cache_ttl(false, true),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(
+            active_display_cache_ttl(true, true),
+            ACTIVE_DISPLAY_CACHE_OBSERVER_TTL
+        );
+
+        let before = display_reconfig_generation();
+        trigger_display_reconfiguration_for_test();
+        assert!(display_reconfig_generation() > before);
     }
 
     #[test]

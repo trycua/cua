@@ -574,6 +574,42 @@ fn metadata_file_id(meta: std::fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
+/// Snapshot of a directory's identity so background tasks stop writing when a
+/// daemon's home is removed or replaced from under it.
+#[derive(Clone, Copy, Debug)]
+pub struct DirIdentity {
+    #[cfg(unix)]
+    id: Option<(u64, u64)>,
+}
+
+impl DirIdentity {
+    /// Records the current identity of `dir` (`None` if absent).
+    pub fn capture(dir: &std::path::Path) -> Self {
+        #[cfg(not(unix))]
+        let _ = dir;
+        Self {
+            #[cfg(unix)]
+            id: target_file_id(dir),
+        }
+    }
+
+    /// Whether `dir` still exists as a directory and, on Unix when an identity
+    /// was captured at start, still resolves to the same `(st_dev, st_ino)`.
+    pub fn is_intact(&self, dir: &std::path::Path) -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            self.id.is_none_or(|id| target_file_id(dir) == Some(id))
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
 fn read_lock_pid(pid_path: &std::path::Path) -> Option<u32> {
     std::fs::read_to_string(pid_path)
         .ok()

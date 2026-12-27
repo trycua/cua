@@ -273,6 +273,103 @@ pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str
     post_click_on(target, client.x, client.y, count, button)
 }
 
+// The click hit test skips disabled children. For a wheel that could silently
+// scroll the parent instead. Check the full chain, including the root.
+pub(crate) fn wheel_receiver(root: u64, pid: u32, x: i32, y: i32) -> Result<u64> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetClientRect, IsChild, IsIconic, IsWindowVisible, GA_ROOT,
+    };
+    let mut window = HWND(root as *mut _);
+    if unsafe { GetAncestor(window, GA_ROOT) } != window {
+        bail!("Wheel target is not a top-level window. No input sent.");
+    }
+    for _ in 0..16 {
+        let mut point = POINT { x, y };
+        let mut rect = RECT::default();
+        unsafe {
+            if crate::win32::window_owner_pid(window.0 as u64) != Some(pid)
+                || !IsWindowEnabled(window).as_bool()
+                || !IsWindowVisible(window).as_bool()
+                || IsIconic(window).as_bool()
+                || !ScreenToClient(window, &mut point).as_bool()
+                || GetClientRect(window, &mut rect).is_err()
+                || !(rect.left..rect.right).contains(&point.x)
+                || !(rect.top..rect.bottom).contains(&point.y)
+            {
+                bail!("Wheel target unavailable or outside the client area. No input sent.");
+            }
+            let child =
+                ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+            if child == window {
+                return Ok(window.0 as u64);
+            }
+            if child.is_invalid() || !IsChild(window, child).as_bool() {
+                bail!("Wheel target changed. No input sent.");
+            }
+            window = child;
+        }
+    }
+    bail!("Could not resolve the wheel target. No input sent.")
+}
+
+fn wheel_params(x: i32, y: i32, ticks: i32) -> Result<(WPARAM, LPARAM)> {
+    // WM_MOUSEWHEEL packs a signed delta in the high word and uses screen
+    // coordinates, unlike the client coordinates used by button messages.
+    let delta = i16::try_from(
+        ticks
+            .checked_mul(WHEEL_DELTA)
+            .ok_or_else(|| anyhow!("wheel delta overflow"))?,
+    )?;
+    let screen = crate::lparam::pack_xy(x, y).map_err(|e| anyhow!("{e}"))?;
+    Ok((
+        WPARAM((delta as u16 as usize) << 16),
+        LPARAM(screen as isize),
+    ))
+}
+
+pub(crate) fn post_wheel(
+    root: u64,
+    pid: u32,
+    receiver: u64,
+    screen: (i32, i32),
+    ticks: i32,
+    horizontal: bool,
+) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
+    let (x, y) = screen;
+    let (wparam, lparam) = wheel_params(x, y, ticks)?;
+    if let Some(reason) = crate::input::post_message_blocked_by_uipi(receiver) {
+        bail!("{reason}");
+    }
+    if wheel_receiver(root, pid, x, y)? != receiver {
+        bail!("Wheel target changed during pointer motion. No input sent.");
+    }
+    let message = if horizontal {
+        WM_MOUSEHWHEEL
+    } else {
+        WM_MOUSEWHEEL
+    };
+    Dispatch::current().admit()?;
+    unsafe {
+        PostMessageW(Some(HWND(receiver as *mut _)), message, wparam, lparam)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn posted_wheel_preserves_signed_screen_coordinates_and_delta() {
+    for ticks in [-150, -1, 1, 150] {
+        let (wp, lp) = wheel_params(-1800, 450, ticks).unwrap();
+        assert_eq!((wp.0 >> 16) as i16 as i32, ticks * 120);
+        assert_eq!(wp.0 & 0xffff, 0);
+        assert_eq!(crate::lparam::unpack_x(lp.0 as u32), -1800);
+        assert_eq!(crate::lparam::unpack_y(lp.0 as u32), 450);
+    }
+    assert!(wheel_params(32768, 0, 1).is_err());
+    assert!(wheel_params(0, 0, 274).is_err());
+}
+
 /// Internal: post click messages to `hwnd` using its own client coordinates.
 fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Result<()> {
     // UIPI check — Medium-IL daemon → High-IL target silently drops mouse

@@ -25,9 +25,11 @@ use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{
     ax, harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver, ToolResponse,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, ShowWindow, SW_MINIMIZE, SW_SHOWNOACTIVATE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowPlacement, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetWindowPlacement, ShowWindow,
+    WindowFromPoint, GA_ROOT, SW_MINIMIZE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
 };
 
 // ── workspace paths ──────────────────────────────────────────────────────────
@@ -545,6 +547,215 @@ fn harness_electron_click_element() {
             );
             assert!(!click.is_error(), "element click failed: {}", click.text());
             wait_for_journal_text(journal, "lbl-counter", "counter=1");
+        },
+        |(), passed| Observation::delivered_with_fixture_state(passed),
+    );
+}
+
+/// A button that moved after its snapshot is clicked where it is now, not where
+/// the snapshot saw it.
+#[test]
+#[ignore]
+fn harness_electron_click_follows_moved_button() {
+    let case = native_background_case(
+        "electron",
+        "click_moved_button",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    );
+    let target = RefCell::new(None);
+    run_web_case_with_preparation(
+        case,
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, journal| {
+            let decoy = find_button(driver, pid, wid, "Reset");
+            // The latest read owns the live tokens, so read Increment last.
+            let increment = find_button(driver, pid, wid, "Increment");
+            right_click_foreground(
+                driver,
+                serde_json::json!({ "pid": pid, "window_id": wid, "x": decoy.x, "y": decoy.y }),
+            );
+            wait_for_journal_text(journal, "lbl-counter", "counter=swapped");
+            // Let the accessibility tree take the new layout before the
+            // sentinel covers the window and throttles its renderer.
+            std::thread::sleep(Duration::from_millis(500));
+            target.replace(Some(increment));
+        },
+        |pid, wid, driver, journal| {
+            let target = target.take().expect("no Increment button was prepared");
+            let click = driver.call(
+                "click",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": target.token,
+                    "delivery_mode": "background"
+                }),
+            );
+            assert!(!click.is_error(), "moved click failed: {}", click.text());
+            wait_for_journal_text(journal, "lbl-counter", "counter=1");
+            // The old place does hold the decoy: a click there resets.
+            click_px(driver, pid, wid, &target, "background");
+            wait_for_journal_text(journal, "lbl-counter", "counter=0");
+        },
+        |(), passed| Observation::delivered_with_fixture_state(passed),
+    );
+}
+
+fn right_click_foreground(driver: &mut McpDriver, mut target: serde_json::Value) {
+    target["button"] = serde_json::json!("right");
+    target["delivery_mode"] = serde_json::json!("foreground");
+    let click = driver.call("click", target);
+    assert!(!click.is_error(), "right click failed: {}", click.text());
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.expect("read window bounds");
+    rect
+}
+
+fn describe_window(hwnd: HWND) -> String {
+    let (mut class, mut title, mut pid) = ([0u16; 128], [0u16; 128], 0);
+    let (class_len, title_len) = unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (
+            GetClassNameW(hwnd, &mut class),
+            GetWindowTextW(hwnd, &mut title),
+        )
+    };
+    format!(
+        "{hwnd:?} class={:?} pid={pid} title={:?} rect={:?}",
+        String::from_utf16_lossy(&class[..class_len as usize]),
+        String::from_utf16_lossy(&title[..title_len as usize]),
+        window_rect(hwnd),
+    )
+}
+
+/// Wait until `expected` is the top window at a screen point.
+fn wait_for_top_window((x, y): (i32, i32), expected: HWND, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let top = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        if top == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: found {} at ({x},{y}), expected {}",
+            describe_window(top),
+            describe_window(expected)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Run `action` while the page is visible but not foreground. The foreground
+/// sentinel keeps covering one corner of the page, which shows that the action
+/// did not raise it, then covers all of it again for the usual oracles.
+fn with_page_uncovered(wid: u64, action: impl FnOnce()) {
+    let page = HWND(wid as *mut _);
+    let sentinel = unsafe { GetForegroundWindow() };
+    assert_ne!(sentinel, page);
+    let target = window_rect(page);
+    let mut maximized = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(sentinel, &mut maximized) }.expect("read the sentinel");
+    // Unmaximize the sentinel onto the page's top right corner.
+    let mut cornered = maximized;
+    cornered.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    cornered.rcNormalPosition = RECT {
+        left: target.right - 200,
+        top: target.top,
+        right: target.right + 60,
+        bottom: target.top + 200,
+    };
+    unsafe { SetWindowPlacement(sentinel, &cornered) }.expect("uncover the page");
+    let middle = (
+        target.left.midpoint(target.right),
+        target.top.midpoint(target.bottom),
+    );
+    let corner = (target.right - 20, target.top + 100);
+    wait_for_top_window(middle, page, "the page is still covered");
+    wait_for_top_window(corner, sentinel, "the sentinel left the page");
+    // Chromium resumes a page shortly after it becomes visible.
+    std::thread::sleep(Duration::from_secs(1));
+
+    action();
+
+    let top = unsafe {
+        let point = POINT {
+            x: corner.0,
+            y: corner.1,
+        };
+        GetAncestor(WindowFromPoint(point), GA_ROOT)
+    };
+    assert_eq!(top, sentinel, "the page was raised");
+    unsafe { SetWindowPlacement(sentinel, &maximized) }.expect("cover the page again");
+    wait_for_top_window(middle, sentinel, "the sentinel does not cover the page");
+}
+
+/// A pixel scroll reaches a visible page behind another foreground window.
+#[test]
+#[ignore]
+fn harness_electron_scroll_px_background_visible() {
+    let case = native_background_case(
+        "electron",
+        "scroll_visible",
+        Targeting::Px,
+        DriverRoute::PostMessage,
+    );
+    let point = Cell::new((0.0, 0.0));
+    run_web_case_with_preparation(
+        case,
+        "electron",
+        electron_exe(),
+        "CuaTestHarness Electron",
+        |pid, wid, driver, _| {
+            let state = page_snapshot(driver, pid, wid);
+            let index = ax::element_index_by_id(state.tree_text(), "scroll-tall")
+                .expect("scroll container missing from the Electron snapshot");
+            let frame = state.structured()["elements"]
+                .as_array()
+                .and_then(|elements| elements.iter().find(|e| e["element_index"] == index))
+                .map(|e| e["screenshot_frame"].clone())
+                .expect("scroll container has no row");
+            let center = |start: &str, size: &str| {
+                frame[start].as_f64().expect("frame origin")
+                    + frame[size].as_f64().expect("frame size") / 2.0
+            };
+            point.set((center("x", "w"), center("y", "h")));
+        },
+        |pid, wid, driver, journal| {
+            assert_eq!(journal.snapshot()["scroll-tall"]["scrollTop"], 0);
+            with_page_uncovered(wid, || {
+                let (x, y) = point.get();
+                let scrolled = driver.call(
+                    "scroll",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid, "x": x, "y": y,
+                        "direction": "down", "by": "page", "amount": 2,
+                        "delivery_mode": "background"
+                    }),
+                );
+                assert!(!scrolled.is_error(), "scroll failed: {}", scrolled.raw);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while journal.snapshot()["scroll-tall"]["scrollTop"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    <= 0.0
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the page did not scroll: {}; response={}",
+                        journal.snapshot()["scroll-tall"],
+                        scrolled.raw
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
         },
         |(), passed| Observation::delivered_with_fixture_state(passed),
     );

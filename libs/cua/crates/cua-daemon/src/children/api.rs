@@ -6,6 +6,9 @@
 //! - Every call names Spaces inside the caller's subtree. A sibling, an
 //!   ancestor, another tree or a guessed id is "not found", word for word
 //!   what a missing Space gets.
+//! - The tools it may call on a child are listed one by one ([`CHILD_TOOLS`]);
+//!   one that takes a path of this computer (`upload`, `download`) is the
+//!   owner's only.
 //! - A create or fork makes a child of the caller: one level deeper (up to
 //!   its tree's limit), on this computer, with the caller's egress rules,
 //!   and a lifetime no longer than the caller's (4 hours by default).
@@ -49,6 +52,38 @@ pub fn not_found(query: &str) -> Status {
     Status::not_found(format!("no Space {query:?} among this Space's children"))
 }
 
+/// A run id somebody else uses: said without saying whose.
+fn run_taken(run: &str) -> Status {
+    Status::already_exists(format!(
+        "the run id {run:?} is taken; submit with a new one (or leave it out)"
+    ))
+}
+
+/// The one answer for a job outside the caller's tree, or that is not one of
+/// the run it was named with.
+fn no_such_job(id: i64) -> Status {
+    Status::not_found(format!("no job {id} among this Space's runs"))
+}
+
+/// Who has `run` on its coordinator ([`super::runs::holder_of`]), or the
+/// pool's answer when it could not say.
+pub(crate) async fn run_holder(
+    owner: &Svc,
+    run: &str,
+    submitter: &str,
+) -> Result<Result<super::runs::Holder, pb::PoolRequestResponse>, Status> {
+    let answer = owner
+        .pool_request(Request::new(pb::PoolRequestRequest {
+            target: super::runs::target_of_run(run).into(),
+            method: "run".into(),
+            params_json: serde_json::json!({ "run": run }).to_string(),
+        }))
+        .await?
+        .into_inner();
+    let body: Value = serde_json::from_str(&answer.body_json).unwrap_or(Value::Null);
+    Ok(super::runs::holder_of(answer.status, &body, submitter).ok_or(answer))
+}
+
 fn refused(what: &str) -> Status {
     Status::permission_denied(format!(
         "a Space can only {what}; ask the owner to do this outside the Space"
@@ -69,6 +104,47 @@ pub(crate) fn state_for_agents((power, state): (String, String)) -> (String, Str
     } else {
         (state.clone(), state)
     }
+}
+
+/// The tools a Space may call on its children, each with every argument it may
+/// give. Nothing else passes: a tool or an argument added to the contract is
+/// refused here until somebody lists it.
+///
+/// These tools run in this daemon, with the owner's rights. A tool that takes a
+/// path of this computer ([`cua_spaces::contract::HOST_PATH_ARGS`]: `upload`,
+/// `send_file`, `download`) reads and writes the owner's files, so it is the
+/// owner's only and is refused even if it were listed. A Space copies files to
+/// and from a child with `space_write` and `space_bash`, or over its connection
+/// to the child's cua-spacesd ([`SpaceService::connect_space`]), where every
+/// path is its own or the child's.
+const CHILD_TOOLS: &[(&str, &[&str])] = &[
+    ("stop_space", &["space", "suspend"]),
+    ("start_space", &["space"]),
+    ("space_bash", &["space", "command", "timeout"]),
+    ("space_write", &["space", "path", "content"]),
+    ("list_tools", &["space", "name", "service"]),
+    ("call_tool", &["space", "tool", "arguments", "service"]),
+    ("list_space_windows", &["space", "app_name"]),
+    // What the person sees of the Space (its own too): a window or the whole
+    // desktop on their screen.
+    (
+        "stream_space_window",
+        &["space", "into", "app_name", "window_id", "title"],
+    ),
+    ("show_space_pip", &["space"]),
+    ("hide_space_pip", &["space"]),
+    ("open_space_viewer", &["space"]),
+];
+
+/// The arguments a Space may give `name`, when it may call it at all.
+fn child_tool_args(name: &str) -> Option<&'static [&'static str]> {
+    if cua_spaces::contract::takes_host_path(name) {
+        return None;
+    }
+    CHILD_TOOLS
+        .iter()
+        .find(|(t, _)| *t == name)
+        .map(|(_, a)| *a)
 }
 
 /// The scoped services of one Space's channel.
@@ -224,87 +300,175 @@ impl Scoped {
             serde_json::from_str(&r.params_json)
                 .map_err(|e| Status::invalid_argument(format!("params_json: {e}")))?
         };
-        let run_of = |p: &Value| p["run"].as_str().unwrap_or_default().to_string();
-        let own = |run: &str| super::runs::Ledger::load(&home).visible(run, root);
+        if r.target.is_empty() {
+            r.target = "local".into();
+        }
+        let target = r.target.clone();
         let method = r.method.clone();
-        use super::runs::PoolOp;
-        match super::runs::pool_op(method.as_str()) {
+        use super::runs::{self, Ledger, PoolOp};
+        let on_target = |run: &str| runs::target_of_run(run) == target;
+        // Set when this submit's run is not known to be the tree's yet.
+        let mut unproven = None;
+        match runs::pool_op(method.as_str()) {
             // The computers and the queue: read only.
-            PoolOp::Read => {}
+            PoolOp::Read | PoolOp::List => {}
             PoolOp::Submit => {
-                let mut run = run_of(&params);
-                if run.trim().is_empty() {
-                    run = format!("p-{:08x}", rand::random::<u32>());
-                    params["run"] = json!(run);
+                let run = match &params["run"] {
+                    Value::Null => String::new(),
+                    Value::String(s) => s.trim().to_owned(),
+                    _ => return Err(Status::invalid_argument("send `run` as text")),
+                };
+                let run = if run.is_empty() {
+                    runs::new_run_id(&target)
+                } else {
+                    run
+                };
+                if let Some(why) = runs::bad_run_id(&run, &target) {
+                    return Err(Status::invalid_argument(why));
                 }
                 // The job's Space is a child of this one wherever it runs
                 // ([`cua_cluster::model::ENV_PARENT_SPACE`]).
                 let (_, depth) = position(self.spaces(), &self.space);
                 if depth.saturating_add(1) > max_depth {
                     return Err(Status::resource_exhausted(format!(
-                        "this Space is {depth} level(s) below its tree's root and the tree allows                          {max_depth}: a run is a child Space, so it cannot start one"
+                        "this Space is {depth} level(s) below its tree's root and the tree allows \
+                         {max_depth}: a run is a child Space, so it cannot start one"
                     )));
                 }
-                if let Err(why) = super::runs::confine_submit(
+                let submitter = Ledger::submitter(&home, root);
+                if let Err(why) = runs::confine_submit(
                     &mut params,
-                    &run,
-                    &self.space,
-                    root,
-                    depth,
-                    &self.own_network(),
+                    &runs::Submitting {
+                        run: &run,
+                        space: &self.space,
+                        root,
+                        depth,
+                        network: &self.own_network(),
+                        submitter: &submitter,
+                    },
                 ) {
                     self.audit("refuse", &run, &why);
                     return Err(refused(&why));
                 }
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let (space, root) = (self.space.clone(), root.to_string());
-                let (jname, jgpu) = super::runs::job_facts(&params);
-                let ok = super::runs::Ledger::update(&home, |l| {
-                    let ok = l.claim(&run, &space, &root, now);
-                    if ok {
-                        l.describe(&run, &jname, jgpu);
+                let (name, gpu) = runs::job_facts(&params);
+                let owned = runs::Owned {
+                    space: self.space.clone(),
+                    root: root.to_owned(),
+                    at: now_ms() / 1000,
+                    name,
+                    gpu,
+                    pending: false,
+                    claims: vec![],
+                };
+                if !Ledger::load(&home).visible(&run, root) {
+                    // The pool says whether the id is free: it is never
+                    // recorded over a run the owner or another tree has.
+                    match run_holder(&self.owner(), &run, &submitter).await? {
+                        Ok(runs::Holder::Free) => {}
+                        Ok(runs::Holder::Tree) => {
+                            Ledger::update(&home, |l| l.confirm(&run, owned.clone()));
+                        }
+                        Ok(runs::Holder::Other) => {
+                            self.audit("refuse", &run, "the run id is taken");
+                            return Err(run_taken(&run));
+                        }
+                        Err(unsaid) => return Ok(Response::new(unsaid)),
                     }
-                    ok
-                });
-                if !ok {
+                    let Some(claim) = Ledger::update(&home, |l| l.begin(&run, owned.clone()))
+                    else {
+                        self.audit("refuse", &run, "the run id is taken");
+                        return Err(run_taken(&run));
+                    };
+                    unproven = Some((run, owned, submitter, claim));
+                }
+            }
+            PoolOp::OwnRun => {
+                let run = params["run"].as_str().unwrap_or_default().to_owned();
+                if !on_target(&run) || !self.owns_run(&home, &run, root).await? {
                     return Err(not_found(&run));
                 }
-                self.audit("pool-submit", &run, "a run submitted from a Space");
-            }
-            PoolOp::List => {}
-            PoolOp::OwnRun => {
-                let run = run_of(&params);
-                if !own(&run) {
-                    return Err(not_found(&run));
+                // A job named beside the run must be one of that run's: some
+                // methods look the job up first.
+                match &params["job"] {
+                    Value::Null => {}
+                    j if j.as_i64() == Some(0) => {}
+                    j => {
+                        let id = j
+                            .as_i64()
+                            .ok_or_else(|| Status::invalid_argument("send `job` as a number"))?;
+                        match self.run_of_job(&target, id).await? {
+                            Ok(of) if of == run => {}
+                            Ok(_) => return Err(no_such_job(id)),
+                            Err(answer) => return Ok(Response::new(answer)),
+                        }
+                    }
                 }
             }
             PoolOp::OwnJob => {
+                let id = params["id"]
+                    .as_i64()
+                    .ok_or_else(|| Status::invalid_argument("name the job (`id`)"))?;
                 // A job id names a run only by asking for the job first.
-                let probe = self
-                    .owner()
-                    .pool_request(Request::new(pb::PoolRequestRequest {
-                        target: r.target.clone(),
-                        method: "job".into(),
-                        params_json: params.to_string(),
-                    }))
-                    .await?
-                    .into_inner();
-                let body: Value = serde_json::from_str(&probe.body_json).unwrap_or(Value::Null);
-                let run = body["run"]
-                    .as_str()
-                    .or_else(|| body["run_id"].as_str())
-                    .unwrap_or_default();
-                if probe.status == 200 && !own(run) {
-                    return Err(not_found(&params["id"].to_string()));
+                let run = match self.run_of_job(&target, id).await? {
+                    Ok(run) => run,
+                    Err(answer) => return Ok(Response::new(answer)),
+                };
+                if !on_target(&run) || !self.owns_run(&home, &run, root).await? {
+                    return Err(no_such_job(id));
                 }
+                // The coordinator checks it again, for whichever answers.
+                params = json!({"id": id, "run": run});
             }
             PoolOp::Refused => return deny(),
         }
         r.params_json = params.to_string();
-        let out = self.owner().pool_request(Request::new(r)).await?;
+        let sent = self.owner().pool_request(Request::new(r)).await;
+        let out = match (sent, unproven) {
+            (sent, None) => sent?,
+            (sent, Some((run, owned, submitter, claim))) => {
+                // Only this submit's: another one of the tree may be on its
+                // way to the same run.
+                let rollback = || Ledger::update(&home, |l| l.rollback(&run, root, &[claim]));
+                let out = match sent {
+                    Ok(out) => out,
+                    // This daemon never sent it.
+                    Err(e) => {
+                        rollback();
+                        return Err(e);
+                    }
+                };
+                let answer = out.get_ref();
+                match answer.status {
+                    200 => {
+                        let body: Value =
+                            serde_json::from_str(&answer.body_json).unwrap_or(Value::Null);
+                        // Jobs that were there already: this tree's own (it
+                        // sent the submit twice), or somebody took the id
+                        // since it was free.
+                        if body["existing"].as_u64().unwrap_or(0) > 0 {
+                            match run_holder(&self.owner(), &run, &submitter).await? {
+                                Ok(runs::Holder::Tree) => {}
+                                Ok(_) => {
+                                    rollback();
+                                    return Err(run_taken(&run));
+                                }
+                                Err(unsaid) => return Ok(Response::new(unsaid)),
+                            }
+                        }
+                        if !Ledger::update(&home, |l| l.confirm(&run, owned)) {
+                            return Err(run_taken(&run));
+                        }
+                        self.audit("pool-submit", &run, "a run submitted from a Space");
+                    }
+                    // Refused: there is no such run.
+                    s if s < 500 => rollback(),
+                    // It may have landed: kept as pending, which gives the
+                    // Space nothing, until the pool says whose it is.
+                    _ => {}
+                }
+                out
+            }
+        };
         if method != "runs" {
             return Ok(out);
         }
@@ -313,12 +477,64 @@ impl Scoped {
         if resp.status == 200 {
             let mut body: Value = serde_json::from_str(&resp.body_json).unwrap_or(Value::Null);
             if let Some(list) = body["runs"].as_array_mut() {
-                let ledger = super::runs::Ledger::load(&home);
-                list.retain(|v| ledger.visible(v["run"].as_str().unwrap_or_default(), root));
+                let ledger = Ledger::load(&home);
+                list.retain(|v| {
+                    let run = v["run"].as_str().unwrap_or_default();
+                    on_target(run) && ledger.visible(run, root)
+                });
             }
             resp.body_json = body.to_string();
         }
         Ok(Response::new(resp))
+    }
+
+    /// Whether `run` is the tree's. One whose submit got no answer is asked
+    /// about once more: the pool may have taken it.
+    async fn owns_run(
+        &self,
+        home: &std::path::Path,
+        run: &str,
+        root: &str,
+    ) -> Result<bool, Status> {
+        use super::runs::{Holder, Ledger};
+        let ledger = Ledger::load(home);
+        if ledger.visible(run, root) {
+            return Ok(true);
+        }
+        let Some(owned) = ledger.runs.get(run).filter(|o| o.root == root).cloned() else {
+            return Ok(false);
+        };
+        let submitter = Ledger::submitter(home, root);
+        Ok(
+            run_holder(&self.owner(), run, &submitter).await? == Ok(Holder::Tree)
+                && Ledger::update(home, |l| l.confirm(run, owned)),
+        )
+    }
+
+    /// The run job `id` belongs to, or the pool's own answer when it has none
+    /// to give (no such job, no coordinator).
+    async fn run_of_job(
+        &self,
+        target: &str,
+        id: i64,
+    ) -> Result<Result<String, pb::PoolRequestResponse>, Status> {
+        let answer = self
+            .owner()
+            .pool_request(Request::new(pb::PoolRequestRequest {
+                target: target.to_owned(),
+                method: "job".into(),
+                params_json: serde_json::json!({ "id": id }).to_string(),
+            }))
+            .await?
+            .into_inner();
+        if answer.status == 404 {
+            return Err(no_such_job(id));
+        }
+        if answer.status != 200 {
+            return Ok(Err(answer));
+        }
+        let body: Value = serde_json::from_str(&answer.body_json).unwrap_or(Value::Null);
+        Ok(Ok(body["run"].as_str().unwrap_or_default().to_owned()))
     }
 
     /// The caller's own record (its egress, lifetime).
@@ -566,19 +782,10 @@ impl Scoped {
         Ok(last)
     }
 
-    /// The tools a Space may call on its children, and the argument that
-    /// names the child.
+    /// The argument of `name` that names the child, when a Space may call the
+    /// tool ([`CHILD_TOOLS`]).
     fn tool_target(name: &str) -> Option<&'static str> {
-        Some(match name {
-            "stop_space" | "start_space" | "space_bash" | "space_write" | "upload" | "download"
-            | "list_tools" | "call_tool" | "list_space_windows" => "space",
-            // What the person sees of the Space (its own too): a window or the
-            // whole desktop on their screen.
-            "stream_space_window" | "show_space_pip" | "hide_space_pip" | "open_space_viewer" => {
-                "space"
-            }
-            _ => return None,
-        })
+        child_tool_args(name).map(|_| "space")
     }
 
     /// Whether the tool shows a Space on the person's desktop: it may name the
@@ -598,8 +805,26 @@ impl Scoped {
     /// tools that are not a child's and Spaces outside the subtree.
     pub(crate) fn scoped_tool_args(&self, name: &str, args: &mut Value) -> Result<(), Status> {
         let Some(key) = Self::tool_target(name) else {
+            if cua_spaces::contract::takes_host_path(name) {
+                return Err(refused(&format!(
+                    "copy files into its children with space_write or its connection to them; \
+                     {name} reads and writes the owner's computer"
+                )));
+            }
             return Err(refused("use its children's own tools"));
         };
+        let known = child_tool_args(name).unwrap_or_default();
+        if let Some(extra) = args
+            .as_object()
+            .ok_or_else(|| Status::invalid_argument("arguments_json: send an object"))?
+            .keys()
+            .find(|k| !known.contains(&k.as_str()))
+        {
+            return Err(Status::invalid_argument(format!(
+                "{name} takes no `{extra}` from inside a Space (it takes {})",
+                known.join(", ")
+            )));
+        }
         let own_name = self
             .space
             .split_once(':')
@@ -617,6 +842,7 @@ impl Scoped {
             && (q == self.space || q == "self" || (!own_name.is_empty() && q == own_name))
         {
             args[key] = Value::String(self.space.clone());
+            pin_stream_target(name, args, &self.space);
             return Ok(());
         }
         let child = self.resolve(&q)?;
@@ -1677,6 +1903,54 @@ mod stream_scope_tests {
         let mut args = json!({"space": "local:kid"});
         pin_stream_target("space_bash", &mut args, "local:me");
         assert!(args.get("into").is_none());
+    }
+
+    /// Every tool the MCP server registers, against the children channel: a
+    /// tool that takes a host path never passes, a tool that passes was
+    /// reviewed with every argument it has, and so was each argument.
+    #[test]
+    fn no_registered_tool_reaches_the_host_through_the_children_channel() {
+        use cua_spaces::contract;
+        let tools = contract::tools();
+        for t in &tools {
+            let args = child_tool_args(t.name);
+            assert_eq!(Scoped::tool_target(t.name).is_some(), args.is_some());
+            if contract::takes_host_path(t.name) {
+                assert_eq!(args, None, "{} takes a host path", t.name);
+                assert!(
+                    CHILD_TOOLS.iter().all(|(n, _)| *n != t.name),
+                    "{} takes a host path and is listed for children",
+                    t.name
+                );
+            }
+            let Some(args) = args else { continue };
+            // Its whole schema, not only what was there when it was listed.
+            let mut has: Vec<&str> = t.input_schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let mut listed = args.to_vec();
+            has.sort_unstable();
+            listed.sort_unstable();
+            assert_eq!(
+                has, listed,
+                "{} changed: review its arguments for the children channel",
+                t.name
+            );
+            assert!(!contract::person_only(t.name), "{}", t.name);
+        }
+        for (name, _) in CHILD_TOOLS {
+            assert!(tools.iter().any(|t| t.name == *name), "{name} is no tool");
+        }
+        // A former name never slips past the list.
+        for (old, _) in contract::TOOL_ALIASES {
+            assert_eq!(Scoped::tool_target(old), None, "{old}");
+        }
+        for name in ["upload", "download", "send_file", "agent_start"] {
+            assert_eq!(Scoped::tool_target(name), None, "{name}");
+        }
     }
 
     #[test]

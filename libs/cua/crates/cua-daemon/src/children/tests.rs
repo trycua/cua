@@ -26,10 +26,15 @@ struct World {
 /// other ── o1
 /// owner-dup ("dup", a Space of the owner's own)
 fn world() -> World {
+    world_with(vec![])
+}
+
+fn world_with(extensions: Vec<Arc<dyn crate::extension::DaemonExtension>>) -> World {
     let home = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(RuntimeConfig {
         state_dir: Some(home.path().join("sandboxes")),
         spaces_home: Some(home.path().to_path_buf()),
+        extensions,
         ..Default::default()
     })
     .unwrap();
@@ -493,6 +498,18 @@ async fn a_restricted_space_cannot_start_a_run_that_escapes_its_rules() {
             serde_json::json!({"jobs": [{"spec": {"kind": "machine", "argv": ["x"]}}]}),
         ),
         (
+            "a native job in capitals",
+            serde_json::json!({"kind": "Machine", "command": ["x"]}),
+        ),
+        (
+            "a job that leaves its kind to a dedicated host",
+            serde_json::json!({"kind": " ", "command": ["x"]}),
+        ),
+        (
+            "the owner's cloud, pinned",
+            serde_json::json!({"kind": "container", "on": "Cloud:AWS", "command": ["x"]}),
+        ),
+        (
             "host services",
             serde_json::json!({"services": ["compat:e2b"], "command": ["x"]}),
         ),
@@ -905,4 +922,450 @@ async fn bridge_reap_and_reconcile_skip_unchanged_and_deleted_home() {
     super::bridge::write_job_rows(&shared).await;
     super::bridge::reap(&shared);
     assert!(!env.exists());
+}
+
+/// The account's pool as the channel reaches it: runs with who submitted them,
+/// jobs numbered across all runs, and a coordinator that (like one from before
+/// the check) answers for whatever job it is asked about.
+#[derive(Clone, Default)]
+struct FakePool(Arc<std::sync::Mutex<PoolState>>);
+
+#[derive(Default)]
+struct PoolState {
+    /// (run, submitter, job id).
+    jobs: Vec<(String, String, i64)>,
+    /// Every call: target, method, params.
+    calls: Vec<(String, String, serde_json::Value)>,
+    /// Answer the next submit with this, after it landed or not.
+    fail: Option<(u16, bool)>,
+    /// Submits hold here, each until the test says what becomes of it.
+    hold: Option<tokio::sync::mpsc::UnboundedSender<Held>>,
+}
+
+/// A submit on its way: send what the pool does with it (see
+/// [`PoolState::fail`]; `None`: it takes it).
+type Held = tokio::sync::oneshot::Sender<Option<(u16, bool)>>;
+
+impl FakePool {
+    fn owners(run: &str) -> Self {
+        let p = Self::default();
+        p.0.lock()
+            .unwrap()
+            .jobs
+            .push((run.into(), String::new(), 1));
+        p
+    }
+
+    fn calls(&self, method: &str) -> Vec<serde_json::Value> {
+        let g = self.0.lock().unwrap();
+        g.calls
+            .iter()
+            .filter(|(_, m, _)| m == method)
+            .map(|(_, _, p)| p.clone())
+            .collect()
+    }
+
+    fn answer(&self, target: &str, method: &str, p: serde_json::Value) -> (u16, serde_json::Value) {
+        use serde_json::json;
+        let mut g = self.0.lock().unwrap();
+        g.calls.push((target.into(), method.into(), p.clone()));
+        let run = p["run"].as_str().unwrap_or_default().to_string();
+        let none = || (404, json!({"error": "none"}));
+        match method {
+            "submit" => {
+                let fail = g.fail.take();
+                if let Some((status, false)) = fail {
+                    return (status, json!({"error": "no"}));
+                }
+                let by = p["env"]["CUA_RUN_SUBMITTER"].as_str().unwrap_or_default();
+                let existing = g.jobs.iter().any(|j| j.0 == run);
+                if !existing {
+                    let id = g.jobs.len() as i64 + 1;
+                    g.jobs.push((run.clone(), by.into(), id));
+                }
+                match fail {
+                    Some((status, _)) => (status, json!({"error": "lost"})),
+                    None => (200, json!({"run": run, "existing": u32::from(existing)})),
+                }
+            }
+            "run" => match g.jobs.iter().find(|j| j.0 == run) {
+                Some(j) => (
+                    200,
+                    json!({"run": j.0, "submitter": j.1, "state": "running"}),
+                ),
+                None => none(),
+            },
+            "job" => match g.jobs.iter().find(|j| Some(j.2) == p["id"].as_i64()) {
+                Some(j) => (200, json!({"id": j.2, "run": j.0})),
+                None => none(),
+            },
+            "runs" => {
+                let runs: Vec<_> = g.jobs.iter().map(|j| json!({"run": j.0})).collect();
+                (200, json!({"runs": runs}))
+            }
+            _ => (200, json!({"asked": p})),
+        }
+    }
+}
+
+impl crate::extension::DaemonExtension for FakePool {
+    fn name(&self) -> &str {
+        "fake-pool"
+    }
+    fn attach(
+        &self,
+        _: &cua_spaces::Spaces,
+        _: &crate::extension::ExtensionContext<'_>,
+    ) -> Option<Arc<dyn crate::extension::AttachedExtension>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+impl crate::extension::AttachedExtension for FakePool {
+    fn pool_request<'a>(
+        &'a self,
+        target: &'a str,
+        method: &'a str,
+        params: serde_json::Value,
+    ) -> Option<cua_spaces::extension::BoxFuture<'a, (u16, serde_json::Value)>> {
+        Some(Box::pin(async move {
+            let hold = self.0.lock().unwrap().hold.clone();
+            if let Some(hold) = hold.filter(|_| method == "submit") {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                hold.send(tx).unwrap();
+                let then = rx.await.unwrap();
+                self.0.lock().unwrap().fail = then;
+            }
+            self.answer(target, method, params)
+        }))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// One pool request from inside `local:a`: status and body, or the refusal.
+async fn ask(
+    w: &World,
+    target: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<(u32, serde_json::Value), tonic::Status> {
+    let cap = mint(&w.shared, "local:a", "local:root", 1);
+    let mut c = SpaceServiceClient::new(channel(&w.shared, "local:a").await);
+    let r = c
+        .pool_request(with(
+            &cap,
+            pb::PoolRequestRequest {
+                target: target.into(),
+                method: method.into(),
+                params_json: params.to_string(),
+            },
+        ))
+        .await?
+        .into_inner();
+    Ok((r.status, serde_json::from_str(&r.body_json).unwrap()))
+}
+
+fn ledger(w: &World) -> super::runs::Ledger {
+    super::runs::Ledger::load(w.shared.runtime.spaces().home_dir())
+}
+
+fn submit(run: &str) -> serde_json::Value {
+    serde_json::json!({"run": run, "kind": "container", "command": ["x"]})
+}
+
+/// A Space names the owner's run in a submit: it does not become the Space's,
+/// and nothing of it can be read or stopped.
+#[tokio::test]
+async fn a_space_cannot_claim_a_run_that_exists_by_submitting_to_it() {
+    let pool = FakePool::owners("p-owner");
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    let e = ask(&w, "pool", "submit", submit("p-owner"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::AlreadyExists, "{e}");
+    assert!(ledger(&w).runs.is_empty(), "nothing is recorded");
+    assert!(pool.calls("submit").is_empty(), "nothing is sent");
+    for method in ["run", "run_result", "job_output", "jobs", "cancel_run"] {
+        let p = serde_json::json!({"run": "p-owner"});
+        let e = ask(&w, "pool", method, p).await.unwrap_err();
+        assert_eq!(e.code(), Code::NotFound, "{method}: {e}");
+    }
+    assert!(pool.calls("cancel_run").is_empty());
+    // Nor by way of the other coordinator, where the id is free.
+    let e = ask(&w, "local", "submit", submit("p-owner"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument, "{e}");
+    assert!(ledger(&w).runs.is_empty());
+}
+
+/// Its own run works, with an id it chose or one the daemon made.
+#[tokio::test]
+async fn a_space_uses_its_own_runs_and_sees_no_others() {
+    let pool = FakePool::owners("p-owner");
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    ask(&w, "pool", "submit", submit("p-mine")).await.unwrap();
+    let mut unnamed = submit("");
+    unnamed.as_object_mut().unwrap().remove("run");
+    let (_, made) = ask(&w, "pool", "submit", unnamed).await.unwrap();
+    let made = made["run"].as_str().unwrap().to_string();
+    assert!(made.starts_with("p-"), "{made}");
+    for run in ["p-mine", &made] {
+        assert!(ledger(&w).visible(run, "local:root"));
+        let p = serde_json::json!({ "run": run });
+        assert_eq!(ask(&w, "pool", "run", p).await.unwrap().0, 200);
+    }
+    // Sent again (no answer reached the Space): the same run.
+    ask(&w, "pool", "submit", submit("p-mine")).await.unwrap();
+    let (_, list) = ask(&w, "pool", "runs", serde_json::json!({}))
+        .await
+        .unwrap();
+    let mut runs: Vec<_> = list["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run"].as_str().unwrap().to_string())
+        .collect();
+    runs.sort();
+    let mut want = vec!["p-mine".to_string(), made];
+    want.sort();
+    assert_eq!(runs, want);
+}
+
+/// A job is named beside a run the Space owns: another run's job is refused,
+/// even when the coordinator would have answered for it.
+#[tokio::test]
+async fn a_job_named_beside_an_owned_run_must_be_that_runs() {
+    use serde_json::json;
+    let pool = FakePool::owners("p-owner"); // its job is 1
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    ask(&w, "pool", "submit", submit("p-mine")).await.unwrap(); // 2
+    ask(&w, "pool", "submit", submit("p-also")).await.unwrap(); // 3
+    for method in ["job_output", "run_result"] {
+        for job in [1, 3, 99, -1] {
+            let e = ask(&w, "pool", method, json!({"run": "p-mine", "job": job}))
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), Code::NotFound, "{method} {job}: {e}");
+        }
+        let e = ask(&w, "pool", method, json!({"run": "p-mine", "job": "1"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::InvalidArgument, "{method}: {e}");
+        assert!(pool.calls(method).is_empty(), "{method} reached the pool");
+        for ok in [
+            json!({"run": "p-mine", "job": 2}),
+            json!({"run": "p-mine", "job": 0}),
+            json!({"run": "p-mine"}),
+        ] {
+            assert_eq!(ask(&w, "pool", method, ok).await.unwrap().0, 200);
+        }
+    }
+    // A job by its id alone, the same; and the run goes with it.
+    for method in ["job", "cancel_job"] {
+        for id in [1, 99] {
+            let e = ask(&w, "pool", method, json!({ "id": id }))
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), Code::NotFound, "{method} {id}: {e}");
+        }
+        ask(&w, "pool", method, json!({"id": 2})).await.unwrap();
+    }
+    assert_eq!(
+        pool.calls("cancel_job"),
+        [json!({"id": 2, "run": "p-mine"})]
+    );
+}
+
+/// A submit the pool refuses leaves nothing behind; one that got no answer
+/// gives the Space nothing until the pool says the run is its own.
+#[tokio::test]
+async fn a_submit_that_fails_is_not_owned() {
+    let pool = FakePool::default();
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    let fail = |status, landed| pool.0.lock().unwrap().fail = Some((status, landed));
+    let run = |id: &str| serde_json::json!({ "run": id });
+    for status in [400, 404, 409] {
+        fail(status, false);
+        let (s, _) = ask(&w, "pool", "submit", submit("p-no")).await.unwrap();
+        assert_eq!(s, u32::from(status));
+        assert!(ledger(&w).runs.is_empty(), "{status}");
+    }
+    // No answer, and it never landed. The owner then uses the id.
+    fail(503, false);
+    ask(&w, "pool", "submit", submit("p-later")).await.unwrap();
+    assert!(!ledger(&w).visible("p-later", "local:root"));
+    pool.0
+        .lock()
+        .unwrap()
+        .jobs
+        .push(("p-later".into(), String::new(), 50));
+    for method in ["run", "cancel_run"] {
+        let e = ask(&w, "pool", method, run("p-later")).await.unwrap_err();
+        assert_eq!(e.code(), Code::NotFound, "{method}: {e}");
+    }
+    let e = ask(&w, "pool", "submit", submit("p-later"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::AlreadyExists, "{e}");
+    assert!(pool.calls("cancel_run").is_empty());
+    // No answer, and it did land: the Space's, once asked.
+    fail(503, true);
+    ask(&w, "pool", "submit", submit("p-lost")).await.unwrap();
+    assert!(!ledger(&w).visible("p-lost", "local:root"));
+    assert_eq!(ask(&w, "pool", "run", run("p-lost")).await.unwrap().0, 200);
+    assert!(ledger(&w).visible("p-lost", "local:root"));
+}
+
+/// Two submits of one run at once: the pool refuses one while the other is on
+/// its way. The run stays recorded, so it is still the Space's when the other
+/// lands without an answer.
+#[tokio::test]
+async fn a_refused_submit_keeps_the_claim_of_one_still_on_its_way() {
+    let pool = FakePool::default();
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    let (tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    pool.0.lock().unwrap().hold = Some(tx);
+    // The second is sent once the first is at the pool.
+    let second = async {
+        let one = held.recv().await.unwrap();
+        let (b, ()) = tokio::join!(ask(&w, "pool", "submit", submit("p-1")), async {
+            let other = held.recv().await.unwrap();
+            assert_eq!(ledger(&w).runs["p-1"].claims.len(), 2);
+            other.send(Some((409, false))).unwrap();
+        });
+        // The first lands, and its answer is lost.
+        let left = ledger(&w).runs.get("p-1").cloned();
+        one.send(Some((503, true))).unwrap();
+        (b, left)
+    };
+    let (a, (b, left)) = tokio::join!(ask(&w, "pool", "submit", submit("p-1")), second);
+    assert_eq!((a.unwrap().0, b.unwrap().0), (503, 409));
+    let left = left.expect("the refused submit took the other's claim");
+    assert!(left.pending && left.claims.len() == 1, "{left:?}");
+    let run = serde_json::json!({"run": "p-1"});
+    assert_eq!(ask(&w, "pool", "run", run).await.unwrap().0, 200);
+    assert!(ledger(&w).visible("p-1", "local:root"));
+}
+
+/// A Space shows its own window or a child's: always in its own Stream
+/// section, whatever `into` says and however it names itself.
+#[tokio::test]
+async fn a_window_is_never_streamed_into_another_space() {
+    use serde_json::json;
+    let w = world();
+    let a = super::api::Scoped {
+        shared: w.shared.clone(),
+        space: "local:a".into(),
+    };
+    for (space, shown) in [
+        (json!("self"), "local:a"),
+        (json!("local:a"), "local:a"),
+        (json!("a"), "local:a"),
+        (serde_json::Value::Null, "local:a"),
+        (json!("local:a1"), "local:a1"),
+    ] {
+        for into in ["local:other", "local:b", "desktop"] {
+            let mut args = json!({"space": space, "into": into, "app_name": "Safari"});
+            if space.is_null() {
+                args.as_object_mut().unwrap().remove("space");
+            }
+            a.scoped_tool_args("stream_space_window", &mut args)
+                .unwrap();
+            assert_eq!(args["into"], "local:a", "{space} {into}");
+            assert_eq!(args["space"], shown, "{space} {into}");
+        }
+    }
+}
+
+/// The Space of a submit that got no answer goes away: the run is canceled
+/// when it landed, and an id the owner uses since is left alone.
+#[tokio::test]
+async fn an_unanswered_submit_of_a_gone_space_cancels_only_its_own_run() {
+    let pool = FakePool::default();
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    for (run, landed) in [("p-lost", true), ("p-later", false)] {
+        pool.0.lock().unwrap().fail = Some((503, landed));
+        ask(&w, "pool", "submit", submit(run)).await.unwrap();
+    }
+    pool.0
+        .lock()
+        .unwrap()
+        .jobs
+        .push(("p-later".into(), String::new(), 50));
+    w.shared
+        .runtime
+        .spaces()
+        .registry()
+        .remove("local:a")
+        .unwrap();
+    super::bridge::reap_runs(&w.shared);
+    for _ in 0..200 {
+        if ledger(&w).runs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(ledger(&w).runs.is_empty(), "{:?}", ledger(&w).runs);
+    assert_eq!(
+        pool.calls("cancel_run"),
+        [serde_json::json!({"run": "p-lost"})]
+    );
+}
+
+/// On the real channel: a Space asks the daemon to copy the owner's files into
+/// a child, or a child's files onto the owner's computer. Neither runs.
+#[tokio::test]
+async fn a_space_cannot_move_the_hosts_files_through_a_child() {
+    use serde_json::json;
+    let w = world();
+    let secret = w._home.path().join("id_rsa");
+    std::fs::write(&secret, "secret").unwrap();
+    let cap = mint(&w.shared, "local:a", "local:root", 1);
+    let mut c = SpaceServiceClient::new(channel(&w.shared, "local:a").await);
+    for (tool, args) in [
+        ("upload", json!({"space": "local:a1", "path": secret})),
+        ("send_file", json!({"space": "local:a1", "path": secret})),
+        (
+            "download",
+            json!({"space": "local:a1", "path": "/x", "dest": w._home.path()}),
+        ),
+        (
+            "agent_start",
+            json!({"space": "local:a1", "files": [secret]}),
+        ),
+        (
+            "thread_post",
+            json!({"space": "local:a1", "attachments": [secret]}),
+        ),
+    ] {
+        let e = c
+            .call_space_tool(with(
+                &cap,
+                pb::CallSpaceToolRequest {
+                    name: tool.into(),
+                    arguments_json: args.to_string(),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::PermissionDenied, "{tool}: {e}");
+    }
+    // An argument nobody reviewed is refused too, on a tool that is allowed.
+    let e = c
+        .call_space_tool(with(
+            &cap,
+            pb::CallSpaceToolRequest {
+                name: "space_write".into(),
+                arguments_json:
+                    json!({"space": "local:a1", "path": "/x", "content": "", "from_host": secret})
+                        .to_string(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument, "{e}");
 }

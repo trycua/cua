@@ -90,21 +90,22 @@ _active_session_overlay: ContextVar[
 ] = ContextVar("_active_session_overlay", default=None)
 
 
-def _unlink_session_disk(session_disk: Path) -> None:
-    """Delete a single tracked session overlay, logging any OS error."""
+def _unlink_session_disk(session_disk: Path, *, label: str = "session disk") -> None:
+    """Delete a single tracked session file, logging any OS error."""
     try:
         session_disk.unlink(missing_ok=True)
-        logger.info(f"Removed session disk: {session_disk}")
+        logger.info(f"Removed {label}: {session_disk}")
     except OSError as exc:
-        logger.warning(f"Could not remove session disk {session_disk}: {exc}")
+        logger.warning(f"Could not remove {label} {session_disk}: {exc}")
 
 
 def _remove_session_disk(
     session_disks: dict[str, Path],
     name: str,
     retired_disks: Optional[dict[str, set[Path]]] = None,
+    session_sidecars: Optional[dict[Path, Path]] = None,
 ) -> None:
-    """Delete the overlay(s) recorded for ``name``, if any."""
+    """Delete the overlay(s) and owned sidecar(s) recorded for ``name``, if any."""
     paths: list[Path] = []
     session_disk = session_disks.pop(name, None)
     if session_disk is not None:
@@ -112,7 +113,10 @@ def _remove_session_disk(
     if retired_disks is not None:
         paths.extend(retired_disks.pop(name, ()))
     for path in paths:
+        sidecar = session_sidecars.pop(path, None) if session_sidecars is not None else None
         _unlink_session_disk(path)
+        if sidecar is not None:
+            _unlink_session_disk(sidecar, label="session sidecar")
 
 
 def _commit_session_disk(
@@ -120,10 +124,19 @@ def _commit_session_disk(
     name: str,
     created_overlay: Optional[Path],
     retired_disks: Optional[dict[str, set[Path]]] = None,
+    *,
+    session_sidecars: Optional[dict[Path, Path]] = None,
+    created_sidecar: Optional[Path] = None,
 ) -> None:
-    """Record ``created_overlay`` for ``name`` after a start completes."""
+    """Record ``created_overlay`` (and optional sidecar) for ``name`` after start completes."""
     if created_overlay is None:
-        session_disks.pop(name, None)
+        previous = session_disks.pop(name, None)
+        if session_sidecars is not None:
+            if previous is not None:
+                session_sidecars.pop(previous, None)
+            if retired_disks is not None:
+                for retired in retired_disks.get(name, ()):
+                    session_sidecars.pop(retired, None)
         if retired_disks is not None:
             retired_disks.pop(name, None)
         return
@@ -135,6 +148,11 @@ def _commit_session_disk(
         if not retired_disks[name]:
             retired_disks.pop(name, None)
     session_disks[name] = created_overlay
+    if session_sidecars is not None:
+        if created_sidecar is not None:
+            session_sidecars[created_overlay] = created_sidecar
+        else:
+            session_sidecars.pop(created_overlay, None)
 
 
 def _release_session_disk(
@@ -142,17 +160,35 @@ def _release_session_disk(
     name: str,
     created_overlay: Optional[Path],
     retired_disks: Optional[dict[str, set[Path]]] = None,
+    *,
+    session_sidecars: Optional[dict[Path, Path]] = None,
+    created_sidecar: Optional[Path] = None,
 ) -> None:
-    """Remove only the ``created_overlay`` owned by a failed ``start()`` call."""
+    """Remove only the overlay (and optional sidecar) owned by a failed ``start()`` call."""
     if created_overlay is None:
+        if created_sidecar is not None:
+            _unlink_session_disk(created_sidecar, label="session sidecar")
         return
+    removed = False
     if session_disks.get(name) == created_overlay:
         session_disks.pop(name, None)
+        removed = True
     if retired_disks is not None and name in retired_disks:
-        retired_disks[name].discard(created_overlay)
+        if created_overlay in retired_disks[name]:
+            retired_disks[name].discard(created_overlay)
+            removed = True
         if not retired_disks[name]:
             retired_disks.pop(name, None)
+    if session_sidecars is not None and (
+        removed
+        or (
+            created_sidecar is not None and session_sidecars.get(created_overlay) == created_sidecar
+        )
+    ):
+        session_sidecars.pop(created_overlay, None)
     _unlink_session_disk(created_overlay)
+    if created_sidecar is not None:
+        _unlink_session_disk(created_sidecar, label="session sidecar")
 
 
 def _owned_overlay_path(
@@ -215,10 +251,18 @@ def _set_vm_backend(owner: Any, name: str, *, native: bool) -> None:
 
 
 def _remove_native_session_disk(owner: Any, name: str) -> None:
-    """Delete any tracked overlay(s) for ``name`` on the cached native runtime."""
+    """Delete any tracked overlay(s) and ephemeral flag for ``name`` on the cached native runtime."""
     native = getattr(owner, "_native", None)
     if native is not None:
         native._remove_session_disk(name)
+        native._ephemeral_by_name.pop(name, None)
+
+
+def _clear_legacy_tracking(owner: Any, name: str) -> None:
+    """Remove tracked legacy overlays/sidecars and any stale native overlay for ``name``."""
+    owner._remove_session_disk(name)
+    _remove_native_session_disk(owner, name)
+    owner._legacy_names = getattr(owner, "_legacy_names", set()) - {name}
 
 
 def _close_process(proc: subprocess.Popen) -> None:
@@ -470,6 +514,7 @@ class QEMUBaremetalRuntime(Runtime):
         # Overlays this runtime created for ephemeral VMs, the only disks it may delete.
         self._session_disks: dict[str, Path] = {}
         self._retired_session_disks: dict[str, set[Path]] = {}
+        self._session_sidecars: dict[Path, Path] = {}
         self._native: Optional[NativeQEMURuntime] = None
         self._native_names: set[str] = set()
         self._legacy_names: set[str] = set()
@@ -511,7 +556,6 @@ class QEMUBaremetalRuntime(Runtime):
             image, opts, use_qmp=self.use_qmp_transport, extra=bool(self.extra_args)
         ):
             native = self._native_runtime()
-            native.ephemeral = ephemeral
             info = await native.start(image, name, ephemeral=ephemeral, **opts)
             _set_vm_backend(self, name, native=True)
             return info
@@ -541,6 +585,7 @@ class QEMUBaremetalRuntime(Runtime):
             disk_path = opts.get("disk_path") or image._disk_path
 
         created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
+        created_efivars: Optional[Path] = None
 
         proc: Optional[subprocess.Popen] = None
         daemonized = False
@@ -606,11 +651,14 @@ class QEMUBaremetalRuntime(Runtime):
             # sessions/efivars.fd would be mapped writable into every concurrent UEFI
             # guest at once, so they would clobber each other's boot variables.
             efivars = Path(disk_path).with_suffix(".efivars.fd")
-            if ovmf_code and not efivars.exists():
-                import shutil as _shutil
-
+            if ovmf_code and not efivars.exists() and not efivars.is_symlink():
+                if (
+                    created_overlay is not None
+                    and Path(os.path.abspath(disk_path)) == created_overlay
+                ):
+                    created_efivars = Path(os.path.abspath(efivars))
                 if vars_template is not None:
-                    _shutil.copy2(vars_template, efivars)
+                    shutil.copy2(vars_template, efivars)
                 else:
                     efivars.write_bytes(b"\x00" * (256 * 1024))
 
@@ -766,14 +814,24 @@ class QEMUBaremetalRuntime(Runtime):
                     self._stop_daemonized(name)
             finally:
                 _release_session_disk(
-                    self._session_disks, name, created_overlay, self._retired_session_disks
+                    self._session_disks,
+                    name,
+                    created_overlay,
+                    self._retired_session_disks,
+                    session_sidecars=self._session_sidecars,
+                    created_sidecar=created_efivars,
                 )
             raise
 
         if proc is not None:
             self._processes[name] = proc
         _commit_session_disk(
-            self._session_disks, name, created_overlay, self._retired_session_disks
+            self._session_disks,
+            name,
+            created_overlay,
+            self._retired_session_disks,
+            session_sidecars=self._session_sidecars,
+            created_sidecar=created_efivars,
         )
         _set_vm_backend(self, name, native=False)
         return info
@@ -895,8 +953,10 @@ class QEMUBaremetalRuntime(Runtime):
         return cmd
 
     def _remove_session_disk(self, name: str) -> None:
-        """Delete the overlay this runtime created for ``name``, if any."""
-        _remove_session_disk(self._session_disks, name, self._retired_session_disks)
+        """Delete the overlay and sidecar this runtime created for ``name``, if any."""
+        _remove_session_disk(
+            self._session_disks, name, self._retired_session_disks, self._session_sidecars
+        )
 
     def _stop_daemonized(self, name: str) -> None:
         try:
@@ -915,14 +975,20 @@ class QEMUBaremetalRuntime(Runtime):
     async def stop(self, name: str) -> None:
         if self._is_native(name):
             try:
-                await self._native_runtime().delete(name)
+                await self._native_runtime().stop(name)
             finally:
                 if name not in getattr(self, "_legacy_names", set()):
                     self._remove_session_disk(name)
             return
+        proc = self._processes.get(name)
+
+        def _cleanup_legacy() -> None:
+            if proc is not None and self._processes.get(name) is proc:
+                self._processes.pop(name, None)
+            _clear_legacy_tracking(self, name)
+
         try:
             # Try to kill tracked process first
-            proc = self._processes.pop(name, None)
             if proc and proc.poll() is None:
                 _close_process(proc)
             else:
@@ -930,10 +996,14 @@ class QEMUBaremetalRuntime(Runtime):
                     _close_process(proc)
                 # Fallback: find by name
                 self._stop_daemonized(name)
-        finally:
-            self._remove_session_disk(name)
-            _remove_native_session_disk(self, name)
-            self._legacy_names = getattr(self, "_legacy_names", set()) - {name}
+        except Exception:
+            _cleanup_legacy()
+            raise
+        # Let non-Exception BaseException (e.g. KeyboardInterrupt) propagate without
+        # unlinking files or dropping tracking while QEMU may still run, so a
+        # subsequent stop() call can safely retry cleanup.
+
+        _cleanup_legacy()
 
         from cua_sandbox import sandbox_state
 
@@ -1198,6 +1268,7 @@ class QEMUWSL2Runtime(Runtime):
         # Overlays this runtime created for ephemeral VMs, the only disks it may delete.
         self._session_disks: dict[str, Path] = {}
         self._retired_session_disks: dict[str, set[Path]] = {}
+        self._session_sidecars: dict[Path, Path] = {}
         self._native: Optional[NativeQEMURuntime] = None
         self._native_names: set[str] = set()
         self._legacy_names: set[str] = set()
@@ -1274,7 +1345,6 @@ class QEMUWSL2Runtime(Runtime):
         if _native_eligible(image, opts, extra=bool(self.extra_args)):
             # The SDK's QEMU backend runs natively on Windows (WHPX).
             native = self._native_runtime()
-            native.ephemeral = ephemeral
             info = await native.start(image, name, ephemeral=ephemeral, **opts)
             _set_vm_backend(self, name, native=True)
             return info
@@ -1295,6 +1365,7 @@ class QEMUWSL2Runtime(Runtime):
             disk_path = opts.get("disk_path") or image._disk_path
 
         created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
+        created_efivars: Optional[Path] = None
 
         daemonized = False
         try:
@@ -1325,16 +1396,23 @@ class QEMUWSL2Runtime(Runtime):
                 else (None, None)
             )
 
-            # EFI vars - create in same dir as disk (WSL path)
-            efivars_win = Path(disk_path).parent / "efivars.fd"
+            # EFI vars - one pflash file per VM, named after its disk. A single shared
+            # sessions/efivars.fd would be mapped writable into every concurrent UEFI
+            # guest at once, so they would clobber each other's boot variables.
+            efivars_win = Path(disk_path).with_suffix(".efivars.fd")
             wsl_efivars = _win_to_wsl(efivars_win)
-            if ovmf_code and not efivars_win.exists():
+            if ovmf_code and not efivars_win.exists() and not efivars_win.is_symlink():
                 if vars_template is None:
                     raise RuntimeError(
                         f"WSL has UEFI firmware at {ovmf_code} but no matching variable store. "
                         "Install the OVMF package inside the WSL distribution "
                         "(apt install ovmf) so the two halves match."
                     )
+                if (
+                    created_overlay is not None
+                    and Path(os.path.abspath(disk_path)) == created_overlay
+                ):
+                    created_efivars = Path(os.path.abspath(efivars_win))
                 self._wsl(f"cp {vars_template} '{wsl_efivars}'")
 
             # Build QEMU command (runs inside WSL)
@@ -1396,19 +1474,31 @@ class QEMUWSL2Runtime(Runtime):
                     self._stop_daemonized(name)
             finally:
                 _release_session_disk(
-                    self._session_disks, name, created_overlay, self._retired_session_disks
+                    self._session_disks,
+                    name,
+                    created_overlay,
+                    self._retired_session_disks,
+                    session_sidecars=self._session_sidecars,
+                    created_sidecar=created_efivars,
                 )
             raise
 
         _commit_session_disk(
-            self._session_disks, name, created_overlay, self._retired_session_disks
+            self._session_disks,
+            name,
+            created_overlay,
+            self._retired_session_disks,
+            session_sidecars=self._session_sidecars,
+            created_sidecar=created_efivars,
         )
         _set_vm_backend(self, name, native=False)
         return info
 
     def _remove_session_disk(self, name: str) -> None:
-        """Delete the overlay this runtime created for ``name``, if any."""
-        _remove_session_disk(self._session_disks, name, self._retired_session_disks)
+        """Delete the overlay and sidecar this runtime created for ``name``, if any."""
+        _remove_session_disk(
+            self._session_disks, name, self._retired_session_disks, self._session_sidecars
+        )
 
     def _stop_daemonized(self, name: str) -> None:
         try:
@@ -1423,17 +1513,21 @@ class QEMUWSL2Runtime(Runtime):
     async def stop(self, name: str) -> None:
         if self._is_native(name):
             try:
-                await self._native_runtime().delete(name)
+                await self._native_runtime().stop(name)
             finally:
                 if name not in getattr(self, "_legacy_names", set()):
                     self._remove_session_disk(name)
             return
         try:
             self._stop_daemonized(name)
-        finally:
-            self._remove_session_disk(name)
-            _remove_native_session_disk(self, name)
-            self._legacy_names = getattr(self, "_legacy_names", set()) - {name}
+        except Exception:
+            _clear_legacy_tracking(self, name)
+            raise
+        # Let non-Exception BaseException (e.g. KeyboardInterrupt) propagate without
+        # unlinking files or dropping tracking while QEMU may still run, so a
+        # subsequent stop() call can safely retry cleanup.
+
+        _clear_legacy_tracking(self, name)
 
     async def is_ready(self, info: RuntimeInfo, timeout: float = 120) -> bool:
         # Daemon-agnostic: the VM process is up; the interfaces wait for

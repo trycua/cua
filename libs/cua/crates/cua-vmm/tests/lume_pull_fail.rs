@@ -203,7 +203,13 @@ async fn a_serve_that_dies_mid_pull_fails_fast_and_try_again_finishes() {
             let ports: Vec<u16> =
                 serde_json::from_slice(&std::fs::read(dir.join("ports.json")).unwrap()).unwrap();
             assert_eq!(ports, [3211], "published ports must be present before boot");
-            assert!(!dir.join("network.json").exists());
+            let network: cua_vmm::network::NetworkSettings =
+                serde_json::from_slice(&std::fs::read(dir.join("network.json")).unwrap()).unwrap();
+            assert_eq!(
+                network.preset,
+                cua_vmm::network::NetworkPreset::Unprotected,
+                "an unprotected network must be recorded before boot"
+            );
         });
         state.clone()
     };

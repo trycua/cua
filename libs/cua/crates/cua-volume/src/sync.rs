@@ -49,7 +49,7 @@ pub const DEFAULT_IGNORES: &[&str] = &[
 pub fn ignored(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let name = parts.last().copied().unwrap_or("");
-    if name.starts_with(crate::drive::INTERNAL_PREFIX) {
+    if crate::drive::is_internal_name(name) {
         return true;
     }
     DEFAULT_IGNORES.iter().any(|p| {

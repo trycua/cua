@@ -172,6 +172,35 @@ pub fn space_folder(space_id: &str) -> String {
     format!("{SPACES}{}/", space_folder_name(space_id))
 }
 
+/// The one form of every spelling of a key component that a filesystem may
+/// treat as the same name, for comparing with a reserved name: case (APFS,
+/// HFS+ and NTFS ignore it), the letters that fold to ASCII ones, characters
+/// HFS+ ignores, and the trailing dots, spaces and `:$` stream suffix
+/// Windows drops. Never store it: distinct names share a form.
+pub fn fold_component(name: &str) -> String {
+    let name = match name.split_once(':') {
+        Some((base, _)) if name.contains(":$") => base,
+        _ => name,
+    };
+    let mut out = String::with_capacity(name.len());
+    for c in name.trim_end_matches(['.', ' ']).chars() {
+        match c {
+            '\u{17f}' => out.push('s'),
+            '\u{df}' | '\u{1e9e}' => out.push_str("ss"),
+            '\u{ad}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' => {}
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    // Dots and spaces can also trail once the ignored characters are gone.
+    out.truncate(out.trim_end_matches(['.', ' ']).len());
+    out
+}
+
 /// The area a key is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Area {
@@ -232,6 +261,34 @@ mod tests {
         }
         assert!(normalize(&"a".repeat(MAX_KEY + 1)).is_err());
         assert_eq!(folder("agents/ada").unwrap(), "agents/ada/");
+    }
+
+    #[test]
+    fn spellings_of_one_name_fold_together() {
+        for s in [
+            "sessions",
+            "Sessions",
+            "SESSIONS",
+            "sessions.",
+            "Sessions. .",
+            "\u{17f}e\u{17f}sions",
+            "se\u{df}ions",
+            "SE\u{1e9e}IONS",
+            "ses\u{200c}sions",
+            "sessions.\u{feff}",
+            "sessions::$INDEX_ALLOCATION",
+        ] {
+            assert_eq!(fold_component(s), "sessions", "{s:?}");
+        }
+        for s in [
+            "session",
+            "sessions2",
+            "sessions.md",
+            "my sessions",
+            "s:essions",
+        ] {
+            assert_ne!(fold_component(s), "sessions", "{s:?}");
+        }
     }
 
     #[test]

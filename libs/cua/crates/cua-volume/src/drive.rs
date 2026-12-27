@@ -580,7 +580,13 @@ pub struct Session {
 /// Whether any component of `key` is one of the drive's own names (the
 /// sync manifest, a lease, a folder marker, the change feed).
 pub fn is_internal(key: &str) -> bool {
-    key.split('/').any(|n| n.starts_with(INTERNAL_PREFIX))
+    key.split('/').any(is_internal_name)
+}
+
+/// Whether one component is one of the drive's own names, in any spelling a
+/// filesystem may resolve to it ([`path::fold_component`]).
+pub fn is_internal_name(name: &str) -> bool {
+    path::fold_component(name).starts_with(INTERNAL_PREFIX)
 }
 
 /// The marker object that keeps an empty folder (made with
@@ -629,6 +635,24 @@ impl Session {
                 _ => "",
             }
         )))
+    }
+
+    /// [`Session::require`] write access on every one of `keys`: a folder's
+    /// own access does not speak for the read-only folders inside it.
+    pub(crate) fn require_write_all<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a str>,
+        what: &str,
+    ) -> Result<()> {
+        let grants = self.drive.live_grants();
+        let now = now_ms();
+        for key in keys {
+            let have = acl::effective_mode(&self.ctx, key, &grants, now);
+            if !have.is_some_and(|m| m.allows(Mode::ReadWrite)) {
+                return self.require(key, Mode::ReadWrite, what);
+            }
+        }
+        Ok(())
     }
 
     /// The immediate children of folder `path` this session can see.
@@ -1027,8 +1051,8 @@ impl Session {
 
     /// Deletes every file under folder `path` (delete markers: history
     /// stays) and its folder markers. Returns how many files went. The
-    /// session needs write access to the folder; the root and the area
-    /// folders are refused.
+    /// session needs write access to the folder and to everything in it, or
+    /// nothing is deleted; the root and the area folders are refused.
     pub async fn remove_tree(&self, path: &str) -> Result<usize> {
         let folder = path::folder(path)?;
         if is_internal(&folder) {
@@ -1044,7 +1068,9 @@ impl Session {
         self.require(&folder, Mode::ReadWrite, "delete")?;
         let backend = self.drive.backend();
         let mut files = 0;
-        for m in backend.list(&folder).await? {
+        let objects = backend.list(&folder).await?;
+        self.require_write_all(objects.iter().map(|m| m.key.as_str()), "delete")?;
+        for m in objects {
             let internal = is_internal(&m.key);
             match backend.delete(&m.key, Condition::None).await {
                 Ok(()) | Err(Error::NotFound(_)) => {}
@@ -1524,6 +1550,69 @@ mod tests {
             s.remove_tree("volumes/kept/").await.unwrap_err().tag(),
             "forbidden"
         );
+    }
+
+    #[tokio::test]
+    async fn a_space_cannot_alter_its_history_in_any_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = drive(dir.path());
+        let user = d.session(Context::user());
+        let real = [
+            "spaces/local-w/sessions/s1/fence",
+            "spaces/local-w/thread/members.json",
+        ];
+        for k in real {
+            user.write(k, b"true".to_vec(), Condition::None)
+                .await
+                .unwrap();
+        }
+        let s = d.session(Context::space("local:w"));
+        s.write("spaces/local-w/out.txt", b"o".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        for k in [
+            "spaces/local-w/sessions/s1/fence",
+            "spaces/local-w/Sessions/s1/fence",
+            "spaces/local-w/SESSIONS/s1/fence",
+            "spaces/local-w/Thread/members.json",
+            "spaces/local-w/THREAD/members.json",
+        ] {
+            let forbidden = [
+                s.write(k, b"forged".to_vec(), Condition::None).await.err(),
+                s.write_many_quiet(vec![(k.into(), b"forged".to_vec())])
+                    .await
+                    .err(),
+                s.copy("spaces/local-w/out.txt", k).await.err(),
+                s.delete(k, Condition::None).await.err(),
+                s.mkdir(k).await.err(),
+            ];
+            for e in forbidden {
+                assert_eq!(e.expect(k).tag(), "forbidden", "{k}");
+            }
+        }
+        // Not through the folder that holds them either, and nothing in it
+        // goes when one file may not.
+        assert_eq!(
+            s.remove_tree("spaces/local-w/").await.unwrap_err().tag(),
+            "forbidden"
+        );
+        s.read("spaces/local-w/out.txt", None).await.unwrap();
+        for k in real {
+            assert_eq!(user.read(k, None).await.unwrap().0, b"true", "{k}");
+        }
+        // The drive's own names are reserved in any case too.
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        assert_eq!(
+            ada.write("agents/ada/.CUA-Lease", b"x".to_vec(), Condition::None)
+                .await
+                .unwrap_err()
+                .tag(),
+            "invalid_argument"
+        );
+        s.write("spaces/local-w/tmp/a", b"a".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        assert_eq!(s.remove_tree("spaces/local-w/tmp/").await.unwrap(), 1);
     }
 
     #[tokio::test]

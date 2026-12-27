@@ -332,7 +332,7 @@ fn check_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(Error::Invalid(format!("name {name:?}")));
     }
-    if name.starts_with(crate::drive::INTERNAL_PREFIX) {
+    if crate::drive::is_internal_name(name) {
         return Err(Error::Invalid(format!("{name}: reserved name")));
     }
     Ok(())
@@ -664,7 +664,7 @@ impl Vfs {
     /// The child `name` of folder `parent`.
     pub async fn lookup(&self, parent: u64, name: &str) -> Result<Attr> {
         let p = self.dir_node(parent)?;
-        if name.starts_with(crate::drive::INTERNAL_PREFIX) || name.contains('/') {
+        if crate::drive::is_internal_name(name) || name.contains('/') {
             return Err(Error::NotFound(name.to_string()));
         }
         let file_key = format!("{}{name}", p.key);
@@ -1084,6 +1084,8 @@ impl Vfs {
             if objects.is_empty() {
                 return Err(Error::NotFound(src));
             }
+            // Before anything moves: a read-only folder inside stays put.
+            session.require_write_all(objects.iter().map(|m| m.key.as_str()), "move")?;
             for m in objects {
                 let rest = &m.key[from_folder.len()..];
                 let target = format!("{to_folder}{rest}");
@@ -1558,6 +1560,56 @@ mod tests {
             errno(&v.create(public.ino, ".cua-lease").await.unwrap_err()),
             libc_errno::EINVAL
         );
+    }
+
+    #[tokio::test]
+    async fn a_space_cannot_move_its_history_away_or_into_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let user = d.session(Context::user());
+        for k in ["sessions/s1/fence", "box/thread.txt"] {
+            let k = format!("spaces/local-lab/{k}");
+            user.write(&k, b"true".to_vec(), Condition::None)
+                .await
+                .unwrap();
+        }
+        user.mkdir("spaces/local-lab/sessions/empty").await.unwrap();
+        let v = Vfs::new(
+            &d,
+            Context::space("local:lab"),
+            None,
+            None,
+            &dir.path().join("m"),
+        )
+        .unwrap();
+        let own = find(&v, "spaces/local-lab").await.unwrap();
+        for (from, to) in [
+            ("sessions", "old"),
+            ("box", "Sessions"),
+            ("box", "SESSIONS"),
+            ("box", "Thread"),
+        ] {
+            let e = v.rename(own.ino, from, own.ino, to).await.unwrap_err();
+            assert_eq!(errno(&e), libc_errno::EACCES, "{from} -> {to}");
+        }
+        assert!(v.create(own.ino, ".CUA-lease").await.is_err());
+        let keys: Vec<String> = d
+            .backend()
+            .list("spaces/local-lab/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "spaces/local-lab/box/thread.txt",
+                "spaces/local-lab/sessions/empty/.cua-keep",
+                "spaces/local-lab/sessions/s1/fence",
+            ]
+        );
+        v.rename(own.ino, "box", own.ino, "box2").await.unwrap();
     }
 
     #[tokio::test]

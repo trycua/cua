@@ -27,8 +27,6 @@ mod clock;
 mod connect;
 mod doctor;
 mod driver_service_http;
-#[cfg(any(target_os = "macos", all(test, unix)))]
-mod duplicate_copies;
 mod env_vars;
 mod grant;
 mod live;

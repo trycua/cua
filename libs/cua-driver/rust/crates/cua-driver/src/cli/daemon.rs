@@ -274,6 +274,13 @@ enum StaleDaemonRestart {
     },
 }
 
+/// Whether `version` is strictly newer than `than`. A malformed version is
+/// never newer.
+fn is_newer(version: &str, than: &str) -> bool {
+    let parse = semver::Version::parse;
+    matches!((parse(version), parse(than)), (Ok(version), Ok(than)) if version > than)
+}
+
 /// Ask a daemon one question with a short deadline.
 fn ask(socket_path: &str, request: DaemonRequest) -> anyhow::Result<DaemonResponse> {
     send_request_with_timeout(socket_path, &request, STALE_DAEMON_PROBE_TIMEOUT)
@@ -336,7 +343,7 @@ fn stale_daemon_to_restart(
             "running daemon reported an invalid pid ({pid}); leaving it untouched"
         ));
     }
-    if !crate::version_check::is_newer(cli_version, &version) {
+    if !is_newer(cli_version, &version) {
         return Err(format!(
             "running daemon version {version} is not older than CLI version {cli_version}"
         ));

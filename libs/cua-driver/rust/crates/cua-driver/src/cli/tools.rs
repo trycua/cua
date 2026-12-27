@@ -4,7 +4,8 @@
 //! `list-tools`, `describe`, `dump-docs` and `call`, and the daemon
 //! handshake every daemon-backed command shares.
 
-use super::{exit, print_json, Argv};
+use super::args::CallArgs;
+use super::{exit, print_json};
 use crate::serve::{send_request, DaemonRequest, DaemonResponse};
 use cua_driver_core::daemon::DaemonClientKind;
 use serde_json::{json, Value};
@@ -14,6 +15,12 @@ fn registered(tools_list: &Value) -> Vec<&Value> {
     let mut tools: Vec<_> = tools.into_iter().flatten().collect();
     tools.sort_by_key(|tool| tool["name"].as_str());
     tools
+}
+
+pub(super) fn is_registered(tools_list: &Value, name: &str) -> bool {
+    registered(tools_list)
+        .iter()
+        .any(|tool| tool["name"] == name)
 }
 
 /// Print every tool as `name: first sentence`, by name.
@@ -60,8 +67,8 @@ fn input_schema(tool: &Value) -> Value {
         .unwrap_or_else(|| json!({"type": "object"}))
 }
 
-/// Print the machine-readable docs: `cli`, `mcp`, or both under those keys.
-pub fn dump_docs(tools_list: &Value, pretty: bool, kind: &str) {
+/// `dump-docs --type mcp`.
+pub(super) fn docs(tools_list: &Value) -> Value {
     let tools = tools_list["tools"].as_array().into_iter().flatten();
     let tools = tools.map(|tool| {
         let hint = |name: &str| {
@@ -79,17 +86,10 @@ pub fn dump_docs(tools_list: &Value, pretty: bool, kind: &str) {
             "idempotent": hint("idempotentHint"),
         })
     });
-    let mcp = json!({
+    json!({
         "version": env!("CARGO_PKG_VERSION"),
         "tools": tools.collect::<Value>(),
-    });
-    let cli = super::surface::docs();
-    let docs = match kind {
-        "cli" => cli,
-        "mcp" => mcp,
-        _ => json!({ "cli": cli, "mcp": mcp }),
-    };
-    print_json(&docs, pretty);
+    })
 }
 
 /// One CLI-owned tool call, observed once by the daemon.
@@ -104,7 +104,7 @@ pub(super) fn tool_request(tool: &str, args: Value) -> DaemonRequest {
 /// A tool's JSON arguments, from the positional word or else piped stdin. A
 /// word that is not JSON exits instead of falling back to stdin, which would
 /// surface later as a misleading missing-field error.
-pub(super) fn json_argument(word: Option<&str>, command: &str, piped: &str) -> Option<Value> {
+fn json_argument(word: Option<&str>, tool: &str) -> Option<Value> {
     let Some(word) = word else {
         return read_stdin_json();
     };
@@ -112,12 +112,12 @@ pub(super) fn json_argument(word: Option<&str>, command: &str, piped: &str) -> O
         Ok(value) => Some(value),
         Err(error) => {
             eprintln!(
-                "error: positional JSON arg to 'cua-driver {command}' did not parse: {error}
+                "error: positional JSON arg to 'cua-driver call' did not parse: {error}
        received: {word}
 
 hint: PowerShell 5.1 strips quotes around JSON field names in
       multi-field args. Pipe the JSON via stdin instead:
-        '{{\"pid\":1234,\"window_id\":5678}}' | cua-driver {piped}
+        '{{\"pid\":1234,\"window_id\":5678}}' | cua-driver call {tool}
 
       Or use PowerShell 7+ (pwsh) which preserves the quotes."
             );
@@ -247,8 +247,10 @@ fn legacy_call(socket_path: &str, tool: &str, args: Value) -> anyhow::Result<Dae
 /// Invoke a tool through the running daemon: result on stdout, errors on
 /// stderr. Calls never bypass the daemon, so policy, session state and
 /// platform identity keep one enforcement point.
-pub fn call(argv: &Argv, tool: &str, json_args: Option<Value>) {
-    let socket_path = argv.socket_or_default();
+pub fn call(call: CallArgs) {
+    let tool = call.tool.as_str();
+    let json_args = json_argument(call.json.as_deref(), tool);
+    let socket_path = call.socket.path();
     require_daemon(&socket_path, || {
         format!(
             "Cua Driver daemon is not running on {socket_path}. \
@@ -283,12 +285,12 @@ pub fn call(argv: &Argv, tool: &str, json_args: Option<Value>) {
         let Some(data) = item["data"].as_str().filter(|_| item["type"] == "image") else {
             continue;
         };
-        match argv.value("--screenshot-out-file") {
-            Some(path) => write_screenshot(&path, data),
+        match &call.screenshot_out_file {
+            Some(path) => write_screenshot(path, data),
             None => image = Some((data, item["mimeType"].as_str().unwrap_or("image/png"))),
         }
     }
-    if let Some(out) = render_call_stdout(&result, image, argv.has("--text")) {
+    if let Some(out) = render_call_stdout(&result, image, call.text) {
         println!("{out}");
     }
     if result["isError"] == true {
@@ -296,12 +298,13 @@ pub fn call(argv: &Argv, tool: &str, json_args: Option<Value>) {
     }
 }
 
-fn write_screenshot(path: &str, base64: &str) {
+fn write_screenshot(path: &std::path::Path, base64: &str) {
+    let shown = path.display();
     use base64::Engine as _;
     match base64::engine::general_purpose::STANDARD.decode(base64) {
         Ok(bytes) => {
             if let Err(error) = std::fs::write(path, bytes) {
-                eprintln!("--screenshot-out-file: failed to write {path}: {error}");
+                eprintln!("--screenshot-out-file: failed to write {shown}: {error}");
             }
         }
         Err(error) => eprintln!("--screenshot-out-file: base64 decode failed: {error}"),

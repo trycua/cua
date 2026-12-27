@@ -121,7 +121,18 @@ fn new_grant_confirmation_code() -> Result<String, DaemonResponse> {
 }
 
 fn confirmation_codes_match(expected: &str, supplied: &str) -> bool {
-    crate::mcp_http::constant_time_equal(expected, &supplied.trim().to_ascii_uppercase())
+    constant_time_equal(expected, &supplied.trim().to_ascii_uppercase())
+}
+
+fn constant_time_equal(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    let mut difference = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or_default();
+        let b = right.get(index).copied().unwrap_or_default();
+        difference |= usize::from(std::hint::black_box(a ^ b));
+    }
+    difference == 0
 }
 
 pub(super) fn check_grant_ipc_allowed(

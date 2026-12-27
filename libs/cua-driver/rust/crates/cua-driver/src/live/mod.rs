@@ -1271,8 +1271,8 @@ async fn close(camera: &mut Option<Camera>) {
 /// Serve the live surface: `computer` for `cua-driver mcp --pid`, or the
 /// packed desktop surface of `cua-driver mcp`. `grants` are the launch-time
 /// grants of the desktop surface. Returns the process exit status.
-pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
-    let run = move || match run(grant, &grants) {
+pub(crate) fn main(grant: Grant, grants: Vec<String>, cursor: cursor_overlay::CursorConfig) -> i32 {
+    let run = move || match run(grant, &grants, cursor) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("cua-driver live: {error}");
@@ -1293,23 +1293,13 @@ pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
     run()
 }
 
-// Typed envelopes would bypass this transport's turn and preview rules.
-fn check_transport() -> Result<()> {
-    ensure!(
-        !crate::mcp_envelope::configured()?,
-        "the live computer tool cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1"
-    );
-    Ok(())
-}
-
-fn run(grant: Grant, grants: &[String]) -> Result<()> {
-    check_transport()?;
+fn run(grant: Grant, grants: &[String], cursor: cursor_overlay::CursorConfig) -> Result<()> {
     let target = match grant.pid {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),
     };
     crate::configure_launch_authorization(grants)?;
-    let driver = Driver::new(crate::direct_driver()?, target, grant);
+    let driver = Driver::new(crate::direct_driver(cursor)?, target, grant);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -1425,7 +1415,6 @@ pub(crate) enum ProxyOutcome {
 /// must refuse the fallback when `grant != Grant::default()` so an explicit
 /// live grant is never dropped silently.
 pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcome> {
-    check_transport()?;
     let surface = Surface::Live(grant);
     if let Some(client) = lanes::Client::connect(socket_path, surface).await? {
         crate::proxy::stream::relay(socket_path, surface, client, &[]).await?;

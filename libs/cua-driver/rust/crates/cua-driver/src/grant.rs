@@ -11,6 +11,7 @@
 //! challenge when LocalAuthentication is unavailable). Revocation is
 //! deny-only, unprompted, and works without a TTY.
 
+use crate::cli::args::GrantCommand;
 use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Write as _};
 use std::time::Duration;
@@ -24,18 +25,6 @@ use cua_driver_core::daemon::{
     request_authorization_status, send_request_with_timeout, DaemonRequest,
 };
 use serde_json::{json, Map, Value};
-
-pub enum GrantSubcommand {
-    Status,
-    ExistingProfile {
-        browsers: Vec<String>,
-        ttl: Option<String>,
-    },
-    Revoke {
-        grant: String,
-        browsers: Vec<String>,
-    },
-}
 
 /// Wait long enough for a person to answer macOS Touch ID / password (120s)
 /// plus daemon overhead.
@@ -183,14 +172,14 @@ pub fn format_grants_for_status(status: &Value) -> Vec<String> {
     Vec::new()
 }
 
-pub fn run_grant_cmd(subcommand: GrantSubcommand, socket_path: &str, json: bool) {
-    match subcommand {
-        GrantSubcommand::Status => run_grant_status(socket_path, json),
-        GrantSubcommand::ExistingProfile { browsers, ttl } => {
-            run_grant_existing_profile(socket_path, &browsers, ttl.as_deref(), json);
+pub fn run_grant_cmd(command: GrantCommand, socket_path: &str, json: bool) {
+    match command {
+        GrantCommand::Status => run_grant_status(socket_path, json),
+        GrantCommand::ExistingProfile { browser, ttl } => {
+            run_grant_existing_profile(socket_path, &browser, ttl.as_deref(), json);
         }
-        GrantSubcommand::Revoke { grant, browsers } => {
-            run_revoke_grant(socket_path, &grant, &browsers, json);
+        GrantCommand::Revoke { grant, browser } => {
+            run_revoke_grant(socket_path, &grant, &browser, json);
         }
     }
 }

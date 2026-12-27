@@ -4,33 +4,28 @@
 //! `cua-driver recording`: `start`, `stop` and `status` drive the daemon,
 //! which owns the recording; `render` works on files alone.
 
-use super::{exit, tools, usage, Argv, VALUE_FLAGS};
+use super::args::{RecordingCommand, RenderArgs};
+use super::{exit, tools};
 use serde_json::{json, Value};
 
-const RENDER_USAGE: &str = "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]";
-
-pub(super) fn run<'a>(argv: &Argv, mut words: impl Iterator<Item = &'a str>) {
-    let subcommand = words.next().unwrap_or("status");
-    // Rendering needs no daemon.
-    if subcommand == "render" {
-        return render(parse_render_args(&render_args(argv)));
+pub(super) fn run(socket_path: &str, command: RecordingCommand) {
+    if !matches!(command, RecordingCommand::Render(_)) {
+        tools::require_daemon(socket_path, || {
+            format!(
+                "Cua Driver daemon is not running.\n{}",
+                tools::daemon_start_hint(socket_path)
+            )
+        });
     }
-    let socket_path = argv.socket_or_default();
-    tools::require_daemon(&socket_path, || {
-        format!(
-            "Cua Driver daemon is not running.\n{}",
-            tools::daemon_start_hint(&socket_path)
-        )
-    });
-    match subcommand {
-        "start" => start(&socket_path, words.next(), argv.has("--video")),
-        "stop" => {
-            call(&socket_path, "stop", "stop_recording", json!({}));
+    match command {
+        RecordingCommand::Render(args) => render(args),
+        RecordingCommand::Start { output_dir, video } => start(socket_path, &output_dir, video),
+        RecordingCommand::Stop => {
+            call(socket_path, "stop", "stop_recording", json!({}));
             println!("Recording stopped.");
         }
-        "status" | "" => {
-            let Some(result) = call(&socket_path, "status", "get_recording_state", json!({}))
-            else {
+        RecordingCommand::Status => {
+            let Some(result) = call(socket_path, "status", "get_recording_state", json!({})) else {
                 return;
             };
             let state = structured(&result).unwrap_or(&Value::Null);
@@ -48,7 +43,6 @@ pub(super) fn run<'a>(argv: &Argv, mut words: impl Iterator<Item = &'a str>) {
                 println!("Recording: disabled");
             }
         }
-        other => usage(format!("Unknown recording subcommand '{other}'. Valid: start <dir> [--video], stop, status, render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]")),
     }
 }
 
@@ -72,10 +66,7 @@ fn structured(result: &Value) -> Option<&Value> {
         .or_else(|| result.get("structured_content"))
 }
 
-fn start(socket_path: &str, output_dir: Option<&str>, video: bool) {
-    let Some(output_dir) = output_dir else {
-        usage("Usage: cua-driver recording start <output-dir> [--video]");
-    };
+fn start(socket_path: &str, output_dir: &str, video: bool) {
     let output_dir = if output_dir.starts_with('~') {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         output_dir.replacen('~', &home, 1)
@@ -134,73 +125,10 @@ fn video_start_warning(result: &Value) -> Option<String> {
     ))
 }
 
-/// The words after `recording render`, options included, without the global
-/// value options such as `--socket`.
-fn render_args(args: &[String]) -> Vec<String> {
-    let mut args = args.iter();
-    let mut skipped = 0;
-    let mut out = Vec::new();
-    while let Some(arg) = args.next() {
-        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-        if VALUE_FLAGS.contains(&arg.as_str()) {
-            args.next();
-        } else if skipped < 2 {
-            skipped += usize::from(!arg.starts_with('-'));
-        } else if !VALUE_FLAGS.contains(&name) {
-            out.push(arg.clone());
-        }
-    }
-    out
-}
-
-#[derive(Debug, PartialEq)]
-struct RenderArgs {
-    positionals: Vec<String>,
-    no_zoom: bool,
-    scale: f64,
-    fast_forward: bool,
-}
-
-fn parse_render_args(args: &[String]) -> RenderArgs {
-    let mut parsed = RenderArgs {
-        positionals: Vec::new(),
-        no_zoom: false,
-        scale: 2.0,
-        fast_forward: false,
-    };
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let scale = match arg.as_str() {
-            "--scale" => args.next().map(String::as_str),
-            _ => arg.strip_prefix("--scale="),
-        };
-        match arg.as_str() {
-            "--no-zoom" => parsed.no_zoom = true,
-            "--fast-forward" => parsed.fast_forward = true,
-            word if !word.starts_with('-') => parsed.positionals.push(word.to_owned()),
-            _ => {}
-        }
-        if let Some(scale) = scale.and_then(|scale| scale.parse().ok()) {
-            parsed.scale = scale;
-        }
-    }
-    parsed
-}
-
 fn render(args: RenderArgs) {
     use cua_driver_core::recording::render::{render, RenderOptions};
 
-    let path = |index: usize| {
-        let path = args.positionals.get(index).filter(|path| !path.is_empty());
-        path.map(std::path::Path::new)
-    };
-    let Some(input_dir) = path(0) else {
-        usage(RENDER_USAGE);
-    };
-    let Some(output_path) = path(1) else {
-        eprintln!("{RENDER_USAGE}");
-        usage("(second positional argument is the output path)");
-    };
+    let (input_dir, output_path) = (args.input_dir.as_path(), args.out_mp4.as_path());
     println!(
         "Rendering {} -> {}{}{}",
         input_dir.display(),
@@ -265,29 +193,5 @@ mod tests {
 
         let active = json!({"structuredContent": {"video_active": true}});
         assert_eq!(video_start_warning(&active), None);
-    }
-
-    #[test]
-    fn render_options_survive_the_global_parser() {
-        let split =
-            |line: &str| -> Vec<String> { line.split_whitespace().map(str::to_owned).collect() };
-        let tail = render_args(&split(
-            "--socket /s recording render in --scale 2.5 out.mp4 --fast-forward --no-zoom --socket=/t",
-        ));
-        assert_eq!(
-            tail,
-            split("in --scale 2.5 out.mp4 --fast-forward --no-zoom")
-        );
-        let mut expected = RenderArgs {
-            positionals: split("in out.mp4"),
-            no_zoom: true,
-            scale: 2.5,
-            fast_forward: true,
-        };
-        assert_eq!(parse_render_args(&tail), expected);
-        expected.no_zoom = false;
-        expected.fast_forward = false;
-        expected.scale = 3.0;
-        assert_eq!(parse_render_args(&split("in out.mp4 --scale=3")), expected);
     }
 }

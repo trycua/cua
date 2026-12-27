@@ -49,7 +49,6 @@ pub use control::{run_revoke_cmd, run_sessions_list_cmd, run_status_cmd, run_sto
 pub use cua_driver_core::daemon::{
     is_daemon_listening, send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin,
 };
-pub(crate) use listener::{back_off_after_accept_error, is_fatal_accept_error};
 
 use crate::sdk_adapter::SdkAdapter;
 
@@ -147,14 +146,6 @@ async fn serve_claimed_socket(
 
     // Idle-session and recording maintenance is owned by the SDK runtime so
     // direct embedded applications and daemon-backed clients behave alike.
-    if let Some(port) = crate::mcp_http::configured_port()? {
-        crate::mcp_http::spawn(sdk.clone(), port)?;
-    }
-    let _envelope_http = match crate::driver_service_http::configured_port()? {
-        Some(port) => Some(crate::driver_service_http::start(sdk.clone(), port).await?),
-        None => None,
-    };
-
     // Announce and record the PID only once the endpoint is bound, so a launch
     // that lost it never overwrites the PID file of the daemon that holds it.
     eprintln!("Cua Driver daemon listening on {socket_path}");

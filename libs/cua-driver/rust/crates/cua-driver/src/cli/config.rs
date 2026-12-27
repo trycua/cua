@@ -4,12 +4,13 @@
 //! `cua-driver config`: the `get_config` and `set_config` tools of the
 //! running daemon.
 
+use super::args::ConfigCommand;
 use super::{exit, print_json, tools, usage};
 use serde_json::{json, Value};
 
 const KEYS: &str = "max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms";
 
-pub(super) fn run<'a>(socket_path: &str, mut words: impl Iterator<Item = &'a str>) {
+pub(super) fn run(socket_path: &str, command: ConfigCommand) {
     tools::require_daemon(socket_path, || {
         format!(
             "Cua Driver daemon is not running on {socket_path}.\n{}",
@@ -27,19 +28,15 @@ pub(super) fn run<'a>(socket_path: &str, mut words: impl Iterator<Item = &'a str
             }
         }
     };
-    match words.next().unwrap_or("show") {
-        "show" | "" => print_json(&get(), true),
-        "get" => {
-            let Some(key) = words.next() else {
-                eprintln!("Usage: cua-driver config get <key>");
-                usage(format!("Keys: {KEYS}, cursor.badges"));
-            };
+    match command {
+        ConfigCommand::Show => print_json(&get(), true),
+        ConfigCommand::Get { key } => {
             let config = get();
             let value = if key.contains('.') {
                 key.split('.')
                     .try_fold(&config, |node, part| node.get(part))
             } else {
-                config.get(key)
+                config.get(&key)
             };
             match value {
                 Some(Value::String(text)) => println!("{text}"),
@@ -52,20 +49,14 @@ pub(super) fn run<'a>(socket_path: &str, mut words: impl Iterator<Item = &'a str
                 }
             }
         }
-        "set" => {
-            let Some(key) = words.next() else {
-                usage("Usage: cua-driver config set <key> <value>");
-            };
-            let Some(value) = words.next() else {
-                usage(format!("Usage: cua-driver config set {key} <value>"));
-            };
+        ConfigCommand::Set { key, value } => {
             // A bare word is a string.
-            let value = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
+            let value = serde_json::from_str(&value).unwrap_or_else(|_| json!(value));
             set(socket_path, json!({ key: value }));
             println!("Config updated.");
             print_json(&get(), true);
         }
-        "reset" => {
+        ConfigCommand::Reset => {
             // An absent key keeps its value, so every default is sent.
             set(socket_path, json!({ "max_image_dimension": 0 }));
             set(
@@ -82,9 +73,6 @@ pub(super) fn run<'a>(socket_path: &str, mut words: impl Iterator<Item = &'a str
             println!("Config reset to defaults.");
             print_json(&get(), true);
         }
-        other => usage(format!(
-            "Unknown config subcommand '{other}'. Valid: show, get <key>, set <key> <value>, reset"
-        )),
     }
 }
 

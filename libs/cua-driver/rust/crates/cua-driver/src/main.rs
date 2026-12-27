@@ -8,11 +8,6 @@
 //! Runs a daemon-backed MCP JSON-RPC 2.0 proxy over stdio. The platform
 //! backend lives in the `serve` daemon selected at compile time.
 //!
-//! Extra CLI flags (consumed here, not by MCP):
-//!   --cursor-reduced-motion <auto|on|off> `on` moves the cursor without gliding
-//!   --no-overlay                          run without the cursor overlay
-//!   --idle-hide-ms <f64>                  idle time before the cursor fades, 0 for never
-//!
 //! Every OS runs the same `main` and command dispatch; `platform_main` holds
 //! the per-OS hooks. On macOS, `serve` keeps AppKit work on the main thread
 //! while its socket loop runs in the background. MCP and CLI client processes
@@ -21,34 +16,21 @@
 mod autostart;
 mod broken_pipe;
 mod bundle;
-mod check_update_tool;
 mod cli;
-mod clock;
-mod connect;
 mod doctor;
-mod driver_service_http;
 mod env_vars;
 mod grant;
 mod live;
-mod mcp_envelope;
-mod mcp_http;
 mod perception_cli;
 mod perception_install;
 mod platform_main;
 mod private_worker;
 mod proxy;
-mod release_channel;
-mod release_source;
 mod responsibility;
 mod sdk_adapter;
 mod serve;
-mod skills;
 mod stop;
 mod telemetry;
-mod updater;
-mod version_check;
-mod vnc;
-mod vnc_cli;
 
 use platform_main::{Platform, PlatformMainHooks};
 use std::sync::Arc;
@@ -59,7 +41,7 @@ fn init_logging() {
         .with_writer(std::io::stderr)
         .with_env_filter(log_filter(&std::env::var("CUA_LOG").unwrap_or_default()))
         .init();
-    telemetry::register_stdio_observer();
+    telemetry::register_observers();
 }
 
 fn log_filter(cua_log: &str) -> EnvFilter {
@@ -129,10 +111,6 @@ fn configure_launch_authorization(grants: &[String]) -> anyhow::Result<()> {
 
 // ── Public SDK runtime host ──────────────────────────────────────────────
 
-fn register_host_tools(registry: &mut cua_driver_core::tool::ToolRegistry) {
-    check_update_tool::register_into(registry);
-}
-
 /// Construct the canonical SDK-owned runtime for the CLI or daemon host.
 /// The private socket and MCP layers consume this object downstream.
 fn build_driver(
@@ -144,7 +122,7 @@ fn build_driver(
         host_owns_permission_ux,
         host_bundle_id: std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok(),
         prepare_desktop_environment: true,
-        register_host_tools: Some(register_host_tools),
+        register_host_tools: None,
         authorization_host: None,
         activity_observer: None,
     })
@@ -176,7 +154,7 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
         host_owns_permission_ux: false,
         host_bundle_id: None,
         prepare_desktop_environment: false,
-        register_host_tools: Some(register_host_tools),
+        register_host_tools: None,
         authorization_host: None,
         activity_observer: None,
     })
@@ -242,12 +220,13 @@ fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn direct_driver() -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
+fn direct_driver(
+    cursor: cursor_overlay::CursorConfig,
+) -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
     cua_driver_core::authorization::validate_startup_authorization()?;
     cua_driver_core::policy::validate_configured_policy()?;
-    let cursor = cursor_overlay::CursorConfig::from_args();
     // A plain stdio MCP process does not provide the required AppKit
     // main-thread host adapter. Explicit direct mode on macOS must therefore
     // expose facility_unavailable instead of initializing an overlay that can
@@ -262,9 +241,9 @@ fn direct_driver() -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     Ok(build_driver(cursor, true)?)
 }
 
-fn run_mcp_direct(text_only: bool) -> anyhow::Result<i32> {
+fn run_mcp_direct(text_only: bool, cursor: cursor_overlay::CursorConfig) -> anyhow::Result<i32> {
     let run = move || -> anyhow::Result<()> {
-        let driver = direct_driver()?;
+        let driver = direct_driver(cursor)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -343,11 +322,10 @@ mod mcp_runtime_selection_tests {
     #[test]
     fn default_mcp_on_all_oses_serves_the_packed_surface_unless_opted_out() {
         use super::mcp_serves_packed_surface as packed;
-        assert!(packed(false, false, false, false));
-        assert!(!packed(true, false, false, false));
-        assert!(!packed(false, true, false, false));
-        assert!(!packed(false, false, true, false));
-        assert!(!packed(false, false, false, true));
+        assert!(packed(false, false, false));
+        assert!(!packed(true, false, false));
+        assert!(!packed(false, true, false));
+        assert!(!packed(false, false, true));
     }
 
     #[test]
@@ -415,23 +393,21 @@ fn dispatch() -> i32 {
     if let Some(generation) = private_worker::requested_generation() {
         return run_private_worker(generation);
     }
-    if telemetry::is_legacy_worker() || telemetry::run_lifecycle_worker_if_requested() {
-        return 0;
-    }
 
     // Finite commands run on this thread inside `cli::run`, so they exit
     // without starting the overlay or NSApplication.
     let Some(command) = cli::run() else {
         return 0;
     };
-    telemetry::spawn_first_run_registration_worker();
+    telemetry::register_first_run();
     match command {
         cli::Command::Serve(options) => run_serve(options),
         // A host-locked process never falls back to another surface.
-        cli::Command::Mcp(cli::McpOptions {
-            live: Some(grant @ live::Grant { pid: Some(_), .. }),
-            ..
-        }) => live::main(grant, Vec::new()),
+        cli::Command::Mcp(options) if options.pid.is_some() => live::main(
+            options.live().unwrap_or_default(),
+            Vec::new(),
+            options.cursor.config(),
+        ),
         cli::Command::Mcp(options) => run_mcp(options).unwrap_or_else(|error| {
             eprintln!("cua-driver-rs: {error}");
             1
@@ -457,12 +433,10 @@ fn run_serve(options: cli::ServeOptions) -> i32 {
     let gate =
         Platform::serve_preflight(options.no_permissions_gate, options.no_automation_prompts);
     telemetry::capture_serve_start();
-    // In the background, before any blocking work, so the banner lands early.
-    version_check::maybe_announce_update();
 
     // The daemon performs clicks and AX presses, so it owns the agent-cursor
     // overlay; the MCP proxy never renders.
-    let cursor = cursor_overlay::CursorConfig::from_args();
+    let cursor = options.cursor.config();
     let driver = match build_driver(cursor.clone(), cua_driver_core::embedded_mode()) {
         Ok(driver) => driver,
         Err(error) => {
@@ -506,40 +480,26 @@ fn run_private_worker(generation: String) -> i32 {
 }
 
 /// The packed `apps` and `computer` surface is the default on every OS. A
-/// legacy, embedded, `--text-only` or envelope selector keeps the full tool
-/// list.
-fn mcp_serves_packed_surface(
-    embedded: bool,
-    legacy: bool,
-    text_only: bool,
-    envelopes: bool,
-) -> bool {
-    !embedded && !legacy && !text_only && !envelopes
+/// legacy, embedded or `--text-only` selector keeps the full tool list.
+fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> bool {
+    !embedded && !legacy && !text_only
 }
 
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
+    let direct = mcp_uses_direct_runtime(options.socket.as_deref(), options.owns_runtime())?;
+    let live = options.live();
     let cli::McpOptions {
         socket,
-        direct,
         grants,
         text_only,
-        live,
-        legacy,
+        legacy_mcp,
+        cursor,
+        ..
     } = options;
-    // Typed envelopes are answered or relayed outside the stdio loops that
-    // enforce `--text-only`, so combining them could let an image through.
-    let envelopes = mcp_envelope::configured()?;
-    if text_only && envelopes {
-        anyhow::bail!("--text-only cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1");
-    }
-    version_check::maybe_announce_update();
-    let direct = mcp_uses_direct_runtime(socket.as_deref(), direct)?;
     let embedded = cua_driver_core::embedded_mode();
-    // `--live` and `--foreground` refuse every legacy selector at parse time,
-    // so they always reach the packed surface.
-    let packed =
-        live.is_some() || mcp_serves_packed_surface(embedded, legacy, text_only, envelopes);
+    // Packed-surface options refuse every legacy selector at parse time.
+    let packed = live.is_some() || mcp_serves_packed_surface(embedded, legacy_mcp, text_only);
     let live = live.unwrap_or_default();
     if direct {
         if !packed {
@@ -547,9 +507,9 @@ fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
         }
         telemetry::capture_mcp_startup_completed(true);
         return if packed {
-            Ok(live::main(live, grants))
+            Ok(live::main(live, grants, cursor.config()))
         } else {
-            run_mcp_direct(text_only)
+            run_mcp_direct(text_only, cursor.config())
         };
     }
     let on_startup = telemetry::capture_mcp_startup_completed;

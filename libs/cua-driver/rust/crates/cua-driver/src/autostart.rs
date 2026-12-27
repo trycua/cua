@@ -31,6 +31,7 @@
 //! the same command). When `install.ps1` evolves, this code follows it
 //! for free.
 
+use crate::cli::args::AutostartCommand;
 use anyhow::{anyhow, Result};
 
 /// Canonical task name for this installed product.
@@ -610,56 +611,28 @@ mod platform {
 // ── CLI dispatcher ────────────────────────────────────────────────────────
 
 /// `cua-driver autostart <subcommand>` entry point. Prints user-facing
-/// output and exits the process via `crate::cli::exit` so the caller
-/// (main) doesn't need to plumb back an exit code for every subcommand.
-pub fn run_autostart_cmd(subcommand: &str) {
-    let (verb_result, success_text): (Result<()>, String) = match subcommand {
-        "enable" => (
-            enable(),
+/// output, and exits the process on failure.
+pub fn run_autostart_cmd(command: AutostartCommand) {
+    let task = task_name();
+    let result = match command {
+        AutostartCommand::Status => status().map(|status| status.tag().to_owned()),
+        AutostartCommand::Enable => enable().map(|()| {
             format!(
-                "Registered autostart entry '{}'.\n  \
-             {} serve will start at every interactive logon.",
-                task_name(),
+                "Registered autostart entry '{task}'.\n  {} serve will start at every interactive logon.",
                 crate::bundle::cli_name()
-            ),
-        ),
-        "disable" => (
-            disable(),
-            format!(
-                "Removed autostart entry '{}' (no-op if it was already absent).",
-                task_name()
-            ),
-        ),
-        "status" => match status() {
-            Ok(s) => {
-                println!("{}", s.tag());
-                crate::cli::exit(0);
-            }
-            Err(e) => {
-                eprintln!("cua-driver autostart status: {e}");
-                crate::cli::exit(1);
-            }
-        },
-        "kick" => (
-            kick(),
-            format!(
-                "Started autostart entry '{}' for the current session.",
-                task_name()
-            ),
-        ),
-        other => {
-            eprintln!("Unknown autostart subcommand: {other:?}");
-            eprintln!("Usage: cua-driver autostart {{enable|disable|status|kick}}");
-            crate::cli::exit(64);
+            )
+        }),
+        AutostartCommand::Disable => disable().map(|()| {
+            format!("Removed autostart entry '{task}' (no-op if it was already absent).")
+        }),
+        AutostartCommand::Kick => {
+            kick().map(|()| format!("Started autostart entry '{task}' for the current session."))
         }
     };
-    match verb_result {
-        Ok(()) => {
-            println!("{success_text}");
-            crate::cli::exit(0);
-        }
-        Err(e) => {
-            eprintln!("cua-driver autostart {subcommand}: {e}");
+    match result {
+        Ok(message) => println!("{message}"),
+        Err(error) => {
+            eprintln!("cua-driver autostart: {error}");
             crate::cli::exit(1);
         }
     }

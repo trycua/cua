@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result as AnyhowResult;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::cli::args::PerceptionCommand;
 use cua_driver_contract::{
     ParseVisualRegionsInput, ParseVisualRegionsOptions, VisualActionCoordinateSpace,
     VisualCaptureProvenance, VisualCaptureSource, VisualParseError, VisualParseErrorCode,
@@ -98,19 +99,11 @@ impl From<VisualParseError> for CliError {
     }
 }
 
-pub fn run(args: &[String]) {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("install" | "status" | "remove")
-    ) {
-        return crate::perception_install::run(args);
-    }
-    if let Err(error) = run_inner(args) {
-        let exit_code = if error.code == "invalid_arguments" {
-            64
-        } else {
-            1
-        };
+pub fn run(command: PerceptionCommand) {
+    let PerceptionCommand::Parse { image, capture, .. } = command else {
+        return crate::perception_install::run(command);
+    };
+    if let Err(error) = parse(&image, &capture) {
         let envelope = ErrorEnvelope { ok: false, error };
         println!(
             "{}",
@@ -118,13 +111,12 @@ pub fn run(args: &[String]) {
                 r#"{"ok":false,"error":{"code":"internal_error","message":"serialize perception error","retryable":false}}"#.to_owned()
             })
         );
-        crate::cli::exit(exit_code);
+        crate::cli::exit(1);
     }
 }
 
-fn run_inner(args: &[String]) -> Result<(), CliError> {
-    let (image_path, capture_path) = parse_args(args)?;
-    let capture_bytes = read_bounded_file(&capture_path, MAX_CAPTURE_BYTES, "capture metadata")?;
+fn parse(image_path: &Path, capture_path: &Path) -> Result<(), CliError> {
+    let capture_bytes = read_bounded_file(capture_path, MAX_CAPTURE_BYTES, "capture metadata")?;
     let metadata: LocalCaptureMetadata =
         serde_json::from_slice(&capture_bytes).map_err(|error| {
             CliError::with_detail(
@@ -169,7 +161,7 @@ fn run_inner(args: &[String]) -> Result<(), CliError> {
         _ => {}
     }
 
-    let png = read_bounded_file(&image_path, MAX_PNG_BYTES, "PNG image")?;
+    let png = read_bounded_file(image_path, MAX_PNG_BYTES, "PNG image")?;
     let (width, height) = validate_png(&png).map_err(|error| {
         CliError::with_detail("invalid_png", "PNG image is invalid", format!("{error:#}"))
     })?;
@@ -242,80 +234,6 @@ fn run_inner(args: &[String]) -> Result<(), CliError> {
         })?
     );
     Ok(())
-}
-
-fn parse_args(args: &[String]) -> Result<(PathBuf, PathBuf), CliError> {
-    if args.first().map(String::as_str) != Some("parse") {
-        let usage =
-            "usage: cua-driver perception parse --image <png> --capture <capture.json> --json | install | status | remove";
-        let message = match args.first() {
-            Some(command) => format!("unknown perception command {command:?}; {usage}"),
-            None => usage.to_owned(),
-        };
-        return Err(CliError::new("invalid_arguments", message));
-    }
-    let mut image = None;
-    let mut capture = None;
-    let mut json = false;
-    let mut index = 1;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--image" | "--capture" => {
-                let flag = args[index].as_str();
-                let value = args
-                    .get(index + 1)
-                    .filter(|value| !value.starts_with('-'))
-                    .ok_or_else(|| {
-                        CliError::new("invalid_arguments", format!("{flag} requires a path"))
-                    })?;
-                let slot = if flag == "--image" {
-                    &mut image
-                } else {
-                    &mut capture
-                };
-                if slot.replace(PathBuf::from(value)).is_some() {
-                    return Err(CliError::new(
-                        "invalid_arguments",
-                        format!("duplicate option {flag}"),
-                    ));
-                }
-                index += 2;
-            }
-            "--json" => {
-                if json {
-                    return Err(CliError::new("invalid_arguments", "duplicate flag --json"));
-                }
-                json = true;
-                index += 1;
-            }
-            value => {
-                return Err(CliError::new(
-                    "invalid_arguments",
-                    format!("unknown perception parse argument {value:?}"),
-                ));
-            }
-        }
-    }
-    if !json {
-        return Err(CliError::new(
-            "invalid_arguments",
-            "perception parse requires --json",
-        ));
-    }
-    Ok((
-        image.ok_or_else(|| {
-            CliError::new(
-                "invalid_arguments",
-                "perception parse requires --image <png>",
-            )
-        })?,
-        capture.ok_or_else(|| {
-            CliError::new(
-                "invalid_arguments",
-                "perception parse requires --capture <capture.json>",
-            )
-        })?,
-    ))
 }
 
 fn read_bounded_file(path: &Path, maximum: u64, label: &str) -> Result<Vec<u8>, CliError> {
@@ -538,35 +456,6 @@ fn visual_error_code(code: VisualParseErrorCode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arguments_require_both_paths_and_json() {
-        assert!(parse_args(&["parse".into(), "--json".into()]).is_err());
-        assert!(parse_args(&[
-            "parse".into(),
-            "--image".into(),
-            "image.png".into(),
-            "--json".into(),
-        ])
-        .is_err());
-        assert!(parse_args(&[
-            "parse".into(),
-            "--image".into(),
-            "image.png".into(),
-            "--capture".into(),
-            "capture.json".into(),
-        ])
-        .is_err());
-        assert!(parse_args(&[
-            "parse".into(),
-            "--image".into(),
-            "image.png".into(),
-            "--capture".into(),
-            "capture.json".into(),
-            "--json".into(),
-        ])
-        .is_ok());
-    }
 
     #[test]
     fn validates_rfc3339_timestamps() {

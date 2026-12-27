@@ -20,7 +20,6 @@ use super::grants::{self, GrantCoordinator};
 use super::listener::Client;
 use super::{DaemonRequest, DaemonResponse};
 use crate::sdk_adapter::SdkAdapter;
-use crate::telemetry::Transport;
 
 /// State every connection of one daemon shares.
 #[derive(Clone)]
@@ -109,11 +108,6 @@ impl Connection {
             let response = match request.method.as_str() {
                 // The stream methods hand the whole connection to another
                 // protocol, so they never return here.
-                "mcp_envelope_stream" if self.is_fresh() => {
-                    let sdk = self.service.sdk.clone();
-                    let _ = crate::mcp_envelope::accept(sdk, lines.into_inner(), writer).await;
-                    return;
-                }
                 "session_begin" if request.args.is_some() => match self.lane_surface(request) {
                     Ok(surface) => {
                         let sdk = self.service.sdk.clone();
@@ -329,7 +323,7 @@ impl Connection {
 /// What telemetry records about a `call` whose client declared its origin.
 struct Observation {
     timer: ToolObservationTimer,
-    transport: Transport,
+    transport: SessionTransport,
     session: Option<SessionToolContext>,
 }
 
@@ -340,7 +334,7 @@ impl Observation {
         if let Some(session) = self.session {
             session.complete(&outcome);
         }
-        crate::telemetry::capture_tool_completed(outcome, self.transport);
+        crate::telemetry::capture_tool_completed(&outcome, self.transport);
         match response.body {
             ResponseBody::Result { result } => result,
             ResponseBody::Error { .. } => unreachable!("constructed ok response"),
@@ -361,17 +355,10 @@ impl Observation {
 /// Who observes this call, and as what. Legacy callers did not declare
 /// ownership. Leaving them unobserved preserves the legacy proxy as the single
 /// emitter during rollout; current direct callers explicitly select `Direct`.
-fn observed_as(
-    request: &DaemonRequest,
-) -> Option<(Transport, SessionTransport, SessionClientKind)> {
+fn observed_as(request: &DaemonRequest) -> Option<(SessionTransport, SessionClientKind)> {
     Some(match request.observation_origin? {
-        ToolObservationOrigin::McpProxy => (
-            Transport::McpStdio,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        ),
+        ToolObservationOrigin::McpProxy => (SessionTransport::McpStdio, SessionClientKind::Mcp),
         ToolObservationOrigin::Direct => (
-            Transport::Daemon,
             SessionTransport::Daemon,
             match request.client_kind {
                 Some(DaemonClientKind::Cli) => SessionClientKind::Cli,
@@ -398,7 +385,7 @@ pub(crate) async fn invoke_daemon_tool(
     let transport_session = request.session_id.as_deref();
     let effective_session =
         cua_driver_core::tool_args::apply_session_identity(&mut args, transport_session);
-    let mut observation = observed_as.map(|(transport, ..)| Observation {
+    let mut observation = observed_as.map(|(transport, _)| Observation {
         timer: ToolObservationTimer::start_with_operation(
             tool_name.clone(),
             cua_driver_core::server::tool_operation(&tool_name, Some(&args)),
@@ -441,7 +428,7 @@ pub(crate) async fn invoke_daemon_tool(
     if let Err(error) = cua_driver_core::authorization::authorize_tool_call(&tool_name, &args) {
         return fail(observation, error.to_string(), 1);
     }
-    if let (Some(observation), Some((_, transport, client))) = (&mut observation, observed_as) {
+    if let (Some(observation), Some((transport, client))) = (&mut observation, observed_as) {
         observation.session = sdk.begin_tool_call(&tool_name, &args, transport, client);
     }
     match sdk.invoke_raw(&tool_name, args).await {

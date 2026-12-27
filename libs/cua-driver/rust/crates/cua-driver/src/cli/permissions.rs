@@ -114,6 +114,22 @@ pub(super) fn status(json: bool, socket: Option<&str>) {
     }
 }
 
+/// The grants for `doctor`, or `None` without a reliable answer.
+#[cfg(target_os = "macos")]
+pub(crate) fn current() -> Option<Value> {
+    let (_, answer) = query_status(
+        None,
+        true,
+        crate::serve::is_daemon_listening,
+        crate::serve::send_request,
+        read_permissions_via_launchservices,
+    );
+    match answer {
+        StatusAnswer::Grants(status) => Some(status),
+        _ => None,
+    }
+}
+
 fn daemon_permission_status(result: &Value, json: bool) -> Option<Value> {
     let status = result.get("structuredContent")?;
     // Only macOS uses the grant formatter. Windows and Linux supply their
@@ -171,10 +187,7 @@ fn permission_status_unavailable(
         if !std::path::Path::new(&app_path).exists() {
             return (
                 format!("Cua Driver isn't installed in Applications ({app_path} is missing)."),
-                format!(
-                    "install it with `{}`.",
-                    crate::updater::manual_install_one_liner()
-                ),
+                "install it with `curl -fsSL https://cua.ai/driver/install.sh | bash`.".to_owned(),
             );
         }
         (

@@ -48,16 +48,6 @@ pub async fn run_direct(
 ) -> anyhow::Result<()> {
     let direct = DirectTransport::open(driver).await?;
     let sdk = direct.sdk.clone();
-    if crate::mcp_envelope::configured()? {
-        let result = crate::mcp_envelope::run(
-            sdk.clone(),
-            BufReader::new(tokio::io::stdin()),
-            tokio::io::stdout(),
-        )
-        .await;
-        sdk.shutdown().await.map_err(anyhow::Error::msg)?;
-        return result;
-    }
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut writer = tokio::io::BufWriter::new(tokio::io::stdout());
     let mut line = String::new();
@@ -292,9 +282,6 @@ pub async fn run_proxy(
 ) -> anyhow::Result<()> {
     validate_configured_policy()?;
     check_compatibility(&socket_path).await?;
-    if crate::mcp_envelope::configured()? {
-        return crate::mcp_envelope::proxy(&socket_path).await;
-    }
 
     let surface = Surface::Tools { text_only };
     if let Some(client) = Client::connect(&socket_path, surface).await? {

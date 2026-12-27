@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.0...cua-spacesd-v0.25.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** settle mesh joins and revocations under one lock order ([#10675](https://github.com/trycua/cua/issues/10675)) ([05f2442](https://github.com/trycua/cua/commit/05f24421a12a26740a33c149d9f28dfd07eb7e9d))
+
 ## [0.25.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.8...cua-spacesd-v0.25.0) (2026-12-27)
 
 

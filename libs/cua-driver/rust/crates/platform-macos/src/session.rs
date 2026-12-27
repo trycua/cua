@@ -72,26 +72,7 @@ const SCREEN_LOCK_PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Scale an observer-backed safety TTL by a deterministic per-process factor in
 /// `[0.85, 1.15]` (`±15%`) so co-located processes do not expire caches in
 /// lockstep.
-pub(crate) fn jittered_observer_ttl(base: Duration) -> Duration {
-    jittered_observer_ttl_for_pid(base, std::process::id())
-}
-
-fn jittered_observer_ttl_for_pid(base: Duration, pid: u32) -> Duration {
-    // SplitMix64 finalizer spreads consecutive PIDs across 85..=115%.
-    let mut z = u64::from(pid).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
-    let pct = 85u128 + u128::from(z % 31);
-    let nanos = base.as_nanos().saturating_mul(pct) / 100;
-    let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
-    let subsec_nanos = if secs == u64::MAX {
-        999_999_999
-    } else {
-        (nanos % 1_000_000_000) as u32
-    };
-    Duration::new(secs, subsec_nanos)
-}
+pub(crate) use crate::event_cache::jittered_observer_ttl;
 
 const DISTRIBUTED_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "com.apple.screenIsLocked",
@@ -1324,6 +1305,7 @@ mod tests {
 
     #[test]
     fn jittered_observer_ttl_bounds_and_spread() {
+        use crate::event_cache::jittered_observer_ttl_for_pid;
         use std::collections::HashSet;
 
         assert_eq!(SCREEN_LOCK_CACHE_TTL, Duration::from_secs(300));

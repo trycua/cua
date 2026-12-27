@@ -5,6 +5,7 @@
 //! WindowServer [`WindowDescription`] lookups.
 
 use super::{kCGNullWindowID, WindowDescription, WindowOwner};
+use crate::event_cache::Bounded;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -834,14 +835,18 @@ impl Drop for FlightFinishGuard<'_> {
     }
 }
 
-fn describe_window_coalesced_with(
+fn describe_window_coalesced_with_deadline(
     flights: &DescribeWindowFlights,
     window_id: u32,
+    deadline: Option<Instant>,
     token_of: impl FnOnce(u32) -> (u64, u64),
     describe_live: impl FnOnce(u32) -> Option<WindowDescription>,
-) -> Option<WindowDescription> {
+) -> Bounded<Option<WindowDescription>> {
     if window_id == kCGNullWindowID {
-        return None;
+        return Bounded::Ready(None);
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Bounded::TimedOut;
     }
     let key = (window_id, token_of(window_id));
     let join_or_lead = {
@@ -852,6 +857,9 @@ fn describe_window_coalesced_with(
         if let Some(existing) = map.get(&key) {
             Err(Arc::clone(existing))
         } else {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Bounded::TimedOut;
+            }
             let flight = Arc::new(DescribeFlight::new());
             map.insert(key, Arc::clone(&flight));
             Ok(flight)
@@ -867,19 +875,55 @@ fn describe_window_coalesced_with(
             };
             let result = describe_live(window_id);
             guard.result = Some(result.clone());
-            result
+            Bounded::Ready(result)
         }
         Err(flight) => {
-            let state = flight
+            let mut state = flight
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let state = flight
-                .done
-                .wait_while(state, |slot| slot.is_none())
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.clone().flatten()
+            while state.is_none() {
+                match deadline {
+                    Some(d) => {
+                        let Some(remaining) = d.checked_duration_since(Instant::now()) else {
+                            return Bounded::TimedOut;
+                        };
+                        if remaining.is_zero() {
+                            return Bounded::TimedOut;
+                        }
+                        let (next, timeout) = flight
+                            .done
+                            .wait_timeout(state, remaining)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state = next;
+                        if state.is_none() && timeout.timed_out() {
+                            return Bounded::TimedOut;
+                        }
+                    }
+                    None => {
+                        state = flight
+                            .done
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                }
+            }
+            Bounded::Ready(state.clone().flatten())
         }
+    }
+}
+
+#[cfg(test)]
+fn describe_window_coalesced_with(
+    flights: &DescribeWindowFlights,
+    window_id: u32,
+    token_of: impl FnOnce(u32) -> (u64, u64),
+    describe_live: impl FnOnce(u32) -> Option<WindowDescription>,
+) -> Option<WindowDescription> {
+    match describe_window_coalesced_with_deadline(flights, window_id, None, token_of, describe_live)
+    {
+        Bounded::Ready(result) => result,
+        Bounded::TimedOut => unreachable!("unbounded describe_window cannot time out"),
     }
 }
 
@@ -888,9 +932,23 @@ fn describe_window_coalesced_with(
 /// WindowServer lookup. A caller arriving after an invalidation starts a fresh
 /// lookup instead of joining the pre-invalidation call.
 pub(crate) fn describe_window_coalesced(window_id: u32) -> Option<WindowDescription> {
-    describe_window_coalesced_with(
+    match describe_window_coalesced_within(window_id, None) {
+        Bounded::Ready(result) => result,
+        Bounded::TimedOut => unreachable!("unbounded describe_window cannot time out"),
+    }
+}
+
+/// Like [`describe_window_coalesced`], returning [`Bounded::TimedOut`] when
+/// `deadline` is reached before starting a lookup or while waiting on an
+/// in-flight leader for `(window_id, token)`.
+pub(crate) fn describe_window_coalesced_within(
+    window_id: u32,
+    deadline: Option<Instant>,
+) -> Bounded<Option<WindowDescription>> {
+    describe_window_coalesced_with_deadline(
         describe_window_flights(),
         window_id,
+        deadline,
         window_description_invalidation_token,
         super::describe_window,
     )
@@ -1276,6 +1334,50 @@ mod tests {
             describe_window_coalesced_with(&flights, 0, |_| panic!("null"), |_| panic!("null")),
             None
         );
+
+        // Expired deadline returns TimedOut without invoking `describe_live`.
+        assert_eq!(
+            describe_window_coalesced_with_deadline(
+                &flights,
+                55,
+                Some(Instant::now() - Duration::from_millis(1)),
+                |_| panic!("expired caller must not read token"),
+                |_| panic!("expired caller must not invoke fetch"),
+            ),
+            Bounded::TimedOut
+        );
+
+        // Follower waiting past deadline wakes with TimedOut while leader stays in flight.
+        let (d_enter_tx, d_enter_rx) = mpsc::channel();
+        let (d_rel_tx, d_rel_rx) = mpsc::channel();
+        let fd = Arc::clone(&flights);
+        let d_leader = std::thread::spawn(move || {
+            describe_window_coalesced_with_deadline(
+                &fd,
+                55,
+                None,
+                |_| (3, 0),
+                move |_| {
+                    d_enter_tx.send(()).unwrap();
+                    d_rel_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    None
+                },
+            )
+        });
+        d_enter_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            describe_window_coalesced_with_deadline(
+                &flights,
+                55,
+                Some(Instant::now() + Duration::from_millis(20)),
+                |_| (3, 0),
+                |_| panic!("coalesced waiter must not invoke fetch"),
+            ),
+            Bounded::TimedOut
+        );
+        d_rel_tx.send(()).unwrap();
+        assert_eq!(d_leader.join().unwrap(), Bounded::Ready(None));
+        assert!(flights.in_flight.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -253,6 +253,68 @@ fn the_copy_path_replaces_files_and_directories() {
     check_replacements(|from, to| move_by_copy(from, to, true).unwrap());
 }
 
+/// Replaces `d` with `a` (a file over a directory) where the swap fails with
+/// `error`, and returns the result.
+fn replace_when_swap_fails(w: &Path, error: fn() -> Error) -> IoResult<()> {
+    replace_entry(&w.join("a"), &w.join("d"), |_, _| Err(error()))
+}
+
+#[test]
+fn a_swap_that_does_not_exist_here_goes_through_a_backup() {
+    let errors: &[fn() -> Error] = &[
+        || ErrorKind::Unsupported.into(),
+        // On one device: an overlay lower-layer directory.
+        || ErrorKind::CrossesDevices.into(),
+        #[cfg(unix)]
+        || Error::from_raw_os_error(libc::EINVAL),
+        #[cfg(unix)]
+        || Error::from_raw_os_error(libc::ENOSYS),
+        #[cfg(unix)]
+        || Error::from_raw_os_error(libc::ENOTSUP),
+        #[cfg(unix)]
+        || Error::from_raw_os_error(libc::EXDEV),
+    ];
+    for error in errors {
+        let tmp = fixture();
+        let w = tmp.path();
+        replace_when_swap_fails(w, *error).unwrap();
+        expect(w, &[("f", "f"), ("d", "a"), ("e", "/"), ("e/old", "old")]);
+    }
+}
+
+/// The backup path would succeed in each case, so an untouched destination
+/// shows that it was not taken.
+#[cfg(unix)]
+#[test]
+fn any_other_swap_error_is_reported_with_both_paths_untouched() {
+    use std::os::unix::fs::MetadataExt as _;
+    let errors: &[fn() -> Error] = &[
+        || Error::from_raw_os_error(libc::EACCES),
+        || Error::from_raw_os_error(libc::EPERM),
+        || Error::from_raw_os_error(libc::ENOENT),
+        || Error::from_raw_os_error(libc::EROFS),
+        || Error::from_raw_os_error(libc::EBUSY),
+        || Error::from_raw_os_error(libc::ENOSPC),
+        || Error::from_raw_os_error(libc::EIO),
+    ];
+    let tmp = fixture();
+    let w = tmp.path();
+    let state = || {
+        let meta = |path: &Path| {
+            let meta = fs::symlink_metadata(path).unwrap();
+            (meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        // The change time of `w` too: a rename and back would show there.
+        (tree(w), meta(w), meta(&w.join("a")), meta(&w.join("d")))
+    };
+    let before = state();
+    for error in errors {
+        let got = replace_when_swap_fails(w, *error).unwrap_err();
+        assert_eq!(got.raw_os_error(), error().raw_os_error());
+        assert_eq!(state(), before, "{got}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn directories_are_swapped_atomically() {
@@ -407,6 +469,85 @@ mod unix {
         // Within one file system a FIFO is renamed like anything else.
         replace(&w.join("d"), &w.join("e")).unwrap();
         assert_eq!(tree(w)["e/pipe"], "special");
+    }
+
+    /// `copy_tree` looks first, so this is a path swapped after that.
+    #[test]
+    fn copying_a_file_refuses_a_link_and_a_fifo() {
+        let tmp = fixture();
+        let w = tmp.path();
+        std::os::unix::fs::symlink("a", w.join("link")).unwrap();
+        let fifo = std::ffi::CString::new(w.join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let before = tree(w);
+
+        let error = copy_file(&w.join("link"), &w.join("copy")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+        // Nothing writes to the FIFO: a blocking open would hang here.
+        let error = copy_file(&w.join("pipe"), &w.join("copy")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let error = copy_file(&w.join("d"), &w.join("copy")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(tree(w), before);
+    }
+
+    #[test]
+    fn copying_a_file_never_writes_through_an_existing_path() {
+        let tmp = fixture();
+        let w = tmp.path();
+        std::os::unix::fs::symlink("f", w.join("link")).unwrap();
+        let before = tree(w);
+        for to in ["f", "link"] {
+            let error = copy_file(&w.join("a"), &w.join(to)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        }
+        assert_eq!(tree(w), before);
+    }
+
+    #[test]
+    fn a_copy_that_keeps_its_owner_keeps_set_id_bits() {
+        let tmp = fixture();
+        let w = tmp.path();
+        // The group is this process's own, which it may set.
+        // SAFETY: no preconditions.
+        let gid = unsafe { libc::getegid() };
+        std::os::unix::fs::chown(w.join("a"), None, Some(gid)).unwrap();
+        chmod(&w.join("a"), 0o4755);
+        copy_file(&w.join("a"), &w.join("copy")).unwrap();
+        assert_eq!(mode(&w.join("copy")), 0o4755);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_copy_keeps_user_attributes() {
+        use crate::filesystem::xattr;
+        use std::os::fd::AsRawFd as _;
+        let tmp = fixture();
+        let w = tmp.path();
+        let values = std::collections::HashMap::from([
+            ("owner".to_owned(), "someone".to_owned()),
+            ("empty".to_owned(), String::new()),
+        ]);
+        let attributes = xattr::Attributes::from_request("user.test.", &values).unwrap();
+        for path in ["d", "d/sub/x"] {
+            let file = fs::File::open(w.join(path)).unwrap();
+            if let Err(status) = xattr::set_on_fd(file.as_raw_fd(), &attributes) {
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+                eprintln!("skipped: {}", status.message());
+                return;
+            }
+        }
+        // Read-only originals: the attributes are stored before the mode.
+        chmod(&w.join("d/sub/x"), 0o440);
+        chmod(&w.join("d"), 0o550);
+        stage_copy(&w.join("d"), &w.join("copy")).unwrap();
+        for path in ["copy", "copy/sub/x"] {
+            assert_eq!(xattr::read(&w.join(path), "user.test.", false), values);
+        }
+        assert!(xattr::read(&w.join("copy/sub"), "user.test.", false).is_empty());
+        chmod(&w.join("d"), 0o750);
+        chmod(&w.join("copy"), 0o750);
     }
 
     #[test]

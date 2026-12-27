@@ -157,9 +157,9 @@ const FIND_FORMAT: &str = "%y\\t%s\\t%m\\t%u\\t%g\\t%T@\\t%l\\t%p\\0";
 const RENAME_SCRIPT: &str = "src=\"$1\"; dst=\"$2\"; \
      [ -e \"$src\" ] || [ -L \"$src\" ] || exit 44; \
      if [ -d \"$dst\" ] && [ ! -L \"$dst\" ]; then exit 17; fi; \
-     if [ \"$(dirname \"$src\")\" -ef \"$(dirname \"$dst\")\" ] && [ \"$(basename \"$src\")\" = \"$(basename \"$dst\")\" ]; then exit 0; fi; \
-     d=$(dirname \"$dst\"); top=\"\"; q=\"$d\"; while [ ! -e \"$q\" ]; do top=\"$q\"; q=$(dirname \"$q\"); done; \
-     mkdir -p -- \"$d\" || exit 1; [ -z \"$top\" ] || [ \"$3\" = root ] || chown -R \"$3\": \"$top\"; \
+     if [ \"$(dirname -- \"$src\")\" -ef \"$(dirname -- \"$dst\")\" ] && [ \"$(basename -- \"$src\")\" = \"$(basename -- \"$dst\")\" ]; then exit 0; fi; \
+     d=$(dirname -- \"$dst\"); top=\"\"; q=\"$d\"; while [ ! -e \"$q\" ]; do top=\"$q\"; q=$(dirname -- \"$q\"); done; \
+     mkdir -p -- \"$d\" || exit 1; [ -z \"$top\" ] || [ \"$3\" = root ] || chown -R -- \"$3\": \"$top\"; \
      mv -f -T -- \"$src\" \"$dst\"";
 
 /// A failed script: `None` when the guest cannot run it (use the native
@@ -742,6 +742,16 @@ mod tests {
         assert_eq!(rename("d/a", "d"), Some(17));
         assert_eq!(rename("missing", "d/a"), Some(44));
         assert_eq!(std::fs::read_to_string(dir.join("d/a")).unwrap(), "kept");
+        // A leading dash is part of a name, not an option.
+        std::fs::create_dir(dir.join("-d")).unwrap();
+        std::fs::write(dir.join("-d/-a"), "dash").unwrap();
+        let out = std::process::Command::new("sh")
+            .current_dir(dir)
+            .args(["-c", RENAME_SCRIPT, "sh", "-d/-a", "-d/-a", "root"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
     }
 
     #[test]

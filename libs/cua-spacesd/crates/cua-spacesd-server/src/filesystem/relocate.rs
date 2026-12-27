@@ -237,6 +237,16 @@ fn commit(from: &Path, to: &Path, overwrite: bool) -> IoResult<()> {
     if !is_directory_entry(&old) && !is_directory_entry(&std::fs::symlink_metadata(from)?) {
         return std::fs::rename(from, to);
     }
+    replace_entry(from, to, exchange)
+}
+
+/// Replaces `to` with `from` where a directory is involved: swaps them with
+/// `exchange`, or goes through a backup where that does not exist.
+fn replace_entry(
+    from: &Path,
+    to: &Path,
+    exchange: impl Fn(&Path, &Path) -> IoResult<()>,
+) -> IoResult<()> {
     match exchange(from, to) {
         // The old destination is now at `from`: hide it, then delete it.
         Ok(()) => {
@@ -254,13 +264,30 @@ fn commit(from: &Path, to: &Path, overwrite: bool) -> IoResult<()> {
             discard(&old);
             Ok(())
         }
-        Err(e)
-            if e.kind() == ErrorKind::CrossesDevices
-                && Entry::probe(from)?.id.device != Entry::probe(to)?.id.device =>
-        {
-            Err(e)
+        Err(e) if cannot_exchange(&e, from, to)? => replace_with_backup(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `exchange` failed because these two can never be swapped here,
+/// while plain renames may still work. Any other error, such as a missing
+/// permission, would stop those too.
+fn cannot_exchange(error: &Error, from: &Path, to: &Path) -> IoResult<bool> {
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+    ) {
+        return Ok(true);
+    }
+    match error.kind() {
+        ErrorKind::Unsupported => Ok(true),
+        // Within one file system: an overlay lower-layer directory (see
+        // `replace_with_backup`).
+        ErrorKind::CrossesDevices => {
+            Ok(Entry::probe(from)?.id.device == Entry::probe(to)?.id.device)
         }
-        Err(_) => replace_with_backup(from, to),
+        _ => Ok(false),
     }
 }
 
@@ -402,7 +429,7 @@ fn stage_copy(from: &Path, to: &Path) -> IoResult<()> {
 
 /// A copied directory: private and writable until it is finished.
 struct CopiedDir {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     from: PathBuf,
     to: PathBuf,
     meta: Metadata,
@@ -425,7 +452,7 @@ fn copy_tree(from: &Path, to: &Path, directories: &mut Vec<CopiedDir>) -> IoResu
             copy_tree(&entry.path(), &to.join(entry.file_name()), directories)?;
         }
         directories.push(CopiedDir {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             from: from.to_path_buf(),
             to: to.to_path_buf(),
             meta,
@@ -434,77 +461,125 @@ fn copy_tree(from: &Path, to: &Path, directories: &mut Vec<CopiedDir>) -> IoResu
     } else if meta.file_type().is_symlink() {
         #[cfg(unix)]
         {
+            use std::os::unix::fs::MetadataExt as _;
             std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
-            keep_owner(to, &meta);
+            // Only root may; a link has no mode that depends on it.
+            let _ = std::os::unix::fs::lchown(to, Some(meta.uid()), Some(meta.gid()));
             Ok(())
         }
-        #[cfg(not(unix))]
-        std::fs::copy(from, to).map(|_| ())
+        #[cfg(windows)]
+        {
+            let target = std::fs::read_link(from)?;
+            if is_directory_entry(&meta) {
+                std::os::windows::fs::symlink_dir(&target, to)
+            } else {
+                std::os::windows::fs::symlink_file(&target, to)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(ErrorKind::Unsupported.into())
     } else if meta.is_file() {
-        copy_file(from, to, &meta)
+        copy_file(from, to)
     } else {
         // Opening a FIFO or a device could block for good.
-        Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "{} is not a file, directory or symbolic link and cannot be moved to another file system",
-                from.display()
-            ),
-        ))
+        Err(not_copyable(from))
     }
 }
 
+/// Copies the regular file `from` to the new path `to`.
+///
+/// Content, owner and mode go through the two open files, so a path swapped
+/// meanwhile cannot redirect them. The copy is private until it has its owner:
+/// only then does it get the original's mode, which may have set-ID bits.
 #[cfg(unix)]
-fn copy_file(from: &Path, to: &Path, meta: &Metadata) -> IoResult<()> {
+fn copy_file(from: &Path, to: &Path) -> IoResult<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    // Created exclusively, and kept open: the copy may end up unwritable.
-    let file = std::fs::OpenOptions::new()
+    // Not blocking: `from` may have become a FIFO since it was looked at.
+    let mut src = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(from)?;
+    let meta = src.metadata()?;
+    if !meta.is_file() {
+        return Err(not_copyable(from));
+    }
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(to)?;
-    std::fs::copy(from, to)?;
-    #[cfg(target_os = "linux")]
+    std::io::copy(&mut src, &mut file)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     super::xattr::copy_user(from, &file);
-    let owned = keep_owner(to, meta);
-    file.set_permissions(permissions(meta, owned))?;
+    let owned = keep_open_owner(&file, &meta);
+    file.set_permissions(permissions(&meta, owned))?;
     if let Ok(modified) = meta.modified() {
         let _ = file.set_modified(modified);
     }
     file.sync_all()
 }
 
+/// Copies the regular file `from` to the new path `to`.
 #[cfg(not(unix))]
-fn copy_file(from: &Path, to: &Path, _meta: &Metadata) -> IoResult<()> {
-    std::fs::copy(from, to)?;
-    // Flushing needs write access, which a read-only file does not give.
-    match std::fs::OpenOptions::new().write(true).open(to) {
-        Ok(file) => file.sync_all(),
-        Err(_) => Ok(()),
+fn copy_file(from: &Path, to: &Path) -> IoResult<()> {
+    let mut src = std::fs::File::open(from)?;
+    let meta = src.metadata()?;
+    if !meta.is_file() {
+        return Err(not_copyable(from));
     }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut src, &mut file)?;
+    if let Ok(modified) = meta.modified() {
+        let _ = file.set_modified(modified);
+    }
+    file.sync_all()?;
+    // Last: this may make the copy read-only.
+    file.set_permissions(meta.permissions())
+}
+
+fn not_copyable(path: &Path) -> Error {
+    Error::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "{} is not a file, directory or symbolic link and cannot be moved to another file system",
+            path.display()
+        ),
+    )
 }
 
 impl CopiedDir {
     /// Gives the copy its attributes, once its content is complete.
+    #[cfg(unix)]
     fn finish(&self) -> IoResult<()> {
-        sync_dir(&self.to);
-        #[cfg(target_os = "linux")]
-        if let Ok(dir) = std::fs::File::open(&self.to) {
-            super::xattr::copy_user(&self.from, &dir);
-        }
-        #[cfg(unix)]
-        let permissions = permissions(&self.meta, keep_owner(&self.to, &self.meta));
-        #[cfg(not(unix))]
-        let permissions = self.meta.permissions();
-        std::fs::set_permissions(&self.to, permissions)
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.to)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        super::xattr::copy_user(&self.from, &dir);
+        let owned = keep_open_owner(&dir, &self.meta);
+        dir.set_permissions(permissions(&self.meta, owned))?;
+        // Not every file system can flush a directory.
+        let _ = dir.sync_all();
+        Ok(())
+    }
+
+    /// Gives the copy its attributes, once its content is complete.
+    #[cfg(not(unix))]
+    fn finish(&self) -> IoResult<()> {
+        std::fs::set_permissions(&self.to, self.meta.permissions())
     }
 }
 
-/// Gives a copy the original's owner where this process may (as root).
+/// Gives an open copy the original's owner where this process may (as root).
 #[cfg(unix)]
-fn keep_owner(path: &Path, meta: &Metadata) -> bool {
+fn keep_open_owner(copy: &std::fs::File, meta: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    std::os::unix::fs::lchown(path, Some(meta.uid()), Some(meta.gid())).is_ok()
+    std::os::unix::fs::fchown(copy, Some(meta.uid()), Some(meta.gid())).is_ok()
 }
 
 /// The permissions of a copy. Without the original's owner, set-user-ID and
@@ -598,17 +673,18 @@ fn rename_flags(from: &Path, to: &Path, flags: libc::c_uint) -> IoResult<()> {
     // SAFETY: NUL-terminated strings that outlive the call.
     #[cfg(target_os = "macos")]
     let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) };
-    // The raw call: not every libc has the wrapper.
+    // The raw call: not every libc has the wrapper. It reads its variadic
+    // arguments as `long`, so the integers are passed as that.
     // SAFETY: as above.
     #[cfg(target_os = "linux")]
     let rc = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
+            libc::AT_FDCWD as libc::c_long,
             from.as_ptr(),
-            libc::AT_FDCWD,
+            libc::AT_FDCWD as libc::c_long,
             to.as_ptr(),
-            flags,
+            flags as libc::c_long,
         )
     };
     if rc == 0 {

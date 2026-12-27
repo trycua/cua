@@ -19,8 +19,8 @@ REPO = 'trycua/cua'
 NUMBER = 10414
 SHA = 'a' * 40
 QUEUE = f'refs/heads/gh-readonly-queue/main/pr-{NUMBER}-' + 'b' * 40
-OSWORLD_BRANCH = 'chore/bench-osworld-catalog-20261224-1234567'
-WEB_BRANCH = 'chore/bench-web-catalog-20261224-abcdef0'
+OSWORLD_BRANCH = 'images/bench-osworld-catalog'
+WEB_BRANCH = 'images/bench-web-catalog'
 SANDBOX_IMAGES = 'libs/images/sandbox-images.json'
 BENCH_IMAGES_PY = 'libs/cua-bench/cua_bench/images.py'
 OSWORLD_LOCK = 'libs/images/bench/osworld/lock.json'
@@ -127,7 +127,7 @@ def test_cross_bench_lockfile_is_refused():
 
 def test_the_allowlist_and_branch_match_the_workflow():
     workflow = (ROOT / '.github/workflows/cd-bench-images.yml').read_text()
-    assert 'branch="chore/bench-$BENCH-catalog-$STAMP"' in workflow
+    assert 'branch="images/bench-$BENCH-catalog"' in workflow
     assert 'options: [web, osworld]' in workflow
     assert 'files=(libs/images/sandbox-images.json "$lock" libs/cua-bench/cua_bench/images.py)' in workflow
     for path in (SANDBOX_IMAGES, BENCH_IMAGES_PY, OSWORLD_LOCK, WEB_LOCK):
@@ -135,19 +135,19 @@ def test_the_allowlist_and_branch_match_the_workflow():
 
 
 @pytest.mark.parametrize('ref', [
-    'chore/bench-android-catalog-20261224-1234567',
-    'chore/bench-osworld-catalog-2026122-1234567',
-    'chore/bench-osworld-catalog-202612240-1234567',
-    'chore/bench-osworld-catalog-20261224-123456',
-    'chore/bench-osworld-catalog-20261224-12345678',
-    'chore/bench-osworld-catalog-20261224-123456g',
-    'chore/bench-osworld-catalog-20261224-ABCDEF0',
-    'chore/bench-osworld-catalog-20261224-1234567-extra',
-    'chore/bench-osworld-catalog-20261224-1234567/x',
-    'chore/bench-osworld-catalog-20261224-1234567\n',
-    'chore/bench-osworld-catalog-\u0662\u0660\u0662\u0666\u0661\u0662\u0662\u0664-1234567',
-    'feat/chore/bench-osworld-catalog-20261224-1234567',
-    'CHORE/bench-osworld-catalog-20261224-1234567',
+    'images/bench-android-catalog',
+    'images/bench-osworld-catalog-20261224-1234567',
+    'images/bench-web-catalog-20261224-abcdef0',
+    'chore/bench-osworld-catalog-20261224-1234567',
+    'chore/bench-osworld-catalog',
+    'images/bench-osworld-catalog-extra',
+    'images/bench-osworld-catalog/x',
+    'images/bench-osworld-catalog\n',
+    'images/bench-osworld-catalog-\u0662',
+    'images/bench-OSWORLD-catalog',
+    'feat/images/bench-osworld-catalog',
+    'IMAGES/bench-osworld-catalog',
+    'images/pins',
     '',
     None,
 ])

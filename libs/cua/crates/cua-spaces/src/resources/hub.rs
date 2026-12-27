@@ -16,8 +16,9 @@ use super::{
 use crate::Spaces;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 /// How long one Space gets to answer `Metrics` in a sample.
 const METRICS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -62,7 +63,24 @@ struct Shared {
     hidden: usize,
     lease_until: Option<Instant>,
     running: bool,
+    /// A caller asked for a fresh sample now (new remote disk answers or a
+    /// watch turning visible), bypassing the remaining tick wait.
+    refresh: bool,
+    /// A watcher needs an initial snapshot younger than
+    /// `VISIBLE_TICK + MAX_AGE`, even when the loop runs on `HIDDEN_TICK`.
+    needs_initial: bool,
     last: Option<(Arc<Resources>, Instant)>,
+}
+
+/// What the sampling task should do next.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// Nobody is interested; `running` has been cleared.
+    Stop,
+    /// Take a sample now.
+    Sample,
+    /// Wait up to this long (or until woken) before checking again.
+    Sleep(Duration),
 }
 
 impl Shared {
@@ -77,6 +95,68 @@ impl Shared {
         } else {
             None
         }
+    }
+
+    /// Caps a sleep duration at `lease_until` when only a poll lease keeps the
+    /// loop alive, so the task exits promptly when the lease expires.
+    fn cap_sleep(&self, now: Instant, wait: Duration) -> Duration {
+        if self.visible == 0
+            && self.hidden == 0
+            && let Some(until) = self.lease_until
+        {
+            wait.min(until.saturating_duration_since(now))
+        } else {
+            wait
+        }
+    }
+
+    /// Decides the sampling task's next action and updates loop state under
+    /// the `shared` lock.
+    fn next_step(&mut self, now: Instant) -> Step {
+        let Some(tick) = self.tick(now) else {
+            self.running = false;
+            self.refresh = false;
+            self.needs_initial = false;
+            return Step::Stop;
+        };
+        let age = self
+            .last
+            .as_ref()
+            .map(|(_, at)| now.saturating_duration_since(*at));
+        if age.is_some_and(|a| a < VISIBLE_TICK + MAX_AGE) {
+            self.needs_initial = false;
+        }
+        if std::mem::take(&mut self.needs_initial) {
+            self.refresh = false;
+            return Step::Sample;
+        }
+        if self.refresh {
+            if let Some(wait) = age
+                .and_then(|a| SAME_SAMPLE.checked_sub(a))
+                .filter(|w| !w.is_zero())
+            {
+                return Step::Sleep(self.cap_sleep(now, wait));
+            }
+            self.refresh = false;
+            return Step::Sample;
+        }
+        let Some(age) = age else {
+            return Step::Sample;
+        };
+        match tick.checked_sub(age) {
+            Some(remaining) if !remaining.is_zero() => Step::Sleep(self.cap_sleep(now, remaining)),
+            _ => Step::Sample,
+        }
+    }
+}
+
+trait Collector {
+    fn collect(&self, st: &mut Sampler) -> impl Future<Output = Resources> + Send;
+}
+
+impl Collector for Spaces {
+    fn collect(&self, st: &mut Sampler) -> impl Future<Output = Resources> + Send {
+        self.collect_resources(st, Measure::ALL, false)
     }
 }
 
@@ -125,12 +205,149 @@ impl Hub {
 
     /// Something new to sample: wakes the sampling task, if one runs.
     pub(super) fn wake(&self) {
-        self.wake.notify_one();
+        let mut s = self.shared.lock().expect("hub");
+        if s.running {
+            s.refresh = true;
+            drop(s);
+            self.wake.notify_one();
+        }
     }
 
     fn publish(&self, snap: Arc<Resources>) {
         self.shared.lock().expect("hub").last = Some((snap.clone(), Instant::now()));
         self.tx.send_replace(Some(snap));
+    }
+
+    async fn resources_with(
+        &self,
+        visible: bool,
+        collector: &(impl Collector + Sync),
+        start_loop: impl FnOnce() + Send,
+    ) -> Arc<Resources> {
+        let reuse = if visible {
+            VISIBLE_TICK + MAX_AGE
+        } else {
+            MAX_AGE
+        };
+        let snap = if let Some((snap, at)) = self.cached()
+            && at.elapsed() < reuse
+        {
+            snap
+        } else {
+            self.sample_with(collector).await
+        };
+        if visible {
+            self.shared.lock().expect("hub").lease_until = Some(Instant::now() + POLL_LEASE);
+            start_loop();
+        }
+        snap
+    }
+
+    fn watch_with(self: &Arc<Self>, visible: bool, start_loop: impl FnOnce()) -> ResourceWatch {
+        let now = Instant::now();
+        {
+            let mut s = self.shared.lock().expect("hub");
+            if visible {
+                s.visible += 1;
+            } else {
+                s.hidden += 1;
+            }
+            if s.last
+                .as_ref()
+                .is_none_or(|(_, at)| now.saturating_duration_since(*at) >= VISIBLE_TICK + MAX_AGE)
+            {
+                s.needs_initial = true;
+            }
+        }
+        start_loop();
+        ResourceWatch {
+            rx: self.tx.subscribe(),
+            hub: Arc::clone(self),
+            visible,
+            sent: None,
+            level: DiskLevel::Ok,
+            pending: VecDeque::new(),
+            first: true,
+        }
+    }
+
+    fn ensure_loop<F, Fut>(self: &Arc<Self>, sample: F)
+    where
+        F: FnMut() -> Option<Fut> + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        {
+            let mut s = self.shared.lock().expect("hub");
+            if s.running {
+                drop(s);
+                self.wake.notify_one();
+                return;
+            }
+            s.running = true;
+        }
+        tokio::spawn(run_loop(Arc::clone(self), sample));
+    }
+
+    async fn sample_with(&self, collector: &(impl Collector + Sync)) -> Arc<Resources> {
+        let entered = Instant::now();
+        let mut st = self.sampler.lock().await;
+        if let Some((snap, at)) = self.cached()
+            && (at >= entered || at.elapsed() < SAME_SAMPLE)
+        {
+            return snap;
+        }
+        let snap = Arc::new(collector.collect(&mut st).await);
+        self.publish(snap.clone());
+        snap
+    }
+}
+
+/// Clears `shared.running` if `run_loop` exits without disarming (for example
+/// on `sample()` returning `None`, a panic, or task abort).
+struct RunningGuard {
+    hub: Arc<Hub>,
+    armed: bool,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.hub
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .running = false;
+        }
+    }
+}
+
+async fn run_loop<F, Fut>(hub: Arc<Hub>, mut sample: F)
+where
+    F: FnMut() -> Option<Fut>,
+    Fut: Future<Output = ()>,
+{
+    let mut guard = RunningGuard {
+        hub: Arc::clone(&hub),
+        armed: true,
+    };
+    loop {
+        let step = hub.shared.lock().expect("hub").next_step(Instant::now());
+        match step {
+            Step::Stop => {
+                guard.armed = false;
+                return;
+            }
+            Step::Sample => {
+                let Some(fut) = sample() else { return };
+                fut.await;
+            }
+            Step::Sleep(delay) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = hub.wake.notified() => {}
+                }
+            }
+        }
     }
 }
 
@@ -157,19 +374,29 @@ impl ResourceWatch {
             }
             let snap = if self.first {
                 self.first = false;
-                // A snapshot a moment old is the start; otherwise the one
-                // the sample this watcher woke is about to publish.
-                let fresh = self
-                    .hub
-                    .cached()
-                    .filter(|(_, at)| at.elapsed() < VISIBLE_TICK + MAX_AGE)
-                    .map(|(s, _)| s);
-                match fresh {
-                    Some(s) => {
-                        self.rx.borrow_and_update();
-                        s
+                // A snapshot a moment old is the start; otherwise ask the loop
+                // for an initial sample and wait for it.
+                let fresh = {
+                    let mut s = self.hub.shared.lock().expect("hub");
+                    match &s.last {
+                        Some((snap, at)) if at.elapsed() < VISIBLE_TICK + MAX_AGE => {
+                            Some(Arc::clone(snap))
+                        }
+                        _ => {
+                            s.needs_initial = true;
+                            None
+                        }
                     }
-                    None => self.next_published().await?,
+                };
+                match fresh {
+                    Some(s) => match self.rx.borrow_and_update().clone() {
+                        Some(latest) if latest.sequence >= s.sequence => latest,
+                        _ => s,
+                    },
+                    None => {
+                        self.hub.wake.notify_one();
+                        self.next_published().await?
+                    }
                 }
             } else {
                 self.next_published().await?
@@ -218,6 +445,7 @@ impl ResourceWatch {
             if visible {
                 s.hidden = s.hidden.saturating_sub(1);
                 s.visible += 1;
+                s.refresh = true;
             } else {
                 s.visible = s.visible.saturating_sub(1);
                 s.hidden += 1;
@@ -249,22 +477,12 @@ impl Spaces {
     /// [`POLL_LEASE`], so the daemon samples every [`VISIBLE_TICK`]: call
     /// it every 10 s while the window is visible.
     pub async fn resources(&self, visible: bool) -> crate::Result<Resources> {
-        let hub = self.inner.resources.clone();
-        if visible {
-            hub.shared.lock().expect("hub").lease_until = Some(Instant::now() + POLL_LEASE);
-            self.ensure_resources_loop();
-        }
-        let reuse = if visible {
-            VISIBLE_TICK + MAX_AGE
-        } else {
-            MAX_AGE
-        };
-        if let Some((snap, at)) = hub.cached()
-            && at.elapsed() < reuse
-        {
-            return Ok((*snap).clone());
-        }
-        Ok((*self.sample_resources().await).clone())
+        let snap = self
+            .inner
+            .resources
+            .resources_with(visible, self, || self.ensure_resources_loop())
+            .await;
+        Ok((*snap).clone())
     }
 
     /// One sample taken now, outside the shared sampler: for a command that
@@ -281,77 +499,26 @@ impl Spaces {
     /// A subscription to resource events ([`ResourceWatch`]). `visible` says
     /// a window shows the numbers now ([`ResourceWatch::set_visible`]).
     pub fn watch_resources(&self, visible: bool) -> ResourceWatch {
-        let hub = self.inner.resources.clone();
-        {
-            let mut s = hub.shared.lock().expect("hub");
-            if visible {
-                s.visible += 1;
-            } else {
-                s.hidden += 1;
-            }
-        }
-        self.ensure_resources_loop();
-        ResourceWatch {
-            rx: hub.tx.subscribe(),
-            hub,
-            visible,
-            sent: None,
-            level: DiskLevel::Ok,
-            pending: VecDeque::new(),
-            first: true,
-        }
+        self.inner
+            .resources
+            .watch_with(visible, || self.ensure_resources_loop())
     }
 
     /// Starts the sampling task when none runs; wakes it when one does.
     fn ensure_resources_loop(&self) {
-        let hub = self.inner.resources.clone();
-        {
-            let mut s = hub.shared.lock().expect("hub");
-            if s.running {
-                drop(s);
-                hub.wake.notify_one();
-                return;
-            }
-            s.running = true;
-        }
         let weak = Arc::downgrade(&self.inner);
-        tokio::spawn(async move {
-            loop {
-                let tick = {
-                    let mut s = hub.shared.lock().expect("hub");
-                    match s.tick(Instant::now()) {
-                        Some(t) => t,
-                        None => {
-                            s.running = false;
-                            return;
-                        }
-                    }
-                };
-                {
-                    let Some(inner) = weak.upgrade() else { return };
-                    Spaces { inner }.sample_resources().await;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(tick) => {}
-                    _ = hub.wake.notified() => {}
-                }
-            }
+        self.inner.resources.ensure_loop(move || {
+            let inner = weak.upgrade()?;
+            Some(async move {
+                Spaces { inner }.sample_resources().await;
+            })
         });
     }
 
     /// Samples now (one sample at a time; a caller that waited gets the
     /// sample taken meanwhile).
     pub(crate) async fn sample_resources(&self) -> Arc<Resources> {
-        let hub = self.inner.resources.clone();
-        let mut st = hub.sampler.lock().await;
-        if let Some((snap, at)) = hub.cached()
-            && at.elapsed() < SAME_SAMPLE
-        {
-            return snap;
-        }
-        let snap = Arc::new(self.collect_resources(&mut st, Measure::ALL, false).await);
-        hub.publish(snap.clone());
-        snap
+        self.inner.resources.sample_with(self).await
     }
 
     async fn lume_facts(&self, st: &mut Sampler) -> Vec<LumeFacts> {
@@ -751,4 +918,513 @@ async fn lume_facts() -> Vec<LumeFacts> {
             name: v.name,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeCollector {
+        count: AtomicUsize,
+        delay: Duration,
+        gate: Option<(Notify, Notify)>,
+    }
+
+    impl FakeCollector {
+        fn new(delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                count: AtomicUsize::new(0),
+                delay,
+                gate: None,
+            })
+        }
+
+        fn gated() -> Arc<Self> {
+            Arc::new(Self {
+                count: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+                gate: Some((Notify::new(), Notify::new())),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Collector for FakeCollector {
+        async fn collect(&self, st: &mut Sampler) -> Resources {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if let Some((entered, release)) = &self.gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            st.sequence += 1;
+            Resources {
+                sequence: st.sequence,
+                ..Default::default()
+            }
+        }
+    }
+
+    fn start_loop(hub: &Arc<Hub>, collector: &Arc<FakeCollector>) {
+        let weak = Arc::downgrade(hub);
+        let collector = Arc::clone(collector);
+        hub.ensure_loop(move || {
+            let hub = weak.upgrade()?;
+            let collector = Arc::clone(&collector);
+            Some(async move {
+                hub.sample_with(collector.as_ref()).await;
+            })
+        });
+    }
+
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_visible_does_not_take_an_immediate_duplicate_sample() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(SAME_SAMPLE + Duration::from_millis(300));
+
+        let polled = hub
+            .resources_with(true, collector.as_ref(), || start_loop(&hub, &collector))
+            .await;
+        assert_eq!(polled.sequence, 1);
+        assert_eq!(collector.count(), 1);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        let again = hub.resources_with(false, collector.as_ref(), || {}).await;
+        assert_eq!(again.sequence, 1);
+        assert_eq!(collector.count(), 1);
+
+        // Next periodic sample runs once VISIBLE_TICK has elapsed.
+        tokio::time::advance(VISIBLE_TICK - Duration::from_secs(2)).await;
+        settle().await;
+        assert_eq!(collector.count(), 2);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        let next = hub.resources_with(false, collector.as_ref(), || {}).await;
+        assert_eq!(next.sequence, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_visible_delayed_loop_start_past_same_sample_skips_duplicate() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+
+        let polled = hub.resources_with(true, collector.as_ref(), || {}).await;
+        assert_eq!(polled.sequence, 1);
+
+        // Simulate the spawned loop only starting past SAME_SAMPLE.
+        let delay = SAME_SAMPLE + Duration::from_millis(300);
+        tokio::time::advance(delay).await;
+        start_loop(&hub, &collector);
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        let again = hub.resources_with(false, collector.as_ref(), || {}).await;
+        assert_eq!(again.sequence, 1);
+
+        tokio::time::advance(VISIBLE_TICK - delay).await;
+        settle().await;
+        assert_eq!(collector.count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resources_visible_cached_hit_and_lease_renewal_do_not_resample_early() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+        let step = SAME_SAMPLE + Duration::from_millis(300);
+
+        let first = hub.resources_with(false, collector.as_ref(), || {}).await;
+        assert_eq!(first.sequence, 1);
+        assert!(!hub.shared.lock().unwrap().running);
+
+        tokio::time::advance(step).await;
+        let hit = hub
+            .resources_with(true, collector.as_ref(), || start_loop(&hub, &collector))
+            .await;
+        assert_eq!(hit.sequence, 1);
+        tokio::time::advance(step).await;
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        let renewed = hub
+            .resources_with(true, collector.as_ref(), || start_loop(&hub, &collector))
+            .await;
+        assert_eq!(renewed.sequence, 1);
+        tokio::time::advance(step).await;
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        tokio::time::advance(VISIBLE_TICK - step * 3).await;
+        settle().await;
+        assert_eq!(collector.count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_sample_waiter_reuses_sample_published_while_waiting() {
+        let hub = Hub::new();
+        let collector = FakeCollector::gated();
+
+        let hub_a = Arc::clone(&hub);
+        let col_a = Arc::clone(&collector);
+        let task_a = tokio::spawn(async move { hub_a.sample_with(col_a.as_ref()).await });
+        collector.gate.as_ref().unwrap().0.notified().await;
+
+        let mut fut_b = Box::pin(hub.sample_with(collector.as_ref()));
+        assert!(fut_b.as_mut().now_or_never().is_none());
+
+        collector.gate.as_ref().unwrap().1.notify_one();
+        let snap_a = task_a.await.unwrap();
+        assert_eq!(snap_a.sequence, 1);
+
+        // Even if the waiter resumes after SAME_SAMPLE, it reuses snap_a.
+        tokio::time::advance(SAME_SAMPLE + Duration::from_millis(300)).await;
+        let snap_b = fut_b.await;
+        assert_eq!(snap_b.sequence, 1);
+        assert_eq!(collector.count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_started_while_sample_in_flight_does_not_duplicate_after_delay() {
+        let hub = Hub::new();
+        let collector = FakeCollector::gated();
+
+        let hub_a = Arc::clone(&hub);
+        let col_a = Arc::clone(&collector);
+        let task_a = tokio::spawn(async move { hub_a.sample_with(col_a.as_ref()).await });
+        collector.gate.as_ref().unwrap().0.notified().await;
+
+        let mut watch = hub.watch_with(true, || {});
+        collector.gate.as_ref().unwrap().1.notify_one();
+        assert_eq!(task_a.await.unwrap().sequence, 1);
+
+        tokio::time::advance(SAME_SAMPLE + Duration::from_millis(300)).await;
+        start_loop(&hub, &collector);
+        settle().await;
+        assert_eq!(collector.count(), 1);
+        assert!(!hub.shared.lock().unwrap().needs_initial);
+
+        let before = Instant::now();
+        let Some(ResourcesEvent::Snapshot(snap)) = watch.next().await else {
+            panic!("expected initial snapshot");
+        };
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(snap.sequence, 1);
+        assert_eq!(collector.count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_samples_promptly_when_empty_or_stale_and_honors_wake_and_visibility() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+        let step = SAME_SAMPLE + Duration::from_millis(300);
+
+        let before = Instant::now();
+        let mut watch = hub.watch_with(true, || start_loop(&hub, &collector));
+        let Some(ResourcesEvent::Snapshot(snap)) = watch.next().await else {
+            panic!("expected initial snapshot");
+        };
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(snap.sequence, 1);
+        assert_eq!(collector.count(), 1);
+
+        // Hiding a watch does not resample; showing it again refreshes.
+        tokio::time::advance(step).await;
+        watch.set_visible(false);
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        watch.set_visible(true);
+        settle().await;
+        assert_eq!(collector.count(), 2);
+
+        // An explicit wake (new remote disk answers) triggers a sample.
+        tokio::time::advance(step).await;
+        hub.wake();
+        settle().await;
+        assert_eq!(collector.count(), 3);
+
+        tokio::time::advance(step).await;
+        drop(watch);
+        settle().await;
+        assert!(!hub.shared.lock().unwrap().running);
+        assert_eq!(collector.count(), 3);
+
+        // A hidden watch started with a snapshot older than VISIBLE_TICK + MAX_AGE
+        // samples immediately instead of waiting for HIDDEN_TICK.
+        tokio::time::advance(VISIBLE_TICK + MAX_AGE + Duration::from_secs(1)).await;
+        let before = Instant::now();
+        let mut hidden = hub.watch_with(false, || start_loop(&hub, &collector));
+        let Some(ResourcesEvent::Snapshot(snap)) = hidden.next().await else {
+            panic!("expected fresh snapshot for hidden watch");
+        };
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(snap.sequence, 4);
+        assert_eq!(collector.count(), 4);
+
+        // A second hidden watch within the reuse window shares that snapshot.
+        tokio::time::advance(step).await;
+        let before = Instant::now();
+        let mut hidden2 = hub.watch_with(false, || start_loop(&hub, &collector));
+        let Some(ResourcesEvent::Snapshot(snap2)) = hidden2.next().await else {
+            panic!("expected cached snapshot for second hidden watch");
+        };
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(snap2.sequence, 4);
+        assert_eq!(collector.count(), 4);
+
+        // If a hidden watch was created while the snapshot was still fresh
+        // and only polled once it went stale, next() wakes the loop itself.
+        let mut hidden3 = hub.watch_with(false, || start_loop(&hub, &collector));
+        tokio::time::advance(VISIBLE_TICK + MAX_AGE).await;
+        let before = Instant::now();
+        let Some(ResourcesEvent::Snapshot(snap3)) = hidden3.next().await else {
+            panic!("expected refreshed snapshot after snapshot expired");
+        };
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(snap3.sequence, 5);
+        assert_eq!(collector.count(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hidden_loop_transitions_to_visible_tick_and_exits_when_lease_expires() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+
+        let hidden = hub.watch_with(false, || start_loop(&hub, &collector));
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        // Snapshot is still within VISIBLE_TICK + MAX_AGE for the poll,
+        // but older than VISIBLE_TICK so the loop refreshes promptly.
+        tokio::time::advance(VISIBLE_TICK + Duration::from_secs(2)).await;
+        let polled = hub
+            .resources_with(true, collector.as_ref(), || start_loop(&hub, &collector))
+            .await;
+        assert_eq!(polled.sequence, 1);
+        settle().await;
+        assert_eq!(collector.count(), 2);
+
+        // Dropping the watch while leased does not force a sample.
+        tokio::time::advance(SAME_SAMPLE + Duration::from_millis(300)).await;
+        drop(hidden);
+        settle().await;
+        assert_eq!(collector.count(), 2);
+        assert!(hub.shared.lock().unwrap().running);
+
+        tokio::time::advance(POLL_LEASE).await;
+        settle().await;
+        assert!(!hub.shared.lock().unwrap().running);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_clears_running_on_none_and_abort() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+        let _watch = hub.watch_with(true, || {
+            hub.ensure_loop(|| Option::<std::future::Ready<()>>::None);
+        });
+        settle().await;
+        assert!(!hub.shared.lock().unwrap().running);
+
+        start_loop(&hub, &collector);
+        settle().await;
+        assert!(hub.shared.lock().unwrap().running);
+        assert_eq!(collector.count(), 1);
+
+        // Aborting a task mid-sample also clears running so a new loop can start.
+        let hub = Hub::new();
+        let gated = FakeCollector::gated();
+        let _watch = hub.watch_with(true, || {});
+        hub.shared.lock().unwrap().running = true;
+        let hub_task = Arc::clone(&hub);
+        let hub_sample = Arc::clone(&hub);
+        let col_sample = Arc::clone(&gated);
+        let handle = tokio::spawn(run_loop(hub_task, move || {
+            let hub = Arc::clone(&hub_sample);
+            let collector = Arc::clone(&col_sample);
+            Some(async move {
+                hub.sample_with(collector.as_ref()).await;
+            })
+        }));
+        gated.gate.as_ref().unwrap().0.notified().await;
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(!hub.shared.lock().unwrap().running);
+
+        let fresh = FakeCollector::new(Duration::ZERO);
+        start_loop(&hub, &fresh);
+        settle().await;
+        assert!(hub.shared.lock().unwrap().running);
+        assert_eq!(fresh.count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_while_stopped_does_not_force_duplicate_on_later_visible_poll() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+        let step = SAME_SAMPLE + Duration::from_millis(300);
+
+        hub.wake();
+        assert!(!hub.shared.lock().unwrap().refresh);
+
+        let polled = hub
+            .resources_with(true, collector.as_ref(), || start_loop(&hub, &collector))
+            .await;
+        assert_eq!(polled.sequence, 1);
+        tokio::time::advance(step).await;
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        // A wake after a non-visible poll while stopped also does not queue a refresh.
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+        let first = hub.resources_with(false, collector.as_ref(), || {}).await;
+        assert_eq!(first.sequence, 1);
+        assert!(!hub.shared.lock().unwrap().running);
+
+        hub.wake();
+        assert!(!hub.shared.lock().unwrap().refresh);
+
+        tokio::time::advance(step).await;
+        let second = hub
+            .resources_with(true, collector.as_ref(), || start_loop(&hub, &collector))
+            .await;
+        assert_eq!(second.sequence, 1);
+        tokio::time::advance(step).await;
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        tokio::time::advance(VISIBLE_TICK - step * 2).await;
+        settle().await;
+        assert_eq!(collector.count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_within_same_sample_defers_until_same_sample_elapses() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+        let _hidden = hub.watch_with(false, || start_loop(&hub, &collector));
+        settle().await;
+        assert_eq!(collector.count(), 1);
+
+        let early = Duration::from_millis(100);
+        tokio::time::advance(early).await;
+        hub.wake();
+        settle().await;
+        assert_eq!(collector.count(), 1);
+        assert!(hub.shared.lock().unwrap().refresh);
+
+        let almost = SAME_SAMPLE - early - Duration::from_millis(1);
+        tokio::time::advance(almost).await;
+        settle().await;
+        assert_eq!(collector.count(), 1);
+        assert!(hub.shared.lock().unwrap().refresh);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert_eq!(collector.count(), 2);
+        assert!(!hub.shared.lock().unwrap().refresh);
+        let (latest, _) = hub.cached().expect("cached snapshot");
+        assert_eq!(latest.sequence, 2);
+        assert_eq!(hub.tx.borrow().as_ref().map(|s| s.sequence), Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_next_returns_newer_snapshot_published_into_tx_before_borrow() {
+        let hub = Hub::new();
+        let snap1 = Arc::new(Resources {
+            sequence: 1,
+            ..Default::default()
+        });
+        let snap2 = Arc::new(Resources {
+            sequence: 2,
+            ..Default::default()
+        });
+        hub.publish(Arc::clone(&snap1));
+
+        let mut watch = hub.watch_with(true, || {});
+        // Simulate a concurrent publish updating tx after next() reads snap1
+        // from shared.last and drops the lock, before borrow_and_update().
+        hub.tx.send_replace(Some(Arc::clone(&snap2)));
+
+        let Some(ResourcesEvent::Snapshot(got)) = watch.next().now_or_never().flatten() else {
+            panic!("expected immediate initial snapshot");
+        };
+        assert_eq!(got.sequence, 2);
+        assert!(watch.next().now_or_never().is_none());
+
+        // If shared.last already advanced past tx, keep the newer snapshot.
+        hub.tx.send_replace(Some(Arc::clone(&snap1)));
+        hub.shared.lock().unwrap().last = Some((Arc::clone(&snap2), Instant::now()));
+        let mut watch2 = hub.watch_with(true, || {});
+        let Some(ResourcesEvent::Snapshot(got2)) = watch2.next().now_or_never().flatten() else {
+            panic!("expected immediate initial snapshot");
+        };
+        assert_eq!(got2.sequence, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_only_loop_caps_sleep_and_exits_at_lease_expiry() {
+        let hub = Hub::new();
+        let collector = FakeCollector::new(Duration::ZERO);
+
+        // Offset the lease end from VISIBLE_TICK so the final sleep is capped.
+        let first = hub.resources_with(false, collector.as_ref(), || {}).await;
+        assert_eq!(first.sequence, 1);
+
+        let offset = Duration::from_secs(3);
+        tokio::time::advance(offset).await;
+        let polled = hub
+            .resources_with(true, collector.as_ref(), || start_loop(&hub, &collector))
+            .await;
+        assert_eq!(polled.sequence, 1);
+
+        assert_eq!(POLL_LEASE, VISIBLE_TICK * 3);
+        for wait in [VISIBLE_TICK - offset, VISIBLE_TICK, VISIBLE_TICK] {
+            tokio::time::advance(wait).await;
+            settle().await;
+        }
+        assert_eq!(collector.count(), 4);
+        assert!(hub.shared.lock().unwrap().running);
+
+        tokio::time::advance(offset - Duration::from_millis(1)).await;
+        settle().await;
+        assert!(hub.shared.lock().unwrap().running);
+        assert_eq!(collector.count(), 4);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert!(!hub.shared.lock().unwrap().running);
+        assert_eq!(collector.count(), 4);
+
+        // Deferred refresh waits are also capped at lease_until when lease-only.
+        let now = Instant::now();
+        let mut shared = Shared {
+            lease_until: Some(now + Duration::from_millis(100)),
+            refresh: true,
+            last: Some((Arc::new(Resources::default()), now)),
+            ..Default::default()
+        };
+        assert_eq!(
+            shared.next_step(now),
+            Step::Sleep(Duration::from_millis(100))
+        );
+        assert!(shared.refresh);
+    }
 }

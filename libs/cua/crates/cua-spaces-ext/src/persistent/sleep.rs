@@ -300,9 +300,7 @@ impl Persistent {
             if by_name.insert(m.name.as_str(), ()).is_some() {
                 continue;
             }
-            self.save(&m.name).await?;
-            self.release_lease(&m.name).await;
-            self.spaces.volume_release_agent(space, &m.name).await?;
+            self.save_and_let_go(&m.name).await?;
         }
         self.spaces.volume_detach(space).await?;
         self.forget_space(space).await;

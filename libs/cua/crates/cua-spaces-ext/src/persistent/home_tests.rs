@@ -50,7 +50,7 @@ fn check_manifest(dir: &std::path::Path, command: &mut std::process::Command) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let manifest = parse_manifest(&output.stdout);
+    let manifest = parse_manifest(&output.stdout).unwrap();
     assert_eq!(
         manifest.keys().map(String::as_str).collect::<Vec<_>>(),
         [
@@ -72,19 +72,37 @@ fn check_manifest(dir: &std::path::Path, command: &mut std::process::Command) {
 }
 
 #[test]
-fn empty_or_absent_home_has_an_empty_manifest_without_reading_stdin() {
+fn an_empty_home_lists_nothing_and_a_missing_one_is_an_error() {
     let root = tempfile::tempdir().unwrap();
-    for dir in [root.path().to_path_buf(), root.path().join("missing home")] {
-        let output = std::process::Command::new("sh")
+    let list = |dir: &std::path::Path| {
+        std::process::Command::new("sh")
             .args(["-c", &manifest_script(dir.to_str().unwrap())])
             .stdin(std::process::Stdio::null())
             .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(parse_manifest(&output.stdout).is_empty());
-    }
+            .unwrap()
+    };
+    let empty = list(root.path());
+    let stderr = String::from_utf8_lossy(&empty.stderr);
+    assert!(empty.status.success(), "{stderr}");
+    assert!(parse_manifest(&empty.stdout).unwrap().is_empty());
+
+    let missing = list(&root.path().join("missing home"));
+    assert_eq!(missing.status.code(), Some(66));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("the home folder is missing"), "{stderr}");
+    // Nor is output without its second listing read as an empty home.
+    assert!(parse_manifest(&missing.stdout).is_err());
+}
+
+#[test]
+fn a_restored_list_answers_only_for_its_own_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: BTreeSet<String> = ["a.md".to_string()].into();
+    Restored::write(dir.path(), "ada", "one", files.clone()).unwrap();
+    assert_eq!(Restored::files(dir.path(), "ada", "one"), files);
+    assert!(Restored::files(dir.path(), "ada", "two").is_empty());
+    assert!(Restored::files(dir.path(), "bob", "one").is_empty());
+    Restored::forget(dir.path(), "ada").unwrap();
+    assert!(Restored::files(dir.path(), "ada", "one").is_empty());
+    Restored::forget(dir.path(), "ada").unwrap();
 }

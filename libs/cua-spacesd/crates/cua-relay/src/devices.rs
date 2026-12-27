@@ -308,8 +308,12 @@ pub struct AuditEvent {
 impl AuditEvent {
     /// An event of `kind` now.
     pub fn new(kind: &str) -> Self {
+        Self::at(kind, now_secs())
+    }
+
+    fn at(kind: &str, ts: u64) -> Self {
         Self {
-            ts: now_secs(),
+            ts,
             kind: kind.into(),
             device: None,
             machine: None,
@@ -1173,6 +1177,9 @@ pub struct DeviceStore {
     audit: Mutex<AuditLog>,
     /// Where write failures are counted and reported.
     storage: Arc<Storage>,
+    /// Tests: pinned Unix-seconds clock so expiry never races wall time.
+    #[cfg(test)]
+    clock: Mutex<Option<u64>>,
 }
 
 fn random_audit_key() -> [u8; 32] {
@@ -1273,6 +1280,47 @@ impl DeviceStore {
         )
     }
 
+    /// An in-memory store with its clock and grace start pinned to `now`
+    /// (Unix seconds), so tests advance time explicitly instead of racing the
+    /// wall clock.
+    #[cfg(test)]
+    pub(crate) fn in_memory_at(policy: DevicePolicy, now: u64) -> Self {
+        let mut store = Self::with_state(
+            None,
+            policy,
+            State {
+                grace_started_at: now,
+                ..State::default()
+            },
+            random_audit_key(),
+            AuditLog::in_memory(),
+            Arc::default(),
+        );
+        *store.clock.get_mut().expect("clock") = Some(now);
+        store
+    }
+
+    fn now(&self) -> u64 {
+        #[cfg(test)]
+        {
+            if let Some(now) = *self.clock.lock().expect("clock") {
+                return now;
+            }
+        }
+        now_secs()
+    }
+
+    /// Advances a pinned test clock by `secs` seconds and returns the new time.
+    #[cfg(test)]
+    pub(crate) fn advance_now(&self, secs: u64) -> u64 {
+        let mut clock = self.clock.lock().expect("clock");
+        let next = clock
+            .expect("test clock must be pinned with in_memory_at")
+            .saturating_add(secs);
+        *clock = Some(next);
+        next
+    }
+
     fn with_state(
         path: Option<PathBuf>,
         policy: DevicePolicy,
@@ -1301,6 +1349,8 @@ impl DeviceStore {
             audit_key,
             audit: Mutex::new(audit),
             storage,
+            #[cfg(test)]
+            clock: Mutex::new(None),
         }
     }
 
@@ -1562,7 +1612,7 @@ impl DeviceStore {
         if days == 0 {
             return 0;
         }
-        let cutoff = now_secs().saturating_sub(days.saturating_mul(86_400));
+        let cutoff = self.now().saturating_sub(days.saturating_mul(86_400));
         let mut audit = self.audit.lock().expect("audit");
         let dropped = audit.trim_before(cutoff);
         if dropped > 0 && audit.path.is_some() {
@@ -1574,7 +1624,7 @@ impl DeviceStore {
     /// Records `event` unless the same `key` was recorded within
     /// [`ACCESS_AUDIT_INTERVAL_SECS`].
     pub fn audit_throttled(&self, key: &str, account: &str, event: AuditEvent) {
-        let now = now_secs();
+        let now = self.now();
         {
             let mut throttle = self.throttle.lock().expect("throttle");
             if throttle
@@ -1640,7 +1690,7 @@ impl DeviceStore {
         ts: u64,
         sig: &str,
     ) -> Result<(), DeviceError> {
-        let now = now_secs();
+        let now = self.now();
         if ts.abs_diff(now) > PROOF_SKEW_SECS {
             return Err(DeviceError::Proof(PROOF_STALE.into()));
         }
@@ -1692,7 +1742,7 @@ impl DeviceStore {
             Self::push_audit(
                 state,
                 account,
-                AuditEvent::new("device_rekeyed")
+                AuditEvent::at("device_rekeyed", now)
                     .device(Some(by))
                     .subject(id.clone())
                     .detail(format!("replaced {name} on the same computer")),
@@ -1764,7 +1814,7 @@ impl DeviceStore {
         let raw = decode_public_key(r.public_key).map_err(DeviceError::Invalid)?;
         let id = device_id(&raw);
         self.check_proof(&raw, &register_message(&id, r.ts), r.ts, r.sig)?;
-        let now = now_secs();
+        let now = self.now();
         let name = clean_name(r.name);
         let grace = self.in_grace(now);
         let policy = self.policy;
@@ -1870,7 +1920,7 @@ impl DeviceStore {
                 Self::push_audit(
                     state,
                     account,
-                    AuditEvent::new("device_registered")
+                    AuditEvent::at("device_registered", now)
                         .device(Some(&id))
                         .detail(device.name.clone()),
                 );
@@ -1947,7 +1997,7 @@ impl DeviceStore {
                 Self::push_audit(
                     state,
                     account,
-                    AuditEvent::new("device_enrolled")
+                    AuditEvent::at("device_enrolled", now)
                         .device(Some(&id))
                         .subject(by)
                         .detail(match (by, enrolled, new_device) {
@@ -1998,7 +2048,7 @@ impl DeviceStore {
         target: Option<&str>,
         step_up: bool,
     ) -> Result<DeviceRecord, DeviceError> {
-        let now = now_secs();
+        let now = self.now();
         let ttl = self.policy.ttl_secs;
         let (code, target) = match (code.map(str::trim), target) {
             (Some(c), None) if c.starts_with(DEVICE_ID_PREFIX) => (None, Some(c)),
@@ -2073,7 +2123,7 @@ impl DeviceStore {
             Self::push_audit(
                 state,
                 account,
-                AuditEvent::new("device_enrolled")
+                AuditEvent::at("device_enrolled", now)
                     .device(Some(&approved.id))
                     .subject(approving_id),
             );
@@ -2105,7 +2155,7 @@ impl DeviceStore {
         ts: u64,
         sig: &str,
     ) -> Result<(String, u64), DeviceError> {
-        let now = now_secs();
+        let now = self.now();
         let record = self
             .get(device)
             .filter(|d| d.account == account)
@@ -2165,7 +2215,7 @@ impl DeviceStore {
             self.audit_throttled(
                 &format!("session:{device}"),
                 account,
-                AuditEvent::new("device_session").device(Some(device)),
+                AuditEvent::at("device_session", now).device(Some(device)),
             );
             current
         } else {
@@ -2187,7 +2237,7 @@ impl DeviceStore {
                 Self::push_audit(
                     state,
                     account,
-                    AuditEvent::new("device_session").device(Some(device)),
+                    AuditEvent::at("device_session", now).device(Some(device)),
                 );
                 Ok(until)
             })
@@ -2221,7 +2271,7 @@ impl DeviceStore {
     /// revoked).
     pub fn is_enrolled(&self, id: &str) -> bool {
         self.get(id)
-            .is_some_and(|d| d.state(now_secs()) == DeviceState::Enrolled)
+            .is_some_and(|d| d.state(self.now()) == DeviceState::Enrolled)
     }
 
     /// Whether device `id` is a phone ([`DeviceRecord::phone`]).
@@ -2232,7 +2282,7 @@ impl DeviceStore {
     /// The enrolled device behind session `token` for `account`, if the
     /// session is live and the device still enrolled.
     pub fn session_device(&self, account: &str, token: &str) -> Option<String> {
-        let now = now_secs();
+        let now = self.now();
         let session = self
             .sessions
             .lock()
@@ -2260,6 +2310,7 @@ impl DeviceStore {
         if name.is_empty() {
             return Err(DeviceError::Invalid("empty name".into()));
         }
+        let now = self.now();
         self.mutate(|state| {
             let device = state
                 .devices
@@ -2271,7 +2322,7 @@ impl DeviceStore {
             Self::push_audit(
                 state,
                 account,
-                AuditEvent::new("device_renamed")
+                AuditEvent::at("device_renamed", now)
                     .device(Some(actor))
                     .subject(id)
                     .detail(name),
@@ -2369,7 +2420,7 @@ impl DeviceStore {
         id: &str,
         step_up: bool,
     ) -> Result<DeviceRecord, DeviceError> {
-        let now = now_secs();
+        let now = self.now();
         let revoked = self.mutate(|state| {
             // A phone may take itself off the account; taking another device
             // off needs a sign-in made just now.
@@ -2392,7 +2443,7 @@ impl DeviceStore {
             Self::push_audit(
                 state,
                 account,
-                AuditEvent::new("device_revoked")
+                AuditEvent::at("device_revoked", now)
                     .device(Some(actor))
                     .subject(id),
             );
@@ -2464,7 +2515,7 @@ pub(crate) mod tests {
         machine_id: Option<&str>,
         mfa: bool,
     ) -> Result<Registered, DeviceError> {
-        let ts = now_secs();
+        let ts = store.now();
         let public = key.public();
         let sig = key.sign(&register_message(&key.id(), ts));
         store
@@ -2492,7 +2543,7 @@ pub(crate) mod tests {
         account: &str,
         key: &TestKey,
     ) -> Result<String, DeviceError> {
-        let ts = now_secs();
+        let ts = store.now();
         store
             .open_session(
                 account,
@@ -2818,14 +2869,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn expiry_needs_one_approval_and_revocation_ends_sessions() {
-        let store = DeviceStore::in_memory(DevicePolicy {
-            grace_secs: 0,
-            ttl_secs: 1,
-            ..DevicePolicy::default()
-        });
+        const START: u64 = 1_800_000_000;
+        const TTL: u64 = 10;
+        let store = DeviceStore::in_memory_at(
+            DevicePolicy {
+                grace_secs: 0,
+                ttl_secs: TTL,
+                ..DevicePolicy::default()
+            },
+            START,
+        );
         let a = TestKey::new();
         let b = TestKey::new();
-        register(&store, "acct", &a, true, Some(now_secs()))
+        register(&store, "acct", &a, true, Some(START))
             .await
             .unwrap();
         let code = register(&store, "acct", &b, false, None)
@@ -2837,23 +2893,58 @@ pub(crate) mod tests {
             .approve("acct", &a.id(), Some(&code), None, true)
             .await
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let initial_token = session(&store, "acct", &b).await.unwrap();
+        // One second before expiry (`now < until`): still enrolled and session live.
+        let before_expiry = store.advance_now(TTL - 1);
         assert_eq!(
-            store.get(&a.id()).unwrap().state(now_secs()),
+            store.get(&a.id()).unwrap().state(before_expiry),
+            DeviceState::Enrolled
+        );
+        assert!(store.is_enrolled(&a.id()));
+        assert_eq!(
+            store.get(&b.id()).unwrap().state(before_expiry),
+            DeviceState::Enrolled
+        );
+        assert_eq!(
+            store.session_device("acct", &initial_token).as_deref(),
+            Some(b.id().as_str())
+        );
+        // Exact boundary (`now == until`): strict `until > now` marks both expired.
+        let at_expiry = store.advance_now(1);
+        assert_eq!(
+            store.get(&a.id()).unwrap().state(at_expiry),
+            DeviceState::Expired
+        );
+        assert!(!store.is_enrolled(&a.id()));
+        assert_eq!(
+            store.get(&b.id()).unwrap().state(at_expiry),
+            DeviceState::Expired
+        );
+        assert!(store.session_device("acct", &initial_token).is_none());
+        assert!(session(&store, "acct", &a).await.is_err());
+        assert!(session(&store, "acct", &b).await.is_err());
+        // Past expiry (`now > until`): remains expired.
+        let after_expiry = store.advance_now(1);
+        assert_eq!(
+            store.get(&a.id()).unwrap().state(after_expiry),
             DeviceState::Expired
         );
         assert!(session(&store, "acct", &a).await.is_err());
         // With no enrolled device left, a fresh sign-in re-verifies.
-        let again = register(&store, "acct", &a, true, Some(now_secs()))
+        let again = register(&store, "acct", &a, true, Some(after_expiry))
             .await
             .unwrap();
-        assert_eq!(again.device.state(now_secs()), DeviceState::Enrolled);
+        assert_eq!(again.device.state(after_expiry), DeviceState::Enrolled);
         // b (expired) needs an approval from a; by id this time.
         store
             .approve("acct", &a.id(), None, Some(&b.id()), true)
             .await
             .unwrap();
         let token = session(&store, "acct", &b).await.unwrap();
+        assert_eq!(
+            store.session_device("acct", &token).as_deref(),
+            Some(b.id().as_str())
+        );
         store.revoke("acct", &a.id(), &b.id(), true).await.unwrap();
         assert!(store.session_device("acct", &token).is_none());
         assert!(session(&store, "acct", &b).await.is_err());
@@ -3741,7 +3832,7 @@ pub(crate) mod tests {
         mfa: bool,
         platform: &str,
     ) -> Registered {
-        let ts = now_secs();
+        let ts = store.now();
         let public = key.public();
         let sig = key.sign(&register_message(&key.id(), ts));
         store
@@ -3755,7 +3846,7 @@ pub(crate) mod tests {
                 ts,
                 sig: &sig,
                 bootstrap: true,
-                auth_time: Some(now_secs()),
+                auth_time: Some(ts),
                 email_verified: true,
                 mfa,
                 phone,
@@ -3875,12 +3966,17 @@ pub(crate) mod tests {
     /// phone, and the messages say what is needed.
     #[tokio::test]
     async fn phones_scope_applies_the_idle_rule_to_phones_only() {
-        let store = DeviceStore::in_memory(DevicePolicy {
-            require_approval: true,
-            approval_phones_only: true,
-            ttl_secs: 2,
-            ..enforcing()
-        });
+        const START: u64 = 1_800_000_000;
+        const TTL: u64 = 10;
+        let store = DeviceStore::in_memory_at(
+            DevicePolicy {
+                require_approval: true,
+                approval_phones_only: true,
+                ttl_secs: TTL,
+                ..enforcing()
+            },
+            START,
+        );
         let anchor = TestKey::new();
         register_class(&store, "acct", &anchor, false, false, "macos").await;
         let computer = TestKey::new();
@@ -3895,8 +3991,14 @@ pub(crate) mod tests {
             .approve("acct", &anchor.id(), Some(&code), None, false)
             .await
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let now = now_secs();
+        let before_expiry = store.advance_now(TTL - 1);
+        for k in [&anchor, &computer, &phone] {
+            assert_eq!(
+                store.get(&k.id()).unwrap().state(before_expiry),
+                DeviceState::Enrolled
+            );
+        }
+        let now = store.advance_now(1);
         for k in [&anchor, &computer, &phone] {
             assert_eq!(store.get(&k.id()).unwrap().state(now), DeviceState::Expired);
         }
@@ -3906,18 +4008,18 @@ pub(crate) mod tests {
             register_class(&store, "acct", &live, false, false, "macos")
                 .await
                 .device
-                .state(now_secs()),
+                .state(now),
             DeviceState::Enrolled
         );
         let r = register_class(&store, "acct", &computer, false, false, "linux").await;
         assert_eq!(
-            r.device.state(now_secs()),
+            r.device.state(now),
             DeviceState::Enrolled,
             "computer re-verifies"
         );
         let r = register_class(&store, "acct", &phone, true, false, "ios").await;
         assert_eq!(
-            r.device.state(now_secs()),
+            r.device.state(now),
             DeviceState::Expired,
             "phone needs approval"
         );
@@ -4329,37 +4431,46 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_fresh_sign_in_re_verifies_and_renews_only_once_per_sign_in() {
-        let store = DeviceStore::in_memory(DevicePolicy {
-            grace_secs: 0,
-            ttl_secs: 1,
-            ..DevicePolicy::default()
-        });
+        const START: u64 = 1_800_000_000;
+        const TTL: u64 = 10;
+        let store = DeviceStore::in_memory_at(
+            DevicePolicy {
+                grace_secs: 0,
+                ttl_secs: TTL,
+                ..DevicePolicy::default()
+            },
+            START,
+        );
         let a = TestKey::new();
         let b = TestKey::new();
-        register_on(&store, "acct", &a, true, Some(now_secs()), true, None, true)
+        register_on(&store, "acct", &a, true, Some(START), true, None, true)
             .await
             .unwrap();
-        register_on(&store, "acct", &b, true, Some(now_secs()), true, None, true)
+        register_on(&store, "acct", &b, true, Some(START), true, None, true)
             .await
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2100));
-        // Both expired: re-verification is due (one approval, or a sign-in).
+        let before_expiry = store.advance_now(TTL - 1);
         assert_eq!(
-            store.get(&b.id()).unwrap().state(now_secs()),
-            DeviceState::Expired
+            store.get(&b.id()).unwrap().state(before_expiry),
+            DeviceState::Enrolled
         );
+        let now = store.advance_now(1);
+        // Both expired: re-verification is due (one approval, or a sign-in).
+        assert_eq!(store.get(&b.id()).unwrap().state(now), DeviceState::Expired);
         assert!(session(&store, "acct", &b).await.is_err());
         // A new sign-in re-verifies it.
-        let signed_in = now_secs();
+        let signed_in = now;
         let r = register_on(&store, "acct", &b, true, Some(signed_in), true, None, true)
             .await
             .unwrap();
-        assert_eq!(r.device.state(now_secs()), DeviceState::Enrolled);
+        assert_eq!(r.device.state(now), DeviceState::Enrolled);
         let until = r.device.enrolled_until;
-        // Registering again with the same sign-in keeps the enrollment.
+        // Registering again with the same sign-in (even a second later) keeps the enrollment.
+        let later = store.advance_now(1);
         let again = register_on(&store, "acct", &b, true, Some(signed_in), true, None, true)
             .await
             .unwrap();
+        assert_eq!(again.device.state(later), DeviceState::Enrolled);
         assert_eq!(again.device.enrolled_until, until);
         assert_eq!(
             store

@@ -8,6 +8,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { HostWindow } from "@/bridge/detect";
 import { AskBox } from "@/components/ask-first/ask-box";
 import { atPlaces, matchPlaces } from "@/components/ask-first/at-picker";
 import type { NameableMachine } from "@/components/ask-first/at-picker";
@@ -16,7 +17,10 @@ import type { TaskWhere } from "@/lib/ask-first";
 import { stubBrowserApis } from "./app-harness";
 
 stubBrowserApis();
-afterEach(cleanup);
+afterEach(() => {
+  delete (window as HostWindow).cuaDesktop;
+  cleanup();
+});
 
 const q = (s: string) => document.querySelector<HTMLElement>(s);
 const qa = (s: string) => [...document.querySelectorAll<HTMLElement>(s)];
@@ -156,5 +160,16 @@ describe("the places @ offers", () => {
     expect(places.map((p) => p.id)).toEqual(["this-mac", "relay:x"]);
     expect(matchPlaces("bo", places).map((p) => p.id)).toEqual(["relay:x"]);
     expect(matchPlaces("", places)).toHaveLength(2);
+  });
+
+  it.each([
+    ["darwin", "macos", "This Mac"],
+    ["win32", "windows", "This PC"],
+    ["linux", "linux", "This computer"],
+  ] as const)("uses the detected host OS and label for this-mac on %s", (platform, expectedOs, expectedName) => {
+    (window as HostWindow).cuaDesktop = { invoke: async () => null, platform };
+    const places = atPlaces({ computers: [{ id: "relay:x", name: "Linux box", os: "linux" } as never] });
+    expect(places[0]).toMatchObject({ id: "this-mac", name: expectedName, os: expectedOs, current: true, where: { kind: "this-mac" } });
+    expect(places[1]).toMatchObject({ id: "relay:x", os: "linux", current: false });
   });
 });

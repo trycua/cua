@@ -19,6 +19,8 @@ use image::RgbaImage;
 
 const CELL_ID: &str = "desktop-agent-cursor-showcase-px";
 const SESSION: &str = "Cursor showcase";
+/// Tool used to position the cursor before reading the showcase pixel oracle.
+const CURSOR_ORACLE_MOVE_TOOL: &str = "hover";
 /// Centre of the arrow, in points from the requested coordinate its tip is on.
 const POINTER_CENTRE: (f64, f64) = (5.0, 13.0);
 /// The arrow is 24 points across and 28 high. This radius includes its outline
@@ -124,7 +126,7 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
 
         call_ok(
             &mut driver,
-            "hover",
+            CURSOR_ORACLE_MOVE_TOOL,
             serde_json::json!({
                 "session": SESSION,
                 "x": center_x - 180.0,
@@ -142,7 +144,7 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
         #[cfg(target_os = "macos")]
         call_ok(
             &mut driver,
-            "hover",
+            CURSOR_ORACLE_MOVE_TOOL,
             serde_json::json!({
                 "session": SESSION,
                 "x": center_x - 180.0,
@@ -1531,7 +1533,7 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) ->
     #[cfg(target_os = "macos")]
     {
         let _ = (width, height);
-        recorded_turn_screenshot(driver, "click", 2)
+        recorded_turn_screenshot(driver, CURSOR_ORACLE_MOVE_TOOL, 2)
     }
 }
 
@@ -1546,41 +1548,66 @@ fn recorded_turn_screenshot(driver: &McpDriver, tool: &str, min_matches: usize) 
         .to_path_buf();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let mut turns: Vec<_> = std::fs::read_dir(&recording_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("turn-"))
-            })
-            .collect();
-        turns.sort();
-        let matching: Vec<_> = turns
-            .into_iter()
-            .filter(|turn| {
-                std::fs::read(turn.join("action.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|action| action["tool"].as_str() == Some(tool))
-            })
-            .collect();
-        if matching.len() >= min_matches {
-            if let Some(latest) = matching.last() {
-                if let Ok(png) = std::fs::read(latest.join("after.png")) {
-                    return png;
-                }
+        match read_recorded_turn_screenshot(&recording_dir, tool, min_matches) {
+            Ok(png) => return png,
+            Err(reason) => {
+                assert!(std::time::Instant::now() < deadline, "{reason}");
+                settle(100);
             }
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no recorded {tool} turn (need >= {min_matches}) with an after.png under {}",
-            recording_dir.display()
-        );
-        settle(100);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn read_recorded_turn_screenshot(
+    recording_dir: &Path,
+    tool: &str,
+    min_matches: usize,
+) -> Result<Vec<u8>, String> {
+    let mut turns: Vec<_> = std::fs::read_dir(recording_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("turn-"))
+        })
+        .collect();
+    turns.sort();
+    let mut recorded_tools = Vec::new();
+    let mut matching = Vec::new();
+    for turn in turns {
+        let recorded = std::fs::read(turn.join("action.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|action| action["tool"].as_str().map(str::to_owned));
+        if let Some(name) = recorded {
+            if name == tool {
+                matching.push(turn);
+            }
+            recorded_tools.push(name);
+        }
+    }
+    let Some(latest) = matching.last().filter(|_| matching.len() >= min_matches) else {
+        return Err(format!(
+            "found {} recorded {tool} turn(s) (need >= {min_matches}) under {}; \
+             recorded action.json tools: {recorded_tools:?}",
+            matching.len(),
+            recording_dir.display(),
+        ));
+    };
+    let after_path = latest.join("after.png");
+    std::fs::read(&after_path).map_err(|error| {
+        format!(
+            "found {} recorded {tool} turn(s) (need >= {min_matches}) under {}, \
+             but failed to read latest turn screenshot {}: {error}",
+            matching.len(),
+            recording_dir.display(),
+            after_path.display(),
+        )
+    })
 }
 
 fn call_ok(driver: &mut McpDriver, tool: &str, arguments: serde_json::Value) {
@@ -1974,5 +2001,105 @@ mod pixel_oracle_tests {
                 image.put_pixel(x, y, Rgba([94, 192, 232, 255]));
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_recorded_turn(root: &Path, name: &str, tool: &str, after_png: Option<&[u8]>) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("create recorded turn dir");
+        std::fs::write(
+            dir.join("action.json"),
+            serde_json::json!({ "tool": tool }).to_string(),
+        )
+        .expect("write action.json");
+        if let Some(bytes) = after_png {
+            std::fs::write(dir.join("after.png"), bytes).expect("write after.png");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recorded_turn_screenshot_reads_latest_matching_after_png() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        write_recorded_turn(dir.path(), "turn-00001", "set_agent_cursor", Some(b"other"));
+        write_recorded_turn(
+            dir.path(),
+            "turn-00002",
+            CURSOR_ORACLE_MOVE_TOOL,
+            Some(b"first"),
+        );
+        write_recorded_turn(
+            dir.path(),
+            "turn-00003",
+            CURSOR_ORACLE_MOVE_TOOL,
+            Some(b"second"),
+        );
+
+        let bytes = read_recorded_turn_screenshot(dir.path(), CURSOR_ORACLE_MOVE_TOOL, 2)
+            .expect("read second hover after.png");
+        assert_eq!(bytes, b"second");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recorded_turn_screenshot_reports_recorded_tools_when_too_few_match() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        write_recorded_turn(
+            dir.path(),
+            "turn-00001",
+            CURSOR_ORACLE_MOVE_TOOL,
+            Some(b"first"),
+        );
+        write_recorded_turn(dir.path(), "turn-00002", "set_agent_cursor", None);
+
+        let missing_click = read_recorded_turn_screenshot(dir.path(), "click", 2).unwrap_err();
+        assert!(
+            missing_click.contains("found 0 recorded click turn(s) (need >= 2)")
+                && missing_click.contains("[\"hover\", \"set_agent_cursor\"]")
+                && !missing_click.contains("after.png"),
+            "{missing_click}"
+        );
+
+        let one_hover =
+            read_recorded_turn_screenshot(dir.path(), CURSOR_ORACLE_MOVE_TOOL, 2).unwrap_err();
+        assert!(
+            one_hover.contains("found 1 recorded hover turn(s) (need >= 2)")
+                && one_hover.contains("[\"hover\", \"set_agent_cursor\"]"),
+            "{one_hover}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recorded_turn_screenshot_reports_missing_and_unreadable_after_png() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        write_recorded_turn(
+            dir.path(),
+            "turn-00001",
+            CURSOR_ORACLE_MOVE_TOOL,
+            Some(b"first"),
+        );
+        write_recorded_turn(dir.path(), "turn-00002", CURSOR_ORACLE_MOVE_TOOL, None);
+
+        let missing =
+            read_recorded_turn_screenshot(dir.path(), CURSOR_ORACLE_MOVE_TOOL, 2).unwrap_err();
+        assert!(
+            missing.contains("found 2 recorded hover turn(s) (need >= 2)")
+                && missing.contains("turn-00002")
+                && missing.contains("after.png")
+                && !missing.contains("recorded action.json tools"),
+            "{missing}"
+        );
+
+        std::fs::create_dir(dir.path().join("turn-00002/after.png"))
+            .expect("create unreadable after.png directory");
+        let unreadable =
+            read_recorded_turn_screenshot(dir.path(), CURSOR_ORACLE_MOVE_TOOL, 2).unwrap_err();
+        assert!(
+            unreadable.contains("found 2 recorded hover turn(s) (need >= 2)")
+                && unreadable.contains("turn-00002")
+                && unreadable.contains("after.png"),
+            "{unreadable}"
+        );
     }
 }

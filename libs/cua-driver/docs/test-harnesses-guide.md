@@ -723,7 +723,7 @@ Rust tests in the driver workspace use one layout:
 | --- | --- |
 | Small unit suite | Inline `#[cfg(test)] mod tests { ... }` at the end of the module |
 | Large unit suite | `src/<module>/tests.rs`, declared as `#[cfg(test)] mod tests;` in `src/<module>.rs` |
-| Several suites for one large module | `src/<module>/<name>_tests.rs`, one `#[cfg(test)] mod <name>_tests;` each, for example `platform-{linux,windows}/src/tools/impl_/` |
+| Several suites for one large module | `src/<module>/<name>_tests.rs`, one `#[cfg(test)] mod <name>_tests;` each, for example `platform-linux/src/os/click/` |
 | Crate-root suites | `src/tests/`, for example `cua-driver-sdk/src/tests/` |
 | Integration test in `cua-driver` or its E2E suites | `tests/<subject>_test.rs`; shared helpers go in `tests/support/` |
 

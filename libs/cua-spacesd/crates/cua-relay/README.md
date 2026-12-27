@@ -187,6 +187,11 @@ without printing proxy credentials, relay URL queries or response bodies.
   30 days from then); a device unused for 30 days needs a fresh sign-in or
   one approval again. Per session the device signs a timestamp
   (`POST /v1/devices/session`) and sends the token as `x-cua-device-session`.
+  A refusal (403, `{"error", "code"}`) names what helps: `device_revoked`,
+  the key was revoked or replaced and the device needs a new one (said only
+  to a caller that proved the key); `reauth_required`, a fresh sign-in;
+  `device_forbidden`, neither. Another account's device is `not_found` (404),
+  like one that does not exist.
   During a migration grace period (`CUA_RELAY_DEVICE_GRACE_DAYS`, none by
   default), devices signed in from before keep access, flagged and audited.
 - **Audit.** Every enrollment change, device session, machine access, share

@@ -316,11 +316,21 @@ fn too_many_calls(relay: &Relay, who: &Identity) -> Option<Response> {
     Some(r)
 }
 
+/// The `code` of a refusal because the calling device's key was revoked or
+/// replaced: the app makes a new key, registering this one again is no use.
+pub const DEVICE_REVOKED: &str = "device_revoked";
+
+/// The `code` of a refusal that a new sign-in lifts: the app has the person
+/// sign in again and retries.
+pub const REAUTH_REQUIRED: &str = "reauth_required";
+
 fn device_error(e: DeviceError) -> Response {
     let (status, code) = match &e {
         DeviceError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
         DeviceError::Proof(_) => (StatusCode::UNAUTHORIZED, "device_proof"),
         DeviceError::Forbidden(_) => (StatusCode::FORBIDDEN, "device_forbidden"),
+        DeviceError::Revoked(_) => (StatusCode::FORBIDDEN, DEVICE_REVOKED),
+        DeviceError::ReauthRequired(_) => (StatusCode::FORBIDDEN, REAUTH_REQUIRED),
         DeviceError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         DeviceError::CodeNotFound => (StatusCode::NOT_FOUND, "code_not_found"),
         DeviceError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),

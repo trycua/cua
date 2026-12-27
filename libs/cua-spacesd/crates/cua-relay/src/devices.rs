@@ -986,6 +986,12 @@ pub enum DeviceError {
     Proof(String),
     /// 403.
     Forbidden(String),
+    /// 403: the caller's own device key was revoked or replaced. It never
+    /// comes back. Said only once the key itself was proven.
+    Revoked(String),
+    /// 403: the account's sign-in is too old for this; signing in again
+    /// makes it work.
+    ReauthRequired(String),
     /// 404.
     NotFound,
     /// 404: no pending device shows this code.
@@ -1002,6 +1008,8 @@ impl std::fmt::Display for DeviceError {
             Self::Invalid(m)
             | Self::Proof(m)
             | Self::Forbidden(m)
+            | Self::Revoked(m)
+            | Self::ReauthRequired(m)
             | Self::Conflict(m)
             | Self::Storage(m) => f.write_str(m),
             Self::NotFound => f.write_str("no such device"),
@@ -1833,7 +1841,7 @@ impl DeviceStore {
                     ));
                 }
                 if existing.state(now) == DeviceState::Revoked {
-                    return Err(DeviceError::Forbidden(match &existing.superseded_by {
+                    return Err(DeviceError::Revoked(match &existing.superseded_by {
                         Some(by) => format!(
                             "this device key was replaced by {by} on the same computer; create a new device key to enroll again"
                         ),
@@ -2109,7 +2117,7 @@ impl DeviceStore {
             // devices on its own: approving from a phone needs a sign-in made
             // just now (the token's `auth_time`).
             if approver_is_phone && !step_up {
-                return Err(DeviceError::Forbidden(
+                return Err(DeviceError::ReauthRequired(
                     "approving a phone or computer from a phone needs you to sign in again just now".into(),
                 ));
             }
@@ -2171,26 +2179,30 @@ impl DeviceStore {
         let until = match record.state(now) {
             DeviceState::Enrolled => record.enrolled_until.unwrap_or(now),
             DeviceState::Pending => {
-                return Err(DeviceError::Forbidden(
-                    if self.policy.strict_for(record.is_phone()) {
-                        "this device is waiting for approval from an enrolled device".into()
-                    } else {
-                        "this device is not enrolled yet: sign in again (`cua auth login`) to enroll it, or approve it from an enrolled device".into()
-                    },
-                ))
+                return Err(if self.policy.strict_for(record.is_phone()) {
+                    DeviceError::Forbidden(
+                        "this device is waiting for approval from an enrolled device".into(),
+                    )
+                } else {
+                    DeviceError::ReauthRequired(
+                        "this device is not enrolled yet: sign in again (`cua auth login`) to enroll it, or approve it from an enrolled device".into(),
+                    )
+                })
             }
             DeviceState::Expired => {
-                return Err(DeviceError::Forbidden(
-                    if self.policy.strict_for(record.is_phone()) {
+                return Err(if self.policy.strict_for(record.is_phone()) {
+                    DeviceError::Forbidden(
                         "this device needs re-verification: approve it from an enrolled device"
-                            .into()
-                    } else {
-                        "this device's enrollment expired after a period without use: sign in again (`cua auth login`) to re-verify it, or approve it from an enrolled device".into()
-                    },
-                ))
+                            .into(),
+                    )
+                } else {
+                    DeviceError::ReauthRequired(
+                        "this device's enrollment expired after a period without use: sign in again (`cua auth login`) to re-verify it, or approve it from an enrolled device".into(),
+                    )
+                })
             }
             DeviceState::Revoked => {
-                return Err(DeviceError::Forbidden("this device was revoked".into()))
+                return Err(DeviceError::Revoked("this device was revoked".into()))
             }
         };
         let ttl = self.policy.ttl_secs;
@@ -2431,7 +2443,7 @@ impl DeviceStore {
             // A phone may take itself off the account; taking another device
             // off needs a sign-in made just now.
             if actor != id && !step_up && state.devices.get(actor).is_some_and(|d| d.is_phone()) {
-                return Err(DeviceError::Forbidden(
+                return Err(DeviceError::ReauthRequired(
                     "removing another phone or computer from a phone needs you to sign in again just now".into(),
                 ));
             }
@@ -2956,7 +2968,7 @@ pub(crate) mod tests {
         assert!(session(&store, "acct", &b).await.is_err());
         assert!(matches!(
             register(&store, "acct", &b, false, None).await,
-            Err(DeviceError::Forbidden(_))
+            Err(DeviceError::Revoked(_))
         ));
     }
 
@@ -4148,7 +4160,7 @@ pub(crate) mod tests {
         set_until(past);
         let err = session(&store, "acct", &key).await.unwrap_err();
         assert!(
-            matches!(&err, DeviceError::Forbidden(m) if m.contains("sign in again")),
+            matches!(&err, DeviceError::ReauthRequired(m) if m.contains("sign in again")),
             "{err:?}"
         );
         assert_eq!(until(), past);
@@ -4379,7 +4391,7 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(&err, DeviceError::Forbidden(m) if m.contains("replaced by")),
+            matches!(&err, DeviceError::Revoked(m) if m.contains("replaced by")),
             "{err:?}"
         );
 

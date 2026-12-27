@@ -974,7 +974,7 @@ impl Relay {
     /// including the owner, keeps their sessions (CUA-1416, CUA-1417).
     pub(crate) fn reauthorize(&self, machines: Option<&[String]>) {
         use crate::grants::rank;
-        let at = crate::grants::now_ms();
+        let at = self.grants.revoke_stamp();
         let ids = match machines {
             Some(ids) => ids.to_vec(),
             None => {
@@ -1037,7 +1037,14 @@ impl Relay {
 
     /// Revokes account user `user` on machine `id` (it had role rank
     /// `before`, now `now`): cuts its streams and refuses its older tickets.
-    pub(crate) fn revoke_user(&self, id: &str, user: &str, before: u8, now: Option<u8>, at: u64) {
+    pub(crate) fn revoke_user(
+        &self,
+        id: &str,
+        user: &str,
+        before: u8,
+        now: Option<u8>,
+        at: crate::grants::Stamp,
+    ) {
         self.grants.revoke(id, user, before, now, at);
         if let Some(m) = self.machine(id) {
             m.cut_user(user);
@@ -1057,7 +1064,7 @@ impl Relay {
     }
 
     pub(crate) fn cut_account(&self, account: &str, machines: Option<&[String]>) {
-        let at = crate::grants::now_ms();
+        let at = self.grants.revoke_stamp();
         let ids = match machines {
             Some(ids) => ids.to_vec(),
             None => self.grants.machines(),
@@ -1114,7 +1121,7 @@ impl Relay {
             .map(|(role, _)| rank(role));
         if now.is_none_or(|n| n < s.role) {
             // A change the relay hasn't acted on yet: act on it now.
-            self.revoke_user(id, &ticket.user, s.role, now, crate::grants::now_ms());
+            self.revoke_user(id, &ticket.user, s.role, now, self.grants.revoke_stamp());
             return false;
         }
         crate::grants::ticket_allowed(ticket, Some(&s), mark, now)
@@ -3093,8 +3100,8 @@ pub(crate) struct Authorized {
     /// The account a machine-minted ticket was issued to, when the request
     /// carries one instead: its streams are cut with that account's.
     pub(crate) ticket_user: Option<String>,
-    /// When the request was authorized (ms).
-    pub(crate) at: u64,
+    /// When the request was authorized.
+    pub(crate) at: crate::grants::Stamp,
 }
 
 /// A machine nobody owns or shares, standing in for an id that does not exist
@@ -3120,7 +3127,7 @@ async fn authorize_account_client(
 ) -> Result<Authorized, Response> {
     // Taken before the role is computed: a revoke racing this request
     // counts as later (see `Grants::record`).
-    let authorized_at = crate::grants::now_ms();
+    let authorized_at = relay.grants.authorize_stamp();
     let headers = request.headers();
     let record = match relay.directory.get(id) {
         Some(record) => Some(record),
@@ -3480,6 +3487,7 @@ async fn authorize_account_client(
                 dcls: phone_device
                     .as_ref()
                     .map(|_| crate::phone::CLASS_MOBILE.to_owned()),
+                auth_time: who.auth_time,
             };
             Some(relay.key.sign(&claims))
         }
@@ -3939,7 +3947,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let mut identity = None;
     let mut phone_call = false;
     let mut ticket_user = None;
-    let mut authorized_at = 0;
+    let mut authorized_at = crate::grants::Stamp::default();
     let mut grace = false;
     if public_share {
         // Anonymous by design: no identity, no assertion.

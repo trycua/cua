@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
 #[cfg(test)]
@@ -39,13 +38,13 @@ fn retain_listed(
     }
 }
 
-use cua_driver_core::os_backend::{WindowFilter, WindowList};
+use cua_driver_core::os_backend::{Refusal, WindowFilter, WindowList};
 
-pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
+pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, Refusal> {
     let filter_pid = filter.pid;
     let on_screen_only = filter.on_screen_only;
     let (mut windows, kwin_note) = crate::wayland::list_windows_checked_with_note(filter_pid)
-        .map_err(|error| ToolResult::error(format!("{error:#}")))?;
+        .map_err(|error| Refusal::failed(format!("{error:#}")))?;
     let none_listed = windows.is_empty();
     retain_listed(
         &mut windows,

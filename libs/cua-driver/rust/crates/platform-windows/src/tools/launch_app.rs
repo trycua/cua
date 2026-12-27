@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::{protocol::ToolResult, window_target::z_index_from_front_to_back};
+use cua_driver_core::{
+    os_backend::{Answer, Refusal},
+    window_target::z_index_from_front_to_back,
+};
 use serde_json::json;
 
 use super::impl_::{is_chromium_browser_target, split_launchable_target};
@@ -249,7 +252,7 @@ async fn restore_after_launch(
         .await;
 }
 
-pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolResult {
+pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Result<Answer, Refusal> {
     let cua_driver_core::os_backend::Launch {
         launch_path: launch_path_opt,
         path: path_opt,
@@ -356,9 +359,10 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         // an aumid-specific bug. The actual cause of #1635 was the upstream
         // PS argv quote-stripping bug fixed in #1637; this message just stops
         // misleading anyone who hits the error for unrelated reasons.
-        return ToolResult::error(
-                "Provide one of: bundle_id, name, aumid, path, launch_path, or urls to identify the app to launch.",
-            );
+        return Err(Refusal::failed(
+            "Provide one of: bundle_id, name, aumid, path, launch_path, or urls to \
+            identify the app to launch.",
+        ));
     }
 
     // ── Packaged-app (UWP / MSIX) routing decision ──────────────────────
@@ -412,19 +416,19 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                     None
                 }
                 Err(crate::launch_uwp::AppsFolderLookupError::Timeout) => {
-                    return ToolResult::error(format!(
+                    return Err(Refusal::failed(format!(
                         "App name lookup for {n:?} is temporarily unavailable: Windows did not respond to the shell:AppsFolder query within 4s. No app was launched; retry after the shell recovers, or pass an explicit path or aumid."
-                    ))
+                    )))
                 }
                 Err(crate::launch_uwp::AppsFolderLookupError::Busy) => {
-                    return ToolResult::error(format!(
+                    return Err(Refusal::failed(format!(
                         "App name lookup for {n:?} is temporarily unavailable because a prior Windows shell lookup is still running or cooling down. No app was launched; retry later, or pass an explicit path or aumid."
-                    ))
+                    )))
                 }
                 Err(crate::launch_uwp::AppsFolderLookupError::Unavailable) => {
-                    return ToolResult::error(format!(
+                    return Err(Refusal::failed(format!(
                         "App name lookup for {n:?} is unavailable because the Windows shell lookup worker failed. No app was launched; pass an explicit path or aumid."
-                    ))
+                    )))
                 }
             }
     } else {
@@ -477,17 +481,14 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         .then(crate::input::hold_foreground)
         .flatten();
     if lock_foreground && foreground_lock.is_none() {
-        return ToolResult::error(
+        return Err(Refusal::other(
+            "background_unavailable",
             "Background minimized launch is unavailable because Windows did not grant the \
                  foreground lock required to prevent the new process from activating. No process \
                  was started. Launch without start_minimized only when a foreground change is \
                  acceptable.",
-        )
-        .with_structured(json!({
-            "code": "background_unavailable",
-            "delivery_mode": "background",
-            "event_kind": "app_launch",
-        }));
+            json!({"delivery_mode": "background", "event_kind": "app_launch"}),
+        ));
     }
 
     // Branch: AUMID reuse-or-activation if we resolved one; else legacy
@@ -529,9 +530,11 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                 pre_launch_hwnds,
             })) => (pid, None, std::sync::Arc::new(pre_launch_hwnds)),
             Ok(Err(e)) => {
-                return ToolResult::error(format!("Failed to activate packaged app {aumid:?}: {e}"))
+                return Err(Refusal::failed(format!(
+                    "Failed to activate packaged app {aumid:?}: {e}"
+                )))
             }
-            Err(e) => return ToolResult::error(format!("Task error: {e}")),
+            Err(e) => return Err(Refusal::task(e)),
         }
     } else {
         // Legacy ShellExecuteExW path for plain Win32 apps and for
@@ -540,7 +543,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         // app does not inherit administrator rights (#3607).
         let launch_token = match crate::standard_user_launch::app_launch_token() {
             Ok(token) => token,
-            Err(message) => return ToolResult::error(message),
+            Err(message) => return Err(Refusal::failed(message)),
         };
         let urls_clone = urls.clone();
         let target_for_shell = target_file_opt.clone();
@@ -699,15 +702,15 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                     std::sync::Arc::new(std::collections::HashSet::new()),
                 ),
                 Ok(Ok(Err(e))) if name_lookup_missed => {
-                    return ToolResult::error(format!(
+                    return Err(Refusal::failed(format!(
                         "App {:?} was not found in shell:AppsFolder or by Windows PATH/association lookup: {e}",
                         name_opt.as_deref().unwrap_or("")
-                    ))
+                    )))
                 }
-                Ok(Ok(Err(e))) => return ToolResult::error(format!("Failed to launch: {e}")),
-                Ok(Err(e)) => return ToolResult::error(format!("Task error: {e}")),
+                Ok(Ok(Err(e))) => return Err(Refusal::failed(format!("Failed to launch: {e}"))),
+                Ok(Err(e)) => return Err(Refusal::task(e)),
                 Err(_elapsed) => {
-                    return ToolResult::error(format!(
+                    return Err(Refusal::failed(format!(
                         "Launch of {:?} timed out after 15s — the target likely has no \
                      registered handler and a blocking shell dialog appeared on the \
                      session desktop; aborted to keep the daemon responsive.",
@@ -715,7 +718,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                             .as_deref()
                             .or_else(|| urls.first().map(|s| s.as_str()))
                             .unwrap_or("")
-                    ))
+                    )))
                 }
             }
     };
@@ -1142,7 +1145,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         structured["app_pid"] = json!(app_pid);
         summary.push_str(&format!("\nApp process: pid {app_pid}."));
     }
-    ToolResult::text(summary).with_structured(structured)
+    Ok(Answer::new(summary, structured))
 }
 
 #[cfg(test)]

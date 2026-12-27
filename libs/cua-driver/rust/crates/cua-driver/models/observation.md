@@ -36,7 +36,7 @@ stateDiagram-v2
 - `ActionCursor` consumes the previous cursor once for the same caller and
   PID. Only events recorded before its original deadline qualify. The next
   baseline resolves an open or modal against the authorized PID and window
-  ID before attaching `earlier_new_windows`. Other matching events can
+  ID before its result text names that window. Other matching events can
   produce a text note. Neither path verifies a click.
 - X11 foreground uses a separate client acknowledgement. With one, the
   comparison is immediate. Without one the default limit is 100 ms for

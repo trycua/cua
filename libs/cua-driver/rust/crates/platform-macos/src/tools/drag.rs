@@ -9,9 +9,12 @@
 //! All coordinates are in window-local screenshot pixels (same space as
 //! `get_window_state` returns).
 
+use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
+use cua_driver_core::delivery::DeliveryMode;
 use cua_driver_core::desktop_state::{desktop, spawn_blocking};
 use cua_driver_core::interactive_input::PointerButton;
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
+use cua_driver_core::protocol::Content;
 use serde_json::Value;
 
 use std::sync::Arc;
@@ -28,9 +31,12 @@ use crate::window_change_detector::WindowChangeDetector;
 use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
 
 impl super::backend::Native {
-    pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
+    pub(super) async fn deliver_drag(
+        &self,
+        drag: cua_driver_core::os_backend::Drag,
+    ) -> Result<DeliveryOutcome, Refusal> {
         let mut in_front = drag.clone();
-        in_front.call.delivery = cua_driver_core::delivery::DeliveryMode::Foreground;
+        in_front.call.delivery = DeliveryMode::Foreground;
         let cua_driver_core::os_backend::Drag {
             call,
             pid,
@@ -44,23 +50,20 @@ impl super::backend::Native {
         let [(from_x, from_y), (to_x, to_y)] = points;
         let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
         let Some(button) = button_named(&button_str) else {
-            return ToolResult::error(format!(
+            return Err(Refusal::failed(format!(
                 "Unknown button \"{button_str}\" — expected left, right, or middle."
-            ));
+            )));
         };
         let prompt = call.prompt;
         let Some(pid) = pid else {
             let (from_x, from_y) = super::desktop_screenshot_point(from_x, from_y);
             let (to_x, to_y) = super::desktop_screenshot_point(to_x, to_y);
-            if let Some(refusal) = super::desktop_pointer_guard::check(
+            super::desktop_pointer_guard::check(
                 "drag",
                 &call,
                 vec![(from_x, from_y), (to_x, to_y)],
             )
-            .await
-            {
-                return refusal;
-            }
+            .await?;
             let observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
             OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(true));
 
@@ -79,35 +82,25 @@ impl super::backend::Native {
             .await;
             apps::invalidate_frontmost_pid_cache();
             OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(false));
-            if let Err(failure) = dragged {
-                return failure;
-            }
-            return ToolResult::text(format!(
-                "Dragged desktop from ({from_x:.1}, {from_y:.1}) to ({to_x:.1}, {to_y:.1})."
-            ))
-            .with_structured(serde_json::json!({
-                "scope": "desktop",
-                "path": "hid",
-                "effect": "unverifiable"
-            }));
+            dragged?;
+            return Ok(DeliveryOutcome::untargeted(
+                ActionTransport::MacosCgEventHid,
+                format!(
+                    "Dragged desktop from ({from_x:.1}, {from_y:.1}) to ({to_x:.1}, {to_y:.1})."
+                ),
+            ));
         };
         let pid = pid as i32;
         let delivery_mode = call.delivery;
         let fg = delivery_mode.is_foreground();
         let Some(wid) = window_id.and_then(|w| u32::try_from(w).ok()) else {
-            return window_id_required(fg);
+            return Err(window_id_required(fg));
         };
         let window_id = Some(wid);
-        let ratio = match super::screenshot_scale(&self.state, &call, pid, window_id) {
-            Ok(scale) => scale,
-            Err(refusal) => return refusal,
-        };
+        let ratio = super::screenshot_scale(&self.state, &call, pid, window_id)?;
         let [(from_x, from_y), (to_x, to_y)] =
             cua_driver_core::os_backend::scale_points(points, ratio);
-        let frame = match super::px_frame::resolve_or_refuse(pid, wid).await {
-            Ok(frame) => frame,
-            Err(refusal) => return refusal,
-        };
+        let frame = super::px_frame::resolve_or_refuse(pid, wid).await?;
         let [from, to] = [(from_x, from_y), (to_x, to_y)].map(|(x, y)| {
             let (screen, local) = frame.to_screen(x, y);
             Aim::in_window(wid, screen, local)
@@ -119,29 +112,22 @@ impl super::backend::Native {
         // refuse before any activation or dispatch.
         let mut pre_drag_windows = crate::windows::OnScreenWindows::default();
         if !fg {
-            if let Err(refusal) = super::pixel_route::resolve(
+            super::pixel_route::resolve(
                 pid,
                 false,
                 window_id,
                 "mouse_drag",
                 super::pixel_route::PointerGesture::Other,
             )
-            .await
-            {
-                return refusal;
-            }
-            pre_drag_windows = match super::refuse_point_under_own_popup_with_windows(
+            .await?;
+            pre_drag_windows = super::refuse_point_under_own_popup_with_windows(
                 pid,
                 wid,
                 from_sx,
                 from_sy,
                 pre_drag_windows,
             )
-            .await
-            {
-                Ok(windows) => windows,
-                Err(refusal) => return refusal,
-            };
+            .await?;
             // Chromium reads a mouse event's held buttons from the hardware
             // state, which a window-routed press does not change, so an
             // Electron page sees the drag moves with buttons == 0, releases
@@ -216,10 +202,9 @@ impl super::backend::Native {
             .await
             {
                 Ok(focus) => Some(focus),
-                Err(refusal) => return refusal,
+                Err(refusal) => return Err(refusal),
             }
         };
-        let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.without_raise);
 
         // Dispatch blocking drag synthesis.
         let mods_owned = modifiers.clone();
@@ -316,15 +301,15 @@ impl super::backend::Native {
         } else {
             format!(" ({button_str} button)")
         };
-        let (route_note, path) = if fg {
+        let (route_note, transport) = if fg {
             (
                 "delivery_mode:foreground; window fronted, hardware pointer moved, HID event tap",
-                "cgevent_hid",
+                ActionTransport::MacosCgEventHid,
             )
         } else {
             (
                 "background: routed to the window's pid, pointer not moved, window not raised",
-                "cgevent",
+                ActionTransport::MacosCgEventPid,
             )
         };
         let session_note = if matches!(&result, Ok(Ok(BackgroundDrag::SessionDropped))) {
@@ -342,9 +327,11 @@ impl super::backend::Native {
                     .await
             }
             Ok(Ok(BackgroundDrag::SessionOpen)) => {
-                drag_and_drop_session_result(pid, wid, changes.result_suffix())
+                Err(drag_session_refusal(pid, wid, changes.result_suffix()))
             }
-            Ok(Ok(outcome)) => changes.result(
+            Ok(Ok(_)) => Ok(changes.after(DeliveryOutcome::sent(
+                transport,
+                delivery_mode,
                 format!(
                     "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} window {wid} \
                  from window-pixel ({}, {}) → ({}, {}), \
@@ -360,17 +347,9 @@ impl super::backend::Native {
                     to_sx as i64,
                     to_sy as i64,
                 ),
-                serde_json::json!({
-                    "path": path,
-                    "delivery_mode": if fg { "foreground" } else { "background" },
-                    "verified": false,
-                    "effect": "unverifiable",
-                    "drag_session": outcome == BackgroundDrag::SessionDropped,
-                    "focus_without_raise": focus_without_raise
-                }),
-            ),
-            Ok(Err(e)) => delivery_failed(e),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+            ))),
+            Ok(Err(e)) => Err(delivery_failed(e)),
+            Err(e) => Err(Refusal::task(e)),
         }
     }
 }
@@ -387,7 +366,7 @@ impl super::backend::Native {
         pid: i32,
         wid: u32,
         prior_front: Option<i32>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let pointer_before = spawn_blocking(super::cursor_tools::pointer_location)
             .await
             .ok()
@@ -399,7 +378,7 @@ impl super::backend::Native {
             "drag: background drop impossible (drag-and-drop session); \
              operator allowed a brief foreground step"
         );
-        let mut result = cua_driver_core::os_backend::OsBackend::drag(self, drag).await;
+        let result = cua_driver_core::os_backend::OsBackend::drag(self, drag).await;
 
         // The foreground drag leaves the pointer on the drop point (after the
         // drop has finished, see `await_drag_session_end`); this step promised
@@ -422,24 +401,22 @@ impl super::backend::Native {
             window_id = wid,
             restored_frontmost,
             ?restored_pointer,
-            failed = result.is_error == Some(true),
+            failed = result.is_err(),
             "drag: brief foreground step finished"
         );
 
         let step = brief_foreground_step(restored_frontmost, restored_pointer);
         let note = brief_foreground_note(restored_frontmost, restored_pointer);
-        let mut structured = result
-            .structured_content
-            .take()
-            .unwrap_or_else(|| serde_json::json!({}));
-        if let Some(fields) = structured.as_object_mut() {
-            fields.insert("foreground_step".to_owned(), step);
+        match result {
+            Ok(mut sent) => {
+                let summary = std::mem::replace(&mut sent.summary, note);
+                sent.more.insert(0, Content::text(summary));
+                Ok(sent)
+            }
+            Err(refusal) => Err(Refusal::reported(note, refusal.fields().clone())
+                .with("foreground_step", step)
+                .note(refusal.to_string())),
         }
-        result.structured_content = Some(structured);
-        result
-            .content
-            .insert(0, cua_driver_core::protocol::Content::text(note));
-        result
     }
 
     /// Background drag in an Electron window through its main process
@@ -456,7 +433,7 @@ impl super::backend::Native {
         steps: usize,
         modifiers: &[String],
         button: PointerButton,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         use crate::input::electron_drag::{
             electron_drag_js, parse_electron_drag_reply, ElectronDragReply, ElectronDragSpec,
         };
@@ -487,9 +464,7 @@ impl super::backend::Native {
         OVERLAY.send(cursor_key, OverlayCommand::SetPressed(false));
         match outcome {
             Some(ElectronDragReply::Delivered {
-                route,
-                drag_intercepted,
-                html5_drop,
+                route, html5_drop, ..
             }) => {
                 let dnd = if html5_drop {
                     " The gesture started an HTML5 drag and drop; the driver kept it out of the \
@@ -497,23 +472,18 @@ impl super::backend::Native {
                 } else {
                     ""
                 };
-                ToolResult::text(format!(
-                    "✅ Posted drag to Electron pid {pid} window {wid} from window-point \
+                Ok(DeliveryOutcome::sent(
+                    // Chromium trusted input via CDP Input or sendInputEvent.
+                    ActionTransport::BrowserCdpInputMouse,
+                    ActualDelivery::Background,
+                    format!(
+                        "✅ Posted drag to Electron pid {pid} window {wid} from window-point \
                      ({:.0}, {:.0}) → ({:.0}, {:.0}) through the app's main process \
                      ({route}); pointer not moved, window not raised, focus kept.{dnd} \
                      Not driver-verified — confirm via screenshot.",
-                    from_local.0, from_local.1, to_local.0, to_local.1,
+                        from_local.0, from_local.1, to_local.0, to_local.1,
+                    ),
                 ))
-                .with_structured(serde_json::json!({
-                    // Chromium trusted input via CDP Input or sendInputEvent.
-                    "path": "trusted",
-                    "electron_route": route,
-                    "drag_intercepted": drag_intercepted,
-                    "html5_drop": html5_drop,
-                    "delivery_mode": "background",
-                    "verified": false,
-                    "effect": "unverifiable",
-                }))
             }
             other => {
                 let reason = match (other, &reply) {
@@ -521,9 +491,9 @@ impl super::backend::Native {
                     (_, Err(error)) => error.to_string(),
                     (_, Ok(text)) => format!("unexpected inspector reply: {text}"),
                 };
-                cua_driver_core::delivery::background_unavailable_result(
-                    format!("{ELECTRON_BACKGROUND_DRAG_UNAVAILABLE} ({reason})"),
+                Err(Refusal::background(
                     "background_unavailable",
+                    format!("{ELECTRON_BACKGROUND_DRAG_UNAVAILABLE} ({reason})"),
                     "the Electron app's main process could not take the drag",
                     serde_json::json!({
                         "effect": "refused",
@@ -531,7 +501,7 @@ impl super::backend::Native {
                         "reason": "electron_main_process_unavailable",
                         "requires": ["delivery_mode:foreground", "window_id"],
                     }),
-                )
+                ))
             }
         }
     }
@@ -624,8 +594,9 @@ fn drag_image_windows(pid: i32) -> std::collections::HashSet<u32> {
         .collect()
 }
 
-fn drag_and_drop_session_result(pid: i32, wid: u32, suffix: String) -> ToolResult {
-    cua_driver_core::delivery::background_unavailable_result(
+fn drag_session_refusal(pid: i32, wid: u32, suffix: String) -> Refusal {
+    Refusal::background(
+        "background_unavailable",
         format!(
             "The background drag in pid {pid} window {wid} started a macOS drag-and-drop \
              session (for example reordering a list, moving a file or dragging page content), \
@@ -635,7 +606,6 @@ fn drag_and_drop_session_result(pid: i32, wid: u32, suffix: String) -> ToolResul
              cut and paste). If the drag is the only route and the user allows the window to \
              come forward, retry with delivery_mode:\"foreground\".{suffix}"
         ),
-        "background_unavailable",
         "drag-and-drop sessions follow the hardware pointer on macOS",
         serde_json::json!({
             "effect": "no_drop",
@@ -646,24 +616,24 @@ fn drag_and_drop_session_result(pid: i32, wid: u32, suffix: String) -> ToolResul
     )
 }
 
-fn delivery_failed(error: anyhow::Error) -> ToolResult {
-    input_refusal(&error).unwrap_or_else(|| ToolResult::error(format!("drag failed: {error}")))
+fn delivery_failed(error: anyhow::Error) -> Refusal {
+    input_refusal(&error).unwrap_or_else(|| Refusal::failed(format!("drag failed: {error}")))
 }
 
-fn window_id_required(foreground: bool) -> ToolResult {
+fn window_id_required(foreground: bool) -> Refusal {
     let mode = if foreground {
         "foreground"
     } else {
         "background"
     };
-    ToolResult::error(format!(
-        "A {mode} drag on macOS needs window_id: the gesture is addressed to one exact \
+    Refusal::other(
+        "window_id_required",
+        format!(
+            "A {mode} drag on macOS needs window_id: the gesture is addressed to one exact \
          window. Read it from list_windows or get_window_state and retry."
-    ))
-    .with_structured(serde_json::json!({
-        "code": "window_id_required",
-        "effect": "refused"
-    }))
+        ),
+        serde_json::json!({"effect": "refused"}),
+    )
 }
 
 #[cfg(test)]
@@ -685,7 +655,7 @@ mod tests {
             }
             let result = tool.invoke(args).await;
             assert_eq!(result.is_error, Some(true));
-            let structured = result.structured_content.expect("structured refusal");
+            let structured = result.structured_content.unwrap();
             assert_eq!(structured["code"], "window_id_required");
             assert_eq!(structured["effect"], "refused");
         }
@@ -725,8 +695,7 @@ mod tests {
             "dead window must fail fast without waiting for focus settle"
         );
         let failure = delivery_failed(err);
-        assert_eq!(failure.is_error, Some(true));
-        let structured = failure.structured_content.expect("structured refusal");
+        let structured = failure.fields();
         assert_eq!(structured["code"], "window_not_found");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["dispatched"], false);
@@ -749,8 +718,7 @@ mod tests {
             .unwrap_err()
             .into(),
         );
-        assert_eq!(mismatch.is_error, Some(true));
-        let mismatch_structured = mismatch.structured_content.expect("structured refusal");
+        let mismatch_structured = mismatch.fields();
         assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
         assert_eq!(mismatch_structured["effect"], "refused");
         assert_eq!(mismatch_structured["dispatched"], false);
@@ -760,8 +728,7 @@ mod tests {
         assert_eq!(mismatch_structured["owner_app_name"], "Browser");
 
         let other = delivery_failed(anyhow::anyhow!("window never focused"));
-        assert_eq!(other.is_error, Some(true));
-        assert!(other.structured_content.is_none());
+        assert!(other.fields().is_null());
     }
 
     #[test]

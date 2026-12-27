@@ -3,8 +3,6 @@
 
 //! Real Windows tool implementations (compiled only on Windows).
 
-use async_trait::async_trait;
-
 /// Pin the agent-cursor overlay above `hwnd` in the z-order, normalising to
 /// the **root** ancestor so the pin lands on the window that actually appears
 /// in the global z-stack.
@@ -113,7 +111,7 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
     cx: i32,
     cy: i32,
     action_verb: &str,
-) -> Result<(i32, i32), ToolResult> {
+) -> Result<(i32, i32), Refusal> {
     // Issue #2015: refuse the iconic sentinel BEFORE the containment check
     // below, which structurally cannot catch it. A minimized window's
     // `GetWindowRect` is the off-screen iconic position
@@ -184,16 +182,16 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
     Err(element_not_visible(message))
 }
 
-pub(super) fn element_not_visible(message: String) -> ToolResult {
-    ToolResult::error(message.clone()).with_structured(json!({
-        "status": "refused",
-        "code": "element_not_visible",
-        "effect": "refused",
-        "refusal": {
-            "code": "element_not_visible",
-            "message": message,
-        }
-    }))
+/// `message` beside the message and again in the `refusal` object older
+/// clients read.
+fn refused(code: &'static str, message: String) -> Refusal {
+    let refusal = json!({"code": code, "message": message});
+    let fields = json!({"status": "refused", "effect": "refused", "refusal": refusal});
+    Refusal::other(code, message, fields)
+}
+
+pub(super) fn element_not_visible(message: String) -> Refusal {
+    refused("element_not_visible", message)
 }
 
 /// UIA IsOffscreen does not detect a sibling covering a native control.
@@ -205,7 +203,7 @@ pub(super) fn refuse_covered_control(
     admitted: Option<&crate::uia::snapshot::RetainedElement>,
     x: i32,
     y: i32,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     let control = admitted?.cached_native_window_handle()?;
     (!crate::input::mouse::hits_control(hwnd, control, x, y)).then(|| {
         element_not_visible(format!(
@@ -225,7 +223,7 @@ pub(super) async fn prepare_pixel_click(
     key: &str,
     (x, y): (i32, i32),
     tool: &str,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     let before = crate::input::mouse::child_at(hwnd, x, y);
     if !crate::input::mouse::ClickAnchor::matches(pid, hwnd, (x, y), before) {
         return refuse_blocked_window(pid, hwnd, None, tool).or_else(|| {
@@ -241,7 +239,7 @@ pub(super) async fn prepare_pixel_click(
         .or_else(|| refuse_changed_pixel_target(hwnd, x, y, before))
 }
 
-fn refuse_changed_pixel_target(hwnd: u64, x: i32, y: i32, before: u64) -> Option<ToolResult> {
+fn refuse_changed_pixel_target(hwnd: u64, x: i32, y: i32, before: u64) -> Option<Refusal> {
     (crate::input::mouse::child_at(hwnd, x, y) != before).then(|| {
         element_not_visible(format!(
             "The control at ({x},{y}) changed during cursor motion. No click was sent. \
@@ -254,7 +252,7 @@ fn unanswered_scroll_refusal(
     scrolled: &Result<Option<(i32, i32)>, ()>,
     idx: usize,
     action_verb: &str,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     scrolled.is_err().then(|| {
         app_unresponsive_refusal(format!(
             "Element [{idx}] did not answer whether it scrolled into view within 4 s (its app \
@@ -264,27 +262,19 @@ fn unanswered_scroll_refusal(
     })
 }
 
-pub(crate) fn app_unresponsive_refusal(message: String) -> ToolResult {
-    ToolResult::error(message.clone()).with_structured(json!({
-        "status": "refused",
-        "code": "app_unresponsive",
-        "effect": "refused",
-        "refusal": {
-            "code": "app_unresponsive",
-            "message": message,
-        }
-    }))
+pub(crate) fn app_unresponsive_refusal(message: String) -> Refusal {
+    refused("app_unresponsive", message)
 }
 
-pub(crate) async fn refuse_if_window_unanswered(hwnd: u64, tool: &str) -> Option<ToolResult> {
+pub(crate) async fn refuse_if_window_unanswered(hwnd: u64, tool: &str) -> Option<Refusal> {
     match tokio::task::spawn_blocking(move || crate::input::keyboard::post_target_answers(hwnd)).await {
         Ok(Ok(true)) => None,
         Ok(Ok(false)) => Some(app_unresponsive_refusal(format!(
             "Window {hwnd} did not answer within {} s, so {tool} sent no input. Retry once the app responds.",
             crate::input::keyboard::POST_TARGET_ANSWER_MS / 1000
         ))),
-        Ok(Err(error)) => Some(ToolResult::error(error.to_string())),
-        Err(error) => Some(ToolResult::error(format!("Window probe failed: {error}"))),
+        Ok(Err(error)) => Some(Refusal::failed(error.to_string())),
+        Err(error) => Some(Refusal::failed(format!("Window probe failed: {error}"))),
     }
 }
 
@@ -296,7 +286,7 @@ pub(crate) async fn refuse_if_disabled(
     pid: u32,
     admitted: &Option<crate::uia::snapshot::RetainedElement>,
     tool: &str,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     is_enabled_refusal(read_is_enabled(pid, admitted).await?, true, pid, tool)
 }
 
@@ -304,7 +294,7 @@ pub(crate) async fn refuse_if_unanswered(
     pid: u32,
     admitted: &Option<crate::uia::snapshot::RetainedElement>,
     tool: &str,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     is_enabled_refusal(read_is_enabled(pid, admitted).await?, false, pid, tool)
 }
 
@@ -325,7 +315,7 @@ pub(super) fn is_enabled_refusal(
     refuse_disabled: bool,
     pid: u32,
     tool: &str,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     match read {
         Err(()) => Some(app_unresponsive_refusal(format!(
             "Element did not answer whether it is enabled (its app took over 2 s, or has not \
@@ -342,7 +332,7 @@ pub(super) fn is_enabled_refusal(
 pub(super) async fn background_guard(
     window: Option<u64>,
     protect: bool,
-) -> Result<Option<crate::input::NoActivateGuard>, ToolResult> {
+) -> Result<Option<crate::input::NoActivateGuard>, Refusal> {
     let Some(window) = window.filter(|_| protect) else {
         return Ok(None);
     };
@@ -350,13 +340,13 @@ pub(super) async fn background_guard(
         .await
         .map(Some)
         .map_err(|cause| {
-            cua_driver_core::delivery::background_unavailable_result_with_suggestion(
-                format!("Background input refused: {cause}. No input was sent."),
+            Refusal::background(
                 "background_unavailable",
+                format!("Background input refused: {cause}. No input was sent."),
                 cause.to_string(),
                 serde_json::json!({}),
-                "Check the current window before retrying.",
             )
+            .with("suggestion", "Check the current window before retrying.")
         })
 }
 
@@ -368,7 +358,7 @@ pub(super) fn refuse_blocked_window(
     hwnd: u64,
     admitted: Option<&crate::uia::snapshot::RetainedElement>,
     tool: &str,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     if unsafe { IsWindowEnabled(HWND(hwnd as *mut _)) }.as_bool() {
@@ -381,17 +371,15 @@ pub(super) fn refuse_blocked_window(
     Some(element_disabled_refusal(pid, tool))
 }
 
-pub(crate) fn element_disabled_refusal(pid: u32, tool: &str) -> ToolResult {
-    ToolResult::error(format!(
-        "refusing {tool}: the target or its window is disabled. Nothing was sent. \
+pub(crate) fn element_disabled_refusal(pid: u32, tool: &str) -> Refusal {
+    Refusal::other(
+        "element_disabled",
+        format!(
+            "refusing {tool}: the target or its window is disabled. Nothing was sent. \
          Check the new snapshot for a modal dialog before continuing."
-    ))
-    .with_structured(json!({
-        "code": "element_disabled",
-        "effect": "refused",
-        "pid": pid,
-        "action": tool,
-    }))
+        ),
+        json!({"effect": "refused", "pid": pid, "action": tool}),
+    )
 }
 
 pub(crate) fn minimized_element_refusal(
@@ -400,7 +388,7 @@ pub(crate) fn minimized_element_refusal(
     cx: i32,
     cy: i32,
     action_verb: &str,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     crate::input::window_is_iconic(hwnd).then(|| {
         let message = format!(
             "Element [{idx}] resolves to ({cx},{cy}), which is the Win32 iconic \
@@ -410,15 +398,8 @@ pub(crate) fn minimized_element_refusal(
              with this window_id to restore it, then re-snapshot with \
              get_window_state before retrying."
         );
-        ToolResult::error(format!("refused (window_minimized): {message}")).with_structured(json!({
-            "status": "refused",
-            "code": "window_minimized",
-            "effect": "refused",
-            "refusal": {
-                "code": "window_minimized",
-                "message": message,
-            }
-        }))
+        refused("window_minimized", message)
+            .reworded(|message| format!("refused (window_minimized): {message}"))
     })
 }
 
@@ -449,17 +430,18 @@ pub(crate) fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
 }
 
 use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef, ToolRegistry},
+    action_record::{ActionTransport, ActualDelivery},
+    os_backend::{DeliveryOutcome, Refusal},
+    tool::{Tool, ToolRegistry},
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::{Arc, RwLock};
 
 use crate::uia::Snapshots;
 use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
 
-use super::{check_permissions::CheckPermissionsTool, debug_window_info};
+use super::{check_permissions, debug_window_info};
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::win32::WindowInfo>,
@@ -485,113 +467,6 @@ fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
     window_target_candidates_for_pid(crate::win32::list_windows_via_win32(Some(pid)), pid)
 }
 
-struct ExactPidWindowTargetGuard {
-    inner: Box<dyn Tool>,
-}
-
-pub(crate) fn exact_window_ownership_result(
-    pid: u32,
-    window_id: u64,
-    owner_pid: Option<u32>,
-) -> Result<(), ToolResult> {
-    match owner_pid {
-        Some(owner_pid) if owner_pid == pid => Ok(()),
-        Some(owner_pid) => Err(ToolResult::error(format!(
-            "window_id {window_id} belongs to pid {owner_pid}, not pid {pid}; call list_windows for a \
-             current pid and window_id."
-        ))
-        .with_structured(json!({
-            "code": "window_target_mismatch",
-            "effect": "refused",
-            "pid": pid,
-            "window_id": window_id,
-            "owner_pid": owner_pid,
-        }))),
-        None => Err(ToolResult::error(format!(
-            "window_id {window_id} is closed, stale, or invalid; call list_windows for a current pid \
-             and window_id."
-        ))
-        .with_structured(json!({
-            "code": "window_target_not_found",
-            "effect": "refused",
-            "pid": pid,
-            "window_id": window_id,
-        }))),
-    }
-}
-
-#[async_trait]
-impl Tool for ExactPidWindowTargetGuard {
-    fn def(&self) -> &ToolDef {
-        self.inner.def()
-    }
-
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> cua_driver_core::tool::ProtectedResourceOwnership {
-        self.inner
-            .protected_resource_ownership(adapter_id, args)
-            .await
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, cua_driver_core::tool::ProtectedResourceScopeError> {
-        self.inner.protected_resource_scope(adapter_id, args).await
-    }
-
-    async fn validate_protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-        approved_scope: &Value,
-    ) -> Result<(), cua_driver_core::tool::ProtectedResourceScopeError> {
-        self.inner
-            .validate_protected_resource_scope(adapter_id, args, approved_scope)
-            .await
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        self.invoke_recorded(args, None).await
-    }
-
-    async fn invoke_recorded(
-        &self,
-        args: Value,
-        click: Option<Arc<cua_driver_core::recording::DispatchClick>>,
-    ) -> ToolResult {
-        if args.get("scope").and_then(Value::as_str) != Some("desktop") {
-            if let (Some(pid), Some(window_id)) = (
-                args.get("pid").and_then(Value::as_u64),
-                args.get("window_id").and_then(Value::as_u64),
-            ) {
-                let Ok(pid) = u32::try_from(pid) else {
-                    return ToolResult::error("pid is outside the Windows process-id range.")
-                        .with_structured(json!({
-                            "code": "window_target_mismatch",
-                            "effect": "refused",
-                            "pid": pid,
-                            "window_id": window_id,
-                        }));
-                };
-                let owner_pid =
-                    tokio::task::spawn_blocking(move || crate::win32::window_owner_pid(window_id))
-                        .await
-                        .ok()
-                        .flatten();
-                if let Err(result) = exact_window_ownership_result(pid, window_id, owner_pid) {
-                    return result;
-                }
-            }
-        }
-        self.inner.invoke_recorded(args, click).await
-    }
-}
-
 type PidWindowGuardParts = (
     WindowTargetCandidates,
     cua_driver_core::window_target::TokenPidResolver,
@@ -601,12 +476,11 @@ fn pid_window_guarded<T: Tool + 'static>(
     tool: T,
     (candidates, token_pid_resolver): &PidWindowGuardParts,
 ) -> Box<dyn Tool> {
-    Box::new(ExactPidWindowTargetGuard {
-        inner: Box::new(
-            PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-                .with_token_pid_resolver(token_pid_resolver.clone()),
-        ),
-    })
+    Box::new(
+        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
+            .with_owner_check(Arc::new(crate::win32::window_owner_pid))
+            .with_token_pid_resolver(token_pid_resolver.clone()),
+    )
 }
 
 /// The cursor this call moves. A call without a lifecycle session has none.
@@ -669,10 +543,10 @@ pub(crate) fn screenshot_scale(
     call: &cua_driver_core::call::Call,
     pid: u32,
     window_id: Option<u64>,
-) -> Result<f64, ToolResult> {
-    state
+) -> Result<f64, Refusal> {
+    Ok(state
         .snapshots
-        .screenshot_scale(pid as i32, window_id, call)
+        .screenshot_scale(pid as i32, window_id, call)?)
 }
 
 /// Split a `launch_path` round-tripped from `list_apps` into a single
@@ -766,7 +640,7 @@ pub(super) async fn keyboard_target(
     point: Option<(f64, f64)>,
     parent: &cua_driver_core::call::Call,
     foreground: bool,
-) -> Result<u64, ToolResult> {
+) -> Result<u64, Refusal> {
     let hwnd = input_window(pid, window_id).await?;
     if let Some(point) = point {
         cua_driver_core::os_backend::FocusClick {
@@ -782,7 +656,7 @@ pub(super) async fn keyboard_target(
     Ok(hwnd)
 }
 
-pub(super) async fn input_window(pid: u32, hwnd_opt: Option<u64>) -> Result<u64, ToolResult> {
+pub(super) async fn input_window(pid: u32, hwnd_opt: Option<u64>) -> Result<u64, Refusal> {
     if let Some(hwnd) = hwnd_opt {
         return Ok(hwnd);
     }
@@ -792,7 +666,7 @@ pub(super) async fn input_window(pid: u32, hwnd_opt: Option<u64>) -> Result<u64,
         .first()
         .map(|w| w.hwnd)
         .ok_or_else(|| {
-            ToolResult::error(format!(
+            Refusal::failed(format!(
                 "No windows found for pid {pid}. Provide window_id."
             ))
         })
@@ -990,7 +864,7 @@ pub(crate) async fn winui3_background_gesture(
     idx: Option<usize>,
     count: usize,
     button: &str,
-) -> Option<ToolResult> {
+) -> Option<Result<DeliveryOutcome, Refusal>> {
     let is_w = tokio::task::spawn_blocking({
         let admitted = admitted.clone();
         move || {
@@ -1016,17 +890,21 @@ pub(crate) async fn winui3_background_gesture(
             .ok()
             .flatten();
             if let Some(Ok(())) = uia {
-                return Some(ToolResult::text(format!(
-                    "✅ Double-invoked WinUI3 element [{idx}] x{count} via UIA \
+                return Some(Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsTargetedInjection,
+                    ActualDelivery::Unknown,
+                    format!(
+                        "✅ Double-invoked WinUI3 element [{idx}] x{count} via UIA \
                      (pid {pid}, background, no foreground swap)."
+                    ),
                 )));
             }
         }
     }
-    Some(crate::input::delivery::background_unavailable_error(
+    Some(Err(crate::input::delivery::background_unavailable_error(
         hwnd,
         crate::input::delivery::EventKind::MouseClick,
-    ))
+    )))
 }
 
 /// Read the primary display size in PHYSICAL pixels.
@@ -1089,10 +967,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         Arc::new(crate::clipboard::WindowsClipboard::new()),
         (
             Menu,
-            cua_driver_core::tool::handler(
+            Box::new(cua_driver_core::tool::handler(
                 debug_window_info::def(),
                 debug_window_info::debug_window_info,
-            ),
+            )),
         ),
         |tool| match tool.operation {
             Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll => {
@@ -1101,10 +979,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
             _ => Box::new(tool),
         },
     );
-    r.register(Box::new(CheckPermissionsTool::new(
-        host_owns_permission_ux,
-        host_bundle_id,
-    )));
+    r.register_handler(check_permissions::def(), move |_| {
+        let host_bundle_id = host_bundle_id.clone();
+        async move { check_permissions::check(host_owns_permission_ux, host_bundle_id.as_deref()) }
+    });
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Windows skips
     // tcc_* and bundle_identity with "not applicable on Windows".
@@ -1183,13 +1061,8 @@ mod is_enabled_refusal_tests {
     use super::is_enabled_refusal;
     use cua_driver_core::observations::SnapshotPayload;
 
-    fn code(refusal: Option<cua_driver_core::protocol::ToolResult>) -> Option<String> {
-        refusal.map(|result| {
-            result.structured_content.expect("structured refusal")["code"]
-                .as_str()
-                .expect("refusal code")
-                .to_owned()
-        })
+    fn code(refusal: Option<super::Refusal>) -> Option<String> {
+        refusal.and_then(|refusal| refusal.code().map(str::to_owned))
     }
 
     #[test]
@@ -1434,9 +1307,9 @@ mod modal_glide_tests {
         assert_eq!(before, hwnd);
         assert!(recheck().is_none());
         let child = window(Some(parent), WS_CHILD | WS_VISIBLE, 30);
-        let refusal = recheck().unwrap().structured_content.unwrap();
-        assert_eq!(refusal["code"], "element_not_visible");
-        assert_eq!(refusal["effect"], "refused");
+        let refusal = recheck().unwrap();
+        assert_eq!(refusal.code(), Some("element_not_visible"));
+        assert_eq!(refusal.fields()["effect"], "refused");
         assert!(super::refuse_changed_pixel_target(hwnd, 50, 50, before).is_none());
         unsafe { DestroyWindow(child) }.unwrap();
         assert!(recheck().is_none());
@@ -1465,13 +1338,9 @@ mod modal_glide_tests {
         let check = || super::prepare_pixel_click(&state, pid, hwnd, "", (5, 5), "click");
         assert!(ClickAnchor::scope(Some(anchor), check()).await.is_none());
         let child = window(Some(parent), WS_CHILD | WS_VISIBLE, 30);
-        let refusal = ClickAnchor::scope(Some(anchor), check())
-            .await
-            .unwrap()
-            .structured_content
-            .unwrap();
-        assert_eq!(refusal["code"], "element_not_visible");
-        assert_eq!(refusal["effect"], "refused");
+        let refusal = ClickAnchor::scope(Some(anchor), check()).await.unwrap();
+        assert_eq!(refusal.code(), Some("element_not_visible"));
+        assert_eq!(refusal.fields()["effect"], "refused");
         // A subsequent dispatch is independent of the earlier plan.
         assert!(check().await.is_none());
         unsafe { DestroyWindow(child) }.unwrap();
@@ -1487,9 +1356,9 @@ mod modal_glide_tests {
             let check = |window| refuse_blocked_window(pid, window, None, "click");
             assert!(check(owner.0 as u64).is_none());
             let _ = EnableWindow(owner, false);
-            let refusal = check(owner.0 as u64).unwrap().structured_content.unwrap();
-            assert_eq!(refusal["code"], "element_disabled");
-            assert_eq!(refusal["effect"], "refused");
+            let refusal = check(owner.0 as u64).unwrap();
+            assert_eq!(refusal.code(), Some("element_disabled"));
+            assert_eq!(refusal.fields()["effect"], "refused");
             assert!(check(dialog.0 as u64).is_none());
             let _ = EnableWindow(owner, true);
             assert!(check(owner.0 as u64).is_none());

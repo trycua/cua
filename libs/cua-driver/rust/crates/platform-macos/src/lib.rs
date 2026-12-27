@@ -9,9 +9,9 @@
 //! - NSRunningApplication / NSWorkspace for app enumeration and lifecycle
 //! - CGWindow / ScreenCaptureKit for window enumeration and screenshots
 
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error, so
-// clippy's result_large_err does not apply.
+// Tool helpers return `Result<_, Refusal>`: the error arm is the whole answer,
+// built once per call and handed to core, not an error that propagates through
+// a hot path.
 #![allow(clippy::result_large_err)]
 
 #[cfg(target_os = "macos")]

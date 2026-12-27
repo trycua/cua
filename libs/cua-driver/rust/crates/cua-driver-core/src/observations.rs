@@ -25,6 +25,7 @@ use crate::element_token::{
 };
 use crate::protocol::ToolResult;
 use crate::window_state_view::ViewKey;
+pub use refusal::ObservationRefusal;
 use refusal::{Current, MissingFrame, RowMiss};
 use serde_json::Value;
 use std::any::Any;
@@ -688,7 +689,7 @@ impl<S: SnapshotPayload> Observations<S> {
         };
         frame
             .map(|frame| frame.context)
-            .map_err(|why| refusal::screenshot_context(pid, window_id, &why))
+            .map_err(|why| refusal::screenshot_context(pid, window_id, &why).into())
     }
 
     /// The native-image / delivered-image scale for a window-relative pixel
@@ -805,6 +806,15 @@ impl<S: SnapshotPayload> Observations<S> {
         pid: i32,
         args: &Value,
     ) -> Result<ResolvedElement<S::Element>, ToolResult> {
+        Ok(self.locate(pid, args)?)
+    }
+
+    /// The element a call's token names.
+    pub(crate) fn locate(
+        &self,
+        pid: i32,
+        args: &Value,
+    ) -> Result<ResolvedElement<S::Element>, ObservationRefusal> {
         let token_value = match args.get("element_token") {
             None | Some(Value::Null) => return Ok(ResolvedElement::None),
             Some(value) => value,

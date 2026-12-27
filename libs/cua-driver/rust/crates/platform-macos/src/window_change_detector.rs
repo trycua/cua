@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use cua_driver_core::{
     desktop_state::{desktop, DesktopState, Dispatch, Window},
-    protocol::ToolResult,
+    os_backend::DeliveryOutcome,
     window_observation::{window_change_timeout, MacReport},
 };
 
@@ -224,42 +224,10 @@ impl Changes {
         }
     }
 
-    /// Keep text and structured receipts in sync. A tool without an
-    /// existing payload still returns text alone on a quiet desktop.
-    pub(crate) fn result(
-        &self,
-        mut detail: String,
-        mut structured: serde_json::Value,
-    ) -> ToolResult {
-        detail.push_str(&self.result_suffix());
-        self.add_window_identity(&mut structured);
-        let result = ToolResult::text(detail);
-        if structured.is_null() {
-            result
-        } else {
-            result.with_structured(structured)
-        }
-    }
-
-    /// Keep a matching late event separate from this action's evidence.
-    pub fn add_window_identity(&self, structured: &mut serde_json::Value) {
-        for (key, windows) in [
-            ("new_windows", &self.new_windows),
-            ("earlier_new_windows", &self.earlier_new_windows),
-        ] {
-            if !windows.is_empty() {
-                structured[key] = windows
-                    .iter()
-                    .map(|w| {
-                        serde_json::json!({
-                            "window_id": w.window_id,
-                            "pid": w.pid,
-                            "title": w.title,
-                        })
-                    })
-                    .collect();
-            }
-        }
+    /// Say what changed after what was sent.
+    pub(crate) fn after(&self, mut sent: DeliveryOutcome) -> DeliveryOutcome {
+        sent.summary.push_str(&self.result_suffix());
+        sent
     }
 
     /// True when we found evidence that the action triggered a cross-app
@@ -794,6 +762,9 @@ impl Snapshot {
             KEY_FOCUS.detach(self.lease.take(), until);
         }
         result.earlier_new_windows = std::mem::take(&mut self.earlier);
+        if !result.earlier_new_windows.is_empty() {
+            Dispatch::current().name_previous_open();
+        }
         result
     }
 
@@ -1076,79 +1047,10 @@ mod tests {
     }
 
     #[test]
-    fn receipt_enriches_late_windows_without_inventing_delivery_evidence() {
-        use serde_json::{json, Value};
-        let mut changes = Changes::no_change();
-        assert!(changes
-            .result("sent".into(), Value::Null)
-            .structured_content
-            .is_none());
-        changes
-            .earlier_new_windows
-            .push(WindowEvent::from(&win(9, 7, "App", "Save")));
-        let result = changes.result("sent".into(), Value::Null);
-        let structured = result.structured_content.unwrap();
-        assert_eq!(
-            structured,
-            json!({"earlier_new_windows": [{"window_id":9,"pid":7,"title":"Save"}]})
-        );
-        let result = changes.result("sent".into(), json!({"verified":false}));
-        assert_eq!(result.structured_content.unwrap()["verified"], false);
-    }
-
-    #[test]
     fn changes_result_suffix_no_change_is_empty() {
         let c = Changes::no_change();
         assert_eq!(c.result_suffix(), "");
         assert!(!c.needs_restore());
-    }
-
-    #[test]
-    fn window_identity_keeps_earlier_and_current_windows_apart() {
-        let changes = Changes {
-            earlier_new_windows: vec![WindowEvent {
-                window_id: 101,
-                pid: 1001,
-                app_name: "Earlier".into(),
-                title: "Detached tail".into(),
-            }],
-            new_windows: vec![WindowEvent {
-                window_id: 202,
-                pid: 1002,
-                app_name: "Immediate".into(),
-                title: "Immediate window".into(),
-            }],
-            ..Changes::no_change()
-        };
-        let mut structured = serde_json::json!({ "effect": "unverifiable" });
-        changes.add_window_identity(&mut structured);
-        assert_eq!(
-            structured,
-            serde_json::json!({
-                "effect": "unverifiable",
-                "new_windows": [
-                    {"window_id": 202, "pid": 1002, "title": "Immediate window"}
-                ],
-                "earlier_new_windows": [
-                    {"window_id": 101, "pid": 1001, "title": "Detached tail"}
-                ]
-            })
-        );
-
-        let earlier_only = Changes {
-            new_windows: Vec::new(),
-            ..changes
-        };
-        let mut structured = serde_json::json!({});
-        earlier_only.add_window_identity(&mut structured);
-        assert!(structured.get("new_windows").is_none());
-        assert_eq!(structured["earlier_new_windows"][0]["window_id"], 101);
-
-        for empty in [Changes::no_change(), Changes::deferred()] {
-            let mut structured = serde_json::json!({});
-            empty.add_window_identity(&mut structured);
-            assert_eq!(structured, serde_json::json!({}));
-        }
     }
 
     #[test]

@@ -9,8 +9,7 @@ use std::sync::Arc;
 use cua_driver_contract::{Platform, SetAgentCursorInput};
 use cua_driver_core::{
     agent_cursor::{overlay_suppressed, set_explicit_cursor, OverlayUnavailableReason},
-    os_backend::CursorCommand,
-    protocol::ToolResult,
+    os_backend::{Answer, CursorCommand, Refusal},
     session,
     tool::ToolRegistry,
 };
@@ -62,12 +61,12 @@ pub fn bind_sessions(tools: &mut ToolRegistry, registry: Arc<CursorRegistry>) {
 }
 
 impl SessionCursors {
-    pub async fn apply(&self, command: CursorCommand) -> ToolResult {
+    pub async fn apply(&self, command: CursorCommand) -> Result<Answer, Refusal> {
         let result = match command {
             CursorCommand::Set(input) => self.update(*input).await,
             CursorCommand::Get(session) => self.state(&session).await,
         };
-        result.unwrap_or_else(|reason| reason.refusal(self.platform))
+        result.map_err(|reason| reason.refusal(self.platform))
     }
 
     /// Refuse before anything changes, so a refusal has no effect.
@@ -81,10 +80,7 @@ impl SessionCursors {
         OVERLAY.ensure_ready().await
     }
 
-    async fn update(
-        &self,
-        input: SetAgentCursorInput,
-    ) -> Result<ToolResult, OverlayUnavailableReason> {
+    async fn update(&self, input: SetAgentCursorInput) -> Result<Answer, OverlayUnavailableReason> {
         let session = input.session;
         self.ready(&session).await?;
         let mut output = json!({"session": session});
@@ -99,10 +95,10 @@ impl SessionCursors {
             output["enabled"] = json!(enabled);
         }
         let text = format!("Updated cursor for session '{session}'.");
-        Ok(ToolResult::text(text).with_structured(output))
+        Ok(Answer::new(text, output))
     }
 
-    async fn state(&self, session: &str) -> Result<ToolResult, OverlayUnavailableReason> {
+    async fn state(&self, session: &str) -> Result<Answer, OverlayUnavailableReason> {
         self.ready(session).await?;
         let position = OVERLAY
             .resting_position(session)
@@ -115,7 +111,7 @@ impl SessionCursors {
             "badge": {"show_session_label": OVERLAY.shows_label(session)},
         });
         let text = format!("Agent cursor state for session '{session}'.");
-        Ok(ToolResult::text(text).with_structured(output))
+        Ok(Answer::new(text, output))
     }
 }
 
@@ -141,9 +137,8 @@ mod tests {
                 CursorCommand::get(&change),
             ] {
                 let refused = cursors.apply(command.ok().unwrap()).await;
-                assert_eq!(refused.is_error, Some(true));
-                let refusal = refused.structured_content.unwrap();
-                assert_eq!(refusal["refusal"]["reason"], reason);
+                let refusal = refused.unwrap_err();
+                assert_eq!(refusal.fields()["refusal"]["reason"], reason);
             }
             cursors.disabled = None;
             set_input_origin(session, InputOrigin::Human);

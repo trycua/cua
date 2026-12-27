@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_contract::{ScrollBy, ScrollDirection};
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery},
+    os_backend::{DeliveryOutcome, Refusal},
+};
 
 use super::impl_::bitmap_to_screen;
 
@@ -28,7 +31,7 @@ impl super::backend::Native {
     pub(super) async fn deliver_scroll(
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Scroll>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         use cua_driver_core::os_backend::{Input, Scroll};
         let Input {
             call,
@@ -59,23 +62,17 @@ impl super::backend::Native {
                 crate::input::send_wheel_synthesized(sx, sy, ticks, horizontal)
             })
             .await;
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
+            result.map_err(Refusal::task)??;
+            return Ok(DeliveryOutcome::untargeted(ActionTransport::WindowsSendInput, format!(
                     "✅ Scrolled {direction_display} via SendInput wheel ({amount} tick(s)) at screen ({sx},{sy}) (desktop scope)."
-                )),
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
-                Err(e)     => ToolResult::error(format!("Task error: {e}")),
-            };
+                )));
         }
 
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
         if let Some(refusal) = super::impl_::refuse_if_unanswered(pid, &admitted, "scroll").await {
-            return refusal;
+            return Err(refusal);
         }
-        let hwnd = match super::impl_::input_window(pid, hwnd_opt).await {
-            Ok(hwnd) => hwnd,
-            Err(error) => return error,
-        };
+        let hwnd = super::impl_::input_window(pid, hwnd_opt).await?;
         // WebView2/Tauri hosts can expose the indexed scroll container through
         // UIA while their top-level HWND ignores WM_VSCROLL. Prefer the
         // accessibility channel for an indexed target; the message path below
@@ -91,10 +88,7 @@ impl super::backend::Native {
                 None
             };
             let _noact =
-                match super::impl_::background_guard(Some(hwnd), delivery.is_background()).await {
-                    Ok(guard) => guard,
-                    Err(refusal) => return refusal,
-                };
+                super::impl_::background_guard(Some(hwnd), delivery.is_background()).await?;
             // Shield the host from self-activating while the scroll is handled
             // (same mechanism as the UIA Invoke path). Skipped when the target
             // already is the foreground window: nothing can be stolen then, and
@@ -167,14 +161,9 @@ impl super::backend::Native {
                         }
                     }
                 }
-                return ToolResult::text(format!(
+                return Ok(DeliveryOutcome::sent(ActionTransport::WindowsUiaScroll, ActualDelivery::Background, format!(
                     "Scrolled {direction_display} {amount} ticks via UIA (delivery_mode:background)."
-                ))
-                .with_structured(serde_json::json!({
-                    "path": "uia",
-                    "verified": false,
-                    "delivery_mode": "background"
-                }));
+                )));
             }
         }
 
@@ -189,22 +178,19 @@ impl super::backend::Native {
             if !explicit_wheel_point(elem_idx.is_some(), window_id, hwnd, x, y)
                 || !crate::input::is_chromium_target_window(hwnd)
             {
-                return crate::input::delivery::background_unavailable_error(
+                return Err(crate::input::delivery::background_unavailable_error(
                     hwnd,
                     EventKind::MouseScroll,
-                );
+                ));
             }
-            let (px, py) = match super::scroll_coordinates::window_bitmap_point(
+            let (px, py) = super::scroll_coordinates::window_bitmap_point(
                 &self.state.snapshots,
                 &call,
                 pid,
                 hwnd,
                 x,
                 y,
-            ) {
-                Ok(point) => point,
-                Err(refusal) => return refusal,
-            };
+            )?;
             let refuse = |cause: String| {
                 crate::input::delivery::background_unavailable_error_with_cause(
                     hwnd,
@@ -213,21 +199,18 @@ impl super::backend::Native {
                 )
             };
             let Some(origin) = crate::capture::window_capture_origin(hwnd) else {
-                return refuse("Window origin unavailable. No wheel sent.".into());
+                return Err(refuse("Window origin unavailable. No wheel sent.".into()));
             };
             let (Some(sx), Some(sy)) = (origin.0.checked_add(px), origin.1.checked_add(py)) else {
-                return refuse("Invalid wheel point. No input sent.".into());
+                return Err(refuse("Invalid wheel point. No input sent.".into()));
             };
             if let Some(refusal) = super::impl_::refuse_if_window_unanswered(hwnd, "scroll").await {
-                return refusal;
+                return Err(refusal);
             }
-            let _guard = match super::impl_::background_guard(Some(hwnd), true).await {
-                Ok(guard) => guard,
-                Err(refusal) => return refusal,
-            };
+            let _guard = super::impl_::background_guard(Some(hwnd), true).await?;
             let receiver = match crate::input::mouse::wheel_receiver(hwnd, pid, sx, sy) {
                 Ok(receiver) => receiver,
-                Err(e) => return refuse(e.to_string()),
+                Err(e) => return Err(refuse(e.to_string())),
             };
             super::impl_::position_keyboard_cursor(
                 &self.state,
@@ -239,7 +222,9 @@ impl super::backend::Native {
             // A covered Chromium page ignores the posted wheel. Check after the
             // glide, which gives another window time to cover this one.
             if crate::input::delivery::chromium_window_is_occluded(hwnd) {
-                return crate::input::delivery::background_occluded_chromium_error(hwnd, "scroll");
+                return Err(crate::input::delivery::background_occluded_chromium_error(
+                    hwnd, "scroll",
+                ));
             }
             let result = cua_driver_core::desktop_state::spawn_blocking(move || {
                 anyhow::ensure!(
@@ -250,17 +235,21 @@ impl super::backend::Native {
             })
             .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text("Posted a wheel event at the requested window point. Check the scroll position.")
-                    .with_structured(serde_json::json!({"path":"post_message","effect":"unverifiable","delivery_mode":"background"})),
-                Ok(Err(e)) => refuse(e.to_string()),
-                Err(e) => crate::input::delivery::background_injection_error(
+                Ok(Ok(())) => Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsPostMessage,
+                    delivery,
+                    "Posted a wheel event at the requested window point. Check the scroll \
+                    position.",
+                )),
+                Ok(Err(e)) => Err(refuse(e.to_string())),
+                Err(e) => Err(crate::input::delivery::background_injection_error(
                     hwnd,
                     EventKind::MouseScroll,
                     &crate::input::inject::StrokeInterrupted(format!(
                         "the wheel outcome is unknown ({e}); check the scroll position first"
                     ))
                     .into(),
-                ),
+                )),
             };
         }
 
@@ -273,10 +262,10 @@ impl super::backend::Native {
         if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseScroll)
         {
-            return crate::input::delivery::background_unavailable_error(
+            return Err(crate::input::delivery::background_unavailable_error(
                 hwnd,
                 EventKind::MouseScroll,
-            );
+            ));
         }
         // delivery_mode:"foreground" — SendInput MOUSEEVENTF_WHEEL at the target
         // window's screen center (send_wheel_synthesized). The wheel routes to
@@ -286,17 +275,14 @@ impl super::backend::Native {
         // count (page ≈ 3 detents).
         if delivery == DeliveryMode::Foreground {
             let center = if let Some((x, y)) = point {
-                let (x, y) = match super::scroll_coordinates::window_bitmap_point(
+                let (x, y) = super::scroll_coordinates::window_bitmap_point(
                     &self.state.snapshots,
                     &call,
                     pid,
                     hwnd,
                     x,
                     y,
-                ) {
-                    Ok(point) => point,
-                    Err(refusal) => return refusal,
-                };
+                )?;
                 Some(bitmap_to_screen(hwnd, x, y))
             } else {
                 cua_driver_core::desktop_state::spawn_blocking({
@@ -319,11 +305,11 @@ impl super::backend::Native {
             let (cx, cy) = match center {
                 Some(c) => c,
                 None => {
-                    return ToolResult::error(format!(
+                    return Err(Refusal::failed(format!(
                         "scroll: could not resolve on-screen bounds for window {hwnd:#x} \
                      (pid {pid}) to target the wheel. The window may be minimized or \
                      off-screen — call bring_to_front first."
-                    ))
+                    )))
                 }
             };
             let tick_disp = ticks.abs();
@@ -335,14 +321,15 @@ impl super::backend::Native {
                 }
             })
             .await;
-            return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
+            result.map_err(Refusal::task)??;
+            return Ok(DeliveryOutcome::sent(
+                ActionTransport::WindowsSendInput,
+                delivery,
+                format!(
                     "✅ Scrolled {direction_display} via SendInput wheel ({tick_disp} tick(s)) at \
                      screen ({cx},{cy}) (delivery_mode:foreground)."
-                )),
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
-            };
+                ),
+            ));
         }
 
         let result = cua_driver_core::desktop_state::spawn_blocking({
@@ -388,13 +375,14 @@ impl super::backend::Native {
         })
         .await;
 
-        match result {
-            Ok(Ok(mech_name)) => ToolResult::text(format!(
+        let mech_name = result.map_err(Refusal::task)??;
+        Ok(DeliveryOutcome::sent(
+            ActionTransport::WindowsTargetedInjection,
+            ActualDelivery::Unknown,
+            format!(
                 "✅ Scrolled pid {pid} {direction_display} via {amount}× {mech_name} message(s)."
-            )),
-            Ok(Err(e)) => ToolResult::error(e.to_string()),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
-        }
+            ),
+        ))
     }
 }
 

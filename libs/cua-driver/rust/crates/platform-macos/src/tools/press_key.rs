@@ -3,13 +3,11 @@
 
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
-    action_record::ActionEffect, action_record::ActionEscalation, action_record::ActionEvidence,
-    action_record::ActionExecutionRecord, action_record::ActionTransport,
-    action_record::ActualDelivery, action_record::EscalationKind, action_record::EvidenceKind,
-    action_record::RequestedDelivery, protocol::ToolResult,
+    action_record::{ActionTransport, EscalationKind, EvidenceKind},
+    delivery::DeliveryMode,
+    os_backend::{DeliveryOutcome, Refusal},
 };
 use libc;
-use serde_json::Value;
 
 use crate::ax::bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef, Ax};
 use crate::ax::exact_target::{addressed_or_focused, probe_focused_element_in_window, AxWindowId};
@@ -105,21 +103,6 @@ fn log_press_key_timings(
 struct AxKeyState {
     value: Option<String>,
     selected: Option<bool>,
-}
-
-#[derive(Debug)]
-enum PressKeyDeliveryOutcome {
-    Confirmed,
-    Unverifiable,
-    Failed(anyhow::Error),
-}
-
-fn map_delivery_outcome(result: anyhow::Result<bool>) -> PressKeyDeliveryOutcome {
-    match result {
-        Ok(true) => PressKeyDeliveryOutcome::Confirmed,
-        Ok(false) => PressKeyDeliveryOutcome::Unverifiable,
-        Err(error) => PressKeyDeliveryOutcome::Failed(error),
-    }
 }
 
 fn validate_post_target(pid: i32) -> anyhow::Result<()> {
@@ -232,74 +215,36 @@ fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
         || matches!((before.selected, after.selected), (Some(before), Some(after)) if before != after)
 }
 
-/// The legacy payload of a delivered key, with the foreground escalation when an
-/// unverifiable background key went to a Chromium or Electron app.
-fn delivered_structured(confirmed: bool, foreground: bool, chromium_embedder: bool) -> Value {
-    let mut structured = serde_json::json!({
-        "path": if foreground { "key_events_fg" } else { "key_events" },
-        "verified": confirmed,
-        "effect": if confirmed { "confirmed" } else { "unverifiable" },
-    });
-    if !confirmed {
-        if let Some(escalation) =
-            super::chromium_background_key_escalation(foreground, chromium_embedder)
-        {
-            structured["escalation"] = escalation;
-        }
-    }
-    structured
-}
-
-fn action_record(
+/// The outcome of a posted key. `chromium` marks an unverifiable background key
+/// for a Chromium or Electron app, which may drop it.
+fn pressed(
     confirmed: bool,
-    foreground: bool,
-    chromium_embedder: bool,
-) -> ActionExecutionRecord {
-    let effect = if confirmed {
-        ActionEffect::Confirmed
-    } else {
-        ActionEffect::Unverifiable
-    };
-    let transport = if foreground {
-        ActionTransport::MacosCgEventHid
-    } else {
-        ActionTransport::MacosCgEventPid
-    };
-    let requested = if foreground {
-        RequestedDelivery::Foreground
-    } else {
-        RequestedDelivery::Background
-    };
-    let actual = if foreground {
-        ActualDelivery::Foreground
-    } else {
-        ActualDelivery::Background
-    };
-    let mut record =
-        ActionExecutionRecord::builder(effect, transport, requested).actual_delivery(actual);
+    mode: DeliveryMode,
+    chromium: bool,
+    summary: String,
+) -> DeliveryOutcome {
+    let sent = DeliveryOutcome::sent(super::event_transport(mode), mode, summary);
     if confirmed {
-        record = record.evidence(ActionEvidence {
-            kind: EvidenceKind::AccessibilityReadback,
-            detail: "the same native AX element changed value or selection after the key post"
-                .into(),
-        });
-    } else {
-        record = record.evidence(ActionEvidence {
-            kind: EvidenceKind::NativeApiResult,
-            detail: if foreground {
-                "the key events were constructed and the foreground HID post was attempted".into()
-            } else {
-                "the key events were constructed and the PID-routed post was attempted".into()
-            },
-        });
-        if super::chromium_background_key_escalation(foreground, chromium_embedder).is_some() {
-            record = record.escalation(ActionEscalation {
-                kind: EscalationKind::RetryWithForegroundDelivery,
-                detail: Some(super::CHROMIUM_BACKGROUND_KEY_NOTE.into()),
-            });
-        }
+        return sent.verified(
+            EvidenceKind::AccessibilityReadback,
+            "the same native AX element changed value or selection after the key post",
+        );
     }
-    record.build().expect("press_key record is valid")
+    let sent = sent.evidence(
+        EvidenceKind::NativeApiResult,
+        if mode.is_foreground() {
+            "the key events were constructed and the foreground HID post was attempted"
+        } else {
+            "the key events were constructed and the PID-routed post was attempted"
+        },
+    );
+    if !chromium {
+        return sent;
+    }
+    sent.escalate(
+        EscalationKind::RetryWithForegroundDelivery,
+        super::CHROMIUM_BACKGROUND_KEY_NOTE,
+    )
 }
 
 /// Whether a key press must first be checked against a covered popup: a
@@ -328,7 +273,7 @@ fn popup_key_refusal_with_focused(
     element_ptr: Option<usize>,
     doing: &str,
     windows: Option<&mut crate::windows::OnScreenWindows>,
-) -> (Option<ToolResult>, Option<FocusedElementProbe>) {
+) -> (Option<Refusal>, Option<FocusedElementProbe>) {
     let (owned, observed) = match element_ptr {
         Some(ptr) => (unsafe { Ax::retain(ptr as AXUIElementRef) }, None),
         None => {
@@ -401,7 +346,7 @@ fn press_background_key_with_focused(
     Ok(())
 }
 
-fn delivery_failed(error: anyhow::Error) -> ToolResult {
+fn delivery_failed(error: anyhow::Error) -> Refusal {
     if let Some(refusal) = input_refusal(&error) {
         return refusal;
     }
@@ -409,10 +354,8 @@ fn delivery_failed(error: anyhow::Error) -> ToolResult {
         "press_key delivery failed: {error}. Read the window with get_window_state before \
          sending the key again"
     );
-    ToolResult::error(&message).with_structured(serde_json::json!({
-        "code": "delivery_failed",
-        "message": message,
-    }))
+    let fields = serde_json::json!({ "message": message });
+    Refusal::other("delivery_failed", message, fields)
 }
 
 fn is_paste_combo(modifiers: &[String], key: &str) -> bool {
@@ -430,33 +373,28 @@ fn screen_sharing_modifier_delivery_error(
     has_modifiers: bool,
     foreground: bool,
     window_id: Option<u32>,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     if !is_screen_sharing || !has_modifiers || (foreground && window_id.is_some()) {
         return None;
     }
-    Some(
-        ToolResult::error(
-            "Screen Sharing modifier hotkeys require delivery_mode:\"foreground\" and window_id \
+    Some(Refusal::other(
+        "SCREEN_SHARING_REQUIRES_FOREGROUND_HID",
+        "Screen Sharing modifier hotkeys require delivery_mode:\"foreground\" and window_id \
              so Cua Driver can deliver physical modifier transitions safely.",
-        )
-        .with_structured(serde_json::json!({
-            "code": "SCREEN_SHARING_REQUIRES_FOREGROUND_HID",
-            "effect": "refused",
-            "escalation": {
-                "recommended": "foreground",
-                "reason": "Screen Sharing does not forward modifier state from background \
-                           PID-routed base-key events.",
-                "requires": ["window_id"]
-            }
-        })),
-    )
+        serde_json::json!({"effect": "refused", "escalation": {
+            "recommended": "foreground",
+            "reason": "Screen Sharing does not forward modifier state from background \
+                       PID-routed base-key events.",
+            "requires": ["window_id"]
+        }}),
+    ))
 }
 
 impl super::backend::Native {
     pub(super) async fn deliver_press_key(
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let call_started = std::time::Instant::now();
         let desktop = input.desktop;
         let pid = input.pid as i32;
@@ -478,7 +416,7 @@ impl super::backend::Native {
             logged_window_id,
             foreground,
             desktop,
-            result.is_error != Some(true),
+            result.is_ok(),
             &timings,
         );
         result
@@ -490,7 +428,7 @@ impl super::backend::Native {
         logged_window_id: &mut Option<u32>,
         key_scope: &mut Option<crate::input::skylight::WindowKeyScope>,
         timings: &mut PressKeyTimings,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Input {
             call,
             action,
@@ -521,27 +459,22 @@ impl super::backend::Native {
             timings.deliver = elapsed_ms(deliver_started);
             crate::input::skylight::invalidate_primed_key_windows();
             crate::apps::invalidate_frontmost_pid_cache();
-            return match pressed {
-                Ok(()) => cua_driver_core::os_backend::desktop_input_result(
-                    format!("Pressed '{key}' on the desktop."),
-                    "hid",
-                ),
-                Err(failure) => failure,
-            };
+            pressed?;
+            return Ok(DeliveryOutcome::untargeted(
+                ActionTransport::MacosCgEventHid,
+                format!("Pressed '{key}' on the desktop."),
+            ));
         }
         let pid = pid as i32;
         let delivery_mode = call.delivery;
         let mut modifiers = modifiers;
         let key_raw = key;
         let (element_index, window_id, pre_focus_guard) = resolved.into_parts(window_id);
-        let window_id = match super::native_window_id(window_id) {
-            Ok(window_id) => window_id,
-            Err(error) => return error,
-        };
+        let window_id = super::native_window_id(window_id)?;
         *logged_window_id = window_id;
 
         if let Err(error) = validate_post_target(pid) {
-            return delivery_failed(error);
+            return Err(delivery_failed(error));
         }
 
         // Remap "+" / "plus" → "=" + Shift (same physical key on US layout).
@@ -570,7 +503,7 @@ impl super::backend::Native {
                 fg,
                 window_id,
             ) {
-                return error;
+                return Err(error);
             }
         }
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
@@ -622,7 +555,7 @@ impl super::backend::Native {
                 timings.popup_check = elapsed_ms(popup_started);
                 if let Some((refusal, windows, cached)) = outcome {
                     if let Some(refusal) = refusal {
-                        return refusal;
+                        return Err(refusal);
                     }
                     *action_snapshot.on_screen_mut() = windows;
                     if let Some((in_window, element_window, stamp)) = cached {
@@ -714,16 +647,14 @@ impl super::backend::Native {
                 .await
                 .unwrap_or(false);
                 if chrome {
-                    return ToolResult::error(
+                    return Err(Refusal::other(
+                        "paste_target_is_browser_chrome",
                         "press_key: the browser's focused field is its own address/search bar, \
                          not a page field, so the paste was not sent. Focus the page field \
                          first (type_text with x,y, or a snapshot element_token), or use \
                          browser_cdp with Input.insertText for page text.",
-                    )
-                    .with_structured(serde_json::json!({
-                        "code": "paste_target_is_browser_chrome",
-                        "delivered": false
-                    }));
+                        serde_json::json!({"delivered": false}),
+                    ));
                 }
             }
         }
@@ -745,10 +676,7 @@ impl super::backend::Native {
                 )
                 .await;
                 timings.gate = elapsed_ms(gate_started);
-                match gate {
-                    Ok(under_lock) => under_lock,
-                    Err(refusal) => return refusal,
-                }
+                gate?
             }
             None => false,
         };
@@ -770,15 +698,12 @@ impl super::backend::Native {
                 },
                 None => super::KeyScopeHints::default(),
             };
-            match super::acquire_key_scope_with_hints(pid, window_id, fg || under_lock, hints).await
-            {
-                Ok((scope, scope_timings)) => {
-                    timings.toolkit_detect = scope_timings.toolkit_detect_ms;
-                    timings.key_scope_enter = scope_timings.key_scope_enter_ms;
-                    *key_scope = scope;
-                }
-                Err(refusal) => return refusal,
-            }
+            let (scope, scope_timings) =
+                super::acquire_key_scope_with_hints(pid, window_id, fg || under_lock, hints)
+                    .await?;
+            timings.toolkit_detect = scope_timings.toolkit_detect_ms;
+            timings.key_scope_enter = scope_timings.key_scope_enter_ms;
+            *key_scope = scope;
         }
         if key_scope
             .as_ref()
@@ -788,7 +713,7 @@ impl super::backend::Native {
         }
 
         if let (true, Some(wid), Some(_)) = (under_lock, window_id, point) {
-            return super::locked_pixel_refusal(pid, wid);
+            return Err(super::locked_pixel_refusal(pid, wid));
         }
 
         // px form: pixel-click to focus, then the key goes to the focused element.
@@ -797,7 +722,7 @@ impl super::backend::Native {
         let px_focus = point.is_some();
         if let Some(point) = point {
             action_snapshot.invalidate_after_mutation();
-            if let Err(e) = super::focus_by_pixel(
+            super::focus_by_pixel(
                 &self.state,
                 cua_driver_core::os_backend::FocusClick {
                     pid: pid as u32,
@@ -809,10 +734,7 @@ impl super::backend::Native {
                 fg,
                 None,
             )
-            .await
-            {
-                return e;
-            }
+            .await?;
         }
 
         // Validate window existence and ownership before moving the cursor,
@@ -827,11 +749,11 @@ impl super::backend::Native {
                 .await
                 {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => return error.to_tool_result(),
+                    Ok(Err(error)) => return Err(error.refusal()),
                     Err(error) => {
-                        return delivery_failed(anyhow::anyhow!(
+                        return Err(delivery_failed(anyhow::anyhow!(
                             "window ownership check task failed: {error}"
-                        ));
+                        )));
                     }
                 }
             }
@@ -882,9 +804,9 @@ impl super::backend::Native {
         let (action_snapshot, prior_front, watch_snapshot) = match snap_result {
             Ok(tuple) => tuple,
             Err(error) => {
-                return delivery_failed(anyhow::anyhow!(
+                return Err(delivery_failed(anyhow::anyhow!(
                     "window-change snapshot task failed: {error}"
-                ));
+                )));
             }
         };
         let stack = action_snapshot.on_screen().as_deref().map(stacked);
@@ -1023,44 +945,31 @@ impl super::backend::Native {
         timings.deliver = guarded_timings.deliver_ms;
         timings.watch_detect = guarded_timings.watch_detect_ms;
 
-        match map_delivery_outcome(result) {
-            outcome @ (PressKeyDeliveryOutcome::Confirmed
-            | PressKeyDeliveryOutcome::Unverifiable) => {
-                let confirmed = matches!(outcome, PressKeyDeliveryOutcome::Confirmed);
-                let label = if fg {
-                    " (delivery_mode:foreground)"
-                } else {
-                    ""
-                };
-                let chromium_embedder = if !fg && !confirmed && !under_lock {
-                    let chromium_started = std::time::Instant::now();
-                    let is_chromium =
-                        spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
-                            .await
-                            .unwrap_or(false);
-                    timings.chromium_check = elapsed_ms(chromium_started);
-                    is_chromium
-                } else {
-                    false
-                };
-                let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
-                let note = if under_lock {
-                    structured["locked_input"] = true.into();
-                    super::UNDER_LOCK_NOTE.to_owned()
-                } else if structured.get("escalation").is_some() {
-                    format!(" {}", super::CHROMIUM_BACKGROUND_KEY_NOTE)
-                } else {
-                    String::new()
-                };
-                changes
-                    .result(
-                        format!("✅ Pressed {display_key} on pid {pid}{label}.{note}"),
-                        structured,
-                    )
-                    .with_action_record(action_record(confirmed, fg, chromium_embedder))
-            }
-            PressKeyDeliveryOutcome::Failed(error) => delivery_failed(error),
-        }
+        let confirmed = result.map_err(delivery_failed)?;
+        let label = if fg {
+            " (delivery_mode:foreground)"
+        } else {
+            ""
+        };
+        let chromium = if !fg && !confirmed && !under_lock {
+            let chromium_started = std::time::Instant::now();
+            let is_chromium = spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
+                .await
+                .unwrap_or(false);
+            timings.chromium_check = elapsed_ms(chromium_started);
+            is_chromium
+        } else {
+            false
+        };
+        let note = if under_lock {
+            super::UNDER_LOCK_NOTE.to_owned()
+        } else if chromium {
+            format!(" {}", super::CHROMIUM_BACKGROUND_KEY_NOTE)
+        } else {
+            String::new()
+        };
+        let summary = format!("✅ Pressed {display_key} on pid {pid}{label}.{note}");
+        Ok(changes.after(pressed(confirmed, delivery_mode, chromium, summary)))
     }
 }
 
@@ -1082,8 +991,7 @@ mod tests {
         for (foreground, window_id) in [(false, None), (false, Some(7)), (true, None)] {
             let result = screen_sharing_modifier_delivery_error(true, true, foreground, window_id)
                 .expect("unsafe Screen Sharing modifier route must be refused");
-            assert_eq!(result.is_error, Some(true));
-            let structured = result.structured_content.unwrap();
+            let structured = result.fields();
             assert_eq!(structured["code"], "SCREEN_SHARING_REQUIRES_FOREGROUND_HID");
             assert_eq!(structured["effect"], "refused");
             assert_eq!(structured["escalation"]["recommended"], "foreground");
@@ -1115,14 +1023,8 @@ mod tests {
             },
         );
         let failure = delivery_failed(result.unwrap_err());
-        assert_eq!(
-            failure.structured_content.as_ref().unwrap()["code"],
-            "target_focus_unconfirmed"
-        );
-        assert_eq!(
-            failure.structured_content.as_ref().unwrap()["effect"],
-            "refused"
-        );
+        assert_eq!(failure.fields()["code"], "target_focus_unconfirmed");
+        assert_eq!(failure.fields()["effect"], "refused");
         let events = events.borrow();
         assert!(events.len() >= 4);
         for pair in events.chunks(2) {
@@ -1202,98 +1104,33 @@ mod tests {
     }
 
     #[test]
-    fn delivery_outcome_mapper_distinguishes_confirmed_unverifiable_and_failed() {
-        assert!(matches!(
-            map_delivery_outcome(Ok(true)),
-            PressKeyDeliveryOutcome::Confirmed
-        ));
-        assert!(matches!(
-            map_delivery_outcome(Ok(false)),
-            PressKeyDeliveryOutcome::Unverifiable
-        ));
-        let failed = map_delivery_outcome(Err(anyhow::anyhow!("post rejected")));
-        assert!(matches!(failed, PressKeyDeliveryOutcome::Failed(_)));
-    }
+    fn only_a_background_key_to_a_chromium_app_recommends_foreground() {
+        use cua_driver_contract::{ActionDeliveryMode, ActionEffect, ActionEscalationTarget};
+        let public = |confirmed, mode, chromium| {
+            let sent = pressed(confirmed, mode, chromium, String::new());
+            sent.record.public_result().unwrap()
+        };
+        let sent = public(false, DeliveryMode::BackgroundPreferred, false);
+        assert_eq!(sent.effect, ActionEffect::Unverifiable);
+        assert_eq!(sent.delivery.unwrap().mode, ActionDeliveryMode::Background);
+        assert!(sent.escalation.is_none());
 
-    #[test]
-    fn accepted_without_oracle_has_no_escalation_but_ax_change_confirms() {
-        let unverifiable = action_record(false, false, false).public_result().unwrap();
-        assert_eq!(
-            unverifiable.effect,
-            cua_driver_contract::ActionEffect::Unverifiable
-        );
-        assert_eq!(
-            unverifiable.delivery.unwrap().mode,
-            cua_driver_contract::ActionDeliveryMode::Background
-        );
-        assert!(unverifiable.escalation.is_none());
-
-        let confirmed = action_record(true, false, false).public_result().unwrap();
-        assert_eq!(
-            confirmed.effect,
-            cua_driver_contract::ActionEffect::Confirmed
-        );
+        let confirmed = public(true, DeliveryMode::BackgroundPreferred, false);
+        assert_eq!(confirmed.effect, ActionEffect::Confirmed);
         assert_eq!(confirmed.evidence.unwrap().len(), 1);
         assert!(confirmed.escalation.is_none());
-    }
 
-    #[test]
-    fn a_background_key_to_a_chromium_app_recommends_foreground() {
+        let chromium = public(false, DeliveryMode::BackgroundPreferred, true);
+        assert_eq!(chromium.effect, ActionEffect::Unverifiable);
         assert_eq!(
-            delivered_structured(false, false, true),
-            serde_json::json!({
-                "path": "key_events",
-                "verified": false,
-                "effect": "unverifiable",
-                "escalation": {
-                    "recommended": "foreground",
-                    "reason": super::super::CHROMIUM_BACKGROUND_KEY_NOTE,
-                    "requires": ["window_id"]
-                }
-            })
+            chromium.escalation.unwrap().target,
+            ActionEscalationTarget::Foreground
         );
-        let public = action_record(false, false, true).public_result().unwrap();
+        let foreground = public(false, DeliveryMode::Foreground, false);
         assert_eq!(
-            public.effect,
-            cua_driver_contract::ActionEffect::Unverifiable
+            foreground.delivery.unwrap().mode,
+            ActionDeliveryMode::Foreground
         );
-        assert_eq!(
-            public.escalation.unwrap().target,
-            cua_driver_contract::ActionEscalationTarget::Foreground
-        );
-    }
-
-    #[test]
-    fn other_key_results_carry_no_escalation() {
-        for (confirmed, foreground, chromium_embedder, expected) in [
-            (
-                false,
-                false,
-                false,
-                serde_json::json!({"path": "key_events", "verified": false, "effect": "unverifiable"}),
-            ),
-            (
-                false,
-                true,
-                true,
-                serde_json::json!({"path": "key_events_fg", "verified": false, "effect": "unverifiable"}),
-            ),
-            (
-                true,
-                false,
-                true,
-                serde_json::json!({"path": "key_events", "verified": true, "effect": "confirmed"}),
-            ),
-        ] {
-            assert_eq!(
-                delivered_structured(confirmed, foreground, chromium_embedder),
-                expected
-            );
-            let public = action_record(confirmed, foreground, chromium_embedder)
-                .public_result()
-                .unwrap();
-            assert!(public.escalation.is_none());
-        }
     }
 
     #[test]
@@ -1305,11 +1142,7 @@ mod tests {
         let mut child = child;
         child.wait().expect("wait for child exit");
         let failure = delivery_failed(validate_post_target(pid).unwrap_err());
-        assert_eq!(failure.is_error, Some(true));
-        assert_eq!(
-            failure.structured_content.unwrap()["code"],
-            "delivery_failed"
-        );
+        assert_eq!(failure.fields()["code"], "delivery_failed");
     }
 
     #[test]
@@ -1379,8 +1212,7 @@ mod tests {
             "dead window must fail fast without waiting for focus settle"
         );
         let failure = delivery_failed(err);
-        assert_eq!(failure.is_error, Some(true));
-        let structured = failure.structured_content.unwrap();
+        let structured = failure.fields();
         assert_eq!(structured["code"], "window_not_found");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["dispatched"], false);
@@ -1402,7 +1234,7 @@ mod tests {
             .unwrap_err()
             .into(),
         );
-        let mismatch_structured = mismatch.structured_content.unwrap();
+        let mismatch_structured = mismatch.fields();
         assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
         assert_eq!(mismatch_structured["owner_pid"], 99);
         assert_eq!(mismatch_structured["window_id"], 122);

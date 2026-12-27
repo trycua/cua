@@ -1169,12 +1169,64 @@ fn every_platform_advertises_the_same_screenshot_encoding_options() {
                 properties["screenshot_quality"],
                 screenshot_quality_schema()
             );
+            // T3 Code feature-detects the preview mode from this property.
             assert_eq!(properties["display_only"]["type"], "boolean");
+            assert_eq!(schema["additionalProperties"], false);
             assert!(properties["screenshot_out_file"]["description"]
                 .as_str()
                 .unwrap()
                 .contains("JPEG with screenshot_format"));
         }
+    }
+}
+
+#[test]
+fn window_reads_advertise_their_tree_and_image_controls() {
+    for platform in [Linux, Windows, Macos] {
+        let schema = Window.definition(platform).input_schema;
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.contains(&json!("pid")));
+        assert_eq!(required.contains(&json!("window_id")), platform != Linux);
+        let properties = &schema["properties"];
+        assert_eq!(
+            properties["tree_format"]["enum"],
+            json!(["markdown", "elements", "both"])
+        );
+        for name in [
+            "include_accessibility_tree",
+            "since",
+            "verbose",
+            "full_output",
+        ] {
+            assert!(properties[name].is_object(), "{platform:?} {name}");
+        }
+        // Zero asks for the native resolution.
+        assert_eq!(properties["max_image_dimension"]["minimum"], 0);
+        let timeout = &properties["capture_timeout_ms"];
+        assert_eq!(timeout.is_object(), platform == Macos);
+        if platform == Macos {
+            let bounds = ["type", "minimum", "maximum", "default"].map(|key| &timeout[key]);
+            assert_eq!(json!(bounds), json!(["integer", 500, 30_000, 5_000]));
+        }
+    }
+}
+
+#[test]
+fn a_click_advertises_its_capture_and_delivery_modes() {
+    for platform in [Linux, Windows, Macos] {
+        let schema = Click.definition(platform).input_schema;
+        let capture = &schema["properties"]["capture_id"];
+        assert_eq!(capture["type"], "string");
+        if platform == Windows {
+            assert_eq!(capture["minLength"], 1);
+        }
+        let mode = &schema["properties"]["delivery_mode"];
+        assert_eq!(mode["enum"], json!(["background", "foreground"]));
+        // The others name their default in the description only.
+        assert_eq!(mode["default"] == "background", platform == Linux);
+        // Lasting activation is not a way to deliver one click.
+        let description = mode["description"].as_str().unwrap();
+        assert!(!description.contains("bring_to_front"), "{platform:?}");
     }
 }
 
@@ -1193,8 +1245,11 @@ fn desktop_schema_matches_the_typed_contract_fields() {
         <cua_driver_contract::GetDesktopStateInput as cua_driver_contract::ToolInput>::input_schema(
         );
     for platform in [Linux, Windows, Macos] {
-        let live = Desktop.definition(platform).input_schema;
-        assert_eq!(fields(&live), fields(&contract), "{platform:?}");
+        let live = Desktop.definition(platform);
+        let accepted = fields(&live.input_schema);
+        assert_eq!(accepted, fields(&contract), "{platform:?}");
+        assert!(!accepted.contains("pid") && !accepted.contains("window_id"));
+        assert!(live.read_only && !live.destructive && !live.idempotent && !live.open_world);
     }
 }
 

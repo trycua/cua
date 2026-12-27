@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::{protocol::ToolResult, tool::ToolDef};
+use cua_driver_core::{
+    os_backend::{Answer, Refusal},
+    tool::ToolDef,
+};
 use serde_json::{json, Value};
 use windows::core::Interface as _;
 
@@ -40,10 +43,14 @@ pub(super) fn def() -> ToolDef {
     }
 }
 
-pub(super) async fn debug_window_info(args: Value) -> ToolResult {
+pub(super) async fn debug_window_info(args: Value) -> Result<Answer, Refusal> {
     let pid_v: u32 = match args.get("pid").and_then(|v| v.as_u64()) {
         Some(p) if p > 0 && p <= u32::MAX as u64 => p as u32,
-        _ => return ToolResult::error("debug_window_info: missing or invalid `pid`".to_string()),
+        _ => {
+            return Err(Refusal::failed(
+                "debug_window_info: missing or invalid `pid`".to_string(),
+            ))
+        }
     };
 
     let outcome = tokio::task::spawn_blocking(move || -> serde_json::Value {
@@ -216,8 +223,10 @@ pub(super) async fn debug_window_info(args: Value) -> ToolResult {
     match outcome {
         Ok(j) => {
             let pretty = serde_json::to_string_pretty(&j).unwrap_or_else(|_| j.to_string());
-            ToolResult::text(pretty).with_structured(j)
+            Ok(Answer::new(pretty, j))
         }
-        Err(e) => ToolResult::error(format!("debug_window_info: join error: {e}")),
+        Err(e) => Err(Refusal::failed(format!(
+            "debug_window_info: join error: {e}"
+        ))),
     }
 }

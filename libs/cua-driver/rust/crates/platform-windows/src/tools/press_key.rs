@@ -3,7 +3,10 @@
 
 use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery, EscalationKind},
+    os_backend::{DeliveryOutcome, Refusal},
+};
 use serde_json::json;
 
 use super::impl_::{
@@ -15,16 +18,16 @@ use super::impl_::{
 /// Posted key messages never reach these targets, so the honest answer is the
 /// shared `background_unavailable` signal: the caller retries with
 /// `delivery_mode:"foreground"`, which sends the chord through SendInput.
-fn xaml_background_unavailable(hwnd: u64, keys: &str, cause: &str) -> ToolResult {
+fn xaml_background_unavailable(hwnd: u64, keys: &str, cause: &str) -> Refusal {
     let text = format!(
         "Background delivery of {keys} is not available on this modern XAML / UWP \
          target (hwnd {hwnd}): {cause}. Posted WM_KEYDOWN/UP is ignored by this \
          target. Retry with delivery_mode:\"foreground\" to send the chord through \
          SendInput, or `click` the matching element from get_window_state."
     );
-    cua_driver_core::delivery::background_unavailable_result(
-        text,
+    Refusal::background(
         "background_unavailable",
+        text,
         "this XAML target exposes no UIA element for the chord; retry this \
          action with delivery_mode:\"foreground\".",
         json!({
@@ -39,13 +42,16 @@ fn xaml_background_unavailable(hwnd: u64, keys: &str, cause: &str) -> ToolResult
 /// Explicit UIPI refusal when a background XAML accelerator cannot walk or
 /// reach a higher-integrity target. Unlike [`xaml_background_unavailable`],
 /// this omits the `foreground` escalation because UIPI blocks `SendInput` too.
-fn xaml_uipi_blocked(hwnd: u64, refusal: String) -> ToolResult {
-    ToolResult::error(refusal).with_structured(json!({
-        "code": "background_uipi_blocked",
-        "effect": "refused",
-        "window_id": hwnd,
-        "event_kind": crate::input::delivery::EventKind::KeyCombo.name(),
-    }))
+fn xaml_uipi_blocked(hwnd: u64, refusal: String) -> Refusal {
+    Refusal::other(
+        "background_uipi_blocked",
+        refusal,
+        json!({
+            "effect": "refused",
+            "window_id": hwnd,
+            "event_kind": crate::input::delivery::EventKind::KeyCombo.name(),
+        }),
+    )
 }
 
 /// Pixel-focused background chords cannot update `GetKeyState` and cannot be
@@ -143,7 +149,7 @@ impl super::backend::Native {
     pub(super) async fn deliver_press_key(
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Input {
             call,
             action,
@@ -160,7 +166,7 @@ impl super::backend::Native {
             let mods = modifiers;
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
-                Err(error) => return ToolResult::error(error.to_string()),
+                Err(error) => return Err(Refusal::failed(error.to_string())),
             };
             position_keyboard_cursor(&self.state, &call, hwnd, None).await;
             let key_display = key.clone();
@@ -170,26 +176,23 @@ impl super::backend::Native {
             })
             .await
             {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Sent {key_display} to the foreground application (scope:desktop)."
-                ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput", "key": key_display,
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) => foreground_input_error(error, hwnd),
-                Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
+                Ok(Ok(())) => Ok(DeliveryOutcome::untargeted(
+                    ActionTransport::WindowsSendInput,
+                    format!("Sent {key_display} to the foreground application (scope:desktop)."),
+                )),
+                Ok(Err(error)) => Err(foreground_input_error(error, hwnd)),
+                Err(error) => Err(Refusal::failed(format!("desktop key task failed: {error}"))),
             };
         }
         let mods = modifiers;
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
         if let Some(refusal) = super::impl_::refuse_if_unanswered(pid, &admitted, "press_key").await
         {
-            return refusal;
+            return Err(refusal);
         }
 
         let px_focus = point.is_some();
-        let hwnd = match super::impl_::keyboard_target(
+        let hwnd = super::impl_::keyboard_target(
             self,
             pid,
             hwnd_opt,
@@ -197,11 +200,7 @@ impl super::backend::Native {
             &call,
             delivery.is_foreground(),
         )
-        .await
-        {
-            Ok(hwnd) => hwnd,
-            Err(error) => return error,
-        };
+        .await?;
 
         // Classify known background drops before touching UIA focus. Focusing
         // first made an honest Chromium refusal transiently activate the target.
@@ -233,11 +232,15 @@ impl super::backend::Native {
             })
             .await;
             return match result {
-                Ok(Ok((true, _))) => ToolResult::text(format!(
-                    "✅ Pressed {key_display_for_result} on pid {pid} via UIA \
+                Ok(Ok((true, _))) => Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsPostMessage,
+                    ActualDelivery::Unknown,
+                    format!(
+                        "✅ Pressed {key_display_for_result} on pid {pid} via UIA \
                      InvokePattern/TogglePattern (XAML / UWP target)."
+                    ),
                 )),
-                Ok(Ok((false, scanned))) => xaml_background_unavailable(
+                Ok(Ok((false, scanned))) => Err(xaml_background_unavailable(
                     hwnd,
                     &key_display_for_result,
                     &format!(
@@ -245,20 +248,20 @@ impl super::backend::Native {
                          `{key_display_for_result}` (scanned {scanned} element(s)); the \
                          action may sit behind a closed menu"
                     ),
-                ),
+                )),
                 Ok(Err(e)) => {
                     let message = e.to_string();
                     if message.starts_with(crate::input::UIA_UIPI_BLOCKED) {
-                        xaml_uipi_blocked(hwnd, message)
+                        Err(xaml_uipi_blocked(hwnd, message))
                     } else {
-                        xaml_background_unavailable(
+                        Err(xaml_background_unavailable(
                             hwnd,
                             &key_display_for_result,
                             &format!("the UIA accelerator route failed: {message}"),
-                        )
+                        ))
                     }
                 }
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                Err(e) => Err(Refusal::task(e)),
             };
         }
         let event_kind = if has_modifiers {
@@ -293,17 +296,22 @@ impl super::backend::Native {
                 .await;
                 match posted {
                     Ok(Some(())) => {
-                        return ToolResult::text(format!(
-                            "Posted the menu command for {key_display} to window {hwnd}. \
+                        return Ok(DeliveryOutcome::sent(
+                            ActionTransport::WindowsPostMessage,
+                            delivery,
+                            format!(
+                                "Posted the menu command for {key_display} to window {hwnd}. \
                              Verify its effect from fresh state."
-                        ))
-                        .with_structured(json!({"path": "PostMessage", "effect": "unverifiable"}));
+                            ),
+                        ));
                     }
                     Ok(None) => {}
-                    Err(e) => return ToolResult::error(format!("Task error: {e}")),
+                    Err(e) => return Err(Refusal::task(e)),
                 }
             }
-            return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
+            return Err(crate::input::delivery::background_unavailable_error(
+                hwnd, event_kind,
+            ));
         }
 
         // The px form's focus click already moved the cursor. Otherwise place
@@ -343,27 +351,21 @@ impl super::backend::Native {
         // Native controls are addressed directly below; only the existing
         // WebView focus-click route needs an activation guard.
         let mut noact =
-            match super::impl_::background_guard(Some(hwnd), background_webview_focus).await {
-                Ok(guard) => guard,
-                Err(refusal) => return refusal,
-            };
+            super::impl_::background_guard(Some(hwnd), background_webview_focus).await?;
         if let Some(idx) = elem_idx.filter(|_| background_webview_focus) {
             let Some((cx, cy)) = admitted.as_ref().map(|element| element.center) else {
-                return ToolResult::error(format!(
+                return Err(Refusal::failed(format!(
                     "Element {idx} not in cache for hwnd={hwnd}. Call get_window_state first."
-                ));
+                )));
             };
-            let (cx, cy) = match resolve_onscreen_point_with_scroll(
+            let (cx, cy) = resolve_onscreen_point_with_scroll(
                 &admitted,
                 hwnd,
                 idx,
                 cx,
                 cy,
                 "focusing for key delivery",
-            ) {
-                Ok(point) => point,
-                Err(result) => return result,
-            };
+            )?;
             let (px, py) = screen_to_bitmap(hwnd, cx, cy);
             // Release the outer guard before the shared pixel helper. The click handler
             // owns a guard around the click itself, then releases it before its
@@ -377,9 +379,7 @@ impl super::backend::Native {
                 parent: &call,
                 native: true,
             };
-            if let Err(error) = click.send(self, false).await {
-                return error;
-            }
+            click.send(self, false).await?;
         }
         let key_display = key.clone();
         // Foreground is an explicit request for system-queue delivery, even
@@ -405,18 +405,22 @@ impl super::backend::Native {
             })
             .await;
             return match send_result {
-                Ok(Ok(())) => ToolResult::text(format!(
+                Ok(Ok(())) => Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsSendInput,
+                    delivery,
+                    format!(
                     "✅ Sent {key_display} via SendInput on pid {pid} (delivery_mode:foreground)."
+                ),
                 )),
-                Ok(Err(e)) => foreground_input_error(e, hwnd),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                Ok(Err(e)) => Err(foreground_input_error(e, hwnd)),
+                Err(e) => Err(Refusal::task(e)),
             };
         }
         if elem_idx.is_none() && !px_focus {
             if let Some(refusal) =
                 super::impl_::refuse_if_window_unanswered(hwnd, "press_key").await
             {
-                return refusal;
+                return Err(refusal);
             }
         }
         let result = spawn_blocking({
@@ -437,32 +441,33 @@ impl super::backend::Native {
         })
         .await;
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "📨 Sent {key_display} to pid {pid} via PostMessage (not verified). \
+            Ok(Ok(())) => Ok(DeliveryOutcome::sent(
+                ActionTransport::WindowsPostMessage,
+                delivery,
+                format!(
+                    "📨 Sent {key_display} to pid {pid} via PostMessage (not verified). \
                  If it didn't land, retry with delivery_mode:\"foreground\"."
-            ))
-            .with_structured(serde_json::json!({
-                "path": "key_events",
-                "key": key_display,
-                "verified": false,
-                "verify": "unreadable",
-                "effect": "unverifiable",
-                "escalation": {
-                    "recommended": "foreground",
-                    "reason": "background key delivery could not be confirmed — re-call \
-                               with delivery_mode:\"foreground\" if a screenshot shows the key didn't land."
-                },
-            })),
+                ),
+            )
+            .escalate(
+                EscalationKind::RetryWithForegroundDelivery,
+                "background key delivery could not be confirmed — re-call with \
+                delivery_mode:\"foreground\" if a screenshot shows the key didn't land.",
+            )),
             Ok(Err(e)) if e.to_string().starts_with("background_unavailable:") => {
-                cua_driver_core::delivery::background_unavailable_result(
-                    format!("{e}; no keyboard input was sent"),
+                Err(Refusal::background(
                     "background_unavailable",
-                    "exact-control background keyboard delivery is unavailable; retry with delivery_mode:\"foreground\"",
-                    json!({"window_id": hwnd, "event_kind": event_kind.name()}),
-                )
+                    format!("{e}; no keyboard input was sent"),
+                    "exact-control background keyboard delivery is unavailable; retry \
+                    with delivery_mode:\"foreground\"",
+                    json!({
+                        "window_id": hwnd,
+                        "event_kind": event_kind.name(),
+                    }),
+                ))
             }
-            Ok(Err(e)) => ToolResult::error(e.to_string()),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+            Ok(Err(e)) => Err(Refusal::failed(e.to_string())),
+            Err(e) => Err(Refusal::task(e)),
         }
     }
 }
@@ -540,8 +545,7 @@ mod tests {
     #[test]
     fn xaml_background_miss_is_a_background_unavailable_refusal() {
         let result = super::xaml_background_unavailable(0, "ctrl+s", "no element matches");
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structured refusal");
+        let structured = result.fields();
         assert_eq!(structured["code"], "background_unavailable");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["event_kind"], "key_combo");
@@ -556,8 +560,7 @@ mod tests {
             crate::input::UIA_UIPI_BLOCKED
         );
         let result = super::xaml_uipi_blocked(0x10, refusal);
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structured refusal");
+        let structured = result.fields();
         assert_eq!(structured["code"], "background_uipi_blocked");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["window_id"], 0x10);

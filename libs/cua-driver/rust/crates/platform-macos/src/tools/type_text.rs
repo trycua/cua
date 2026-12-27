@@ -27,7 +27,8 @@
 //! Pass `delay_ms` when you explicitly need per-character pacing
 //! (e.g., to trigger live-search debounce handlers).
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::action_record::{ActionTransport, EscalationKind, EvidenceKind};
+use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -51,7 +52,7 @@ fn key_forwarder_delivery_error(
     forwarder: Option<KeyForwarder>,
     foreground: bool,
     window_id: Option<u32>,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     let forwarder = forwarder?;
     if foreground && window_id.is_some() {
         return None;
@@ -73,24 +74,22 @@ fn key_forwarder_delivery_error(
              Unicode events arrive as the A key.",
         ),
     };
-    Some(
-        ToolResult::error(message).with_structured(serde_json::json!({
-            "code": code,
-            "effect": "refused",
-            "escalation": {
-                "recommended": "foreground",
-                "reason": reason,
-                "requires": ["window_id"]
-            }
-        })),
-    )
+    Some(Refusal::other(
+        code,
+        message,
+        serde_json::json!({"effect": "refused", "escalation": {
+            "recommended": "foreground",
+            "reason": reason,
+            "requires": ["window_id"]
+        }}),
+    ))
 }
 
 impl super::backend::Native {
     pub(super) async fn deliver_type_text(
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Text>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Input {
             call,
             action,
@@ -109,35 +108,30 @@ impl super::backend::Native {
         if desktop {
             let delay_ms = delay_ms.min(200);
             if let Some(refusal) = synthesis_preflight(false, text.chars().count(), delay_ms) {
-                return synthesis_refusal_result("hid", &refusal, AxAttempt::NotAttempted);
+                return Err(synthesis_refusal("hid", &refusal, AxAttempt::NotAttempted));
             }
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &call).await;
             let prompt = call.prompt;
             let typed = run_input("desktop type_text", move || {
                 crate::input::keyboard::type_text_global(prompt, &text, delay_ms)
             });
-            return match typed.await {
-                Ok(()) => cua_driver_core::os_backend::desktop_input_result(
-                    "Typed text into the frontmost desktop application.",
-                    "hid",
-                ),
-                Err(refusal) => refusal,
-            };
+            typed.await?;
+            return Ok(DeliveryOutcome::untargeted(
+                ActionTransport::MacosCgEventHid,
+                "Typed text into the frontmost desktop application.",
+            ));
         }
         let pid = pid as i32;
         let delivery_mode = call.delivery;
         let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
-        let window_id = match super::native_window_id(window_id) {
-            Ok(window_id) => window_id,
-            Err(error) => return error,
-        };
+        let window_id = super::native_window_id(window_id)?;
 
         if let Some(error) = key_forwarder_delivery_error(
             crate::input::keyboard::key_forwarder_for_pid(pid),
             delivery_mode.is_foreground(),
             window_id,
         ) {
-            return error;
+            return Err(error);
         }
 
         let foreground = delivery_mode.is_foreground();
@@ -149,10 +143,7 @@ impl super::backend::Native {
         // caller's explicit last resort and is not gated here.
         let (keyboard_policy, under_lock) = match window_id {
             Some(wid) if !foreground => {
-                match background_keyboard_policy(pid, wid, element, locked_input).await {
-                    Ok(admitted) => admitted,
-                    Err(refusal) => return refusal,
-                }
+                background_keyboard_policy(pid, wid, element, locked_input).await?
             }
             _ => (BackgroundKeyboardPolicy::Allowed, false),
         };
@@ -160,7 +151,7 @@ impl super::backend::Native {
             if let Some(refusal) =
                 super::refuse_if_disabled(pid, wid, element, "type_text", foreground).await
             {
-                return refusal;
+                return Err(refusal);
             }
         }
 
@@ -170,13 +161,13 @@ impl super::backend::Native {
         let pixel_focused = point.is_some();
         if let Some(point) = point {
             if let Some(wid) = window_id.filter(|_| under_lock) {
-                return super::locked_pixel_refusal(pid, wid);
+                return Err(super::locked_pixel_refusal(pid, wid));
             }
             // The px form has no exact element for a semantic-only write.
             if let (BackgroundKeyboardPolicy::SemanticOnly(refusal), Some(wid)) =
                 (&keyboard_policy, window_id)
             {
-                return super::background_refusal_result(pid, wid, refusal);
+                return Err(super::background_refusal(pid, wid, refusal));
             }
             let click = cua_driver_core::os_backend::FocusClick {
                 pid: pid as u32,
@@ -185,10 +176,7 @@ impl super::backend::Native {
                 parent: &call,
                 native: false,
             };
-            if let Err(refusal) = super::focus_by_pixel(&self.state, click, foreground, None).await
-            {
-                return refusal;
-            }
+            super::focus_by_pixel(&self.state, click, foreground, None).await?;
         }
 
         let native_surface = || {
@@ -197,7 +185,7 @@ impl super::backend::Native {
         };
         if let (Some(_), Some(wid), false) = (element, window_id, foreground || pixel_focused) {
             if crate::browser::is_electron(pid) && !native_surface() {
-                return super::background_refusal_result(pid, wid, &electron_ax_refusal());
+                return Err(super::background_refusal(pid, wid, &electron_ax_refusal()));
             }
         }
 
@@ -210,8 +198,8 @@ impl super::backend::Native {
             && native_surface();
         if let Some(refusal) = chromium_native_field_submit_refusal(chromium_native_field, &text) {
             return match window_id {
-                Some(wid) => super::background_refusal_result(pid, wid, &refusal),
-                None => ToolResult::error(refusal.reason.clone()),
+                Some(wid) => Err(super::background_refusal(pid, wid, &refusal)),
+                None => Err(Refusal::failed(refusal.reason.clone())),
             };
         }
 
@@ -261,14 +249,14 @@ impl super::backend::Native {
             Ok(TypeTextDelivery::Typed(outcome)) => outcome,
             Ok(TypeTextDelivery::Refused(refusal)) => {
                 let wid = window_id.expect("background refusals require a window target");
-                return super::background_refusal_result(pid, wid, &refusal);
+                return Err(super::background_refusal(pid, wid, &refusal));
             }
             Ok(TypeTextDelivery::SynthesisRefused {
                 path,
                 refusal,
                 ax_attempt,
-            }) => return synthesis_refusal_result(path, &refusal, ax_attempt),
-            Err(error) => return delivery_failed(pid, window_id, foreground, error),
+            }) => return Err(synthesis_refusal(path, &refusal, ax_attempt)),
+            Err(error) => return Err(delivery_failed(pid, window_id, foreground, error)),
         };
         let TypeTextOutcome {
             detail,
@@ -277,19 +265,21 @@ impl super::backend::Native {
             delivered_chars,
         } = outcome;
         if let Some(delivered) = delivered_chars.filter(|delivered| *delivered < char_count) {
-            return ToolResult::error(format!(
+            return Err(Refusal::other(
+                "type_text_incomplete",
+                format!(
                 "type_text incomplete: delivered {delivered} of {char_count} character(s){detail}; \
                  retry only the remaining suffix"
-            ))
-            .with_structured(serde_json::json!({
-                "code": "type_text_incomplete",
-                "path": path,
-                "effect": "partial",
-                "requested_chars": char_count,
-                "delivered_chars": delivered,
-                "retryable": true,
-                "retry_from_character": delivered,
-            }));
+            ),
+                serde_json::json!({
+                    "path": path,
+                    "effect": "partial",
+                    "requested_chars": char_count,
+                    "delivered_chars": delivered,
+                    "retryable": true,
+                    "retry_from_character": delivered,
+                }),
+            ));
         }
 
         // On web content AXValue is no evidence about the renderer: it can show
@@ -325,32 +315,29 @@ impl super::backend::Native {
         if chromium_native_field && !under_lock && path == PATH_AX {
             message.push_str(CHROMIUM_NATIVE_FIELD_NOTE);
         }
-        let mut structured = serde_json::json!({
-            "path": path,
-            "characters": char_count,
-            "requested_chars": char_count,
-            "verified": verified,
-            "effect": if verified { "confirmed" } else { "unverifiable" },
-        });
+        let transport = if path == PATH_AX {
+            ActionTransport::MacosAxValue
+        } else {
+            super::event_transport(delivery_mode)
+        };
+        let mut sent = DeliveryOutcome::sent(transport, delivery_mode, message);
+        if verified {
+            sent = sent.verified(EvidenceKind::AccessibilityReadback, "");
+        }
         if !web_echo && element.is_some_and(is_binding_target) {
-            message.push_str(
+            sent.summary.push_str(
                 " The app takes this field's value at end-of-edit, which type_text does not \
                  deliver: press Tab or Return, or use set_value.",
             );
-            structured["committed"] =
-                serde_json::json!(cua_driver_contract::ActionCommit::Unproven.as_wire());
+            sent.record.committed = Some(cua_driver_contract::ActionCommit::Unproven);
         }
         if let Some(delivered_chars) = delivered_chars {
-            structured["delivered_chars"] = serde_json::json!(delivered_chars);
+            sent = sent.counted(delivered_chars as u32);
         }
-        if let Some((recommended, reason)) = unconfirmed.and_then(Unconfirmed::escalation) {
-            structured["escalation"] =
-                serde_json::json!({ "recommended": recommended, "reason": reason });
+        if let Some((kind, reason)) = unconfirmed.and_then(Unconfirmed::escalation) {
+            sent = sent.escalate(kind, reason);
         }
-        if under_lock {
-            structured["locked_input"] = true.into();
-        }
-        changes.result(message, structured)
+        Ok(changes.after(sent))
     }
 }
 
@@ -359,12 +346,12 @@ fn delivery_failed(
     window_id: Option<u32>,
     foreground: bool,
     error: anyhow::Error,
-) -> ToolResult {
+) -> Refusal {
     input_refusal(&error)
         .or_else(|| {
             window_id.and_then(|wid| super::element_disabled_error(pid, wid, &error, foreground))
         })
-        .unwrap_or_else(|| ToolResult::error(format!("type_text failed: {error}")))
+        .unwrap_or_else(|| Refusal::failed(format!("type_text failed: {error}")))
 }
 
 // ── Blocking implementation ───────────────────────────────────────────────────
@@ -495,11 +482,11 @@ fn synthesis_preflight(
     })
 }
 
-fn synthesis_refusal_result(
+fn synthesis_refusal(
     path: &'static str,
     refusal: &SynthesisRefusal,
     ax_attempt: AxAttempt,
-) -> ToolResult {
+) -> Refusal {
     let effect = if ax_attempt == AxAttempt::Unverifiable {
         "indeterminate"
     } else {
@@ -553,7 +540,7 @@ fn synthesis_refusal_result(
             refusal.requested_chars, refusal.estimated_duration_ms, SYNTHESIS_BUDGET_MS,
         )
     };
-    ToolResult::error(message).with_structured(structured)
+    Refusal::reported(message, structured)
 }
 
 /// Whether the addressed element takes its value at end-of-edit, which
@@ -613,13 +600,13 @@ impl Unconfirmed {
 
     /// The recommended next route and why. Web content never recommends the
     /// foreground: whether the renderer took the input does not depend on it.
-    fn escalation(self) -> Option<(&'static str, &'static str)> {
+    fn escalation(self) -> Option<(EscalationKind, &'static str)> {
         match self {
             Self::WebEcho {
                 electron: true,
                 pixel_focused: false,
             } => Some((
-                "px",
+                EscalationKind::RetryWithPixelTarget,
                 "Electron web view — AXValue read-back cannot prove that the renderer observed \
                  the input. Confirm via the screenshot; if it didn't land, re-type with the \
                  element px action (x,y to pixel-focus the field, then type).",
@@ -627,7 +614,7 @@ impl Unconfirmed {
             Self::WebEcho {
                 electron: false, ..
             } => Some((
-                "page",
+                EscalationKind::RetryWithPageAction,
                 "Browser web content: nothing confirmed that the DOM observed the input (AXValue \
                  read-back cannot prove it, and AX type_text on a contenteditable is racy). Check \
                  the screenshot. To be sure, drive the tab's DOM with get_browser_state then \
@@ -635,7 +622,7 @@ impl Unconfirmed {
                  or send keys with press_key.",
             )),
             Self::Background => Some((
-                "foreground",
+                EscalationKind::RetryWithForegroundDelivery,
                 "background insert could not be confirmed — re-call with \
                  delivery_mode:\"foreground\" if a screenshot shows the text didn't land.",
             )),
@@ -728,7 +715,7 @@ async fn background_keyboard_policy(
     window_id: u32,
     element: Option<usize>,
     locked_input: bool,
-) -> Result<(BackgroundKeyboardPolicy, bool), ToolResult> {
+) -> Result<(BackgroundKeyboardPolicy, bool), Refusal> {
     use cua_driver_core::background_input::{
         decide_background_input, BackgroundAction, ExactWindowTarget,
     };
@@ -2300,8 +2287,8 @@ mod tests {
     fn refusal_diagnostics_distinguish_safe_chunking_from_indeterminate_ax() {
         let refusal =
             synthesis_preflight(false, 6_500, 0).expect("payload must exceed the synthesis budget");
-        let safe = synthesis_refusal_result(PATH_KEY_EVENTS, &refusal, AxAttempt::Rejected);
-        let safe = safe.structured_content.expect("structured refusal");
+        let safe = synthesis_refusal(PATH_KEY_EVENTS, &refusal, AxAttempt::Rejected);
+        let safe = safe.fields();
         assert_eq!(safe["code"], "type_text_synthesis_budget_exceeded");
         assert_eq!(safe["effect"], "refused");
         assert_eq!(safe["delivered_chars"], 0);
@@ -2309,11 +2296,8 @@ mod tests {
         assert_eq!(safe["retryable"], true);
         assert_eq!(safe["escalation"]["recommended"], "chunk");
 
-        let indeterminate =
-            synthesis_refusal_result(PATH_KEY_EVENTS, &refusal, AxAttempt::Unverifiable);
-        let indeterminate = indeterminate
-            .structured_content
-            .expect("structured indeterminate result");
+        let indeterminate = synthesis_refusal(PATH_KEY_EVENTS, &refusal, AxAttempt::Unverifiable);
+        let indeterminate = indeterminate.fields();
         assert_eq!(indeterminate["effect"], "indeterminate");
         assert!(indeterminate.get("delivered_chars").is_none());
         assert_eq!(indeterminate["synthesized_chars"], 0);
@@ -2572,10 +2556,16 @@ mod tests {
             };
             echo.escalation().map(|(recommended, _)| recommended)
         };
-        assert_eq!(next(true, false), Some("px"));
+        assert_eq!(
+            next(true, false),
+            Some(EscalationKind::RetryWithPixelTarget)
+        );
         assert_eq!(next(true, true), None);
-        assert_eq!(next(false, false), Some("page"));
-        assert_eq!(next(false, true), Some("page"));
+        assert_eq!(
+            next(false, false),
+            Some(EscalationKind::RetryWithPageAction)
+        );
+        assert_eq!(next(false, true), Some(EscalationKind::RetryWithPageAction));
     }
 
     #[test]
@@ -2587,7 +2577,7 @@ mod tests {
         assert!(!note.contains("delivery_mode"), "{note}");
 
         let (recommended, _) = Unconfirmed::Background.escalation().expect("a next route");
-        assert_eq!(recommended, "foreground");
+        assert_eq!(recommended, EscalationKind::RetryWithForegroundDelivery);
         let note = Unconfirmed::Background.note();
         assert!(note.contains("re-call with delivery_mode:\"foreground\""));
         assert_eq!(Unconfirmed::Foreground.escalation(), None);
@@ -2615,8 +2605,7 @@ mod tests {
             for (foreground, window_id) in [(false, None), (false, Some(7)), (true, None)] {
                 let result = key_forwarder_delivery_error(Some(forwarder), foreground, window_id)
                     .expect("unsafe key-forwarder route must be refused");
-                assert_eq!(result.is_error, Some(true));
-                let structured = result.structured_content.unwrap();
+                let structured = result.fields();
                 assert_eq!(structured["code"], code);
                 assert_eq!(structured["effect"], "refused");
                 assert_eq!(structured["escalation"]["recommended"], "foreground");
@@ -2643,8 +2632,7 @@ mod tests {
             "dead window must fail fast without waiting for focus settle"
         );
         let failure = delivery_failed(pid, Some(0), true, err);
-        assert_eq!(failure.is_error, Some(true));
-        let structured = failure.structured_content.expect("structured refusal");
+        let structured = failure.fields();
         assert_eq!(structured["code"], "window_not_found");
         assert_eq!(structured["effect"], "refused");
         assert_eq!(structured["dispatched"], false);
@@ -2670,8 +2658,7 @@ mod tests {
             .unwrap_err()
             .into(),
         );
-        assert_eq!(mismatch.is_error, Some(true));
-        let mismatch_structured = mismatch.structured_content.expect("structured refusal");
+        let mismatch_structured = mismatch.fields();
         assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
         assert_eq!(mismatch_structured["effect"], "refused");
         assert_eq!(mismatch_structured["dispatched"], false);
@@ -2681,8 +2668,7 @@ mod tests {
         assert_eq!(mismatch_structured["owner_app_name"], "Browser");
 
         let other = delivery_failed(42, Some(7), true, anyhow::anyhow!("window never focused"));
-        assert_eq!(other.is_error, Some(true));
-        assert!(other.structured_content.is_none());
+        assert!(other.fields().is_null());
     }
 
     #[test]

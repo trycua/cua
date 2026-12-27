@@ -4,7 +4,7 @@
 //! Steps that the macOS action tools share.
 
 use cua_driver_core::desktop_state::{spawn_blocking, UndoWatch};
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::Refusal;
 
 use crate::apps;
 use crate::events::{AxSignal, AxWait};
@@ -24,9 +24,9 @@ pub(super) struct GuardedTimings {
 }
 
 /// The refusal an input error stands for, or `None` for a plain failure.
-pub(super) fn input_refusal(error: &anyhow::Error) -> Option<ToolResult> {
-    crate::security_prompt::tool_result(error)
-        .or_else(|| skylight::foreground_target_tool_result(error))
+pub(super) fn input_refusal(error: &anyhow::Error) -> Option<Refusal> {
+    crate::security_prompt::refusal(error)
+        .or_else(|| skylight::foreground_target_refusal(error))
         .or_else(|| super::key_focus_unconfirmed_error(error))
 }
 
@@ -35,13 +35,13 @@ pub(super) fn input_refusal(error: &anyhow::Error) -> Option<ToolResult> {
 pub(super) async fn run_input<T: Send + 'static>(
     label: &str,
     input: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> Result<T, ToolResult> {
+) -> Result<T, Refusal> {
     spawn_blocking(input)
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")))
         .map_err(|error| {
             input_refusal(&error)
-                .unwrap_or_else(|| ToolResult::error(format!("{label} failed: {error}")))
+                .unwrap_or_else(|| Refusal::failed(format!("{label} failed: {error}")))
         })
 }
 
@@ -168,7 +168,7 @@ impl BackgroundPixelFocus {
         known: KnownTarget,
         cursor_key: &str,
         on_screen: OnScreenWindows,
-    ) -> Result<Self, ToolResult> {
+    ) -> Result<Self, Refusal> {
         let focus = spawn_blocking(move || {
             let prior_key_wid = prior_front.filter(|prior| *prior != pid).and_then(|prior| {
                 skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
@@ -192,9 +192,7 @@ impl BackgroundPixelFocus {
             }
         })
         .await
-        .map_err(|error| {
-            ToolResult::error(format!("Background activation task failed: {error}"))
-        })?;
+        .map_err(|error| Refusal::failed(format!("Background activation task failed: {error}")))?;
         if !focus.without_raise && skylight::windowserver_connection_invalid() {
             return Err(super::windowserver_connection_refusal(pid, Some(wid)));
         }

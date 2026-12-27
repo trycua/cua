@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::{Answer, Refusal};
+use serde_json::Value;
 
 // ── kill_app ──────────────────────────────────────────────────────────────────
 //
@@ -19,7 +20,7 @@ use cua_driver_core::protocol::ToolResult;
 // keyed on pid. Marked `destructive: true` so MCP clients with permission
 // gating prompt before invoking.
 
-pub(super) async fn kill(pid: u32) -> ToolResult {
+pub(super) async fn kill(pid: u32) -> Result<Answer, Refusal> {
     let pid_v = pid;
     // Run the syscalls on a blocking thread — TerminateProcess + the
     // WaitForSingleObject confirmation are both blocking, and we don't
@@ -69,10 +70,13 @@ pub(super) async fn kill(pid: u32) -> ToolResult {
     .await;
 
     match outcome {
-        Ok(Ok(())) => ToolResult::text(format!("✅ Terminated pid {pid_v}.")),
-        Ok(Err(e)) => ToolResult::error(format!("kill_app: {e}")),
-        Err(join_err) => {
-            ToolResult::error(format!("kill_app: blocking-task join error: {join_err}"))
-        }
+        Ok(Ok(())) => Ok(Answer::new(
+            format!("✅ Terminated pid {pid_v}."),
+            Value::Null,
+        )),
+        Ok(Err(e)) => Err(Refusal::failed(format!("kill_app: {e}"))),
+        Err(join_err) => Err(Refusal::failed(format!(
+            "kill_app: blocking-task join error: {join_err}"
+        ))),
     }
 }

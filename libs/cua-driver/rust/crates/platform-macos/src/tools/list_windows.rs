@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::os_backend::{WindowFilter, WindowList};
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::{Refusal, WindowFilter, WindowList};
 use serde_json::Value;
 
-pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
+pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, Refusal> {
     let pid_filter = filter.pid.map(|v| v as i32);
     let on_screen_only = filter.on_screen_only;
     let enumeration = match pid_filter {
@@ -28,7 +27,7 @@ fn windows_from_enumeration(
         Option<&[crate::windows::WindowDescription]>,
         Option<&[crate::windows::WindowDescription]>,
     ),
-) -> Result<WindowList, ToolResult> {
+) -> Result<WindowList, Refusal> {
     let current_space_id = enumeration.current_space_id;
     let cache_stamp = enumeration.cache_stamp;
     let all_descriptions = enumeration.all_descriptions;

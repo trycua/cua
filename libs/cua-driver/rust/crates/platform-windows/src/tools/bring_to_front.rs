@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::{os_backend::ActivateWindow, protocol::ToolResult};
+use cua_driver_core::os_backend::{ActivateWindow, Answer, Refusal};
 use serde_json::json;
 
 impl super::backend::Native {
-    pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> ToolResult {
+    pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> Result<Answer, Refusal> {
         let pid = target.pid;
-        let hwnd = match super::impl_::input_window(pid, target.window_id).await {
-            Ok(hwnd) => hwnd,
-            Err(error) => return error,
-        };
+        let hwnd = super::impl_::input_window(pid, target.window_id).await?;
         let outcome = cua_driver_core::desktop_state::spawn_blocking(
             move || -> Result<(u64, u64, bool, bool), String> {
                 use windows::Win32::Foundation::HWND;
@@ -143,15 +140,15 @@ impl super::backend::Native {
                     })
                 };
                 if focused {
-                    ToolResult::text(msg).with_structured(structured)
+                    Ok(Answer::new(msg, structured))
                 } else {
-                    ToolResult::error(msg).with_structured(structured)
+                    Err(Refusal::reported(msg, structured))
                 }
             }
-            Ok(Err(e)) => ToolResult::error(format!("bring_to_front: {e}")),
-            Err(join) => {
-                ToolResult::error(format!("bring_to_front: blocking-task join error: {join}"))
-            }
+            Ok(Err(e)) => Err(Refusal::failed(format!("bring_to_front: {e}"))),
+            Err(join) => Err(Refusal::failed(format!(
+                "bring_to_front: blocking-task join error: {join}"
+            ))),
         }
     }
 }

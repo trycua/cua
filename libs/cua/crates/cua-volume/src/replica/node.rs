@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, watch};
 
+use super::copymark::CopyMark;
 use super::detector::{Detector, Health, Timing};
 use super::era::{EraRec, Eras, Pos};
 use super::link::{Counters, Handler, Link, Stream};
-use super::oplog::OpLog;
+use super::oplog::{Found, OpLog};
 use super::outbox::Outbox;
 use super::roles::{self, Facts, Layout, Member, Role};
 use super::ship::Shipping;
@@ -134,7 +135,8 @@ pub struct MachineView {
     pub down: bool,
     /// Up without a break for at least the hand-back time.
     pub stable: bool,
-    /// Holds a full copy of the volume.
+    /// Holds a full copy of the volume (all of it: not while it is still
+    /// copying).
     pub replica: bool,
     pub facts: Facts,
 }
@@ -166,6 +168,9 @@ pub(super) struct PeerState {
     /// The volume it last said it belongs to (empty until it says).
     pub lineage: String,
     pub pending: u64,
+    /// Whether it holds a whole copy, in its own words (see
+    /// [`Beat::copy_complete`]); `None` until it says.
+    pub copy_complete: Option<bool>,
     pub problem: Option<String>,
     /// When the detector last turned alive and stayed so.
     pub alive_since: Option<Instant>,
@@ -206,6 +211,12 @@ impl PeerState {
         news
     }
 
+    /// Whether it holds a whole copy and the owner has taken every change of
+    /// its own.
+    pub(super) fn settled(&self) -> bool {
+        self.copy_complete == Some(true) && self.pending == 0
+    }
+
     /// Whether the machine belongs to another volume than `mine`. Until it
     /// joins this one, nothing here is meant for it, and its eras are of no
     /// concern to this volume.
@@ -218,6 +229,7 @@ pub(super) struct State {
     pub members: BTreeMap<MachineId, Member>,
     pub eras: Eras,
     pub log: OpLog,
+    pub copy: CopyMark,
     pub outbox: Outbox,
     pub peers: HashMap<MachineId, PeerState>,
     pub volume_bytes: u64,
@@ -293,17 +305,71 @@ fn is_refusal(e: &Error) -> bool {
     m.contains("refused") || m.contains("did not say hello") || m.contains("Connection reset")
 }
 
-fn load_eras(dir: &Path) -> Option<Eras> {
-    serde_json::from_slice(&std::fs::read(dir.join("era.json")).ok()?).ok()
+fn load_eras(dir: &Path) -> Result<Option<Eras>> {
+    match std::fs::read(dir.join("era.json")) {
+        Ok(b) => Ok(serde_json::from_slice(&b).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Replaces `path` whole, on the disk before it returns.
+pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    cua_home::guard_write(path)?;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 pub(super) fn save_eras(dir: &Path, e: &Eras) -> Result<()> {
-    let p = dir.join("era.json");
-    cua_home::guard_write(&p)?;
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(e)?)?;
-    std::fs::rename(&tmp, &p)?;
-    Ok(())
+    write_synced(&dir.join("era.json"), &serde_json::to_vec(e)?)
+}
+
+/// What is known of this machine's copy at a start, after making up for a
+/// log that lost its end or is gone.
+fn open_copy(dir: &Path, me: &str, eras: &Eras, known: bool, log: &mut OpLog) -> Result<CopyMark> {
+    let saved = CopyMark::load(dir)?.filter(|m| m.lineage == eras.lineage);
+    let mut mark = saved
+        .clone()
+        .unwrap_or_else(|| CopyMark::incomplete(&eras.lineage));
+    let owner = eras.owner() == me;
+    if known && log.found() != Found::Whole {
+        tracing::warn!(found = ?log.found(), "replica: the log lost its end");
+        mark.lost_log = owner;
+    }
+    // An owner has the volume by definition. Any other machine needs a copy
+    // that ended well (an older build left no word of it), and a log that
+    // still reaches back to it.
+    if owner {
+        mark.complete = mark.complete.or(Some(log.tail()));
+    } else if mark.complete.is_some_and(|p| p > log.tail()) {
+        mark.complete = None;
+    }
+    // The mark first: a crash after the repair would hide the loss.
+    if saved.as_ref() != Some(&mark) {
+        mark.save(dir)?;
+    }
+    if owner && known && log.found() == Found::Missing {
+        // The files are there and their records are not.
+        log.reset_to(Pos {
+            epoch: eras.epoch(),
+            seq: 0,
+        })?;
+    }
+    log.repair()?;
+    Ok(mark)
+}
+
+/// What a machine's word about its copy is worth: nothing while it still
+/// holds records this history does not (it has not put itself right yet).
+fn copy_word(says: Option<bool>, divergence: Option<Pos>) -> Option<bool> {
+    says.filter(|whole| !(*whole && divergence.is_some()))
 }
 
 impl ReplicaNode {
@@ -324,7 +390,9 @@ impl ReplicaNode {
         // A directory a newer Cua Spaces prepared is refused, not guessed at.
         super::migrate::check_format(&dir)?;
         let mut log = OpLog::open(&dir, cfg.log_keep)?;
-        let eras = match load_eras(&dir) {
+        let known = load_eras(&dir)?;
+        let was_known = known.is_some();
+        let eras = match known {
             Some(e) => e,
             None => {
                 let e = Eras::genesis(me, now_ms());
@@ -334,16 +402,18 @@ impl ReplicaNode {
                 if has_files {
                     super::migrate::backup_heads(&dir, store.root())?;
                 }
-                save_eras(&dir, &e)?;
                 // A volume that already holds files starts its log after
                 // them: a machine that joins gets a snapshot, not a replay
-                // of history this log never recorded.
-                if has_files {
+                // of history this log never recorded. The era goes last: once
+                // it is there, this is not done again.
+                if has_files || log.tail() != Pos::ZERO {
                     log.reset_to(Pos { epoch: 1, seq: 0 })?;
                 }
+                save_eras(&dir, &e)?;
                 e
             }
         };
+        let copy = open_copy(&dir, me, &eras, was_known, &mut log)?;
         let outbox = Outbox::open(&dir)?;
         let spool = FsBackend::new(dir.join("spool"));
         let (acks, _) = watch::channel(0u64);
@@ -369,6 +439,7 @@ impl ReplicaNode {
                 members: m,
                 eras,
                 log,
+                copy,
                 outbox,
                 peers: HashMap::new(),
                 volume_bytes: 0,
@@ -542,7 +613,7 @@ impl ReplicaNode {
                     alive: !self.inner.self_away.load(Ordering::SeqCst),
                     down: false,
                     stable: true,
-                    replica: layout.role_of(id) == Role::Replica,
+                    replica: layout.role_of(id) == Role::Replica && self.inner.copy_complete(&st),
                     facts,
                 });
                 continue;
@@ -565,7 +636,8 @@ impl ReplicaNode {
                     p.last_health.is_down() && p.det.down_and_silent(Instant::now())
                 }),
                 stable,
-                replica: layout.role_of(id) == Role::Replica,
+                replica: layout.role_of(id) == Role::Replica
+                    && p.is_some_and(|p| p.copy_complete == Some(true)),
                 facts,
             });
         }
@@ -735,6 +807,7 @@ impl Inner {
             tail: st.log.tail(),
             facts: self.my_facts(),
             pending: st.outbox.len() as u64,
+            copy_complete: Some(self.copy_complete(st)),
         }
     }
 
@@ -749,6 +822,8 @@ impl Inner {
             tail: st.log.tail(),
             facts: self.my_facts(),
             v: wire::VERSION,
+            copy_complete: Some(self.copy_complete(st)),
+            pending: st.outbox.len() as u64,
         }
     }
 
@@ -764,6 +839,7 @@ impl Inner {
             answered: Pos::ZERO,
             lineage: String::new(),
             pending: 0,
+            copy_complete: None,
             problem: None,
             alive_since: None,
             last_health: Health::Alive,
@@ -1058,8 +1134,8 @@ impl Inner {
                     let _ = save_eras(&self.dir, &st.eras);
                     reconcile = true;
                 }
+                self.check_history(&mut st, h.applied);
             }
-            let owner_now = st.eras.owner() == self.me;
             let other_lineage = h.lineage != st.eras.lineage;
             let divergence = st.eras.divergence(h.applied);
             let p = self.peer_state(&mut st, &h.machine);
@@ -1076,12 +1152,17 @@ impl Inner {
             } else {
                 divergence.unwrap_or(h.applied)
             };
+            p.copy_complete = if other_lineage {
+                None
+            } else {
+                copy_word(h.copy_complete, divergence)
+            };
+            p.pending = h.pending;
             p.answered = p.acked;
             p.missed_acks = 0;
             p.ack_rtt_ms = None;
             p.backoff = self.cfg.dial_backoff_min;
             p.dialing = false;
-            let _ = owner_now;
             if reconcile || st.eras.divergence(st.log.tail()).is_some() {
                 reconcile = true;
             }
@@ -1121,8 +1202,12 @@ impl Inner {
                 let reply = self.handle_snapshot(&link, at).await;
                 link.reply(id, reply, &[]);
             }
-            Msg::Prepare { epoch, base } => {
-                let reply = self.handle_prepare(&link.peer, epoch, base).await;
+            Msg::Prepare {
+                epoch,
+                base,
+                complete,
+            } => {
+                let reply = self.handle_prepare(&link.peer, epoch, base, complete).await;
                 link.reply(id, reply, &[]);
             }
             Msg::Era { recs } => {
@@ -1196,17 +1281,25 @@ impl Inner {
                         tail: b.tail,
                         facts: b.facts.clone(),
                         v: wire::VERSION,
+                        copy_complete: b.copy_complete,
+                        pending: b.pending,
                     });
                 }
-            } else if b.epoch > st.eras.epoch() && st.eras.adopt_from(&b.eras) {
-                let _ = save_eras(&self.dir, &st.eras);
-                reconcile = true;
+            } else {
+                if b.epoch > st.eras.epoch() && st.eras.adopt_from(&b.eras) {
+                    let _ = save_eras(&self.dir, &st.eras);
+                    reconcile = true;
+                }
+                if !b.lineage.is_empty() {
+                    self.check_history(&mut st, b.applied);
+                }
             }
             if let Some(m) = st.members.get_mut(peer) {
                 m.last_seen_ms = self.wall_ms();
             }
             let wall = self.wall_ms();
             let mine = st.eras.lineage.clone();
+            let divergence = st.eras.divergence(b.applied);
             let p = self.peer_state(&mut st, peer);
             let was_other_lineage = p.other_lineage(&mine);
             if !b.lineage.is_empty() {
@@ -1228,9 +1321,12 @@ impl Inner {
             // about this one.
             if other_lineage {
                 p.acked = Pos::ZERO;
+                p.copy_complete = None;
             } else {
-                p.answer(b.applied);
-                p.acked = b.applied;
+                let applied = divergence.unwrap_or(b.applied);
+                p.answer(applied);
+                p.acked = applied;
+                p.copy_complete = copy_word(b.copy_complete, divergence);
             }
         }
         if joined_us {
@@ -1526,12 +1622,19 @@ impl Inner {
                 .unwrap_or_else(|| id.to_string())
         };
         let mut peers = vec![];
-        let mut copies_now = 1usize;
         let owner_tail = if owner == self.me {
             tail
         } else {
             st.peers.get(&owner).map_or(tail, |p| p.tail)
         };
+        let mine = self.copy_complete(&st);
+        let i_hold = owner == self.me
+            || (mine
+                && st.outbox.is_empty()
+                && layout.role_of(&self.me) == Role::Replica
+                && tail >= owner_tail
+                && st.eras.divergence(tail).is_none());
+        let mut copies_now = usize::from(i_hold);
         for (id, m) in &st.members {
             if *id == self.me {
                 continue;
@@ -1549,7 +1652,11 @@ impl Inner {
             } else {
                 0
             };
-            if role == Role::Replica && !health.is_down() && lag == 0 && applied >= owner_tail {
+            let whole = *id == owner || p.is_some_and(|p| p.settled());
+            let lag = if whole { lag } else { lag.max(1) };
+            let holds =
+                *id == owner || p.is_some_and(|p| self.peer_holds(&st, p, applied, owner_tail));
+            if role == Role::Replica && !health.is_down() && lag == 0 && holds {
                 copies_now += 1;
             }
             peers.push(PeerView {
@@ -1561,27 +1668,33 @@ impl Inner {
                 owner: *id == owner,
                 applied,
                 lag,
+                copy_complete: whole,
                 problem: p.and_then(|p| p.problem.clone()),
             });
         }
         let wanted = layout.replicas.len().max(1);
         let unreplicated = if owner == self.me {
-            let mut acks: Vec<Pos> = layout
-                .replicas
-                .iter()
-                .filter(|r| **r != self.me)
-                .map(|r| st.peers.get(r).map_or(Pos::ZERO, |p| p.acked))
-                .collect();
-            acks.sort();
             if wanted <= 1 {
                 0
             } else {
-                let best = acks.last().copied().unwrap_or(Pos::ZERO);
-                if best.epoch == tail.epoch {
-                    tail.seq.saturating_sub(best.seq)
-                } else {
-                    tail.seq
-                }
+                // Behind the best copy: all of it when none is whole, and at
+                // least the changes of its own that still wait.
+                layout
+                    .replicas
+                    .iter()
+                    .filter(|r| **r != self.me)
+                    .filter_map(|r| st.peers.get(r))
+                    .filter(|p| p.copy_complete == Some(true))
+                    .map(|p| {
+                        let behind = if p.acked.epoch == tail.epoch {
+                            tail.seq.saturating_sub(p.acked.seq)
+                        } else {
+                            tail.seq
+                        };
+                        behind.max(u64::from(!self.peer_holds(&st, p, p.acked, tail)))
+                    })
+                    .min()
+                    .unwrap_or(tail.seq.max(1))
             }
         } else {
             0
@@ -1596,6 +1709,7 @@ impl Inner {
             epoch: st.eras.epoch(),
             applied: tail,
             tail,
+            copy_complete: mine,
             peers,
             pending: st
                 .outbox
@@ -1636,11 +1750,11 @@ impl Inner {
                 holders_away.push(name)
             }
         };
-        if layout.role_of(&self.me) == Role::Replica {
+        if layout.role_of(&self.me) == Role::Replica && s.copy_complete {
             hold(self.name.clone(), true);
         }
         for p in &s.peers {
-            if p.role == Role::Replica {
+            if p.role == Role::Replica && p.copy_complete {
                 hold(p.name.clone(), p.health == "up" || p.health == "slow");
             }
         }

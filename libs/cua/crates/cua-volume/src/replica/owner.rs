@@ -475,7 +475,9 @@ impl Inner {
     /// acknowledged yet) (state lock held). A holder whose link is down at
     /// this instant still counts while it is believed up: a link that drops
     /// and is redialed within a beat is not a machine that went away, and
-    /// the failure detector (or a goodbye) says when one has.
+    /// the failure detector (or a goodbye) says when one has. A machine still
+    /// making its copy, or settling changes of its own, is not one, and is
+    /// not waited for.
     fn copies_at(&self, st: &State, pos: Pos) -> (usize, usize, usize) {
         let layout = self.layout_locked(st);
         let want = layout.replicas.len().max(1);
@@ -488,10 +490,11 @@ impl Inner {
             if let Some(p) = st.peers.get(r)
                 && !p.last_health.is_down()
             {
-                if p.acked >= pos {
+                if self.peer_holds(st, p, p.acked, pos) {
                     copies += 1;
                     possible += 1;
-                } else if p.missed_acks < 2
+                } else if p.settled()
+                    && p.missed_acks < 2
                     && p.ack_rtt_ms
                         .is_none_or(|ms| ms * 2.0 < self.cfg.ack_wait.as_millis() as f64)
                 {
@@ -921,7 +924,30 @@ impl Inner {
                     },
                 }
             }
-            Resolution::Copy(ckey) => {
+            Resolution::Copy(mut ckey) => {
+                // The copy may be there already: the writer did not hear the
+                // answer and asks again. Another one of the same second gets
+                // a name of its own.
+                let mut ts_ms = op.ts_ms;
+                loop {
+                    match self.store.head(&ckey).await {
+                        Ok(None) => break,
+                        Ok(Some(h)) if h.etag == meta.etag => {
+                            remap.insert(meta.version.clone(), head.version.clone());
+                            let pos = self.st.lock().await.log.tail();
+                            return Outcome::Copy { key: h.key, pos };
+                        }
+                        Ok(Some(_)) => {
+                            ts_ms += 1000;
+                            ckey = crate::feed::conflict_path(&op.key, &op.name, ts_ms);
+                        }
+                        Err(e) => {
+                            return Outcome::Failed {
+                                message: e.to_string(),
+                            };
+                        }
+                    }
+                }
                 match self.put_in_turn(&turn, &ckey, body, Condition::None).await {
                     Ok(Wrote::Moved(_)) => Outcome::Failed {
                         message: NOT_OWNER.into(),
@@ -1562,24 +1588,29 @@ impl Inner {
         if outcomes.len() != n {
             return Err(Error::Backend("short answer".into()));
         }
-        let mut done = vec![];
-        let mut st = self.st.lock().await;
         for (op, o) in ops.iter().zip(outcomes) {
             tracing::debug!(key = %op.key, outcome = ?std::mem::discriminant(&o), detail = ?o, "replica: owner took a change");
             if let Outcome::Failed { message } = &o {
                 tracing::warn!(key = %op.key, %message, "replica: the owner could not take a change yet");
                 continue;
             }
+            // An applied change comes back in the log. After any other answer
+            // the owner's version is not this one, and the change stays in
+            // the outbox (and counts as waiting) until that version is here.
+            // The owner answers the same when it is asked again.
+            if !matches!(o, Outcome::Applied { .. } | Outcome::Deleted { .. })
+                && let Err(e) = self.take_owners_version(owner, op).await
+            {
+                tracing::warn!(key = %op.key, error = %e, "replica: could not take the owner's version yet");
+                continue;
+            }
+            let mut st = self.st.lock().await;
             st.outbox.remove(&op.id)?;
             if let (Outcome::Applied { meta: new, .. }, Some(old)) = (&o, &op.meta) {
                 st.outbox.rebase(&old.version, &new.version)?;
             }
-            done.push(op.clone());
-        }
-        drop(st);
-        for op in done {
-            if let (Some(m), Src::Spool { key, version }) = (&op.meta, &op.src) {
-                let _ = m;
+            drop(st);
+            if let (Some(_), Src::Spool { key, version }) = (&op.meta, &op.src) {
                 let _ = self.spool.purge_version(key, version).await;
             }
         }

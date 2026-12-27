@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::copymark::CopyMark;
 use super::era::{Eras, Pos};
 use super::link::Link;
 use super::migrate::{self, Unlogged};
@@ -17,6 +18,14 @@ use super::wire::{Cond, Hello, Msg, Pending, Rep, Req, Src};
 use crate::backend::{Backend, ObjectMeta};
 use crate::fs::ApplySource;
 use crate::{Error, Result};
+
+/// What a full copy does with a version only this machine shows.
+enum Offer {
+    /// It is in the outbox.
+    Waits,
+    /// The owner moved on from it; the version of its delete, if it did that.
+    Known(Option<String>),
+}
 
 impl Inner {
     /// Where the bytes of `meta` can come from without the network, if
@@ -121,6 +130,16 @@ impl Inner {
                 kind: e.tag().into(),
                 message: e.to_string(),
             };
+        }
+        {
+            // Still past the new era's base, with no records left to hand
+            // over: only a full copy can tell which files the owner lacks.
+            // A record applied over one of them would hide it.
+            let st = self.st.lock().await;
+            let tail = st.log.tail();
+            if let Some(keep) = st.eras.divergence(tail) {
+                return Msg::Behind { applied: keep };
+            }
         }
         // Runs of small puts that came with their bytes are applied as one
         // batch (one disk barrier, one run of log records).
@@ -262,6 +281,15 @@ impl Inner {
 
     pub(super) async fn handle_snapshot(self: &Arc<Self>, link: &Arc<Link>, at: Pos) -> Msg {
         let _g = self.gate.lock().await;
+        {
+            let mut st = self.st.lock().await;
+            if link.peer != st.eras.owner() {
+                st.fenced_writes += 1;
+                return Msg::Fenced {
+                    eras: st.eras.recs.clone(),
+                };
+            }
+        }
         let r = match self.settle_past().await {
             Ok(()) => self.pull_snapshot(link, at).await,
             Err(e) => Err(e),
@@ -275,8 +303,18 @@ impl Inner {
         }
     }
 
+    /// Compares every file with the owner's and takes the owner's version of
+    /// each that differs (gate held). A version of this machine that the
+    /// owner has never seen goes to the owner as a change, so that it ends up
+    /// in the volume (as a conflict copy when both have the file).
     async fn pull_snapshot(self: &Arc<Self>, link: &Arc<Link>, at: Pos) -> Result<()> {
         let peer = link.peer.clone();
+        // From here on the files are a mix, whatever interrupts this.
+        let lineage = {
+            let mut st = self.st.lock().await;
+            self.set_copy(&mut st, None)?;
+            st.eras.lineage.clone()
+        };
         let dl = self
             .data_link(&peer)
             .await
@@ -284,33 +322,32 @@ impl Inner {
         let mut seen: HashSet<String> = HashSet::new();
         let mut after = String::new();
         loop {
-            let (m, _) = dl
-                .call(
-                    Msg::Req(Req::Heads {
-                        after_key: after.clone(),
-                        max: 512,
-                    }),
-                    &[],
-                    self.cfg.data_timeout,
-                )
-                .await
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            let (items, done) = match m {
-                Msg::Rep(Rep::Heads { items, done, .. }) => (items, done),
-                Msg::Rep(Rep::Fail { kind, message }) => {
-                    return Err(Rep::into_error(&kind, message));
-                }
+            let req = Req::Heads {
+                after_key: after.clone(),
+                max: 512,
+            };
+            let (items, done) = match self.ask_owner(&dl, req).await? {
+                Rep::Heads { items, done, .. } => (items, done),
                 _ => return Err(Error::Backend("unexpected reply".into())),
             };
             for meta in &items {
                 seen.insert(meta.key.clone());
-                if let Some(local) = self.store.head(&meta.key).await?
-                    && local.version == meta.version
-                {
+                let local = self.store.head(&meta.key).await?;
+                if local.as_ref().is_some_and(|l| l.version == meta.version) {
                     continue;
                 }
-                if self.st.lock().await.outbox.has_key(&meta.key) {
+                // A change made here to the very version the owner still has
+                // stays visible until the owner takes it.
+                let follows = {
+                    let st = self.st.lock().await;
+                    let first = st.outbox.items().iter().find(|p| p.key == meta.key);
+                    first.is_some_and(|p| p.base.as_ref() == Some(&meta.version))
+                };
+                if follows {
                     continue;
+                }
+                if let Some(l) = local.filter(|l| l.etag != meta.etag) {
+                    self.offer_unseen(&dl, l, true).await?;
                 }
                 let src = self.acquire(&peer, meta, None).await?;
                 self.store.apply_put(meta.clone(), src).await?;
@@ -322,16 +359,148 @@ impl Inner {
                 break;
             }
         }
-        // Heads that are not the owner's and not waiting to be sent are stale.
+        // Files the owner does not have: it deleted them, or never had them.
         for local in self.store.list("").await? {
-            if !seen.contains(&local.key) && !self.st.lock().await.outbox.has_key(&local.key) {
-                self.store.set_head(&local.key, None).await?;
+            if seen.contains(&local.key) || self.st.lock().await.outbox.has_key(&local.key) {
+                continue;
+            }
+            match self.offer_unseen(&dl, local.clone(), false).await? {
+                Offer::Waits => {}
+                Offer::Known(Some(marker)) => self.store.apply_delete(&local.key, &marker).await?,
+                Offer::Known(None) => self.store.set_head(&local.key, None).await?,
             }
         }
         let mut st = self.st.lock().await;
+        if st.eras.lineage != lineage || st.eras.owner() != peer {
+            return Err(Error::Backend(
+                "the volume moved during a full copy; it starts again".into(),
+            ));
+        }
         st.log.reset_to(at)?;
+        self.set_copy(&mut st, Some(at))?;
         drop(st);
         self.applied_tx.send_replace(at);
+        Ok(())
+    }
+
+    /// One request to the owner over its data link.
+    async fn ask_owner(&self, dl: &Arc<Link>, req: Req) -> Result<Rep> {
+        match dl.call(Msg::Req(req), &[], self.cfg.data_timeout).await {
+            Ok((Msg::Rep(Rep::Fail { kind, message }), _)) => Err(Rep::into_error(&kind, message)),
+            Ok((Msg::Rep(r), _)) => Ok(r),
+            Ok(_) => Err(Error::Backend("unexpected reply".into())),
+            Err(e) => Err(Error::Backend(e.to_string())),
+        }
+    }
+
+    /// Queues `local`, a head of this machine, for the owner unless it already
+    /// waits or the owner has moved on from it: it knows that version, and
+    /// has another one (`owner_has`) or a delete in its place. A version it
+    /// merely holds, with neither, is a head it lost.
+    async fn offer_unseen(
+        &self,
+        dl: &Arc<Link>,
+        local: ObjectMeta,
+        owner_has: bool,
+    ) -> Result<Offer> {
+        // A presence record is only ever its newest version, and is written
+        // again within the minute.
+        if local.key.starts_with(crate::feed::DEVICES_PREFIX) {
+            return Ok(Offer::Known(None));
+        }
+        {
+            let st = self.st.lock().await;
+            let waits = |p: &Pending| {
+                p.key == local.key && p.meta.as_ref().is_some_and(|m| m.version == local.version)
+            };
+            if st.outbox.items().iter().any(waits) {
+                return Ok(Offer::Waits);
+            }
+        }
+        let req = Req::Versions {
+            key: local.key.clone(),
+        };
+        // Newest first.
+        let versions = match self.ask_owner(dl, req).await {
+            Ok(Rep::Versions { items }) => items,
+            Ok(_) => return Err(Error::Backend("unexpected reply".into())),
+            Err(Error::NotFound(_)) => vec![],
+            Err(e) => return Err(e),
+        };
+        if versions.iter().any(|v| v.version == local.version) {
+            let marker = versions.into_iter().next().filter(|v| v.deleted);
+            if owner_has || marker.is_some() {
+                return Ok(Offer::Known(marker.map(|v| v.version)));
+            }
+        }
+        tracing::info!(key = %local.key, "replica: the owner has never seen this machine's version; handing it over");
+        let op = Op::Put {
+            meta: local,
+            prev: None,
+        };
+        let mut st = self.st.lock().await;
+        self.queue_for_owner(&mut st, &op)?;
+        Ok(Offer::Waits)
+    }
+
+    /// The owner answered `op` without making it the head of its key (it
+    /// kept its own version, and stored this one as a conflict copy or had
+    /// the same content). If the key still shows `op` here, nothing in the
+    /// log will ever replace it: take the owner's version now.
+    pub(super) async fn take_owners_version(
+        self: &Arc<Self>,
+        owner: &str,
+        op: &Pending,
+    ) -> Result<()> {
+        let _g = self.gate.lock().await;
+        {
+            let st = self.st.lock().await;
+            if st.eras.owner() != owner {
+                return Err(Error::Backend("the volume has another owner now".into()));
+            }
+            // A later change to the key still waits, and settles it.
+            let later = |p: &Pending| p.key == op.key && p.id != op.id;
+            if st.outbox.items().iter().any(later) {
+                return Ok(());
+            }
+        }
+        let local = self.store.head(&op.key).await?;
+        let ours = match (&op.meta, &local) {
+            (Some(m), Some(l)) => m.version == l.version,
+            (None, None) => true,
+            _ => false,
+        };
+        if !ours {
+            // The log or a full copy replaced it already.
+            return Ok(());
+        }
+        if self.is_client.load(std::sync::atomic::Ordering::SeqCst) {
+            // It reads through the machines that hold a copy. Its own is out
+            // of date from here on.
+            if local.is_some() {
+                let mut st = self.st.lock().await;
+                self.set_copy(&mut st, None)?;
+                drop(st);
+                self.store.set_head(&op.key, None).await?;
+            }
+            return Ok(());
+        }
+        let dl = self
+            .data_link(owner)
+            .await
+            .ok_or_else(|| Error::Backend("no data link to the owner".into()))?;
+        let req = Req::Head {
+            key: op.key.clone(),
+        };
+        match self.ask_owner(&dl, req).await? {
+            Rep::Head { meta: Some(meta) } => {
+                let src = self.acquire(owner, &meta, None).await?;
+                self.store.apply_put(meta, src).await?;
+            }
+            // Deleted since.
+            Rep::Head { meta: None } => self.store.set_head(&op.key, None).await?,
+            _ => return Err(Error::Backend("unexpected reply".into())),
+        }
         Ok(())
     }
 
@@ -443,8 +612,13 @@ impl Inner {
                 }
             }
             if tail_records.is_empty() {
-                // It joined by a snapshot past `keep`: there are no records
-                // to hand over, and the tail stays where it is.
+                // The log does not reach back to `keep` (it began with the
+                // files already there, or was trimmed): no records say what
+                // to hand over. The tail stays where it is, and a full copy
+                // compares the files instead.
+                if st.eras.owner() != self.me {
+                    self.set_copy(&mut st, None)?;
+                }
                 return Ok(());
             }
         }
@@ -474,7 +648,7 @@ impl Inner {
             if st.outbox.has_key(&meta.key) {
                 continue;
             }
-            let _ = st.outbox.add(Pending {
+            let queued = st.outbox.add(Pending {
                 id: crate::new_id(),
                 key: meta.key.clone(),
                 meta: Some(meta.clone()),
@@ -489,13 +663,31 @@ impl Inner {
                 },
                 body: None,
             });
+            if let Err(e) = queued {
+                tracing::warn!(error = %e, "replica: could not join another machine's volume yet");
+                return;
+            }
         }
-        st.eras = Eras {
+        // What this machine holds is a copy of nothing the other volume
+        // knows: it needs a full one. The mark goes before the volume it is
+        // about, and names it, so that no crash leaves a whole one.
+        let eras = Eras {
             lineage: h.lineage.clone(),
             recs: h.eras.clone(),
         };
-        let _ = save_eras(&self.dir, &st.eras);
-        let _ = st.log.reset_to(Pos::ZERO);
+        let mark = CopyMark::incomplete(&eras.lineage);
+        let saved = mark
+            .save(&self.dir)
+            .and_then(|()| save_eras(&self.dir, &eras));
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "replica: could not join another machine's volume yet");
+            return;
+        }
+        st.copy = mark;
+        st.eras = eras;
+        if let Err(e) = st.log.reset_to(Pos::ZERO) {
+            tracing::warn!(error = %e, "replica: the log of the volume left behind stays until the full copy");
+        }
         self.applied_tx.send_replace(Pos::ZERO);
         for p in st.peers.values_mut() {
             p.acked = Pos::ZERO;

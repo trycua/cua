@@ -41,7 +41,8 @@ impl ReplicatedBackend {
     }
 
     /// The machines to ask for a read, best first: the owner, then the
-    /// other machines that hold a copy.
+    /// other machines that hold a whole copy (one still copying would say
+    /// that a file it lacks does not exist).
     async fn read_targets(&self) -> Vec<String> {
         let st = self.inner.st.lock().await;
         let layout = self.inner.layout_locked(&st);
@@ -51,7 +52,11 @@ impl ReplicatedBackend {
             v.push(owner.clone());
         }
         for r in layout.replicas {
-            if r != self.inner.me && r != owner {
+            let whole = st
+                .peers
+                .get(&r)
+                .is_some_and(|p| p.copy_complete == Some(true));
+            if r != self.inner.me && r != owner && whole {
                 v.push(r);
             }
         }

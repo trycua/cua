@@ -59,7 +59,6 @@ def _add(tar: tarfile.TarFile, name: str, data: bytes = b"\xcf\xfa\xed\xfe") -> 
 
 STANDALONE_MACHO = (
     "cua-driver",
-    "cua-cursor-theme",
     "libcua_driver_sdk.dylib",
     "cua_driver_node_runtime.node",
 )
@@ -76,7 +75,6 @@ def make_darwin_artifacts(root: Path, version: str = VERSION, *, omit: str = "")
             if omit != "CuaDriver.app":
                 _add(tar, f"{stage}/CuaDriver.app/Contents/Info.plist", b"<plist/>")
                 _add(tar, f"{stage}/CuaDriver.app/Contents/MacOS/cua-driver")
-                _add(tar, f"{stage}/CuaDriver.app/Contents/MacOS/cua-cursor-theme")
                 if omit != "cua-launch-helper":
                     _add(tar, f"{stage}/CuaDriver.app/Contents/Helpers/cua-launch-helper")
     with tarfile.open(root / f"cua-driver-rs-{version}-darwin-universal-binary.tar.gz", "w:gz") as tar:
@@ -358,7 +356,7 @@ def make_windows_artifacts(root: Path, version: str = VERSION) -> Path:
         stage = f"cua-driver-rs-{version}-windows-{arch}"
         folder = root / f"cua-driver-rs-windows-{arch}"
         folder.mkdir(parents=True, exist_ok=True)
-        names = ("cua-driver.exe", "cua-cursor-theme.exe", "cua-driver-uia.exe", "cua_driver_sdk.dll", "cua_driver_node_runtime.node")
+        names = ("cua-driver.exe", "cua-driver-uia.exe", "cua_driver_sdk.dll", "cua_driver_node_runtime.node")
         with zipfile.ZipFile(folder / f"{stage}.zip", "w") as bundle:
             for name in names:
                 bundle.writestr(f"{stage}/{name}", b"MZ")
@@ -397,7 +395,7 @@ def test_signed_windows_release_passes(tmp_path: Path) -> None:
     tools = FakeAuthenticode()
     report = verify_windows(make_windows_artifacts(tmp_path / "a"), VERSION, run=tools)
     assert report.failures == []
-    assert len(tools.paths) == 20
+    assert len(tools.paths) == 16
     assert all(Path(path).suffix in {".exe", ".dll", ".node"} for path in tools.paths)
 
 
@@ -493,7 +491,6 @@ def _add_darwin_slim_and_arch_archives(root: Path, version: str = VERSION) -> No
         with tarfile.open(root / f"{cli_stage}.tar.gz", "w:gz") as tar:
             _add(tar, f"{cli_stage}/CuaDriver.app/Contents/Info.plist", b"<plist/>")
             _add(tar, f"{cli_stage}/CuaDriver.app/Contents/MacOS/cua-driver")
-            _add(tar, f"{cli_stage}/CuaDriver.app/Contents/MacOS/cua-cursor-theme")
             _add(tar, f"{cli_stage}/CuaDriver.app/Contents/Helpers/cua-launch-helper")
             _add(tar, f"{cli_stage}/LICENSE", b"MIT")
             _add(tar, f"{cli_stage}/THIRD_PARTY_NOTICES.md", b"notices")
@@ -509,7 +506,6 @@ def _add_windows_slim_archives(root: Path, version: str = VERSION) -> None:
         cli_stage = f"cua-driver-rs-{version}-windows-{arch}-cli"
         with zipfile.ZipFile(arch_dir / f"{cli_stage}.zip", "w") as bundle:
             bundle.writestr(f"{cli_stage}/cua-driver.exe", b"MZ")
-            bundle.writestr(f"{cli_stage}/cua-cursor-theme.exe", b"MZ")
             bundle.writestr(f"{cli_stage}/cua-driver-uia.exe", b"MZ")
             bundle.writestr(f"{cli_stage}/LICENSE", b"MIT")
             bundle.writestr(f"{cli_stage}/THIRD_PARTY_NOTICES.md", b"notices")

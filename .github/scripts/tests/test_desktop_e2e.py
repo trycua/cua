@@ -193,8 +193,6 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
         assert kwargs["cwd"] == desktop.RUST
         expected = "cargo build --release --locked -p cua-driver".split()
         if not windows:
-            expected.extend(["-p", "cursor-theme-cli"])
-            (release / ("cua-cursor-theme" + desktop.EXE)).write_bytes(b"cursor")
             (release / ("cua-launch-helper" + desktop.EXE)).write_bytes(b"helper")
         assert args == expected
         (release / ("cua-driver" + desktop.EXE)).write_bytes(b"binary")
@@ -211,7 +209,6 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
     desktop.transfer("restore", "driver", "all")
     assert (release / ("cua-driver" + desktop.EXE)).read_bytes() == b"binary"
     if not windows:
-        assert (release / ("cua-cursor-theme" + desktop.EXE)).read_bytes() == b"cursor"
         assert (release / ("cua-launch-helper" + desktop.EXE)).read_bytes() == b"helper"
     shutil.rmtree(release)
     monkeypatch.setattr(shutil, "copyfileobj", lambda src, dest: dest.write(b"corrupt"))
@@ -398,7 +395,6 @@ def test_linux_lanes_execute_the_transferred_tests_without_rebuilding(desktop, t
         done
     """)
     executable(rust / "target/release/cua-driver", "exit 0")
-    executable(rust / "target/release/cua-cursor-theme", "exit 0")
     for name, path in desktop.test_paths("all").items():
         executable(path, """
             test "$PWD" = "$CARGO_MANIFEST_DIR"

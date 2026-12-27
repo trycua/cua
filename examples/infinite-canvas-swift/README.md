@@ -62,7 +62,7 @@ by its title or while unfocused; resize from its bottom-right corner.
 |---|---|
 | `CanvasModel` | Pure value types, no AppKit or SDK: `Camera` (zoom about a point, fitting, van Wijk smooth flights), `CanvasLayout` (tiles, z order, aspect-locked resize, justified-row arrangement), `LODPolicy`/`LODState` (tiers with hysteresis and a downgrade hold), `OverlayState` (hotkey toggling, debounce, reversal), `PresenceDirectory` (members, thread bindings, styles from the SDK's presence colors), `CursorGlide` (critically damped spring), `HumanPath` (a person's pointer path and typing cadence), `HoverInfo`, `StreamErrorMessage`, `FrameStats` |
 | `CanvasStreaming` | One tile's pipeline: `SpaceMediaSource` (a cua SDK `SpaceStreamSession` on one window), `TileDecoder` (VideoToolbox, hardware required, NV12 IOSurfaces, enqueued straight into an `AVSampleBufferDisplayLayer`), `TileStream` (level of detail applied as the media socket's `set_stream_preferences`, keyframe requests, ping latency, fps), `SyntheticMediaSource` (a local H.264 test pattern), `ProcessMetrics` |
-| `InfiniteCanvasApp` | The overlay window and hotkey, `CanvasScrollView` (the world is a huge layer-backed `NSScrollView` document; tiles are subviews at fixed world positions), tile views, the agent cursor (Cua Driver's `cua.default.lottie`, read and drawn natively), agent threads over ACP (`SpacesdClient.agents()`), presence (`SpacePresence` + the SDK's `PresenceRoster`), app icons fetched from each Space, the HUD, the control socket and the perf sweep |
+| `InfiniteCanvasApp` | The overlay window and hotkey, `CanvasScrollView` (the world is a huge layer-backed `NSScrollView` document; tiles are subviews at fixed world positions), tile views, the agent cursor (`cua.default.lottie`, read and drawn natively), agent threads over ACP (`SpacesdClient.agents()`), presence (`SpacePresence` + the SDK's `PresenceRoster`), app icons fetched from each Space, the HUD, the control socket and the perf sweep |
 | `CanvasBench` | `canvas-bench`: the model's hot paths and the decode pipeline, headless |
 
 Performance design:
@@ -140,7 +140,6 @@ Xcode), so the numbers come from the app's own counters and signposts.
 
 ```sh
 scripts/test.sh                     # 59 tests
-scripts/sync-cursor-assets.sh --check
 ```
 
 Hermetic: the model, the tile pipeline on the local test pattern

@@ -15,6 +15,7 @@ use super::impl_::{
 };
 use super::seat_input;
 use crate::wayland::agent_seat::{self, DeliveryRoute::Background};
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 /// Wheel detents for a compositor scroll: one per line, and per page as many
 /// as the compositor takes for one.
@@ -232,8 +233,7 @@ impl super::backend::Native {
                     f64::from(overlay_x),
                     f64::from(overlay_y),
                     false,
-                )
-                .await;
+                );
             }
             let result = spawn_blocking_bounded(
                 "desktop scroll",
@@ -314,11 +314,8 @@ impl super::backend::Native {
             .ok()
             .flatten();
             if let Some((sx, sy)) = visual_target {
-                crate::overlay::send_command_for(
-                    cursor_id.clone(),
-                    cursor_overlay::OverlayCommand::PinAbove(xid),
-                );
-                reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false).await;
+                OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
+                reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false);
             }
         }
 

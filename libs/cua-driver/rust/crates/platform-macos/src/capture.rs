@@ -798,7 +798,6 @@ unsafe extern "C" fn display_reconfiguration_callback(
 ) {
     DISPLAY_RECONFIG_GENERATION.fetch_add(1, Ordering::AcqRel);
     invalidate_active_display_cache();
-    crate::cursor::overlay::notify_display_reconfiguration();
 }
 
 pub(crate) fn ensure_display_reconfiguration_callback() -> bool {
@@ -5792,7 +5791,7 @@ impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExclud
     fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<u32> {
         use cursor_overlay::capture_exclusion::ExclusionStart;
         match crate::cursor::overlay::overlay_window_id() {
-            Some(window_id) if crate::cursor::overlay::overlay_may_show_pixels() => {
+            Some(window_id) if cursor_overlay::OVERLAY.may_show_pixels() => {
                 ExclusionStart::Excluded {
                     method: OVERLAY_EXCLUSION_METHOD,
                     hidden: window_id,
@@ -5800,7 +5799,7 @@ impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExclud
             }
             // No overlay window, or nothing painted in it: the plain display
             // capture has no overlay pixels to leave out.
-            _ => ExclusionStart::NotPresent,
+            _ => ExclusionStart::NotPresent { hold: None },
         }
     }
 

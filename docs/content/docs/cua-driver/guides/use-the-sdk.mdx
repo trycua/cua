@@ -261,9 +261,8 @@ confirms the value through a separate `/state` endpoint lives in
 | Keyboard shortcut | `PressKeyInput` with `key` and `modifiers` | `PressKeyInput` with `key` and `modifiers` |
 
 A hover on a desktop target moves the system pointer. For a press, movement and release in one
-gesture, use `drag`. To change a session's cursor, pass its label and any
-combination of `enabled`, `motion`, `theme` and `badge` to `SetAgentCursorInput`.
-The remaining settings keep their values.
+gesture, use `drag`. To change a session's cursor, pass its label with `enabled`,
+`badge` or both to `SetAgentCursorInput`. An omitted setting keeps its value.
 
 ## Constructors
 

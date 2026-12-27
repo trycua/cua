@@ -8,12 +8,9 @@
 //! one colour per agent, all driven off a single clock: the dumbest possible
 //! orchestra, performed entirely by background computer-use.
 //!
-//! Timing is locked with the cursor's `glide_duration_ms` (set per session via
-//! `set_agent_cursor`): every glide takes a known, fixed time regardless
-//! of how far the cursor must travel across its pitch strip, so the orchestrator
-//! can pre-roll each click by exactly that lead and land the actuation on the
-//! beat. (That field is honoured identically on macOS and Windows — it lives in
-//! the shared render core.)
+//! Every agent cursor glides for the same fixed time regardless of how far it
+//! must travel across its pitch strip, so the orchestrator can pre-roll each
+//! click by exactly that lead and land the actuation on the beat.
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -42,6 +39,8 @@ const WY0: f64 = 0.34;
 const WY1: f64 = 0.92;
 const KEYS_SPAN: i32 = 24;
 const MAX_TRACKS: usize = 9;
+/// How long every agent cursor glides, whatever the distance.
+const GLIDE_MS: u64 = 140;
 
 // One cua-driver palette per agent. Keying a session to a palette NAME makes
 // that session's overlay cursor render in that palette automatically
@@ -205,17 +204,13 @@ fn main() {
         .iter()
         .skip(1)
         .find(|a| a.to_lowercase().ends_with(".mid") || a.to_lowercase().ends_with(".midi"));
-    let glide_ms: u64 = std::env::var("JUKEBOX_GLIDE_MS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
     // The dominant actuation latency IS the glide, so default the pre-roll to it
     // (the per-voice EMA refines from there); overridable with JUKEBOX_LEAD_MS.
     let lead = Duration::from_millis(
         std::env::var("JUKEBOX_LEAD_MS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(glide_ms),
+            .unwrap_or(GLIDE_MS),
     );
 
     let mut song = match midi_path {
@@ -423,19 +418,16 @@ fn main() {
     // the pool against the real click duration means any track whose notes are
     // closer together than that spawns enough cursors to keep up, instead of one
     // cursor falling progressively behind.
-    let busy_sec = (glide_ms as f64 + 130.0) / 1000.0;
+    let busy_sec = (GLIDE_MS as f64 + 130.0) / 1000.0;
     let mut voices: Vec<Voice> = Vec::new();
     for t in &song.tracks {
         let (assign, pool) = assign_pool(&t.notes, busy_sec, MAX_POOL);
         for k in 0..pool {
             let session = format!("{}_{}", t.session, k);
-            // A fixed glide keeps the pool's occupancy estimate independent of distance.
             let _ = run_call(
                 &cua,
                 "set_agent_cursor",
-                &format!(
-                    r#"{{"session":"{session}","enabled":true,"motion":{{"timing":"fixed","glide_duration_ms":{glide_ms},"spring":1.0,"arc_size":0.08,"dwell_after_click_ms":0,"idle_hide_ms":0,"turn_radius":40}}}}"#,
-                ),
+                &format!(r#"{{"session":"{session}","enabled":true}}"#),
             );
             let notes_k: Vec<Note> = t
                 .notes
@@ -799,7 +791,7 @@ fn demo_song() -> Song {
             });
         }
         // Triads struck simultaneously — three notes at the same instant means
-        // one cursor can't cover them within the 100ms glide, so the Pad track
+        // one cursor can't cover them within the glide, so the Pad track
         // grows a 3-cursor same-colour pool that fans out across the strip.
         for iv in [12, 16, 19] {
             pad.push(Note {
@@ -1051,7 +1043,7 @@ impl DaemonConn {
 /// strips map pitch → key cell (fixed y). Drum pads have no pitch, so we hop the
 /// click around the pad each hit (deterministic per note index) — otherwise the
 /// cursor would click dead-centre every time and look static; the hop makes the
-/// 100ms glide visible. Must match jukebox-app's WX0/WX1/WY0/WY1/KEYS_SPAN.
+/// glide visible. Must match jukebox-app's WX0/WX1/WY0/WY1/KEYS_SPAN.
 fn target(p: &Voice, idx: usize, pitch: u8) -> (f64, f64) {
     match p.kind {
         Kind::Keys => {

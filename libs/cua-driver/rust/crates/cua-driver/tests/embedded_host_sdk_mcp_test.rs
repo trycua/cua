@@ -214,8 +214,6 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
     let sdk_session = sdk
         .start_session(StartSessionInput {
             session: Some("embedded-sdk-window".into()),
-            cursor_theme: None,
-            cursor_motion: None,
             cursor_badge: None,
         })
         .await

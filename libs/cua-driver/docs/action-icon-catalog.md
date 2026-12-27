@@ -1,6 +1,6 @@
 # Cua Driver action and icon catalog
 
-**Status:** Semantic source catalog for cursor theme profile v2
+**Status:** Semantic source catalog of tool actions
 
 **Source:** Cua Driver public contract and platform tool registries
 
@@ -150,7 +150,7 @@ theme animations.
 | `start_recording`          | `recording.start.trajectory`, `recording.start.video` |
 | `stop_recording`           | `recording.stop`                                      |
 | `get_recording_state`      | `recording.inspect`                                   |
-| `set_agent_cursor` | `agent_cursor.show`, `agent_cursor.hide`, `agent_cursor.configure_motion`, `agent_cursor.set_theme`, `agent_cursor.set_badge` |
+| `set_agent_cursor` | `agent_cursor.show`, `agent_cursor.hide`, `agent_cursor.set_badge` |
 | `get_agent_cursor_state`   | `agent_cursor.inspect`                                |
 | `check_permissions`        | `permissions.inspect`, `permissions.request`          |
 | `health_report`            | `system.health.inspect`                               |

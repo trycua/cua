@@ -167,7 +167,7 @@ pub const AGENT_CURSOR_FADE: Duration = Duration::from_millis(180);
 pub const AGENT_CURSOR_HIDDEN_ALPHA: f64 = 0.004;
 
 /// [`AGENT_CURSOR_IDLE_TIMEOUT`] in milliseconds, the unit of the public
-/// `idle_hide_ms` motion setting.
+/// `--idle-hide-ms` option.
 pub fn default_idle_hide_ms() -> f64 {
     AGENT_CURSOR_IDLE_TIMEOUT.as_secs_f64() * 1000.0
 }
@@ -189,47 +189,24 @@ pub fn idle_alpha(idle_secs: f64, idle_hide_ms: f64) -> f64 {
     }
 }
 
-/// Idle and session-end state of one agent cursor, advanced by the render
-/// loop's frame delta.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Idle state of one agent cursor, advanced by the overlay's frame delta.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AgentCursorVisibility {
     idle_secs: f64,
-    ended: bool,
-}
-
-impl Default for AgentCursorVisibility {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl AgentCursorVisibility {
     pub const fn new() -> Self {
-        Self {
-            idle_secs: 0.0,
-            ended: false,
-        }
+        Self { idle_secs: 0.0 }
     }
 
     /// The session acted through this cursor: show it and restart the idle
-    /// clock. An ended cursor stays hidden; the owning session must be
-    /// revived first (see [`Self::revive`]).
+    /// clock.
     pub fn activity(&mut self) {
         self.idle_secs = 0.0;
     }
 
-    /// The owning session ended: hide at once.
-    pub fn end(&mut self) {
-        self.ended = true;
-    }
-
-    /// An explicit `start_session` revived the owning session.
-    pub fn revive(&mut self) {
-        self.ended = false;
-        self.idle_secs = 0.0;
-    }
-
-    /// Advance by `dt` seconds. `busy` (a glide, spring or click in progress)
+    /// Advance by `dt` seconds. `busy` (a glide, click or held button)
     /// counts as activity.
     pub fn tick(&mut self, dt: f64, busy: bool) {
         if busy {
@@ -243,101 +220,9 @@ impl AgentCursorVisibility {
         self.idle_secs
     }
 
-    /// Set the idle clock directly (render loops that credit wall-clock time
-    /// while parked).
-    pub fn set_idle_secs(&mut self, idle_secs: f64) {
-        if idle_secs.is_finite() {
-            self.idle_secs = idle_secs.max(0.0);
-        }
-    }
-
     /// Current opacity multiplier, 0 to 1.
     pub fn alpha(&self, idle_hide_ms: f64) -> f64 {
-        if self.ended {
-            0.0
-        } else {
-            idle_alpha(self.idle_secs, idle_hide_ms)
-        }
-    }
-}
-
-/// What a single-cursor surface should do after an event.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SharedSurfaceAction {
-    /// Draw the command; `switched` is true when a different session now owns
-    /// the surface (restyle it for that session).
-    Draw { switched: bool },
-    /// Hide the surface.
-    Hide,
-    /// Leave the surface as it is.
-    Keep,
-}
-
-/// Arbitration for a backend that can draw only one agent cursor, such as the
-/// GNOME Shell helper. The surface belongs to the session that drew last; only
-/// that session's end, or its idle timeout, hides it. Another session ending
-/// leaves it alone.
-#[derive(Debug, Clone, Default)]
-pub struct SharedCursorSurface {
-    owner: Option<String>,
-    last_activity: Option<Instant>,
-    ended: std::collections::HashSet<String>,
-}
-
-impl SharedCursorSurface {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A render command for `key` at `now`.
-    pub fn on_command(&mut self, key: &str, now: Instant) -> SharedSurfaceAction {
-        if self.ended.contains(key) {
-            return SharedSurfaceAction::Keep;
-        }
-        let switched = self.owner.as_deref() != Some(key);
-        self.owner = Some(key.to_owned());
-        self.last_activity = Some(now);
-        SharedSurfaceAction::Draw { switched }
-    }
-
-    /// The session behind `key` ended.
-    pub fn on_session_end(&mut self, key: &str) -> SharedSurfaceAction {
-        if key.is_empty() || key == "default" {
-            return SharedSurfaceAction::Keep;
-        }
-        self.ended.insert(key.to_owned());
-        if self.owner.as_deref() == Some(key) {
-            self.owner = None;
-            self.last_activity = None;
-            SharedSurfaceAction::Hide
-        } else {
-            SharedSurfaceAction::Keep
-        }
-    }
-
-    /// The session behind `key` was explicitly revived.
-    pub fn on_session_revive(&mut self, key: &str) {
-        self.ended.remove(key);
-    }
-
-    /// Check the idle timeout at `now`.
-    pub fn poll_idle(&mut self, now: Instant, idle_timeout: Duration) -> SharedSurfaceAction {
-        match self.last_activity {
-            Some(at) if now.saturating_duration_since(at) >= idle_timeout => {
-                self.last_activity = None;
-                SharedSurfaceAction::Hide
-            }
-            _ => SharedSurfaceAction::Keep,
-        }
-    }
-
-    /// When the idle timeout hides the surface, if it is showing.
-    pub fn idle_deadline(&self, idle_timeout: Duration) -> Option<Instant> {
-        self.last_activity.map(|at| at + idle_timeout)
-    }
-
-    pub fn owner(&self) -> Option<&str> {
-        self.owner.as_deref()
+        idle_alpha(self.idle_secs, idle_hide_ms)
     }
 }
 
@@ -375,9 +260,6 @@ pub enum OverlayUnavailableReason {
     RendererNotStarted,
     /// The overlay render loop or event loop exited or disconnected.
     RendererStopped,
-    /// The overlay command queue is full, so the renderer is not draining
-    /// commands.
-    CommandQueueFull,
     /// This session's overlay is suppressed because its input origin is human.
     SuppressedForSession,
 }
@@ -399,7 +281,6 @@ impl OverlayUnavailableReason {
                 SDK runtime or `--no-overlay`); use a private worker or daemon-backed host when a \
                 visible agent cursor is required",
             (SuppressedForSession,_)=>"the agent cursor overlay is suppressed for this human-origin session",
-            (CommandQueueFull,_)=>&format!("the {system} overlay command queue is full and not draining"),
             (NoDisplay,Linux)=>"no usable X11 display or active Wayland output could be opened for the cursor overlay",
             (NoDisplay,Macos)=>"no active macOS display layout is available to host the cursor overlay",
             (NoDisplay,Windows)=>"the Windows virtual screen reported non-positive bounds (no active display)",
@@ -439,7 +320,6 @@ impl OverlayUnavailableReason {
             Self::InitializationFailed => "initialization_failed",
             Self::RendererNotStarted => "renderer_not_started",
             Self::RendererStopped => "renderer_stopped",
-            Self::CommandQueueFull => "command_queue_full",
             Self::SuppressedForSession => "suppressed_for_session",
         }
     }
@@ -564,22 +444,6 @@ impl OverlayHostTracker {
     }
 }
 
-/// Map a non-blocking channel send result onto the corresponding overlay
-/// unavailability reason.
-pub fn overlay_unavailable_from_try_send<T>(
-    result: Result<(), std::sync::mpsc::TrySendError<T>>,
-) -> Result<(), OverlayUnavailableReason> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-            Err(OverlayUnavailableReason::RendererStopped)
-        }
-        Err(std::sync::mpsc::TrySendError::Full(_)) => {
-            Err(OverlayUnavailableReason::CommandQueueFull)
-        }
-    }
-}
-
 /// Build the canonical structured `facility_unavailable` refusal for an
 /// agent-cursor overlay tool when no live overlay renderer can service it.
 pub fn cursor_overlay_unavailable(
@@ -660,89 +524,6 @@ mod tests {
         let mut cursor = AgentCursorVisibility::new();
         cursor.tick(3600.0, false);
         assert_eq!(cursor.alpha(0.0), 1.0);
-    }
-
-    #[test]
-    fn session_end_hides_at_once_and_only_revive_restores() {
-        let mut cursor = AgentCursorVisibility::new();
-        cursor.end();
-        assert_eq!(cursor.alpha(IDLE_MS), 0.0, "no fade after session end");
-        cursor.activity();
-        assert!(
-            cursor.alpha(IDLE_MS) == 0.0,
-            "a late action cannot resurrect it"
-        );
-        cursor.revive();
-        assert_eq!(cursor.alpha(IDLE_MS), 1.0);
-    }
-
-    #[test]
-    fn ending_one_cursor_leaves_another_visible() {
-        let mut a = AgentCursorVisibility::new();
-        let mut b = AgentCursorVisibility::new();
-        a.end();
-        b.tick(1.0, false);
-        assert!(a.alpha(IDLE_MS) == 0.0);
-        assert_eq!(b.alpha(IDLE_MS), 1.0);
-    }
-
-    #[test]
-    fn shared_surface_hides_only_for_its_owner() {
-        let now = Instant::now();
-        let mut surface = SharedCursorSurface::new();
-        assert_eq!(
-            surface.on_command("run-a", now),
-            SharedSurfaceAction::Draw { switched: true }
-        );
-        assert_eq!(
-            surface.on_command("run-a", now),
-            SharedSurfaceAction::Draw { switched: false }
-        );
-        // Another session (that never drew, or drew earlier) ending keeps it.
-        assert_eq!(surface.on_session_end("run-b"), SharedSurfaceAction::Keep);
-        assert_eq!(surface.owner(), Some("run-a"));
-        // A late command from the ended session cannot take the surface.
-        assert_eq!(surface.on_command("run-b", now), SharedSurfaceAction::Keep);
-        assert_eq!(surface.on_session_end("run-a"), SharedSurfaceAction::Hide);
-        assert_eq!(surface.owner(), None);
-        assert_eq!(surface.on_session_end("default"), SharedSurfaceAction::Keep);
-        surface.on_session_revive("run-b");
-        assert_eq!(
-            surface.on_command("run-b", now),
-            SharedSurfaceAction::Draw { switched: true }
-        );
-    }
-
-    #[test]
-    fn shared_surface_hides_after_idle_timeout() {
-        let start = Instant::now();
-        let mut surface = SharedCursorSurface::new();
-        surface.on_command("run-a", start);
-        assert_eq!(
-            surface.idle_deadline(AGENT_CURSOR_IDLE_TIMEOUT),
-            Some(start + AGENT_CURSOR_IDLE_TIMEOUT)
-        );
-        let before = start + AGENT_CURSOR_IDLE_TIMEOUT - Duration::from_millis(1);
-        assert_eq!(
-            surface.poll_idle(before, AGENT_CURSOR_IDLE_TIMEOUT),
-            SharedSurfaceAction::Keep
-        );
-        let after = start + AGENT_CURSOR_IDLE_TIMEOUT;
-        assert_eq!(
-            surface.poll_idle(after, AGENT_CURSOR_IDLE_TIMEOUT),
-            SharedSurfaceAction::Hide
-        );
-        // Hidden once: no repeated hides, no deadline until the next command.
-        assert_eq!(
-            surface.poll_idle(after, AGENT_CURSOR_IDLE_TIMEOUT),
-            SharedSurfaceAction::Keep
-        );
-        assert_eq!(surface.idle_deadline(AGENT_CURSOR_IDLE_TIMEOUT), None);
-        // The idle owner still owns it; its next action redraws in place.
-        assert_eq!(
-            surface.on_command("run-a", after),
-            SharedSurfaceAction::Draw { switched: false }
-        );
     }
 
     #[test]
@@ -832,21 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_try_send_and_refusal_envelope_match_contract() {
-        use std::sync::mpsc::sync_channel;
-
-        let (tx, rx) = sync_channel::<u8>(1);
-        assert_eq!(overlay_unavailable_from_try_send(tx.try_send(1)), Ok(()));
-        assert_eq!(
-            overlay_unavailable_from_try_send(tx.try_send(2)),
-            Err(OverlayUnavailableReason::CommandQueueFull)
-        );
-        drop(rx);
-        assert_eq!(
-            overlay_unavailable_from_try_send(tx.try_send(3)),
-            Err(OverlayUnavailableReason::RendererStopped)
-        );
-
+    fn the_refusal_envelope_matches_the_contract() {
         let reasons = [
             OverlayUnavailableReason::NotEnabledByHost,
             OverlayUnavailableReason::NoGraphicAccess,
@@ -856,7 +623,6 @@ mod tests {
             OverlayUnavailableReason::InitializationFailed,
             OverlayUnavailableReason::RendererNotStarted,
             OverlayUnavailableReason::RendererStopped,
-            OverlayUnavailableReason::CommandQueueFull,
             OverlayUnavailableReason::SuppressedForSession,
         ];
         let unique: std::collections::HashSet<&str> = reasons.iter().map(|r| r.as_str()).collect();

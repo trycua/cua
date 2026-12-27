@@ -263,9 +263,10 @@ impl WindowSource {
 /// message dialogs (a LibreOffice or GIMP confirmation) are untitled, and one
 /// is often the modal window holding the focus. Without a window manager the
 /// title is the only hint that a mapped root child is an application window
-/// rather than a popup or tooltip.
+/// rather than a popup or tooltip. An agent cursor is a root child too.
 fn window_is_listable(source: WindowSource, title: &str) -> bool {
-    source != WindowSource::RootChildren || !title.trim().is_empty()
+    source != WindowSource::RootChildren
+        || !title.trim().is_empty() && !crate::overlay::is_overlay_title(title)
 }
 
 pub(crate) fn get_window_list(
@@ -356,6 +357,7 @@ pub(crate) fn get_window_list(
     let windows = tree
         .children
         .into_iter()
+        .filter(|window| !crate::overlay::is_x11_overlay_window(*window))
         .filter(|window| {
             conn.get_window_attributes(*window)
                 .ok()
@@ -1141,6 +1143,13 @@ mod tests {
             "Save Changes"
         ));
         assert!(!window_is_listable(WindowSource::RootChildren, " "));
+    }
+
+    #[test]
+    fn an_agent_cursor_is_never_an_app_window() {
+        for title in ["Cua.AgentCursorOverlay", "Cua.AgentCursorOverlay.default"] {
+            assert!(!window_is_listable(WindowSource::RootChildren, title));
+        }
     }
 
     fn win(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {

@@ -611,7 +611,6 @@ fi
         )
         for binary in (
             "cua-driver.exe",
-            "cua-cursor-theme.exe",
             "cua-driver-uia.exe",
             "cua_driver_sdk.dll",
             "cua_driver_node_runtime.node",

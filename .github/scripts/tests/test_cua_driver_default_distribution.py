@@ -18,9 +18,7 @@ FORBIDDEN_DISTRIBUTION_TOKENS = (
     "agpl",
 )
 
-REQUIRED_DRIVER_PACKAGES = frozenset(
-    ("cua-driver", "cursor-theme-cli", "cua-driver-sdk")
-)
+REQUIRED_DRIVER_PACKAGES = frozenset(("cua-driver", "cua-driver-sdk"))
 ALLOWED_BUILD_PACKAGE_SETS = (
     REQUIRED_DRIVER_PACKAGES,
     REQUIRED_DRIVER_PACKAGES | {"cua-driver-uia"},

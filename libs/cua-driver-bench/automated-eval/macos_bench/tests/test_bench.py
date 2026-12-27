@@ -315,10 +315,9 @@ class MainAssemblyTest(unittest.TestCase):
         self.rust = self.main / "src/libs/cua-driver/rust"
         release = self.rust / "target/release"
         release.mkdir(parents=True)
-        for name in ("cua-driver", "cua-cursor-theme"):
-            binary = release / name
-            binary.write_text("#!/bin/sh\necho fixture-driver\n")
-            binary.chmod(0o755)
+        binary = release / "cua-driver"
+        binary.write_text("#!/bin/sh\necho fixture-driver\n")
+        binary.chmod(0o755)
         skills = self.rust / "Skills/cua-driver"
         skills.mkdir(parents=True)
         (skills / "SKILL.md").write_text("fixture skill\n")

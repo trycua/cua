@@ -139,36 +139,6 @@ pub(crate) fn active_primed_observer_generation(pid: u32) -> Option<u64> {
 }
 
 /// `(pid, generation)` of the currently active, attached, subscribed
-/// `AXObserver` when it registered every stacking notification required to
-/// invalidate confirmed overlay pins (`AXWindowCreated`,
-/// `AXUIElementDestroyed`, and `AXFocusedWindowChanged` via `subscribed`, plus
-/// `AXMainWindowChanged`, `AXWindowMiniaturized`, `AXWindowDeminiaturized`,
-/// and `AXSheetCreated`), or `None` otherwise.
-pub(crate) fn current_stacking_observer() -> Option<(u32, u64)> {
-    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .filter(|active| {
-            active.subscribed
-                && active.attached
-                && active.main_window_registered
-                && active.miniaturized_registered
-                && active.deminiaturized_registered
-                && active.sheet_created_registered
-                && is_current_generation(active.generation)
-        })
-        .map(|active| (active.pid, active.generation))
-}
-
-/// Generation of the active, attached, subscribed `AXObserver` for `pid` when
-/// it registered every stacking notification required to invalidate confirmed
-/// overlay pins, or `None` otherwise.
-pub(crate) fn active_stacking_observer_generation(pid: u32) -> Option<u64> {
-    current_stacking_observer()
-        .filter(|&(active_pid, _)| active_pid == pid)
-        .map(|(_, generation)| generation)
-}
-
-/// `(pid, generation)` of the currently active, attached, subscribed
 /// `AXObserver` when it registered both `AXMoved` and `AXResized`, or `None`
 /// otherwise.
 pub(crate) fn current_geometry_observer() -> Option<(u32, u64)> {
@@ -583,13 +553,11 @@ unsafe extern "C" fn changed(
                 invalidate_focused_ui_element_epoch();
                 crate::windows::invalidate_window_description_cache();
                 crate::input::skylight::invalidate_primed_key_windows();
-                crate::cursor::overlay::invalidate_confirmed_pin();
             });
         } else {
             invalidate_focused_ui_element_epoch();
             crate::windows::invalidate_window_description_cache();
             crate::input::skylight::invalidate_primed_key_windows();
-            crate::cursor::overlay::invalidate_confirmed_pin();
         }
     }));
 }
@@ -1815,8 +1783,6 @@ mod tests {
             ..full
         });
         assert_eq!(active_primed_observer_generation(42), None);
-        assert_eq!(active_stacking_observer_generation(42), None);
-        assert_eq!(current_stacking_observer(), None);
         assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
         assert_eq!(current_geometry_observer(), None);
@@ -1829,8 +1795,6 @@ mod tests {
         });
         mark_active_observer_attached(1, generation);
         assert_eq!(active_primed_observer_generation(42), None);
-        assert_eq!(active_stacking_observer_generation(42), None);
-        assert_eq!(current_stacking_observer(), None);
         assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
 
@@ -1842,9 +1806,6 @@ mod tests {
         mark_active_observer_attached(1, generation);
         assert_eq!(active_primed_observer_generation(42), Some(generation));
         assert_eq!(active_primed_observer_generation(43), None);
-        assert_eq!(active_stacking_observer_generation(42), Some(generation));
-        assert_eq!(active_stacking_observer_generation(43), None);
-        assert_eq!(current_stacking_observer(), Some((42, generation)));
         assert_eq!(active_geometry_observer_generation(42), Some(generation));
         assert_eq!(current_geometry_observer(), Some((42, generation)));
         let (obs_gen, focus_epoch_0) =
@@ -1905,60 +1866,9 @@ mod tests {
             active_focused_element_observer_state(42).expect("focused element observer active");
         assert_ne!(focus_epoch_0, focus_epoch_1);
 
-        // Clearing any single stacking notification disables stacking observer helpers.
-        for missing in [
-            ActiveObserver {
-                main_window_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                miniaturized_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                deminiaturized_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                sheet_created_registered: false,
-                ..full
-            },
-        ] {
-            *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(missing);
-            assert_eq!(active_stacking_observer_generation(42), None);
-            assert_eq!(current_stacking_observer(), None);
-        }
-
-        // Non-stacking optional flags do not disable stacking observer helpers.
-        for optional_missing in [
-            ActiveObserver {
-                deactivated_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                menus_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                geometry_registered: false,
-                ..full
-            },
-            ActiveObserver {
-                focused_element_registered: false,
-                ..full
-            },
-        ] {
-            *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(optional_missing);
-            assert_eq!(active_stacking_observer_generation(42), Some(generation));
-            assert_eq!(current_stacking_observer(), Some((42, generation)));
-        }
-        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(full);
-
-        // Advancing CURRENT_GENERATION invalidates all helpers immediately.
+        // Advancing CURRENT_GENERATION invalidates all three helpers immediately.
         CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
         assert_eq!(active_primed_observer_generation(42), None);
-        assert_eq!(active_stacking_observer_generation(42), None);
-        assert_eq!(current_stacking_observer(), None);
         assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
 

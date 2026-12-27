@@ -15,7 +15,7 @@
 
 use cua_driver_core::cursor_events::{
     begin_tool, clear_cursor_event_sink, end_tool, install_cursor_event_sink, CursorEvent,
-    CursorEventPhase, CursorEventSink,
+    CursorEventSink,
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -69,19 +69,11 @@ fn global_sink_delivers_replaces_and_clears() {
     );
     assert!(matches!(
         &first_before_replace[0],
-        CursorEvent::Action {
-            session,
-            phase: CursorEventPhase::Begin,
-            ..
-        } if session == "first"
+        CursorEvent::Action { session } if session == "first"
     ));
     assert!(matches!(
         &first_before_replace[1],
-        CursorEvent::Action {
-            session,
-            phase: CursorEventPhase::End,
-            ..
-        } if session == "first"
+        CursorEvent::Action { session } if session == "first"
     ));
 
     // Reinstalling replaces the previous sink so the old sink receives nothing further.
@@ -108,19 +100,11 @@ fn global_sink_delivers_replaces_and_clears() {
     );
     assert!(matches!(
         &second_before_clear[0],
-        CursorEvent::Action {
-            session,
-            phase: CursorEventPhase::Begin,
-            ..
-        } if session == "second"
+        CursorEvent::Action { session } if session == "second"
     ));
     assert!(matches!(
         &second_before_clear[1],
-        CursorEvent::Action {
-            session,
-            phase: CursorEventPhase::End,
-            ..
-        } if session == "second"
+        CursorEvent::Action { session } if session == "second"
     ));
 
     // Clearing the slot stops delivery completely.

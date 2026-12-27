@@ -3485,13 +3485,7 @@ pub(crate) fn register_all_with_overlay_reason(
         host_bundle_id,
     ));
     registry.set_observations(state.snapshots.clone());
-    cursor_overlay::tools::bind_sessions(
-        registry,
-        state.cursor_registry.clone(),
-        &crate::cursor::overlay::OVERLAY,
-        crate::cursor::overlay::remove_cursor,
-        crate::cursor::overlay::revive_cursor,
-    );
+    cursor_overlay::tools::bind_sessions(registry, state.cursor_registry.clone());
     if cua_driver_core::tool::current_dispatch_runtime_scope().is_some() {
         let bindings = state.capture_bindings.clone();
         registry.retain_runtime_cleanup(move || bindings.retire_runtime());
@@ -3546,14 +3540,14 @@ pub(crate) fn register_all_with_overlay_reason(
         state.config.clone(),
         Some(state.session_config.clone()),
         get_window_state::WALK_LIMITS,
-        cursor_overlay::cursor_options::SavedCursorDefaults,
+        cursor_overlay::settings::SavedCursorDefaults,
         move |args| {
             cursors
                 .get(&cursor_tools::resolve_cursor_key(
                     &cua_driver_core::call::Call::parse(args),
                 ))
                 .or_else(|| cursors.get("default"))
-                .is_none_or(|cursor| cursor.config.enabled)
+                .is_none_or(|cursor| cursor.enabled)
         },
     );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(

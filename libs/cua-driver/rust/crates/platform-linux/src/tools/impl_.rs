@@ -17,7 +17,7 @@ use crate::atspi::Snapshots;
 pub(crate) use crate::input::action::spawn_blocking_bounded;
 use crate::input::foreground::FocusAfter;
 pub(crate) use crate::wayland::AimedPoint;
-use cursor_overlay::CursorRegistry;
+use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
 
 use super::{check_permissions, parallel_mouse_drag::ParallelMouseDragTool};
 
@@ -301,21 +301,11 @@ fn screen_lock_guarded<T: Tool + 'static>(tool: T) -> Box<dyn Tool> {
 impl crate::security_prompt::PromptTarget for ParallelMouseDragTool {}
 
 pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
-    use crate::overlay;
-    use cursor_overlay::tools::{registry_sender, SessionCursors};
-    let cursors = state.cursor_registry.clone();
-    SessionCursors {
+    cursor_overlay::tools::SessionCursors {
         disabled: (!state.cursor_overlay_enabled)
             .then_some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost),
         platform: cua_driver_contract::Platform::Linux,
-        ensure_ready: || Box::pin(overlay::ensure_ready()),
-        set_enabled: |key, enabled| Box::pin(overlay::set_enabled_for(key, enabled)),
-        read: Box::new(move |key| {
-            let remembered = cursors.get(key).and_then(|c| c.x.zip(c.y));
-            (overlay::is_enabled_for(key), remembered)
-        }),
-        send: registry_sender(state.cursor_registry.clone(), overlay::send_command_for),
-        views: &overlay::OVERLAY,
+        registry: state.cursor_registry.clone(),
     }
 }
 
@@ -3334,56 +3324,6 @@ pub(crate) fn resolve_cursor_key(call: &cua_driver_core::call::Call) -> String {
     call.cursor_key(cua_driver_contract::Platform::Linux)
 }
 
-pub(crate) fn overlay_snap_to_for(cursor_id: &str, sx: f64, sy: f64, heading: Option<f64>) {
-    crate::overlay::send_command_for(
-        cursor_id.to_owned(),
-        cursor_overlay::OverlayCommand::SnapTo {
-            x: sx,
-            y: sy,
-            heading_radians: heading,
-        },
-    );
-}
-
-/// Glide `cursor_id`'s cursor to the screen point `(sx, sy)` without holding up
-/// the calling action. `target` is the targeted element's screen rect
-/// `[x, y, width, height]`, or `None` for pixel actions.
-pub(crate) fn overlay_glide_to_for(cursor_id: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
-    if cursor_id.is_empty() {
-        return;
-    }
-    // Input always revives its agent cursor. Hiding it is useful while idle,
-    // but a hidden cursor must not make pointer or keyboard control invisible.
-    crate::overlay::send_command_for(
-        cursor_id.to_owned(),
-        cursor_overlay::OverlayCommand::SetEnabled(true),
-    );
-    // Every Wayland backend owns its animation loop. Send one destination and
-    // let the Linux overlay layer select the semantic helper, layer-shell, or
-    // older helper fallback without an interpolated stream fighting it.
-    if crate::wayland::is_wayland() {
-        crate::overlay::send_command_for(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::MoveTo {
-                x: sx,
-                y: sy,
-                end_heading_radians: std::f64::consts::FRAC_PI_4,
-                target,
-            },
-        );
-        return;
-    }
-    let pos = crate::overlay::current_position_for(cursor_id);
-    if pos.is_none() {
-        crate::overlay::send_command_for(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
-        );
-        return;
-    }
-    crate::overlay::animate_cursor_to_for(cursor_id.to_owned(), sx, sy, target);
-}
-
 /// The compositor snapshot a desktop-scope action is addressed in. One
 /// snapshot converts the action's points, places the overlay and sizes the
 /// virtual pointer, so they cannot disagree about the monitor layout.
@@ -3402,192 +3342,19 @@ pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::wayland::Desk
     .map_err(|error| anyhow::anyhow!("task error: {error}"))?
 }
 
-/// Whether a desktop click glides the agent cursor to its point and waits for
-/// the layer-shell frame before the input is sent. A session that draws no
-/// cursor (a human viewer's input, see `cua_driver_core::agent_cursor`) has no
-/// glide to wait for: it must neither enable, move nor reveal an agent cursor.
-pub(crate) fn desktop_click_awaits_cursor_arrival(layer_shell: bool, draws_cursor: bool) -> bool {
-    layer_shell && draws_cursor
-}
-
-pub(crate) async fn prepare_desktop_click_cursor(
-    layer_shell: bool,
-    wayland_arrival: impl std::future::Future<Output = anyhow::Result<()>>,
-    best_effort_reveal: impl std::future::Future<Output = ()>,
-) -> anyhow::Result<()> {
-    if layer_shell {
-        wayland_arrival.await
-    } else {
-        best_effort_reveal.await;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod desktop_click_arrival_tests {
-    use super::{desktop_click_awaits_cursor_arrival, prepare_desktop_click_cursor};
-    use std::cell::Cell;
-
-    #[test]
-    fn a_human_origin_session_draws_no_cursor() {
-        use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
-        let key = "desktop-click-human-origin-1";
-        assert!(crate::overlay::draws_cursor(key));
-        set_input_origin(key, InputOrigin::Human);
-        assert!(!crate::overlay::draws_cursor(key));
-        assert!(!desktop_click_awaits_cursor_arrival(
-            true,
-            crate::overlay::draws_cursor(key)
-        ));
-        set_input_origin(key, InputOrigin::Agent);
-    }
-
-    #[tokio::test]
-    async fn click_tool_delivers_when_wayland_overlay_probe_cannot_connect() {
-        const CHILD: &str = "CUA_TEST_UNAVAILABLE_CLICK_OVERLAY";
-        if std::env::var_os(CHILD).is_none() {
-            // Isolate process-wide Wayland environment and the cached probe from
-            // other tests. A nonexistent socket reproduces available() == false.
-            let directory = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tools::impl_::desktop_click_arrival_tests::click_tool_delivers_when_wayland_overlay_probe_cannot_connect",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env(crate::wayland::ENABLE_WAYLAND_ENV, "1")
-                .env("WAYLAND_DISPLAY", directory.path().join("missing-compositor"))
-                .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
-                .env_remove("NIRI_SOCKET")
-                .env_remove("CUA_INJECT_SOCKET")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            return;
-        }
-        assert!(crate::wayland::is_wayland());
-        assert!(!crate::wayland::overlay::available());
-        crate::overlay::init(cursor_overlay::CursorConfig::default());
-        let reveals = Cell::new(0);
-        let clicks = Cell::new(0);
-        prepare_desktop_click_cursor(
-            crate::overlay::wayland_overlay_backend()
-                == crate::overlay::WaylandOverlayBackend::LayerShell,
-            async { panic!("unavailable layer-shell must not gate clicks") },
-            async { reveals.set(reveals.get() + 1) },
-        )
-        .await
-        .unwrap();
-        clicks.set(clicks.get() + 1);
-        assert_eq!(reveals.get(), 1);
-        assert_eq!(clicks.get(), 1);
-    }
-
-    #[tokio::test]
-    async fn layer_shell_arrival_failure_refuses_click_without_fallback() {
-        let overlay_available = false;
-        let arrival_attempts = Cell::new(0);
-        let native_clicks = Cell::new(0);
-        let x11_reveals = Cell::new(0);
-        let result: anyhow::Result<()> = async {
-            prepare_desktop_click_cursor(
-                true,
-                async {
-                    arrival_attempts.set(arrival_attempts.get() + 1);
-                    anyhow::ensure!(overlay_available, "Wayland arrival renderer unavailable");
-                    Ok(())
-                },
-                async { x11_reveals.set(x11_reveals.get() + 1) },
-            )
-            .await?;
-            native_clicks.set(native_clicks.get() + 1);
-            Ok(())
-        }
-        .await;
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Wayland arrival renderer unavailable"
-        );
-        assert_eq!(arrival_attempts.get(), 1);
-        assert_eq!(native_clicks.get(), 0);
-        assert_eq!(x11_reveals.get(), 0);
-    }
-
-    #[tokio::test]
-    async fn layer_shell_click_waits_for_arrival_before_one_delivery() {
-        let (ack, arrived) = tokio::sync::oneshot::channel();
-        let native_clicks = Cell::new(0);
-        let arrival_authorized = Cell::new(false);
-        let action = async {
-            prepare_desktop_click_cursor(
-                true,
-                async {
-                    arrived.await?;
-                    arrival_authorized.set(true);
-                    Ok(())
-                },
-                async { panic!("native Wayland must never use X11 reveal") },
-            )
-            .await?;
-            assert!(arrival_authorized.get());
-            native_clicks.set(native_clicks.get() + 1);
-            Ok::<(), anyhow::Error>(())
-        };
-        tokio::pin!(action);
-        tokio::select! {
-            result = &mut action => panic!("click completed before arrival: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
-        assert_eq!(native_clicks.get(), 0);
-        ack.send(()).unwrap();
-        action.await.unwrap();
-        assert_eq!(native_clicks.get(), 1);
-    }
-}
-
-/// Keep the logical cursor position in sync with every visibly targeted
-/// pointer action. Overlay delivery is intentionally best-effort: registry
-/// state is still updated when no renderer is running or its queue is closed.
-pub(crate) async fn reveal_pointer_action_for(
+/// Show the session's cursor going to the point of a pointer action, and its
+/// click. The action itself never waits for the overlay.
+pub(crate) fn reveal_pointer_action_for(
     state: &ToolState,
     cursor_id: &str,
     sx: f64,
     sy: f64,
     click_pulse: bool,
 ) {
-    reveal_pointer_action_target_for(state, cursor_id, sx, sy, click_pulse, None).await;
-}
-
-/// [`reveal_pointer_action_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` (same space as `sx`/`sy`).
-pub(crate) async fn reveal_pointer_action_target_for(
-    state: &ToolState,
-    cursor_id: &str,
-    sx: f64,
-    sy: f64,
-    click_pulse: bool,
-    target: Option<[f64; 4]>,
-) {
-    if cursor_id.is_empty() {
-        return;
-    }
-    if !sx.is_finite() || !sy.is_finite() {
-        return;
-    }
-    state.cursor_registry.set_enabled(cursor_id, true);
-    state.cursor_registry.update_position(cursor_id, sx, sy);
-    overlay_glide_to_for(cursor_id, sx, sy, target);
+    state.cursor_registry.show(cursor_id);
+    state.cursor_registry.aim(cursor_id, sx, sy);
     if click_pulse {
-        CursorRegistry::emit_cursor_event(cursor_id, sx, sy, true);
-        crate::overlay::send_command_for(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
-        );
+        state.cursor_registry.click(cursor_id, sx, sy);
     }
 }
 
@@ -3699,12 +3466,9 @@ pub(crate) async fn position_named_session_keyboard_cursor(
         }
     };
 
-    let remembered = named_cursor_id.as_ref().and_then(|_| {
-        state
-            .cursor_registry
-            .get(&cursor_id)
-            .and_then(|cursor| cursor.x.zip(cursor.y))
-    });
+    let remembered = named_cursor_id
+        .as_ref()
+        .and_then(|_| state.cursor_registry.position(&cursor_id));
     let explicit = tokio::task::spawn_blocking(move || {
         explicit_keyboard_cursor_target(pid, xid, element.as_ref(), pixel_target)
     })
@@ -3733,12 +3497,9 @@ pub(crate) async fn position_named_session_keyboard_cursor(
         return;
     };
     if xid != 0 {
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
     }
-    reveal_pointer_action_for(state, &cursor_id, sx, sy, false).await;
+    reveal_pointer_action_for(state, &cursor_id, sx, sy, false);
 }
 
 fn process_name(pid: u32) -> Option<String> {
@@ -4147,13 +3908,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     let state = ToolState::new_with_capture_service(r.capture_service(), cursor_overlay_enabled);
     r.set_observations(state.snapshots.clone());
     cua_driver_core::video::set_video_backend(crate::video::start);
-    cursor_overlay::tools::bind_sessions(
-        &mut r,
-        state.cursor_registry.clone(),
-        &crate::overlay::OVERLAY,
-        crate::overlay::remove_cursor,
-        crate::overlay::revive_cursor,
-    );
+    cursor_overlay::tools::bind_sessions(&mut r, state.cursor_registry.clone());
     r.retain_hook(cua_driver_core::session::register_scoped_session_end_hook(
         |id| {
             crate::input::forget_master_pointer(id);
@@ -4216,11 +3971,11 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         state.config.clone(),
         None,
         super::get_window_state::WALK_LIMITS,
-        cursor_overlay::cursor_options::SavedCursorDefaults,
+        cursor_overlay::settings::SavedCursorDefaults,
         |args| {
-            crate::overlay::is_enabled_for(&resolve_cursor_key(
-                &cua_driver_core::call::Call::parse(args),
-            ))
+            OVERLAY.is_enabled(&resolve_cursor_key(&cua_driver_core::call::Call::parse(
+                args,
+            )))
         },
     );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(

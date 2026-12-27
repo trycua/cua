@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use cua_driver_testkit::{Driver, McpDriver, RawDriver};
 
-const OVERLAY_THREAD: &str = "cua-overlay-wl";
+const OVERLAY_THREAD: &str = "cua-overlay";
 // Hosted Sway can account one extra scheduler tick while the overlay is
 // quiescent; keep the bound strict enough to catch a busy render loop without
 // treating that normal accounting jitter as a regression.
@@ -188,7 +188,7 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
         &mut driver,
         3,
         "set_agent_cursor",
-        serde_json::json!({"motion": {"glide_duration_ms": 700, "idle_hide_ms": 0}}),
+        serde_json::json!({"enabled": true}),
     );
     call(
         &mut driver,

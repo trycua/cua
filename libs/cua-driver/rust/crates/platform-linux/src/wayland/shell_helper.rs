@@ -16,11 +16,9 @@
 //!   (the GNOME analogue of the X11 `_GTK_FRAME_EXTENTS` reconstruction).
 //! - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()` — draw the agent
 //!   cursor as a Clutter actor on the compositor stage.
-//! - `SetCursorState(...)` / `SetCursorColor(...)` — keep the compositor cursor
-//!   aligned with the shared semantic theme and active session identity.
-//! - `PlayCursorPath(json)` / `SetCursorLook(json)` (API 11) — play the shared
-//!   planner's poses (path, float, rotation) and paint the shared halo
-//!   (`cursor_overlay::pose_stream`).
+//! - `SetCursorColor(...)` / `SetSessionLabel(...)` — show which session it is.
+//! - `PlayCursorPath(json)` / `SetCursorLook(json)` (API 11) — play one glide
+//!   and turn the helper's own resting motion off (`shell_cursor`).
 //! - `CaptureWindow(id,pid)` (API 9) / `CaptureWindowPreview(id,pid,max)`
 //!   (API 10) — snapshot one window's own actor, so a covering window never
 //!   shows; the preview variant downscales on the GPU first.
@@ -60,8 +58,8 @@ const SEMANTIC_CURSOR_API_VERSION: u32 = 8;
 pub const WINDOW_CAPTURE_API_VERSION: u32 = 9;
 /// `CaptureWindowPreview(id, pid, max_dimension)`: GPU-downscaled capture.
 pub const WINDOW_PREVIEW_API_VERSION: u32 = 10;
-/// `SetCursorLook(json)` / `PlayCursorPath(json)`: the helper plays the
-/// shared planner's poses (float, rotation) and paints the shared halo.
+/// `SetCursorLook(json)` / `PlayCursorPath(json)`: the helper plays the glide
+/// as timed positions.
 pub const POSE_CURSOR_API_VERSION: u32 = 11;
 /// `GetKeyboard()`: the active layout, the lock keys and held modifiers.
 pub const KEYBOARD_API_VERSION: u32 = 14;
@@ -807,47 +805,34 @@ fn cursor(method: &str, args: &[String]) -> bool {
 }
 
 /// Glide the agent cursor to screen `(x, y)`.
-pub fn move_cursor(x: i32, y: i32) {
-    cursor("MoveCursor", &[x.to_string(), y.to_string()]);
+pub fn move_cursor(x: i32, y: i32) -> bool {
+    cursor("MoveCursor", &[x.to_string(), y.to_string()])
 }
 
 /// Snap + pulse the agent cursor at screen `(x, y)` (a click indicator).
-pub fn click_pulse(x: i32, y: i32) {
-    cursor("ClickPulse", &[x.to_string(), y.to_string()]);
+pub fn click_pulse(x: i32, y: i32) -> bool {
+    cursor("ClickPulse", &[x.to_string(), y.to_string()])
 }
 
 /// Set the stable session-specific fill color for the compositor cursor.
-pub fn set_cursor_color(fill_color: &str) {
-    cursor("SetCursorColor", &[fill_color.to_owned()]);
+pub fn set_cursor_color(fill_color: &str) -> bool {
+    cursor("SetCursorColor", &[fill_color.to_owned()])
 }
 
-/// Update the compositor-owned cursor's semantic action state.
-///
-/// Callers gate this method on helper v8 so an older helper cannot silently
-/// render the retired cursor artwork.
-pub fn set_cursor_state(action: &str, delivery: &str, target: &str, active: bool) {
-    let active = active.to_string();
-    cursor(
-        "SetCursorState",
-        &[action, delivery, target, &active].map(str::to_owned),
-    );
+/// Set the compositor cursor's resting motion and glow. Helper API 11.
+pub fn set_cursor_look(look_json: &str) -> bool {
+    cursor("SetCursorLook", &[look_json.to_owned()])
 }
 
-/// Set the resting float and halo the compositor cursor paints
-/// ([`cursor_overlay::pose_stream::PoseLook::to_json`]). Helper API 11.
-pub fn set_cursor_look(look_json: &str) {
-    cursor("SetCursorLook", &[look_json.to_owned()]);
-}
-
-/// Play a planned move on the compositor cursor
-/// ([`cursor_overlay::pose_stream::PoseTrack::to_json`]). Helper API 11.
-pub fn play_cursor_path(track_json: &str) {
-    cursor("PlayCursorPath", &[track_json.to_owned()]);
+/// Play a move, given as timed positions, on the compositor cursor. Helper
+/// API 11.
+pub fn play_cursor_path(track_json: &str) -> bool {
+    cursor("PlayCursorPath", &[track_json.to_owned()])
 }
 
 /// Set the renderer-visible public session label for the compositor cursor.
-pub fn set_session_label(label: &str) {
-    cursor("SetSessionLabel", &[label.to_owned()]);
+pub fn set_session_label(label: &str) -> bool {
+    cursor("SetSessionLabel", &[label.to_owned()])
 }
 
 /// Hide the agent cursor. Returns whether the verified helper accepted the call.

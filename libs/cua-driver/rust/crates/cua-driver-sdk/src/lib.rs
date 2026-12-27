@@ -30,7 +30,6 @@ use thiserror::Error;
 mod abi;
 mod activity_observer;
 mod authorization_host;
-mod cursor_motion;
 mod embedded;
 pub mod remote;
 pub mod remote_foreign;
@@ -46,7 +45,6 @@ pub use authorization_host::{
     DriverAuthorizationAction, DriverAuthorizationDecision, DriverAuthorizationHost,
     DriverAuthorizationHostError, DriverAuthorizationRequest,
 };
-pub use cursor_motion::*;
 pub use embedded::*;
 use remote::{DriverEnvelopeChannel, RemoteBoundSession, RemoteDriverClient};
 pub use remote_mcp::{
@@ -2549,8 +2547,6 @@ mod tests {
         driver
             .start_session(StartSessionInput {
                 session: Some(public.clone()),
-                cursor_theme: None,
-                cursor_motion: None,
                 cursor_badge: None,
             })
             .await
@@ -3339,8 +3335,6 @@ mod tests {
         let output = driver
             .start_session(StartSessionInput {
                 session: Some("run-2".into()),
-                cursor_theme: None,
-                cursor_motion: None,
                 cursor_badge: None,
             })
             .await

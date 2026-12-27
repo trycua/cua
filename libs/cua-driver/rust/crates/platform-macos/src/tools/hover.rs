@@ -11,6 +11,7 @@ use cua_driver_core::{
     desktop_state::{spawn_blocking, Window},
     protocol::ToolResult,
 };
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 impl Native {
     pub(super) async fn move_pointer(
@@ -62,20 +63,8 @@ impl Native {
             return self.state.cursor_overlay_unavailable();
         }
         let cursor_id = super::cursor_tools::resolve_cursor_key(&call);
-        crate::cursor::overlay::send_command(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::Unpin,
-        );
-
-        self.state.cursor_registry.update_position(&cursor_id, x, y);
-        // Drive the DRAWN cursor via the same path as click's animation. A raw
-        // `MoveTo` doesn't reliably bring a brand-new session cursor on-screen —
-        // it sits at the off-screen sentinel until a click seeds it, so the
-        // visible cursor wouldn't move (the reported position would, but the
-        // overlay wouldn't). `animate_cursor_to` seeds the sentinel on-screen
-        // then glides in, identical to `click`. No-op for an empty (anonymous)
-        // key or when the overlay is disabled for this cursor.
-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y, None);
+        OVERLAY.send(&cursor_id, OverlayCommand::Unpin);
+        self.state.cursor_registry.aim(&cursor_id, x, y);
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
         ))
@@ -232,14 +221,10 @@ impl Native {
         if !should_update_overlay(self.state.cursor_overlay_available, cursor_id) {
             return;
         }
-        crate::cursor::overlay::send_command(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::PinAbove(u64::from(wid)),
-        );
-        crate::cursor::overlay::animate_cursor_to(cursor_id.to_owned(), screen_x, screen_y, None);
+        OVERLAY.send(cursor_id, OverlayCommand::PinAbove(u64::from(wid)));
         self.state
             .cursor_registry
-            .update_position(cursor_id, screen_x, screen_y);
+            .aim(cursor_id, screen_x, screen_y);
     }
 
     /// `delivery_mode:"foreground"` with a window target: move the real

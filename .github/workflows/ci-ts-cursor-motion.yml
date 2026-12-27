@@ -4,7 +4,6 @@ on:
   pull_request:
     paths:
       - "libs/typescript/cursor-motion/**"
-      - "libs/cua-driver/rust/crates/cua-cursor-motion/fixtures/**"
       - ".github/workflows/ci-ts-cursor-motion.yml"
       - ".github/workflows/ts-reusable-build.yml"
 

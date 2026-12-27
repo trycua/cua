@@ -16,7 +16,7 @@ macOS (``macos``, run on a macOS runner)
     Screen Recording approval against that requirement, so one that pins a
     cdhash, a version or another identifier asks every user to approve again
     after the update. The standalone ``cua-driver``,
-    ``cua-cursor-theme``, ``libcua_driver_sdk.dylib``, and
+    ``libcua_driver_sdk.dylib``, and
     ``cua_driver_node_runtime.node`` copies must carry the same team's
     hardened-runtime signature. Any ``.pkg`` or ``.dmg`` asset must be
     notarized and stapled too.
@@ -59,8 +59,8 @@ WINDOWS_ARCHES = ("x86_64", "arm64")
 # Standalone Mach-O files that the release pipeline signs with the Developer ID
 # identity. Every one of them ships in every darwin archive.
 NODE_RUNTIME = "cua_driver_node_runtime.node"
-SIGNED_MACHO_FILES = ("cua-driver", "cua-cursor-theme", "libcua_driver_sdk.dylib", NODE_RUNTIME)
-APP_EXECUTABLES = ("Contents/MacOS/cua-driver", "Contents/MacOS/cua-cursor-theme")
+SIGNED_MACHO_FILES = ("cua-driver", "libcua_driver_sdk.dylib", NODE_RUNTIME)
+APP_EXECUTABLES = ("Contents/MacOS/cua-driver",)
 LAUNCH_HELPER_EXECUTABLE = "Contents/Helpers/cua-launch-helper"
 LAUNCH_HELPER_IDENTIFIER = "com.trycua.driver.launch-helper"
 PE_SUFFIXES = (".exe", ".dll", ".node")

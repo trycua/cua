@@ -19,6 +19,7 @@ use crate::ax::bindings::{
 use crate::input::mouse::Aim;
 use crate::key_focus_guard::KEY_FOCUS;
 use crate::windows::window_bounds_by_id;
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 use super::action_common::{run_guarded, run_input};
 
@@ -111,14 +112,6 @@ fn send_background_scroll_keystrokes(
         || std::thread::sleep(SCROLL_KEY_INTERVAL),
         |sent, total| scroll_focus_lost_message(pid, wid, sent, total),
     )
-}
-
-/// Where a targeted wheel goes.
-struct WheelTarget {
-    aim: Aim,
-    /// Element screen rect `[x, y, w, h]` for the cursor glide; `None` for
-    /// pixel targets.
-    rect: Option<[f64; 4]>,
 }
 
 /// The exact-window gate of one background scroll, proved again for each
@@ -350,7 +343,7 @@ impl super::backend::Native {
         // to that screen point, and the renderer's hit test delivers it to what
         // is there. Only this scrolls a nested overflow:auto region that never
         // takes keyboard focus.
-        let wheel_target: Option<WheelTarget> = if let Some(guard) = pre_focus_guard.clone() {
+        let wheel_target: Option<Aim> = if let Some(guard) = pre_focus_guard.clone() {
             // AXScrollToVisible changes the app, so prove first that the cached
             // element still belongs to the requested window.
             if let Err(refusal) = gate.admit(BackgroundAction::AxSemantic).await {
@@ -366,13 +359,9 @@ impl super::backend::Native {
                 let bounds = window_id.and_then(window_bounds_by_id);
                 let window = bounds.as_ref().map(|b| [b.x, b.y, b.width, b.height]);
                 let point = element_wheel_point(rect, window);
-                let aim = match window_id.zip(bounds.as_ref()) {
+                Some(match window_id.zip(bounds.as_ref()) {
                     Some((wid, bounds)) => Aim::over(wid, point, bounds),
                     None => Aim::desktop(point.0, point.1),
-                };
-                Some(WheelTarget {
-                    aim,
-                    rect: Some(rect),
                 })
             })
             .await
@@ -394,10 +383,7 @@ impl super::backend::Native {
             match super::px_frame::resolve_or_refuse(pid, wid).await {
                 Ok(frame) => {
                     let (screen, local) = frame.to_screen(cx, cy);
-                    Some(WheelTarget {
-                        aim: Aim::in_window(wid, screen, local),
-                        rect: None,
-                    })
+                    Some(Aim::in_window(wid, screen, local))
                 }
                 Err(refusal) => return refusal,
             }
@@ -405,8 +391,7 @@ impl super::backend::Native {
             None
         };
 
-        if let Some(target) = wheel_target {
-            let aim = target.aim;
+        if let Some(aim) = wheel_target {
             let (screen_x, screen_y) = aim.screen;
             if !delivery_mode.is_foreground() {
                 if let Some(((wid, local), bounds)) = aim
@@ -428,20 +413,11 @@ impl super::backend::Native {
             // Pin + glide the agent-cursor overlay to the target for visibility
             // (overlay only — does NOT move the hardware cursor). Mirrors click.
             if let Some(wid) = window_id {
-                crate::cursor::overlay::send_command(
-                    cursor_key.clone(),
-                    cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-                );
+                OVERLAY.send(&cursor_key, OverlayCommand::PinAbove(wid as u64));
             }
-            crate::cursor::overlay::animate_cursor_to(
-                cursor_key.clone(),
-                screen_x,
-                screen_y,
-                target.rect,
-            );
             self.state
                 .cursor_registry
-                .update_position(&cursor_key, screen_x, screen_y);
+                .aim(&cursor_key, screen_x, screen_y);
 
             // A browser can leave the front during admission and the cursor
             // animation, so read the window order again.

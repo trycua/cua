@@ -141,8 +141,6 @@ def transfer(mode, part, lanes):
         return
     if part == "driver":
         names = ["cua-driver"]
-        if HOST != "win32" and lanes != "queue":
-            names.append("cua-cursor-theme")
         if HOST == "darwin" and lanes != "queue":
             names.append("cua-launch-helper")
         paths = {name: TARGET / "release" / (name + EXE) for name in names}
@@ -164,8 +162,6 @@ def transfer(mode, part, lanes):
                 raise ValueError("unexpected prebuilt PR driver")
         elif part == "driver":
             args = ["cargo", "build", "--release", "--locked", "-p", "cua-driver"]
-            if "cua-cursor-theme" in paths:
-                args.extend(["-p", "cursor-theme-cli"])
             subprocess.run(args, cwd=RUST, check=True)
         else:
             compile_tests(lanes)

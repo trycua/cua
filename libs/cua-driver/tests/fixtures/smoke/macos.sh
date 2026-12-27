@@ -119,7 +119,7 @@ run_tool get_agent_cursor_state "{\"session\":\"$SMOKE_SESSION\"}"
 echo ""
 echo "=== group 2: setters ==="
 run_tool set_config '{"max_image_dimension":1024}'
-run_tool set_agent_cursor "{\"session\":\"$SMOKE_SESSION\",\"enabled\":true,\"theme\":{\"theme_id\":\"cua.default\"},\"motion\":{\"style\":\"classic\"}}"
+run_tool set_agent_cursor "{\"session\":\"$SMOKE_SESSION\",\"enabled\":true}"
 run_tool stop_recording '{}'
 
 # ── group 3: app lifecycle ──────────────────────────────────────────────────

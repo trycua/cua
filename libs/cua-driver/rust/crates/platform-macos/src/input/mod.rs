@@ -23,7 +23,7 @@ pub mod mouse;
 pub mod pointer_toolkit;
 pub mod skylight;
 pub(crate) mod source;
-mod strict_timer;
+pub(crate) mod strict_timer;
 
 pub use interactive::{
     GesturePhase, InteractiveDeliveryMode, InteractiveInputBatch, InteractiveInputConfig,

@@ -2161,7 +2161,7 @@ pub fn return_key_to(pid: pid_t, wid: u32) -> bool {
 /// again on any desktop event and at a short fallback cadence until `ready`.
 fn settles(end: Instant, ready: impl Fn() -> bool) -> bool {
     desktop()
-        .poll(end, Duration::from_millis(15), || ready().then_some(()))
+        .poll(end, Duration::from_millis(5), || ready().then_some(()))
         .is_some()
 }
 

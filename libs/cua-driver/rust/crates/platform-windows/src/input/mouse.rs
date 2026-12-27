@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use cua_driver_core::desktop_state::{desktop, DesktopMode, Dispatch, Worker};
 use cua_driver_core::drag_path::DragPath;
 use cua_driver_core::os_backend::{Click, Drag, Refusal, RefusalCode};
+use cua_driver_core::pacing;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::core::{Error, Owned};
@@ -41,8 +42,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const MK_LBUTTON: u32 = 0x0001;
 const MK_MBUTTON: u32 = 0x0010;
 const MK_RBUTTON: u32 = 0x0002;
-
-const CLICK_DELAY_MS: u64 = 35;
 
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
@@ -376,7 +375,7 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
         }
         posted?;
         if i + 1 < count {
-            sleep(Duration::from_millis(80));
+            sleep(pacing::multi_click_gap());
         }
     }
     // Keep NOACTIVATE through a target repaint or the original short
@@ -431,7 +430,7 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
     let path = DragPath::new(ends(from), ends(end), drag.steps);
     let pause = path.pause(Duration::from_millis(drag.duration_ms));
     let result = (|| -> Result<()> {
-        sleep(Duration::from_millis(CLICK_DELAY_MS));
+        sleep(pacing::click_gap());
         for (x, y) in path.points() {
             let (x, y) = whole((x, y));
             let point = make_lparam(x, y);
@@ -780,7 +779,7 @@ fn press_at(at: (i32, i32), press: Press<'_>) -> Result<()> {
     ];
     for i in 0..press.count.max(1) {
         if i > 0 {
-            sleep(Duration::from_millis(80));
+            sleep(pacing::multi_click_gap());
         }
         if i == 0 {
             dispatch.admit()?;

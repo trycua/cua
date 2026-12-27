@@ -388,7 +388,7 @@ fn warm_up_keyboard(
             evdev_code: WARM_UP_EVDEV_CODE,
             press,
         })?;
-        sleep(Duration::from_millis(KEY_DELAY_MS));
+        sleep(DEFAULT_KEY_GAP);
     }
     if !probe.read_all() {
         bail!(
@@ -618,7 +618,7 @@ impl StepPacing {
     /// Key chords: the fixed hold.
     fn keys() -> Self {
         Self {
-            step: Duration::from_millis(KEY_DELAY_MS),
+            step: DEFAULT_KEY_GAP,
             after_release: Duration::ZERO,
         }
     }

@@ -50,9 +50,12 @@ pub use mpx_keyboard::{
 use crate::x11_mpx_pool::{
     self, PairPreference, ParkedSlave, SlavePool, XiDevice, UINPUT_POINTER_SUFFIX,
 };
-use crate::x11_text_plan::{self, KEY_DELAY_MS, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
+use crate::x11_text_plan::{self, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
 use anyhow::{anyhow, bail, Context, Result};
 use cua_driver_core::drag_path::DragPath;
+use cua_driver_core::pacing::{
+    click_gap, multi_click_gap, DEFAULT_KEY_GAP, DEFAULT_SCROLL_TICK_GAP,
+};
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
@@ -70,14 +73,11 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
-const CLICK_DELAY_MS: u64 = 35;
-pub(crate) const DOUBLE_CLICK_DELAY_MS: u64 = 50;
-
 /// How `type_text` paces key delivery on X11 (see
 /// [`cua_driver_core::pacing`] for the shared contract). The default,
 /// `delay_ms` 0, sends keys back to back with a server round trip every
 /// [`cua_driver_core::pacing::BATCH_UNITS`] keys. A positive `delay_ms`
-/// holds each key [`KEY_DELAY_MS`] and then waits `delay_ms`.
+/// holds each key [`DEFAULT_KEY_GAP`] and then waits `delay_ms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypePacing {
     pub delay_ms: u64,
@@ -99,7 +99,7 @@ impl TypePacing {
         if self.is_batched() {
             Duration::ZERO
         } else {
-            Duration::from_millis(KEY_DELAY_MS)
+            DEFAULT_KEY_GAP
         }
     }
 
@@ -2386,7 +2386,7 @@ fn click_cadence() -> (u64, u64) {
     }
     (
         env_ms("CUA_MPX_PRESS_MS", 12),
-        env_ms("CUA_MPX_CLICK_GAP_MS", CLICK_DELAY_MS),
+        env_ms("CUA_MPX_CLICK_GAP_MS", 35),
     )
 }
 
@@ -2794,7 +2794,7 @@ pub fn send_virtual_pointer_scroll(
         let unit = if scroll.ticks >= 0 { 1 } else { -1 };
         for _ in 0..detents {
             emit_scroll(req, device, scroll.horizontal, unit)?;
-            req.pause(Duration::from_millis(CLICK_DELAY_MS));
+            req.pause(DEFAULT_SCROLL_TICK_GAP);
         }
         Ok(())
     })
@@ -3132,12 +3132,12 @@ fn connect_x11_for_input(req: Request<'_>) -> Result<(RustConnection, usize)> {
 /// A verified foreground window gets a routed press, a distinct release,
 /// and a client queue barrier in Activated::report. Bare desktop XTest has
 /// no such target or barrier. Preserve its delivered hold interval.
-fn hold_unverified_tap(req: Request<'_>, ms: u64) {
+fn hold_unverified_tap(req: Request<'_>, hold: Duration) {
     use cua_driver_core::desktop_state::{Dispatch, Mode};
     if !matches!(Dispatch::current().focus_guard(),
         Some((Mode::Active | Mode::Borrowed, w)) if w.id != 0 && w.pid != 0)
     {
-        req.pause(Duration::from_millis(ms));
+        req.pause(hold);
     }
 }
 
@@ -3352,7 +3352,10 @@ pub fn send_click_with_modifiers(
     let root = conn.setup().roots[0].root;
     let modifier_state = modifiers_to_state(modifiers);
 
-    for _ in 0..count {
+    for click in 0..count {
+        if click > 0 {
+            req.pause(multi_click_gap());
+        }
         let target = resolve_click_event_target(&conn, xid, x, y)?;
         let press = target.button(root, button, modifier_state, true);
         let release = target.button(root, button, modifier_state, false);
@@ -3362,13 +3365,9 @@ pub fn send_click_with_modifiers(
         // binding (such as Tk's <Button-1>) receives one coherent click.
         req.send(|| conn.send_event(false, target.window, EventMask::BUTTON_PRESS, press))?
             .check()?;
-        req.pause(Duration::from_millis(CLICK_DELAY_MS));
+        req.pause(click_gap());
         conn.send_event(false, target.window, EventMask::BUTTON_PRESS, release)?
             .check()?;
-
-        if count > 1 {
-            req.pause(Duration::from_millis(80));
-        }
     }
     settle_synthetic_events(&conn);
     Ok(())
@@ -3924,7 +3923,7 @@ pub fn send_key_xtest(req: Request<'_>, key: &str, modifiers: &[&str]) -> Result
     )?;
     // The server has routed the press before we queue its release.
     conn.get_input_focus()?.reply()?;
-    hold_unverified_tap(req, KEY_DELAY_MS);
+    hold_unverified_tap(req, DEFAULT_KEY_GAP);
     delivered.release_held()?;
     conn.flush()?;
     delivered.confirmed();
@@ -3942,7 +3941,7 @@ pub fn send_key_xtest(req: Request<'_>, key: &str, modifiers: &[&str]) -> Result
     if !guards.is_empty() {
         // Spare-keycode remap: give the target a beat to translate the events
         // under the temporary mapping before the guards restore it on drop.
-        sleep(Duration::from_millis(KEY_DELAY_MS));
+        sleep(DEFAULT_KEY_GAP);
     }
     drop(guards);
     Ok(())
@@ -4045,13 +4044,13 @@ pub fn send_click_xtest_desktop_with_modifiers(
             })?;
             // Confirm the press before queueing the corresponding release.
             press.check()?;
-            hold_unverified_tap(req, CLICK_DELAY_MS);
+            hold_unverified_tap(req, click_gap());
             conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?
                 .check()?;
             delivered.released(BUTTON_RELEASE_EVENT, button);
             if click_index + 1 < count {
                 // Keep the existing gap between completed click pairs.
-                req.pause(Duration::from_millis(DOUBLE_CLICK_DELAY_MS));
+                req.pause(multi_click_gap());
             }
         }
         Ok(())
@@ -4244,7 +4243,7 @@ fn send_key_to_target(
         let state = KeyButMask::from(state_bits);
         send_key_event(KEY_PRESS_EVENT, keycode, state, EventMask::KEY_PRESS)?;
         conn.flush()?;
-        req.pause(Duration::from_millis(KEY_DELAY_MS));
+        req.pause(DEFAULT_KEY_GAP);
         send_key_event(KEY_RELEASE_EVENT, keycode, state, EventMask::KEY_RELEASE)?;
         Ok(())
     })();
@@ -4268,7 +4267,7 @@ fn send_key_to_target(
     // our queued requests have been processed) plus a short settle keeps that
     // race closed; the guard then reinstates the original keysyms on drop.
     if remap_guard.is_some() || !remap_guards.is_empty() {
-        sleep(Duration::from_millis(KEY_DELAY_MS));
+        sleep(DEFAULT_KEY_GAP);
     }
     drop(remap_guard);
     settle_synthetic_events(&conn);
@@ -4514,6 +4513,24 @@ mod admission_tests {
         assert!(
             handled_at >= answering.join().unwrap() + crate::x11_focus_ready::POST_FOCUS_SETTLE
         );
+    }
+
+    #[test]
+    fn a_pointer_settle_waits_for_a_busy_client_and_never_past_its_cap() {
+        let (_server, display) = private_display();
+        let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
+        let answers_to = Some(EventMask::SUBSTRUCTURE_NOTIFY);
+        let (window, answering) = busy_client(&display, answers_to, Duration::from_millis(80));
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(client_dispatched(&conn, window, until));
+        let handled_at = Instant::now();
+        assert!(handled_at < until);
+        assert!(handled_at >= answering.join().unwrap());
+
+        let (stuck, _) = busy_client(&display, answers_to, Duration::from_secs(1));
+        let until = Instant::now() + Duration::from_millis(50);
+        assert!(!client_dispatched(&conn, stuck, until));
+        assert!(Instant::now() >= until);
     }
 
     #[test]
@@ -4826,7 +4843,7 @@ mod spare_keycode_restore_tests {
                         has_extended,
                     ),
                 };
-                assert_eq!(pacing.delay_ms, KEY_DELAY_MS);
+                assert_eq!(pacing.gap(), DEFAULT_KEY_GAP);
                 for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
                     conn.xtest_fake_input(kind, key.keycode, 0, x11rb::NONE, 0, 0, 0)?;
                 }
@@ -5751,28 +5768,46 @@ fn sync_client(conn: &RustConnection, window: Option<Window>) -> ClientSync {
 /// answer `_NET_WM_PING`, and any window outside native X11, where a ping can
 /// overtake input the compositor still holds.
 pub(crate) fn settle_client(xid: u64, cap: Duration) {
+    settle(xid, cap, client_handled_input);
+}
+
+/// [`settle_client`] for pointer input that no key follows, so no input method
+/// has to catch up.
+fn settle_pointer(xid: u64, cap: Duration) {
+    settle(xid, cap, client_dispatched);
+}
+
+fn settle(xid: u64, cap: Duration, handled: impl FnOnce(&RustConnection, Window, Instant) -> bool) {
     let until = Instant::now() + cap;
     let handled = crate::desktop::desktop() == crate::desktop::Desktop::X11
         && Window::try_from(xid).is_ok_and(|window| {
-            RustConnection::connect(None)
-                .is_ok_and(|(conn, _)| client_handled_input(&conn, window, until))
+            RustConnection::connect(None).is_ok_and(|(conn, _)| handled(&conn, window, until))
         });
     if !handled {
         sleep(until.saturating_duration_since(Instant::now()));
     }
 }
 
+fn client_answers(conn: &RustConnection, window: Window, until: Instant) -> bool {
+    let left = until.saturating_duration_since(Instant::now());
+    ping_client(conn, Some(window), left) == ClientSync::Confirmed
+}
+
 /// Two answers prove the client read its events and finished a dispatch turn
-/// (see [`required_pings`](crate::x11_focus_ready::required_pings)). No X event
-/// reports that its input method followed the widget focus, so
+/// (see [`required_pings`](crate::x11_focus_ready::required_pings)).
+fn client_dispatched(conn: &RustConnection, window: Window, until: Instant) -> bool {
+    client_answers(conn, window, until) && client_answers(conn, window, until)
+}
+
+/// The client dispatched its input and its input method had time to follow. No
+/// X event reports that its input method followed the widget focus, so
 /// [`POST_FOCUS_SETTLE`](crate::x11_focus_ready::POST_FOCUS_SETTLE) passes
 /// before the third, which covers a uinput event the server read late.
 fn client_handled_input(conn: &RustConnection, window: Window, until: Instant) -> bool {
-    let left = || until.saturating_duration_since(Instant::now());
-    let answers = || ping_client(conn, Some(window), left()) == ClientSync::Confirmed;
-    answers() && answers() && {
-        sleep(crate::x11_focus_ready::POST_FOCUS_SETTLE.min(left()));
-        answers()
+    client_dispatched(conn, window, until) && {
+        let left = until.saturating_duration_since(Instant::now());
+        sleep(crate::x11_focus_ready::POST_FOCUS_SETTLE.min(left));
+        client_answers(conn, window, until)
     }
 }
 
@@ -6407,7 +6442,7 @@ mod type_pacing_tests {
     fn a_positive_delay_holds_each_key_and_waits() {
         let pacing = TypePacing::requested(Some(30));
         assert!(!pacing.is_batched());
-        assert_eq!(pacing.hold(), Duration::from_millis(KEY_DELAY_MS));
+        assert_eq!(pacing.hold(), DEFAULT_KEY_GAP);
         assert_eq!(pacing.gap(), Duration::from_millis(30));
         assert!((1..100).all(|sent| !pacing.batch_boundary(sent)));
     }

@@ -871,7 +871,7 @@ fn pointer_foreground(
                     // Chromium needs the first pair processed before the next
                     // for a DOM dblclick.
                     sync(conn)?;
-                    std::thread::sleep(Duration::from_millis(super::DOUBLE_CLICK_DELAY_MS));
+                    std::thread::sleep(cua_driver_core::pacing::multi_click_gap());
                 }
             }
             release_keys(conn, root, &held)?;

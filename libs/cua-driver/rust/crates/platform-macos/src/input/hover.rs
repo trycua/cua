@@ -37,7 +37,7 @@ const SUBTREE_DEPTH: usize = 4;
 /// Longest wait for new controls after `AXShowAlternateUI`, and how often the
 /// subtree is counted meanwhile.
 const REVEAL_SETTLE: Duration = Duration::from_millis(150);
-const REVEAL_POLL: Duration = Duration::from_millis(25);
+const REVEAL_POLL: Duration = Duration::from_millis(8);
 
 /// The element whose alternate UI the last hover revealed. Moving the hover
 /// elsewhere restores its default UI, the way the pointer leaving it would.

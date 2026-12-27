@@ -12,7 +12,10 @@ use crate::{
         },
         exact_target::{sheet_target, SheetTarget},
     },
-    os::{guarded::run_guarded, menu},
+    os::{
+        guarded::{act_guarded, changes_since},
+        menu,
+    },
     window_change_detector::Changes,
     windows::ActionWindowSnapshot,
 };
@@ -92,31 +95,42 @@ pub(super) async fn press_under_point(
     focus_only: bool,
     under_point: Option<Option<Ax>>,
 ) -> Result<DeliveryOutcome, Option<FailedPress>> {
-    let resolved = spawn_blocking(move || {
-        let element = under_point.unwrap_or_else(|| element_at(pid, wid, point))?;
-        resolve_hit_test_target(element, focus_only)
-    })
-    .await;
-    // The read is strictly read-only: a miss keeps the snapshot.
-    let Ok(Some(target)) = resolved else {
-        return Err(None);
-    };
-    // An AXPress or AXFocused write can make a background app self-activate or
-    // open a window, so it is guarded and watched like a token press.
-    let prior_front = snapshot.prior_front();
     let watch_page = watches_page_after_press();
-    let (pressed, changes) = run_guarded(
-        Some(pid),
-        prior_front,
-        "click.px_hit_test",
-        snapshot.on_screen_mut(),
-        move || {
-            Ok(dispatch_hit_test_target(
-                pid, target, focus_only, watch_page,
-            ))
-        },
-    )
-    .await;
+    let mut read = std::mem::take(snapshot);
+    let turn = spawn_blocking(move || {
+        let element = under_point.unwrap_or_else(|| element_at(pid, wid, point));
+        let target = element.and_then(|element| resolve_hit_test_target(element, focus_only));
+        // An AXPress or AXFocused write can make a background app self-activate or
+        // open a window, so it is guarded and watched like a token press.
+        let pressed = target.map(|target| {
+            let prior_front = read.prior_front();
+            let press = || {
+                Ok(dispatch_hit_test_target(
+                    pid, target, focus_only, watch_page,
+                ))
+            };
+            let origin = "click.px_hit_test";
+            let windows = read.on_screen_mut();
+            let (pressed, before) = act_guarded(Some(pid), prior_front, origin, windows, press);
+            (prior_front, pressed, before)
+        });
+        (read, pressed)
+    });
+    let (prior_front, pressed, before) = match turn.await {
+        Ok((read, pressed)) => {
+            *snapshot = read;
+            // The hit-test alone is strictly read-only: a miss keeps the snapshot.
+            pressed.ok_or(None)?
+        }
+        Err(error) => {
+            crate::apps::invalidate_frontmost_pid_cache();
+            return Err(Some(FailedPress {
+                prior_front: None,
+                error: format!("task error: {error}"),
+            }));
+        }
+    };
+    let changes = changes_since(before).await;
     // The attempt may have changed windows or focus.
     snapshot.invalidate_after_mutation();
     let error = match pressed {

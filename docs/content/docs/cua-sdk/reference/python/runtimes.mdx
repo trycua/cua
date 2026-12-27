@@ -360,6 +360,9 @@ Requires: - qemu-system-x86_64 (or qemu-system-aarch64) on PATH
 the given disk in place (the image builder needs that: the SDK always
 puts an instance overlay on top of the disk).
 
+`qmp_port` is unused and kept for compatibility: QMP listens on a
+private UNIX socket, never on TCP, where the guest could reach it.
+
 | Attribute | Type | Description |
 | --- | --- | --- |
 | `api_port` | `int` |  |

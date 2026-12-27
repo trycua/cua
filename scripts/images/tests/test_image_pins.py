@@ -231,6 +231,43 @@ class PinsTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertIn("record-image-sizes: 1 image(s) measured", err.getvalue())
 
+    def test_main_apply_reports_actual_version_on_mismatch(self) -> None:
+        # When a build succeeds but pushes a different version (e.g. main moved
+        # ahead of the triggered release tag), stderr names what the tags report
+        # instead of claiming nothing was pushed, and exit stays non-zero.
+        from unittest import mock
+
+        self.publish("ghcr.io/trycua/linux:24.04", d(14), "0.24.8")
+        self.publish("ghcr.io/trycua/linux:24.04-disk", d(15), "0.24.8")
+        body_path = os.path.join(self.tmp, "body.md")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(image_pins, "load_catalog", return_value=self.data):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = image_pins.main(
+                    ["apply", "--version", "0.24.7", "--body", body_path, "--results", "linux=success"],
+                    registry=self.r,
+                )
+        self.assertEqual(rc, 1)
+        summary = json.loads(out.getvalue().strip())
+        self.assertEqual(summary["silent"], ["linux"])
+        self.assertIn("reports 0.24.8 instead of 0.24.7", err.getvalue())
+        self.assertNotIn("pushed nothing new", err.getvalue())
+
+    def test_main_apply_reports_missing_doctor_report_on_mismatch(self) -> None:
+        from unittest import mock
+
+        self.r.tag_digests["ghcr.io/trycua/linux:24.04"] = d(16)
+        self.r.tag_digests["ghcr.io/trycua/linux:24.04-disk"] = d(17)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(image_pins, "load_catalog", return_value=self.data):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = image_pins.main(
+                    ["apply", "--version", "0.24.7", "--results", "linux=success"],
+                    registry=self.r,
+                )
+        self.assertEqual(rc, 1)
+        self.assertIn("reports no doctor report instead of 0.24.7", err.getvalue())
+
     def test_parse_results(self) -> None:
         self.assertEqual(
             image_pins.parse_results("linux=success, omarchy=failure,windows=skipped"),
@@ -274,8 +311,8 @@ class ReleaseWiringTests(unittest.TestCase):
     FANOUT = "cd-images-spacesd-release.yml"
     CALLS = {
         "linux": ("cd-image-linux.yml", {"publish", "spacesd_source", "spacesd_version"}),
-        "omarchy": ("cd-image-omarchy.yml", {"publish", "series"}),
-        "windows": ("cd-image-windows.yml", {"stage"}),
+        "omarchy": ("cd-image-omarchy.yml", {"publish", "series", "spacesd_source", "spacesd_version"}),
+        "windows": ("cd-image-windows.yml", {"stage", "spacesd_source", "spacesd_version"}),
         "bench": ("cd-bench-images.yml", {"bench", "push"}),
     }
 
@@ -301,6 +338,56 @@ class ReleaseWiringTests(unittest.TestCase):
             self.assertLessEqual(passed, declared, callee)
             # Manual runs keep working.
             self.assertIn("workflow_dispatch:", top_block(read(callee), "on", 0), callee)
+
+    def test_every_os_image_workflow_pins_the_resolved_release(self) -> None:
+        for job in ("linux", "omarchy", "windows"):
+            with_block = top_block(top_block(self.jobs, job, 2), "with", 4)
+            self.assertIn("spacesd_source: release", with_block, job)
+            self.assertIn("spacesd_version: ${{ needs.resolve.outputs.version }}", with_block, job)
+
+    def test_omarchy_release_mode_skips_local_build_and_resumes_from_push(self) -> None:
+        wf = read("cd-image-omarchy.yml")
+        jobs = top_block(wf, "jobs", 0)
+        spacesd = top_block(jobs, "spacesd", 2)
+        self.assertIn("needs: meta", spacesd)
+        self.assertIn("if: needs.meta.outputs.spacesd_source == 'local'", spacesd)
+        release = top_block(jobs, "release", 2)
+        self.assertIn("needs.spacesd.result != 'failure'", release)
+        self.assertIn("if: env.SPACESD_SOURCE == 'local'", release)
+        self.assertIn("mkdir -p libs/images/linux/dist", release)
+        self.assertIn("--steps push,publish,verify,promote", release)
+        self.assertEqual(release.count('--var "spacesd_source=$SPACESD_SOURCE"'), 2)
+        self.assertEqual(release.count('--var "spacesd_version=$SPACESD_VERSION"'), 2)
+
+        with open(os.path.join(ROOT, "libs/images/omarchy/release.json")) as fh:
+            rel = json.load(fh)
+        self.assertEqual(rel["vars"]["spacesd_source"], "local")
+        self.assertEqual(rel["vars"]["spacesd_version"], "latest")
+        build = next(s for s in rel["steps"] if s["id"] == "build/{arch}")
+        self.assertIn("CUA_SPACESD_SOURCE={spacesd_source}", build["run"])
+        self.assertIn("CUA_SPACESD_VERSION={spacesd_version}", build["run"])
+
+        with open(os.path.join(ROOT, "libs/images/omarchy/Dockerfile")) as fh:
+            dockerfile = fh.read()
+        self.assertIn("$url.sha256", dockerfile)
+        self.assertIn("/etc/cua-image/spacesd-release", dockerfile)
+
+    def test_windows_release_mode_downloads_and_verifies_release_binary(self) -> None:
+        wf = read("cd-image-windows.yml")
+        jobs = top_block(wf, "jobs", 0)
+        meta = top_block(jobs, "meta", 2)
+        self.assertIn("cua-spacesd-x86_64-pc-windows-msvc.exe", meta)
+        self.assertIn("cua-spacesd-x86_64-pc-windows-msvc.exe.sha256", meta)
+        bins = top_block(jobs, "bins", 2)
+        self.assertIn("needs: meta", bins)
+        self.assertGreaterEqual(bins.count("if: env.SPACESD_SOURCE == 'local'"), 4)
+        self.assertIn("if: env.SPACESD_SOURCE == 'release'", bins)
+        self.assertIn("retry gh release download", bins)
+        self.assertIn("sha256sum", bins)
+        self.assertIn("Get-AuthenticodeSignature", bins)
+        self.assertIn('"$got" = "$SPACESD_VERSION"', bins)
+        image = top_block(jobs, "image", 2)
+        self.assertIn("needs.meta.result == 'success'", image)
 
     def test_grants_cover_every_called_job(self) -> None:
         rank = {"none": 0, "read": 1, "write": 2}

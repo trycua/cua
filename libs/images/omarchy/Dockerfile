@@ -171,13 +171,35 @@ RUN --mount=type=bind,source=linux/dist,target=/dist \
       local) src="/dist/$TARGETARCH/cua-spacesd"; \
         [ -f "$src" ] || { echo "CUA_SPACESD_SOURCE=local but $src is missing; run linux/build-spacesd-linux.sh amd64" >&2; exit 1; }; \
         install -m 0755 "$src" "$bin" ;; \
-      release) url="$(echo "$CUA_SPACESD_RELEASE_URL" | sed "s/{version}/$CUA_SPACESD_VERSION/g; s/{arch}/x86_64/g")"; \
-        echo "fetching $url"; curl -fsSL "$url" | tar -xz -C /usr/local/bin cua-spacesd; chmod 0755 "$bin" ;; \
+      release) \
+        CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION#cua-spacesd-v}"; CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION#v}"; \
+        if [ "$CUA_SPACESD_VERSION" = latest ]; then \
+          CUA_SPACESD_VERSION="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 'https://api.github.com/repos/trycua/cua/releases?per_page=100' \
+            | python3 -c 'import json,sys; print(next(r["tag_name"][len("cua-spacesd-v"):] for r in json.load(sys.stdin) if r["tag_name"].startswith("cua-spacesd-v") and not r["draft"] and not r["prerelease"]))')"; \
+          echo "latest cua-spacesd release: $CUA_SPACESD_VERSION"; \
+        fi; \
+        url="$(echo "$CUA_SPACESD_RELEASE_URL" | sed "s/{version}/$CUA_SPACESD_VERSION/g; s/{arch}/x86_64/g")"; \
+        echo "fetching $url"; \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/cua-spacesd.tar.gz "$url"; \
+        sum="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "$url.sha256" | awk '{print $1}')"; \
+        echo "$sum  /tmp/cua-spacesd.tar.gz" | sha256sum -c -; \
+        tar -xzf /tmp/cua-spacesd.tar.gz -C /usr/local/bin cua-spacesd; \
+        rm /tmp/cua-spacesd.tar.gz; \
+        chmod 0755 "$bin"; \
+        echo "$CUA_SPACESD_VERSION" >/tmp/cua-spacesd-version ;; \
       none) echo "building without cua-spacesd" ;; \
       *) echo "unknown CUA_SPACESD_SOURCE=$CUA_SPACESD_SOURCE" >&2; exit 1 ;; \
     esac; \
-    if [ -x "$bin" ]; then ldd "$bin" | grep 'not found' && exit 1 || true; fi; \
-    mkdir -p /etc/cua-image; echo "$CUA_SPACESD_SOURCE" >/etc/cua-image/spacesd-source
+    if [ -x "$bin" ]; then \
+      ldd "$bin" | grep 'not found' && exit 1 || true; \
+      if [ -f /tmp/cua-spacesd-version ]; then \
+        got="$("$bin" build-info | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"; \
+        want="$(cat /tmp/cua-spacesd-version)"; \
+        [ "$got" = "$want" ] || { echo "cua-spacesd release $want reported version $got" >&2; exit 1; }; \
+      fi; \
+    fi; \
+    mkdir -p /etc/cua-image; echo "$CUA_SPACESD_SOURCE" >/etc/cua-image/spacesd-source; \
+    if [ -f /tmp/cua-spacesd-version ]; then mv /tmp/cua-spacesd-version /etc/cua-image/spacesd-release; fi
 
 # Token handling, claim token sync and the in-guest fixtures are shared
 # with libs/images/linux; the session glue and units are Omarchy's own.

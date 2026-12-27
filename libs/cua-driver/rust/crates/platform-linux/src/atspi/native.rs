@@ -1275,20 +1275,24 @@ struct NodeProperties {
     description: Option<String>,
 }
 
-/// Name, ChildCount and Description in one round trip. Only for a peer that
-/// [`batches_properties`], or WebKitGTK's web process.
-async fn node_properties(acc: &AccessibleProxy<'_>) -> Result<NodeProperties> {
-    let proxy = acc.inner();
-    let reply = proxy
+/// Every property of the proxy's interface in one round trip. Only for a peer
+/// that [`batches_properties`], or WebKitGTK's web process.
+async fn all_properties(proxy: &zbus::Proxy<'_>) -> zbus::Result<zbus::Message> {
+    proxy
         .connection()
         .call_method(
             Some(proxy.destination()),
             proxy.path(),
             Some("org.freedesktop.DBus.Properties"),
             "GetAll",
-            &("org.a11y.atspi.Accessible",),
+            &(proxy.interface(),),
         )
-        .await?;
+        .await
+}
+
+/// Name, ChildCount and Description, by [`all_properties`].
+async fn node_properties(acc: &AccessibleProxy<'_>) -> Result<NodeProperties> {
+    let reply = all_properties(acc.inner()).await?;
     let body = reply.body();
     let mut all: HashMap<&str, zbus::zvariant::Value<'_>> = body.deserialize()?;
     let mut text = |key| {
@@ -1311,26 +1315,52 @@ fn has_range(role: &str) -> bool {
     matches!(role, "slider" | "spin button" | "spin box")
 }
 
-/// The current value and, when `wants_range`, the bounds that contain it.
+type ValueAndRange = (f64, Option<(f64, f64)>);
+
+/// The current value and its bounds, by [`all_properties`].
+async fn value_properties(value: &ValueProxy<'_>) -> Result<ValueAndRange> {
+    let reply = all_properties(value.inner()).await?;
+    let body = reply.body();
+    let mut all: HashMap<&str, zbus::zvariant::Value<'_>> = body.deserialize()?;
+    let mut number = |key| all.remove(key).and_then(|value| f64::try_from(value).ok());
+    let current = number("CurrentValue").ok_or_else(|| anyhow!("no CurrentValue"))?;
+    let range = number("MinimumValue").zip(number("MaximumValue"));
+    Ok((current, range))
+}
+
+/// The current value and, for a role that [`has_range`], the bounds around it
+/// if the plan wants them.
 async fn read_value(
     acc: &AccessibleProxy<'_>,
-    wants_range: bool,
-) -> Option<(f64, Option<(f64, f64)>)> {
+    role: &str,
+    plan: ReadPlan,
+) -> Option<ValueAndRange> {
     let value = interface_of::<ValueProxy<'_>>(acc).await?;
-    if !wants_range {
+    if !plan.wants_range || !has_range(role) {
         return Some((call(value.current_value()).await?.ok()?, None));
     }
-    let (current, min, max) = tokio::join!(
-        call(value.current_value()),
-        call(value.minimum_value()),
-        call(value.maximum_value())
-    );
-    let current = current?.ok()?;
-    let range = min.and_then(Result::ok).zip(max.and_then(Result::ok));
-    Some((
-        current,
-        range.filter(|&(min, max)| (min..=max).contains(&current)),
-    ))
+    let batch = if plan.batch_properties {
+        call(value_properties(&value))
+            .await?
+            .inspect_err(|error| dlog!("  Value GetAll failed: {error:#}"))
+            .ok()
+    } else {
+        None
+    };
+    let (current, range) = match batch {
+        Some(read) => read,
+        None => {
+            let (current, min, max) = tokio::join!(
+                call(value.current_value()),
+                call(value.minimum_value()),
+                call(value.maximum_value())
+            );
+            let range = min.and_then(Result::ok).zip(max.and_then(Result::ok));
+            (current?.ok()?, range)
+        }
+    };
+    let range = range.filter(|&(min, max)| (min..=max).contains(&current));
+    Some((current, range))
 }
 
 /// [`identity_ref`] when it needs no round-trip; `None` when the owner of a
@@ -3839,8 +3869,10 @@ fn web_view_of(bus: &str, parent: Option<(u64, Option<&str>)>, key: u64) -> Opti
 /// How to read one node in the fewest calls its provider answers correctly.
 #[derive(Clone, Copy)]
 struct ReadPlan {
-    /// See [`node_properties`].
+    /// See [`all_properties`].
     batch_properties: bool,
+    /// See [`has_range`].
+    wants_range: bool,
     /// WebKitGTK's web process answers for this node.
     web_process: bool,
     child_cap: usize,
@@ -3852,6 +3884,7 @@ impl ReadPlan {
     fn new(bus: &str, web_process: bool, batched_bus: Option<&str>, child_cap: usize) -> Self {
         Self {
             batch_properties: web_process || batched_bus == Some(bus),
+            wants_range: false,
             web_process,
             child_cap,
         }
@@ -4028,7 +4061,7 @@ async fn read_node<'a>(
     };
     let value = async {
         if has_value {
-            let (current, range) = read_value(&acc, has_range(&role_lower)).await?;
+            let (current, range) = read_value(&acc, &role_lower, plan).await?;
             Some((Some(format_value(current)), range))
         } else if role_lower == "combo box"
             && !has_editable
@@ -4153,6 +4186,18 @@ mod node_read_tests {
 
     type Reply = zbus::Result<()>;
 
+    /// A Value property of the node at `path`.
+    fn number(path: &str, property: &str) -> Option<zbus::zvariant::Value<'static>> {
+        match property {
+            "CurrentValue" if path.contains("outside") => Some(21f64.into()),
+            "CurrentValue" => Some(4f64.into()),
+            "MinimumValue" => Some((-10f64).into()),
+            _ if path.contains("no_maximum") => None,
+            _ if path.contains("bad_maximum") => Some("high".into()),
+            _ => Some(20f64.into()),
+        }
+    }
+
     /// Paths name what is special about a node; everything else about it is
     /// the same: a showing, enabled button with one child and two actions.
     async fn answer(
@@ -4166,6 +4211,10 @@ mod node_read_tests {
         let member = header.member().unwrap().as_str().to_owned();
         let body = call.body();
         let asked = match member.as_str() {
+            "GetAll" => {
+                let interface = body.deserialize::<String>().unwrap();
+                format!("GetAll:{}", interface.rsplit('.').next().unwrap())
+            }
             "Get" => format!("Get:{}", body.deserialize::<(String, String)>().unwrap().1),
             "GetName" => format!("GetName:{}", body.deserialize::<i32>().unwrap()),
             _ => member,
@@ -4174,15 +4223,23 @@ mod node_read_tests {
         let value = |value: zbus::zvariant::Value<'static>| (value,);
         match asked.as_str() {
             "GetInterfaces" => {
-                let interfaces = ["Accessible", "Component", "Action"]
-                    .map(|interface| format!("org.a11y.atspi.{interface}"));
-                conn.reply(&header, &interfaces.to_vec()).await
+                let mut interfaces = vec!["Accessible", "Component", "Action"];
+                if is("slider") || is("progress") {
+                    interfaces.push("Value");
+                }
+                let interfaces: Vec<_> = interfaces
+                    .iter()
+                    .map(|interface| format!("org.a11y.atspi.{interface}"))
+                    .collect();
+                conn.reply(&header, &interfaces).await
             }
             // WebKit's bridge names only its text nodes.
             "GetRoleName" if is("web") => {
                 conn.reply(&header, &if is("static") { "text" } else { "" })
                     .await
             }
+            "GetRoleName" if is("slider") => conn.reply(&header, &"slider").await,
+            "GetRoleName" if is("progress") => conn.reply(&header, &"progress bar").await,
             "GetRoleName" => conn.reply(&header, &"push button").await,
             "GetRole" => {
                 let role = if is("static") {
@@ -4199,11 +4256,21 @@ mod node_read_tests {
                 conn.reply(&header, &vec![bits as u32, (bits >> 32) as u32])
                     .await
             }
-            "GetAll" if is("refuses") => {
+            "GetAll:Accessible" | "GetAll:Value" if is("refuses") => {
                 conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
                     .await
             }
-            "GetAll" => {
+            "GetAll:Value" => {
+                let mut all: HashMap<_, _> = ["CurrentValue", "MinimumValue", "MaximumValue"]
+                    .into_iter()
+                    .filter_map(|property| Some((property, number(&path, property)?)))
+                    .collect();
+                if is("valueless") {
+                    all.remove("CurrentValue");
+                }
+                conn.reply(&header, &all).await
+            }
+            "GetAll:Accessible" => {
                 let all: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::from([
                     ("Name", "Save".into()),
                     ("Description", " Writes the file ".into()),
@@ -4211,6 +4278,12 @@ mod node_read_tests {
                     ("Locale", "C".into()),
                 ]);
                 conn.reply(&header, &all).await
+            }
+            "Get:CurrentValue" | "Get:MinimumValue" | "Get:MaximumValue"
+                if number(&path, &asked[4..]).is_some() =>
+            {
+                let number = number(&path, &asked[4..]).unwrap();
+                conn.reply(&header, &value(number)).await
             }
             "Get:Name" => conn.reply(&header, &value("Save".into())).await,
             "Get:Description" => {
@@ -4269,6 +4342,7 @@ mod node_read_tests {
 
     const ONE_BY_ONE: ReadPlan = ReadPlan {
         batch_properties: false,
+        wants_range: false,
         web_process: false,
         child_cap: CHILD_ENUMERATION_CAP,
     };
@@ -4363,7 +4437,7 @@ mod node_read_tests {
             asked,
             [
                 "Get:NActions",
-                "GetAll",
+                "GetAll:Accessible",
                 "GetChildren",
                 "GetInterfaces",
                 "GetName:0",
@@ -4388,6 +4462,49 @@ mod node_read_tests {
     }
 
     #[test]
+    fn a_range_is_read_only_when_wanted_and_in_one_call_where_it_can_be() {
+        let Some(app) = app() else { return };
+        let single = ReadPlan {
+            wants_range: true,
+            ..ONE_BY_ONE
+        };
+        let batched = ReadPlan {
+            wants_range: true,
+            ..GTK
+        };
+        let one = &["Get:CurrentValue"][..];
+        let gets = &["Get:CurrentValue", "Get:MaximumValue", "Get:MinimumValue"][..];
+        let batch = &["GetAll:Value"][..];
+        let both = &[gets, batch].concat()[..];
+        let range = Some((-10., 20.));
+        for (path, plan, value, range, calls) in [
+            ("/slider", single, "4.0", range, gets),
+            ("/slider", batched, "4.0", range, batch),
+            ("/slider", ONE_BY_ONE, "4.0", None, one),
+            ("/slider", GTK, "4.0", None, one),
+            ("/slider/refuses", batched, "4.0", range, both),
+            ("/slider/valueless", batched, "4.0", range, both),
+            ("/slider/no_maximum", single, "4.0", None, gets),
+            ("/slider/no_maximum", batched, "4.0", None, batch),
+            ("/slider/bad_maximum", single, "4.0", None, gets),
+            ("/slider/bad_maximum", batched, "4.0", None, batch),
+            ("/slider/outside", single, "21.0", None, gets),
+            ("/slider/outside", batched, "21.0", None, batch),
+            ("/progress", single, "4.0", None, one),
+            ("/progress", batched, "4.0", None, one),
+        ] {
+            let (facts, mut asked) = app.read(&app.name, path, plan);
+            asked.retain(|call| call.contains("Value"));
+            assert_eq!(asked, calls, "{path}");
+            assert_eq!(facts.value.as_deref(), Some(value), "{path}");
+            assert_eq!(facts.range, range, "{path}");
+        }
+        for role in ["slider", "spin button", "spin box"] {
+            assert!(has_range(role), "{role}");
+        }
+    }
+
+    #[test]
     fn a_web_process_node_is_named_by_its_role() {
         let Some(app) = app() else { return };
         let (facts, asked) = app.read(WEB_PROCESS, "/web/button", WEBKIT);
@@ -4396,7 +4513,7 @@ mod node_read_tests {
         assert_eq!(
             asked,
             [
-                "GetAll",
+                "GetAll:Accessible",
                 "GetChildren",
                 "GetInterfaces",
                 "GetName:0",
@@ -4515,13 +4632,32 @@ async fn collect_visited_bounded<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<Collected<'a>>> {
-    collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, None).await
+    collect_visited_bounded_opts(
+        conn,
+        pid,
+        xid,
+        max_elements,
+        max_depth,
+        WalkFor::Target,
+        None,
+    )
+    .await
 }
 
-/// [`collect_visited_bounded`] with `walk_closed_menus`: a targeted walk
-/// (invoke_menu resolving a path segment by segment) descends into menus
-/// the snapshot walk keeps collapsed, since a toolkit that never marks its
-/// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
+/// What a walk is for, where that changes what it reads.
+#[derive(Clone, Copy, PartialEq)]
+enum WalkFor {
+    /// `get_window_state`, which also reports value ranges.
+    Snapshot,
+    /// Finding an element to act on.
+    Target,
+    /// invoke_menu resolving a path segment by segment. It descends into menus
+    /// the other walks keep collapsed, since a toolkit that never marks its
+    /// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
+    ClosedMenus,
+}
+
+/// [`collect_visited_bounded`] for a given purpose.
 ///
 /// With a `query`, `max_elements` counts the rendered rows that match it
 /// instead of indexed nodes, so a match past a long run of other rows is
@@ -4532,7 +4668,7 @@ async fn collect_visited_bounded_opts<'a>(
     xid: u64,
     max_elements: Option<usize>,
     max_depth: Option<usize>,
-    walk_closed_menus: bool,
+    walk_for: WalkFor,
     query: Option<&str>,
 ) -> Result<Option<Collected<'a>>> {
     if still_unresponsive(pid) {
@@ -4735,8 +4871,9 @@ async fn collect_visited_bounded_opts<'a>(
     let child_cap = max_elements
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
-    let plan = |node: &Unvisited| {
-        ReadPlan::new(
+    let plan = |node: &Unvisited| ReadPlan {
+        wants_range: walk_for == WalkFor::Snapshot,
+        ..ReadPlan::new(
             &node.oref.name,
             node.web_view.is_some(),
             batched_bus,
@@ -4927,7 +5064,7 @@ async fn collect_visited_bounded_opts<'a>(
         // any menu that is not showing) keeps its child count and is not
         // walked: its items are hidden, never indexed, and cost a round-trip
         // each. Open menus (expanded / showing popup contents) still descend.
-        let mut closed_menu = !walk_closed_menus
+        let mut closed_menu = walk_for != WalkFor::ClosedMenus
             && role_lower == "menu"
             && (!showing || (under_menubar && !menu_expanded));
         if closed_menu && showing && under_menubar {
@@ -5893,8 +6030,16 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let backstop = deadline + Duration::from_millis(500);
         let walk = OP_DEADLINE.scope(deadline, async {
             let conn = shared_connection().await?;
-            collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, query)
-                .await
+            collect_visited_bounded_opts(
+                conn,
+                pid,
+                xid,
+                max_elements,
+                max_depth,
+                WalkFor::Snapshot,
+                query,
+            )
+            .await
         });
         let walked = match before_snapshot_deadline(backstop, walk).await {
             Ok(Ok(result)) => result,
@@ -7313,10 +7458,17 @@ pub fn invoke_menu_path_in(
         async {
             let conn = shared_connection().await?;
             let walk = || async {
-                let collected =
-                    collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
-                        .await?
-                        .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+                let collected = collect_visited_bounded_opts(
+                    conn,
+                    pid,
+                    xid,
+                    None,
+                    None,
+                    WalkFor::ClosedMenus,
+                    None,
+                )
+                .await?
+                .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
                 let scoped = collected.scoped_frame;
                 if !menu_scope_proven(
                     requires_frame_identity(xid),

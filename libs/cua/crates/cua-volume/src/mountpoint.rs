@@ -408,17 +408,17 @@ mod linux {
         if !same(&stat(&root)?, &stat(source)?) {
             return Err(io::Error::other("the folder was moved or replaced"));
         }
+        // Preserve nodev, nosuid, and noatime so a root bind remount never
+        // strips those per-mount flags.
+        let flags = libc::MS_BIND
+            | libc::MS_REMOUNT
+            | libc::MS_RDONLY
+            | libc::MS_NODEV
+            | libc::MS_NOSUID
+            | libc::MS_NOATIME;
         // SAFETY: a NUL-terminated path; null for the unused arguments.
-        check(unsafe {
-            libc::mount(
-                null(),
-                fd_path(&root).as_ptr(),
-                null(),
-                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
-                null(),
-            )
-        })
-        .map(|_| ())
+        check(unsafe { libc::mount(null(), fd_path(&root).as_ptr(), null(), flags, null()) })
+            .map(|_| ())
     }
 
     /// Lazily unmounts what is mounted at `path`, following no symbolic link

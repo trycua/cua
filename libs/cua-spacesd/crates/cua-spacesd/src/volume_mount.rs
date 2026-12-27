@@ -32,6 +32,7 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +41,7 @@ use cua_volume::mountpoint::{self, MountPoint, Walk};
 use cua_volume::remote::RemoteFs;
 use cua_volume::vfs::{FsOps, ROOT};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{oneshot, Mutex};
 
 /// Where the helper listens.
@@ -48,6 +49,12 @@ pub const HELPER_SOCKET: &str = "/run/cua/volume.sock";
 
 /// Where the binds in place are recorded (one target per line).
 pub const BIND_REGISTRY: &str = "/run/cua/volume-binds";
+
+/// How long the helper waits for a mount to become ready.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum length of one JSON request line accepted on the helper socket.
+const MAX_REQUEST_LINE: usize = 64 * 1024;
 
 /// Arguments of `volume-bind`.
 #[derive(Args, Debug)]
@@ -142,8 +149,10 @@ async fn serve_mount(
     owner: Option<(u32, u32)>,
     ready: oneshot::Sender<Result<(), String>>,
     stop: impl std::future::Future<Output = ()>,
+    mounting: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let setup = async {
+    tokio::pin!(stop);
+    let connect = async {
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .map_err(|e| format!("the volume listener: {e}"))?;
@@ -154,22 +163,44 @@ async fn serve_mount(
             .getattr(ROOT)
             .await
             .map_err(|e| format!("the client did not answer: {e}"))?;
-        // Small writes are gathered: each one would be a round trip to the
-        // host.
-        let files = cua_volume::remote::WriteBack::new(remote.clone());
-        let mount = cua_volume::fuse::FuseMount::mount_at(files, at, "cua-volume", owner)
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>((remote, mount))
+        Ok::<_, String>(remote)
     };
-    let (remote, mount) = match setup.await {
-        Ok(v) => v,
+    let remote = tokio::select! {
+        biased;
+        _ = &mut stop => {
+            let _ = ready.send(Err("mount cancelled".into()));
+            return Ok(());
+        }
+        res = connect => {
+            match res {
+                Ok(remote) => remote,
+                Err(e) => {
+                    let _ = ready.send(Err(e.clone()));
+                    return Err(e);
+                }
+            }
+        }
+    };
+    // Mark that `mount_at` is about to run before checking `ready`: callers
+    // drop `ready_rx` before inspecting `mounting`, so either they wait for a
+    // bounded unmount or we observe the closed channel and skip `mount_at`.
+    mounting.store(true, Ordering::SeqCst);
+    if ready.is_closed() {
+        return Err("mount cancelled".into());
+    }
+    // Small writes are gathered: each one would be a round trip to the host.
+    let files = cua_volume::remote::WriteBack::new(remote.clone());
+    let mount = match cua_volume::fuse::FuseMount::mount_at(files, at, "cua-volume", owner) {
+        Ok(mount) => mount,
         Err(e) => {
+            let e = e.to_string();
             let _ = ready.send(Err(e.clone()));
             return Err(e);
         }
     };
-    let _ = ready.send(Ok(()));
-    tokio::pin!(stop);
+    if ready.send(Ok(())).is_err() {
+        return mount.unmount().await.map_err(|e| e.to_string());
+    }
     loop {
         tokio::select! {
             _ = &mut stop => break,
@@ -213,7 +244,8 @@ pub async fn run(args: VolumeMountArgs) -> i32 {
             return 1;
         }
     };
-    let serve = serve_mount(args.port, at, owner, tx, stop);
+    let mounting = Arc::new(AtomicBool::new(false));
+    let serve = serve_mount(args.port, at, owner, tx, stop, mounting);
     tokio::spawn(async move {
         if let Ok(Err(e)) = rx.await {
             eprintln!("volume-mount: {e}");
@@ -410,6 +442,8 @@ pub fn run_bind(args: VolumeBindArgs) -> i32 {
     }
 }
 
+static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A mount the helper serves.
 struct Mounted {
     at: Arc<MountPoint>,
@@ -417,7 +451,131 @@ struct Mounted {
     task: tokio::task::JoinHandle<()>,
 }
 
-type Mounts = Arc<Mutex<HashMap<PathBuf, Mounted>>>;
+/// Lifecycle state of a mount slot tracked by the helper.
+///
+/// A slot starts as [`MountSlot::Starting`] so duplicate concurrent `mount`
+/// requests for the same path are blocked while `bind` only matches slots that
+/// have reached [`MountSlot::Ready`].
+enum MountSlot {
+    Starting {
+        id: u64,
+        mounting: Arc<AtomicBool>,
+        stop: oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    },
+    Ready {
+        id: u64,
+        mounted: Mounted,
+    },
+}
+
+impl MountSlot {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Starting { id, .. } | Self::Ready { id, .. } => *id,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    fn into_control(self) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        match self {
+            Self::Starting { stop, task, .. }
+            | Self::Ready {
+                mounted: Mounted { stop, task, .. },
+                ..
+            } => (stop, task),
+        }
+    }
+}
+
+type Mounts = Arc<Mutex<HashMap<PathBuf, MountSlot>>>;
+
+async fn take_mount_if_id(mounts: &Mounts, path: &Path, id: u64) -> Option<MountSlot> {
+    let mut guard = mounts.lock().await;
+    if guard.get(path).is_some_and(|slot| slot.id() == id) {
+        guard.remove(path)
+    } else {
+        None
+    }
+}
+
+async fn stop_slot(slot: MountSlot, wait: Duration) {
+    let (stop, mut task) = slot.into_control();
+    let _ = stop.send(());
+    if wait.is_zero() || tokio::time::timeout(wait, &mut task).await.is_err() {
+        task.abort();
+    }
+}
+
+async fn abort_starting(mounts: &Mounts, path: &Path, id: u64) {
+    let Some(slot) = take_mount_if_id(mounts, path, id).await else {
+        return;
+    };
+    let in_mount = matches!(
+        &slot,
+        MountSlot::Starting { mounting, .. } if mounting.load(Ordering::SeqCst)
+    );
+    let wait = if in_mount {
+        Duration::from_secs(5)
+    } else {
+        Duration::ZERO
+    };
+    stop_slot(slot, wait).await;
+}
+
+async fn await_mount_ready(
+    mounts: &Mounts,
+    path: &Path,
+    id: u64,
+    at: Arc<MountPoint>,
+    ready_rx: oneshot::Receiver<Result<(), String>>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let outcome = tokio::time::timeout(timeout, ready_rx).await;
+    match outcome {
+        Ok(Ok(Ok(()))) => {
+            let mut guard = mounts.lock().await;
+            if !guard.get(path).is_some_and(|slot| slot.id() == id) {
+                return Err("the mount stopped while starting".into());
+            }
+            match guard.remove(path) {
+                Some(MountSlot::Starting { id, stop, task, .. }) => {
+                    guard.insert(
+                        path.to_path_buf(),
+                        MountSlot::Ready {
+                            id,
+                            mounted: Mounted { at, stop, task },
+                        },
+                    );
+                    Ok(())
+                }
+                Some(slot @ MountSlot::Ready { .. }) => {
+                    guard.insert(path.to_path_buf(), slot);
+                    Ok(())
+                }
+                None => Err("the mount stopped while starting".into()),
+            }
+        }
+        Ok(Ok(Err(e))) => {
+            abort_starting(mounts, path, id).await;
+            Err(e)
+        }
+        Ok(Err(_)) => {
+            abort_starting(mounts, path, id).await;
+            Err("the mount task exited before becoming ready".into())
+        }
+        Err(_) => {
+            abort_starting(mounts, path, id).await;
+            Err(format!(
+                "the mount did not come up in {} s",
+                timeout.as_secs()
+            ))
+        }
+    }
+}
 
 /// The `bind` request of `uid`: only folders of a volume mounted here, opened
 /// from its mount point.
@@ -427,9 +585,12 @@ async fn bind_request(
     mounts: &Mounts,
 ) -> Result<(), String> {
     not_a_system_path(&req.path)?;
-    let volume = mounts.lock().await.iter().find_map(|(root, m)| {
+    let volume = mounts.lock().await.iter().find_map(|(root, slot)| {
+        let MountSlot::Ready { mounted, .. } = slot else {
+            return None;
+        };
         let below = req.source.strip_prefix(root).ok()?;
-        Some((m.at.clone(), below.to_path_buf()))
+        Some((mounted.at.clone(), below.to_path_buf()))
     });
     let Some((volume, below)) = volume else {
         return Err(format!(
@@ -455,12 +616,16 @@ async fn handle(
     let (uid, gid) = (cred.uid(), cred.gid());
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    BufReader::new(read).read_line(&mut line).await?;
-    let reply = match serde_json::from_str::<HelperRequest>(&line) {
-        Err(e) => HelperReply {
-            ok: false,
-            error: format!("bad request: {e}"),
-        },
+    BufReader::new(read.take((MAX_REQUEST_LINE + 1) as u64))
+        .read_line(&mut line)
+        .await?;
+    let parsed = if line.len() > MAX_REQUEST_LINE {
+        Err(format!("request exceeds {MAX_REQUEST_LINE} bytes"))
+    } else {
+        serde_json::from_str::<HelperRequest>(&line).map_err(|e| format!("bad request: {e}"))
+    };
+    let reply = match parsed {
+        Err(error) => HelperReply { ok: false, error },
         Ok(_) if uid != 0 && allow_uid.is_some_and(|a| a != uid) => HelperReply {
             ok: false,
             error: format!("uid {uid} may not use the volume helper"),
@@ -484,11 +649,14 @@ async fn handle(
                             error: format!("{} is already mounted", req.path.display()),
                         }
                     } else {
+                        let id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
                         let (ready_tx, ready_rx) = oneshot::channel();
                         let (stop_tx, stop_rx) = oneshot::channel::<()>();
+                        let mounting = Arc::new(AtomicBool::new(false));
                         let (path, port, ms) = (req.path.clone(), req.port, mounts.clone());
                         let at = Arc::new(at);
                         let volume = at.clone();
+                        let task_mounting = mounting.clone();
                         let task = tokio::spawn(async move {
                             let stop = async {
                                 let _ = stop_rx.await;
@@ -496,33 +664,38 @@ async fn handle(
                             // The files belong to the caller, whose rights
                             // the kernel then checks.
                             let owner = Some((uid, gid));
-                            if let Err(e) = serve_mount(port, volume, owner, ready_tx, stop).await {
+                            if let Err(e) =
+                                serve_mount(port, volume, owner, ready_tx, stop, task_mounting)
+                                    .await
+                            {
                                 eprintln!("volume-helper: {}: {e}", path.display());
                             }
                             // Ended on its own (the client left): forget it.
-                            ms.lock().await.remove(&path);
-                            unbind_all();
+                            if take_mount_if_id(&ms, &path, id)
+                                .await
+                                .is_some_and(|slot| slot.is_ready())
+                            {
+                                unbind_all();
+                            }
                         });
-                        let mounted = Mounted {
-                            at,
-                            stop: stop_tx,
-                            task,
-                        };
-                        m.insert(req.path.clone(), mounted);
+                        m.insert(
+                            req.path.clone(),
+                            MountSlot::Starting {
+                                id,
+                                mounting,
+                                stop: stop_tx,
+                                task,
+                            },
+                        );
                         drop(m);
-                        match tokio::time::timeout(Duration::from_secs(20), ready_rx).await {
-                            Ok(Ok(Ok(()))) => HelperReply {
+                        match await_mount_ready(&mounts, &req.path, id, at, ready_rx, MOUNT_TIMEOUT)
+                            .await
+                        {
+                            Ok(()) => HelperReply {
                                 ok: true,
                                 ..Default::default()
                             },
-                            Ok(Ok(Err(e))) => HelperReply {
-                                ok: false,
-                                error: e,
-                            },
-                            _ => HelperReply {
-                                ok: false,
-                                error: "the mount did not come up in 20 s".into(),
-                            },
+                            Err(error) => HelperReply { ok: false, error },
                         }
                     }
                 }
@@ -571,9 +744,8 @@ async fn handle(
                 let _ = tokio::task::spawn_blocking(unbind_all).await;
                 let entry = mounts.lock().await.remove(&req.path);
                 match entry {
-                    Some(Mounted { stop, task, .. }) => {
-                        let _ = stop.send(());
-                        let _ = tokio::time::timeout(Duration::from_secs(15), task).await;
+                    Some(slot) => {
+                        stop_slot(slot, Duration::from_secs(15)).await;
                         HelperReply {
                             ok: true,
                             ..Default::default()
@@ -647,9 +819,8 @@ pub async fn run_helper(args: VolumeHelperArgs) -> i32 {
     // Unmount everything on the way out, binds first.
     unbind_all();
     let all: Vec<_> = mounts.lock().await.drain().collect();
-    for (_, Mounted { stop, task, .. }) in all {
-        let _ = stop.send(());
-        let _ = tokio::time::timeout(Duration::from_secs(15), task).await;
+    for (_, slot) in all {
+        stop_slot(slot, Duration::from_secs(15)).await;
     }
     let _ = std::fs::remove_file(&args.socket);
     0
@@ -751,6 +922,172 @@ mod tests {
         BufReader::new(client).read_line(&mut line).await.unwrap();
         served.await.unwrap().unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+
+    fn make_starting(id: u64) -> (MountSlot, oneshot::Receiver<()>, oneshot::Receiver<()>) {
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (alive_tx, alive_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _keep = alive_tx;
+            std::future::pending::<()>().await;
+        });
+        let slot = MountSlot::Starting {
+            id,
+            mounting: Arc::new(AtomicBool::new(false)),
+            stop: stop_tx,
+            task,
+        };
+        (slot, stop_rx, alive_rx)
+    }
+
+    #[tokio::test]
+    async fn bind_is_rejected_and_duplicate_mount_blocked_while_starting() {
+        use serde_json::json;
+        let keep = tempfile::tempdir().unwrap();
+        let dir = keep.path().canonicalize().unwrap();
+        let volume = dir.join("volume");
+        let sub = volume.join("sub");
+        let target = dir.join("target");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mounts: Mounts = Arc::default();
+        let (slot, _stop_rx, _alive_rx) = make_starting(1);
+        mounts.lock().await.insert(volume.clone(), slot);
+
+        // SAFETY: geteuid/getegid never fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let req = HelperRequest {
+            op: "bind".into(),
+            port: 0,
+            path: target,
+            source: sub,
+            read_only: true,
+        };
+        let err = bind_request((uid, gid), req, &mounts).await.unwrap_err();
+        assert!(
+            err.contains("only folders of a mounted volume can be bound"),
+            "{err}"
+        );
+
+        let dup = ask(&mounts, json!({"op": "mount", "port": 1, "path": volume})).await;
+        assert!(!dup.ok);
+        assert!(dup.error.contains("already mounted"), "{}", dup.error);
+
+        let removed = mounts.lock().await.remove(&volume).unwrap();
+        stop_slot(removed, Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn mount_timeout_and_failure_clean_up_starting_entry() {
+        let keep = tempfile::tempdir().unwrap();
+        let dir = keep.path().canonicalize().unwrap();
+        let volume = dir.join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        let at = Arc::new(mountpoint::walk(&volume).unwrap().create(None).unwrap());
+        let mounts: Mounts = Arc::default();
+
+        // Timeout: entry is removed, stop is signaled, and the task is aborted.
+        let (slot, stop_rx, alive_rx) = make_starting(10);
+        mounts.lock().await.insert(volume.clone(), slot);
+        let (_ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+        let err = await_mount_ready(
+            &mounts,
+            &volume,
+            10,
+            at.clone(),
+            ready_rx,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("did not come up"), "{err}");
+        assert!(!mounts.lock().await.contains_key(&volume));
+        assert!(stop_rx.await.is_ok());
+        assert!(tokio::time::timeout(Duration::from_secs(1), alive_rx)
+            .await
+            .unwrap()
+            .is_err());
+
+        // Explicit setup error: entry is removed and stop is signaled.
+        let (slot, stop_rx, _alive_rx) = make_starting(11);
+        mounts.lock().await.insert(volume.clone(), slot);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+        ready_tx.send(Err("boom".into())).unwrap();
+        let err = await_mount_ready(
+            &mounts,
+            &volume,
+            11,
+            at.clone(),
+            ready_rx,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "boom");
+        assert!(!mounts.lock().await.contains_key(&volume));
+        assert!(stop_rx.await.is_ok());
+
+        // Dropped ready sender: entry is removed and stop is signaled.
+        let (slot, stop_rx, _alive_rx) = make_starting(12);
+        mounts.lock().await.insert(volume.clone(), slot);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+        drop(ready_tx);
+        let err = await_mount_ready(
+            &mounts,
+            &volume,
+            12,
+            at.clone(),
+            ready_rx,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("exited before becoming ready"), "{err}");
+        assert!(!mounts.lock().await.contains_key(&volume));
+        assert!(stop_rx.await.is_ok());
+
+        // Stale timeout for an older id leaves a newer slot untouched.
+        let (slot, _stop_rx, _alive_rx) = make_starting(14);
+        mounts.lock().await.insert(volume.clone(), slot);
+        let (_ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+        let _ = await_mount_ready(
+            &mounts,
+            &volume,
+            13,
+            at.clone(),
+            ready_rx,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(mounts.lock().await.get(&volume).unwrap().id(), 14);
+
+        // Ready signal promotes the matching slot.
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+        ready_tx.send(Ok(())).unwrap();
+        await_mount_ready(&mounts, &volume, 14, at, ready_rx, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(mounts.lock().await.get(&volume).unwrap().is_ready());
+        let removed = mounts.lock().await.remove(&volume).unwrap();
+        stop_slot(removed, Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn oversized_request_line_is_rejected() {
+        let mounts: Mounts = Arc::default();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let served = tokio::spawn(handle(server, None, mounts));
+        let (read, mut write) = client.into_split();
+        let payload = format!("{}\n", "a".repeat(MAX_REQUEST_LINE + 1));
+        let writer = tokio::spawn(async move {
+            let _ = write.write_all(payload.as_bytes()).await;
+        });
+        let mut line = String::new();
+        BufReader::new(read).read_line(&mut line).await.unwrap();
+        let _ = writer.await;
+        served.await.unwrap().unwrap();
+        let reply: HelperReply = serde_json::from_str(&line).unwrap();
+        assert!(!reply.ok);
+        assert!(reply.error.contains("exceeds"), "{}", reply.error);
     }
 
     /// Opt-in: mounts for real, so it needs root and `/dev/fuse`

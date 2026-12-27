@@ -430,11 +430,13 @@ impl DriveFs {
 /// A mounted FUSE filesystem; unmounted by [`FuseMount::unmount`] (or on
 /// drop).
 pub struct FuseMount {
+    /// The folder a mount of [`FuseMount::mount_at`] is on. Declared above
+    /// `session` because Rust drops fields in declaration order, so `at` must
+    /// unmount before `session` joins the FUSE worker thread.
+    at: Option<MountedAt>,
     session: Option<BackgroundSession>,
     vfs: Arc<dyn FsOps>,
     path: std::path::PathBuf,
-    /// The folder a mount of [`FuseMount::mount_at`] is on.
-    at: Option<MountedAt>,
 }
 
 /// What is mounted on an open folder; unmounts it when dropped.
@@ -472,10 +474,10 @@ impl FuseMount {
         let session = fuser::spawn_mount(DriveFs::new(vfs.clone(), None), path, &config)
             .map_err(|e| Error::Backend(format!("fuse mount {}: {e}", path.display())))?;
         Ok(FuseMount {
+            at: None,
             session: Some(session),
             vfs,
             path: path.to_path_buf(),
-            at: None,
         })
     }
 
@@ -521,10 +523,10 @@ impl FuseMount {
             .and_then(fuser::Session::spawn)
             .map_err(fail)?;
         Ok(FuseMount {
+            at: Some(mounted),
             session: Some(session),
             vfs,
             path,
-            at: Some(mounted),
         })
     }
 

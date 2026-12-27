@@ -5273,11 +5273,32 @@ pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
 }
 
 pub(crate) fn screenshot_display_image() -> anyhow::Result<CapturedImage> {
+    Ok(capture_main_display(0)?.image)
+}
+
+/// Main-display pixels, possibly scaled down by ScreenCaptureKit, with the
+/// size of the display before that.
+pub struct CapturedDisplay {
+    pub image: CapturedImage,
+    pub native_size: (u32, u32),
+}
+
+impl CapturedDisplay {
+    /// A capture nothing has scaled.
+    fn native(image: CapturedImage) -> anyhow::Result<Self> {
+        let native_size = image.dimensions()?;
+        Ok(Self { image, native_size })
+    }
+}
+
+/// The main display with every window on it. `screencapture` cannot scale, so
+/// its image stays native and the encoder applies the cap.
+fn capture_main_display(max_dim: u32) -> anyhow::Result<CapturedDisplay> {
     refuse_without_direct_capture_consent()?;
     display_capture_with(
         screencapture_disabled(),
-        || screenshot_display_bytes_tool().map(CapturedImage::Png),
-        || run_main_display_sck_worker(None),
+        || CapturedDisplay::native(CapturedImage::Png(screenshot_display_bytes_tool()?)),
+        || run_main_display_sck_worker(None, max_dim),
     )
 }
 
@@ -5764,7 +5785,10 @@ where
     }
 }
 
-fn run_main_display_sck_worker(excluded_window_id: Option<u32>) -> anyhow::Result<CapturedImage> {
+fn run_main_display_sck_worker(
+    excluded_window_id: Option<u32>,
+    max_dim: u32,
+) -> anyhow::Result<CapturedDisplay> {
     let deadline = Instant::now() + DISPLAY_CAPTURE_NATIVE_TIMEOUT;
     let result = finish_bounded_worker_with(
         run_bounded_worker(
@@ -5772,7 +5796,7 @@ fn run_main_display_sck_worker(excluded_window_id: Option<u32>) -> anyhow::Resul
             "cua-sck-window-capture",
             "ScreenCaptureKit",
             DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-            move || screenshot_main_display_sck(excluded_window_id, deadline),
+            move || screenshot_main_display_sck(excluded_window_id, deadline, max_dim),
         ),
         invalidate_main_display_cache,
     );
@@ -5815,18 +5839,24 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
     Vec<u8>,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
-    let (image, overlay) = screenshot_display_image_excluding_overlay()?;
-    Ok((image.into_png()?, overlay))
+    let (display, overlay) = screenshot_display_image_excluding_overlay(0)?;
+    Ok((display.image.into_png()?, overlay))
 }
 
 /// Capture the main display for the agent with the Driver's cursor overlay
 /// window left out, keeping raw RGBA pixels when ScreenCaptureKit succeeds so
 /// callers can resize and encode once via [`CapturedImage::encode`].
 ///
+/// ScreenCaptureKit scales the frame down to `max_dim` (`0`: native size) on
+/// the GPU, to the size the encoder would resize to. A fallback frame stays
+/// native. Either way `native_size` is the size of the display.
+///
 /// `screencapture` cannot leave a window out and costs a process and a file,
 /// so it is only the fallback when ScreenCaptureKit fails.
-pub fn screenshot_display_image_excluding_overlay() -> anyhow::Result<(
-    CapturedImage,
+pub fn screenshot_display_image_excluding_overlay(
+    max_dim: u32,
+) -> anyhow::Result<(
+    CapturedDisplay,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
@@ -5837,23 +5867,23 @@ pub fn screenshot_display_image_excluding_overlay() -> anyhow::Result<(
     )?;
     capture_excluding_overlays(&OverlayExcluder, |overlay| {
         let Some(&overlay_window_id) = overlay else {
-            return match run_main_display_sck_worker(None) {
+            return match run_main_display_sck_worker(None, max_dim) {
                 Ok(image) => Ok((image, ResidualCheck::Clean)),
                 // With `screencapture` off the fallback is this same capture.
                 Err(error) if screencapture_disabled() => Err(error),
                 Err(error) => {
                     tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
-                    Ok((screenshot_display_image()?, ResidualCheck::Clean))
+                    Ok((capture_main_display(max_dim)?, ResidualCheck::Clean))
                 }
             };
         };
-        match run_main_display_sck_worker(Some(overlay_window_id)) {
+        match run_main_display_sck_worker(Some(overlay_window_id), max_dim) {
             Ok(image) => Ok((image, ResidualCheck::Clean)),
             Err(error) => {
                 tracing::warn!(
                     "ScreenCaptureKit display capture without the overlay failed: {error:#}"
                 );
-                let image = screenshot_display_image()?;
+                let image = capture_main_display(max_dim)?;
                 Ok((
                     image,
                     ResidualCheck::Residual {
@@ -5912,11 +5942,47 @@ fn fetch_main_display_sck(
     })
 }
 
+/// Output configuration for a main-display capture of `native_size`, scaled
+/// down to `max_dim` (`0`: native size) on the GPU.
+///
+/// The output size is the one [`CapturedImage::encode`] would resize to, and
+/// the display is stretched over all of it, so a pixel maps back to the screen
+/// exactly as after that resize, with no letterbox from the rounded aspect
+/// ratio. `screencapture -x` leaves the hardware pointer out too.
+fn display_capture_config(
+    native_size: (u32, u32),
+    max_dim: u32,
+) -> screencapturekit::prelude::SCStreamConfiguration {
+    let size = capped_dimensions(native_size.0, native_size.1, max_dim);
+    let config = window_capture_config(size.0, size.1);
+    if size == native_size {
+        config
+    } else {
+        config.with_preserves_aspect_ratio(false)
+    }
+}
+
+/// The display size behind a delivered frame. Vouch for `native_size` only
+/// when the frame came back at the `requested` size; any other frame was not
+/// scaled as planned and is its own reference.
+fn display_native_size(
+    native_size: (u32, u32),
+    requested: (u32, u32),
+    delivered: (u32, u32),
+) -> (u32, u32) {
+    if delivered == requested {
+        native_size
+    } else {
+        delivered
+    }
+}
+
 fn capture_main_display_with_handle(
     display: &screencapturekit::shareable_content::SCDisplay,
     overlay: Option<&screencapturekit::shareable_content::SCWindow>,
-) -> anyhow::Result<CapturedImage> {
-    use screencapturekit::prelude::{SCContentFilter, SCStreamConfiguration};
+    max_dim: u32,
+) -> anyhow::Result<CapturedDisplay> {
+    use screencapturekit::prelude::SCContentFilter;
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
     let excluded: Vec<&screencapturekit::shareable_content::SCWindow> =
@@ -5936,20 +6002,29 @@ fn capture_main_display_with_handle(
         let frame = display.frame();
         (frame.size.width, frame.size.height)
     };
-    let config = SCStreamConfiguration::new()
-        .with_width(rounded_pixel_dim(width_pts * scale, "width")?)
-        .with_height(rounded_pixel_dim(height_pts * scale, "height")?)
-        // `screencapture -x` leaves the hardware pointer out too.
-        .with_shows_cursor(false);
+    let native_size = (
+        rounded_pixel_dim(width_pts * scale, "width")?,
+        rounded_pixel_dim(height_pts * scale, "height")?,
+    );
+    let config = display_capture_config(native_size, max_dim);
 
     let image = SCScreenshotManager::capture_image(&filter, &config)
         .map_err(|e| anyhow::anyhow!("SCScreenshotManager::capture_image failed: {e}"))?;
-    cgimage_to_rgba(&image, "main display").map(CapturedImage::Rgba)
+    let frame = cgimage_to_rgba(&image, "main display")?;
+    let native_size = display_native_size(
+        native_size,
+        (config.width(), config.height()),
+        (frame.width, frame.height),
+    );
+    Ok(CapturedDisplay {
+        image: CapturedImage::Rgba(frame),
+        native_size,
+    })
 }
 
-/// Main display at native pixel size through a ScreenCaptureKit display
-/// filter, with `excluded_window_id` (the overlay) left out. Requires macOS 14
-/// for `SCScreenshotManager`.
+/// Main display through a ScreenCaptureKit display filter, scaled down to
+/// `max_dim` (`0`: native size), with `excluded_window_id` (the overlay) left
+/// out. Requires macOS 14 for `SCScreenshotManager`.
 ///
 /// `SCScreenshotManager.captureImage(in:)` would skip the shareable-content
 /// query, but macOS keeps the `CGImage` and `IOSurface` of every call alive
@@ -5961,7 +6036,8 @@ fn capture_main_display_with_handle(
 fn screenshot_main_display_sck(
     excluded_window_id: Option<u32>,
     deadline: Instant,
-) -> anyhow::Result<CapturedImage> {
+    max_dim: u32,
+) -> anyhow::Result<CapturedDisplay> {
     capture_with_display_cache(
         main_display_cache(),
         excluded_window_id,
@@ -5970,7 +6046,7 @@ fn screenshot_main_display_sck(
         current_main_display_identity,
         overlay_window_owned_by_self,
         fetch_main_display_sck,
-        capture_main_display_with_handle,
+        |display, overlay| capture_main_display_with_handle(display, overlay, max_dim),
         release_display_handles,
     )
 }
@@ -6896,6 +6972,91 @@ mod tests {
             );
             assert!(!config.shows_cursor());
             assert!(!config.preserves_aspect_ratio(), "no letterbox");
+        }
+    }
+
+    /// The display downscale must land on the encoder's own output size, and
+    /// the reported native size must stay the full display's.
+    #[test]
+    fn display_capture_config_downscales_to_the_encoder_size_and_keeps_the_native_size() {
+        for native in [(3024, 1964), (5120, 2880), (2160, 3840), (1920, 1080)] {
+            for max_dim in [1366, 1000, 777] {
+                let config = display_capture_config(native, max_dim);
+                let out = (config.width(), config.height());
+                assert_eq!(out, capped_dimensions(native.0, native.1, max_dim));
+                assert!(out != native && out.0.max(out.1) <= max_dim);
+                // The encoder's cap at the same limit leaves the frame alone.
+                assert_eq!(capped_dimensions(out.0, out.1, max_dim), out);
+                assert!(!config.shows_cursor());
+                assert!(!config.preserves_aspect_ratio(), "no letterbox");
+                assert_eq!(display_native_size(native, out, out), native);
+            }
+            for max_dim in [0, native.0.max(native.1), 8000] {
+                let config = display_capture_config(native, max_dim);
+                assert_eq!((config.width(), config.height()), native);
+                assert!(!config.shows_cursor());
+                assert_eq!(display_native_size(native, native, native), native);
+            }
+        }
+        // A frame of another size is never credited with the planned scale.
+        assert_eq!(
+            display_native_size((3024, 1964), (1366, 887), (1512, 982)),
+            (1512, 982)
+        );
+    }
+
+    #[test]
+    fn a_fallback_display_capture_reports_its_own_size_as_native() {
+        let png = cua_driver_core::image_utils::encode_rgba_to_png(&[0x5a; 8 * 4 * 4], 8, 4)
+            .expect("fixture");
+        let display = CapturedDisplay::native(CapturedImage::Png(png)).expect("native");
+        assert_eq!(display.native_size, (8, 4));
+        assert!(CapturedDisplay::native(CapturedImage::Png(b"not-a-png".to_vec())).is_err());
+    }
+
+    /// Checks on a live display that the GPU downscale covers the same area as
+    /// the native capture: shifting it by one pixel must match worse.
+    #[test]
+    #[ignore = "needs a desktop session and the Screen Recording grant"]
+    fn gpu_downscaled_display_lines_up_with_the_native_capture() {
+        const MAX_DIM: u32 = 1000;
+        let capture = |max_dim| {
+            let started = Instant::now();
+            let display = run_main_display_sck_worker(None, max_dim).expect("display capture");
+            eprintln!("max_dim {max_dim}: captured in {:?}", started.elapsed());
+            display
+        };
+        capture(0); // Warm the handle cache.
+        let native = capture(0);
+        let scaled = capture(MAX_DIM);
+        assert_eq!(native.image.dimensions().unwrap(), native.native_size);
+        assert_eq!(scaled.native_size, native.native_size);
+        let CapturedImage::Rgba(gpu) = scaled.image else {
+            panic!("ScreenCaptureKit returns raw pixels");
+        };
+        let encoding = cua_driver_core::image_utils::ScreenshotEncoding::Png;
+        let (png, w, h) = native.image.encode(MAX_DIM, encoding).expect("encode");
+        assert_eq!((w, h), (gpu.width, gpu.height));
+        let cpu = image::load_from_memory(&png).expect("decode").into_rgba8();
+        let difference = |dx: i64, dy: i64| -> u64 {
+            let (w, h) = (i64::from(w), i64::from(h));
+            let mut total = 0;
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let at = (((y + dy) * w + x + dx) * 4) as usize;
+                    let want = cpu.get_pixel(x as u32, y as u32).0;
+                    total += (0..3)
+                        .map(|c| u64::from(gpu.rgba[at + c].abs_diff(want[c])))
+                        .sum::<u64>();
+                }
+            }
+            total
+        };
+        let aligned = difference(0, 0);
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let shifted = difference(dx, dy);
+            eprintln!("shift ({dx}, {dy}): {shifted} against {aligned} aligned");
+            assert!(aligned <= shifted, "drifted by ({dx}, {dy})");
         }
     }
 

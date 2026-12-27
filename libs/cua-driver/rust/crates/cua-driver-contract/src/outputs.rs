@@ -321,7 +321,7 @@ pub struct DesktopStateOutput {
     pub screen_height: u64,
     #[schemars(schema_with = "number_schema")]
     pub scale_factor: f64,
-    #[schemars(schema_with = "png_mime_schema")]
+    #[schemars(schema_with = "screenshot_mime_schema")]
     pub screenshot_mime_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
@@ -406,8 +406,8 @@ impl AgentOverlayCapture {
 
 impl ToolOutput for DesktopStateOutput {
     fn validate(&self) -> Result<(), String> {
-        if self.screenshot_mime_type != "image/png" {
-            return Err("screenshot_mime_type must be image/png".into());
+        if !["image/png", "image/jpeg"].contains(&self.screenshot_mime_type.as_str()) {
+            return Err("screenshot_mime_type must be image/png or image/jpeg".into());
         }
         match &self.agent_overlay_capture {
             Some(report) => report.validate(),
@@ -416,8 +416,8 @@ impl ToolOutput for DesktopStateOutput {
     }
 }
 
-fn png_mime_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({ "const": "image/png" })
+fn screenshot_mime_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "enum": ["image/png", "image/jpeg"] })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -880,6 +880,26 @@ mod tests {
             next_call: None,
             committed: None,
         }
+    }
+
+    #[test]
+    fn desktop_captures_are_png_or_jpeg() {
+        let output = |mime: &str| -> DesktopStateOutput {
+            serde_json::from_value(json!({
+                "platform": "macos", "display": "primary",
+                "screenshot_width": 4, "screenshot_height": 2,
+                "screen_width": 4, "screen_height": 2,
+                "scale_factor": 1.0, "screenshot_mime_type": mime,
+            }))
+            .unwrap()
+        };
+        output("image/png").validate().unwrap();
+        output("image/jpeg").validate().unwrap();
+        assert!(output("image/webp").validate().is_err());
+        assert_eq!(
+            DesktopStateOutput::output_schema()["properties"]["screenshot_mime_type"]["enum"],
+            json!(["image/png", "image/jpeg"])
+        );
     }
 
     #[test]

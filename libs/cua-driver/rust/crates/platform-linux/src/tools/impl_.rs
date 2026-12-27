@@ -3848,8 +3848,9 @@ pub(crate) fn normalize_desktop_capture_for_action_frame(
     action_width: u32,
     action_height: u32,
     max_dim: u32,
+    encoding: cua_driver_core::image_utils::ScreenshotEncoding,
 ) -> anyhow::Result<(Vec<u8>, u32, u32, f64)> {
-    use cua_driver_core::image_utils::{CapturedImage, ScreenshotEncoding};
+    use cua_driver_core::image_utils::CapturedImage;
     if action_width == 0 || action_height == 0 {
         anyhow::bail!("desktop action frame is empty: {action_width}x{action_height}");
     }
@@ -3877,8 +3878,8 @@ pub(crate) fn normalize_desktop_capture_for_action_frame(
         CapturedImage::Rgba(crate::capture::rgba_frame(resized))
     };
     // Scale to the desktop action frame before applying the optional long-edge cap.
-    let (png, w, h) = image.encode(max_dim, ScreenshotEncoding::Png)?;
-    Ok((png, w, h, scale_x))
+    let (bytes, w, h) = image.encode(max_dim, encoding)?;
+    Ok((bytes, w, h, scale_x))
 }
 
 #[cfg(test)]
@@ -4024,6 +4025,7 @@ mod pid_window_target_tests {
 #[cfg(test)]
 mod desktop_capture_frame_tests {
     use super::{capture_admission_error, normalize_desktop_capture_for_action_frame};
+    use cua_driver_core::image_utils::ScreenshotEncoding::{Jpeg, Png};
 
     fn png(width: u32, height: u32) -> cua_driver_core::image_utils::CapturedImage {
         let rgba = vec![0x7f; (width * height * 4) as usize];
@@ -4042,7 +4044,7 @@ mod desktop_capture_frame_tests {
             rgba: [20, 60, 80, 255].repeat(80 * 60),
         });
         let (png, w, h, scale) =
-            normalize_desktop_capture_for_action_frame(image, 40, 30, 20).unwrap();
+            normalize_desktop_capture_for_action_frame(image, 40, 30, 20, Png).unwrap();
         assert_eq!((w, h, scale), (20, 15, 2.0));
         let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
         assert_eq!(decoded.dimensions(), (20, 15));
@@ -4052,7 +4054,7 @@ mod desktop_capture_frame_tests {
     #[test]
     fn native_wayland_capture_is_resized_to_the_reported_action_frame() {
         let (normalized, width, height, scale) =
-            normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1000, 0)
+            normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1000, 0, Png)
                 .expect("normalize 2x capture");
 
         assert_eq!((width, height), (1600, 1000));
@@ -4065,9 +4067,23 @@ mod desktop_capture_frame_tests {
 
     #[test]
     fn nonuniform_capture_mapping_fails_instead_of_distorting_coordinates() {
-        let error = normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1200, 0)
+        let error = normalize_desktop_capture_for_action_frame(png(3200, 2000), 1600, 1200, 0, Png)
             .expect_err("nonuniform mapping must fail closed");
         assert!(error.to_string().contains("cannot be mapped uniformly"));
+    }
+
+    #[test]
+    fn a_jpeg_desktop_capture_keeps_the_action_frame() {
+        let encode = |encoding| {
+            normalize_desktop_capture_for_action_frame(png(320, 200), 160, 100, 80, encoding)
+                .unwrap()
+        };
+        let (png_bytes, w, h, scale) = encode(Png);
+        let (jpeg_bytes, jpeg_w, jpeg_h, jpeg_scale) = encode(Jpeg { quality: 80 });
+        assert_eq!((w, h, scale), (80, 50, 2.0));
+        assert_eq!((jpeg_w, jpeg_h, jpeg_scale), (w, h, scale));
+        assert!(png_bytes.starts_with(b"\x89PNG"));
+        assert!(jpeg_bytes.starts_with(b"\xff\xd8\xff"));
     }
 
     #[test]

@@ -29,6 +29,7 @@ use crate::{
     call::Call,
     clipboard::{register_clipboard_tools, ClipboardBackend},
     delivery::DeliveryMode,
+    image_utils::ScreenshotEncoding,
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
     security_prompt::PromptInput,
@@ -93,7 +94,14 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     }
     async fn menu(&self, menu: Menu) -> ToolResult;
     const WALK_LIMITS: crate::walk_defaults::WalkLimits;
-    fn capture(&self, session: Option<&str>, cap: Option<u32>) -> Result<DesktopImage, ToolResult>;
+    /// Capture the primary display and encode it as `encoding`.
+    fn capture(
+        &self,
+        session: Option<&str>,
+        cap: Option<u32>,
+        encoding: ScreenshotEncoding,
+    ) -> Result<DesktopImage, ToolResult>;
+    /// Register an actionable PNG desktop capture and return its `capture_id`.
     fn publish_desktop(
         &self,
         call: &Call,

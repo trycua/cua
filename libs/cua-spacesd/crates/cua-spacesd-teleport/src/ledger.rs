@@ -5,8 +5,8 @@
 //!
 //! Every importer reports what it wrote into an [`ImportRecord`]: each file
 //! it wrote, each directory it created (not ones that already existed),
-//! each Keychain item it installed, and each cookie row it merged into an
-//! existing (not ledger-owned) `Cookies` database. Nothing is inferred
+//! each Keychain item it installed, and each cookie, saved login and
+//! localStorage value it merged into a browser's own store. Nothing is inferred
 //! after the fact.
 //!
 //! After a successful import the server persists the record as a
@@ -85,6 +85,24 @@ pub struct StorageKeysRef {
     pub keys: Vec<String>,
 }
 
+/// One saved login or localStorage value an import wrote into a Firefox
+/// profile. What it replaced is kept beside the profile's stores (see
+/// [`crate::firefox_items`]), never here.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FirefoxItemRef {
+    /// Absolute path of the profile directory.
+    pub profile: PathBuf,
+    /// The store inside the profile: `logins.json`, or an origin's
+    /// `storage/default/<origin>/ls/data.sqlite`.
+    pub store: PathBuf,
+    /// The login's `guid`, or the localStorage key.
+    pub key: String,
+    /// This write's id in the profile's undo log.
+    pub write_id: String,
+    /// SHA-256 of what was written, hex.
+    pub digest: String,
+}
+
 /// What one import wrote, as reported by the importer while it wrote it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportRecord {
@@ -103,6 +121,8 @@ pub struct ImportRecord {
     pub local_storage: Vec<StorageKeysRef>,
     /// Saved logins written into an existing `Login Data` database.
     pub login_rows: Vec<LoginRowRef>,
+    /// Logins and localStorage values written into a Firefox profile.
+    pub firefox_items: Vec<FirefoxItemRef>,
     /// Things the user should be told about that did not fail the import
     /// (e.g. the app will ask once for a password). Reported back to the
     /// client, never ledgered.
@@ -223,6 +243,11 @@ impl ImportRecord {
                 self.login_rows.push(r.clone());
             }
         }
+        for r in &other.firefox_items {
+            if !self.firefox_items.contains(r) {
+                self.firefox_items.push(r.clone());
+            }
+        }
         for r in &other.local_storage {
             for k in &r.keys {
                 match self.local_storage.iter_mut().find(|x| x.db == r.db) {
@@ -245,6 +270,15 @@ impl ImportRecord {
         }
     }
 
+    /// True if a file or Firefox store named here lies under `dir`.
+    fn holds_under(&self, dir: &Path) -> bool {
+        self.files.iter().any(|f| f.starts_with(dir))
+            || self
+                .firefox_items
+                .iter()
+                .any(|i| i.profile.join(&i.store).starts_with(dir))
+    }
+
     /// True if nothing was written.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
@@ -253,6 +287,7 @@ impl ImportRecord {
             && self.cookie_rows.is_empty()
             && self.local_storage.is_empty()
             && self.login_rows.is_empty()
+            && self.firefox_items.is_empty()
     }
 }
 
@@ -282,6 +317,9 @@ pub struct Ledger {
     /// Saved logins written into an existing `Login Data` database.
     #[serde(default)]
     pub login_rows: Vec<LoginRowRef>,
+    /// Logins and localStorage values written into a Firefox profile.
+    #[serde(default)]
+    pub firefox_items: Vec<FirefoxItemRef>,
     /// Unix ms after which the import is wiped; 0 = never.
     pub expires_at_ms: u64,
     /// Unix ms of the import.
@@ -307,6 +345,7 @@ impl Ledger {
             cookie_rows: record.cookie_rows.clone(),
             local_storage: record.local_storage.clone(),
             login_rows: record.login_rows.clone(),
+            firefox_items: record.firefox_items.clone(),
             expires_at_ms,
             imported_at_ms,
         }
@@ -321,6 +360,7 @@ impl Ledger {
             cookie_rows: self.cookie_rows.clone(),
             local_storage: self.local_storage.clone(),
             login_rows: self.login_rows.clone(),
+            firefox_items: self.firefox_items.clone(),
             notices: Vec::new(),
         }
     }
@@ -400,18 +440,8 @@ impl LedgerStore {
     /// `O_EXCL`, then renamed over the old one.
     pub fn write(&self, ledger: &Ledger) -> io::Result<()> {
         self.ensure_root()?;
-        let path = self.path_for(&ledger.import_id);
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp);
         let json = serde_json::to_vec_pretty(ledger).map_err(io::Error::other)?;
-        let mut file = create_new_private(&tmp)?;
-        let written = file.write_all(&json).and_then(|_| file.sync_all());
-        drop(file);
-        if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, &path)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        Ok(())
+        write_private_atomic(&self.path_for(&ledger.import_id), &json)
     }
 
     /// The ledger for `import_id`: `Ok(None)` when there is none, `Err` when
@@ -510,10 +540,10 @@ pub struct WipeReport {
     /// database itself is never in `removed_paths`: it was not this
     /// import's file to remove).
     pub cookie_rows_removed: u32,
-    /// localStorage keys deleted from a `Local Storage` LevelDB (the
-    /// database itself is never removed).
+    /// localStorage values deleted, or put back to what they were before
+    /// the import.
     pub local_storage_keys_removed: u32,
-    /// Saved logins deleted from an existing `Login Data` database.
+    /// Saved logins deleted, or put back to what they were before the import.
     pub login_rows_removed: u32,
     /// Ledgered paths refused (outside the home, `..`, symlinks), with why.
     /// Never retried: a refused entry is not trusted.
@@ -551,32 +581,101 @@ fn confine(path: &Path, dest_home: &Path) -> Result<PathBuf, String> {
     Ok(rel.to_path_buf())
 }
 
-enum Probe {
+pub(crate) enum Probe {
     /// The path (or one of its parents) is gone.
     Missing,
     /// A plain file or directory, reached without crossing a symlink.
     Present(std::fs::Metadata),
 }
 
+/// Why [`probe`] could not reach a path.
+pub(crate) enum Blocked {
+    /// It crosses a symlink: never touched.
+    Symlink(String),
+    /// It could not be looked at (permissions, I/O): worth a retry.
+    Io(String),
+}
+
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symlink(why) | Self::Io(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Walks from `dest_home` down to `path` with `lstat`, refusing any symlink
 /// on the way or at the end.
-fn probe(dest_home: &Path, rel: &Path) -> Result<Probe, String> {
+pub(crate) fn probe(dest_home: &Path, rel: &Path) -> Result<Probe, Blocked> {
     let mut cursor = dest_home.to_path_buf();
     let count = rel.components().count();
     for (i, part) in rel.components().enumerate() {
         cursor.push(part);
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!("{} is a symlink", cursor.display()));
+                return Err(Blocked::Symlink(format!(
+                    "{} is a symlink",
+                    cursor.display()
+                )));
             }
             Ok(meta) if i + 1 == count => return Ok(Probe::Present(meta)),
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Ok(Probe::Missing),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Probe::Missing),
-            Err(e) => return Err(format!("{}: {e}", cursor.display())),
+            Err(e) => return Err(Blocked::Io(format!("{}: {e}", cursor.display()))),
         }
     }
     Ok(Probe::Missing)
+}
+
+/// What to do with one ledgered path.
+enum Access {
+    /// It is there, of the expected kind.
+    Present,
+    /// It is gone.
+    Missing,
+    /// Not to be touched; reported in [`WipeReport::refused`].
+    Refused,
+    /// It could not be checked; the caller keeps its entry for a retry.
+    Failed,
+}
+
+/// Checks a ledgered path before anything touches it. `expected` names what
+/// the ledger says it is, for the report.
+fn access(
+    report: &mut WipeReport,
+    path: &Path,
+    dest_home: &Path,
+    is_dir: bool,
+    expected: &str,
+) -> Access {
+    let rel = match confine(path, dest_home) {
+        Ok(rel) => rel,
+        Err(why) => {
+            report.refused.push((path.to_path_buf(), why));
+            return Access::Refused;
+        }
+    };
+    match probe(dest_home, &rel) {
+        Ok(Probe::Missing) => Access::Missing,
+        Ok(Probe::Present(meta)) if meta.is_dir() == is_dir => Access::Present,
+        Ok(Probe::Present(_)) => {
+            let found = if is_dir { "file" } else { "directory" };
+            report.refused.push((
+                path.to_path_buf(),
+                format!("ledgered as {expected} but is a {found}"),
+            ));
+            Access::Refused
+        }
+        Err(Blocked::Symlink(why)) => {
+            report.refused.push((path.to_path_buf(), why));
+            Access::Refused
+        }
+        Err(Blocked::Io(why)) => {
+            report.errors.push(why);
+            Access::Failed
+        }
+    }
 }
 
 /// Deletes exactly one row from `db`'s `cookies` table, by the same
@@ -617,9 +716,56 @@ fn delete_login_row(row: &LoginRowRef) -> rusqlite::Result<usize> {
     )
 }
 
+/// Takes the ledgered logins and localStorage values out of Firefox profiles,
+/// one store at a time. A store that fails keeps all its entries for a retry.
+fn wipe_firefox_items(ledger: &Ledger, dest_home: &Path, report: &mut WipeReport) {
+    use crate::firefox_items::{undo_items, StoreKind};
+
+    let mut stores: std::collections::BTreeMap<(&Path, &Path), Vec<&FirefoxItemRef>> =
+        Default::default();
+    for item in &ledger.firefox_items {
+        stores
+            .entry((&item.profile, &item.store))
+            .or_default()
+            .push(item);
+    }
+    for ((profile, store), items) in stores {
+        let path = profile.join(store);
+        let Some(kind) = StoreKind::of(store) else {
+            let why = "not a Firefox logins or localStorage store".to_owned();
+            report.refused.push((path, why));
+            continue;
+        };
+        match access(report, &path, dest_home, false, "a Firefox store") {
+            // A missing store may still have a backup copy and undo entries.
+            Access::Present | Access::Missing => match undo_items(profile, store, kind, &items) {
+                Ok(undone) => {
+                    match kind {
+                        StoreKind::Logins => report.login_rows_removed += undone.items,
+                        StoreKind::LocalStorage => {
+                            report.local_storage_keys_removed += undone.items
+                        }
+                    }
+                    if undone.store_removed {
+                        report.removed_paths.push(path);
+                    }
+                    continue;
+                }
+                Err(e) => report.errors.push(format!("{}: {e}", path.display())),
+            },
+            Access::Failed => {}
+            Access::Refused => continue,
+        }
+        report
+            .failed
+            .firefox_items
+            .extend(items.into_iter().cloned());
+    }
+}
+
 /// Undoes `ledger` under `dest_home`: removes its files, the directories it
-/// created (see below), its Keychain items and its cookie rows (through
-/// `host` for the Keychain; everything else directly).
+/// created (see below), its Keychain items and what it wrote into existing
+/// stores (through `host` for the Keychain; everything else directly).
 ///
 /// Created directories are removed deepest first, and only once empty: a
 /// directory one import created may since hold another import's files, or
@@ -629,19 +775,8 @@ fn delete_login_row(row: &LoginRowRef) -> rusqlite::Result<usize> {
 pub fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeReport {
     let mut report = WipeReport::default();
     for path in &ledger.files {
-        let rel = match confine(path, dest_home) {
-            Ok(rel) => rel,
-            Err(why) => {
-                report.refused.push((path.clone(), why));
-                continue;
-            }
-        };
-        match probe(dest_home, &rel) {
-            Ok(Probe::Missing) => {}
-            Ok(Probe::Present(meta)) if meta.is_dir() => report
-                .refused
-                .push((path.clone(), "ledgered as a file but is a directory".into())),
-            Ok(Probe::Present(_)) => match std::fs::remove_file(path) {
+        match access(&mut report, path, dest_home, false, "a file") {
+            Access::Present => match std::fs::remove_file(path) {
                 Ok(()) => report.removed_paths.push(path.clone()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -649,82 +784,49 @@ pub fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeRe
                     report.failed.file_written(path);
                 }
             },
-            Err(why) => report.refused.push((path.clone(), why)),
+            Access::Failed => report.failed.file_written(path),
+            Access::Missing | Access::Refused => {}
         }
     }
     for row in &ledger.cookie_rows {
-        let rel = match confine(&row.db, dest_home) {
-            Ok(rel) => rel,
-            Err(why) => {
-                report.refused.push((row.db.clone(), why));
-                continue;
-            }
-        };
-        match probe(dest_home, &rel) {
-            // The database is gone entirely (the whole profile was removed
-            // some other way): nothing to delete a row out of.
-            Ok(Probe::Missing) => {}
-            Ok(Probe::Present(meta)) if meta.is_dir() => {
-                let why = "ledgered as a Cookies database but is a directory".into();
-                report.refused.push((row.db.clone(), why));
-            }
-            Ok(Probe::Present(_)) => {
+        // A missing database has no row to delete.
+        match access(&mut report, &row.db, dest_home, false, "a Cookies database") {
+            Access::Present => {
                 match delete_cookie_row(&row.db, &row.host_key, &row.name, &row.path) {
                     // Counts rows actually deleted: a second wipe removes nothing.
                     Ok(n) => report.cookie_rows_removed += n as u32,
                     Err(e) => {
                         report.errors.push(format!("{}: {e}", row.db.display()));
-                        report.failed.cookie_row_written(
-                            &row.db,
-                            &row.host_key,
-                            &row.name,
-                            &row.path,
-                        );
+                        report.failed.cookie_rows.push(row.clone());
                     }
                 }
             }
-            Err(why) => report.refused.push((row.db.clone(), why)),
+            Access::Failed => report.failed.cookie_rows.push(row.clone()),
+            Access::Missing | Access::Refused => {}
         }
     }
     for row in &ledger.login_rows {
-        let rel = match confine(&row.db, dest_home) {
-            Ok(rel) => rel,
-            Err(why) => {
-                report.refused.push((row.db.clone(), why));
-                continue;
-            }
-        };
-        match probe(dest_home, &rel) {
-            Ok(Probe::Missing) => {}
-            Ok(Probe::Present(meta)) if meta.is_dir() => report.refused.push((
-                row.db.clone(),
-                "ledgered as a Login Data database but is a directory".into(),
-            )),
-            Ok(Probe::Present(_)) => match delete_login_row(row) {
+        match access(
+            &mut report,
+            &row.db,
+            dest_home,
+            false,
+            "a Login Data database",
+        ) {
+            Access::Present => match delete_login_row(row) {
                 Ok(n) => report.login_rows_removed += n as u32,
                 Err(e) => {
                     report.errors.push(format!("{}: {e}", row.db.display()));
                     report.failed.login_rows.push(row.clone());
                 }
             },
-            Err(why) => report.refused.push((row.db.clone(), why)),
+            Access::Failed => report.failed.login_rows.push(row.clone()),
+            Access::Missing | Access::Refused => {}
         }
     }
     for r in &ledger.local_storage {
-        let rel = match confine(&r.db, dest_home) {
-            Ok(rel) => rel,
-            Err(why) => {
-                report.refused.push((r.db.clone(), why));
-                continue;
-            }
-        };
-        match probe(dest_home, &rel) {
-            Ok(Probe::Missing) => {}
-            Ok(Probe::Present(meta)) if !meta.is_dir() => report.refused.push((
-                r.db.clone(),
-                "ledgered as a LevelDB directory but is a file".into(),
-            )),
-            Ok(Probe::Present(_)) => {
+        match access(&mut report, &r.db, dest_home, true, "a LevelDB directory") {
+            Access::Present => {
                 let keys: Vec<Vec<u8>> =
                     r.keys.iter().filter_map(|k| hex::decode(k).ok()).collect();
                 match cua_chromium_storage::delete(&r.db, &keys) {
@@ -735,37 +837,33 @@ pub fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeRe
                     }
                 }
             }
-            Err(why) => report.refused.push((r.db.clone(), why)),
+            Access::Failed => report.failed.local_storage.push(r.clone()),
+            Access::Missing | Access::Refused => {}
         }
     }
-    let mut dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for path in &ledger.directories {
-        match confine(path, dest_home) {
-            Ok(rel) => dirs.push((path.clone(), rel)),
-            Err(why) => report.refused.push((path.clone(), why)),
-        }
-    }
-    dirs.sort_by_key(|(_, rel)| std::cmp::Reverse(rel.components().count()));
-    for (path, rel) in dirs {
-        match probe(dest_home, &rel) {
-            Ok(Probe::Missing) => {}
-            Ok(Probe::Present(meta)) if !meta.is_dir() => report
-                .refused
-                .push((path.clone(), "ledgered as a directory but is a file".into())),
-            Ok(Probe::Present(_)) => {
-                match std::fs::remove_dir(&path) {
-                    Ok(()) => report.removed_paths.push(path.clone()),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    // Not empty: it holds something the ledger does not
-                    // name. Kept, and not retried.
-                    Err(_) if std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_some()) => {}
-                    Err(e) => {
-                        report.errors.push(format!("{}: {e}", path.display()));
+    wipe_firefox_items(ledger, dest_home, &mut report);
+    let mut dirs: Vec<&PathBuf> = ledger.directories.iter().collect();
+    dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for path in dirs {
+        match access(&mut report, path, dest_home, true, "a directory") {
+            Access::Present => match std::fs::remove_dir(path) {
+                Ok(()) => report.removed_paths.push(path.clone()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // Not empty. Kept for the retry when it still holds an entry
+                // that failed; otherwise it holds something the ledger does
+                // not name, and is not retried.
+                Err(_) if std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_some()) => {
+                    if report.failed.holds_under(path) {
                         report.failed.created_dirs.push(path.clone());
                     }
                 }
-            }
-            Err(why) => report.refused.push((path.clone(), why)),
+                Err(e) => {
+                    report.errors.push(format!("{}: {e}", path.display()));
+                    report.failed.created_dirs.push(path.clone());
+                }
+            },
+            Access::Failed => report.failed.created_dirs.push(path.clone()),
+            Access::Missing | Access::Refused => {}
         }
     }
     for item in &ledger.keychain_items {
@@ -888,6 +986,49 @@ pub fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Replaces `path` atomically: a 0600 temp file created with `O_EXCL` beside
+/// it, synced, then renamed over the old one, whose owner it keeps.
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = create_new_private(&tmp)?;
+    let written = file
+        .write_all(bytes)
+        .and_then(|_| keep_owner(path, &file))
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Makes the rename itself durable, where directories can be synced.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+/// Gives `new` the owner of the file at `path`, if there is one: a service
+/// running as root must not take a user's file away from them.
+fn keep_owner(path: &Path, new: &std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let old = match std::fs::symlink_metadata(path) {
+            Ok(old) => old,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if old.uid() != new.metadata()?.uid() {
+            std::os::unix::fs::fchown(new, Some(old.uid()), Some(old.gid()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, new);
+    Ok(())
+}
+
 /// `create_dir_all` whose new directories are 0700, and `dir` itself set to
 /// 0700 even if it existed.
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
@@ -937,6 +1078,7 @@ mod tests {
             cookie_rows: vec![],
             local_storage: vec![],
             login_rows: vec![],
+            firefox_items: vec![],
             expires_at_ms: expires,
             imported_at_ms: 1,
         }

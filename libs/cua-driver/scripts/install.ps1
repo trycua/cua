@@ -87,16 +87,8 @@
 #               this when you manage PATH out-of-band (chezmoi, a dotfiles
 #               repo, group policy). Idempotent either way: if the dir is
 #               already on PATH, nothing changes.
-#   -NoConnect  do not connect Claude Code, Codex and Cursor to Cua Driver.
-#               Same as $env:CUA_DRIVER_NO_CONNECT=1 (use the env var with
-#               `irm | iex`, which cannot take switches).
-#   -NoTest     do not run `cua-driver test` at the end. Same as
-#               $env:CUA_DRIVER_NO_TEST=1.
 #
-# After installing, this script runs `cua-driver connect` and then
-# `cua-driver test`. Each is skipped when the installed binary does not have
-# it yet, and a failing step never fails the install. There is no permission
-# step on Windows.
+# To connect your agents, run `cua connect setup --cua-driver`.
 #
 # Windows installer for the cross-platform cua-driver Rust implementation.
 
@@ -118,12 +110,8 @@ param(
     [switch]$AutoStart = $true,
     [switch]$NoAutoStart,
     [switch]$NoPathUpdate,
-    [switch]$RequireSignature,
-    [switch]$NoConnect,
-    [switch]$NoTest
+    [switch]$RequireSignature
 )
-if ($env:CUA_DRIVER_NO_CONNECT -eq '1') { $NoConnect = $true }
-if ($env:CUA_DRIVER_NO_TEST -eq '1') { $NoTest = $true }
 # `-NoAutoStart` is the explicit opt-out and takes precedence over
 # the default-true `-AutoStart`.
 if ($NoAutoStart) { $AutoStart = $false }
@@ -163,7 +151,6 @@ $ReleaseDownloadBase = if ($env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL) {
 $TagPrefix  = "cua-driver-rs-v"
 $NightlyTagPrefix = "nightly-cua-driver-rs-v"
 $BinaryName = "cua-driver.exe"
-$ThemeBinaryName = "cua-cursor-theme.exe"
 
 # Baked-version constant — advanced by the Cua Driver CD workflow only after
 # the matching GitHub release and all staged assets are public. The sentinel
@@ -176,7 +163,7 @@ $ThemeBinaryName = "cua-cursor-theme.exe"
 # where the baked line hasn't been updated yet.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-$Script:CuaDriverRsBakedVersion = "0.85.0" # published-installer-version
+$Script:CuaDriverRsBakedVersion = "0.86.0" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a release published without valid
@@ -187,7 +174,6 @@ $Script:CuaDriverRsBakedVersion = "0.85.0" # published-installer-version
 # ~~~ WITHDRAWN_VERSIONS: mirrors the release-state list — do not edit alone ~~~
 $Script:CuaDriverRsWithdrawnVersions = @('0.28.3') # withdrawn-installer-versions
 # ~~~ END_WITHDRAWN_VERSIONS ~~~
-$CursorThemeRequiredFrom = [version]"0.12.7"
 
 # Release integrity. Stable releases from $ChecksumsRequiredFrom on publish a
 # checksum file: SHA256SUMS, or (0.31.0, from the older release workflow)
@@ -1233,7 +1219,7 @@ function Resolve-SelectedChannel {
         }
         if ($saved -notin @('stable', 'nightly')) {
             Write-ErrorStep "invalid release channel '$saved' in $ReleaseChannelPath; expected stable or nightly"
-            Write-ErrorStep "  repair with: cua-driver channel set stable"
+            Write-ErrorStep "  repair by running the installer again with -Channel stable"
             exit 1
         }
         return $saved
@@ -1652,9 +1638,8 @@ function Remove-LegacyInstall {
     if ($env:CUA_DRIVER_RS_INSTALL_DIR -or $env:CUA_DRIVER_RS_HOME) {
         return
     }
-    # A bare `~/.cua-driver-rs` is NOT evidence of a legacy install: the current
-    # version still writes its update-check cache and telemetry ids there
-    # (see crates/cua-driver/src/version_check.rs, HOME_SUBDIRECTORY). Requiring
+    # A bare `~/.cua-driver-rs` is NOT evidence of a legacy install: older
+    # releases still wrote their update-check cache and telemetry ids there. Requiring
     # an actual legacy artifact keeps `update --apply` from walking into this
     # branch on every single run once the update banner has been checked once.
     $hasLegacyHome = (Test-Path -LiteralPath (Join-Path $LegacyHomeDir 'packages')) -or `
@@ -1797,15 +1782,6 @@ if (-not $skipDownload) {
         else {
             New-Item -ItemType Directory -Force -Path $versionedDir | Out-Null
             Copy-Item -LiteralPath (Join-Path $stageDir $BinaryName) -Destination (Join-Path $versionedDir $BinaryName) -Force
-            $themeStage = Join-Path $stageDir $ThemeBinaryName
-            if (-not (Test-Path -LiteralPath $themeStage)) {
-                if ([version]$version -ge $CursorThemeRequiredFrom) {
-                    throw "release archive is missing required $ThemeBinaryName"
-                }
-                Write-WarningStep "release $version predates $ThemeBinaryName; installing without custom cursor themes"
-            } else {
-                Copy-Item -LiteralPath $themeStage -Destination (Join-Path $versionedDir $ThemeBinaryName) -Force
-            }
             Write-Step "installed $versionedDir\$BinaryName (version $version, target $target)"
             # Optional sibling: the reserved uiAccess worker
             # (cua-driver-uia.exe). It started shipping with
@@ -2133,73 +2109,22 @@ elseif ($AutoStart) {
     }
 }
 
-# Connect the user's agents and run the self-test, so one paste leaves Cua
-# Driver ready to use. Calls use the absolute path (the visible bin dir may not
-# be on this session's PATH yet) and are guarded so an older binary without
-# `connect` / `test` falls back to the hints below. A failing step never fails
-# the install.
-function Test-CuaDriverCommand {
-    param([string]$Binary, [string]$Name)
-    try {
-        $helpText = (& $Binary --help 2>&1 | Out-String)
-    } catch { return $false }
-    return [bool]($helpText -match "(?m)^Subcommands:.*(: |, )$([regex]::Escape($Name))(,|\s*$)")
-}
-
-$ConnectedAgent = ''
-if (-not $NoConnect -and (Test-CuaDriverCommand $installedBinary 'connect')) {
-    $connectOut = @()
-    $connectRc = 1
-    try {
-        $connectOut = @(& $installedBinary connect 2>$null)
-        $connectRc = $LASTEXITCODE
-    } catch { }
-    $connectOut | ForEach-Object { Write-Host $_ }
-    if ($connectRc -eq 0) {
-        foreach ($agentName in @('Claude Code', 'Codex', 'Cursor')) {
-            if ($connectOut -match "^$([regex]::Escape($agentName)): (already )?connected$") {
-                $ConnectedAgent = $agentName
-                break
-            }
-        }
-    }
-}
-
-if (-not $NoTest -and (Test-CuaDriverCommand $installedBinary 'test')) {
-    Write-Host ""
-    $testRc = 1
-    try {
-        & $installedBinary test
-        $testRc = $LASTEXITCODE
-    } catch { }
-    if ($testRc -ne 0) {
-        Write-Host "The test did not pass. Run it again later: $installedBinary test" -ForegroundColor Yellow
-    }
-}
-
-$SkipHints = $false
-if ($ConnectedAgent) {
-    Write-Host ""
-    Write-Host "Done. Ask $ConnectedAgent (restart it first if it is open): `"Use Cua Driver to open Notepad and write a haiku.`""
-    $SkipHints = $true
-}
-
 # Unified post-install hints come from a single shared text file so the
 # 4 Rust installers (this script + _install-rust.sh + install-local.ps1 +
 # install-local.sh) never drift. The .txt holds the OS-agnostic bulk
-# (Try-it / skill pack / MCP setup / docs link) with {{BINARY}}
+# (agent setup / permissions / docs link) with {{BINARY}}
 # placeholders; OS-specific bits (autostart) stay inline below.
 $HintsUrl = "https://cua.ai/driver/post-install-hints.txt"
-if (-not $SkipHints) { try {
+try {
     $hintsRaw = (Invoke-WebRequest -Uri $HintsUrl -UseBasicParsing -TimeoutSec 10).Content
     Write-Host ($hintsRaw -replace '\{\{BINARY\}\}', $installedBinary)
 }
 catch {
     # Network fetch failed — print one-line essentials so users always
     # get enough to recover.
-    Write-Host "Next steps: $installedBinary --version  |  $installedBinary connect  |  $installedBinary skills install"
+    Write-Host "Next steps: cua connect setup --cua-driver  |  $installedBinary doctor"
     Write-Host "Docs: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust"
-} }
+}
 
 # Windows-specific autostart hint (kept inline; OS-natural location).
 Write-Host ""

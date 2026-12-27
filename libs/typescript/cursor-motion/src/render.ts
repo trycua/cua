@@ -61,7 +61,7 @@ export interface CursorStyle {
   /** Click squish, 0..1 of the size. */
   squish?: number;
   alpha?: number;
-  /** Seconds into the driver's gentle float (it restarts with each move), or null for none. */
+  /** Seconds into the gentle float (it restarts with each move), or null for none. */
   floatT?: number | null;
 }
 
@@ -189,7 +189,7 @@ export interface PlayerOptions {
   fill?: string;
   /** Called before the cursor each frame, in canvas points; draw your scene here. */
   drawScene?: (g: CanvasRenderingContext2D, player: MotionPlayer) => void;
-  /** The driver's gentle float. Default true. */
+  /** The gentle float. Default true. */
   float?: boolean;
 }
 

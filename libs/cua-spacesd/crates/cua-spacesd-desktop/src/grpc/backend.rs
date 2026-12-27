@@ -326,9 +326,9 @@ pub trait DesktopBackend: Send + Sync + 'static {
 
     fn media_providers(&self) -> MediaProviders;
 
-    /// The cua-driver tool registry this backend drives, shared with the
+    /// The cua-driver this backend drives, shared with the
     /// server's Driver service and `/mcp`.
-    fn tool_registry(&self) -> Option<std::sync::Arc<cua_driver_core::tool::ToolRegistry>> {
+    fn driver(&self) -> Option<std::sync::Arc<cua_driver_core::driver_surface::DriverSurface>> {
         None
     }
 

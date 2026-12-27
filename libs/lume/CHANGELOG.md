@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.11.7](https://github.com/trycua/cua/compare/lume-v0.11.6...lume-v0.11.7) (2026-12-26)
+
+
+### Bug Fixes
+
+* **lume:** fail the installer when launchd does not load its LaunchAgent ([#10542](https://github.com/trycua/cua/issues/10542)) ([588e166](https://github.com/trycua/cua/commit/588e1662772d24f7b02445964772df5dbcf8f52c))
+
+## [0.11.6](https://github.com/trycua/cua/compare/lume-v0.11.5...lume-v0.11.6) (2026-12-26)
+
+
+### Performance Improvements
+
+* **lume:** use cached disk mode with fsync for macOS VMs ([#10452](https://github.com/trycua/cua/issues/10452)) ([eb8de94](https://github.com/trycua/cua/commit/eb8de9441a522a40d59ced58448e189c8edcf9c0))
+
+## [0.11.5](https://github.com/trycua/cua/compare/lume-v0.11.4...lume-v0.11.5) (2026-12-24)
+
+
+### Bug Fixes
+
+* **lume:** drop polling telemetry, deduplicate HTTP events, and persist daily cap ([#10329](https://github.com/trycua/cua/issues/10329)) ([0d9879d](https://github.com/trycua/cua/commit/0d9879dacc92584c9ae876e05c0543d934eba1c5))
+
 ## [0.11.4](https://github.com/trycua/cua/compare/lume-v0.11.3...lume-v0.11.4) (2026-12-23)
 
 

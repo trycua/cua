@@ -2,11 +2,11 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::UiaNode;
-use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
+use cua_driver_core::observations::{Observations, SnapshotPayload};
 use windows::core::Interface;
 use windows::Win32::UI::Accessibility::{IAccessible, IUIAutomationElement};
 
-pub type Snapshots = SnapshotStore<UiaSnapshot>;
+pub type Snapshots = Observations<UiaSnapshot>;
 
 #[derive(Debug)]
 pub struct RetainedElement {
@@ -54,6 +54,26 @@ impl RetainedElement {
             .map(|handle| handle.0 as u64)
     }
 
+    pub(crate) fn cached_control_type(
+        &self,
+    ) -> Option<windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        // SAFETY: this retained reference owns the interface for the call.
+        let element = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(self.ptr as *mut _)
+        });
+        unsafe { element.CachedControlType() }.ok()
+    }
+
+    /// Whether this is a tab of the browser itself, not of a page it shows.
+    pub(crate) fn is_browser_tab(&self) -> bool {
+        !self.in_web_content
+            && self.cached_control_type()
+                == Some(windows::Win32::UI::Accessibility::UIA_TabItemControlTypeId)
+    }
+
     /// Read the admitted element's own HWND without asking its provider to focus.
     /// Windowless UIA elements have no native keyboard message target.
     pub fn native_window_handle(&self) -> Option<u64> {
@@ -72,12 +92,6 @@ impl RetainedElement {
     /// The admitted element's own HWND or, for a windowless UIA element, the
     /// HWND of its nearest raw-view ancestor that has one.
     pub fn nearest_native_window_handle(&self) -> Option<u64> {
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_MULTITHREADED,
-        };
-        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
-
         if !self.is_uia() || self.ptr == 0 {
             return None;
         }
@@ -89,26 +103,18 @@ impl RetainedElement {
         };
         let element = unsafe { IUIAutomationElement::from_raw(self.ptr as *mut _) };
         let hwnd = handle_of(&element).or_else(|| {
-            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            // Every COM interface below drops inside this closure, before
-            // CoUninitialize.
-            let hwnd = (|| {
-                let automation: IUIAutomation =
-                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-                let walker = unsafe { automation.RawViewWalker() }.ok()?;
-                let mut current = unsafe { walker.GetParentElement(&element) }.ok()?;
+            let read = super::nav::with_client(|client| unsafe {
+                let walker = client.automation.RawViewWalker().ok()?;
+                let mut current = walker.GetParentElement(&element).ok()?;
                 for _ in 0..64 {
                     if let Some(hwnd) = handle_of(&current) {
                         return Some(hwnd);
                     }
-                    current = unsafe { walker.GetParentElement(&current) }.ok()?;
+                    current = walker.GetParentElement(&current).ok()?;
                 }
                 None
-            })();
-            if com.is_ok() {
-                unsafe { CoUninitialize() };
-            }
-            hwnd
+            });
+            read.ok().flatten()
         });
         std::mem::forget(element);
         hwnd

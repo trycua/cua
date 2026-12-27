@@ -3,18 +3,47 @@
 
 //! Optional permission-policy enforcement for MCP tool calls.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-use anyhow::Context;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::authority::compiled_policy;
 
 pub const POLICY_FILE_ENV: &str = "CUA_DRIVER_POLICY_FILE";
 pub const MANAGED_POLICY_FILE_ENV: &str = "CUA_DRIVER_MANAGED_POLICY_FILE";
 #[cfg(feature = "rego")]
 const REGO_ALLOW_RULE: &str = "data.cua.policy.allow";
+
+/// What a document's tool lists say about one tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolDecision {
+    Allow,
+    Deny,
+    Undeclared,
+}
+
+/// The tools a YAML policy or a capability manifest names outright. A denial
+/// wins over an allow.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolLists {
+    pub(crate) allow: HashSet<String>,
+    pub(crate) deny: HashSet<String>,
+}
+
+impl ToolLists {
+    pub(crate) fn decision(&self, tool: &str) -> ToolDecision {
+        if self.deny.contains(tool) {
+            ToolDecision::Deny
+        } else if self.allow.contains(tool) {
+            ToolDecision::Allow
+        } else {
+            ToolDecision::Undeclared
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "outcome", content = "reason", rename_all = "lowercase")]
@@ -74,52 +103,28 @@ impl PolicyEngine {
     /// Callers represent an *unset* policy as `None` before invoking this
     /// function. Once a path is supplied, a missing path is a configuration
     /// error rather than an implicit request to disable enforcement.
-    pub fn load(path: &Path) -> Result<Option<Self>> {
-        if !path.exists() {
-            bail!(
-                "configured permission policy path does not exist: {}",
-                path.display()
-            );
-        }
-
-        if path.is_dir() {
-            #[cfg(feature = "rego")]
-            {
-                return Ok(Some(Self::Rego(Box::new(RegoPolicy::load_directory(
-                    path,
-                )?))));
-            }
-            #[cfg(not(feature = "rego"))]
-            bail!("Rego policy support is not enabled");
-        }
-
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .ok_or_else(|| {
-                anyhow::anyhow!("policy file has no supported extension: {}", path.display())
-            })?;
-
+    pub fn load(path: &Path) -> Result<Self> {
+        require_policy_path(path)?;
+        let extension = if path.is_dir() {
+            // A directory holds one policy, split over its .rego files.
+            "rego".to_owned()
+        } else {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("policy file has no supported extension: {}", path.display())
+                })?
+        };
         match extension.as_str() {
-            "yaml" | "yml" => {
-                #[cfg(feature = "yaml")]
-                {
-                    Ok(Some(Self::Yaml(YamlPolicy::load(path)?)))
-                }
-                #[cfg(not(feature = "yaml"))]
-                bail!("YAML policy support is not enabled")
-            }
-            "rego" => {
-                #[cfg(feature = "rego")]
-                {
-                    Ok(Some(Self::Rego(Box::new(RegoPolicy::load_files(&[
-                        path.to_path_buf()
-                    ])?))))
-                }
-                #[cfg(not(feature = "rego"))]
-                bail!("Rego policy support is not enabled")
-            }
+            #[cfg(feature = "yaml")]
+            "yaml" | "yml" => Ok(Self::Yaml(YamlPolicy::load(path)?)),
+            #[cfg(not(feature = "yaml"))]
+            "yaml" | "yml" => bail!("YAML policy support is not enabled"),
+            #[cfg(feature = "rego")]
+            "rego" => Ok(Self::Rego(Box::new(RegoPolicy::load(path)?))),
+            #[cfg(not(feature = "rego"))]
+            "rego" => bail!("Rego policy support is not enabled"),
             _ => bail!(
                 "unsupported policy format for {}; expected .yaml, .yml, .rego, or a directory",
                 path.display()
@@ -170,15 +175,18 @@ impl PolicyEngine {
     fn summary(&self, path: &Path, sha256: String) -> PolicySummary {
         match self {
             #[cfg(feature = "yaml")]
-            Self::Yaml(policy) => PolicySummary {
-                path: path.display().to_string(),
-                format: "yaml".to_owned(),
-                sha256,
-                allow_tools: Some(policy.allowed_tools.len()),
-                allow_rules: Some(policy.rules.len()),
-                deny_tools: Some(policy.denied_tools.len()),
-                deny_rules: Some(policy.deny_rules.len()),
-            },
+            Self::Yaml(policy) => {
+                let (allow_tools, allow_rules, deny_tools, deny_rules) = policy.counts();
+                PolicySummary {
+                    path: path.display().to_string(),
+                    format: "yaml".to_owned(),
+                    sha256,
+                    allow_tools: Some(allow_tools),
+                    allow_rules: Some(allow_rules),
+                    deny_tools: Some(deny_tools),
+                    deny_rules: Some(deny_rules),
+                }
+            }
             #[cfg(feature = "rego")]
             Self::Rego(_) => PolicySummary {
                 path: path.display().to_string(),
@@ -203,17 +211,20 @@ impl PolicyEngine {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ConfiguredPolicyLayer {
-    engine: PolicyEngine,
-    sha256: String,
+fn require_policy_path(path: &Path) -> Result<()> {
+    if !path.exists() {
+        bail!(
+            "configured permission policy path does not exist: {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
-static CONFIGURED_POLICY: OnceLock<Result<Option<ConfiguredPolicyLayer>, String>> = OnceLock::new();
-static CONFIGURED_MANAGED_POLICY: OnceLock<Result<Option<ConfiguredPolicyLayer>, String>> =
-    OnceLock::new();
-
+/// The files behind a configured path: the file itself, or a directory's
+/// `.rego` files in name order.
 fn policy_files(path: &Path) -> Result<Vec<PathBuf>> {
+    require_policy_path(path)?;
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
@@ -260,49 +271,45 @@ fn policy_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn load_policy_layer_from_path(path: &Path) -> Result<ConfiguredPolicyLayer> {
-    if !path.exists() {
-        bail!(
-            "configured permission policy path does not exist: {}",
-            path.display()
-        );
-    }
-    let hash_before_load = policy_sha256(path)?;
-    let Some(engine) = PolicyEngine::load(path)? else {
-        bail!(
-            "configured permission policy path did not produce a policy engine: {}",
-            path.display()
-        );
-    };
+/// One immutable policy layer and the hash of the files it was read from.
+#[derive(Debug)]
+pub(crate) struct PolicyLayer {
+    engine: PolicyEngine,
+    sha256: String,
+}
+
+/// A layer the launcher configured, `None` when it configured none, or why
+/// it did not load.
+pub(crate) type ConfiguredLayer = Result<Option<PolicyLayer>, String>;
+
+fn load_policy_layer_from_path(path: &Path) -> Result<PolicyLayer> {
     let sha256 = policy_sha256(path)?;
-    if hash_before_load != sha256 {
+    let engine = PolicyEngine::load(path)?;
+    if policy_sha256(path)? != sha256 {
         bail!(
             "configured permission policy changed while it was being loaded: {}",
             path.display()
         );
     }
-    Ok(ConfiguredPolicyLayer { engine, sha256 })
+    Ok(PolicyLayer { engine, sha256 })
 }
 
-fn load_configured_layer(env_name: &str) -> Result<Option<ConfiguredPolicyLayer>, String> {
-    let Some(path_os) = std::env::var_os(env_name) else {
-        return Ok(None);
-    };
-    let path = Path::new(&path_os);
-    load_policy_layer_from_path(path)
-        .map(Some)
-        .map_err(|error| format!("{error:#}"))
+pub(crate) fn load_configured_layer(env_name: &str) -> ConfiguredLayer {
+    std::env::var_os(env_name)
+        .map(|path| load_policy_layer_from_path(Path::new(&path)))
+        .transpose()
+        .map_err(|error| error.to_string())
 }
 
-/// Validate a YAML or Rego policy path without mutating process-global state.
+/// Validate a YAML or Rego policy path without touching process-global state.
 pub fn validate_policy_path(path: &Path) -> Result<PolicySummary> {
     let layer = load_policy_layer_from_path(path)?;
     Ok(layer.engine.summary(path, layer.sha256))
 }
 
-/// Load and evaluate one or two policy layers offline without mutating
-/// process-global `OnceLock` state. Managed and user layers are intersected
-/// in the exact same order as [`authorize_tool_call`].
+/// Load and evaluate one or two policy layers offline without touching
+/// process-global state. Managed and user layers are combined in the same
+/// order as [`authorize_tool_call`].
 pub fn evaluate_policy_paths(
     managed: Option<&Path>,
     user: Option<&Path>,
@@ -367,41 +374,35 @@ pub fn evaluate_policy_paths(
     })
 }
 
+fn layer_field<'a, T>(
+    layer: &'a ConfiguredLayer,
+    field: impl FnOnce(&'a PolicyLayer) -> T,
+) -> Result<Option<T>, String> {
+    match layer {
+        Ok(layer) => Ok(layer.as_ref().map(field)),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 /// Return the process-wide policy configured through [`POLICY_FILE_ENV`].
 /// The file is loaded once so stdio and HTTP requests use the same immutable
 /// policy snapshot for the lifetime of the driver process.
 pub fn configured_policy() -> Result<Option<&'static PolicyEngine>, String> {
-    match CONFIGURED_POLICY.get_or_init(|| load_configured_layer(POLICY_FILE_ENV)) {
-        Ok(policy) => Ok(policy.as_ref().map(|layer| &layer.engine)),
-        Err(error) => Err(error.clone()),
-    }
+    layer_field(&compiled_policy().user, |layer| &layer.engine)
 }
 
 /// Return the immutable administrator-owned ceiling. A user policy is always
 /// intersected with this layer and can never widen it.
 pub fn configured_managed_policy() -> Result<Option<&'static PolicyEngine>, String> {
-    match CONFIGURED_MANAGED_POLICY.get_or_init(|| load_configured_layer(MANAGED_POLICY_FILE_ENV)) {
-        Ok(policy) => Ok(policy.as_ref().map(|layer| &layer.engine)),
-        Err(error) => Err(error.clone()),
-    }
-}
-
-fn layer_sha256(
-    layer: &'static OnceLock<Result<Option<ConfiguredPolicyLayer>, String>>,
-    env_name: &str,
-) -> Result<Option<String>, String> {
-    match layer.get_or_init(|| load_configured_layer(env_name)) {
-        Ok(policy) => Ok(policy.as_ref().map(|configured| configured.sha256.clone())),
-        Err(error) => Err(error.clone()),
-    }
+    layer_field(&compiled_policy().managed, |layer| &layer.engine)
 }
 
 pub fn user_policy_sha256() -> Result<Option<String>, String> {
-    layer_sha256(&CONFIGURED_POLICY, POLICY_FILE_ENV)
+    layer_field(&compiled_policy().user, |layer| layer.sha256.clone())
 }
 
 pub fn managed_policy_sha256() -> Result<Option<String>, String> {
-    layer_sha256(&CONFIGURED_MANAGED_POLICY, MANAGED_POLICY_FILE_ENV)
+    layer_field(&compiled_policy().managed, |layer| layer.sha256.clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -443,18 +444,20 @@ fn authorize_policy_layers<'a>(
 /// registry lookup/invocation. A proxy may also call it as an early denial,
 /// but the daemon remains authoritative.
 pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), AuthorizationError> {
-    let managed = configured_managed_policy()
-        .map_err(|message| AuthorizationError::Loading(format!("managed policy: {message}")))?;
-    let user = configured_policy()
-        .map_err(|message| AuthorizationError::Loading(format!("user policy: {message}")))?;
-    let mut layers = Vec::with_capacity(2);
-    if let Some(policy) = managed {
-        layers.push(("managed", policy));
-    }
-    if let Some(policy) = user {
-        layers.push(("user", policy));
-    }
+    let [managed, user] = configured_layers()?;
+    let layers = [("managed", managed), ("user", user)]
+        .into_iter()
+        .filter_map(|(name, policy)| Some((name, policy?)));
     authorize_policy_layers(tool, args, layers)
+}
+
+/// The managed and the user policy, once both have loaded.
+fn configured_layers() -> Result<[Option<&'static PolicyEngine>; 2], AuthorizationError> {
+    let failed = |layer: &str, message| AuthorizationError::Loading(format!("{layer}: {message}"));
+    Ok([
+        configured_managed_policy().map_err(|error| failed("managed policy", error))?,
+        configured_policy().map_err(|error| failed("user policy", error))?,
+    ])
 }
 
 /// Returns `true` when the tool should be advertised in `tools/list`.
@@ -490,414 +493,376 @@ fn tool_listable_in(tool: &str, layers: [Result<Option<&PolicyEngine>, String>; 
 /// exposed. This prevents a configured typo from producing a listening daemon
 /// that only discovers the error after clients begin issuing calls.
 pub fn validate_configured_policy() -> Result<(), AuthorizationError> {
-    configured_managed_policy()
-        .map_err(|message| AuthorizationError::Loading(format!("managed policy: {message}")))?;
-    configured_policy()
-        .map_err(|message| AuthorizationError::Loading(format!("user policy: {message}")))?;
-    Ok(())
+    configured_layers().map(drop)
 }
 
 #[cfg(feature = "yaml")]
-#[derive(Debug, Clone)]
-pub struct YamlPolicy {
-    allowed_tools: Vec<String>,
-    rules: Vec<YamlRule>,
-    denied_tools: Vec<String>,
-    deny_rules: Vec<YamlRule>,
-}
+pub use yaml::YamlPolicy;
 
+/// The YAML policy format: tool lists, plus argument-scoped allow and deny
+/// rules.
 #[cfg(feature = "yaml")]
-impl YamlPolicy {
-    fn load(path: &Path) -> Result<Self> {
-        let source = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read YAML policy {}", path.display()))?;
-        Self::from_str(&source)
-            .with_context(|| format!("failed to parse YAML policy {}", path.display()))
+mod yaml {
+    use std::collections::BTreeMap;
+
+    use serde::Deserialize;
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    pub struct YamlPolicy {
+        tools: ToolLists,
+        rules: Vec<Rule>,
+        deny_rules: Vec<Rule>,
     }
 
-    fn from_str(source: &str) -> Result<Self> {
-        let document: RawYamlPolicy = serde_yaml_ng::from_str(source)?;
-        let (allowed_tools, raw_allow_rules) = document.allow.into_parts();
-        let (denied_tools, raw_deny_rules) = document.deny.into_parts();
-        for tool in allowed_tools.iter().chain(&denied_tools) {
-            if tool.trim().is_empty() {
+    impl YamlPolicy {
+        pub(super) fn load(path: &Path) -> Result<Self> {
+            let source = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read YAML policy {}", path.display()))?;
+            Self::from_str(&source)
+                .with_context(|| format!("failed to parse YAML policy {}", path.display()))
+        }
+
+        pub(super) fn from_str(source: &str) -> Result<Self> {
+            let document: RawPolicy = serde_yaml_ng::from_str(source)?;
+            let (allow, raw_allow_rules) = document.allow.into_parts();
+            let (deny, raw_deny_rules) = document.deny.into_parts();
+            if allow.iter().chain(&deny).any(|tool| tool.trim().is_empty()) {
                 bail!("YAML tool lists cannot contain an empty tool name");
             }
+            let rules = raw_allow_rules
+                .into_iter()
+                .map(|rule| Rule::compile(rule, RuleKind::Allow))
+                .collect::<Result<_>>()?;
+            let deny_rules = raw_deny_rules
+                .into_iter()
+                .map(|rule| Rule::compile(rule, RuleKind::Deny))
+                .collect::<Result<_>>()?;
+            Ok(Self {
+                tools: ToolLists {
+                    allow: allow.into_iter().collect(),
+                    deny: deny.into_iter().collect(),
+                },
+                rules,
+                deny_rules,
+            })
         }
-        let rules = raw_allow_rules
-            .into_iter()
-            .map(|rule| YamlRule::compile(rule, RuleKind::Allow))
-            .collect::<Result<Vec<_>>>()?;
-        let deny_rules = raw_deny_rules
-            .into_iter()
-            .map(|rule| YamlRule::compile(rule, RuleKind::Deny))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            allowed_tools,
-            rules,
-            denied_tools,
-            deny_rules,
-        })
+
+        pub(super) fn counts(&self) -> (usize, usize, usize, usize) {
+            (
+                self.tools.allow.len(),
+                self.rules.len(),
+                self.tools.deny.len(),
+                self.deny_rules.len(),
+            )
+        }
+
+        fn rules_for<'a>(&'a self, tool: &'a str) -> impl Iterator<Item = &'a Rule> {
+            self.rules.iter().filter(move |rule| rule.tool == tool)
+        }
+
+        fn deny_rules_for<'a>(&'a self, tool: &'a str) -> impl Iterator<Item = &'a Rule> {
+            self.deny_rules.iter().filter(move |rule| rule.tool == tool)
+        }
+
+        pub(super) fn evaluate(&self, tool: &str, args: &Value) -> PolicyDecision {
+            let tool_decision = self.tools.decision(tool);
+            if tool_decision == ToolDecision::Deny {
+                return PolicyDecision::Deny(format!("tool '{tool}' is explicitly denied"));
+            }
+            for rule in self.deny_rules_for(tool) {
+                if rule.matches(args).is_ok() {
+                    return PolicyDecision::Deny(
+                        rule.reason
+                            .clone()
+                            .unwrap_or_else(|| format!("tool '{tool}' matched a YAML deny rule")),
+                    );
+                }
+            }
+            if tool_decision == ToolDecision::Allow {
+                return PolicyDecision::Allow;
+            }
+            let mut failures = Vec::new();
+            for rule in self.rules_for(tool) {
+                match rule.matches(args) {
+                    Ok(()) => return PolicyDecision::Allow,
+                    Err(reason) => failures.push(reason),
+                }
+            }
+            PolicyDecision::Deny(if failures.is_empty() {
+                format!("tool '{tool}' is not allowed by the YAML policy")
+            } else {
+                format!(
+                    "tool '{tool}' argument constraints were not satisfied: {}",
+                    failures.join("; ")
+                )
+            })
+        }
+
+        /// Returns `true` when the tool is not explicitly denied and has at
+        /// least one potential allow path (an unconditional entry in
+        /// `allow.tools` or an entry in `allow.rules`). This is the correct
+        /// predicate for advertising a tool in `tools/list`: the tool may be
+        /// conditionally allowed, so we must not hide it just because a call
+        /// with empty arguments would be denied by unsatisfied constraints.
+        pub(super) fn is_potentially_listable(&self, tool: &str) -> bool {
+            match self.tools.decision(tool) {
+                ToolDecision::Allow => true,
+                ToolDecision::Deny => false,
+                ToolDecision::Undeclared => self.rules_for(tool).next().is_some(),
+            }
+        }
     }
 
-    fn evaluate(&self, tool: &str, args: &Value) -> PolicyDecision {
-        if self.denied_tools.iter().any(|denied| denied == tool) {
-            return PolicyDecision::Deny(format!("tool '{tool}' is explicitly denied"));
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawPolicy {
+        #[serde(default)]
+        allow: RawSection,
+        #[serde(default)]
+        deny: RawSection,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawSection {
+        Detailed(RawSectionDetailed),
+        Entries(Vec<RawPolicyEntry>),
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct RawSectionDetailed {
+        tools: Vec<String>,
+        rules: Vec<RawRule>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawPolicyEntry {
+        Tool(String),
+        Rule(RawRule),
+    }
+
+    impl Default for RawSection {
+        fn default() -> Self {
+            Self::Detailed(RawSectionDetailed::default())
         }
-        for rule in self.deny_rules.iter().filter(|rule| rule.tool == tool) {
-            if rule.matches(args).is_ok() {
-                return PolicyDecision::Deny(
-                    rule.reason
-                        .clone()
-                        .unwrap_or_else(|| format!("tool '{tool}' matched a YAML deny rule")),
+    }
+
+    impl RawSection {
+        fn into_parts(self) -> (Vec<String>, Vec<RawRule>) {
+            match self {
+                Self::Detailed(section) => (section.tools, section.rules),
+                Self::Entries(entries) => {
+                    let (mut tools, mut rules) = (Vec::new(), Vec::new());
+                    for entry in entries {
+                        match entry {
+                            RawPolicyEntry::Tool(tool) => tools.push(tool),
+                            RawPolicyEntry::Rule(rule) => rules.push(rule),
+                        }
+                    }
+                    (tools, rules)
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RuleKind {
+        Allow,
+        Deny,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawRule {
+        tool: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        constraints: BTreeMap<String, RawConstraint>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawConstraint {
+        #[serde(default)]
+        optional: bool,
+        min: Option<f64>,
+        max: Option<f64>,
+        max_length: Option<usize>,
+        pattern: Option<String>,
+        allowed: Option<Vec<Value>>,
+        items: Option<Box<RawConstraint>>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Rule {
+        tool: String,
+        reason: Option<String>,
+        constraints: BTreeMap<String, Constraint>,
+    }
+
+    impl Rule {
+        fn compile(raw: RawRule, kind: RuleKind) -> Result<Self> {
+            let label = match kind {
+                RuleKind::Allow => "allow",
+                RuleKind::Deny => "deny",
+            };
+            if raw.tool.trim().is_empty() {
+                bail!("YAML {label} rule has an empty tool name");
+            }
+            if kind == RuleKind::Deny && raw.constraints.is_empty() {
+                bail!(
+                    "YAML deny rule for '{}' must define at least one constraint (use deny.tools to block the whole tool)",
+                    raw.tool
                 );
             }
-        }
-        if self.allowed_tools.iter().any(|allowed| allowed == tool) {
-            return PolicyDecision::Allow;
-        }
-
-        let matching_rules: Vec<&YamlRule> =
-            self.rules.iter().filter(|rule| rule.tool == tool).collect();
-        if matching_rules.is_empty() {
-            return PolicyDecision::Deny(format!(
-                "tool '{tool}' is not allowed by the YAML policy"
-            ));
-        }
-
-        let mut failures = Vec::new();
-        for rule in matching_rules {
-            match rule.matches(args) {
-                Ok(()) => return PolicyDecision::Allow,
-                Err(reason) => failures.push(reason),
-            }
-        }
-        PolicyDecision::Deny(format!(
-            "tool '{tool}' argument constraints were not satisfied: {}",
-            failures.join("; ")
-        ))
-    }
-
-    /// Returns `true` when the tool is not explicitly denied and has at least
-    /// one potential allow path (an unconditional entry in `allow.tools` or an
-    /// entry in `allow.rules`).  This is the correct predicate for advertising
-    /// a tool in `tools/list`: the tool may be conditionally allowed, so we
-    /// must not hide it just because a call with empty arguments would be
-    /// denied by unsatisfied constraints.
-    fn is_potentially_listable(&self, tool: &str) -> bool {
-        if self.denied_tools.iter().any(|denied| denied == tool) {
-            return false;
-        }
-        self.allowed_tools.iter().any(|allowed| allowed == tool)
-            || self.rules.iter().any(|rule| rule.tool == tool)
-    }
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawYamlPolicy {
-    #[serde(default)]
-    allow: RawAllow,
-    #[serde(default)]
-    deny: RawDeny,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(untagged)]
-enum RawAllow {
-    Detailed(RawAllowDetailed),
-    Entries(Vec<RawPolicyEntry>),
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAllowDetailed {
-    #[serde(default)]
-    tools: Vec<String>,
-    #[serde(default)]
-    rules: Vec<RawYamlRule>,
-}
-
-#[cfg(feature = "yaml")]
-impl Default for RawAllow {
-    fn default() -> Self {
-        Self::Detailed(RawAllowDetailed {
-            tools: Vec::new(),
-            rules: Vec::new(),
-        })
-    }
-}
-
-#[cfg(feature = "yaml")]
-impl RawAllow {
-    fn into_parts(self) -> (Vec<String>, Vec<RawYamlRule>) {
-        match self {
-            Self::Detailed(section) => (section.tools, section.rules),
-            Self::Entries(entries) => split_policy_entries(entries),
-        }
-    }
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(untagged)]
-enum RawPolicyEntry {
-    Tool(String),
-    Rule(RawYamlRule),
-}
-
-#[cfg(feature = "yaml")]
-fn split_policy_entries(entries: Vec<RawPolicyEntry>) -> (Vec<String>, Vec<RawYamlRule>) {
-    let mut tools = Vec::new();
-    let mut rules = Vec::new();
-    for entry in entries {
-        match entry {
-            RawPolicyEntry::Tool(tool) => tools.push(tool),
-            RawPolicyEntry::Rule(rule) => rules.push(rule),
-        }
-    }
-    (tools, rules)
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(untagged)]
-enum RawDeny {
-    Detailed(RawDenyDetailed),
-    Entries(Vec<RawPolicyEntry>),
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDenyDetailed {
-    #[serde(default)]
-    tools: Vec<String>,
-    #[serde(default)]
-    rules: Vec<RawYamlRule>,
-}
-
-#[cfg(feature = "yaml")]
-impl Default for RawDeny {
-    fn default() -> Self {
-        Self::Detailed(RawDenyDetailed {
-            tools: Vec::new(),
-            rules: Vec::new(),
-        })
-    }
-}
-
-#[cfg(feature = "yaml")]
-impl RawDeny {
-    fn into_parts(self) -> (Vec<String>, Vec<RawYamlRule>) {
-        match self {
-            Self::Detailed(section) => (section.tools, section.rules),
-            Self::Entries(entries) => split_policy_entries(entries),
-        }
-    }
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RuleKind {
-    Allow,
-    Deny,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawYamlRule {
-    tool: String,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    constraints: std::collections::BTreeMap<String, RawConstraint>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawConstraint {
-    #[serde(default)]
-    optional: bool,
-    min: Option<f64>,
-    max: Option<f64>,
-    max_length: Option<usize>,
-    pattern: Option<String>,
-    allowed: Option<Vec<Value>>,
-    items: Option<Box<RawConstraint>>,
-}
-
-#[cfg(feature = "yaml")]
-#[derive(Debug, Clone)]
-struct YamlRule {
-    tool: String,
-    reason: Option<String>,
-    constraints: std::collections::BTreeMap<String, Constraint>,
-}
-
-#[cfg(feature = "yaml")]
-impl YamlRule {
-    fn compile(raw: RawYamlRule, kind: RuleKind) -> Result<Self> {
-        let label = match kind {
-            RuleKind::Allow => "allow",
-            RuleKind::Deny => "deny",
-        };
-        if raw.tool.trim().is_empty() {
-            bail!("YAML {label} rule has an empty tool name");
-        }
-        if kind == RuleKind::Deny && raw.constraints.is_empty() {
-            bail!(
-                "YAML deny rule for '{}' must define at least one constraint (use deny.tools to block the whole tool)",
-                raw.tool
-            );
-        }
-        let reason = raw
-            .reason
-            .map(|reason| reason.trim().to_owned())
-            .filter(|reason| !reason.is_empty());
-        let constraints = raw
-            .constraints
-            .into_iter()
-            .map(|(argument, constraint)| {
-                Constraint::compile(constraint)
-                    .with_context(|| format!("invalid constraint for '{}.{}'", raw.tool, argument))
-                    .map(|constraint| (argument, constraint))
+            let reason = raw
+                .reason
+                .map(|reason| reason.trim().to_owned())
+                .filter(|reason| !reason.is_empty());
+            let constraints = raw
+                .constraints
+                .into_iter()
+                .map(|(argument, constraint)| {
+                    Constraint::compile(constraint)
+                        .with_context(|| {
+                            format!("invalid constraint for '{}.{}'", raw.tool, argument)
+                        })
+                        .map(|constraint| (argument, constraint))
+                })
+                .collect::<Result<_>>()?;
+            Ok(Self {
+                tool: raw.tool,
+                reason,
+                constraints,
             })
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            tool: raw.tool,
-            reason,
-            constraints,
-        })
-    }
-
-    fn matches(&self, args: &Value) -> Result<(), String> {
-        let object = args
-            .as_object()
-            .ok_or_else(|| "arguments must be a JSON object".to_owned())?;
-        for (argument, constraint) in &self.constraints {
-            match object.get(argument) {
-                Some(value) => constraint.matches(argument, value)?,
-                None if constraint.optional => {}
-                None => return Err(format!("missing required argument '{argument}'")),
-            }
         }
-        Ok(())
-    }
-}
 
-#[cfg(feature = "yaml")]
-#[derive(Debug, Clone)]
-struct Constraint {
-    /// An absent argument passes, so the tool applies its own default.
-    optional: bool,
-    min: Option<f64>,
-    max: Option<f64>,
-    max_length: Option<usize>,
-    pattern: Option<regex::Regex>,
-    allowed: Option<Vec<Value>>,
-    items: Option<Box<Constraint>>,
-}
-
-#[cfg(feature = "yaml")]
-impl Constraint {
-    fn compile(raw: RawConstraint) -> Result<Self> {
-        if raw.min.is_none()
-            && raw.max.is_none()
-            && raw.max_length.is_none()
-            && raw.pattern.is_none()
-            && raw.allowed.is_none()
-            && raw.items.is_none()
-        {
-            bail!("constraint must define at least one check");
-        }
-        if let (Some(min), Some(max)) = (raw.min, raw.max) {
-            if min > max {
-                bail!("min cannot be greater than max");
-            }
-        }
-        let pattern = raw
-            .pattern
-            .map(|pattern| regex::Regex::new(&pattern))
-            .transpose()
-            .context("invalid regex pattern")?;
-        let items = raw
-            .items
-            .map(|items| {
-                if items.optional {
-                    bail!("array items cannot be optional");
+        fn matches(&self, args: &Value) -> Result<(), String> {
+            let object = args
+                .as_object()
+                .ok_or_else(|| "arguments must be a JSON object".to_owned())?;
+            for (argument, constraint) in &self.constraints {
+                match object.get(argument) {
+                    Some(value) => constraint.matches(argument, value)?,
+                    None if constraint.optional => {}
+                    None => return Err(format!("missing required argument '{argument}'")),
                 }
-                Self::compile(*items).map(Box::new)
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct Constraint {
+        /// An absent argument passes, so the tool applies its own default.
+        optional: bool,
+        min: Option<f64>,
+        max: Option<f64>,
+        max_length: Option<usize>,
+        pattern: Option<regex::Regex>,
+        allowed: Option<Vec<Value>>,
+        items: Option<Box<Constraint>>,
+    }
+
+    impl Constraint {
+        fn compile(raw: RawConstraint) -> Result<Self> {
+            if raw.min.is_none()
+                && raw.max.is_none()
+                && raw.max_length.is_none()
+                && raw.pattern.is_none()
+                && raw.allowed.is_none()
+                && raw.items.is_none()
+            {
+                bail!("constraint must define at least one check");
+            }
+            if let (Some(min), Some(max)) = (raw.min, raw.max) {
+                if min > max {
+                    bail!("min cannot be greater than max");
+                }
+            }
+            let pattern = raw
+                .pattern
+                .map(|pattern| regex::Regex::new(&pattern))
+                .transpose()
+                .context("invalid regex pattern")?;
+            let items = raw
+                .items
+                .map(|items| {
+                    if items.optional {
+                        bail!("array items cannot be optional");
+                    }
+                    Self::compile(*items).map(Box::new)
+                })
+                .transpose()
+                .context("invalid items constraint")?;
+            Ok(Self {
+                optional: raw.optional,
+                min: raw.min,
+                max: raw.max,
+                max_length: raw.max_length,
+                pattern,
+                allowed: raw.allowed,
+                items,
             })
-            .transpose()
-            .context("invalid items constraint")?;
-        Ok(Self {
-            optional: raw.optional,
-            min: raw.min,
-            max: raw.max,
-            max_length: raw.max_length,
-            pattern,
-            allowed: raw.allowed,
-            items,
-        })
-    }
-
-    fn matches(&self, argument: &str, value: &Value) -> Result<(), String> {
-        if self.min.is_some() || self.max.is_some() {
-            let number = value
-                .as_f64()
-                .ok_or_else(|| format!("argument '{argument}' must be a number"))?;
-            if let Some(min) = self.min {
-                if number < min {
-                    return Err(format!("argument '{argument}' must be >= {min}"));
-                }
-            }
-            if let Some(max) = self.max {
-                if number > max {
-                    return Err(format!("argument '{argument}' must be <= {max}"));
-                }
-            }
         }
-        if self.max_length.is_some() || self.pattern.is_some() {
-            let text = value
-                .as_str()
-                .ok_or_else(|| format!("argument '{argument}' must be a string"))?;
-            if let Some(max_length) = self.max_length {
-                if text.chars().count() > max_length {
+
+        fn matches(&self, argument: &str, value: &Value) -> Result<(), String> {
+            if self.min.is_some() || self.max.is_some() {
+                let number = value
+                    .as_f64()
+                    .ok_or_else(|| format!("argument '{argument}' must be a number"))?;
+                if let Some(min) = self.min {
+                    if number < min {
+                        return Err(format!("argument '{argument}' must be >= {min}"));
+                    }
+                }
+                if let Some(max) = self.max {
+                    if number > max {
+                        return Err(format!("argument '{argument}' must be <= {max}"));
+                    }
+                }
+            }
+            if self.max_length.is_some() || self.pattern.is_some() {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("argument '{argument}' must be a string"))?;
+                if let Some(max_length) = self.max_length {
+                    if text.chars().count() > max_length {
+                        return Err(format!(
+                            "argument '{argument}' must be at most {max_length} characters"
+                        ));
+                    }
+                }
+                if let Some(pattern) = &self.pattern {
+                    if !pattern.is_match(text) {
+                        return Err(format!(
+                            "argument '{argument}' does not match the required pattern"
+                        ));
+                    }
+                }
+            }
+            if let Some(allowed) = &self.allowed {
+                if !allowed.contains(value) {
                     return Err(format!(
-                        "argument '{argument}' must be at most {max_length} characters"
+                        "argument '{argument}' is not in the allowed values"
                     ));
                 }
             }
-            if let Some(pattern) = &self.pattern {
-                if !pattern.is_match(text) {
-                    return Err(format!(
-                        "argument '{argument}' does not match the required pattern"
-                    ));
+            if let Some(items) = &self.items {
+                let elements = value
+                    .as_array()
+                    .ok_or_else(|| format!("argument '{argument}' must be an array"))?;
+                for (index, element) in elements.iter().enumerate() {
+                    items.matches(&format!("{argument}[{index}]"), element)?;
                 }
             }
+            Ok(())
         }
-        if let Some(allowed) = &self.allowed {
-            if !allowed.contains(value) {
-                return Err(format!(
-                    "argument '{argument}' is not in the allowed values"
-                ));
-            }
-        }
-        if let Some(items) = &self.items {
-            let elements = value
-                .as_array()
-                .ok_or_else(|| format!("argument '{argument}' must be an array"))?;
-            for (index, element) in elements.iter().enumerate() {
-                items.matches(&format!("{argument}[{index}]"), element)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -909,40 +874,16 @@ pub struct RegoPolicy {
 
 #[cfg(feature = "rego")]
 impl RegoPolicy {
-    fn load_directory(path: &Path) -> Result<Self> {
-        let mut files = Vec::new();
-        for entry in std::fs::read_dir(path)
-            .with_context(|| format!("failed to read Rego policy directory {}", path.display()))?
-        {
-            let entry = entry.with_context(|| {
-                format!(
-                    "failed to read an entry in Rego policy directory {}",
-                    path.display()
-                )
-            })?;
-            let entry_path = entry.path();
-            if entry_path.is_file()
-                && entry_path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("rego"))
-            {
-                files.push(entry_path);
-            }
-        }
-        files.sort();
+    fn load(path: &Path) -> Result<Self> {
+        let files = policy_files(path)?;
         if files.is_empty() {
             bail!(
                 "Rego policy directory {} contains no .rego files",
                 path.display()
             );
         }
-        Self::load_files(&files)
-    }
-
-    fn load_files(paths: &[PathBuf]) -> Result<Self> {
         let mut engine = regorus::Engine::new();
-        for path in paths {
+        for path in &files {
             engine
                 .add_policy_from_file(path)
                 .with_context(|| format!("failed to load Rego policy {}", path.display()))?;
@@ -1003,7 +944,7 @@ mod tests {
         let policy = yaml_policy(
             r#"
 allow:
-  tools: [get_window_state, verify_state]
+  tools: [get_window_state, list_windows]
 deny:
   tools: [clipboard_read]
 "#,
@@ -1132,7 +1073,7 @@ allow:
         delivery_mode: { optional: true, allowed: [background] }
 "#,
         );
-        // run_script's app.click sends no delivery_mode.
+        // A call may leave out delivery_mode.
         assert_eq!(
             policy.evaluate(
                 "click",
@@ -1277,7 +1218,7 @@ allow if {
 "#,
         )
         .unwrap();
-        let policy = PolicyEngine::load(&path).unwrap().unwrap();
+        let policy = PolicyEngine::load(&path).unwrap();
         assert_eq!(
             policy.evaluate("get_window_state", &serde_json::json!({})),
             PolicyDecision::Allow
@@ -1310,7 +1251,7 @@ allow if {
             "package cua.policy\nallow if input.tool == \"get_window_state\"\n",
         )
         .unwrap();
-        let policy = PolicyEngine::load(dir.path()).unwrap().unwrap();
+        let policy = PolicyEngine::load(dir.path()).unwrap();
         assert_eq!(
             policy.evaluate("get_window_state", &serde_json::json!({})),
             PolicyDecision::Allow
@@ -1336,7 +1277,7 @@ allow if {
 "#,
         )
         .unwrap();
-        let policy = PolicyEngine::load(&path).unwrap().unwrap();
+        let policy = PolicyEngine::load(&path).unwrap();
         assert_eq!(
             policy.evaluate(
                 "click",

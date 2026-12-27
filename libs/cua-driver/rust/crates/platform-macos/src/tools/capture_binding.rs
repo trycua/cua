@@ -12,7 +12,7 @@ use cua_driver_core::{
         CaptureService, CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions,
         ScreenshotToActionTransform,
     },
-    protocol::ToolResult,
+    os_backend::{FrameSize, Refusal, WindowTarget},
 };
 use std::sync::Arc;
 
@@ -27,59 +27,58 @@ impl MacCaptureBindings {
 
     pub(super) fn publish_window(
         &self,
-        args: &serde_json::Value,
-        pid: i32,
-        window_id: u32,
+        call: &cua_driver_core::call::Call,
+        window: WindowTarget,
         png_bytes: Vec<u8>,
-        encoded_dimensions: (u32, u32),
-        native_dimensions: (u32, u32),
-    ) -> Result<String, ToolResult> {
+        size: FrameSize,
+    ) -> Result<String, Refusal> {
         let target = CaptureTarget::Window {
-            pid: u32::try_from(pid)
-                .map_err(|_| capture_error("invalid_target", "pid is negative"))?,
-            window_id: u64::from(window_id),
+            pid: window.pid.0,
+            window_id: window.window.0,
         };
-        self.publish(
-            args,
-            target,
-            png_bytes,
-            encoded_dimensions,
-            native_dimensions,
-        )
+        self.publish(call, target, png_bytes, size.delivered, size.original)
+            .map_err(|NotPublished { code, error }| {
+                Refusal::other(
+                    code,
+                    capture_error_message(error),
+                    serde_json::json!({ "effect": "refused" }),
+                )
+            })
     }
 
     pub(super) fn publish_desktop(
         &self,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         png_bytes: Vec<u8>,
         encoded_dimensions: (u32, u32),
         native_dimensions: (u32, u32),
-    ) -> Result<String, ToolResult> {
+    ) -> Result<String, Refusal> {
         self.publish(
-            args,
+            call,
             CaptureTarget::PrimaryDesktop,
             png_bytes,
             encoded_dimensions,
             native_dimensions,
         )
+        .map_err(|NotPublished { code, error }| capture_error(code, error))
     }
 
     fn publish(
         &self,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         target: CaptureTarget,
         png_bytes: Vec<u8>,
         encoded_dimensions: (u32, u32),
         native_dimensions: (u32, u32),
-    ) -> Result<String, ToolResult> {
+    ) -> Result<String, NotPublished> {
         let binding = self
             .service
-            .binding_from_args(args)
-            .map_err(|error| capture_error("capture_binding_failed", error))?;
+            .session_binding(call.session())
+            .map_err(|error| NotPublished::new("capture_binding_failed", error))?;
         let encoded = EncodedScreenshotDimensions::new(encoded_dimensions.0, encoded_dimensions.1)
-            .map_err(|error| capture_error("capture_publication_failed", error))?;
+            .map_err(|error| NotPublished::new("capture_publication_failed", error))?;
         let native = NativeActionDimensions::new(native_dimensions.0, native_dimensions.1)
-            .map_err(|error| capture_error("capture_publication_failed", error))?;
+            .map_err(|error| NotPublished::new("capture_publication_failed", error))?;
         let transform = scale_transform(encoded_dimensions, native_dimensions)?;
         self.service
             .publish(CapturePublication {
@@ -92,50 +91,52 @@ impl MacCaptureBindings {
                 session_generation: binding.session_generation(),
             })
             .map(|capture_id| capture_id.to_string())
-            .map_err(|error| capture_error("capture_publication_failed", error))
+            .map_err(|error| NotPublished::new("capture_publication_failed", error))
     }
 
     pub(super) fn admit_window_click(
         &self,
         capture_id: &str,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         pid: i32,
         window_id: u32,
-        x: f64,
-        y: f64,
-    ) -> Result<(f64, f64), ToolResult> {
+        native: (u32, u32),
+        point: (f64, f64),
+    ) -> Result<(f64, f64), Refusal> {
         let target = CaptureTarget::Window {
             pid: u32::try_from(pid)
                 .map_err(|_| capture_error("invalid_target", "pid is negative"))?,
             window_id: u64::from(window_id),
         };
-        self.admit(capture_id, args, target, x, y)
+        let current = NativeActionDimensions::new(native.0, native.1)
+            .map_err(|error| capture_error("capture_target_mismatch", error))?;
+        self.admit_with_live_dimensions(capture_id, call, target, current, point.0, point.1)
     }
 
     pub(super) fn admit_desktop_click(
         &self,
         capture_id: &str,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         x: f64,
         y: f64,
-    ) -> Result<(f64, f64), ToolResult> {
-        self.admit(capture_id, args, CaptureTarget::PrimaryDesktop, x, y)
-    }
-
-    fn admit(
-        &self,
-        capture_id: &str,
-        args: &serde_json::Value,
-        target: CaptureTarget,
-        x: f64,
-        y: f64,
-    ) -> Result<(f64, f64), ToolResult> {
-        let current_native_action_dimensions = live_action_dimensions(&target)?;
+    ) -> Result<(f64, f64), Refusal> {
+        let (width, height, _) = super::get_desktop_state::main_screen_size().ok_or_else(|| {
+            capture_error("capture_target_mismatch", "primary display is unavailable")
+        })?;
+        let native = NativeActionDimensions::new(
+            u32::try_from(width).map_err(|_| {
+                capture_error("capture_target_mismatch", "display width is out of range")
+            })?,
+            u32::try_from(height).map_err(|_| {
+                capture_error("capture_target_mismatch", "display height is out of range")
+            })?,
+        )
+        .map_err(|error| capture_error("capture_target_mismatch", error))?;
         self.admit_with_live_dimensions(
             capture_id,
-            args,
-            target,
-            current_native_action_dimensions,
+            call,
+            CaptureTarget::PrimaryDesktop,
+            native,
             x,
             y,
         )
@@ -144,15 +145,15 @@ impl MacCaptureBindings {
     fn admit_with_live_dimensions(
         &self,
         capture_id: &str,
-        args: &serde_json::Value,
+        call: &cua_driver_core::call::Call,
         target: CaptureTarget,
         current_native_action_dimensions: NativeActionDimensions,
         x: f64,
         y: f64,
-    ) -> Result<(f64, f64), ToolResult> {
+    ) -> Result<(f64, f64), Refusal> {
         let binding = self
             .service
-            .binding_from_args(args)
+            .session_binding(call.session())
             .map_err(|error| capture_error("capture_binding_failed", error))?;
         let parsed = capture_id
             .parse()
@@ -179,60 +180,26 @@ impl MacCaptureBindings {
     }
 }
 
-fn live_action_dimensions(target: &CaptureTarget) -> Result<NativeActionDimensions, ToolResult> {
-    let (width, height) = match target {
-        CaptureTarget::Window { pid, window_id } => {
-            let pid = i32::try_from(*pid)
-                .map_err(|_| capture_error("capture_target_mismatch", "pid is out of range"))?;
-            let window_id = u32::try_from(*window_id).map_err(|_| {
-                capture_error("capture_target_mismatch", "window id is out of range")
-            })?;
-            if crate::windows::resolve_window_owner(pid, window_id)
-                != crate::windows::WindowOwner::SamePid
-            {
-                return Err(capture_error(
-                    "capture_target_mismatch",
-                    "native window identity changed after capture",
-                ));
-            }
-            let png = crate::capture::screenshot_window_bytes(window_id).map_err(|error| {
-                capture_error(
-                    "capture_target_mismatch",
-                    format!("live window capture failed: {error}"),
-                )
-            })?;
-            crate::capture::png_dimensions(&png).map_err(|error| {
-                capture_error(
-                    "capture_target_mismatch",
-                    format!("live window dimensions failed: {error}"),
-                )
-            })?
-        }
-        CaptureTarget::PrimaryDesktop => {
-            let (width, height, _) =
-                super::get_desktop_state::main_screen_size().ok_or_else(|| {
-                    capture_error("capture_target_mismatch", "primary display is unavailable")
-                })?;
-            (
-                u32::try_from(width).map_err(|_| {
-                    capture_error("capture_target_mismatch", "display width is out of range")
-                })?,
-                u32::try_from(height).map_err(|_| {
-                    capture_error("capture_target_mismatch", "display height is out of range")
-                })?,
-            )
-        }
-    };
-    NativeActionDimensions::new(width, height)
-        .map_err(|error| capture_error("capture_target_mismatch", error))
+/// Why a capture was not registered.
+#[derive(Debug)]
+struct NotPublished {
+    code: &'static str,
+    error: String,
+}
+
+impl NotPublished {
+    fn new(code: &'static str, error: impl std::fmt::Display) -> Self {
+        let error = error.to_string();
+        Self { code, error }
+    }
 }
 
 fn scale_transform(
     encoded: (u32, u32),
     native: (u32, u32),
-) -> Result<ScreenshotToActionTransform, ToolResult> {
+) -> Result<ScreenshotToActionTransform, NotPublished> {
     if encoded.0 == 0 || encoded.1 == 0 || native.0 == 0 || native.1 == 0 {
-        return Err(capture_error(
+        return Err(NotPublished::new(
             "capture_publication_failed",
             "capture dimensions must be non-zero",
         ));
@@ -245,39 +212,38 @@ fn scale_transform(
         0.0,
         0.0,
     )
-    .map_err(|error| capture_error("capture_publication_failed", error))
+    .map_err(|error| NotPublished::new("capture_publication_failed", error))
 }
 
-fn admission_refusal(error: CaptureActionError) -> ToolResult {
+fn admission_refusal(error: CaptureActionError) -> Refusal {
     let Some(hint) = error.session_hint() else {
         return capture_error(error.wire_code(), error);
     };
-    ToolResult::error(format!(
-        "capture binding failed: {error}. Not dispatching click. {hint}"
-    ))
-    .with_structured(serde_json::json!({
-        "code": error.wire_code(),
-        "effect": "refused",
-        "hint": hint
-    }))
+    Refusal::other(
+        error.wire_code(),
+        format!("capture binding failed: {error}. Not dispatching click. {hint}"),
+        serde_json::json!({"effect": "refused", "hint": hint}),
+    )
 }
 
-fn capture_error(code: &str, error: impl std::fmt::Display) -> ToolResult {
-    ToolResult::error(format!(
-        "capture binding failed: {error}. Not dispatching click."
-    ))
-    .with_structured(serde_json::json!({
-        "code": code,
-        "effect": "refused"
-    }))
+fn capture_error_message(error: impl std::fmt::Display) -> String {
+    format!("capture binding failed: {error}. Not dispatching click.")
+}
+
+fn capture_error(code: &'static str, error: impl std::fmt::Display) -> Refusal {
+    Refusal::other(
+        code,
+        capture_error_message(error),
+        serde_json::json!({"effect": "refused"}),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args(session: &str) -> serde_json::Value {
-        serde_json::json!({ "_session_id": session })
+    fn args(session: &str) -> cua_driver_core::call::Call {
+        cua_driver_core::call::Call::parse(&serde_json::json!({ "_session_id": session }))
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
@@ -292,11 +258,11 @@ mod tests {
     fn admit_desktop(
         bindings: &MacCaptureBindings,
         capture_id: &str,
-        args: &serde_json::Value,
+        args: &cua_driver_core::call::Call,
         x: f64,
         y: f64,
         native: (u32, u32),
-    ) -> Result<(f64, f64), ToolResult> {
+    ) -> Result<(f64, f64), Refusal> {
         bindings.admit_with_live_dimensions(
             capture_id,
             args,
@@ -310,12 +276,12 @@ mod tests {
     fn admit_window(
         bindings: &MacCaptureBindings,
         capture_id: &str,
-        args: &serde_json::Value,
+        args: &cua_driver_core::call::Call,
         (pid, window_id): (u32, u64),
         x: f64,
         y: f64,
         native: (u32, u32),
-    ) -> Result<(f64, f64), ToolResult> {
+    ) -> Result<(f64, f64), Refusal> {
         bindings.admit_with_live_dimensions(
             capture_id,
             args,
@@ -343,10 +309,7 @@ mod tests {
     #[test]
     fn zero_sized_capture_is_refused() {
         let error = scale_transform((0, 100), (100, 100)).unwrap_err();
-        assert_eq!(
-            error.structured_content.unwrap()["code"],
-            "capture_publication_failed"
-        );
+        assert_eq!(error.code, "capture_publication_failed");
     }
 
     #[test]
@@ -358,7 +321,7 @@ mod tests {
         let capture_id = bindings
             .publish_desktop(&args, png.clone(), (2, 2), (2, 2))
             .unwrap();
-        let binding = service.binding_from_args(&args).unwrap();
+        let binding = service.session_binding(args.session()).unwrap();
         let capture = service
             .read_for_perception(capture_id.parse().unwrap(), &binding)
             .unwrap();
@@ -381,13 +344,13 @@ mod tests {
         }
         assert!(!dispatched);
         assert_eq!(
-            mismatch.unwrap_err().structured_content.unwrap()["code"],
+            mismatch.unwrap_err().fields()["code"],
             "capture_target_mismatch"
         );
 
         let invalid = admit_desktop(&bindings, &capture_id, &args, 5.0, 1.0, (2, 2));
         assert_eq!(
-            invalid.unwrap_err().structured_content.unwrap()["code"],
+            invalid.unwrap_err().fields()["code"],
             "capture_coordinate_invalid"
         );
 
@@ -398,8 +361,7 @@ mod tests {
         assert_eq!(
             admit_desktop(&bindings, &capture_id, &args, 2.0, 2.0, (2, 2))
                 .unwrap_err()
-                .structured_content
-                .unwrap()["code"],
+                .fields()["code"],
             "capture_not_found"
         );
     }
@@ -421,7 +383,7 @@ mod tests {
             (2, 2),
         )
         .unwrap_err();
-        let structured = error.structured_content.unwrap();
+        let structured = error.fields();
         assert_eq!(structured["code"], "capture_generation_mismatch");
         assert_eq!(
             structured["hint"],
@@ -439,7 +401,7 @@ mod tests {
             .unwrap();
         bindings.retire_session("retired-session");
         let error = admit_desktop(&bindings, &capture_id, &args, 1.0, 1.0, (2, 2)).unwrap_err();
-        let structured = error.structured_content.unwrap();
+        let structured = error.fields();
         assert_eq!(structured["code"], "capture_not_found");
         assert_eq!(
             structured["hint"],
@@ -453,7 +415,15 @@ mod tests {
         let bindings = MacCaptureBindings::new(service.clone());
         let args = args("resize-session");
         let capture_id = bindings
-            .publish_window(&args, 8, 13, png(4, 3), (4, 3), (8, 6))
+            .publish_window(
+                &args,
+                WindowTarget::new(8, 13),
+                png(4, 3),
+                FrameSize {
+                    delivered: (4, 3),
+                    original: (8, 6),
+                },
+            )
             .unwrap();
         let mut dispatches = 0;
         let refusal = admit_window(&bindings, &capture_id, &args, (8, 13), 1.25, 1.5, (9, 6));
@@ -462,7 +432,7 @@ mod tests {
         }
         assert_eq!(dispatches, 0);
         assert_eq!(
-            refusal.unwrap_err().structured_content.unwrap()["code"],
+            refusal.unwrap_err().fields()["code"],
             "capture_frame_mismatch"
         );
         assert_eq!(
@@ -472,7 +442,7 @@ mod tests {
         assert!(service
             .read_for_perception(
                 service.parse_capture_id(&capture_id).unwrap(),
-                &service.binding_from_args(&args).unwrap()
+                &service.session_binding(args.session()).unwrap()
             )
             .is_err());
     }

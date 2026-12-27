@@ -9,8 +9,9 @@ session it runs in, so the driver finds it the way it finds any application.
 the test names: GTK reads UTF-8 bytes, Qt resizes the string to exactly that
 many UTF-16 units, and with no toolkit the property is absent. Offsets follow
 the toolkit too: Qt's bridge hands out and takes QString indices, which are
-UTF-16 units, while the others count characters. The test reads the text, caret
-and calls back over stdin/stdout, not over AT-SPI.
+UTF-16 units, while the others count characters. The editable is multi-line
+unless the test asks for a single-line one. The test reads the text, caret and
+calls back over stdin/stdout, not over AT-SPI.
 """
 
 import json
@@ -34,7 +35,8 @@ T = "org.a11y.atspi.Text"
 E = "org.a11y.atspi.EditableText"
 ROOT = "/org/a11y/atspi/accessible/root"
 ENTRY = "/org/a11y/atspi/accessible/entry"
-state: dict[str, Any] = dict(text="", caret=0, mode="reject", toolkit=None, sets=0, inserts=[])
+state: dict[str, Any] = dict(text="", caret=0, mode="reject", toolkit=None, multiline=True, sets=0, inserts=[])
+MULTI_LINE = 1 << 17
 
 
 def unknown_property():
@@ -87,7 +89,8 @@ class Accessible(dbus.service.Object):
 
     @dbus.service.method(A, in_signature="", out_signature="au")
     def GetState(self):
-        return [256 | (1 << 30), 0]  # Enabled and Showing; not focused.
+        states = 256 | (1 << 30)  # Enabled and Showing; not focused.
+        return [states | (MULTI_LINE if state["multiline"] and not self.root else 0), 0]
 
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
     def Get(self, interface, prop):
@@ -156,6 +159,7 @@ def command(source, condition):
             caret=request.get("caret", 0),
             mode=request.get("mode", "reject"),
             toolkit=request["toolkit"],
+            multiline=request.get("multiline", True),
             sets=0,
             inserts=[],
         )

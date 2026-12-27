@@ -39,8 +39,7 @@ protocol_media_test::recording_session | Captures the whole display with screenc
 protocol_session_test::concurrent_multi_driver_isolation | Draws the agent-cursor overlay window on the real display; manual disposable-desktop run only
 protocol_session_test::session_owned_cursor_state_is_independent | Draws the agent-cursor overlay window on the real display; manual disposable-desktop run only
 protocol_session_test::overlay_hover_stays_alive | Draws the agent-cursor overlay window on the real display; manual disposable-desktop run only
-protocol_schema_test::cursor_motion_knobs_are_applied | Ignored on macOS only, where the knobs need the overlay window on the real display; ci-rust-linux runs it unignored
-transport_config_persistence_test::cli_set_config_visible_across_daemon_backed_invocations | Mutates the real per-user driver config through a daemon-backed CLI; manual only
+protocol_schema_test::cursor_settings_are_applied | Ignored on macOS only, where the settings need the overlay window on the real display; ci-rust-linux runs it unignored
 private_worker_test::service_untrusted_child_probe | Subprocess probe that the routed private_worker_test parent spawns itself; never a standalone row
 authorized_live_jev_use_demo_test::authorized_live_jev_no_matching_action_control | Needs the reviewed live Jev chooser and a protected credential; Actions deliberately runs only the mock chooser
 authorized_live_jev_use_demo_test::authorized_visual_only_primary_desktop_demo | Needs the reviewed live Jev chooser and a protected credential; its dispatch workflow (authorized-live-jev-use-demo) was removed in CUA-3571, so manual only
@@ -54,3 +53,4 @@ installed_app_notepad_windows_test::background_key_chord_is_refused_without_typi
 # Run each test in a fresh process; exact commands and host limitation are in docs/test-harnesses-guide.md.
 platform-macos::native_layout_repairs_an_unwanted_mirror_set | Manual disposable macOS desktop: temporarily mirrors the physical screen to a virtual display to reproduce #9185; restores the captured layout on exit
 platform-macos::native_layout_multiple_displays_preserve_the_primary_and_cleanup | Manual disposable macOS desktop: creates two virtual displays and verifies independent placement, the unchanged primary screen, and cleanup
+platform-macos::native_layout_reuses_serial_after_teardown | Manual disposable macOS desktop: recreates a virtual display on a released serial and verifies the new size, no mirroring, and the unchanged physical layout

@@ -15,9 +15,19 @@ use cua_volume::backend::{Backend, Condition};
 use cua_volume::replica::simnet::Impair;
 use cua_volume::replica::{Config, Durability, PowerEvent};
 
+/// Fast ticks for simulations, with enough slack on `ack_wait` and the silence
+/// floor that real disk syncs on a busy runner do not look like a slow or dead
+/// peer.
+fn disk_tolerant_fast() -> Config {
+    let mut cfg = Config::fast();
+    cfg.ack_wait = Duration::from_secs(2);
+    cfg.timing.floor = Duration::from_secs(2);
+    cfg
+}
+
 #[tokio::test]
 async fn two_machines_agree_on_an_owner_and_hold_two_copies() {
-    let sim = Sim::new(&[("studio", 9000), ("laptop", 2000)]).await;
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], disk_tolerant_fast()).await;
     // Both started alone with a volume of their own; the less reliable one
     // joins the other's and the more reliable owns it.
     group_ready(&sim, "studio").await;
@@ -57,7 +67,7 @@ async fn two_machines_agree_on_an_owner_and_hold_two_copies() {
 
 #[tokio::test]
 async fn a_write_on_the_laptop_goes_through_the_owner_and_both_see_it() {
-    let sim = Sim::new(&[("studio", 9000), ("laptop", 2000)]).await;
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], disk_tolerant_fast()).await;
     group_ready(&sim, "studio").await;
     let laptop = sim.get("laptop");
     let (meta, d) = laptop
@@ -853,7 +863,7 @@ async fn a_flaky_laptop_never_takes_the_volume_from_the_studio() {
 /// duplicated; writes from either side stay quick afterwards.
 #[tokio::test]
 async fn a_new_studio_joins_a_laptop_that_already_has_files() {
-    let mut sim = Sim::new(&[("laptop", 2000)]).await;
+    let mut sim = Sim::with(&[("laptop", 2000)], disk_tolerant_fast()).await;
     let laptop_files = [
         ("agents/ada/old-1.txt", "one"),
         ("agents/ada/old-2.txt", "two"),
@@ -876,10 +886,19 @@ async fn a_new_studio_joins_a_laptop_that_already_has_files() {
     let dir = tempfile::tempdir().unwrap();
     sim.boot("studio", dir).await;
     group_ready(&sim, "studio").await;
+    // Wait until the studio holds all three files and the laptop has
+    // acknowledged the studio's replicated log records, so the follow-up write
+    // does not queue behind the join batch.
     eventually("the laptop's files are on the studio, once", 20, || async {
+        let studio = sim.get("studio").node.status().await;
+        let laptop = sim.get("laptop").node.status().await;
         heads(sim.get("studio")).await.len() == 3
             && converged(&sim, &["studio", "laptop"]).await
-            && sim.get("laptop").node.status().await.pending.is_empty()
+            && laptop.pending.is_empty()
+            && studio.i_own
+            && studio.unreplicated == 0
+            && studio.peers.iter().all(|p| p.connected && p.health == "up")
+            && laptop.peers.iter().all(|p| p.connected && p.health == "up")
     })
     .await;
     for (k, v) in laptop_files {
@@ -888,47 +907,93 @@ async fn a_new_studio_joins_a_laptop_that_already_has_files() {
             v.as_bytes()
         );
     }
-    // A write from the laptop is not held up by the arrival.
-    let t = Instant::now();
-    let (_, d) = sim
+    // A write from the laptop replicates within ack_wait without stalling or
+    // falling back to local-only or pending.
+    let (meta, d) = sim
         .get("laptop")
         .backend
         .put_durable("agents/ada/new.txt", b"n".to_vec(), Condition::None)
         .await
         .unwrap();
     assert_eq!(d, Durability::Replicated(2));
-    assert!(
-        t.elapsed() < Duration::from_millis(600),
-        "slow after joining: {:?}",
-        t.elapsed()
+    assert_eq!(
+        sim.get("studio")
+            .store
+            .head("agents/ada/new.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        meta.version
     );
+    assert_eq!(
+        sim.get("laptop")
+            .store
+            .head("agents/ada/new.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        meta.version
+    );
+    assert!(sim.get("laptop").node.status().await.pending.is_empty());
     // And in the other direction.
-    let t = Instant::now();
-    sim.get("studio")
+    let (meta2, d2) = sim
+        .get("studio")
         .backend
-        .put("agents/ada/new2.txt", b"n".to_vec(), Condition::None)
+        .put_durable("agents/ada/new2.txt", b"n".to_vec(), Condition::None)
         .await
         .unwrap();
-    assert!(t.elapsed() < Duration::from_millis(600));
+    assert_eq!(d2, Durability::Replicated(2));
+    assert_eq!(
+        sim.get("laptop")
+            .store
+            .head("agents/ada/new2.txt")
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        meta2.version
+    );
+    assert_eq!(sim.get("studio").node.status().await.unreplicated, 0);
     sim.shutdown().await;
 }
 
 /// A laptop that vanishes without a goodbye (a dead battery, a dropped
 /// link) is waited for at most twice: after two writes whose second copy
 /// never came, the studio stops waiting until the laptop answers again.
+///
+/// The waits are counted, not timed: how long a write takes is mostly the
+/// disk's doing.
 #[tokio::test]
 async fn a_laptop_that_vanishes_without_a_goodbye_costs_the_studio_two_waits() {
-    let sim = Sim::new(&[("studio", 9000), ("laptop", 2000)]).await;
+    let mut cfg = Config::fast();
+    // Long enough that a slow disk does not pass for a laptop too slow to
+    // wait for.
+    cfg.ack_wait = Duration::from_secs(2);
+    // The failure detector stays out of it: only the missed acknowledgements
+    // can end the waiting.
+    cfg.timing.floor = Duration::from_secs(120);
+    let ack_wait = cfg.ack_wait;
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], cfg).await;
     group_ready(&sim, "studio").await;
     let studio = sim.get("studio");
-    studio
-        .backend
-        .put("agents/ada/warm.txt", b"w".to_vec(), Condition::None)
-        .await
-        .unwrap();
+    let put = async |key: &str| {
+        studio
+            .backend
+            .put_durable(key, vec![b'v'; 100], Condition::None)
+            .await
+            .unwrap()
+            .1
+    };
+    eventually("the laptop acknowledges promptly", 30, || async {
+        let t = Instant::now();
+        put("agents/ada/warm.txt").await == Durability::Replicated(2) && t.elapsed() < ack_wait / 4
+    })
+    .await;
     sim.get("laptop").node.freeze(true);
     // A stopped process behind an open connection: nothing arrives, nothing
-    // is reset (the link stays open until the detector gives up on it).
+    // is reset.
     sim.net.set_both(
         "studio",
         "laptop",
@@ -937,31 +1002,32 @@ async fn a_laptop_that_vanishes_without_a_goodbye_costs_the_studio_two_waits() {
             ..Default::default()
         },
     );
-    let t = Instant::now();
-    let mut durs = vec![];
+    let before = studio.node.ack_waits();
+    let mut waits = vec![];
     for i in 0..12 {
-        let t1 = Instant::now();
-        studio
-            .backend
-            .put(
-                &format!("agents/ada/v-{i}.txt"),
-                vec![b'v'; 100],
-                Condition::None,
-            )
-            .await
-            .unwrap();
-        durs.push(t1.elapsed());
+        let d = put(&format!("agents/ada/v-{i}.txt")).await;
+        assert_eq!(d, Durability::Local(1), "write {i}");
+        waits.push(studio.node.ack_waits() - before);
     }
-    let ack_wait = Config::fast().ack_wait;
-    assert!(
-        t.elapsed() < ack_wait * 2 + Duration::from_millis(1500),
-        "12 writes took {:?} ({durs:?})",
-        t.elapsed()
+    assert_eq!(waits, [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]);
+    assert_eq!(
+        studio.node.status().await.peers[0].health,
+        "up",
+        "the detector ended the waiting, not the missed acknowledgements"
     );
-    assert!(
-        durs[4..].iter().all(|d| *d < Duration::from_millis(200)),
-        "{durs:?}"
-    );
+    // It answers again, and is waited for again.
+    sim.get("laptop").node.freeze(false);
+    sim.heal("studio", "laptop");
+    eventually(
+        "new writes wait for the laptop again and it holds them",
+        30,
+        || async {
+            let before = studio.node.ack_waits();
+            put("agents/ada/back.txt").await == Durability::Replicated(2)
+                && studio.node.ack_waits() > before
+        },
+    )
+    .await;
     sim.shutdown().await;
 }
 

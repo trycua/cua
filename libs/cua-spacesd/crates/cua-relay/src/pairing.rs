@@ -26,7 +26,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
@@ -536,11 +537,7 @@ pub const PHONE_NO_PAIRING: &str =
     "a phone cannot add a computer: do it from a computer already in your account";
 
 fn error(e: PairingError) -> Response {
-    (
-        e.status(),
-        Json(serde_json::json!({"error": e.to_string()})),
-    )
-        .into_response()
+    crate::api::error(e.status(), e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -565,9 +562,7 @@ async fn account(
     headers: &HeaderMap,
 ) -> Result<(Identity, Option<String>, bool), Response> {
     let (who, gate) = crate::api::account_caller(relay, headers).await?;
-    let gate = gate.map_err(|m| {
-        (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": m}))).into_response()
-    })?;
+    let gate = gate.map_err(|m| crate::api::error(StatusCode::FORBIDDEN, m))?;
     let proven = matches!(
         gate,
         crate::device_api::Gate::Device(_) | crate::device_api::Gate::Off
@@ -575,15 +570,34 @@ async fn account(
     Ok((who, gate.device().map(str::to_owned), proven))
 }
 
+struct PairingCaller {
+    who: Identity,
+    device: Option<String>,
+    proven: bool,
+}
+
+impl FromRequestParts<Relay> for PairingCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let (who, device, proven) = account(state, &parts.headers).await?;
+        Ok(Self {
+            who,
+            device,
+            proven,
+        })
+    }
+}
+
 async fn mint(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PairingCaller {
+        who,
+        device,
+        proven,
+    }: PairingCaller,
     Json(body): Json<MintBody>,
 ) -> Response {
-    let (who, device, proven) = match account(&relay, &headers).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
     // A code adds a computer to the account as proven. A phone adds none: a
     // computer is added from a computer already in the account (a stolen phone,
     // on any sign-in, must not be able to plant one).
@@ -645,11 +659,7 @@ async fn mint(
     }
 }
 
-async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let (who, _, _) = match account(&relay, &headers).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
+async fn list(State(relay): State<Relay>, PairingCaller { who, .. }: PairingCaller) -> Response {
     let now = now_secs();
     let codes: Vec<_> = relay
         .pairing
@@ -662,13 +672,9 @@ async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
 
 async fn revoke(
     State(relay): State<Relay>,
+    PairingCaller { who, device, .. }: PairingCaller,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Response {
-    let (who, device, _) = match account(&relay, &headers).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
     match relay.pairing.revoke(&who.account, &id).await {
         Ok(record) => {
             if record.revoked_at.is_some() {

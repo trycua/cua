@@ -4,20 +4,20 @@
 //! Window scroll pixels use the same screenshot context as pixel clicks.
 
 use cua_driver_core::{
-    protocol::ToolResult,
-    snapshot_store::{SnapshotPayload, SnapshotStore},
+    call::Call,
+    observations::{Observations, SnapshotPayload},
+    os_backend::Refusal,
 };
-use serde_json::Value;
 
 pub(super) fn window_bitmap_point<S: SnapshotPayload>(
-    snapshots: &SnapshotStore<S>,
-    args: &Value,
+    snapshots: &Observations<S>,
+    call: &Call,
     pid: u32,
     window_id: u64,
     x: f64,
     y: f64,
-) -> Result<(i32, i32), ToolResult> {
-    let ratio = snapshots.screenshot_scale(pid as i32, Some(window_id), args)?;
+) -> Result<(i32, i32), Refusal> {
+    let ratio = snapshots.screenshot_scale(pid as i32, Some(window_id), call)?;
     Ok(((x * ratio) as i32, (y * ratio) as i32))
 }
 
@@ -37,13 +37,13 @@ mod tests {
         }
     }
 
-    fn args(session: &str) -> Value {
-        json!({"_session_id": session})
+    fn args(session: &str) -> Call {
+        Call::parse(&json!({"_session_id": session}))
     }
 
     #[test]
     fn native_size_scroll_preserves_fractional_pixel_cast() {
-        let snapshots = SnapshotStore::new();
+        let snapshots = Observations::new();
         snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(1.0));
         assert_eq!(
             window_bitmap_point(&snapshots, &args("a"), 42, 7, 1000.75, 650.25).unwrap(),
@@ -53,7 +53,7 @@ mod tests {
 
     #[test]
     fn scroll_uses_the_selected_window_and_session() {
-        let snapshots = SnapshotStore::new();
+        let snapshots = Observations::new();
         snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(2.0));
         snapshots.publish_for_session(42, 8, Empty, Some("b"), Some(3.0));
         assert_eq!(
@@ -68,21 +68,18 @@ mod tests {
 
     #[test]
     fn scroll_refuses_missing_or_foreign_screenshot_context() {
-        let snapshots = SnapshotStore::<Empty>::new();
+        let snapshots = Observations::<Empty>::new();
         let refusal = window_bitmap_point(&snapshots, &args("a"), 42, 7, 10.0, 20.0).unwrap_err();
-        assert_eq!(
-            refusal.structured_content.unwrap()["code"],
-            "screenshot_context_missing"
-        );
+        assert_eq!(refusal.code(), Some("screenshot_context_missing"));
         snapshots.publish_for_session(42, 7, Empty, Some("b"), Some(2.0));
         assert!(window_bitmap_point(&snapshots, &args("a"), 42, 7, 10.0, 20.0).is_err());
     }
 
     #[test]
     fn trusted_native_pixels_are_not_scaled_twice() {
-        let snapshots = SnapshotStore::new();
+        let snapshots = Observations::new();
         snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(2.0));
-        let native = json!({"_session_id":"a", "_native_window_pixels":true});
+        let native = Call::parse(&json!({"_session_id":"a", "_native_window_pixels":true}));
         assert_eq!(
             window_bitmap_point(&snapshots, &native, 42, 7, 10.0, 20.0).unwrap(),
             (10, 20)

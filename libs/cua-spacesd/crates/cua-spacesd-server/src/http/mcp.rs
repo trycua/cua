@@ -235,8 +235,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolProvider for Sessions {
-        fn tools_list(&self) -> Value {
-            json!({"tools": []})
+        async fn tools_list(&self) -> Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+            std::borrow::Cow::Owned(json!({"tools": []}))
         }
 
         async fn invoke_tool(&self, _name: &str, arguments: Value) -> Result<Value, String> {
@@ -269,7 +273,7 @@ mod tests {
             headers.insert(AGENT_SESSION_HEADER, HeaderValue::from_str(a).unwrap());
         }
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "click", "arguments": {"button": "none", "x": 10, "y": 10}}});
+            "params": {"name": "hover", "arguments": {"x": 10, "y": 10}}});
         let response = handle(
             State(state.clone()),
             Method::POST,
@@ -344,7 +348,7 @@ mod tests {
         let mut registry = cua_driver_core::tool::ToolRegistry::new();
         registry.register(Box::new(CursorTool {
             def: cua_driver_core::tool::ToolDef {
-                name: "click".into(),
+                name: "hover".into(),
                 description: "test cursor".into(),
                 input_schema: json!({"type": "object"}),
                 read_only: true,

@@ -58,9 +58,8 @@ without a desktop or permission prompt.
 
 ## Negative control
 
-In an isolated checkout, change only the call inside `focus_exact_window` from
-`focus_ax_window_with_thread_affinity(pid, window_id)` to
-`focus_ax_window(pid, window_id)`. Package that build under a different test
+In an isolated checkout, change only `focus_exact_window`: replace its
+`run_ax_mutation` call with a direct `focus_ax_window(pid, window_id)`. Package that build under a different test
 bundle identifier and obtain its own normal Accessibility grant. Restore the
 source mutation before returning to the candidate.
 

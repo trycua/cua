@@ -57,6 +57,7 @@ mod linux_wayland;
 pub(crate) mod linux_x11;
 mod tool_input;
 
+use cua_driver_core::driver_surface::DriverSurface;
 use cua_driver_core::protocol::{Content, ToolResult};
 use cua_driver_core::tool::ToolRegistry;
 use cua_media_protocol::{
@@ -126,7 +127,8 @@ pub(crate) fn human_input_arguments(
 /// target's action capabilities so cua-spacesd accepts these tools over the action
 /// channel; each is a background-safe guarantee (see `action_guarantee`).
 #[cfg(target_os = "linux")]
-const LINUX_INPUT_ACTIONS: &[&str] = &["click", "scroll", "drag", "press_key", "type_text"];
+const LINUX_INPUT_ACTIONS: &[&str] =
+    &["click", "hover", "scroll", "drag", "press_key", "type_text"];
 #[cfg(target_os = "macos")]
 const MAX_NATIVE_APP_ICON_BYTES: u64 = 8 * 1024 * 1024;
 type NativeGeometryCallback = Arc<dyn Fn(u32, u32) + Send + Sync>;
@@ -700,7 +702,7 @@ pub fn host_cursor_shape() -> cua_media_protocol::CursorShape {
 /// agents indistinguishable. Keying presence by the driver's own cursor id is
 /// what makes N simultaneous agents render as N distinct cursors.
 ///
-/// The color is `cursor_overlay::session_fill_hex`, the exact function the
+/// The color is `cursor_overlay::session_fill`, the exact function the
 /// driver's own desktop overlay uses to tint that session's cursor, so one
 /// agent is the same color on the origin desktop and in the window stream.
 /// It is derived from the id rather than agent-supplied, so an agent cannot
@@ -717,8 +719,13 @@ fn agent_cursor_identity(cursor_id: &str) -> (String, String, String) {
     (
         format!("{AGENT_CURSOR_USER_ID}:{cursor_id}"),
         format!("{AGENT_CURSOR_NAME} {cursor_id}"),
-        cursor_overlay::session_fill_hex(cursor_id),
+        session_fill_hex(cursor_id),
     )
+}
+
+fn session_fill_hex(session: &str) -> String {
+    let [r, g, b] = cursor_overlay::session_fill(session);
+    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 #[cfg(test)]
@@ -757,7 +764,7 @@ mod agent_cursor_identity_tests {
     fn color_matches_the_driver_desktop_overlay_fill() {
         assert_eq!(
             agent_cursor_identity("crimson").2,
-            cursor_overlay::session_fill_hex("crimson")
+            super::session_fill_hex("crimson")
         );
     }
 }
@@ -786,8 +793,8 @@ pub struct CuaDisplayProvider(#[allow(dead_code)] Arc<CuaProviderInner>);
 
 const DISPLAY_KEY_PREFIX: &str = "display:";
 
-/// Whether the desktop is a Hyprland (Wayland) session, which the X11
-/// backends cannot see into (see [`linux_wayland`]).
+/// Whether the desktop is a supported Wayland session (Hyprland or niri),
+/// which the X11 backends cannot see into (see [`linux_wayland`]).
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_session() -> bool {
     linux_wayland::active()
@@ -899,10 +906,10 @@ pub struct CuaProviderBundle {
     pub presence: Arc<CuaPresenceOverlay>,
     pub displays: Arc<CuaDisplayProvider>,
     pub launcher: Arc<CuaAppLauncher>,
-    /// The embedded cua-driver tool registry, so an embedder (cua-spacesd) can serve
+    /// The embedded cua-driver, so an embedder (cua-spacesd) can serve
     /// cua-driver's own MCP over it — driving THIS process's cua-driver, whose
-    /// cursor moves fire the cursor hook.
-    pub registry: Arc<cua_driver_core::tool::ToolRegistry>,
+    /// cursor moves fire the cursor hook. It ends driver sessions left idle.
+    pub driver: Arc<DriverSurface>,
 }
 
 /// Stable, server-side application selection. The `Id` value maps to a
@@ -968,25 +975,10 @@ impl CuaProviderBundle {
                 "application selector must not be empty",
             ));
         }
-        // Build under the runtime scope the registry's own invocations run in
-        // (the process authorization's legacy context), as cua-driver-sdk
-        // does: element caches remember the scope they were created in, and
-        // a mismatch refuses every element token they hand out.
-        let scope = cua_driver_core::session_authorization::configured_registry()
-            .and_then(|registry| registry.legacy_context())
-            .map(|context| context.runtime_scope_key());
-        let registry = match scope {
-            Ok(scope) => cua_driver_core::tool::with_runtime_scope(scope, platform_registry)?,
-            Err(error) => {
-                tracing::warn!(%error, "no driver authorization context; element tokens use the legacy scope");
-                platform_registry()?
-            }
-        };
-        let registry = Arc::new(registry);
-        registry.init_self_weak();
+        let driver = DriverSurface::for_process(platform_registry)?;
         let inner = Arc::new(CuaProviderInner {
             catalog: Mutex::new(TargetCatalog::default()),
-            registry,
+            registry: driver.registry().clone(),
             next_snapshot: AtomicU32::new(1),
             coordinate_session_configured: AtomicBool::new(false),
             human_sessions_configured: Mutex::new(std::collections::HashSet::new()),
@@ -1005,7 +997,6 @@ impl CuaProviderBundle {
                 hook_inner.on_cursor_event(ev)
             });
         }
-        let registry = inner.registry.clone();
         Ok(Self {
             targets: Arc::new(CuaTargetProvider(inner.clone())),
             captures: Arc::new(CuaCaptureProvider(inner.clone())),
@@ -1016,7 +1007,7 @@ impl CuaProviderBundle {
             presence: Arc::new(CuaPresenceOverlay(inner.clone())),
             displays: Arc::new(CuaDisplayProvider(inner.clone())),
             launcher: Arc::new(CuaAppLauncher(inner)),
-            registry,
+            driver,
         })
     }
 }
@@ -1418,10 +1409,11 @@ impl CuaPresenceOverlay {
     pub fn cursor_screen_position(&self, user_key: &str) -> Option<(f64, f64)> {
         #[cfg(target_os = "windows")]
         {
-            if platform_windows::overlay::is_enabled(user_key) {
-                return platform_windows::overlay::current_position(user_key);
-            }
-            None
+            use cursor_overlay::OVERLAY;
+            OVERLAY
+                .is_enabled(user_key)
+                .then(|| OVERLAY.position(user_key))
+                .flatten()
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -2113,7 +2105,7 @@ impl AccessibilityProvider for CuaAccessibilityProvider {
 
 fn action_guarantee(action: &str) -> ActionDeliveryGuarantee {
     match action {
-        "click" | "scroll" | "type_text" | "press_key" | "set_value" => {
+        "click" | "hover" | "scroll" | "type_text" | "press_key" | "set_value" => {
             ActionDeliveryGuarantee::Background
         }
         "drag" if cfg!(target_os = "macos") => ActionDeliveryGuarantee::MayActivate,
@@ -2178,7 +2170,7 @@ fn apply_interactive_action_hints(
 fn action_supports_delivery_mode(action: &str) -> bool {
     matches!(
         action,
-        "click" | "scroll" | "type_text" | "press_key" | "drag"
+        "click" | "hover" | "scroll" | "type_text" | "press_key" | "drag"
     )
 }
 
@@ -2228,7 +2220,7 @@ fn requires_persistent_foreground(action: &str, policy: SessionPolicy) -> bool {
 
 fn pixel_coordinate_pairs(action: &str) -> &'static [(&'static str, &'static str)] {
     match action {
-        "click" | "scroll" | "type_text" | "press_key" => &[("x", "y")],
+        "click" | "hover" | "scroll" | "type_text" | "press_key" => &[("x", "y")],
         "drag" => &[("from_x", "from_y"), ("to_x", "to_y")],
         _ => &[],
     }
@@ -2305,14 +2297,14 @@ pub(crate) fn tool_result_json(result: &ToolResult) -> Option<serde_json::Value>
 }
 
 /// Signalled once the platform tool registry — and with it the cursor
-/// overlay's command channel — has been constructed.
+/// overlay's setup — has been constructed.
 ///
 /// A host that must hand its OS main thread to a UI loop has to know when that
-/// is safe: `cursor::overlay::run_on_main_thread()` takes the command receiver
-/// once, and if it runs first it finds nothing and parks forever without ever
-/// rendering. Publishing readiness from the same function that calls
-/// `overlay::init` makes the ordering correct by construction, rather than
-/// depending on every caller in every daemon mode remembering to signal.
+/// is safe: `cursor::overlay::run_on_main_thread()` starts the overlay only if
+/// it was set up before, and otherwise never renders. Publishing readiness from
+/// the same function that calls `overlay::init` makes the ordering correct by
+/// construction, rather than depending on every caller in every daemon mode
+/// remembering to signal.
 static OVERLAY_READY: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
@@ -2341,31 +2333,25 @@ pub fn wait_for_overlay_ready() {
 
 /// The cursor-overlay configuration the host daemon registers its driver with.
 ///
-/// Shared by every platform so the overlay's identity, theme and motion are one
-/// decision rather than a per-adapter one. `cursor_id` stays at the crate
-/// default (`"default"`), which is the anonymous cursor: per-session cursors are
-/// created lazily by key as driver sessions act.
+/// Shared by every platform so the overlay's settings are one decision rather
+/// than a per-adapter one. Per-session cursors are created lazily by key as
+/// driver sessions act.
 pub fn host_cursor_config() -> cursor_overlay::CursorConfig {
-    cursor_overlay::CursorConfig {
-        enabled: true,
-        ..cursor_overlay::CursorConfig::default()
-    }
+    cursor_overlay::CursorConfig::default()
 }
 
 /// macOS registers the tool set *with* the cursor overlay.
 ///
 /// `register_tools()` (the previous call) is the no-overlay constructor: it
-/// never calls `cursor::overlay::init`, so the overlay command channel was
-/// never created and nothing could render on the origin desktop. The cursor
-/// hook still fired -- it is pushed from `CursorRegistry::update_position`,
-/// independent of the overlay window -- which is why agent cursors appeared in
-/// the *window streams* while the Space's own desktop stayed bare.
+/// never calls `cursor::overlay::init`, so nothing could render on the origin
+/// desktop. The cursor hook still fired -- it is pushed from
+/// `CursorRegistry::update_position`, independent of the overlay window --
+/// which is why agent cursors appeared in the *window streams* while the
+/// Space's own desktop stayed bare.
 ///
 /// The contract of this constructor (see its doc comment in platform-macos) is
 /// that `main()` must then call `cursor::overlay::run_on_main_thread()` on the
-/// OS main thread. `cua_spacesd::main` does. Initializing the channel without ever
-/// draining it is the documented trap: tools report the cursor facility as
-/// available while nothing renders.
+/// OS main thread, or nothing renders. `cua_spacesd::main` does.
 #[cfg(target_os = "macos")]
 fn platform_registry() -> Result<ToolRegistry, ProviderError> {
     let registry = platform_macos::register_tools_with_cursor(host_cursor_config(), false, None);
@@ -2381,9 +2367,7 @@ fn platform_registry() -> Result<ToolRegistry, ProviderError> {
 }
 
 /// Windows needs no cooperation from `main()`: `register_tools_with_cursor`
-/// calls `overlay::run_on_thread()` internally, which spawns its own STA
-/// message-loop thread and returns (Win32 requires the window's creating
-/// thread to pump it).
+/// starts the overlay on its own threads.
 #[cfg(target_os = "windows")]
 fn platform_registry() -> Result<ToolRegistry, ProviderError> {
     let registry = platform_windows::register_tools_with_cursor(host_cursor_config());
@@ -2626,33 +2610,38 @@ async fn resize_native_window(
             "target window identifier is invalid",
         )
     })?;
-    platform_macos::focus_guard::with_focus_suppressed_now(
-        Some(pid),
-        "rcdp.window_geometry",
-        || async move {
-            tokio::task::spawn_blocking(move || {
-                macos_geometry::resize_window_by_id(
-                    pid,
-                    window_id,
-                    f64::from(width_points),
-                    f64::from(height_points),
-                )
-            })
-            .await
-        },
-    )
-    .await
-    .map_err(|error| {
-        ProviderError::new(
-            ProviderErrorCode::DeliveryFailed,
-            format!("host window resize task failed: {error}"),
+    let guard = platform_macos::key_focus_guard::KEY_FOCUS;
+    let resized = guard
+        .suppressed(
+            Some(pid),
+            guard.prior(),
+            "rcdp.window_geometry",
+            None,
+            || async move {
+                tokio::task::spawn_blocking(move || {
+                    macos_geometry::resize_window_by_id(
+                        pid,
+                        window_id,
+                        f64::from(width_points),
+                        f64::from(height_points),
+                    )
+                })
+                .await
+            },
         )
-    })?
-    .map(|bounds| AppliedWindowGeometry {
-        width_points: bounds.width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
-        height_points: bounds.height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
-    })
-    .map_err(|error| ProviderError::new(ProviderErrorCode::DeliveryFailed, error))
+        .await;
+    resized
+        .map_err(|error| {
+            ProviderError::new(
+                ProviderErrorCode::DeliveryFailed,
+                format!("host window resize task failed: {error}"),
+            )
+        })?
+        .map(|bounds| AppliedWindowGeometry {
+            width_points: bounds.width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+            height_points: bounds.height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+        })
+        .map_err(|error| ProviderError::new(ProviderErrorCode::DeliveryFailed, error))
 }
 
 #[cfg(target_os = "windows")]
@@ -2769,6 +2758,7 @@ mod own_window_tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         }
     }
 

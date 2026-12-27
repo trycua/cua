@@ -22,11 +22,83 @@
 //!   that is still running kills and waits for it, so no zombie remains.
 //!
 //! This is process ownership, not a security boundary. Sandboxed children
-//! (`perception_client::containment`) build their own spawn.
+//! (`perception_client::containment`) build their own spawn; on Windows they
+//! share `resume_suspended`.
 
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output};
+use std::time::{Duration, Instant};
+
+/// Wait for `child` to exit, blocking. The OS reports the exit. `poll` paces
+/// the reads only when no thread can be started to wait for that report. A
+/// child that outlasts `deadline`, answered as `None`, or that cannot be
+/// observed is killed and reaped.
+pub fn wait_or_kill(
+    child: &mut Child,
+    deadline: Instant,
+    poll: Duration,
+) -> io::Result<Option<ExitStatus>> {
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut exit = child.try_wait();
+    if matches!(exit, Ok(None)) {
+        exit = match await_exit(child, left()) {
+            Ok(true) => child.try_wait(),
+            Ok(false) => Ok(None),
+            Err(_) => {
+                let read = || child.try_wait().transpose();
+                crate::pacing::poll_until(left(), poll, read).transpose()
+            }
+        };
+    }
+    if !matches!(exit, Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    exit
+}
+
+/// Block until `child` exits, without reaping it, or for `limit`. Answers
+/// whether it exited in time. An error means that nothing could be waited on.
+#[cfg(unix)]
+fn await_exit(child: &mut Child, limit: Duration) -> io::Result<bool> {
+    let pid = child.id();
+    std::thread::scope(|scope| {
+        let (exited, exit) = std::sync::mpsc::sync_channel(1);
+        // The child stays unreaped until this thread is joined, so its pid
+        // cannot name another process meanwhile.
+        std::thread::Builder::new()
+            .name("cua-child-exit".into())
+            .spawn_scoped(scope, move || {
+                let _ = leader_exited(pid, true);
+                let _ = exited.send(());
+            })?;
+        if exit.recv_timeout(limit).is_ok() || leader_exited(pid, false).unwrap_or(false) {
+            return Ok(true);
+        }
+        // The scope joins the thread, which ends with the child.
+        let _ = child.kill();
+        Ok(false)
+    })
+}
+
+#[cfg(windows)]
+fn await_exit(child: &mut Child, limit: Duration) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    // Rounded up, so that the deadline has passed once the wait times out.
+    // INFINITE is the largest value, which a deadline never asks for.
+    let ms = limit
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(u32::MAX - 1));
+    // SAFETY: `child` owns the process handle for the whole call.
+    match unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), ms as u32) } {
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        answer => Ok(answer == WAIT_OBJECT_0),
+    }
+}
 
 /// Options for an owned child. See the [module docs](self).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -370,6 +442,9 @@ pub(crate) fn process_group_target(pid: u32) -> Option<i32> {
 }
 
 #[cfg(windows)]
+pub(crate) use win::resume_suspended;
+
+#[cfg(windows)]
 mod win {
     use std::ffi::{OsStr, OsString};
     use std::io;
@@ -439,7 +514,7 @@ mod win {
         let started = unsafe {
             AssignProcessToJobObject(job.handle(), HANDLE(child.as_raw_handle() as _))
                 .map_err(io::Error::from)
-                .and_then(|()| resume(child.id()))
+                .and_then(|()| resume_suspended(child.id()))
         };
         if let Err(error) = started {
             let _ = child.kill();
@@ -451,7 +526,7 @@ mod win {
 
     /// Resume the only thread of a process created suspended. `Child` does
     /// not expose its primary thread handle, so find it by owner pid.
-    unsafe fn resume(pid: u32) -> io::Result<()> {
+    pub(crate) unsafe fn resume_suspended(pid: u32) -> io::Result<()> {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
         let mut entry = THREADENTRY32 {
             dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
@@ -818,11 +893,49 @@ mod tests {
     use super::*;
     use std::io::BufRead as _;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
 
     fn alive(pid: i32) -> bool {
         // SAFETY: signal 0 only checks that `pid` exists.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn a_wait_answers_the_exit_or_kills_and_reaps_at_the_deadline() {
+        let sh = |script: &str| Command::new("/bin/sh").args(["-c", script]).spawn();
+        let poll = Duration::from_millis(5);
+        let soon = || Instant::now() + Duration::from_secs(30);
+        let exit = wait_or_kill(&mut sh("exit 3").unwrap(), soon(), poll).unwrap();
+        assert_eq!(exit.and_then(|exit| exit.code()), Some(3));
+
+        let mut stuck = sh("exec sleep 60").unwrap();
+        let pid = stuck.id() as i32;
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(50);
+        assert_eq!(wait_or_kill(&mut stuck, deadline, poll).unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!alive(pid), "the child was not reaped");
+    }
+
+    #[test]
+    fn an_exit_ends_the_wait_without_a_poll() {
+        // The child is still running at the first read, and a poll would
+        // sleep for the hour.
+        let hour = Duration::from_secs(3600);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read _; exit 7"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(stdin);
+        });
+        let started = Instant::now();
+        let exit = wait_or_kill(&mut child, started + hour, hour).unwrap();
+        release.join().unwrap();
+        assert_eq!(exit.and_then(|exit| exit.code()), Some(7));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     /// Spawn `sh` that starts a background `sleep` and reports its pid, so the

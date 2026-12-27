@@ -3,48 +3,83 @@
 
 //! Electron identity and main-process input for background drag and hover.
 
-use super::platform::loopback_ports_for_pid;
-use cua_driver_core::browser::{cdp_ws::CdpConnection, node_inspector_ws_url};
+use super::MacOsBrowserPlatform;
+use crate::apps::{ProcessMetadataCache, ProcessStartStamp};
+use cua_driver_core::browser::{node_inspector_ws_url, BrowserPlatform, CdpConnection};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// Returns true if the process at `pid` is an Electron app.
+fn electron_cache() -> &'static Mutex<ProcessMetadataCache<bool>> {
+    static CACHE: OnceLock<Mutex<ProcessMetadataCache<bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ProcessMetadataCache::new()))
+}
+
+fn is_electron_cached_with(
+    cache: &Mutex<ProcessMetadataCache<bool>>,
+    pid: i32,
+    read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+    probe: impl FnOnce(i32) -> Option<bool>,
+) -> bool {
+    ProcessMetadataCache::get_or_probe(cache, pid, read_stamp, probe).unwrap_or(false)
+}
+
+/// Returns `Some(flag)` when `pid`'s Electron identity was resolved, or `None`
+/// when the probe was inconclusive (unreadable executable command, or a bundle
+/// name matching an installed Electron app that did not appear in
+/// `list_running_apps`) so the caller returns `false` without caching.
+fn probe_is_electron(pid: i32) -> Option<bool> {
+    let executable = crate::apps::process_command(pid);
+    let contents = executable
+        .as_deref()
+        .and_then(|path| Path::new(path).parent()?.parent());
+    if contents.is_some_and(links_electron) {
+        return Some(true);
+    }
+    if crate::apps::bundle_name_for_pid(pid).is_some_and(|name| installed_electron(&name)) {
+        let listed = crate::apps::list_running_apps()
+            .iter()
+            .any(|app| app.pid == pid && installed_electron(&app.name));
+        return listed.then_some(true);
+    }
+    executable.is_some().then_some(false)
+}
+
+/// Whether `pid` is an Electron app, by its own bundle or the installed
+/// bundle of the same name. Listing every running app costs tens of
+/// milliseconds, so only an app that is probably Electron is looked up there.
+///
+/// Resolved results are cached in a bounded LRU map keyed by
+/// `(pid, process_start_stamp)`; inconclusive probes and processes whose start
+/// stamp cannot be read or changes mid-probe bypass the cache.
 pub fn is_electron(pid: i32) -> bool {
-    // The executable check below is cheap and decides most apps, so it
-    // runs first; the answer is the same either way round.
-    if exe_has_electron_framework(pid) {
-        return true;
-    }
+    is_electron_cached_with(
+        electron_cache(),
+        pid,
+        crate::ax::enablement::process_start_stamp,
+        probe_is_electron,
+    )
+}
 
-    // Look up the bundle path from list_running_apps. Listing every
-    // running app costs tens of milliseconds, so first ask whether this
-    // pid's listed name, if it is listed at all, could lead to an Electron
-    // bundle; nearly every non-Electron app is decided here.
-    let could_be_electron = crate::apps::bundle_name_for_pid(pid)
-        .and_then(|name| find_bundle_path_for_app(&name))
-        .is_some_and(|bp| {
-            std::path::Path::new(&format!(
-                "{bp}/Contents/Frameworks/Electron Framework.framework"
-            ))
-            .exists()
-        });
-    if !could_be_electron {
-        return false;
-    }
-    let apps = crate::apps::list_running_apps();
-    let app = apps.iter().find(|a| a.pid == pid);
+/// Whether the bundle with this `Contents` directory links Electron.
+fn links_electron(contents: &Path) -> bool {
+    contents
+        .join("Frameworks/Electron Framework.framework")
+        .exists()
+}
 
-    if let Some(app) = app {
-        // Try to infer bundle path from app name.
-        let bundle_path = find_bundle_path_for_app(&app.name);
-        if let Some(bp) = bundle_path {
-            let electron_fw = format!("{bp}/Contents/Frameworks/Electron Framework.framework");
-            if std::path::Path::new(&electron_fw).exists() {
-                return true;
-            }
-        }
-    }
-
-    false
+fn installed_electron(name: &str) -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    [
+        "/Applications",
+        "/Applications/Utilities",
+        "/System/Applications",
+        &format!("{home}/Applications"),
+    ]
+    .iter()
+    .map(|dir| PathBuf::from(format!("{dir}/{name}.app")))
+    .find(|bundle| bundle.exists())
+    .is_some_and(|bundle| links_electron(&bundle.join("Contents")))
 }
 
 /// Send a native input script to the application's Node inspector once.
@@ -70,21 +105,17 @@ pub(crate) async fn execute_main(javascript: &str, pid: i32) -> anyhow::Result<S
 }
 
 async fn inspector(pid: i32) -> anyhow::Result<String> {
-    let ports = || async {
-        loopback_ports_for_pid(i64::from(pid))
-            .await
-            .map_err(|_| anyhow::anyhow!("cannot read Electron listeners"))
-    };
-    let before = ports().await?;
+    let ports = || MacOsBrowserPlatform.listening_ports(i64::from(pid));
+    let before = ports().await;
     for &port in &before {
         if let Some(url) = node_inspector_ws_url(port).await {
             return Ok(url);
         }
     }
     request_inspector(pid)?;
-    for _ in 0..10 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        for port in ports().await? {
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for port in ports().await {
             if !before.contains(&port) {
                 if let Some(url) = node_inspector_ws_url(port).await {
                     return Ok(url);
@@ -141,45 +172,6 @@ fn catches_signal(pid: i32, signal: libc::c_int) -> bool {
     caught & (1 << (signal - 1)) != 0
 }
 
-/// Whether the executable itself sits in a bundle that links Electron.
-fn exe_has_electron_framework(pid: i32) -> bool {
-    let Some(exe) = crate::apps::process_command(pid) else {
-        return false;
-    };
-    // e.g. /Applications/Slack.app/Contents/MacOS/Slack → look for Frameworks sibling
-    std::path::Path::new(&exe)
-        .parent()
-        .and_then(std::path::Path::parent)
-        .is_some_and(|contents| {
-            contents
-                .join("Frameworks/Electron Framework.framework")
-                .exists()
-        })
-}
-
-/// Find the .app bundle path for an app by name (searches common locations).
-fn find_bundle_path_for_app(name: &str) -> Option<String> {
-    let dirs = [
-        "/Applications",
-        "/Applications/Utilities",
-        "/System/Applications",
-    ];
-    let home = std::env::var("HOME").unwrap_or_default();
-    let user_apps = format!("{home}/Applications");
-
-    let mut all_dirs: Vec<&str> = dirs.to_vec();
-    let user_str: &str = &user_apps;
-    all_dirs.push(user_str);
-
-    for dir in all_dirs {
-        let candidate = format!("{dir}/{name}.app");
-        if std::path::Path::new(&candidate).exists() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
@@ -218,5 +210,77 @@ mod tests {
         let mut app = waiting_shell("trap 'exit 7' USR1;");
         request_inspector(app.id() as i32).unwrap();
         assert_eq!(app.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn is_electron_cache_hits_evicts_and_invalidates_on_pid_reuse_or_missing_stamp() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+
+        let cache = Mutex::new(ProcessMetadataCache::<bool>::with_capacity(2));
+        let stamps = RefCell::new(HashMap::from([
+            (1, (10u64, 1u64)),
+            (2, (10u64, 2u64)),
+            (3, (10u64, 3u64)),
+        ]));
+        let read_stamp = |pid| stamps.borrow().get(&pid).copied();
+        let probes = Cell::new(0usize);
+
+        // Both `false` and `true` cache and hit for matching `(pid, stamp)`.
+        assert!(!is_electron_cached_with(&cache, 1, read_stamp, |_| {
+            probes.set(probes.get() + 1);
+            Some(false)
+        }));
+        assert!(!is_electron_cached_with(&cache, 1, read_stamp, |_| {
+            panic!("cached negative must hit")
+        }));
+        assert!(is_electron_cached_with(&cache, 2, read_stamp, |_| {
+            probes.set(probes.get() + 1);
+            Some(true)
+        }));
+        assert!(is_electron_cached_with(&cache, 2, read_stamp, |_| {
+            panic!("cached positive must hit")
+        }));
+        assert_eq!(probes.get(), 2);
+
+        // Inconclusive `None` returns `false` without caching.
+        assert!(!is_electron_cached_with(&cache, 3, read_stamp, |_| {
+            probes.set(probes.get() + 1);
+            None
+        }));
+        assert!(is_electron_cached_with(&cache, 3, read_stamp, |_| {
+            probes.set(probes.get() + 1);
+            Some(true)
+        }));
+        assert_eq!(probes.get(), 4);
+
+        // Inserting pid 3 evicted LRU pid 1 while pid 2 remained cached.
+        assert!(is_electron_cached_with(&cache, 2, read_stamp, |_| {
+            panic!("pid 2 should still be cached")
+        }));
+        assert!(!is_electron_cached_with(&cache, 1, read_stamp, |_| {
+            probes.set(probes.get() + 1);
+            Some(false)
+        }));
+        assert_eq!(probes.get(), 5);
+
+        // PID reuse (changed start stamp) invalidates the cached classification.
+        stamps.borrow_mut().insert(1, (20, 1));
+        assert!(is_electron_cached_with(&cache, 1, read_stamp, |_| {
+            probes.set(probes.get() + 1);
+            Some(true)
+        }));
+        assert_eq!(probes.get(), 6);
+
+        // Missing start stamp bypasses the cache without storing.
+        assert!(is_electron_cached_with(&cache, 99, read_stamp, |_| {
+            probes.set(probes.get() + 1);
+            Some(true)
+        }));
+        assert!(is_electron_cached_with(&cache, 99, read_stamp, |_| {
+            probes.set(probes.get() + 1);
+            Some(true)
+        }));
+        assert_eq!(probes.get(), 8);
     }
 }

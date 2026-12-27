@@ -1,6 +1,6 @@
 # Cua Driver action and icon catalog
 
-**Status:** Semantic source catalog for cursor theme profile v2
+**Status:** Semantic source catalog of tool actions
 
 **Source:** Cua Driver public contract and platform tool registries
 
@@ -123,7 +123,7 @@ Brace-delimited values are finite variants, not literal asset names.
 | `set_value`      | `native.set_value.ax.background`                                                           |
 | `scroll`         | `native.scroll.{ax\|px}.{background\|foreground}.{up\|down\|left\|right}.{line\|page}`     |
 | `scroll`         | `native.scroll.desktop.{up\|down\|left\|right}.{line\|page}`                               |
-| `click` (hover)  | `agent_cursor.move.window`, `native.pointer.move.desktop`                                  |
+| `hover`          | `agent_cursor.move.window`, `native.pointer.move.desktop`                                  |
 | `bring_to_front` | `native.window.persistent_foreground`                                                      |
 
 Do not generate every Cartesian product as a fully independent illustration.
@@ -150,13 +150,12 @@ theme animations.
 | `start_recording`          | `recording.start.trajectory`, `recording.start.video` |
 | `stop_recording`           | `recording.stop`                                      |
 | `get_recording_state`      | `recording.inspect`                                   |
-| `set_agent_cursor` | `agent_cursor.show`, `agent_cursor.hide`, `agent_cursor.configure_motion`, `agent_cursor.set_theme`, `agent_cursor.set_badge` |
+| `set_agent_cursor` | `agent_cursor.show`, `agent_cursor.hide`, `agent_cursor.set_badge` |
 | `get_agent_cursor_state`   | `agent_cursor.inspect`                                |
 | `check_permissions`        | `permissions.inspect`, `permissions.request`          |
 | `health_report`            | `system.health.inspect`                               |
 | `get_config`               | `config.inspect`                                      |
 | `set_config`               | `config.update`                                       |
-| `check_for_update`         | `update.inspect`                                      |
 
 ## Platform tools
 

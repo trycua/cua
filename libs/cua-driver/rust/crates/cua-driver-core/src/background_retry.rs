@@ -42,6 +42,10 @@ pub struct RetryPolicy {
     pub unproven_regathers: u32,
     /// Pause between those gathers (3 x 100 ms is about 300 ms).
     pub unproven_pause: Duration,
+    /// Longest total wait for unproven/unknown facts before refusing. Prevents
+    /// slow WindowServer or accessibility reads under load from stretching
+    /// `unproven_regathers` past a bounded wall-clock ceiling.
+    pub unproven_budget: Duration,
     /// Longest total wait for an application that answers no accessibility
     /// request. Probing a blocked application costs one messaging timeout, so
     /// the last probe may end a little after this.
@@ -54,6 +58,7 @@ impl RetryPolicy {
     pub const DEFAULT: RetryPolicy = RetryPolicy {
         unproven_regathers: 3,
         unproven_pause: Duration::from_millis(100),
+        unproven_budget: Duration::from_millis(5_000),
         unresponsive_budget: Duration::from_millis(5_000),
         unresponsive_pause: Duration::from_millis(250),
     };
@@ -86,7 +91,7 @@ fn transient_cause(
     refusal: &BackgroundRefusal,
 ) -> Option<Transient> {
     match refusal.code {
-        refusal_codes::APP_UNRESPONSIVE => Some(Transient::Unresponsive),
+        refusal_codes::APP_UNRESPONSIVE if facts.app_unresponsive => Some(Transient::Unresponsive),
         refusal_codes::MINIMIZED_OR_HIDDEN
             if facts.target_minimized.is_none() || facts.app_hidden.is_none() =>
         {
@@ -126,12 +131,15 @@ pub fn decide_with_retry<S: FactSource>(
         match transient_cause(&facts, &refusal) {
             Some(Transient::Unresponsive) => {
                 unresponsive_seen = true;
-                if elapsed < policy.unresponsive_budget {
+                if elapsed.saturating_add(policy.unresponsive_pause) < policy.unresponsive_budget {
                     source.pause(policy.unresponsive_pause);
                     continue;
                 }
             }
-            Some(Transient::Unproven) if regathers < policy.unproven_regathers => {
+            Some(Transient::Unproven)
+                if regathers < policy.unproven_regathers
+                    && elapsed.saturating_add(policy.unproven_pause) < policy.unproven_budget =>
+            {
                 regathers += 1;
                 source.pause(policy.unproven_pause);
                 continue;
@@ -388,5 +396,74 @@ mod tests {
             let (decision, _) = run(&mut script, action);
             assert!(decision.is_execute(), "{action:?}");
         }
+    }
+
+    #[test]
+    fn unproven_regathers_stop_when_elapsed_reaches_budget() {
+        let unreadable = BackgroundTargetFacts {
+            app_hidden: None,
+            ..good()
+        };
+        // Gather 1 ends at 3_000 ms (< 5_000 ms), pauses 100 ms, gather 2 ends
+        // at 6_100 ms (>= 5_000 ms) and stops instead of running all 4 gathers.
+        let mut script = Script::new(vec![unreadable.clone()], 3_000);
+        let (decision, report) = run(&mut script, BackgroundAction::WindowPointer);
+        assert_eq!(code(&decision), refusal_codes::MINIMIZED_OR_HIDDEN);
+        assert_eq!(report.gathers, 2);
+        assert_eq!(report.waited, Duration::from_millis(6_100));
+
+        // A single gather that already exhausts the budget stops immediately.
+        let mut exhausted = Script::new(vec![unreadable], 5_000);
+        let (decision, report) = run(&mut exhausted, BackgroundAction::WindowPointer);
+        assert_eq!(code(&decision), refusal_codes::MINIMIZED_OR_HIDDEN);
+        assert_eq!(report.gathers, 1);
+        assert_eq!(report.waited, Duration::from_millis(5_000));
+    }
+
+    #[test]
+    fn retry_stops_without_pausing_when_elapsed_plus_pause_reaches_budget() {
+        // Unresponsive: 4_900 + 250 >= 5_000 and exact boundary 4_750 + 250 == 5_000.
+        for cost_ms in [4_750, 4_900] {
+            let mut script = Script::new(vec![frozen(), good()], cost_ms);
+            let (decision, report) = run(&mut script, BackgroundAction::WindowPointer);
+            assert_eq!(code(&decision), refusal_codes::APP_UNRESPONSIVE);
+            assert_eq!(report.gathers, 1);
+            assert_eq!(report.waited, Duration::from_millis(cost_ms));
+            assert_eq!(script.now, Duration::from_millis(cost_ms));
+        }
+        // Unresponsive just below boundary: 4_749 + 250 < 5_000 still retries once.
+        let mut script = Script::new(vec![frozen(), good()], 4_749);
+        let (decision, report) = run(&mut script, BackgroundAction::WindowPointer);
+        assert!(decision.is_execute());
+        assert_eq!(report.gathers, 2);
+
+        // Unproven: 4_900 + 100 == 5_000 and 4_950 + 100 > 5_000 stop without pausing.
+        let unreadable = BackgroundTargetFacts {
+            app_hidden: None,
+            ..good()
+        };
+        for cost_ms in [4_900, 4_950] {
+            let mut script = Script::new(vec![unreadable.clone(), good()], cost_ms);
+            let (decision, report) = run(&mut script, BackgroundAction::WindowPointer);
+            assert_eq!(code(&decision), refusal_codes::MINIMIZED_OR_HIDDEN);
+            assert_eq!(report.gathers, 1);
+            assert_eq!(report.waited, Duration::from_millis(cost_ms));
+            assert_eq!(script.now, Duration::from_millis(cost_ms));
+        }
+    }
+
+    #[test]
+    fn app_unresponsive_refusal_without_unresponsive_fact_does_not_retry() {
+        let mut script = Script::new(vec![good(), good()], 100);
+        let (_, decision, report) = decide_with_retry(&mut script, RetryPolicy::DEFAULT, |_| {
+            BackgroundInputDecision::Refuse(BackgroundRefusal {
+                code: refusal_codes::APP_UNRESPONSIVE,
+                reason: "cooperative deadline timeout".into(),
+                advice: None,
+            })
+        });
+        assert_eq!(code(&decision), refusal_codes::APP_UNRESPONSIVE);
+        assert_eq!(report.gathers, 1);
+        assert_eq!(script.now, Duration::from_millis(100));
     }
 }

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
 use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{ProtectedResourceOwnership, Tool, ToolDef},
+    os_backend::Answer,
+    tool::{ProtectedResourceOwnership, ToolDef},
 };
 use serde_json::Value;
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
@@ -12,39 +11,25 @@ use std::{future::Future, path::Path, sync::Arc, time::Duration};
 use super::ToolState;
 use crate::permission_observation::{DirectCaptureEvidenceStore, DirectCaptureVerification};
 use crate::permissions::status::{
-    accessibility_granted, current_status, input_monitoring_granted, request_next_missing,
-    screen_recording_granted,
+    accessibility_scope, current_status, input_monitoring_granted, request_next_missing,
+    screen_recording_granted, AccessibilityScope,
 };
 
 /// Private argv sentinel shared by the trusted CLI launcher and the public
 /// launch_app refusal.
 pub const PERMISSIONS_HOST_REQUEST_ARG: &str = "__permissions-host-request";
 
-pub struct CheckPermissionsTool {
-    state: Arc<ToolState>,
-}
-
-impl CheckPermissionsTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
 /// LaunchServices-hosted permission entrypoint. This is deliberately
 /// not registered as an agent tool or exposed on the daemon socket: the
 /// standalone `permissions grant` / `permissions status` commands launch the
 /// app bundle so the answer (and any macOS prompt) belongs to the app, and
 /// macOS owns the actual approval UI. `prompt: false` only reads.
-pub async fn request_from_launchservices_host(
-    prompt: bool,
-    probe_direct_capture: bool,
-) -> ToolResult {
-    let tool = CheckPermissionsTool::new(Arc::new(ToolState::new(false, false, None)));
-    tool.invoke(serde_json::json!({
+pub async fn request_from_launchservices_host(prompt: bool, probe_direct_capture: bool) -> Answer {
+    let args = serde_json::json!({
         "prompt": prompt,
         "probe_direct_capture": probe_direct_capture,
-    }))
-    .await
+    });
+    check_permissions(Arc::new(ToolState::new(false, false, None)), args).await
 }
 
 fn driver_bundle_id_for_executable(executable: &str) -> Option<&'static str> {
@@ -279,6 +264,11 @@ fn responsible_pid() -> Option<libc::pid_t> {
     (pid > 0).then_some(pid)
 }
 
+pub(crate) fn embedded_host_is_responsible() -> bool {
+    cua_driver_core::embedded_mode()
+        && responsible_pid().is_some_and(|pid| pid > 1 && pid == unsafe { libc::getppid() })
+}
+
 /// Whose TCC grants this process uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TccIdentity {
@@ -418,14 +408,26 @@ fn permission_source(
     })
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+const PER_APP_ACCESSIBILITY_NOTE: &str = "\nℹ️  Accessibility is scoped to selected apps only \
+    (Choose Apps under System & App Protection Override). Unselected apps will refuse \
+    accessibility requests, and selected apps set to Ask First still require your approval.";
 
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
+fn accessibility_summary_line(scope: AccessibilityScope) -> &'static str {
+    match scope {
+        AccessibilityScope::AllApps => "✅ Accessibility: granted.",
+        AccessibilityScope::PerApp => "✅ Accessibility: granted (per-app only).",
+        AccessibilityScope::None => "❌ Accessibility: NOT granted.",
+    }
+}
+
+pub(super) fn def() -> ToolDef {
+    ToolDef {
         name: "check_permissions".into(),
         description: "Report TCC permission status and Secure Event Input state. Read-only by default. \
             Only a trusted setup route can request Accessibility and Screen Recording.\n\n\
-            Returns: `accessibility`, `screen_recording` and optional `input_monitoring` \
+            Returns: `accessibility`, `accessibility_scope` (`all_apps`, `per_app`, or `none`; \
+            distinguishes macOS 27.3+ per-app \"Choose Apps\" access from all-applications trust), \
+            `screen_recording` and optional `input_monitoring` \
             (TCC preflights; Input Monitoring is not used for sending input and is never requested), \
             `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides \
             key presses from event listeners, and the driver still sends keys), \
@@ -465,179 +467,164 @@ fn def() -> &'static ToolDef {
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
-#[async_trait]
-impl Tool for CheckPermissionsTool {
-    fn def(&self) -> &ToolDef {
-        def()
+/// A driver that never prompts leaves its host's prompts alone.
+pub(super) fn prompt_owner(host_owns_permission_ux: bool) -> ProtectedResourceOwnership {
+    if should_prompt_permissions(true, host_owns_permission_ux) {
+        ProtectedResourceOwnership::UserOwned
+    } else {
+        ProtectedResourceOwnership::DriverOwned
     }
+}
 
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
-        _args: &Value,
-    ) -> ProtectedResourceOwnership {
-        if adapter_id == "os_permission_prompt"
-            && !should_prompt_permissions(true, self.state.host_owns_permission_ux)
-        {
-            ProtectedResourceOwnership::DriverOwned
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
+pub(super) async fn check_permissions(state: Arc<ToolState>, args: Value) -> Answer {
+    use cua_driver_core::tool_args::ArgsExt;
+    // Public calls default to read-only inspection. Only the
+    // LaunchServices-hosted setup route passes prompt=true.
+    // Embedded mode hard-disables prompting regardless of the arg (the
+    // host owns the grant flow). This and the startup gate are the only
+    // `request_*` call sites, so both being gated makes prompts
+    // unreachable when embedded.
+    let should_prompt =
+        should_prompt_permissions(args.bool_or("prompt", false), state.host_owns_permission_ux);
+    let probe_direct_capture = args.bool_or("probe_direct_capture", true);
+    if should_prompt {
+        // One permission per call, Accessibility first. Asking for both
+        // at once made macOS drop the Screen Recording prompt, leaving
+        // Cua Driver out of that list. Callers ask again once
+        // Accessibility is on.
+        let _ = request_next_missing(current_status());
     }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        // Public calls default to read-only inspection. Only the
-        // LaunchServices-hosted setup route passes prompt=true.
-        // Embedded mode hard-disables prompting regardless of the arg (the
-        // host owns the grant flow). This and the startup gate are the only
-        // `request_*` call sites, so both being gated makes prompts
-        // unreachable when embedded.
-        let should_prompt = should_prompt_permissions(
-            args.bool_or("prompt", false),
-            self.state.host_owns_permission_ux,
-        );
-        let probe_direct_capture = args.bool_or("probe_direct_capture", true);
-        if should_prompt {
-            // One permission per call, Accessibility first. Asking for both
-            // at once made macOS drop the Screen Recording prompt, leaving
-            // Cua Driver out of that list. Callers ask again once
-            // Accessibility is on.
-            let _ = request_next_missing(current_status());
-        }
-        let accessibility = accessibility_granted();
-        let screen_recording = screen_recording_granted();
-        // (A) Authoritative live probe — see `screen_recording_capturable`.
-        // The probe's capture raises Tahoe's separate private-window-picker
-        // bypass consent. A status/read-only call must therefore never
-        // execute it. The explicit grant path opts in with
-        // `prompt:true`, explains the dialog first, and verifies the result.
-        let direct_capture_probe =
-            if should_probe_direct_capture(should_prompt, screen_recording, probe_direct_capture) {
-                Some(bounded_screen_recording_capturable().await)
-            } else {
-                None
-            };
-        let (screen_recording_capturable, direct_capture_status, direct_capture_error) =
-            if !should_prompt || (screen_recording && !probe_direct_capture) {
-                (None, "not_checked", None)
-            } else if !screen_recording {
-                (None, "blocked_by_screen_recording", None)
-            } else {
-                direct_capture_probe
-                    .expect("eligible direct-capture probe must run")
-                    .response_fields()
-            };
-        // (B) Which identity the booleans above belong to.
-        let source = permission_source(
-            self.state.host_owns_permission_ux,
-            self.state.host_bundle_id.as_deref(),
-        );
-        let evidence_store = current_direct_capture_evidence_store(&source);
-        let (direct_capture_verification, direct_capture_verification_error) =
-            match resolve_direct_capture_verification(
-                evidence_store.as_ref(),
-                direct_capture_probe,
-                probe_raised_own_consent_alert(),
-            ) {
-                Ok(verification) => (verification, None),
-                Err(error) => (None, Some(error)),
-            };
-        let is_caller = source.get("attribution").and_then(|v| v.as_str()) == Some("caller");
-
-        let input_monitoring = input_monitoring_granted();
-        let secure_event_input_enabled = crate::input::diagnostics::secure_event_input_enabled();
-        let ax_prefix = if accessibility { "✅" } else { "❌" };
-        let sr_prefix = if screen_recording { "✅" } else { "❌" };
-        let ax_state = if accessibility {
-            "granted"
+    let ax_scope = accessibility_scope();
+    let accessibility = ax_scope.is_granted();
+    let screen_recording = screen_recording_granted();
+    // (A) Authoritative live probe — see `screen_recording_capturable`.
+    // The probe's capture raises Tahoe's separate private-window-picker
+    // bypass consent. A status/read-only call must therefore never
+    // execute it. The explicit grant path opts in with
+    // `prompt:true`, explains the dialog first, and verifies the result.
+    let direct_capture_probe =
+        if should_probe_direct_capture(should_prompt, screen_recording, probe_direct_capture) {
+            Some(bounded_screen_recording_capturable().await)
         } else {
-            "NOT granted"
+            None
         };
-        let sr_state = if screen_recording {
-            "granted"
+    let (screen_recording_capturable, direct_capture_status, direct_capture_error) =
+        if !should_prompt || (screen_recording && !probe_direct_capture) {
+            (None, "not_checked", None)
+        } else if !screen_recording {
+            (None, "blocked_by_screen_recording", None)
         } else {
-            "NOT granted"
+            direct_capture_probe
+                .expect("eligible direct-capture probe must run")
+                .response_fields()
         };
-        let mut summary = format!(
-            "{ax_prefix} Accessibility: {ax_state}.\n{sr_prefix} Screen Recording: {sr_state}."
-        );
-        summary.push_str(if input_monitoring {
-            "\n✅ Input Monitoring: granted."
-        } else {
-            "\nℹ️  Input Monitoring: not granted (optional, not used for sending input)."
-        });
-        summary.push_str(match secure_event_input_enabled {
-            Some(false) => "\nSecure Event Input: inactive.",
-            Some(true) => {
-                "\nℹ️  Secure Event Input: active. macOS hides key presses from event listeners; \
+    // (B) Which identity the booleans above belong to.
+    let source = permission_source(
+        state.host_owns_permission_ux,
+        state.host_bundle_id.as_deref(),
+    );
+    let evidence_store = current_direct_capture_evidence_store(&source);
+    let (direct_capture_verification, direct_capture_verification_error) =
+        match resolve_direct_capture_verification(
+            evidence_store.as_ref(),
+            direct_capture_probe,
+            probe_raised_own_consent_alert(),
+        ) {
+            Ok(verification) => (verification, None),
+            Err(error) => (None, Some(error)),
+        };
+    let is_caller = source.get("attribution").and_then(|v| v.as_str()) == Some("caller");
+
+    let input_monitoring = input_monitoring_granted();
+    let secure_event_input_enabled = crate::input::diagnostics::secure_event_input_enabled();
+    let sr_prefix = if screen_recording { "✅" } else { "❌" };
+    let sr_state = if screen_recording {
+        "granted"
+    } else {
+        "NOT granted"
+    };
+    let mut summary = format!(
+        "{}\n{sr_prefix} Screen Recording: {sr_state}.",
+        accessibility_summary_line(ax_scope)
+    );
+    if ax_scope == AccessibilityScope::PerApp {
+        summary.push_str(PER_APP_ACCESSIBILITY_NOTE);
+    }
+    summary.push_str(if input_monitoring {
+        "\n✅ Input Monitoring: granted."
+    } else {
+        "\nℹ️  Input Monitoring: not granted (optional, not used for sending input)."
+    });
+    summary.push_str(match secure_event_input_enabled {
+        Some(false) => "\nSecure Event Input: inactive.",
+        Some(true) => {
+            "\nℹ️  Secure Event Input: active. macOS hides key presses from event listeners; \
                  the driver still sends keys."
-            }
-            None => "\nℹ️  Secure Event Input: unknown.",
-        });
-        // Flag a preflight/probe disagreement (the false-positive tell).
-        if direct_capture_verification_error.is_some() {
-            summary.push_str("\n⚠️  Direct-capture verification evidence could not be updated.");
-        } else if screen_recording_capturable == Some(false) {
-            summary.push_str(
-                "\n⚠️  Screen Recording reads granted but a live capture probe failed — \
+        }
+        None => "\nℹ️  Secure Event Input: unknown.",
+    });
+    // Flag a preflight/probe disagreement (the false-positive tell).
+    if direct_capture_verification_error.is_some() {
+        summary.push_str("\n⚠️  Direct-capture verification evidence could not be updated.");
+    } else if screen_recording_capturable == Some(false) {
+        summary.push_str(
+            "\n⚠️  Screen Recording reads granted but a live capture probe failed — \
                  the grant likely belongs to a different process, not this one.",
-            );
-        } else if direct_capture_status == "timed_out" {
-            summary.push_str(
-                "\n⚠️  The direct ScreenCaptureKit readiness probe timed out; the permission \
+        );
+    } else if direct_capture_status == "timed_out" {
+        summary.push_str(
+            "\n⚠️  The direct ScreenCaptureKit readiness probe timed out; the permission \
                  check returned without waiting indefinitely.",
-            );
-        } else if direct_capture_status == "probe_failed" {
-            summary.push_str(
-                "\n⚠️  The direct ScreenCaptureKit readiness probe failed; see \
+        );
+    } else if direct_capture_status == "probe_failed" {
+        summary.push_str(
+            "\n⚠️  The direct ScreenCaptureKit readiness probe failed; see \
                  direct_capture_error for the bounded failure code.",
-            );
-        } else if screen_recording_capturable.is_none() && (!should_prompt || !probe_direct_capture)
-        {
-            summary.push_str(
-                "\nℹ️  Direct ScreenCaptureKit readiness was not probed because this is a \
+        );
+    } else if screen_recording_capturable.is_none() && (!should_prompt || !probe_direct_capture) {
+        summary.push_str(
+            "\nℹ️  Direct ScreenCaptureKit readiness was not probed because this is a \
                  staged or read-only check. Run `cua-driver permissions grant` to request \
                  and verify direct capture explicitly.",
-            );
-        }
-        // Make the attribution explicit when answering for a host or caller
-        // (not the daemon).
-        if source.get("attribution").and_then(|v| v.as_str()) == Some("host") {
-            summary.push_str(
-                "\nℹ️  Embedded mode: status reflects the HOST app's TCC grant. \
+        );
+    }
+    // Make the attribution explicit when answering for a host or caller
+    // (not the daemon).
+    if source.get("attribution").and_then(|v| v.as_str()) == Some("host") {
+        summary.push_str(
+            "\nℹ️  Embedded mode: status reflects the HOST app's TCC grant. \
                  If a permission is missing, the host must request it — the \
                  driver will not prompt.",
-            );
-        }
-        if is_caller {
-            summary.push_str(
-                "\nℹ️  Status reflects the launching app's TCC identity, not the CuaDriver \
-                 daemon (com.trycua.driver). See `source` for details.",
-            );
-        }
-
-        let mut structured = serde_json::json!({
-            "accessibility":               accessibility,
-            "screen_recording":            screen_recording,
-            "input_monitoring":            input_monitoring,
-            "secure_event_input_enabled":  secure_event_input_enabled,
-            "screen_recording_capturable": screen_recording_capturable,
-            "direct_capture_status":        direct_capture_status,
-            "direct_capture_error":         direct_capture_error,
-            "source":                      source,
-        });
-        if let Some(verification) = direct_capture_verification {
-            structured["direct_capture_verification"] = serde_json::json!(verification);
-        }
-        if let Some(error) = direct_capture_verification_error {
-            structured["direct_capture_verification_error"] = error;
-        }
-        ToolResult::text(summary).with_structured(structured)
+        );
     }
+    if is_caller {
+        summary.push_str(
+            "\nℹ️  Status reflects the launching app's TCC identity, not the CuaDriver \
+                 daemon (com.trycua.driver). See `source` for details.",
+        );
+    }
+
+    let mut structured = serde_json::json!({
+        "accessibility":               accessibility,
+        "accessibility_scope":         ax_scope.as_str(),
+        "screen_recording":            screen_recording,
+        "input_monitoring":            input_monitoring,
+        "secure_event_input_enabled":  secure_event_input_enabled,
+        "screen_recording_capturable": screen_recording_capturable,
+        "direct_capture_status":        direct_capture_status,
+        "direct_capture_error":         direct_capture_error,
+        "source":                      source,
+    });
+    if let Some(verification) = direct_capture_verification {
+        structured["direct_capture_verification"] = serde_json::json!(verification);
+    }
+    if let Some(error) = direct_capture_verification_error {
+        structured["direct_capture_verification_error"] = error;
+    }
+    Answer::new(summary, structured)
 }
 
 #[cfg(test)]
@@ -1005,5 +992,39 @@ mod tests {
 
         restore_env(cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV, disclaim);
         restore_env(cua_driver_core::EMBEDDED_ENV, embedded);
+    }
+
+    #[test]
+    fn accessibility_summary_distinguishes_per_app_from_all_apps_and_none() {
+        assert_eq!(
+            accessibility_summary_line(AccessibilityScope::AllApps),
+            "✅ Accessibility: granted."
+        );
+        assert_eq!(
+            accessibility_summary_line(AccessibilityScope::PerApp),
+            "✅ Accessibility: granted (per-app only)."
+        );
+        assert_eq!(
+            accessibility_summary_line(AccessibilityScope::None),
+            "❌ Accessibility: NOT granted."
+        );
+        assert!(PER_APP_ACCESSIBILITY_NOTE.contains("System & App Protection Override"));
+    }
+
+    #[tokio::test]
+    async fn check_permissions_emits_consistent_accessibility_scope() {
+        let state = Arc::new(ToolState::new(false, false, None));
+        let structured = check_permissions(state, serde_json::json!({ "prompt": false }))
+            .await
+            .facts;
+        let granted = structured["accessibility"]
+            .as_bool()
+            .expect("accessibility bool");
+        let scope_str = structured["accessibility_scope"]
+            .as_str()
+            .expect("accessibility_scope string");
+        let scope: AccessibilityScope =
+            serde_json::from_value(serde_json::json!(scope_str)).expect("valid scope");
+        assert_eq!(granted, scope.is_granted());
     }
 }

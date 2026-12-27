@@ -88,7 +88,9 @@ try {
 } finally {
   await driver.endSession(EndSessionInput.new({}));
   await driver.shutdown();
-  driver.uniffiDestroy();
+  if (CuaDriver.instanceOf(driver)) {
+    driver.uniffiDestroy();
+  }
 }
 ```
 
@@ -97,6 +99,8 @@ try {
 
 In TypeScript, `shutdown()` stops admitting work and awaits admitted calls;
 `uniffiDestroy()` then frees the native handle. Call both, in that order.
+`create()` and `connect()` return `CuaDriverLike`, which does not declare
+`uniffiDestroy()`, so narrow with `CuaDriver.instanceOf()` first.
 
 ### Read geometry without capturing pixels
 
@@ -219,7 +223,9 @@ try {
   console.log('Verified:', count.value, '->', updated.value);
 } finally {
   await driver.shutdown();
-  driver.uniffiDestroy();
+  if (CuaDriver.instanceOf(driver)) {
+    driver.uniffiDestroy();
+  }
 }
 ```
 
@@ -251,14 +257,12 @@ confirms the value through a separate `/state` endpoint lives in
 | --- | --- | --- |
 | Double click | `count=2` | `count: 2` |
 | Open a context menu | `button=ClickButton.RIGHT` | `button: ClickButton.Right` |
-| Hover at coordinates | `button=ClickButton.NONE` | `button: ClickButton.None` |
+| Hover at coordinates | `hover` with `HoverInput` | `hover` with `HoverInput` |
 | Keyboard shortcut | `PressKeyInput` with `key` and `modifiers` | `PressKeyInput` with `key` and `modifiers` |
 
-Use a coordinate position for hover and leave the click count unset. A desktop
-target moves the system pointer. For a press, movement and release in one
-gesture, use `drag`. To change a session's cursor, pass its label and any
-combination of `enabled`, `motion`, `theme` and `badge` to `SetAgentCursorInput`.
-The remaining settings keep their values.
+A hover on a desktop target moves the system pointer. For a press, movement and release in one
+gesture, use `drag`. To change a session's cursor, pass its label with `enabled`,
+`badge` or both to `SetAgentCursorInput`. An omitted setting keeps its value.
 
 ## Constructors
 
@@ -275,7 +279,7 @@ Python uses `snake_case`, TypeScript `camelCase`. Desktop methods mirror the
 [MCP tools](/cua-driver/reference/mcp-tools) (`get_window_state`, `click`,
 `type_text`, …); `list_tools_json()` and `call_tool()` reach the full generic
 tool surface. Results are `ToolResult` (`text`, `images`, `structured_json`,
-`is_error`, `error_code`, `action`, `verification`, `degraded`, `raw_json`);
+`is_error`, `error_code`, `action`, `degraded`, `raw_json`);
 for an action tool, `action.effect` says whether the change was confirmed.
 On macOS, a direct runtime
 cannot draw the agent cursor unless the host provides an AppKit main-thread
@@ -303,7 +307,9 @@ const driver = CuaDriver.connect(connection.socketPath);
 
 // Shutdown, in order:
 await driver.shutdown();
-driver.uniffiDestroy();
+if (CuaDriver.instanceOf(driver)) {
+  driver.uniffiDestroy();
+}
 await host.stop();
 host.uniffiDestroy();
 ```

@@ -178,7 +178,6 @@ class AgentsClient:
                                 "launch_app",
                                 "get_window_state",
                                 "click",
-                                "verify_state",
                             ],
                             "required": True,
                         }

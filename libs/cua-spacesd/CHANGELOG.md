@@ -1,5 +1,116 @@
 # Changelog
 
+## [0.25.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.8...cua-spacesd-v0.25.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628))
+
+### Features
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628)) ([116adc6](https://github.com/trycua/cua/commit/116adc68e7d2311299e45740f2650f03cc4b0697))
+
+
+### Bug Fixes
+
+* **cua-vmm:** trust the host's proxy CA in the built-in Linux runtime ([#10643](https://github.com/trycua/cua/issues/10643)) ([d948d03](https://github.com/trycua/cua/commit/d948d03a665329ce911ead95da6e54da49d037de)), closes [#7964](https://github.com/trycua/cua/issues/7964)
+
+## [0.24.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.7...cua-spacesd-v0.24.8) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** settle machine joins under the machines lock ([#10647](https://github.com/trycua/cua/issues/10647)) ([54f8370](https://github.com/trycua/cua/commit/54f83700fc0e8e8c7310160ea0585b3c6cd81239))
+
+## [0.24.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.6...cua-spacesd-v0.24.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** bind TCP share listeners before returning 201 and use OS ports in tests ([#10640](https://github.com/trycua/cua/issues/10640)) ([e6116e5](https://github.com/trycua/cua/commit/e6116e5853dc3bb9bc670c06e80856a8519e301f)), closes [#6564](https://github.com/trycua/cua/issues/6564)
+
+## [0.24.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.5...cua-spacesd-v0.24.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** list agent runs without starting a process ([#10605](https://github.com/trycua/cua/issues/10605)) ([ce8d0dc](https://github.com/trycua/cua/commit/ce8d0dc4dcf1454bd52b59fdef205e8c38a8a8e2)), closes [#10341](https://github.com/trycua/cua/issues/10341)
+
+## [0.24.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.4...cua-spacesd-v0.24.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** add HTTP security headers and normalize error responses ([#10596](https://github.com/trycua/cua/issues/10596)) ([cfa03dd](https://github.com/trycua/cua/commit/cfa03dd5cf8412959e5b01daa043a5f49e8c1474))
+
+## [0.24.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.3...cua-spacesd-v0.24.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** authenticate requests before parsing body or query ([#10583](https://github.com/trycua/cua/issues/10583)) ([d863cd5](https://github.com/trycua/cua/commit/d863cd5aa7bc1c3adce43c5743654741872a5792))
+
+## [0.24.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.2...cua-spacesd-v0.24.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** stop overwriting saved Hermes configuration ([#10566](https://github.com/trycua/cua/issues/10566)) ([2ba6c31](https://github.com/trycua/cua/commit/2ba6c31596599a2939dbc3c17992d4786b900ad3))
+
+## [0.24.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.1...cua-spacesd-v0.24.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** verify upload durability and rewind failed writes ([#10538](https://github.com/trycua/cua/issues/10538)) ([84684de](https://github.com/trycua/cua/commit/84684de59b68d8257313d1728a6ddb15a7b089d6))
+
+## [0.24.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.0...cua-spacesd-v0.24.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-relay:** return structured computer_offline JSON on HTTP 502 and log rejections ([#10518](https://github.com/trycua/cua/issues/10518)) ([897e9be](https://github.com/trycua/cua/commit/897e9bedae1a77be69298498ee94fdb77825a27a))
+
+## [0.24.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.4...cua-spacesd-v0.24.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** `cua-driver kwin-capture` is removed. Exact window capture needs a compositor that can copy one window. GNOME and KDE refuse bring_to_front and foreground input at a window. Hyprland and Niri lose isolated background input and window positions. Window-scoped input from cua-spacesd on Hyprland is refused.
+
+### Features
+
+* **cua-driver:** standardize Linux Wayland on Portals, ext/wlr protocols and cua-compositor ([#10421](https://github.com/trycua/cua/issues/10421)) ([4cf1f15](https://github.com/trycua/cua/commit/4cf1f1561a70f597a9ff99cf72e4d984d6485d42))
+
+## [0.23.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.3...cua-spacesd-v0.23.4) (2026-12-25)
+
+
+### Performance Improvements
+
+* **cua-driver:** replace heavy browser attach stack with lean CDP codemode wrapper ([#10380](https://github.com/trycua/cua/issues/10380)) ([25cbc01](https://github.com/trycua/cua/commit/25cbc01ce530c2db116b43c0e73c93691599c1cf))
+
+## [0.23.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.2...cua-spacesd-v0.23.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-driver:** say when parse_visual_regions cannot work, and stop one session's captures evicting another's ([#9677](https://github.com/trycua/cua/issues/9677)) ([39aa832](https://github.com/trycua/cua/commit/39aa83294a0879c36b7f27555d896678b892f04a))
+
+## [0.23.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.1...cua-spacesd-v0.23.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** stream niri desktops through the Wayland backend ([#9001](https://github.com/trycua/cua/issues/9001)) ([9cbe421](https://github.com/trycua/cua/commit/9cbe42171e92076ccdda1a5854a547ff3b07a7c9)), closes [#6111](https://github.com/trycua/cua/issues/6111)
+
+## [0.23.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.0...cua-spacesd-v0.23.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-driver:** close seven desktop bugs and type the platform interface ([#10340](https://github.com/trycua/cua/issues/10340)) ([2849801](https://github.com/trycua/cua/commit/28498017157daed6ef583f8e654138edead1d93e))
+
 ## [0.23.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.6...cua-spacesd-v0.23.0) (2026-12-24)
 
 

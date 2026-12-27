@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Thread affinity for AX mutations aimed at this process's own windows.
+//! Thread affinity for calls AppKit ties to the main thread: AX mutations
+//! aimed at this process's own windows, and Text Input Sources.
 //!
 //! An AX action against another process executes in that process. When an
 //! embedded driver targets its own window, AppKit services the action (for
@@ -25,7 +26,8 @@ use std::{
 /// [`ACTIVE_DRIVER_LOOPS`] is non-zero — not before `NSApp.run()`, after
 /// `runModalForWindow:` returns in `--no-overlay` mode, or after an early exit.
 static DRIVER_OWNED_NSAPP: AtomicBool = AtomicBool::new(false);
-/// Number of active driver-owned AppKit run loops on the main thread.
+/// Number of active driver-owned run loops (AppKit or `CFRunLoopGetMain()`) on
+/// the main thread.
 static ACTIVE_DRIVER_LOOPS: AtomicUsize = AtomicUsize::new(0);
 /// Count of timed-out queued requests whose callbacks have not yet drained from
 /// `_dispatch_main_q`. While non-zero, later callers fail fast without queueing
@@ -65,13 +67,14 @@ pub(crate) fn claim_driver_nsapp() {
 }
 
 /// Scope guard marking the main dispatch queue as actively drained while a
-/// driver-owned AppKit loop (`run` or `runModalForWindow:`) executes.
+/// driver-owned main-thread loop (`NSApp.run`, `runModalForWindow:`, or
+/// [`run_main_runloop`]) executes.
 pub(crate) struct MainLoopGuard {
     _not_send: PhantomData<*mut ()>,
 }
 
-/// Enter a driver-owned main-thread AppKit run loop. Drop the returned guard as
-/// soon as the loop exits so workers stop queueing onto an unpumped main queue.
+/// Enter a driver-owned main-thread run loop. Drop the returned guard as soon
+/// as the loop exits so workers stop queueing onto an unpumped main queue.
 pub(crate) fn enter_main_loop() -> MainLoopGuard {
     ACTIVE_DRIVER_LOOPS.fetch_add(1, Ordering::AcqRel);
     MainLoopGuard {
@@ -83,6 +86,77 @@ impl Drop for MainLoopGuard {
     fn drop(&mut self) {
         ACTIVE_DRIVER_LOOPS.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+extern "C" fn keepalive_timer_noop(
+    _timer: core_foundation::runloop::CFRunLoopTimerRef,
+    _info: *mut c_void,
+) {
+}
+
+struct MainRunLoopTimerGuard {
+    run_loop: core_foundation::runloop::CFRunLoop,
+    timer: core_foundation::runloop::CFRunLoopTimer,
+}
+
+impl Drop for MainRunLoopTimerGuard {
+    fn drop(&mut self) {
+        use core_foundation::base::TCFType;
+        use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopTimerInvalidate};
+        unsafe {
+            self.run_loop
+                .remove_timer(&self.timer, kCFRunLoopDefaultMode);
+            CFRunLoopTimerInvalidate(self.timer.as_concrete_TypeRef());
+        }
+    }
+}
+
+/// Pump `CFRunLoopGetMain()` and `_dispatch_main_q` on the OS main thread
+/// without initializing `NSApplication`.
+///
+/// Safe in headless, SSH, and `--no-overlay` processes: `NSApp` remains nil so
+/// `can_run_appkit_on_main_thread()` stays `false`, while
+/// `main_queue_available()` is `true` for the duration of the loop. A
+/// distant-future keepalive timer prevents `CFRunLoopRun()` from exiting when
+/// no sources are attached; it is removed and invalidated on exit (for example
+/// after `CFRunLoopStop(CFRunLoopGetMain())`).
+pub fn run_main_runloop() {
+    use core_foundation::{
+        date::CFAbsoluteTimeGetCurrent,
+        runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopTimer},
+    };
+    const KEEPALIVE_INTERVAL_SECS: f64 = 1e9;
+    let _mtm = objc2_foundation::MainThreadMarker::new()
+        .expect("run_main_runloop must be called from the main thread");
+    let fire_date = unsafe { CFAbsoluteTimeGetCurrent() } + KEEPALIVE_INTERVAL_SECS;
+    let timer = CFRunLoopTimer::new(
+        fire_date,
+        KEEPALIVE_INTERVAL_SECS,
+        0,
+        0,
+        keepalive_timer_noop,
+        std::ptr::null_mut(),
+    );
+    let run_loop = CFRunLoop::get_main();
+    unsafe {
+        run_loop.add_timer(&timer, kCFRunLoopDefaultMode);
+    }
+    let _timer_guard = MainRunLoopTimerGuard { run_loop, timer };
+    let _main_loop = enter_main_loop();
+    CFRunLoop::run_current();
+}
+
+/// Stop [`run_main_runloop`] on the OS main thread.
+///
+/// Safe to call from any thread, including before `CFRunLoop::run_current()`
+/// begins waiting: enqueuing `CFRunLoopStop(CFRunLoopGetMain())` onto
+/// `_dispatch_main_q` avoids a lost wakeup and lets previously queued
+/// main-queue finalizers drain first.
+pub fn stop_main_runloop() {
+    use core_foundation::runloop::{CFRunLoopGetMain, CFRunLoopStop};
+    dispatch_main_uncancellable(|| unsafe {
+        CFRunLoopStop(CFRunLoopGetMain());
+    });
 }
 
 fn main_queue_pumped_for(
@@ -153,21 +227,30 @@ unsafe extern "C" fn run_request<F, T>(context: *mut c_void)
 where
     F: FnOnce() -> T,
 {
-    let request = unsafe { Arc::from_raw(context.cast::<Request<F, T>>()) };
-    let pending = {
-        let mut guard = request.slot.lock().unwrap_or_else(|e| e.into_inner());
-        match std::mem::replace(&mut *guard, Slot::Done) {
-            Slot::Pending { work, tx } => Some((work, tx)),
-            Slot::Cancelled => {
-                request.stalled.fetch_sub(1, Ordering::AcqRel);
-                None
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let request = unsafe { Arc::from_raw(context.cast::<Request<F, T>>()) };
+        let pending = {
+            let mut guard = request.slot.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *guard, Slot::Done) {
+                Slot::Pending { work, tx } => Some((work, tx)),
+                Slot::Cancelled => {
+                    request.stalled.fetch_sub(1, Ordering::AcqRel);
+                    None
+                }
+                Slot::Done => None,
             }
-            Slot::Done => None,
+        };
+        if let Some((work, tx)) = pending {
+            let _ = tx.send(work());
         }
-    };
-    if let Some((work, tx)) = pending {
-        let _ = tx.send(work());
-    }
+    }));
+}
+
+unsafe extern "C" fn run_uncancellable<F: FnOnce()>(context: *mut c_void) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let work = unsafe { Box::from_raw(context.cast::<F>()) };
+        work();
+    }));
 }
 
 fn enqueue_on_main_queue(context: *mut c_void, work: unsafe extern "C" fn(*mut c_void)) {
@@ -177,7 +260,22 @@ fn enqueue_on_main_queue(context: *mut c_void, work: unsafe extern "C" fn(*mut c
     }
 }
 
-fn run_on_main_queue<F, T>(
+/// Enqueue `work` directly onto `_dispatch_main_q`, bypassing
+/// `STALLED_IN_FLIGHT` and never cancelling on timeout.
+///
+/// Used for strict FIFO main-thread attach/finalization (such as invalidating
+/// and releasing an `AXObserver` on OS thread 0) so `_dispatch_main_q` retains
+/// ownership until every prior block on thread 0 has completed. Panics are
+/// caught so nothing unwinds across the C dispatch callback boundary.
+pub(crate) fn dispatch_main_uncancellable<F>(work: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let context = Box::into_raw(Box::new(work)).cast::<c_void>();
+    enqueue_on_main_queue(context, run_uncancellable::<F>);
+}
+
+fn run_queued<F, T>(
     timeout: Duration,
     work: F,
     queue_pumped: bool,
@@ -240,10 +338,24 @@ where
     if !needs_main_queue(pid, on_main_thread) {
         return Ok(work());
     }
-    run_on_main_queue(
+    run_on_main_queue(timeout, main_queue_pumped(), work)
+}
+
+/// Run `work` on AppKit's main queue under the rules of [`run_ax_mutation`].
+/// `pumped` says whether the main thread drains, or is about to drain, it.
+pub(crate) fn run_on_main_queue<F, T>(
+    timeout: Duration,
+    pumped: bool,
+    work: F,
+) -> Result<T, RecvTimeoutError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    run_queued(
         timeout,
         work,
-        main_queue_pumped(),
+        pumped,
         &STALLED_IN_FLIGHT,
         enqueue_on_main_queue,
     )
@@ -252,6 +364,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_main_runloop_requires_main_thread() {
+        let result = std::thread::spawn(run_main_runloop).join();
+        assert!(result.is_err(), "run_main_runloop must panic off thread 0");
+    }
 
     #[test]
     fn only_own_process_off_main_thread_is_queued() {
@@ -307,10 +425,12 @@ mod tests {
         assert!(main_queue_pumped_for(false, 0, true));
         assert!(!main_queue_pumped_for(true, 0, false));
         assert!(!main_queue_pumped_for(true, 0, true));
-        // Any active driver loop (including nested modals) counts as pumped.
+        // Any active driver loop (including nested modals and headless CFRunLoop) counts as pumped.
         assert!(main_queue_pumped_for(true, 1, true));
         assert!(main_queue_pumped_for(true, 2, true));
         assert!(main_queue_pumped_for(false, 1, true));
+        assert!(main_queue_pumped_for(false, 1, false));
+        assert!(main_queue_pumped_for(true, 1, false));
 
         // NSWindow hit-testing requires NSApp even on the main thread.
         assert!(!can_run_appkit_for(true, false, false));
@@ -365,7 +485,7 @@ mod tests {
         let mut queued: Option<(*mut c_void, unsafe extern "C" fn(*mut c_void))> = None;
         let mut dispatches = 0usize;
 
-        let first = run_on_main_queue(
+        let first = run_queued(
             Duration::from_millis(10),
             move || {
                 let _keep = guard;
@@ -391,7 +511,7 @@ mod tests {
         let dropped_second = Arc::new(AtomicBool::new(false));
         let guard_second = DropFlag(Arc::clone(&dropped_second));
         let started = std::time::Instant::now();
-        let second = run_on_main_queue(
+        let second = run_queued(
             Duration::from_secs(5),
             move || {
                 let _keep = guard_second;
@@ -413,7 +533,7 @@ mod tests {
         assert_eq!(STALLED.load(Ordering::Acquire), 0);
 
         // Subsequent calls dispatch normally once the queue resumes draining.
-        let third = run_on_main_queue(
+        let third = run_queued(
             Duration::from_secs(1),
             || 42usize,
             true,
@@ -434,7 +554,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let mut handle = None;
 
-        let result = run_on_main_queue(
+        let result = run_queued(
             Duration::from_millis(10),
             move || {
                 started_tx.send(()).unwrap();
@@ -457,5 +577,25 @@ mod tests {
         release_tx.send(()).unwrap();
         handle.unwrap().join().unwrap();
         assert_eq!(STALLED.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dispatch_callbacks_catch_panics_without_unwinding() {
+        static STALLED: AtomicUsize = AtomicUsize::new(0);
+        let result: Result<(), RecvTimeoutError> = run_queued(
+            Duration::from_secs(1),
+            || panic!("simulated main-queue request panic"),
+            true,
+            &STALLED,
+            |ctx, cb| unsafe { cb(ctx) },
+        );
+        assert_eq!(result, Err(RecvTimeoutError::Disconnected));
+        assert_eq!(STALLED.load(Ordering::Acquire), 0);
+
+        fn run_box<F: FnOnce() + Send + 'static>(work: F) {
+            let ctx = Box::into_raw(Box::new(work)).cast::<c_void>();
+            unsafe { run_uncancellable::<F>(ctx) };
+        }
+        run_box(|| panic!("simulated uncancellable panic"));
     }
 }

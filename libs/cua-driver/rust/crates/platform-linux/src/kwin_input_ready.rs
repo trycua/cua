@@ -17,8 +17,6 @@
 
 use std::time::Duration;
 
-use crate::type_text_readback::{classify_readback, ReadbackValue, ReadbackVerdict};
-
 /// Maximum time KWin may take to report `known && keyboard && active != Some(false)`
 /// after activation succeeds.
 pub(crate) const COMPOSITOR_FOCUS_CONFIRM: Duration = Duration::from_millis(500);
@@ -38,8 +36,9 @@ pub(crate) const CLIENT_PROBE_STEP_TIMEOUT: Duration = Duration::from_millis(100
 /// frame.
 pub(crate) const FOCUS_SNAPSHOT_BUDGET: Duration = Duration::from_millis(150);
 
-/// Interval between consecutive focus/gate probes while waiting for readiness
-/// or drain.
+/// Interval between consecutive probes of KWin's input gate, which reports its
+/// counts only when asked, and of a client whose AT-SPI signals cannot be
+/// watched.
 pub(crate) const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Maximum time to wait for KWin's input gate (`GetInputGate`) to observe all
@@ -51,9 +50,6 @@ pub(crate) const GATE_DRAIN_WAIT: Duration = Duration::from_millis(250);
 /// no sleep; holding focus until the text lands prevents restoring the prior
 /// window from racing in-flight client or input-method processing.
 pub(crate) const KEY_READBACK_BUDGET: Duration = Duration::from_millis(500);
-
-/// Interval between consecutive AT-SPI read-back probes after KWin typing.
-pub(crate) const KEY_READBACK_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Bounded single-turn client D-Bus sync timeout before restoring focus when
 /// no readable editable was captured for read-back.
@@ -136,7 +132,8 @@ pub(crate) trait ReadinessHost {
     fn outer_remaining(&mut self) -> Duration;
     fn compositor_focus(&mut self, timeout: Duration) -> Result<CompositorFocus, String>;
     fn client_focus(&mut self, timeout: Duration) -> ClientFocus;
-    fn sleep(&mut self, duration: Duration);
+    /// Wait until the client may report another focus, for at most `left`.
+    fn pause(&mut self, left: Duration);
 }
 
 fn recheck_compositor_focus(host: &mut impl ReadinessHost) -> Result<(), ClientReadinessError> {
@@ -161,7 +158,7 @@ fn recheck_compositor_focus(host: &mut impl ReadinessHost) -> Result<(), ClientR
 ///
 /// Re-checks KWin compositor focus on every poll and once more after the client
 /// reports [`ClientFocus::Ready`]. Already-active windows return immediately.
-/// Never sleeps after [`ClientFocus::Ready`], [`ClientFocus::Unavailable`], or
+/// Never pauses after [`ClientFocus::Ready`], [`ClientFocus::Unavailable`], or
 /// any error.
 ///
 /// If the readiness wait expires while the client is still answering AT-SPI
@@ -207,7 +204,7 @@ pub(crate) fn ensure_client_ready(
         if rem.is_zero() {
             break;
         }
-        host.sleep(FOCUS_POLL_INTERVAL.min(rem));
+        host.pause(rem);
     }
 
     let elapsed = initial.saturating_sub(host.remaining());
@@ -368,83 +365,6 @@ pub(crate) fn format_gate_verdict_error(window_id: u64, error: &GateVerdictError
     }
 }
 
-/// Whether `text` is safe to verify via post-keystroke AT-SPI text read-back.
-///
-/// Whitespace-only strings are never verified (matching AT-SPI read-back), and
-/// strings containing line breaks or tabs are skipped because `Return` and
-/// `Tab` can submit forms, move focus, or trigger editor auto-indentation,
-/// which would turn valid key delivery into a false mismatch.
-pub(crate) fn supports_key_readback(text: &str) -> bool {
-    !text.trim().is_empty() && !text.chars().any(|ch| matches!(ch, '\n' | '\r' | '\t'))
-}
-
-/// Outcome of [`poll_readback_guarded`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct GuardedReadback {
-    pub verdict: ReadbackVerdict,
-    pub focus_lost: bool,
-}
-
-/// Platform operations driven by [`poll_readback_guarded`].
-pub(crate) trait ReadbackHost {
-    fn remaining(&mut self) -> Duration;
-    fn read(&mut self, timeout: Duration) -> ReadbackValue;
-    fn still_focused(&mut self, timeout: Duration) -> bool;
-    fn sleep(&mut self, duration: Duration);
-}
-
-/// Poll an AT-SPI editable until `text` appears, read-back becomes unavailable,
-/// KWin focus leaves the target window, or the budget expires.
-///
-/// Reads before checking focus so text that already landed just as focus moved
-/// away is still reported as [`ReadbackVerdict::Confirmed`]. Returns
-/// immediately on confirmation, unavailability, or focus loss with no sleep.
-pub(crate) fn poll_readback_guarded(
-    text: &str,
-    before: &ReadbackValue,
-    host: &mut impl ReadbackHost,
-) -> GuardedReadback {
-    if !supports_key_readback(text) {
-        return GuardedReadback {
-            verdict: ReadbackVerdict::Unverifiable,
-            focus_lost: false,
-        };
-    }
-    loop {
-        let rem = host.remaining();
-        let after = host.read(rem.max(Duration::from_millis(1)));
-        let unavailable = matches!(after, ReadbackValue::Unavailable);
-        let verdict = classify_readback(text, before, after);
-        if matches!(verdict, ReadbackVerdict::Confirmed { .. }) || unavailable {
-            return GuardedReadback {
-                verdict,
-                focus_lost: false,
-            };
-        }
-        let rem = host.remaining();
-        if rem.is_zero() {
-            return GuardedReadback {
-                verdict,
-                focus_lost: false,
-            };
-        }
-        if !host.still_focused(rem.min(CLIENT_PROBE_STEP_TIMEOUT)) {
-            return GuardedReadback {
-                verdict,
-                focus_lost: true,
-            };
-        }
-        let rem = host.remaining();
-        if rem.is_zero() {
-            return GuardedReadback {
-                verdict,
-                focus_lost: false,
-            };
-        }
-        host.sleep(KEY_READBACK_INTERVAL.min(rem));
-    }
-}
-
 /// Error message when KWin focus left the target window after key presses were
 /// sent and before the focused editable reflected them.
 pub(crate) fn format_focus_lost_after_send(window_id: u64, text_len: usize) -> String {
@@ -471,7 +391,7 @@ mod tests {
         outer_remaining: Duration,
         compositor: VecDeque<(Result<CompositorFocus, String>, Duration)>,
         client: VecDeque<(ClientFocus, Duration)>,
-        sleeps: Vec<Duration>,
+        pauses: Vec<Duration>,
         compositor_timeouts: Vec<Duration>,
         compositor_calls: usize,
         client_calls: usize,
@@ -484,7 +404,7 @@ mod tests {
                 outer_remaining: remaining,
                 compositor: VecDeque::new(),
                 client: VecDeque::new(),
-                sleeps: Vec::new(),
+                pauses: Vec::new(),
                 compositor_timeouts: Vec::new(),
                 compositor_calls: 0,
                 client_calls: 0,
@@ -532,9 +452,9 @@ mod tests {
             result
         }
 
-        fn sleep(&mut self, duration: Duration) {
-            self.sleeps.push(duration);
-            self.consume(duration);
+        fn pause(&mut self, left: Duration) {
+            self.pauses.push(left);
+            self.consume(FOCUS_POLL_INTERVAL.min(left));
         }
     }
 
@@ -588,7 +508,7 @@ mod tests {
         );
         assert_eq!(host.compositor_calls, 0);
         assert_eq!(host.client_calls, 0);
-        assert!(host.sleeps.is_empty());
+        assert!(host.pauses.is_empty());
     }
 
     #[test]
@@ -609,11 +529,12 @@ mod tests {
         );
         assert_eq!(host.client_calls, 2);
         assert_eq!(host.compositor_calls, 3);
-        assert_eq!(host.sleeps, vec![FOCUS_POLL_INTERVAL]);
+        // The whole wait is offered: 200 ms less one round of both probes.
+        assert_eq!(host.pauses, vec![Duration::from_millis(197)]);
     }
 
     #[test]
-    fn unavailable_atspi_returns_immediately_without_sleeping() {
+    fn unavailable_atspi_returns_immediately_without_a_pause() {
         let mut host = FakeReadinessHost::new(CLIENT_FOCUS_CONFIRM);
         host.compositor = VecDeque::from([(Ok(HELD), Duration::from_millis(1))]);
         host.client = VecDeque::from([(ClientFocus::Unavailable, Duration::from_millis(1))]);
@@ -622,7 +543,7 @@ mod tests {
             Ok(ClientReadiness::Unavailable)
         );
         assert_eq!(host.compositor_calls, 1);
-        assert!(host.sleeps.is_empty());
+        assert!(host.pauses.is_empty());
     }
 
     #[test]
@@ -780,7 +701,7 @@ mod tests {
             }
         );
         assert_eq!(hung.compositor_calls, 1);
-        assert!(hung.sleeps.is_empty());
+        assert!(hung.pauses.is_empty());
         let msg = format_client_readiness_error(7, &err);
         assert!(msg.contains("did not answer AT-SPI"), "{msg}");
         assert!(msg.ends_with("; no input was sent"), "{msg}");
@@ -876,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_remaining_and_compositor_errors_refuse_without_sleeping() {
+    fn zero_remaining_and_compositor_errors_refuse_without_a_pause() {
         let mut expired = FakeReadinessHost::new(Duration::ZERO);
         assert_eq!(
             ensure_client_ready(&mut expired, false),
@@ -960,165 +881,9 @@ mod tests {
     }
 
     #[test]
-    fn supports_key_readback_skips_blank_newlines_and_tabs() {
-        assert!(supports_key_readback("R3-"));
-        assert!(supports_key_readback("hello world"));
-        assert!(!supports_key_readback(""));
-        assert!(!supports_key_readback("   "));
-        assert!(!supports_key_readback("a\nb"));
-        assert!(!supports_key_readback("a\r\nb"));
-        assert!(!supports_key_readback("a\rb"));
-        assert!(!supports_key_readback("a\tb"));
-    }
-
-    struct FakeReadbackHost {
-        remaining: Duration,
-        reads: VecDeque<(ReadbackValue, Duration)>,
-        focus: VecDeque<(bool, Duration)>,
-        sleeps: Vec<Duration>,
-        read_calls: usize,
-        focus_calls: usize,
-    }
-
-    impl FakeReadbackHost {
-        fn new(remaining: Duration) -> Self {
-            Self {
-                remaining,
-                reads: VecDeque::new(),
-                focus: VecDeque::new(),
-                sleeps: Vec::new(),
-                read_calls: 0,
-                focus_calls: 0,
-            }
-        }
-    }
-
-    impl ReadbackHost for FakeReadbackHost {
-        fn remaining(&mut self) -> Duration {
-            self.remaining
-        }
-
-        fn read(&mut self, timeout: Duration) -> ReadbackValue {
-            self.read_calls += 1;
-            let (value, cost) = self.reads.pop_front().expect("unexpected read call");
-            self.remaining = self.remaining.saturating_sub(cost.min(timeout));
-            value
-        }
-
-        fn still_focused(&mut self, timeout: Duration) -> bool {
-            self.focus_calls += 1;
-            let (held, cost) = self
-                .focus
-                .pop_front()
-                .expect("unexpected still_focused call");
-            self.remaining = self.remaining.saturating_sub(cost.min(timeout));
-            held
-        }
-
-        fn sleep(&mut self, duration: Duration) {
-            self.sleeps.push(duration);
-            self.remaining = self.remaining.saturating_sub(duration);
-        }
-    }
-
-    #[test]
-    fn poll_readback_guarded_confirms_async_update_and_stops_immediately() {
-        let before = ReadbackValue::Complete("base:A0-R1-R2-".into());
-        let mut host = FakeReadbackHost::new(Duration::from_millis(200));
-        host.reads = VecDeque::from([
-            (before.clone(), Duration::from_millis(2)),
-            (
-                ReadbackValue::Complete("base:A0-R1-R2-R3-".into()),
-                Duration::from_millis(2),
-            ),
-        ]);
-        host.focus = VecDeque::from([(true, Duration::from_millis(1))]);
-
-        let out = poll_readback_guarded("R3-", &before, &mut host);
-        assert_eq!(
-            out,
-            GuardedReadback {
-                verdict: ReadbackVerdict::Confirmed {
-                    seen: "base:A0-R1-R2-R3-".into(),
-                },
-                focus_lost: false,
-            }
-        );
-        assert_eq!(host.read_calls, 2);
-        assert_eq!(host.focus_calls, 1);
-        assert_eq!(host.sleeps, vec![KEY_READBACK_INTERVAL]);
-    }
-
-    #[test]
-    fn poll_readback_guarded_reports_focus_loss_without_sleeping() {
-        let before = ReadbackValue::Complete("base:A0-".into());
-        let mut host = FakeReadbackHost::new(Duration::from_millis(200));
-        host.reads = VecDeque::from([(before.clone(), Duration::from_millis(2))]);
-        host.focus = VecDeque::from([(false, Duration::from_millis(1))]);
-
-        let out = poll_readback_guarded("S1-", &before, &mut host);
-        assert_eq!(
-            out,
-            GuardedReadback {
-                verdict: ReadbackVerdict::Mismatch {
-                    seen: "base:A0-".into(),
-                    unchanged: true,
-                },
-                focus_lost: true,
-            }
-        );
-        assert!(host.sleeps.is_empty());
+    fn focus_lost_after_send_says_what_was_sent() {
         let msg = format_focus_lost_after_send(7, 3);
         assert!(msg.starts_with("input_unverified:"), "{msg}");
         assert!(msg.contains("3 character(s)"), "{msg}");
-    }
-
-    #[test]
-    fn poll_readback_guarded_reports_mismatch_when_focus_held_until_budget() {
-        let before = ReadbackValue::Complete("base:A0-".into());
-        let mut host = FakeReadbackHost::new(Duration::from_millis(30));
-        host.reads = VecDeque::from([
-            (before.clone(), Duration::from_millis(2)),
-            (before.clone(), Duration::from_millis(5)),
-        ]);
-        host.focus = VecDeque::from([(true, Duration::from_millis(1))]);
-
-        let out = poll_readback_guarded("S1-", &before, &mut host);
-        assert_eq!(
-            out,
-            GuardedReadback {
-                verdict: ReadbackVerdict::Mismatch {
-                    seen: "base:A0-".into(),
-                    unchanged: true,
-                },
-                focus_lost: false,
-            }
-        );
-    }
-
-    #[test]
-    fn poll_readback_guarded_stops_on_unavailable_and_skips_unsupported_text() {
-        let before = ReadbackValue::Complete("base".into());
-        let mut host = FakeReadbackHost::new(Duration::from_millis(200));
-        host.reads = VecDeque::from([(ReadbackValue::Unavailable, Duration::from_millis(1))]);
-        assert_eq!(
-            poll_readback_guarded("x", &before, &mut host),
-            GuardedReadback {
-                verdict: ReadbackVerdict::Unverifiable,
-                focus_lost: false,
-            }
-        );
-        assert_eq!(host.focus_calls, 0);
-        assert!(host.sleeps.is_empty());
-
-        let mut skipped = FakeReadbackHost::new(Duration::from_millis(200));
-        assert_eq!(
-            poll_readback_guarded("hi\n", &before, &mut skipped),
-            GuardedReadback {
-                verdict: ReadbackVerdict::Unverifiable,
-                focus_lost: false,
-            }
-        );
-        assert_eq!(skipped.read_calls, 0);
     }
 }

@@ -19,8 +19,8 @@
 \* in that gap is still overridden; and the HID route's second set_front(T)
 \* after a slow focus wait is one Front here. Both windows are milliseconds.
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config foreground_restore.cfg foreground_restore.tla
+\* Check with EveryState:
+\*   everystate -config foreground_restore.cfg foreground_restore.tla
 \*     main today: FR1 fails, the restore undoes your app switch
 \*   ... -config foreground_restore_fixed.cfg   every invariant holds
 EXTENDS Naturals

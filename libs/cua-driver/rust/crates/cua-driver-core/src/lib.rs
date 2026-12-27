@@ -13,7 +13,6 @@
 // here would churn every adapter's call sites for no runtime gain.
 #![allow(clippy::result_large_err)]
 
-pub mod guide;
 pub mod mcp_skills;
 pub mod mcp_wire;
 
@@ -57,20 +56,23 @@ pub fn parent_liveness_stdin_enabled() -> bool {
     embedded_mode() && std::env::var_os(PARENT_LIVENESS_STDIN_ENV).is_some_and(|value| value == "1")
 }
 
+pub mod accessibility;
 pub mod action_record;
 pub mod action_target;
 pub mod agent_cursor;
 pub mod app_names;
+pub mod authority;
 pub mod authorization;
 pub mod background_input;
 pub mod background_retry;
-pub mod batch_nudge;
 pub mod batch_tools;
 pub mod blocking;
 pub mod browser;
 pub mod build_info;
+pub mod call;
 pub(crate) mod capture_registry;
 pub mod capture_runtime;
+pub mod capture_warmup;
 pub mod clipboard;
 pub mod config_file;
 pub mod config_tools;
@@ -81,16 +83,15 @@ pub mod cursor_hook;
 pub mod cursor_sampler;
 pub mod cursor_shape;
 pub mod daemon;
-pub mod damage_settle;
 pub mod delivery;
 pub mod desktop_capture_scale;
+pub mod desktop_pointer;
 pub mod desktop_state;
 pub mod dispatch_identity;
+pub mod driver_surface;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;
-pub mod expectation;
-pub mod fast_path;
 pub mod health_report;
 pub mod image_defaults;
 pub mod image_utils;
@@ -99,6 +100,8 @@ pub mod interactive_input;
 pub mod ipc;
 pub mod launch_guard;
 pub mod mcp_result;
+pub mod observations;
+pub mod os_backend;
 pub mod pacing;
 pub mod paths;
 pub mod perception_client;
@@ -110,22 +113,15 @@ pub mod post_action_wait;
 pub mod process;
 pub mod protocol;
 pub mod recording;
-pub mod recording_fast_forward;
-pub mod recording_loader;
-pub mod recording_render;
-pub mod recording_tools;
-pub mod recording_zoom;
-pub mod recovery_hint;
-#[cfg(feature = "script")]
-pub mod script_tool;
+pub mod screen_lock;
 pub mod security_prompt;
 pub mod server;
 pub mod session;
 pub mod session_authorization;
 pub mod session_manifest;
+pub mod session_resources;
 pub mod session_tools;
 pub mod single_flight;
-pub mod snapshot_store;
 #[cfg(test)]
 pub(crate) mod snapshot_test_support;
 pub mod text_only;
@@ -135,11 +131,11 @@ pub mod tool;
 pub mod tool_activity;
 pub mod tool_args;
 pub mod tool_schema;
+pub mod typed_text;
 pub mod ui_tree_revision;
+pub mod unfocused_text;
 pub mod unsupported_platform;
 pub mod user_activity;
-pub mod video;
-pub mod video_ffmpeg;
 pub mod walk_budget;
 pub mod walk_defaults;
 pub mod window_inspection;
@@ -148,4 +144,4 @@ pub mod window_state_view;
 pub mod window_target;
 
 pub use cua_driver_contract::TOOL_INVOCATION_FAILED_CODE;
-pub use recording::RecordingSession;
+pub use recording::{video, RecordingSession};

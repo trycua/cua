@@ -39,7 +39,14 @@ class ADBTransport(Transport):
     async def connect(self) -> None:
         self._adb = self._find_adb()
         env = self._env()
-        subprocess.run([self._adb, "start-server"], capture_output=True, env=env)
+        result = subprocess.run([self._adb, "start-server"], capture_output=True, env=env)
+        if result.returncode != 0:
+            err = (
+                result.stderr.decode(errors="replace").strip()
+                if isinstance(result.stderr, bytes)
+                else str(result.stderr or "").strip()
+            )
+            raise RuntimeError(f"adb start-server failed (exit {result.returncode}): {err}")
 
     async def disconnect(self) -> None:
         pass

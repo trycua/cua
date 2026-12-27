@@ -162,7 +162,7 @@ pub struct ToolBackend {
     tools: Arc<dyn DriverTools>,
     catalog: Arc<dyn NativeCatalog>,
     media: MediaProviders,
-    registry: Option<Arc<cua_driver_core::tool::ToolRegistry>>,
+    driver: Option<Arc<cua_driver_core::driver_surface::DriverSurface>>,
     platform: &'static str,
     /// Per window: the current snapshot generation and the driver's
     /// `element_token` per element (the only element target it accepts).
@@ -264,14 +264,14 @@ impl ToolBackend {
         tools: Arc<dyn DriverTools>,
         catalog: Arc<dyn NativeCatalog>,
         media: MediaProviders,
-        registry: Option<Arc<cua_driver_core::tool::ToolRegistry>>,
+        driver: Option<Arc<cua_driver_core::driver_surface::DriverSurface>>,
         platform: &'static str,
     ) -> Self {
         Self {
             tools,
             catalog,
             media,
-            registry,
+            driver,
             platform,
             a11y_generation: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
@@ -327,12 +327,12 @@ impl ToolBackend {
             inputs: bundle.inputs.clone(),
             audio,
         };
-        let registry = bundle.registry.clone();
+        let driver = bundle.driver.clone();
         Self::new(
-            Arc::new(RegistryTools(registry.clone())),
+            Arc::new(RegistryTools(driver.registry().clone())),
             Arc::new(BundleCatalog(Arc::new(bundle))),
             media,
-            Some(registry),
+            Some(driver),
             platform,
         )
     }
@@ -618,8 +618,7 @@ impl DesktopBackend for ToolBackend {
                 arguments.insert("scope".into(), "desktop".into());
                 arguments.insert("x".into(), (point.0 * scale).into());
                 arguments.insert("y".into(), (point.1 * scale).into());
-                arguments.insert("button".into(), "none".into());
-                "click"
+                "hover"
             }
             PointerAction::Drag { path, button, modifiers } => {
                 let end = *path.last().ok_or_else(|| unsupported("a drag needs at least one further point"))?;
@@ -1045,8 +1044,8 @@ impl DesktopBackend for ToolBackend {
         self.media.clone()
     }
 
-    fn tool_registry(&self) -> Option<Arc<cua_driver_core::tool::ToolRegistry>> {
-        self.registry.clone()
+    fn driver(&self) -> Option<Arc<cua_driver_core::driver_surface::DriverSurface>> {
+        self.driver.clone()
     }
 
     fn features(&self) -> Vec<FeatureStatus> {
@@ -1240,7 +1239,7 @@ mod registry_tools_tests {
             .unwrap();
         let received = received.lock().unwrap().clone().expect("click ran");
         assert_eq!(
-            received[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG],
+            received[cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG],
             serde_json::json!(true)
         );
     }
@@ -1438,8 +1437,8 @@ mod tests {
             )
             .unwrap();
         let (name, arguments) = last_call(&tools);
-        assert_eq!(name, "click");
-        assert_eq!(arguments["button"], "none");
+        assert_eq!(name, "hover");
+        assert!(arguments.get("button").is_none());
         assert!(arguments.get("count").is_none());
         assert_eq!(arguments["scope"], "desktop");
         assert_eq!(arguments["x"], 40.0);

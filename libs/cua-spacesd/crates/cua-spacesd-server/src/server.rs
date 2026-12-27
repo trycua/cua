@@ -28,6 +28,7 @@ use crate::filesystem::{FilesystemServiceImpl, FsState};
 use crate::http::mcp::McpState;
 use crate::process::{ProcessManager, ProcessServiceImpl};
 use crate::provider::{feature, register_stub, ServiceProvider, DESKTOP_SERVICES};
+use crate::services::agent_runs::AgentRunsServiceImpl;
 use crate::services::diagnose::{DiagnoseState, Diagnoser};
 use crate::services::driver::{DriverServiceImpl, NO_REGISTRY};
 use crate::services::system::SystemServiceImpl;
@@ -44,6 +45,7 @@ pub const RELAY_ATTACH_FEATURE: &str = "relay_attach";
 pub const CORE_SERVICES: &[&str] = &[
     "cua.env.v1.SystemService",
     "cua.env.v1.ProcessService",
+    "cua.env.v1.AgentRunsService",
     "cua.env.v1.FilesystemService",
     "cua.env.v1.DriverService",
     "cua.env.v1.TeleportService",
@@ -246,6 +248,7 @@ impl ServerBuilder {
             .expect("valid descriptor set");
 
         let mut routes = tonic::service::Routes::new(system.into_server())
+            .add_service(AgentRunsServiceImpl::new(ctx.clone(), processes.clone()).into_server())
             .add_service(
                 ProcessServiceImpl::new(processes)
                     .with_services(services)

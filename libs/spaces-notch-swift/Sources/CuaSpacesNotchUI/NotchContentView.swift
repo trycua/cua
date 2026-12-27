@@ -814,8 +814,32 @@ public struct NotchTabLabel: View {
     }
 }
 
-/// The activity glyph: the hotspot symbol (pulsing) or a thin progress
-/// ring, real progress when the core has it, else the core's estimate.
+/// Finite pulse schedule for activity status symbols so they attract
+/// attention when they appear without keeping WindowServer busy indefinitely.
+enum NotchActivityPulse {
+    /// Number of full `1.0 -> dimmed -> 1.0` pulses before settling at rest.
+    static let cycleCount = 3
+    /// Duration of each fade half-cycle (in seconds).
+    static let halfCycleSeconds: Double = 1
+    /// Opacity at the bottom of each pulse.
+    static let dimmedOpacity: Double = 0.55
+    /// Resting (and initial) opacity.
+    static let restingOpacity: Double = 1
+
+    /// Returns how many full pulse cycles should run for the current motion
+    /// setting. Reduce Motion disables pulsing entirely.
+    static func cycles(reduceMotion: Bool) -> Int {
+        reduceMotion ? 0 : cycleCount
+    }
+
+    /// The symbol opacity for a given pulse phase.
+    static func opacity(dimmed: Bool) -> Double {
+        dimmed ? dimmedOpacity : restingOpacity
+    }
+}
+
+/// The activity glyph: a status symbol (pulses briefly, then rests) or a thin
+/// progress ring, real progress when the core has it, else the core's estimate.
 struct NotchActivityGlyph: View {
     let activity: NotchData.Activity
     var size: CGFloat = 18
@@ -824,20 +848,60 @@ struct NotchActivityGlyph: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.notchEstimate) private var estimate
 
+    private struct PulseKey: Equatable {
+        let symbol: String
+        let reduceMotion: Bool
+    }
+
     var body: some View {
         if let symbol = activity.symbol {
             Image(systemName: symbol)
                 .font(.system(size: size * 0.9, weight: .medium))
                 .foregroundStyle(Color(red: 0x34 / 255, green: 0xc7 / 255, blue: 0x59 / 255))
-                .opacity(pulse ? 0.55 : 1)
-                .onAppear {
-                    guard !reduceMotion else { return }
-                    withAnimation(.easeInOut(duration: 1).repeatForever(autoreverses: true)) { pulse = true }
+                .opacity(NotchActivityPulse.opacity(dimmed: pulse))
+                .id(reduceMotion)
+                .transaction { transaction in
+                    if reduceMotion { transaction.animation = nil }
+                }
+                .task(id: PulseKey(symbol: symbol, reduceMotion: reduceMotion)) {
+                    await runPulse()
                 }
         } else {
             TimelineView(.periodic(from: .now, by: 0.2)) { context in
                 ring(fraction(at: context.date))
             }
+        }
+    }
+
+    @MainActor
+    private func runPulse() async {
+        var reset = Transaction(animation: nil)
+        reset.disablesAnimations = true
+        withTransaction(reset) { pulse = false }
+        let cycles = NotchActivityPulse.cycles(reduceMotion: reduceMotion)
+        guard cycles > 0 else { return }
+        let duration = NotchActivityPulse.halfCycleSeconds
+        let halfCycle = Duration.seconds(duration)
+        for _ in 0..<cycles {
+            guard !Task.isCancelled else { break }
+            withAnimation(.easeInOut(duration: duration)) { pulse = true }
+            do {
+                try await Task.sleep(for: halfCycle)
+            } catch {
+                break
+            }
+            guard !Task.isCancelled else { break }
+            withAnimation(.easeInOut(duration: duration)) { pulse = false }
+            do {
+                try await Task.sleep(for: halfCycle)
+            } catch {
+                break
+            }
+        }
+        if Task.isCancelled {
+            var snap = Transaction(animation: nil)
+            snap.disablesAnimations = true
+            withTransaction(snap) { pulse = false }
         }
     }
 

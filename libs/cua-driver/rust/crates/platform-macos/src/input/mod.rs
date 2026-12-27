@@ -23,13 +23,10 @@ pub mod mouse;
 pub mod pointer_toolkit;
 pub mod skylight;
 pub(crate) mod source;
+mod strict_timer;
 
-pub use ax_actions::perform_ax_action;
 pub use interactive::{
     GesturePhase, InteractiveDeliveryMode, InteractiveInputBatch, InteractiveInputConfig,
     InteractiveInputError, InteractiveInputEvent, InteractiveInputReceipt, InteractiveInputSession,
     KeyState, Modifier, PointerButton, PointerPhase,
 };
-pub use keyboard::{hotkey, press_key, type_text};
-pub use mouse::click_at_xy;
-pub use source::AGENT_EVENT_SOURCE_USER_DATA;

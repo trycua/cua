@@ -220,7 +220,7 @@ CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=200 \
   cua-driver serve --embedded --socket /tmp/yourapp-cua.sock
 ```
 
-### Steps inside `run_steps`, `run_script` and live sessions
+### Steps inside `run_steps` and live sessions
 
 The table shows what the driver waits for with default pacing. The host
 timeout caps these waits. Native input, focus confirmation and menu
@@ -229,7 +229,7 @@ protection have separate deadlines.
 | Action | X11 foreground when the client does not acknowledge | macOS |
 | --- | --- | --- |
 | Direct call or final `run_steps` step | 100 ms | Compare once immediately |
-| Intermediate step or script action | 65 ms | Compare once immediately |
+| Intermediate step | 65 ms | Compare once immediately |
 | Active live observer | 65 ms | Skip the comparison |
 
 - On X11 the driver first allows up to 60 ms for a supporting client to
@@ -239,8 +239,8 @@ protection have separate deadlines.
   the report closes. A timeout of `0` disables window evidence and late
   attribution. Input ownership, grab and restoration checks still apply.
 - On macOS a quiet comparison returns without waiting for a notification.
-  An open or dialog reported later by AX can appear in `earlier_new_windows`
-  on the next action if its caller, process and visible window still match.
+  An open or dialog reported later by AX can appear in the result text
+  of the next action if its caller, process and visible window still match.
   The focus-steal lease can outlast the response up to the host deadline.
   The next action or driver activation ends that lease. With `0`, the
   driver skips the report and releases this lease immediately. The
@@ -602,9 +602,9 @@ log("get_window_state(Finder): tree: \(hasTree ? "ok" : "EMPTY"), " +
 
 // 6. Agent-cursor glide: shows the overlay, no real-pointer move.
 log("watch the agent cursor glide now (no real-pointer move)…")
-let cursor1 = call("click", ["button": "none", "x": 200, "y": 200])
+let cursor1 = call("hover", ["x": 200, "y": 200])
 Thread.sleep(forTimeInterval: 2)
-let cursor2 = call("click", ["button": "none", "x": 900, "y": 500])
+let cursor2 = call("hover", ["x": 900, "y": 500])
 Thread.sleep(forTimeInterval: 2)
 let cursorOk = (cursor1["isError"] as? Bool) != true &&
     (cursor2["isError"] as? Bool) != true

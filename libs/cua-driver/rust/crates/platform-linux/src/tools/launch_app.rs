@@ -1,21 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use cua_driver_core::os_backend::{Answer, Refusal};
+#[cfg(test)]
+use cua_driver_core::tool::Tool;
 use serde_json::{json, Value};
 
-use super::impl_::{
-    attach_focus_guard, chromium_family_program, exec_basename, window_record_json,
-};
-
-// ── launch_app ───────────────────────────────────────────────────────────────
-
-pub struct LaunchAppTool;
-static LAUNCH_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+use super::impl_::{chromium_family_program, exec_basename, window_record_json};
 
 /// Spawn a launcher command line (an executable plus arguments, e.g. an XDG
 /// `Exec=` value with field codes stripped) in the background and return the
@@ -255,249 +246,267 @@ mod launch_app_tests {
         assert!(match_installed_app(&apps, "gnome-calculator").is_none());
         assert!(match_installed_app(&apps, "").is_none());
     }
+
+    // bundle_id stays an accepted input, but on Linux it cannot launch an app
+    // by itself, so the catalog must not rank it in the resolution precedence.
+    #[tokio::test]
+    async fn bundle_id_alone_is_accepted_but_launches_nothing() {
+        use cua_driver_core::os_backend::{Launch, Operation};
+        let def = Operation::Launch.definition(cua_driver_contract::Platform::Linux);
+        assert!(def.input_schema["properties"]["bundle_id"].is_object());
+        assert!(def
+            .description
+            .contains("Resolution precedence: urls > launch_path > name."));
+        assert!(def.description.contains("cannot launch an app by itself"));
+
+        let result = launch(Launch {
+            launch_path: None,
+            path: None,
+            name: None,
+            bundle_id: Some("org.gnome.Calculator".into()),
+            aumid: None,
+            urls: Vec::new(),
+            additional_arguments: Vec::new(),
+            start_minimized: false,
+            creates_new_instance: false,
+            webkit_inspector_port: None,
+        })
+        .await;
+        let message = result.unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "Provide at least one of: launch_path, name, or urls."
+        );
+    }
 }
 
-#[async_trait]
-impl Tool for LaunchAppTool {
-    fn def(&self) -> &ToolDef {
-        LAUNCH_DEF.get_or_init(|| ToolDef {
-            name: "launch_app".into(),
-            description: "Launch a Linux app in the background. Provide launch_path (preferred — \
-                round-trip the value from list_apps), name (tried as a direct command, then \
-                matched against installed .desktop applications, then handed to xdg-open if it \
-                is a URL or existing file path), bundle_id (ignored on Linux), or urls (list of \
-                URLs to open). Resolution precedence: launch_path > name > bundle_id. Errors \
-                when the name resolves to nothing launchable.".into(),
-            input_schema: json!({"type":"object","properties":{
-                "launch_path":{"type":"string","description":"Round-trip the `launch_path` returned by `list_apps` — the Exec= command from the .desktop file with XDG field codes already stripped. Highest precedence on Linux; spawned directly via the system shell."},
-                "name":{"type":"string","description":"App name or command to launch. Tried as a direct command first, then matched against installed .desktop applications (exact display name, desktop-file id, or Exec basename; else an unambiguous display-name substring)."},
-                "bundle_id":{"type":"string","description":"Ignored on Linux (macOS/Windows concept)."},
-                "urls":{"type":"array","items":{"type":"string"},"description":"URLs to open via xdg-open."},
-                "additional_arguments":{"type":"array","items":{"type":"string"},"description":"Extra command-line arguments passed to the launched process."}
-            },"additionalProperties":false}),
-            read_only: false, destructive: false, idempotent: false, open_world: true,
-        })
+pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> Result<Answer, Refusal> {
+    let cua_driver_core::os_backend::Launch {
+        launch_path: launch_path_opt,
+        name: name_opt,
+        urls,
+        additional_arguments,
+        ..
+    } = launch;
+    if launch_path_opt.is_none() && name_opt.is_none() && urls.is_empty() {
+        return Err(Refusal::failed(
+            "Provide at least one of: launch_path, name, or urls.",
+        ));
     }
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let launch_path_opt = args.opt_str("launch_path");
-        let name_opt = args.opt_str("name");
-        let urls: Vec<String> = args.str_array("urls");
-        let additional_arguments: Vec<String> = args.str_array("additional_arguments");
-        if launch_path_opt
-            .as_deref()
-            .into_iter()
-            .chain(name_opt.as_deref())
-            .chain(additional_arguments.iter().map(String::as_str))
-            .any(cua_driver_core::launch_guard::contains_remote_debugging_flag)
-        {
-            return ToolResult::error(
-                cua_driver_core::launch_guard::REMOTE_DEBUGGING_LAUNCH_REFUSAL,
-            );
-        }
-
-        if launch_path_opt.is_none() && name_opt.is_none() && urls.is_empty() {
-            return ToolResult::error("Provide at least one of: launch_path, name, or urls.");
-        }
-
-        // X11 window managers activate a newly mapped window, which takes the
-        // user's focus. Record it before spawning so it can be put back, as the
-        // other background tools do.
-        let focus = if crate::wayland::is_wayland() {
-            None
-        } else {
-            tokio::task::spawn_blocking(crate::input::focus_guard::FocusSnapshot::capture)
-                .await
-                .ok()
-                .flatten()
-        };
-        // Snapshot the top-levels before spawning so a window created by an
-        // already-running service (D-Bus activation) can be told apart.
-        let windows_before: std::collections::HashSet<u64> =
-            tokio::task::spawn_blocking(|| crate::wayland::list_windows_dispatch(None))
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|w| w.xid)
-                .collect();
-        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let spawned_flag = std::sync::Arc::clone(&spawned);
-        let result = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<(String, Option<u32>, String)> {
-                // Open URLs via xdg-open.
-                if !urls.is_empty() {
-                    let mut children = Vec::new();
-                    for url in &urls {
-                        let child = std::process::Command::new("xdg-open").arg(url).spawn()?;
-                        spawned_flag.store(true, std::sync::atomic::Ordering::Release);
-                        children.push((url.clone(), child));
-                    }
-                    for (url, child) in children {
-                        if let Some(reason) = xdg_open_failure(child) {
-                            anyhow::bail!("could not open '{url}': {reason}");
-                        }
-                    }
-                    return Ok((
-                        format!("Opened {} URL(s) via xdg-open.", urls.len()),
-                        None,
-                        "xdg-open".to_owned(),
-                    ));
+    // X11 window managers activate a newly mapped window, which takes the
+    // user's focus. Record it before spawning so it can be put back, as the
+    // other background tools do.
+    let focus = if cua_driver_core::desktop_state::DesktopMode::foreground()
+        || crate::wayland::is_wayland()
+    {
+        None
+    } else {
+        cua_driver_core::desktop_state::spawn_blocking(
+            crate::input::focus_guard::FocusSnapshot::capture,
+        )
+        .await
+        .ok()
+        .flatten()
+    };
+    // Snapshot the top-levels before spawning so a window created by an
+    // already-running service (D-Bus activation) can be told apart.
+    let windows_before: std::collections::HashSet<u64> = if urls.is_empty() {
+        cua_driver_core::desktop_state::spawn_blocking(|| {
+            crate::wayland::list_windows_dispatch(None)
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.xid)
+        .collect()
+    } else {
+        Default::default()
+    };
+    let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawned_flag = std::sync::Arc::clone(&spawned);
+    let result = cua_driver_core::desktop_state::spawn_blocking(
+        move || -> anyhow::Result<(String, Option<u32>, String)> {
+            // Open URLs via xdg-open.
+            if !urls.is_empty() {
+                let mut children = Vec::new();
+                for url in &urls {
+                    let child = std::process::Command::new("xdg-open").arg(url).spawn()?;
+                    spawned_flag.store(true, std::sync::atomic::Ordering::Release);
+                    children.push((url.clone(), child));
                 }
-                // launch_path > name. Both go through the same direct-exec path
-                // (so XDG `Exec=` commands round-trip), but launch_path is the
-                // canonical form preferred by list_apps callers.
-                let command = launch_path_opt.as_deref().or(name_opt.as_deref());
-                if let Some(cmd) = command {
-                    match spawn_launch_command(cmd, &additional_arguments) {
-                        Ok(pid) => {
+                for (url, child) in children {
+                    if let Some(reason) = xdg_open_failure(child) {
+                        anyhow::bail!("could not open '{url}': {reason}");
+                    }
+                }
+                return Ok((
+                    format!("Opened {} URL(s) via xdg-open.", urls.len()),
+                    None,
+                    "xdg-open".to_owned(),
+                ));
+            }
+            // launch_path > name. Both go through the same direct-exec path
+            // (so XDG `Exec=` commands round-trip), but launch_path is the
+            // canonical form preferred by list_apps callers.
+            let command = launch_path_opt.as_deref().or(name_opt.as_deref());
+            if let Some(cmd) = command {
+                match spawn_launch_command(cmd, &additional_arguments) {
+                    Ok(pid) => {
+                        spawned_flag.store(true, std::sync::atomic::Ordering::Release);
+                        return Ok((
+                            format!("✅ Launched {cmd} (pid {pid}) in background."),
+                            Some(pid),
+                            cmd.to_owned(),
+                        ));
+                    }
+                    Err(_) => {
+                        // Not an executable on PATH. Resolve the name against
+                        // installed XDG .desktop applications — the same
+                        // source list_apps reads — and run the match's Exec=.
+                        let installed = crate::installed_apps::list_installed_apps();
+                        if let Some(app) = match_installed_app(&installed, cmd) {
+                            let pid = spawn_launch_command(&app.launch_path, &additional_arguments)
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "'{cmd}' matched installed app '{}' but its launcher \
+                                         `{}` failed to start: {e}",
+                                        app.name,
+                                        app.launch_path
+                                    )
+                                })?;
                             spawned_flag.store(true, std::sync::atomic::Ordering::Release);
                             return Ok((
-                                format!("✅ Launched {cmd} (pid {pid}) in background."),
+                                format!(
+                                    "✅ Launched {} (`{}`, pid {pid}) in background — \
+                                         resolved '{cmd}' via its desktop entry.",
+                                    app.name, app.launch_path
+                                ),
                                 Some(pid),
-                                cmd.to_owned(),
+                                format!("{}\u{0}{cmd}\u{0}{}", app.name, app.launch_path),
                             ));
                         }
-                        Err(_) => {
-                            // Not an executable on PATH. Resolve the name against
-                            // installed XDG .desktop applications — the same
-                            // source list_apps reads — and run the match's Exec=.
-                            let installed = crate::installed_apps::list_installed_apps();
-                            if let Some(app) = match_installed_app(&installed, cmd) {
-                                let pid =
-                                    spawn_launch_command(&app.launch_path, &additional_arguments)
-                                        .map_err(|e| {
-                                        anyhow::anyhow!(
-                                            "'{cmd}' matched installed app '{}' but its launcher \
-                                         `{}` failed to start: {e}",
-                                            app.name,
-                                            app.launch_path
-                                        )
-                                    })?;
-                                spawned_flag.store(true, std::sync::atomic::Ordering::Release);
-                                return Ok((
-                                    format!(
-                                        "✅ Launched {} (`{}`, pid {pid}) in background — \
-                                         resolved '{cmd}' via its desktop entry.",
-                                        app.name, app.launch_path
-                                    ),
-                                    Some(pid),
-                                    format!("{}\u{0}{cmd}\u{0}{}", app.name, app.launch_path),
-                                ));
-                            }
-                            // xdg-open handles URLs and file paths, not app
-                            // names — only fall through for something it can
-                            // plausibly open, and surface its fast non-zero
-                            // exit instead of reporting a launch that never
-                            // happened.
-                            if !cmd.contains("://") && !std::path::Path::new(cmd).exists() {
-                                anyhow::bail!(
-                                    "'{cmd}' is not an executable on PATH and matches no \
+                        // xdg-open handles URLs and file paths, not app
+                        // names — only fall through for something it can
+                        // plausibly open, and surface its fast non-zero
+                        // exit instead of reporting a launch that never
+                        // happened.
+                        if !cmd.contains("://") && !std::path::Path::new(cmd).exists() {
+                            anyhow::bail!(
+                                "'{cmd}' is not an executable on PATH and matches no \
                                      installed .desktop application. Call list_apps and \
                                      round-trip its launch_path."
-                                );
-                            }
-                            let child = std::process::Command::new("xdg-open").arg(cmd).spawn()?;
-                            spawned_flag.store(true, std::sync::atomic::Ordering::Release);
-                            if let Some(reason) = xdg_open_failure(child) {
-                                anyhow::bail!("could not open '{cmd}': {reason}");
-                            }
-                            // xdg-open may spawn a helper and exit, so do not
-                            // claim its pid is the app pid.
-                            return Ok((
-                                format!("Opened '{cmd}' via xdg-open."),
-                                None,
-                                cmd.to_owned(),
-                            ));
+                            );
                         }
+                        let child = std::process::Command::new("xdg-open").arg(cmd).spawn()?;
+                        spawned_flag.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(reason) = xdg_open_failure(child) {
+                            anyhow::bail!("could not open '{cmd}': {reason}");
+                        }
+                        // xdg-open may spawn a helper and exit, so do not
+                        // claim its pid is the app pid.
+                        return Ok((
+                            format!("Opened '{cmd}' via xdg-open."),
+                            None,
+                            cmd.to_owned(),
+                        ));
                     }
                 }
-                unreachable!()
-            },
-        )
-        .await;
-
-        let child_spawned = spawned.load(std::sync::atomic::Ordering::Acquire);
-        let (outcome, focus_wait) = match result {
-            Ok(Ok((message, Some(launcher_pid), name))) => {
-                // `name` may carry NUL-separated match keys (display name,
-                // query, Exec=) for a desktop-entry launch.
-                let query = name.clone();
-                let name = name.split('\u{0}').next().unwrap_or("").to_owned();
-                let resolved = tokio::task::spawn_blocking(move || {
-                    resolve_launched_windows(launcher_pid, &query, &windows_before)
-                })
-                .await
-                .unwrap_or_else(|_| LaunchedWindows::default());
-                let has_windows = !resolved.windows.is_empty();
-                let windows: Vec<Value> = resolved.windows.iter().map(window_record_json).collect();
-                let mut text = message;
-                let mut structured = json!({
-                    "pid": resolved.pid,
-                    "bundle_id": Value::Null,
-                    "name": name,
-                    "running": resolved.pid.is_some(),
-                    "active": false,
-                    "windows": windows,
-                    "launcher_pid": launcher_pid,
-                });
-                let outcome = if resolved.handed_off {
-                    match resolved.pid {
-                        Some(pid) => {
-                            structured["handoff"] = json!("dbus_activation");
-                            text.push_str(&format!(
-                                " The launcher handed the request to another process \
-                                 (a wrapper or D-Bus activation); the window belongs to pid {pid}."
-                            ));
-                            ToolResult::text(text).with_structured(structured)
-                        }
-                        None => {
-                            // The launcher exited (D-Bus activation or a failed
-                            // start) and the hand-off budget in
-                            // `resolve_launched_windows` passed with no new
-                            // window ever appearing. This is not a success: we
-                            // have no pid, no window, and no way to know the app
-                            // actually started. Report a typed refusal instead
-                            // of a `pid: null` shape that reads as success.
-                            launch_handoff_timeout_result(
-                                &name,
-                                launcher_pid,
-                                LAUNCH_HANDOFF_BUDGET.as_secs(),
-                            )
-                        }
-                    }
-                } else {
-                    ToolResult::text(text).with_structured(structured)
-                };
-                let wait = launch_focus_wait(true, outcome.is_error == Some(true), has_windows);
-                (outcome, wait)
             }
-            Ok(Ok((message, None, name))) => (
-                ToolResult::text(message).with_structured(json!({
+            unreachable!()
+        },
+    )
+    .await;
+
+    let child_spawned = spawned.load(std::sync::atomic::Ordering::Acquire);
+    let (outcome, focus_wait) = match result {
+        Ok(Ok((message, Some(launcher_pid), name))) => {
+            // `name` may carry NUL-separated match keys (display name,
+            // query, Exec=) for a desktop-entry launch.
+            let query = name.clone();
+            let name = name.split('\u{0}').next().unwrap_or("").to_owned();
+            let resolved = cua_driver_core::desktop_state::spawn_blocking(move || {
+                resolve_launched_windows(launcher_pid, &query, &windows_before)
+            })
+            .await
+            .unwrap_or_else(|_| LaunchedWindows::default());
+            let has_windows = !resolved.windows.is_empty();
+            let windows: Vec<Value> = resolved.windows.iter().map(window_record_json).collect();
+            let mut text = message;
+            let mut structured = json!({
+                "pid": resolved.pid,
+                "bundle_id": Value::Null,
+                "name": name,
+                "running": resolved.pid.is_some(),
+                "active": false,
+                "windows": windows,
+                "launcher_pid": launcher_pid,
+            });
+            let outcome = if resolved.handed_off {
+                match resolved.pid {
+                    Some(pid) => {
+                        structured["handoff"] = json!("dbus_activation");
+                        text.push_str(&format!(
+                            " The launcher handed the request to another process \
+                                 (a wrapper or D-Bus activation); the window belongs to pid {pid}."
+                        ));
+                        Ok(Answer::new(text, structured))
+                    }
+                    None => {
+                        // The launcher exited (D-Bus activation or a failed
+                        // start) and the hand-off budget in
+                        // `resolve_launched_windows` passed with no new
+                        // window ever appearing. This is not a success: we
+                        // have no pid, no window, and no way to know the app
+                        // actually started. Report a typed refusal instead
+                        // of a `pid: null` shape that reads as success.
+                        Err(launch_handoff_timeout(
+                            &name,
+                            launcher_pid,
+                            LAUNCH_HANDOFF_BUDGET.as_secs(),
+                        ))
+                    }
+                }
+            } else {
+                if resolved.pid.is_some() && !has_windows {
+                    text.push(' ');
+                    text.push_str(cua_driver_core::os_backend::LAUNCH_WITHOUT_WINDOW);
+                }
+                Ok(Answer::new(text, structured))
+            };
+            let wait = launch_focus_wait(true, outcome.is_err(), has_windows);
+            (outcome, wait)
+        }
+        Ok(Ok((message, None, name))) => (
+            Ok(Answer::new(
+                message,
+                json!({
                     "pid": Value::Null,
                     "bundle_id": Value::Null,
                     "name": name,
                     "running": Value::Null,
                     "active": false,
                     "windows": [],
-                })),
-                launch_focus_wait(true, false, false),
-            ),
-            Ok(Err(e)) => (
-                ToolResult::error(format!("Failed to launch: {e}")),
-                launch_focus_wait(child_spawned, true, false),
-            ),
-            Err(e) => (
-                ToolResult::error(format!("Task error: {e}")),
-                launch_focus_wait(child_spawned, true, false),
-            ),
-        };
-        let Some(focus_wait) = focus_wait else {
-            return outcome;
-        };
-        let focus_guard = restore_launch_focus(focus, focus_wait).await;
-        attach_launch_focus_guard(outcome, focus_guard.as_ref())
-    }
+                }),
+            )),
+            launch_focus_wait(true, false, false),
+        ),
+        Ok(Err(e)) => (
+            Err(Refusal::failed(format!("Failed to launch: {e}"))),
+            launch_focus_wait(child_spawned, true, false),
+        ),
+        Err(e) => (
+            Err(Refusal::task(e)),
+            launch_focus_wait(child_spawned, true, false),
+        ),
+    };
+    let Some(focus_wait) = focus_wait else {
+        return outcome;
+    };
+    let until = (!focus_wait.is_zero())
+        .then(|| cua_driver_core::desktop_state::foreground::operation_deadline(focus_wait));
+    let focus_guard = restore_launch_focus(focus, until).await;
+    with_launch_focus(outcome, focus_guard.as_ref())
 }
 
 /// How long to wait for a newly mapped window or focus shift after an async
@@ -528,14 +537,9 @@ fn launch_focus_wait(
 
 async fn restore_launch_focus(
     focus: Option<crate::input::FocusSnapshot>,
-    wait: std::time::Duration,
+    wait_until: Option<std::time::Instant>,
 ) -> Option<crate::input::FocusGuardReport> {
     let snapshot = focus?;
-    // `operation_deadline` reads task-local `Dispatch` and thread-local `Action`
-    // state, so resolve the wait deadline and capture both bindings before
-    // crossing into `spawn_blocking` (also keeping `MAPPING_GUARD` bounded).
-    let wait_until = (!wait.is_zero()).then(|| crate::interaction::operation_deadline(wait));
-    let action = crate::input::action::current();
     // Pass `None` as `target_pid` on every launch: `launch_app` is always a
     // background operation, so even a second window of an already-focused
     // single-instance app (same pid) must not be treated as `SameAppDialog`
@@ -546,26 +550,44 @@ async fn restore_launch_focus(
     // `restored`. `user_switched`, `PriorClosed`, and `ModalOfPrior` do not
     // depend on `target_pid`.
     cua_driver_core::desktop_state::spawn_blocking(move || {
-        let _bound = action.map(crate::input::action::bind);
         snapshot.restore_if_changed_until(None, wait_until)
     })
     .await
     .ok()
 }
 
-fn attach_launch_focus_guard(
-    result: ToolResult,
+/// Say what the launch did to the user's focus. An error says so only when the
+/// focus moved or a popup grab appeared, so ordinary launch failures keep
+/// their plain message.
+fn with_launch_focus(
+    outcome: Result<Answer, Refusal>,
     report: Option<&crate::input::FocusGuardReport>,
-) -> ToolResult {
-    // On errors and hand-off timeouts, attach the report only when focus moved
-    // or a popup grab appeared so ordinary launch failures keep their existing
-    // payload shape (including `structured_content: None`).
-    let report = if result.is_error == Some(true) {
-        report.filter(|guard| guard.changed || guard.grab_held_by.is_some())
-    } else {
-        report
+) -> Result<Answer, Refusal> {
+    let Some(report) = report else {
+        return outcome;
     };
-    attach_focus_guard(result, report)
+    let note = report.summary().trim().to_owned();
+    match outcome {
+        Ok(mut answer) => {
+            report.add_to(&mut answer.facts);
+            Ok(if note.is_empty() {
+                answer
+            } else {
+                answer.note(note)
+            })
+        }
+        Err(refusal) if !report.changed && report.grab_held_by.is_none() => Err(refusal),
+        Err(refusal) => {
+            let mut refusal = match refusal {
+                Refusal::Failed(error) => Refusal::reported(error.to_string(), json!({})),
+                refusal => refusal,
+            };
+            if let Refusal::Blocked { fields, .. } = &mut refusal {
+                report.add_to(fields);
+            }
+            Err(refusal.note(note))
+        }
+    }
 }
 
 /// The `launch_app` D-Bus-activation hand-off timed out: the launcher exited
@@ -573,22 +595,24 @@ fn attach_launch_focus_guard(
 /// ever appeared within the deadline. This has no pid and no confirmed
 /// window, so it is a refusal (`code: "launch_handoff_timeout"`), never a
 /// `pid: null` shape that a caller could mistake for success.
-fn launch_handoff_timeout_result(name: &str, launcher_pid: u32, waited_secs: u64) -> ToolResult {
-    ToolResult::error(format!(
-        "'{name}' was handed off for D-Bus activation but no new window appeared within \
-         {waited_secs}s; the launch could not be confirmed. Call list_windows to check \
-         whether it started anyway, or retry."
-    ))
-    .with_structured(json!({
-        "code": "launch_handoff_timeout",
-        "effect": "refused",
-        "handoff": "dbus_activation",
-        "name": name,
-        "launcher_pid": launcher_pid,
-        "pid": Value::Null,
-        "running": Value::Null,
-        "waited_secs": waited_secs,
-    }))
+fn launch_handoff_timeout(name: &str, launcher_pid: u32, waited_secs: u64) -> Refusal {
+    Refusal::other(
+        "launch_handoff_timeout",
+        format!(
+            "'{name}' was handed off for D-Bus activation but no new window appeared within \
+             {waited_secs}s; the launch could not be confirmed. Call list_windows to check \
+             whether it started anyway, or retry."
+        ),
+        json!({
+            "effect": "refused",
+            "handoff": "dbus_activation",
+            "name": name,
+            "launcher_pid": launcher_pid,
+            "pid": Value::Null,
+            "running": Value::Null,
+            "waited_secs": waited_secs,
+        }),
+    )
 }
 
 /// What `launch_app` could attribute to the launch after the spawn.
@@ -708,9 +732,7 @@ fn resolve_launched_windows(
     loop {
         // A popup of a running app is new and carries the app's class, but
         // no launch opened it.
-        let all = crate::wayland::kwin_capture::without_popups(
-            crate::wayland::list_windows_dispatch(None),
-        );
+        let all = crate::wayland::without_popups(crate::wayland::list_windows_dispatch(None));
         if let Some(launched) = settle_launch(
             &all,
             launcher_pid,
@@ -956,13 +978,8 @@ mod launch_resolution_tests {
 
     #[test]
     fn a_handoff_timeout_is_a_refusal_not_a_null_pid_success() {
-        let result = launch_handoff_timeout_result("Nautilus", 4242, 8);
-        assert_eq!(
-            result.is_error,
-            Some(true),
-            "a hand-off timeout must be reported as an error, not success"
-        );
-        let s = result.structured_content.unwrap();
+        let result = launch_handoff_timeout("Nautilus", 4242, 8);
+        let s = result.fields();
         assert_eq!(s["code"], "launch_handoff_timeout");
         assert_eq!(s["effect"], "refused");
         assert_eq!(s["pid"], Value::Null);
@@ -976,51 +993,15 @@ mod launch_resolution_tests {
 mod launch_focus_tests {
     use super::*;
     use crate::input::FocusGuardReport;
-    use cua_driver_core::protocol::Content;
-
-    fn text_blocks(result: &ToolResult) -> Vec<&str> {
-        result
-            .content
-            .iter()
-            .filter_map(|item| match item {
-                Content::Text { text, .. } => Some(text.as_str()),
-                Content::Image { .. } => None,
-            })
-            .collect()
-    }
-
-    fn direct_success() -> ToolResult {
-        ToolResult::text("Launched mousepad (pid 1234) in background.").with_structured(json!({
-            "pid": 1234,
-            "bundle_id": Value::Null,
-            "name": "mousepad",
-            "running": true,
-            "active": false,
-            "windows": [],
-            "launcher_pid": 1234,
-        }))
-    }
-
-    fn xdg_open_success() -> ToolResult {
-        ToolResult::text("Opened 1 URL(s) via xdg-open.").with_structured(json!({
-            "pid": Value::Null,
-            "bundle_id": Value::Null,
-            "name": "xdg-open",
-            "running": Value::Null,
-            "active": false,
-            "windows": [],
-        }))
-    }
-
     #[tokio::test]
     async fn restore_launch_focus_without_snapshot_returns_none() {
-        assert!(restore_launch_focus(None, std::time::Duration::ZERO)
-            .await
-            .is_none());
+        assert!(restore_launch_focus(None, None).await.is_none());
         let started = std::time::Instant::now();
-        assert!(restore_launch_focus(None, XDG_OPEN_FOCUS_WAIT)
-            .await
-            .is_none());
+        assert!(
+            restore_launch_focus(None, Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT))
+                .await
+                .is_none()
+        );
         assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 
@@ -1057,7 +1038,8 @@ mod launch_focus_tests {
 
     #[tokio::test]
     async fn immediate_spawn_error_leaves_structured_content_none() {
-        let result = LaunchAppTool
+        let result = crate::tools::impl_::ToolState::new()
+            .tool(cua_driver_core::os_backend::Operation::Launch)
             .invoke(json!({ "name": "cua-driver-nonexistent-binary-9950" }))
             .await;
         assert_eq!(result.is_error, Some(true));
@@ -1065,87 +1047,63 @@ mod launch_focus_tests {
     }
 
     #[test]
-    fn success_results_attach_focus_guard_report_for_direct_and_xdg_open_launches() {
-        type MakeResult = fn() -> ToolResult;
-        let cases: [(MakeResult, &str); 2] = [
+    fn a_launch_says_what_it_did_to_the_focus() {
+        let launched = |report: Option<&FocusGuardReport>| {
+            let facts = json!({"pid": 1234, "running": true});
+            with_launch_focus(Ok(Answer::new("Launched mousepad.", facts)), report).unwrap()
+        };
+        let untouched = launched(None);
+        assert!(untouched.facts.get("focus_changed").is_none());
+        assert!(untouched.notes.is_empty());
+
+        let quiet = launched(Some(&FocusGuardReport::default()));
+        assert_eq!(quiet.facts["pid"], 1234);
+        assert_eq!(quiet.facts["focus_changed"], false);
+        assert_eq!(quiet.facts["focus_restored"], false);
+        assert!(quiet.facts.get("focus_outcome").is_none());
+        assert!(quiet.notes.is_empty());
+
+        let moved = FocusGuardReport {
+            changed: true,
+            changes: vec!["active 0x1->0x2".into()],
+            ..Default::default()
+        };
+        for (report, outcome) in [
             (
-                direct_success,
-                "Launched mousepad (pid 1234) in background.",
+                FocusGuardReport {
+                    restored: true,
+                    ..moved.clone()
+                },
+                "restored",
             ),
-            (xdg_open_success, "Opened 1 URL(s) via xdg-open."),
-        ];
-        for (make, headline) in cases {
-            let untouched = attach_launch_focus_guard(make(), None);
-            let s = untouched.structured_content.as_ref().unwrap();
-            assert!(s.get("focus_changed").is_none());
-            assert!(s.get("focus_restored").is_none());
-            assert_eq!(text_blocks(&untouched), [headline]);
-
-            let quiet_report = FocusGuardReport::default();
-            let quiet = attach_launch_focus_guard(make(), Some(&quiet_report));
-            let s = quiet.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_changed"], false);
-            assert_eq!(s["focus_restored"], false);
-            assert!(s.get("focus_outcome").is_none());
-            assert!(s.get("focus_changes").is_none());
-            assert_eq!(text_blocks(&quiet), [headline]);
-
-            let restored_report = FocusGuardReport {
-                changed: true,
-                restored: true,
-                changes: vec!["active 0x1->0x2".into()],
-                ..Default::default()
-            };
-            let restored = attach_launch_focus_guard(make(), Some(&restored_report));
-            let s = restored.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_changed"], true);
-            assert_eq!(s["focus_restored"], true);
-            assert_eq!(s["focus_outcome"], "restored");
-            assert_eq!(s["focus_changes"], json!(["active 0x1->0x2"]));
-            let texts = text_blocks(&restored);
-            assert_eq!(texts.len(), 2);
-            assert_eq!(texts[0], headline);
-            assert!(texts[1].contains("focus_outcome=restored"), "{}", texts[1]);
-
-            let user_report = FocusGuardReport {
-                changed: true,
-                user_selection: true,
-                ..Default::default()
-            };
-            let user = attach_launch_focus_guard(make(), Some(&user_report));
-            let s = user.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_changed"], true);
-            assert_eq!(s["focus_restored"], false);
-            assert_eq!(s["focus_outcome"], "user_selection");
-            assert!(text_blocks(&user)[1].contains("left in place"));
-
-            let failed_report = FocusGuardReport {
-                changed: true,
-                restored: false,
-                changes: vec!["active 0x1->0x2".into()],
-                ..Default::default()
-            };
-            let failed = attach_launch_focus_guard(make(), Some(&failed_report));
-            let s = failed.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_restored"], false);
-            assert_eq!(s["focus_outcome"], "not_restored");
-
-            let grab_report = FocusGuardReport {
-                changed: true,
-                grab_held_by: Some(99),
-                changes: vec!["active 0x1->0x2".into()],
-                ..Default::default()
-            };
-            let grab = attach_launch_focus_guard(make(), Some(&grab_report));
-            let s = grab.structured_content.as_ref().unwrap();
-            assert_eq!(s["focus_restored"], false);
-            assert_eq!(s["focus_outcome"], "grab_held");
-            assert_eq!(s["grab_held_by"], 99);
+            (
+                FocusGuardReport {
+                    user_selection: true,
+                    ..moved.clone()
+                },
+                "user_selection",
+            ),
+            (
+                FocusGuardReport {
+                    grab_held_by: Some(99),
+                    ..moved.clone()
+                },
+                "grab_held",
+            ),
+            (moved, "not_restored"),
+        ] {
+            let answer = launched(Some(&report));
+            assert_eq!(answer.summary, "Launched mousepad.");
+            assert_eq!(answer.facts["focus_changed"], true);
+            assert_eq!(answer.facts["focus_restored"], report.restored);
+            assert_eq!(answer.facts["focus_outcome"], outcome);
+            assert_eq!(answer.facts["focus_changes"], json!(["active 0x1->0x2"]));
+            assert_eq!(answer.notes.len(), 1);
         }
     }
 
     #[test]
-    fn error_and_timeout_results_attach_focus_guard_only_when_focus_was_disturbed() {
+    fn a_failed_launch_mentions_the_focus_only_when_it_moved() {
         let quiet = FocusGuardReport::default();
         let restored = FocusGuardReport {
             changed: true,
@@ -1157,65 +1115,25 @@ mod launch_focus_tests {
             grab_held_by: Some(77),
             ..Default::default()
         };
+        let boom = || Refusal::failed("Failed to launch: boom");
+        let failed = |refusal, report| with_launch_focus(Err(refusal), Some(report)).unwrap_err();
 
-        let plain_none =
-            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), None);
-        assert_eq!(plain_none.is_error, Some(true));
-        assert!(plain_none.structured_content.is_none());
-        assert_eq!(text_blocks(&plain_none), ["Failed to launch: boom"]);
+        assert!(matches!(failed(boom(), &quiet), Refusal::Failed(_)));
+        let moved = failed(boom(), &restored);
+        assert_eq!(moved.to_string(), "Failed to launch: boom");
+        assert_eq!(moved.fields()["focus_outcome"], "restored");
+        assert!(matches!(&moved, Refusal::Blocked { notes, .. } if notes.len() == 1));
+        let grabbed = failed(boom(), &grab_only);
+        assert_eq!(grabbed.fields()["focus_changed"], false);
+        assert_eq!(grabbed.fields()["grab_held_by"], 77);
 
-        let plain_quiet =
-            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), Some(&quiet));
-        assert_eq!(plain_quiet.is_error, Some(true));
-        assert!(plain_quiet.structured_content.is_none());
-        assert_eq!(text_blocks(&plain_quiet), ["Failed to launch: boom"]);
-
-        let plain_restored =
-            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), Some(&restored));
-        assert_eq!(plain_restored.is_error, Some(true));
-        let s = plain_restored.structured_content.as_ref().unwrap();
-        assert_eq!(s["focus_changed"], true);
-        assert_eq!(s["focus_restored"], true);
-        assert_eq!(s["focus_outcome"], "restored");
-        let texts = text_blocks(&plain_restored);
-        assert_eq!(texts.len(), 2);
-        assert_eq!(texts[0], "Failed to launch: boom");
-        assert!(texts[1].contains("focus_outcome=restored"), "{}", texts[1]);
-
-        let plain_grab = attach_launch_focus_guard(
-            ToolResult::error("Failed to launch: boom"),
-            Some(&grab_only),
-        );
-        assert_eq!(plain_grab.is_error, Some(true));
-        let s = plain_grab.structured_content.as_ref().unwrap();
-        assert_eq!(s["focus_changed"], false);
-        assert_eq!(s["focus_restored"], false);
-        assert_eq!(s["grab_held_by"], 77);
-        assert_eq!(text_blocks(&plain_grab).len(), 2);
-
-        let timeout_quiet = attach_launch_focus_guard(
-            launch_handoff_timeout_result("Nautilus", 4242, 8),
-            Some(&quiet),
-        );
-        let s = timeout_quiet.structured_content.as_ref().unwrap();
-        assert_eq!(s["code"], "launch_handoff_timeout");
-        assert_eq!(s["effect"], "refused");
-        assert!(s.get("focus_changed").is_none());
-        assert_eq!(text_blocks(&timeout_quiet).len(), 1);
-
-        let timeout_restored = attach_launch_focus_guard(
-            launch_handoff_timeout_result("Nautilus", 4242, 8),
-            Some(&restored),
-        );
-        assert_eq!(timeout_restored.is_error, Some(true));
-        let s = timeout_restored.structured_content.as_ref().unwrap();
-        assert_eq!(s["code"], "launch_handoff_timeout");
-        assert_eq!(s["effect"], "refused");
-        assert_eq!(s["launcher_pid"], 4242);
-        assert_eq!(s["focus_changed"], true);
-        assert_eq!(s["focus_restored"], true);
-        assert_eq!(s["focus_outcome"], "restored");
-        assert_eq!(text_blocks(&timeout_restored).len(), 2);
+        let timeout = || launch_handoff_timeout("Nautilus", 4242, 8);
+        let plain = failed(timeout(), &quiet);
+        assert_eq!(plain.fields(), timeout().fields());
+        let moved = failed(timeout(), &restored);
+        assert_eq!(moved.code(), Some("launch_handoff_timeout"));
+        assert_eq!(moved.fields()["launcher_pid"], 4242);
+        assert_eq!(moved.fields()["focus_restored"], true);
     }
 
     fn wait_for_window_viewable(
@@ -1443,7 +1361,7 @@ mod launch_focus_tests {
             .check()?;
         assert_eq!(conn.get_input_focus()?.reply()?.focus, second);
 
-        let report = restore_launch_focus(Some(snapshot), std::time::Duration::ZERO)
+        let report = restore_launch_focus(Some(snapshot), None)
             .await
             .expect("focus guard report");
         let restored_focus = conn.get_input_focus()?.reply()?.focus;
@@ -1489,9 +1407,12 @@ mod launch_focus_tests {
         });
 
         let started = std::time::Instant::now();
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let elapsed = started.elapsed();
         stealer.join().expect("stealer thread")?;
 
@@ -1607,9 +1528,12 @@ mod launch_focus_tests {
         });
 
         let started = std::time::Instant::now();
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let elapsed = started.elapsed();
         stealer.join().expect("stealer thread")?;
 
@@ -1720,9 +1644,12 @@ mod launch_focus_tests {
         conn.set_input_focus(InputFocus::PARENT, browser, x11rb::CURRENT_TIME)?
             .check()?;
 
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let restored_focus = conn.get_input_focus()?.reply()?.focus;
         let restored_active = read_window_prop32(&conn, root, active_atom);
         drop(_wm);
@@ -1764,8 +1691,9 @@ mod launch_focus_tests {
         let action = crate::input::action::Action::new(std::time::Duration::from_millis(80));
         let started = std::time::Instant::now();
         let report = {
-            let _bound = crate::input::action::bind(action);
-            restore_launch_focus(Some(snapshot), std::time::Duration::from_secs(5))
+            let until =
+                crate::input::Request::new(&action).deadline(std::time::Duration::from_secs(5));
+            restore_launch_focus(Some(snapshot), Some(until))
                 .await
                 .expect("focus guard report")
         };

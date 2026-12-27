@@ -6,13 +6,11 @@ AT-SPI role names (``push button``). It does not normalize them across
 platforms, so jev-use owns this closed mapping from raw roles to a small set of
 role classes. Unknown roles are excluded, never guessed.
 
-Lookups go through ``normalized_role``, a port of Driver's private
-``normalized_role`` in ``cua-driver-core/src/expectation.rs``: keep ASCII
-alphanumerics, lowercase, strip an ``ax`` prefix, and map ``pushbutton`` to
-``button`` and ``pagetab``/``tabitem`` to ``tab``. Because every table is keyed
-by that normalized form, two raw roles that Driver's ``verify_state`` treats as
-the same role (for example ``AXCheckBox``, ``CheckBox`` and ``check box``) can
-never map to different role classes here. The tables stay per platform because
+Lookups go through ``normalized_role``: keep ASCII alphanumerics, lowercase,
+strip an ``ax`` prefix, and map ``pushbutton`` to ``button`` and
+``pagetab``/``tabitem`` to ``tab``. Because every table is keyed by that
+normalized form, two spellings of one role (for example ``AXCheckBox``,
+``CheckBox`` and ``check box``) can never map to different role classes here. The tables stay per platform because
 the same normalized name can mean different controls: Linux AT-SPI ``text`` is
 an editable text control, while Windows UIA ``Text`` is static text.
 """

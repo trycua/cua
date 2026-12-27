@@ -6,7 +6,7 @@
 use crate::protocol::ToolResult;
 use serde_json::{json, Value};
 
-const TARGETED_TOOLS: &[&str] = &["click", "drag", "scroll", "type_text", "press_key"];
+const TARGETED_TOOLS: &[&str] = &["click", "hover", "drag", "scroll", "type_text", "press_key"];
 
 pub fn supports_typed_target(tool_name: &str) -> bool {
     TARGETED_TOOLS.contains(&tool_name)
@@ -127,12 +127,13 @@ pub fn desktop_frame_for_window_supported() -> bool {
 
 /// Reject the delivery combination that cannot preserve background posture.
 /// Call this only after delivery aliases and typed targets have been normalized.
-/// A desktop-target click or scroll posts through the user's real pointer on
+/// A desktop-target click, hover or scroll posts through the user's real pointer on
 /// every platform, so an explicit background request is refused before any
 /// event instead of moving the pointer and reporting success.
 pub fn enforce_delivery_target(tool_name: &str, args: &Value) -> Result<(), ToolResult> {
     let message = match tool_name {
         "click" => cua_driver_contract::ClickInput::DESKTOP_BACKGROUND_MESSAGE,
+        "hover" => cua_driver_contract::HoverInput::DESKTOP_BACKGROUND_MESSAGE,
         "scroll" => cua_driver_contract::ScrollInput::DESKTOP_BACKGROUND_MESSAGE,
         _ => return Ok(()),
     };
@@ -142,12 +143,16 @@ pub fn enforce_delivery_target(tool_name: &str, args: &Value) -> Result<(), Tool
         return Ok(());
     }
 
-    Err(crate::delivery::background_unavailable_result(
-        message,
+    Err(crate::os_backend::Refusal::background(
         "background_unavailable",
+        format!(
+            "{message}. To stay in the background, use target {{kind:\"window\", pid, window_id}} \
+             with x,y from that window's screenshot"
+        ),
         message,
-        json!({ "effect": "refused" }),
-    ))
+        json!({}),
+    )
+    .into())
 }
 
 #[cfg(test)]

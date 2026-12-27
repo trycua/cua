@@ -26,10 +26,10 @@ pub(crate) type ModMask = u32;
 pub(crate) type LayoutIndex = u32;
 pub(crate) type LevelIndex = u32;
 
-pub(crate) const CONTEXT_NO_DEFAULT_INCLUDES: ContextFlags = 1 << 0;
-pub(crate) const CONTEXT_NO_ENVIRONMENT_NAMES: ContextFlags = 1 << 1;
-pub(crate) const KEYMAP_FORMAT_TEXT_V1: KeymapFormat = 1;
-pub(crate) const KEYMAP_COMPILE_NO_FLAGS: KeymapCompileFlags = 0;
+const CONTEXT_NO_DEFAULT_INCLUDES: ContextFlags = 1 << 0;
+const CONTEXT_NO_ENVIRONMENT_NAMES: ContextFlags = 1 << 1;
+const KEYMAP_FORMAT_TEXT_V1: KeymapFormat = 1;
+const KEYMAP_COMPILE_NO_FLAGS: KeymapCompileFlags = 0;
 pub(crate) const KEYSYM_NO_FLAGS: KeysymFlags = 0;
 pub(crate) const KEYSYM_CASE_INSENSITIVE: KeysymFlags = 1 << 0;
 #[cfg(feature = "portal-input")]
@@ -140,12 +140,12 @@ pub(crate) mod ffi {
 }
 
 /// A libxkbcommon context.
-pub(crate) struct Context {
+struct Context {
     ptr: *mut ffi::xkb_context,
 }
 
 impl Context {
-    pub(crate) fn new(flags: ContextFlags) -> Context {
+    fn new(flags: ContextFlags) -> Context {
         // SAFETY: any flags are allowed; an unknown flag gives NULL.
         Context {
             ptr: unsafe { ffi::xkb_context_new(flags) },
@@ -195,25 +195,26 @@ unsafe fn borrowed<'a>(ptr: *const c_char) -> Option<&'a str> {
 }
 
 impl Keymap {
-    /// Compile `string`, or `None` when it is not a keymap.
-    pub(crate) fn new_from_string(
-        context: &Context,
-        string: String,
-        format: KeymapFormat,
-        flags: KeymapCompileFlags,
-    ) -> Option<Keymap> {
+    /// Compile the keymap a compositor sent, or `None` when `text` is not
+    /// one. Neither the environment nor the system's xkb files change it.
+    pub(crate) fn compile(text: &str) -> Option<Keymap> {
+        Self::compile_as(KEYMAP_FORMAT_TEXT_V1, text)
+    }
+
+    fn compile_as(format: KeymapFormat, text: &str) -> Option<Keymap> {
+        let context = Context::new(CONTEXT_NO_DEFAULT_INCLUDES | CONTEXT_NO_ENVIRONMENT_NAMES);
         if context.ptr.is_null() {
             return None;
         }
         // SAFETY: the context is live, and the buffer and its length come
-        // from one `String`.
+        // from one `str`.
         let ptr = unsafe {
             ffi::xkb_keymap_new_from_buffer(
                 context.ptr,
-                string.as_ptr().cast(),
-                string.len(),
+                text.as_ptr().cast(),
+                text.len(),
                 format,
-                flags,
+                KEYMAP_COMPILE_NO_FLAGS,
             )
         };
         (!ptr.is_null()).then_some(Keymap { ptr })
@@ -414,13 +415,7 @@ mod tests {
 
     #[test]
     fn a_keymap_answers_what_typing_asks_of_it() {
-        let map = Keymap::new_from_string(
-            &Context::new(CONTEXT_NO_DEFAULT_INCLUDES | CONTEXT_NO_ENVIRONMENT_NAMES),
-            KEYMAP.into(),
-            KEYMAP_FORMAT_TEXT_V1,
-            KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .expect("the test keymap compiles");
+        let map = Keymap::compile(KEYMAP).expect("the test keymap compiles");
         let a = Keycode::new(38);
         let shift = Keycode::new(50);
         assert_eq!((map.min_keycode().raw(), map.max_keycode().raw()), (38, 50));
@@ -453,18 +448,9 @@ mod tests {
 
     #[test]
     fn a_text_that_is_not_a_keymap_or_an_unknown_format_gives_none() {
-        let context = Context::new(CONTEXT_NO_DEFAULT_INCLUDES | CONTEXT_NO_ENVIRONMENT_NAMES);
-        assert!(Keymap::new_from_string(
-            &context,
-            "not a keymap".into(),
-            KEYMAP_FORMAT_TEXT_V1,
-            KEYMAP_COMPILE_NO_FLAGS
-        )
-        .is_none());
+        assert!(Keymap::compile("not a keymap").is_none());
         // libxkbcommon refuses a format it does not know.
-        assert!(
-            Keymap::new_from_string(&context, KEYMAP.into(), 99, KEYMAP_COMPILE_NO_FLAGS).is_none()
-        );
+        assert!(Keymap::compile_as(99, KEYMAP).is_none());
     }
 
     #[test]

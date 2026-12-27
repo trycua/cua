@@ -21,10 +21,11 @@
 //! keyboard (`cua_driver_core::user_activity`), and returns the retryable
 //! `user_busy` result if they have not.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::Refusal;
 use cua_driver_core::user_activity;
 
 use crate::ax::bindings::{copy_action_names, copy_string_attr, AXUIElementRef};
+use crate::key_focus_guard::menu_would_raise;
 
 /// `reason` of a refused popup (popup button, `<select>`).
 pub(super) const POPUP_MENU_WOULD_RAISE: &str = "popup_menu_would_raise_window";
@@ -61,7 +62,7 @@ pub(super) fn refusal(
     menu: Menu,
     doing: &str,
     current: Option<&str>,
-) -> ToolResult {
+) -> Refusal {
     let (reason, what, route) = match menu {
         Menu::Popup => (
             POPUP_MENU_WOULD_RAISE,
@@ -97,17 +98,17 @@ pub(super) fn refusal(
     if let Some(value) = current {
         fields["current_value"] = serde_json::json!(value);
     }
-    cua_driver_core::delivery::background_unavailable_result_with_suggestion(
+    Refusal::background(
+        "background_unavailable",
         format!(
             "Not changed: {doing} on {target} {what}, and while this app is behind the user's \
              window, macOS brings the window above theirs as the menu opens. Nothing was \
              sent.{current_note} {route}"
         ),
-        "background_unavailable",
         "a menu opened in the background raises its window above the user's window",
         fields,
-        route,
     )
+    .with("suggestion", route)
 }
 
 /// A background press or show-menu on a menu button whose window another
@@ -115,22 +116,28 @@ pub(super) fn refusal(
 /// idle for [`user_activity::IDLE_THRESHOLD`], for at most
 /// [`user_activity::WAIT_BOUND`]. `None`: go ahead (the menu raises nothing, or
 /// the user is idle). `Some`: the user stayed busy, so nothing is sent and the
-/// caller returns this `user_busy` result.
+/// caller returns this `user_busy` result. `waited` is set, and `windows`
+/// cleared, when it blocked.
 fn defer_menu_button(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
-) -> Option<ToolResult> {
-    if super::set_value::popup_menu_is_open(element)
-        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+    windows: &mut crate::windows::OnScreenWindows,
+    waited: &mut bool,
+) -> Option<Refusal> {
+    if super::popup::popup_menu_is_open(element)
+        || !menu_would_raise(pid, window_id, Some(&mut *windows))
     {
         return None;
     }
+    // Waiting for user idle can span seconds.
+    *waited = true;
+    windows.clear();
     let policy = user_activity::Policy::DEFAULT;
-    match user_activity::wait_until_idle(&policy, crate::focus_arbiter::user_activity) {
+    match user_activity::wait_until_idle(&policy, crate::hid_activity::user_activity) {
         user_activity::Outcome::Idle { .. } => None,
-        user_activity::Outcome::Busy { waited } => Some(user_activity::busy_result(
+        user_activity::Outcome::Busy { waited } => Some(user_activity::busy_refusal(
             &format!(
                 "pressing {}",
                 describe(element_index, "AXMenuButton", &label(element))
@@ -153,34 +160,30 @@ pub(super) fn describe(element_index: Option<usize>, role: &str, label: &str) ->
 /// Refusal for a background right-click, show-menu, or press on `element`
 /// that would open a menu raising `window_id` over another app's window: the
 /// menu of a popup button, or the context menu of an element that advertises
-/// `AXShowMenu`. `context` is true for a right-click or show-menu.
+/// `AXShowMenu`. `context` is true for a right-click or show-menu. A menu button
+/// is deferred instead (see [`defer_menu_button`] for `windows` and `waited`).
 pub(super) fn background_menu_refusal(
-    pid: i32,
-    window_id: u32,
-    element_index: Option<usize>,
-    element: AXUIElementRef,
-    context: bool,
-) -> Option<ToolResult> {
-    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
-    background_menu_refusal_for_role(pid, window_id, element_index, element, &role, context)
-}
-
-pub(super) fn background_menu_refusal_for_role(
-    pid: i32,
-    window_id: u32,
+    (pid, window_id): (i32, u32),
     element_index: Option<usize>,
     element: AXUIElementRef,
     role: &str,
     context: bool,
-) -> Option<ToolResult> {
+    windows: &mut crate::windows::OnScreenWindows,
+    waited: &mut bool,
+) -> Option<Refusal> {
     if role == "AXMenuButton" {
-        return defer_menu_button(pid, window_id, element_index, element);
+        return defer_menu_button(pid, window_id, element_index, element, windows, waited);
     }
     if role == "AXPopUpButton" {
-        if let Some(refusal) =
-            super::set_value::background_popup_open_refusal(pid, window_id, element_index, element)
-        {
-            return Some(refusal);
+        let refusal = super::popup::background_popup_open_refusal(
+            pid,
+            window_id,
+            element_index,
+            element,
+            windows,
+        );
+        if refusal.is_some() {
+            return refusal;
         }
     }
     // A web page's elements all advertise AXShowMenu, and a right-click there
@@ -190,7 +193,7 @@ pub(super) fn background_menu_refusal_for_role(
         || matches!(
             super::type_text::classify_target_web_area(
                 pid,
-                Some((element as usize, None)),
+                Some(element as usize),
                 Some(window_id),
             ),
             super::type_text::WebAreaClassification::WebContent
@@ -198,7 +201,7 @@ pub(super) fn background_menu_refusal_for_role(
         || !unsafe { copy_action_names(element) }
             .iter()
             .any(|action| action == "AXShowMenu")
-        || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
+        || !menu_would_raise(pid, window_id, Some(windows))
     {
         return None;
     }
@@ -216,17 +219,6 @@ pub(super) fn background_menu_refusal_for_role(
 mod tests {
     use super::*;
 
-    fn text(result: &ToolResult) -> String {
-        result
-            .content
-            .iter()
-            .find_map(|block| match block {
-                cua_driver_core::protocol::Content::Text { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .expect("text")
-    }
-
     #[test]
     fn a_refused_popup_is_background_unavailable_and_names_the_route() {
         let refused = refusal(
@@ -237,15 +229,14 @@ mod tests {
             "choosing \"High\"",
             Some("Low"),
         );
-        assert_eq!(refused.is_error, Some(true));
-        let message = text(&refused);
+        let message = refused.to_string();
         assert!(
             message.contains("[3] AXPopUpButton \"Priority\""),
             "{message}"
         );
         assert!(message.contains("\"Low\""), "{message}");
         assert!(message.contains("bring_to_front"), "{message}");
-        let data = refused.structured_content.expect("structured");
+        let data = refused.fields();
         assert_eq!(data["code"], "background_unavailable");
         assert_eq!(data["reason"], POPUP_MENU_WOULD_RAISE);
         assert_eq!(data["effect"], "refused");
@@ -263,13 +254,13 @@ mod tests {
             "right-clicking",
             None,
         );
-        let message = text(&refused);
+        let message = refused.to_string();
         assert!(
             message.contains("the AXButton \"Context\" at that point"),
             "{message}"
         );
         assert!(message.contains("invoke_menu"), "{message}");
-        let data = refused.structured_content.expect("structured");
+        let data = refused.fields();
         assert_eq!(data["reason"], CONTEXT_MENU_WOULD_RAISE);
         assert!(data.get("current_value").is_none());
     }
@@ -284,14 +275,14 @@ mod tests {
             "pressing \"down\"",
             Some("Choose a team"),
         );
-        let message = text(&refused);
+        let message = refused.to_string();
         assert!(
             message.contains("pressing \"down\" on [1] AXPopUpButton \"Team\""),
             "{message}"
         );
         assert!(message.contains("set_value"), "{message}");
         assert!(message.contains("typing"), "{message}");
-        let data = refused.structured_content.expect("structured");
+        let data = refused.fields();
         assert_eq!(data["code"], "background_unavailable");
         assert_eq!(data["reason"], POPUP_MENU_WOULD_RAISE);
         assert_eq!(data["current_value"], "Choose a team");

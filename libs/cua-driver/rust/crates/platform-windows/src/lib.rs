@@ -20,8 +20,9 @@
 // shared helpers and parameters it uses. They are live on Windows, where these
 // lints stay enforced.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_variables))]
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error.
+// Tool helpers return `Result<_, Refusal>`: the error arm is the whole answer,
+// built once per call and handed to core, not an error that propagates through
+// a hot path.
 #![allow(clippy::result_large_err)]
 
 use cua_driver_core::tool::ToolRegistry;
@@ -31,12 +32,13 @@ mod cmdline_quote;
 pub mod diagnostics;
 #[cfg(target_os = "windows")]
 pub mod dpi;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 mod events;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 mod focus;
 pub mod health_report;
 pub mod overlay;
+#[cfg(target_os = "windows")]
 pub mod recording_hooks;
 pub mod terminal;
 pub mod tools;
@@ -79,9 +81,9 @@ pub fn install_pointer_shape_backend() -> bool {
 #[cfg(any(target_os = "windows", test))]
 mod process_selection;
 
-// Pure restore rule for foreground input turns; runs its table test on any host.
+// Typed foreground input failures; cfg-independent so their tests run on any host.
 #[cfg(any(target_os = "windows", test))]
-mod typing_turn;
+mod foreground_error;
 
 // Pure target-aware Chromium classification for hybrid native windows (e.g.
 // Win32/WPF/Office frames embedding CEF/WebView2 children); cfg-independent so
@@ -89,33 +91,16 @@ mod typing_turn;
 #[cfg(any(target_os = "windows", test))]
 mod hybrid_chromium;
 
-// Pure routing and refusal contract for untargeted background `type_text` on an
-// unfocused window; cfg-independent so its unit tests run on any host.
-#[cfg(any(target_os = "windows", test))]
-mod unfocused_text;
-
 #[cfg(target_os = "windows")]
 pub mod win32;
 
 #[cfg(target_os = "windows")]
 pub mod browser_platform;
 
-// Pure isolated-browser selection decision; cfg-independent so its unit
+// Pure comparison of absolute local drive paths; cfg-independent so its unit
 // tests run on any host.
 #[cfg(any(target_os = "windows", test))]
-mod browser_isolated_selection;
-
-// Machine policy that forces extensions on an isolated browser; the key
-// choice and policy assembly are cfg-independent so their unit tests run on
-// any host.
-#[cfg(any(target_os = "windows", test))]
-mod browser_managed_policy;
-
-// Pure path normalization and reparse-point resolution for the isolated
-// browser installation check; cfg-independent so its unit tests run on any
-// host.
-#[cfg(any(target_os = "windows", test))]
-mod browser_installation_path;
+mod drive_path;
 
 // Pure executable-path and owner verification for delegating File Explorer
 // (`CabinetWClass`) window handoffs; cfg-independent so its unit tests run on
@@ -128,27 +113,17 @@ mod explorer_handoff;
 #[cfg(any(target_os = "windows", test))]
 mod packaged_launch;
 
-// Pure launch-token decision and command-line quoting for isolated browsers;
-// cfg-independent so its unit tests run on any host.
+// Pure launch-token rules and command-line quoting; cfg-independent so its
+// unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]
-mod browser_launch_token;
-
-// Pure foreground-guard state machine for isolated browser launches;
-// cfg-independent so its unit tests run on any host.
-#[cfg(any(target_os = "windows", test))]
-mod browser_launch_focus;
+mod launch_token;
 
 #[cfg(target_os = "windows")]
-mod browser_standard_user;
+mod standard_user_token;
 
 // De-elevated `launch_app` for an elevated Driver (#3607).
 #[cfg(target_os = "windows")]
 pub mod standard_user_launch;
-
-#[cfg(target_os = "windows")]
-mod browser_consent_ui;
-#[cfg(target_os = "windows")]
-mod browser_setup_ui;
 
 #[cfg(target_os = "windows")]
 pub mod uia;
@@ -168,6 +143,8 @@ mod capture_scale;
 mod capture_source;
 #[cfg(target_os = "windows")]
 mod clipboard;
+#[cfg(any(target_os = "windows", test))]
+mod print_window_hint;
 
 #[cfg(target_os = "windows")]
 pub mod wgc;
@@ -250,7 +227,6 @@ pub fn register_tools_with_cursor_and_provider(
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);
-        overlay::run_on_thread();
     }
     tools::build_registry_with_provider_and_overlay(
         provider,

@@ -7,7 +7,6 @@ use cua_driver_core::capture_runtime::{
     CaptureActionRequest, CapturePublication, CaptureService, CaptureTarget,
     EncodedScreenshotDimensions, NativeActionDimensions, ScreenshotToActionTransform,
 };
-use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WindowsCaptureTarget {
@@ -79,12 +78,12 @@ impl WindowsCaptureBridge {
 
     pub(crate) fn publish(
         &self,
-        args: &Value,
+        call: &cua_driver_core::call::Call,
         png_bytes: Vec<u8>,
         target: WindowsCaptureTarget,
         geometry: CaptureGeometry,
     ) -> anyhow::Result<Option<String>> {
-        let binding = self.service.binding_from_args(args)?;
+        let binding = self.service.session_binding(call.session())?;
         let encoded_dimensions =
             EncodedScreenshotDimensions::new(geometry.encoded_width, geometry.encoded_height)?;
         let native_action_dimensions =
@@ -111,30 +110,30 @@ impl WindowsCaptureBridge {
 
     pub(crate) fn admit_click(
         &self,
-        args: &Value,
+        call: &cua_driver_core::call::Call,
         target: WindowsCaptureTarget,
         screenshot_x: f64,
         screenshot_y: f64,
     ) -> anyhow::Result<Option<(f64, f64)>> {
-        if args.get("capture_id").and_then(Value::as_str).is_none() {
+        if call.capture_id.is_none() {
             return Ok(None);
         }
         let current_geometry = live_geometry(target)?;
-        self.admit_click_with_geometry(args, target, current_geometry, screenshot_x, screenshot_y)
+        self.admit_click_with_geometry(call, target, current_geometry, screenshot_x, screenshot_y)
     }
 
     fn admit_click_with_geometry(
         &self,
-        args: &Value,
+        call: &cua_driver_core::call::Call,
         target: WindowsCaptureTarget,
         current_geometry: CaptureGeometry,
         screenshot_x: f64,
         screenshot_y: f64,
     ) -> anyhow::Result<Option<(f64, f64)>> {
-        let Some(capture_id) = args.get("capture_id").and_then(Value::as_str) else {
+        let Some(capture_id) = &call.capture_id else {
             return Ok(None);
         };
-        let binding = self.service.binding_from_args(args)?;
+        let binding = self.service.session_binding(call.session())?;
         let admission = self.service.admit_action(CaptureActionRequest {
             capture_id: capture_id.parse()?,
             binding,
@@ -184,6 +183,7 @@ fn live_geometry(_target: WindowsCaptureTarget) -> anyhow::Result<CaptureGeometr
 mod tests {
     use std::sync::Arc;
 
+    use cua_driver_core::call::Call;
     use cua_driver_core::capture_runtime::{admission_error_code, CaptureService};
     use serde_json::json;
 
@@ -193,22 +193,16 @@ mod tests {
         cua_driver_core::image_utils::encode_rgba_to_png(&[10, 20, 30, 255], 1, 1).unwrap()
     }
 
-    fn args() -> serde_json::Value {
-        json!({
-            "capture_id": "replaced-after-publication",
-            "_session_id": "capture-test",
-        })
+    fn call(capture_id: Option<String>) -> Call {
+        let mut call = Call::parse(&json!({"_session_id": "capture-test"}));
+        call.capture_id = capture_id;
+        call
     }
 
     fn publish(bridge: &WindowsCaptureBridge, target: WindowsCaptureTarget) -> String {
-        let mut publication_args = args();
-        publication_args
-            .as_object_mut()
-            .unwrap()
-            .remove("capture_id");
         bridge
             .publish(
-                &publication_args,
+                &call(None),
                 png(),
                 target,
                 CaptureGeometry::new(1, 1, 1, 1).unwrap(),
@@ -242,8 +236,7 @@ mod tests {
                 window_id: 70,
             },
         );
-        let mut request = args();
-        request["capture_id"] = json!(capture_id);
+        let request = call(Some(capture_id));
         let admission = bridge.admit_click_with_geometry(
             &request,
             WindowsCaptureTarget::Window {
@@ -270,8 +263,7 @@ mod tests {
         let bridge = WindowsCaptureBridge::new(Arc::new(CaptureService::default()));
         let target = WindowsCaptureTarget::PrimaryDesktop;
         let capture_id = publish(&bridge, target);
-        let mut request = args();
-        request["capture_id"] = json!(capture_id);
+        let request = call(Some(capture_id));
         let admission = bridge.admit_click_with_geometry(
             &request,
             target,
@@ -291,8 +283,7 @@ mod tests {
         let target = WindowsCaptureTarget::PrimaryDesktop;
         let capture_id = publish(&bridge, target);
         bridge.service.retire_session_id("capture-test");
-        let mut request = args();
-        request["capture_id"] = json!(capture_id);
+        let request = call(Some(capture_id));
         let admission = bridge.admit_click_with_geometry(
             &request,
             target,
@@ -316,7 +307,7 @@ mod tests {
         let bridge = WindowsCaptureBridge::new(Arc::new(CaptureService::default()));
         let error = bridge
             .publish(
-                &json!({}),
+                &Call::default(),
                 png(),
                 WindowsCaptureTarget::PrimaryDesktop,
                 CaptureGeometry::new(1, 1, 1, 1).unwrap(),
@@ -330,10 +321,10 @@ mod tests {
         let bridge = WindowsCaptureBridge::new(Arc::new(CaptureService::default()));
         let target = WindowsCaptureTarget::PrimaryDesktop;
         let capture_id = publish(&bridge, target);
-        let request = json!({
+        let request = Call::parse(&json!({
             "capture_id": capture_id,
             "_session_id": "another-session",
-        });
+        }));
         let admission = bridge.admit_click_with_geometry(
             &request,
             target,
@@ -355,8 +346,7 @@ mod tests {
             window_id: 70,
         };
         let capture_id = publish(&bridge, target);
-        let mut request = args();
-        request["capture_id"] = json!(capture_id);
+        let request = call(Some(capture_id));
         let mut dispatches = 0;
         let refusal = bridge.admit_click_with_geometry(
             &request,
@@ -390,7 +380,7 @@ mod tests {
     #[test]
     fn ordinary_click_without_capture_id_skips_live_capture_validation() {
         let bridge = WindowsCaptureBridge::new(Arc::new(CaptureService::default()));
-        let request = json!({"_session_id": "capture-test"});
+        let request = call(None);
         assert_eq!(
             bridge
                 .admit_click(&request, WindowsCaptureTarget::PrimaryDesktop, 0.25, 0.25,)

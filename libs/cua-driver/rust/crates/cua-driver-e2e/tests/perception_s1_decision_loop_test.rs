@@ -8,9 +8,9 @@
 //!
 //! 1. Cua Driver captures the Electron web harness window and retains the
 //!    capture (`get_window_state` -> `capture_id`).
-//! 2. The published, publisher-verified `cua-perception` extension, installed
-//!    from its signed release catalog, parses that exact capture with
-//!    OmniParser (`parse_visual_regions`).
+//! 2. The published `cua-perception` release, which the Driver downloads and
+//!    verifies (`cua-driver perception install <version>`), parses that exact
+//!    capture with OmniParser (`parse_visual_regions`).
 //! 3. Cua-S1-4B, loaded once from the pinned public weights and kept resident
 //!    (`libs/cua-s1/ci/warm_chooser.py`), chooses one closed candidate built
 //!    from the parsed text regions.
@@ -27,9 +27,7 @@
 //! through `scripts/ci/linux/run-rust-e2e.sh` with the `s1-perception` lane).
 //! That lane supplies:
 //!
-//! - `CUA_E2E_PERCEPTION_CATALOG`: the release catalog JSON, with its archive
-//!   next to it;
-//! - `CUA_E2E_PERCEPTION_VERSION`: the extension version the catalog names;
+//! - `CUA_E2E_PERCEPTION_VERSION`: the `cua-perception` release to install;
 //! - `CUA_E2E_S1_PYTHON`: a Python with the `cua-s1[four-b]` environment;
 //! - `S1_BASE_MODEL_PATH`, `S1_ADAPTER_PATH`, `S1_DEVICE`, `S1_DTYPE`, and
 //!   optionally `S1_MODALITY`, exactly as the jev-use chooser reads them.
@@ -180,56 +178,34 @@ impl Drop for WarmChooser {
     }
 }
 
-// ---------------------------------------------------------------- extension
+// ------------------------------------------------------------------- bundle
 
 fn run_driver_cli(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(driver_binary())
         .args(args)
         .env("CUA_DRIVER_RS_HOME", home)
-        .env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1")
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
         .stdin(Stdio::null())
         .output()
         .expect("run cua-driver")
 }
 
-/// Install the published extension from its signed release catalog, the
-/// documented user path, and require publisher-verified trust.
-fn install_published_extension(home: &Path) -> Value {
-    let catalog = required_env("CUA_E2E_PERCEPTION_CATALOG");
-    let version = required_env("CUA_E2E_PERCEPTION_VERSION");
-    let install = run_driver_cli(
-        home,
-        &[
-            "extension",
-            "install",
-            "cua-perception",
-            "--catalog",
-            &catalog,
-        ],
-    );
+/// Install the published release through the documented user path. The Driver
+/// verifies the publisher signature and the archive digest itself.
+fn install_published_release(home: &Path, version: &str) -> Value {
+    let install = run_driver_cli(home, &["perception", "install", version]);
     assert!(
         install.status.success(),
-        "published extension install failed: stdout={} stderr={}",
+        "perception install failed: stdout={} stderr={}",
         String::from_utf8_lossy(&install.stdout),
         String::from_utf8_lossy(&install.stderr)
     );
-    let status = run_driver_cli(home, &["extension", "status", "cua-perception", "--json"]);
-    assert!(
-        status.status.success(),
-        "extension status failed: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let status: Value = serde_json::from_slice(&status.stdout).expect("extension status JSON");
-    assert_eq!(status["installed"], true, "extension status: {status}");
-    assert_eq!(
-        status["trust"], "publisher-verified",
-        "extension status: {status}"
-    );
-    assert_eq!(
-        status["active_version"], version,
-        "extension status: {status}"
-    );
+    let status = run_driver_cli(home, &["perception", "status", "--json"]);
+    let status: Value = serde_json::from_slice(&status.stdout).expect("perception status JSON");
+    assert_eq!(status["installed"], true, "perception status: {status}");
+    assert_eq!(status["source"], "release", "perception status: {status}");
+    assert_eq!(status["version"], version, "perception status: {status}");
     status
 }
 
@@ -543,12 +519,12 @@ fn s1_chooses_a_parsed_region_and_the_capture_bound_click_is_state_verified() {
         let home = tempfile::Builder::new()
             .prefix("cua-perception-s1-home-")
             .tempdir()
-            .expect("create isolated extension home");
-        let status = install_published_extension(home.path());
-        let home_str = home.path().to_str().expect("UTF-8 extension home");
+            .expect("create isolated Driver home");
+        let status = install_published_release(home.path(), &version);
+        let home_str = home.path().to_str().expect("UTF-8 Driver home");
         let mut driver =
             McpDriver::spawn_named_with_env(&cell_id, &[("CUA_DRIVER_RS_HOME", home_str)])
-                .expect("start the source-built Driver with the extension home");
+                .expect("start the source-built Driver with an isolated home");
         *evidence = recording_evidence(driver.recording_dir());
         let fixture = launch_electron(&mut driver);
         let raised = driver.call(
@@ -558,7 +534,7 @@ fn s1_chooses_a_parsed_region_and_the_capture_bound_click_is_state_verified() {
         eprintln!("[s1-perception] bring_to_front: {}", raised.text());
         thread::sleep(Duration::from_millis(500));
 
-        // Warm the extension worker, and keep this capture unused so it can
+        // Warm the worker, and keep this capture unused so it can
         // prove expiry at the end.
         let (expiring_capture, expiring_at) = capture_window(&mut driver, &fixture);
         let warm_started = Instant::now();
@@ -569,7 +545,7 @@ fn s1_chooses_a_parsed_region_and_the_capture_bound_click_is_state_verified() {
 
         // 1. Observe and retain the native capture.
         let (capture_id, captured_at) = capture_window(&mut driver, &fixture);
-        // 2. The published extension parses that exact capture.
+        // 2. The published release parses that exact capture.
         let parse_started = Instant::now();
         let parsed = parse_regions(&mut driver, &capture_id);
         let parse_ms = parse_started.elapsed().as_millis() as u64;
@@ -619,7 +595,7 @@ fn s1_chooses_a_parsed_region_and_the_capture_bound_click_is_state_verified() {
         let delivered = wait_for_counter(&fixture.journal, "counter=1", Duration::from_secs(10));
         let timing = json!({
             "cell_id": cell_id,
-            "extension": {"version": status["active_version"], "trust": status["trust"]},
+            "bundle": status,
             "parser": parse["parser"],
             "s1": chooser.ready,
             "goal": GOAL,

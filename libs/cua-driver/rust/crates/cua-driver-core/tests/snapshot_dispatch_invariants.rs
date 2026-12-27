@@ -3,12 +3,12 @@
 
 use cua_driver_core::authorization::PermissionMode;
 use cua_driver_core::element_token::{token_for, ResolvedElement};
+use cua_driver_core::observations::{
+    register_runtime_store, retire_runtime_scope, Observations, SnapshotPayload,
+};
 use cua_driver_core::protocol::ToolResult;
 use cua_driver_core::session_authorization::{
     EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
-};
-use cua_driver_core::snapshot_store::{
-    register_runtime_store, retire_runtime_scope, SnapshotPayload, SnapshotStore,
 };
 use cua_driver_core::tool::{with_runtime_scope, Tool, ToolDef, ToolRegistry};
 use serde_json::{json, Value};
@@ -33,7 +33,7 @@ impl SnapshotPayload for Payload {
 }
 
 struct ProbeState {
-    cache: Arc<SnapshotStore<Payload>>,
+    cache: Arc<Observations<Payload>>,
     capture_started: Notify,
     finish_capture: Notify,
     observed: Mutex<Vec<u64>>,
@@ -117,7 +117,7 @@ impl Fixture {
     fn new() -> Self {
         let context = context();
         let cache = with_runtime_scope(context.runtime_scope_key(), || {
-            let cache = Arc::new(SnapshotStore::new());
+            let cache = Arc::new(Observations::new());
             register_runtime_store(&cache);
             cache
         });

@@ -13,11 +13,12 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
+| [`hover`](#hover) | Move the pointer to x,y without pressing a button. | macOS, Linux, Windows |
 | [`drag`](#drag) | Drag between window screenshot points. | macOS, Linux, Windows |
 | [`scroll`](#scroll) | Scroll the target pid. | macOS, Linux, Windows |
 | [`parallel_mouse_drag`](#parallel_mouse_drag) | Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. | Linux |
-| [`set_agent_cursor`](#set_agent_cursor) | Update visibility, motion, installed theme or badge for one session's cursor. | macOS, Linux, Windows |
-| [`get_agent_cursor_state`](#get_agent_cursor_state) | Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings. | macOS, Linux, Windows |
+| [`set_agent_cursor`](#set_agent_cursor) | Update the visibility or badge of one session's cursor. | macOS, Linux, Windows |
+| [`get_agent_cursor_state`](#get_agent_cursor_state) | Return the session cursor's position, visibility and badge settings. | macOS, Linux, Windows |
 | [`get_browser_state`](#get_browser_state) | Bind a native browser window by pid and window_id. | macOS, Linux, Windows |
 | [`browser_prepare`](#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
 | [`browser_cdp`](#browser_cdp) | Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. | macOS, Linux, Windows |
@@ -26,7 +27,86 @@ Served by `cua-driver mcp`; see [MCP tools](/cua-driver/reference/mcp-tools) for
 
 ## Pointer tools
 
-Drag and scroll.
+Hover, drag and scroll.
+
+### `hover`
+
+Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
+
+<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
+<Tab value="macOS">
+
+Move the pointer to x,y without pressing a button. Use it for hover-only toolbars and tooltips.
+
+With a window target, x,y are that window's get_window_state screenshot pixels, so get_desktop_state is not needed. delivery_mode "background" (default) hovers without moving the user's pointer where the app allows it (AXShowAlternateUI, Electron pages). delivery_mode "foreground" moves the real pointer to that window point and leaves it there, so hover-only controls and native tooltips appear. It does not raise the window and refuses a covered point. Then call get_window_state to read what appeared.
+
+With a desktop target, x,y are get_desktop_state screenshot pixels and the real pointer moves. With no target, only the drawn agent cursor moves.
+
+**macOS parameters**
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="hover--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Window target: "background" (default) never moves the user's pointer. "foreground" moves the real pointer to that window point and leaves it there, so hover-only controls and native tooltips appear. Use it only when nobody is using this screen or the user agreed. A desktop target always moves the real pointer and refuses "background". |
+
+</Tab>
+<Tab value="Linux">
+
+Move the pointer to x,y without pressing a button. Use it for hover-only toolbars and tooltips.
+
+With a window target, x,y are that window's get_window_state screenshot pixels, so get_desktop_state is not needed. The app is hovered through a separate pointer (X11, or Hyprland with the Cua plugin) and the user's pointer never moves. The result says whether the app saw the hover. On X11 the call holds the point for dwell_ms and returns any tooltip or popup that appeared.
+
+With a desktop target, x,y are get_desktop_state screenshot pixels and the real pointer moves there and stays. Add dwell_ms on X11 to read a tooltip the separate pointer cannot show (GTK3). With no target, only the drawn agent cursor moves.
+
+**Linux parameters**
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="hover--linux--cursor_id"></span>`cursor_id` | `string` |  | Optional multi-cursor instance id. Default: 'default'. |
+| <span id="hover--linux--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Window target: "background" (default) hovers through a separate pointer. "foreground" does not move the real pointer either. For that, use a desktop target, which refuses "background". |
+| <span id="hover--linux--dwell_ms"></span>`dwell_ms` | `integer` |  | X11: how long to hold the point while waiting for a tooltip or hover effect, in milliseconds. Returns early once a tooltip appears. A window target defaults to 900. A desktop target waits and reports only when this is set. Range: 50 to 5000. |
+
+</Tab>
+<Tab value="Windows">
+
+Move the pointer to x,y without pressing a button. Use it for hover-only toolbars and tooltips.
+
+With a desktop target, x,y are get_desktop_state screenshot pixels and the real pointer moves there and stays, so hover-only controls and native tooltips appear. Then call get_window_state to read them.
+
+With a window target, x,y are that window's get_window_state screenshot pixels, but only the drawn agent cursor moves, in either delivery_mode, and the app sees no hover. The same holds with no target.
+
+**Windows parameters**
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="hover--windows--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Window target: only the drawn agent cursor moves, in either mode. To move the real pointer use a desktop target, which refuses "background". |
+
+</Tab>
+</Tabs>
+
+**Parameters on every platform**
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="hover--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
+| <span id="hover--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
+| <span id="hover--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
+| <span id="hover--pid"></span>`pid` | `integer` |  | Target process ID, with window_id. Same as a window target. |
+| <span id="hover--scope"></span>`scope` | `"window" \| "desktop"` |  | Default "window". "desktop", without pid/window_id, is the same as a desktop target. |
+| <span id="hover--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
+| <span id="hover--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the primary desktop (`kind="desktop"`, `display_id="primary"`). |
+| <span id="hover--target-display_id"></span>`target.display_id` | `string` |  |  |
+| <span id="hover--target-kind"></span>`target.kind` | `"window" \| "desktop"` |  |  |
+| <span id="hover--target-pid"></span>`target.pid` | `integer` |  | Minimum: 0. |
+| <span id="hover--target-window_id"></span>`target.window_id` | `integer` |  | Minimum: 0. |
+| <span id="hover--window_id"></span>`window_id` | `integer` |  | Target window ID, with pid. |
+| <span id="hover--x"></span>`x` | `number` | required | X in the target window's own get_window_state screenshot pixels, or in get_desktop_state pixels for a desktop target. |
+| <span id="hover--y"></span>`y` | `number` | required | Y in the same screenshot as x. |
+
+**Example arguments**
+
+```json
+{"x":100,"y":200}
+```
 
 ### `drag`
 
@@ -37,7 +117,7 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 
 Drag between window screenshot points. Modifiers stay held. Increase duration_ms and steps for a slower, smoother drag.
 
-Background window drags leave the physical pointer and frontmost window in place. Electron uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag session returns background_unavailable (drag_and_drop_session). For an already bound browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX tree before retrying. Retry in foreground only if nothing changed. This fronts the window and moves the physical pointer. Limits and fallbacks: `get_guide({topic:"drag"})`.
+Background window drags leave the physical pointer and frontmost window in place. Electron uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag session returns background_unavailable (drag_and_drop_session). For an already bound browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX tree before retrying. Retry in foreground only if nothing changed. This fronts the window and moves the physical pointer.
 
 **macOS parameters**
 
@@ -60,7 +140,7 @@ Background window drags leave the physical pointer and frontmost window in place
 </Tab>
 <Tab value="Linux">
 
-Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable. Limits and fallbacks: `get_guide({topic:"drag"})`.
+Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable.
 
 **Linux parameters**
 
@@ -84,7 +164,7 @@ Drag between window screenshot points. The X11 background virtual pointer (mpx_p
 </Tab>
 <Tab value="Windows">
 
-Drag between window screenshot points. Background title-bar moves, border resizes and modified drags return background_unavailable. Foreground activates the window and refuses with foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput to hold modifiers through release. Limits and fallbacks: `get_guide({topic:"drag"})`.
+Drag between window screenshot points. Background title-bar moves, border resizes and modified drags return background_unavailable. Foreground activates the window and refuses with foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput to hold modifiers through release.
 
 **Windows parameters**
 
@@ -138,7 +218,7 @@ Scroll the target pid.
 - Targeted wheel: pass `element_token` (preferred) or window-local `x, y`. Sends a real wheel event at that point, so it scrolls whatever is under it. The only way to scroll nested `overflow:auto` regions in web views.
 - Keystroke: no target, just pid + direction. PageDown/PageUp (by='page') or arrows (by='line') on the focused scroller.
 
-Electron/Chromium windows drop background wheel events: there a background scroll reveals the content just past the edge of the scroll container under the target through accessibility (about `amount` notches); `delivery_mode:"foreground"` is the fallback.
+Electron windows, and Chromium browser windows that are not in front, drop background wheel events and keystrokes. A background scroll there sends nothing and returns `background_unavailable`: scroll the page with `browser_cdp`, or use `bring_to_front` or `delivery_mode:"foreground"` if the window may come forward.
 `amount` is wheel notches (targeted) or key repetitions (keystroke).
 
 **macOS parameters**
@@ -182,7 +262,7 @@ Windows transport: WM_VSCROLL / WM_HSCROLL posted to the window; the same events
 
 Mapping: `by: "page"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; `by: "line"` → SB_LINEDOWN/UP/LEFT/RIGHT × amount.
 
-Note: `element_token` is accepted for cross-platform parity but currently no-op on Windows (UIA SetFocus not wired up yet; same caveat as `press_key`).
+`element_token` resolves the snapshot element and its window, then scrolls that element through UIA ScrollPattern; when the element has no UIA scroll route, scroll falls back to the window-level path for its delivery_mode.
 
 **Windows parameters**
 
@@ -246,32 +326,16 @@ Show, animate and style the agent cursor.
 
 ### `set_agent_cursor`
 
-Update visibility, motion, installed theme or badge for one session's cursor. Omitted settings are unchanged.
+Update the visibility or badge of one session's cursor. Omitted settings are unchanged.
 
 Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="set_agent_cursor--badge"></span>`badge` | `object` |  | Cursor badge settings for a session. |
-| <span id="set_agent_cursor--badge-show_session_label"></span>`badge.show_session_label` | `boolean` |  | `false` hides the session label text beneath the cursor, including its initial and hover reveals. The cursor and its delivery and target chips still show. Omit to keep the current value (`true` for a new session). |
+| <span id="set_agent_cursor--badge-show_session_label"></span>`badge.show_session_label` | `boolean` |  | `false` hides the session label beneath the cursor. The cursor still shows. Omit to keep the current value (`true` for a new session). |
 | <span id="set_agent_cursor--enabled"></span>`enabled` | `boolean` |  | Show or hide the cursor overlay for this session. |
-| <span id="set_agent_cursor--motion"></span>`motion` | `object` |  | Cursor motion applied at session start or updated in a running session. |
-| <span id="set_agent_cursor--motion-arc_flow"></span>`motion.arc_flow` | `number` |  | Added to the arc asymmetry of `signature_arc`, `spring_settle` and `comet_swoop`: positive moves the apex toward the destination. Clamped to -1..1 (default 0). |
-| <span id="set_agent_cursor--motion-arc_size"></span>`motion.arc_size` | `number` |  | Scales the arc of `signature_arc`, `spring_settle` and `comet_swoop`: 0.25 (default) keeps the style's arc, 0 is a straight line, 0.5 doubles it. Clamped to 0..1. |
-| <span id="set_agent_cursor--motion-dwell_after_click_ms"></span>`motion.dwell_after_click_ms` | `number` |  | Pause after a click animation, in milliseconds. Clamped to 0..5000 (default 80). |
-| <span id="set_agent_cursor--motion-effects"></span>`motion.effects` | `object` |  | Turn effects on or off. Omit a field to keep it; `"default"` restores the style default. |
-| <span id="set_agent_cursor--motion-end_handle"></span>`motion.end_handle` | `number` |  | Arc control-point offset from the end, as a fraction of the distance, for `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3). |
-| <span id="set_agent_cursor--motion-glide_duration_ms"></span>`motion.glide_duration_ms` | `number` |  | Move duration in milliseconds for `fixed` timing (1430 ms when 0, the default). A nonzero value with `native` or the default `steady` timing also fixes the duration. Clamped to 0..5000. |
-| <span id="set_agent_cursor--motion-idle_hide_ms"></span>`motion.idle_hide_ms` | `number` |  | Hide the cursor after this many idle milliseconds; 0 never hides it. Clamped to 0..60000 (default 15000). |
-| <span id="set_agent_cursor--motion-spring"></span>`motion.spring` | `number` |  | Arrival spring damping for `classic`: 1 is critically damped, 0.3 is bouncy. Clamped to 0.3..1 (default 0.72). |
-| <span id="set_agent_cursor--motion-start_handle"></span>`motion.start_handle` | `number` |  | Arc control-point offset from the start, as a fraction of the distance, for `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3). |
-| <span id="set_agent_cursor--motion-style"></span>`motion.style` | `"signature_arc" \| "spring_settle" \| "magnetic" \| "comet_swoop" \| "adaptive" \| "classic"` |  | Trajectory style. `signature_arc` (default) is one arc with a small follow-through; `spring_settle` lands with one soft bounce; `magnetic` is pulled into the target; `comet_swoop` is a wide arc with a short trail; `adaptive` picks a careful approach for small targets and a swoop for long moves; `classic` is the previous Dubins glide. When the theme's reduced motion is on, every move is a short straight glide with no effects. |
-| <span id="set_agent_cursor--motion-timing"></span>`motion.timing` | `"native" \| "fitts" \| "fixed" \| "relaxed" \| "steady" \| "calm" \| "deliberate"` |  | `steady` (default) keeps the style's timing but makes every move take at least 600 ms, with a gentler ease; `relaxed` and `calm` do the same with a 450 or 750 ms floor. `native` uses the style's own timing; `fitts` scales the move time with distance and target size; `deliberate` is a slower Fitts curve (450..1300 ms); `fixed` uses glide_duration_ms (1430 ms when 0). |
-| <span id="set_agent_cursor--motion-turn_radius"></span>`motion.turn_radius` | `number` |  | Minimum turning radius of the `classic` glide path, in points; smaller turns tighter. Clamped to 1..1000 (default 80). |
 | <span id="set_agent_cursor--session"></span>`session` | `string` | required | Session that owns the cursor. Omitted settings keep their current values. |
-| <span id="set_agent_cursor--theme"></span>`theme` | `object` |  | Select a preinstalled theme and its reduced motion preference. |
-| <span id="set_agent_cursor--theme-reduced_motion"></span>`theme.reduced_motion` | `"auto" \| "on" \| "off"` | `"auto"` |  |
-| <span id="set_agent_cursor--theme-theme_id"></span>`theme.theme_id` | `string` |  |  |
 
 **Example arguments**
 
@@ -281,7 +345,7 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 ### `get_agent_cursor_state`
 
-Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings.
+Return the session cursor's position, visibility and badge settings.
 
 Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
@@ -301,7 +365,7 @@ Prepare a browser, bind a window and send CDP commands to a tab.
 
 ### `get_browser_state`
 
-Bind a native browser window by pid and window_id. Returns a session-scoped target_id and tabs with tab_id, title, URL and active state. Use browser_cdp on an exact binding. If setup is required, follow refusal.detail.next_call to browser_prepare and retry. Setup and recovery: `get_guide({topic:"browser"})`.
+Bind a native browser window by pid and window_id. Returns a session-scoped target_id and tabs with tab_id, title, URL and active state. Use browser_cdp on an exact binding. If setup is required, follow refusal.detail.next_call to browser_prepare and retry.
 
 Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
@@ -320,14 +384,14 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
 ### `browser_prepare`
 
-Attach the browser tools to a browser. For a page in the user's running Chrome, Edge, Brave or Dia (macOS), call it once with pid, window_id, session and strategy &#123;"kind":"existing_profile"&#125; when get_browser_state refuses with browser_consent_required or browser_requires_setup; then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. Explicitly prepare an owned DevTools endpoint for a browser. pid is required for an existing process or existing-profile attachment, and optional only for allow_launch=true with an isolated profile. Existing endpoints are detected without side effects. Acting setup for an isolated profile follows the runtime permission mode and optional capability manifest. It requires allow_launch=true, launches a separate browser, and never copies, modifies, or terminates the requested user profile. Without pid, only a platform-attested system Chrome/Edge installation (or a root-owned package payload on Linux) is eligible; redirects and user-controlled locations fail closed. Existing-profile attachment is explicit and follows the runtime's immutable permission mode: standard requires an explicit --grant existing-profile launch grant or an embedding authorization host, bounded requires a launch-approved exact resource manifest, and unrestricted requires explicit trusted startup risk acceptance. Ordinary MCP transport approval never proves profile authorization. On proven platforms, an authorized request also permits one bounded exact-window setup: open the recognized browser product's fixed remote-debugging page, toggle its uniquely matched per-instance checkbox, prove the PID-owned loopback endpoint, and close the temporary tab. Every visible effect is reported; ambiguity is refused. Where attaching would bring the browser in front of the user's app (macOS Chrome shows its own remote-debugging prompt in front whenever the driver opens a new browser connection; sessions for the same browser share one approved connection, kept for up to 30 minutes idle and 8 hours in total, so later sessions do not prompt again), existing-profile attachment refuses with background_unavailable unless delivery_mode is "foreground" (the app that was in front is brought back afterwards) or the browser window is on another Space than the user's, where it attaches in the background while the driver reverts the browser's own brief activations. A driver-owned isolated launch result carries an advisory lifecycle object: the browser process ends with the calling session after idle_expires_in_seconds without session activity, an isolated_named profile persists after the session and an isolated_new profile does not, and explicit end, disconnect, revocation or shutdown end it earlier. Setup and recovery: `get_guide({topic:"browser"})`.
+Attach the browser tools to a browser. For a page in the user's running Chromium browser, call it once with pid, window_id, session and strategy &#123;"kind":"existing_profile"&#125; when get_browser_state refuses with browser_consent_required or browser_requires_setup, then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. The user must have turned remote debugging on in that browser (chrome://inspect/#remote-debugging), and may have to allow the connection there; the driver never changes that setting or answers for them. Attaching to a user's profile also needs the runtime's authorization: --grant existing-profile or an embedding host in standard mode, a matching manifest in bounded mode. To launch a separate browser instead, pass allow_launch:true and profile &#123;"mode":"isolated_new"&#125;: it uses a fresh driver-owned profile, never the user's, and ends with the session (see lifecycle in the result). With pid, the copy uses that process's executable; without it, an installed Chrome, Edge, Brave or Chromium. An app that already offers a DevTools endpoint is reported as prepared with no side effects. When a window is already ready and uniquely bound (and get_browser_state is permitted), the result also includes target_id, window_id, and tabs so you can call browser_cdp directly without an extra get_browser_state call.
 
 Effect: destructive. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="browser_prepare--allow_launch"></span>`allow_launch` | `boolean` |  | Allow a separate driver-owned isolated Chromium process to be launched (default false). |
-| <span id="browser_prepare--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Existing-profile attachment only. background (default) attaches in the background when the browser window is on another Space than the user's, and otherwise refuses with background_unavailable, before any visible effect, where attaching would bring the browser in front of the user's app. foreground accepts that, for a screen nobody else is using or when the user agreed; the app that was in front is brought back afterwards. |
+| <span id="browser_prepare--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Existing-profile attachment only. background (default) refuses with background_unavailable, before any visible effect, where the browser's own prompt would come in front of the user's app. foreground accepts that, for a screen nobody else is using or when the user agreed. |
 | <span id="browser_prepare--pid"></span>`pid` | `integer` |  | Browser process id to prepare. Required except for a driver-owned isolated_new/isolated_named launch with allow_launch=true. |
 | <span id="browser_prepare--profile"></span>`profile` | `object` |  | Driver-owned isolated Chromium profile to launch with allow_launch=true. mode=isolated_new creates a fresh throwaway profile; mode=isolated_named reuses the named driver-owned profile. Never an existing user profile. |
 | <span id="browser_prepare--profile-mode"></span>`profile.mode` | `"isolated_new" \| "isolated_named"` |  |  |
@@ -339,7 +403,7 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 
 ### `browser_cdp`
 
-Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. Runtime.evaluate executes JavaScript with the page's privileges. Setup and recovery: `get_guide({topic:"browser"})`.
+Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. Runtime.evaluate executes JavaScript with the page's privileges.
 
 Effect: mutating. Platforms: macOS, Linux, Windows.
 

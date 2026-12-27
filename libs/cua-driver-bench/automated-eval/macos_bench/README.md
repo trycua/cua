@@ -104,9 +104,9 @@ for pack cleanup.
 `desktop_runtime.py` owns environment allowlisting, process groups, app command
 resolution, driver launch/readiness, health parsing, doctor and screenshots.
 Doctor connects to X11 and the AT-SPI registry and checks driver capabilities and
-ffmpeg's x11grab support. Linux uses the existing `CuaRecorder` on its dedicated
-control daemon, whose backend already uses x11grab; that daemon also handles
-window placement. No separate Linux recording implementation is used.
+ffmpeg's x11grab support, which its screenshots use. Linux uses the existing
+`CuaRecorder` on its dedicated control daemon, which also handles window
+placement. No separate Linux recording implementation is used.
 
 The GTK helpers preserve BenchLab's state/event evaluator contracts. The sentinel
 observes EWMH focus/stacking/workspaces, AT-SPI focus, root pointer coordinates,

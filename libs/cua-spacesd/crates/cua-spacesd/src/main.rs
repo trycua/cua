@@ -464,9 +464,8 @@ fn main() {
     }
     // `serve` and `join` build the desktop provider, whose macOS driver
     // registry initializes the agent-cursor overlay when there is a GUI
-    // session. That overlay only runs (and only fires the arrivals an
-    // animated click waits for) on the OS main thread, so the daemon runs on
-    // a spawned thread and main enters the AppKit loop once the registry
+    // session. That overlay only runs on the OS main thread, so the daemon runs
+    // on a spawned thread and main enters the AppKit loop once the registry
     // exists, the same shape as `legacy::main`.
     #[cfg(target_os = "macos")]
     if matches!(command, Command::Serve(_) | Command::Join(_)) {
@@ -768,7 +767,7 @@ pub(crate) const GIT_SHA: &str = env!("CUA_SPACESD_GIT_SHA");
 /// `cua-spacesd build-info`.
 fn build_info() -> serde_json::Value {
     let tools = platform_tools()
-        .map(|t| cua_spacesd_server::services::driver::tool_infos(&t.tools_list()))
+        .map(|t| cua_spacesd_server::services::driver::tool_infos(&t.admission_inventory()))
         .unwrap_or_default();
     let driver_version = cua_driver_core::protocol::initialize_result()["serverInfo"]["version"]
         .as_str()
@@ -791,7 +790,7 @@ fn build_info() -> serde_json::Value {
     })
 }
 
-/// The cua-driver tool registry for this platform.
+/// This platform's cua-driver, which ends its sessions left idle.
 pub(crate) fn platform_tools() -> Option<Arc<dyn cua_driver_core::server::ToolProvider>> {
     // The static headless build has no desktop to drive.
     #[cfg(any(
@@ -801,14 +800,15 @@ pub(crate) fn platform_tools() -> Option<Arc<dyn cua_driver_core::server::ToolPr
     ))]
     {
         #[cfg(target_os = "linux")]
-        let registry = platform_linux::register_tools();
+        let register = platform_linux::register_tools;
         #[cfg(target_os = "macos")]
-        let registry = platform_macos::register_tools();
+        let register = platform_macos::register_tools;
         #[cfg(target_os = "windows")]
-        let registry = platform_windows::register_tools();
-        let registry = Arc::new(registry);
-        registry.init_self_weak();
-        Some(registry)
+        let register = platform_windows::register_tools;
+        let Ok(driver) = cua_driver_core::driver_surface::DriverSurface::for_process(|| {
+            Ok::<_, std::convert::Infallible>(register())
+        });
+        Some(driver)
     }
     #[cfg(not(any(
         all(target_os = "linux", not(cua_headless)),

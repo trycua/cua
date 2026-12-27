@@ -106,6 +106,9 @@ fn destination(entry: &Parked, screen: &DisplayInfo, same: bool) -> Frame {
 }
 
 fn visible_main(mut main: DisplayInfo) -> DisplayInfo {
+    if !crate::ax::main_thread::can_run_appkit_on_main_thread() {
+        return main;
+    }
     let screens = crate::ax::main_thread::run_ax_mutation(
         std::process::id() as i32,
         std::time::Duration::from_secs(2),
@@ -569,5 +572,12 @@ mod tests {
                 height: 480.
             }
         );
+    }
+
+    #[test]
+    fn visible_main_returns_input_when_appkit_unavailable() {
+        assert!(!crate::ax::main_thread::can_run_appkit_on_main_thread());
+        let input = screen(1);
+        assert!(visible_main(input.clone()) == input);
     }
 }

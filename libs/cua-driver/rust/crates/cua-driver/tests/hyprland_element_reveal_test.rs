@@ -6,10 +6,10 @@
 //!
 //! The failure this guards against: window-local accessibility bounds being
 //! used as output-space coordinates, which draws the agent cursor near the
-//! output origin instead of over the target control. The check paints the
-//! overlay's debug square (`CUA_OVERLAY_DEBUG=1`), captures the desktop
-//! through the driver, locates the square, and asserts it lands on the
-//! element's absolute frame center reported by the same snapshot.
+//! output origin instead of over the target control. The check captures the
+//! desktop through the driver, locates the cursor by its session colour, and
+//! asserts it lands on the element's absolute frame center reported by the
+//! same snapshot.
 //!
 //! Preconditions: a live Hyprland session (native Wayland), the GTK3 harness
 //! (`CUA_TEST_APPS_ROOT` / `test-apps/harness-gtk3`), and a fixture window
@@ -28,25 +28,26 @@ use image::RgbaImage;
 const SESSION: &str = "hyprland-element-reveal";
 const CELL: &str = "hyprland-element-reveal";
 /// Point tolerance between the measured cursor center and the element frame
-/// center. The overlay anchors the artwork ~16 points off the exact point and
-/// the debug square is 60 points wide, so a small slack is expected; a wrong
-/// coordinate space is hundreds of points off.
+/// center. The arrow's tip is on the exact point and its centre about 14 points
+/// away, so a small slack is expected; a wrong coordinate space is hundreds of
+/// points off.
 const TOLERANCE_POINTS: f64 = 32.0;
 
-/// Center of the overlay's magenta debug square, in capture pixels.
-fn magenta_centroid(image: &RgbaImage) -> Option<(f64, f64)> {
+/// Center of the session cursor's fill, in capture pixels.
+fn cursor_centroid(image: &RgbaImage) -> Option<(f64, f64)> {
+    let fill = cursor_overlay::session_fill(SESSION);
     let mut xs = 0f64;
     let mut ys = 0f64;
     let mut count = 0u32;
     for (x, y, pixel) in image.enumerate_pixels() {
-        let [r, g, b, _a] = pixel.0;
-        if r > 200 && g < 90 && b > 200 {
+        if (0..3).all(|channel| pixel.0[channel].abs_diff(fill[channel]) <= 6) {
             xs += f64::from(x);
             ys += f64::from(y);
             count += 1;
         }
     }
-    (count > 0).then(|| (xs / f64::from(count), ys / f64::from(count)))
+    // The filled arrow covers about 200 points; stray pixels do not count.
+    (count >= 50).then(|| (xs / f64::from(count), ys / f64::from(count)))
 }
 
 /// Capture the desktop through the driver.
@@ -126,7 +127,7 @@ fn image_from_response(response: &ToolResponse) -> RgbaImage {
 }
 
 fn centroid_in_points(image: &RgbaImage, output: &OutputGeometry) -> Option<(f64, f64)> {
-    let (cx, cy) = magenta_centroid(image)?;
+    let (cx, cy) = cursor_centroid(image)?;
     let (w, h) = image.dimensions();
     let scale_x = f64::from(w) / output.logical_w;
     let scale_y = f64::from(h) / output.logical_h;
@@ -143,14 +144,9 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     let exe = harness_app("harness-gtk3", "CuaTestHarness.Gtk3");
     assert!(exe.exists(), "required GTK3 harness is missing: {exe:?}");
 
-    let mut driver = McpDriver::spawn_named_with_overlay_and_env(
-        CELL,
-        &[
-            ("CUA_OVERLAY_DEBUG", "1"),
-            ("CUA_DRIVER_RS_ENABLE_WAYLAND", "1"),
-        ],
-    )
-    .expect("start source-built driver with the native cursor overlay");
+    let mut driver =
+        McpDriver::spawn_named_with_overlay_and_env(CELL, &[("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")])
+            .expect("start source-built driver with the native cursor overlay");
 
     let child = spawn_in_job(
         Command::new(&exe)
@@ -217,13 +213,13 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     call_ok(
         &mut driver,
         "set_agent_cursor",
-        serde_json::json!({"session": SESSION, "enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
+        serde_json::json!({"session": SESSION, "enabled": true}),
     );
     let neutral = (wx + ww / 2.0, wy + wh / 2.0);
     call_ok(
         &mut driver,
-        "click",
-        serde_json::json!({"button":"none", "session": SESSION, "x": neutral.0, "y": neutral.1}),
+        "hover",
+        serde_json::json!({"session": SESSION, "x": neutral.0, "y": neutral.1}),
     );
     std::thread::sleep(Duration::from_millis(400));
 
@@ -261,7 +257,7 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     let output = single_output();
     let baseline_image = capture_desktop(&mut driver);
     let baseline = centroid_in_points(&baseline_image, &output)
-        .expect("baseline: overlay debug square not found — is the overlay painting?");
+        .expect("baseline: agent cursor not found — is the overlay painting?");
 
     // Background element click: the reveal must glide the agent cursor to the
     // element's proven output coordinates.
@@ -277,8 +273,7 @@ fn background_element_click_reveals_cursor_at_element_output_coordinates() {
     );
     std::thread::sleep(Duration::from_millis(1200));
     let after_image = capture_desktop(&mut driver);
-    let after =
-        centroid_in_points(&after_image, &output).expect("after: overlay debug square not found");
+    let after = centroid_in_points(&after_image, &output).expect("after: agent cursor not found");
 
     let moved = ((after.0 - baseline.0).powi(2) + (after.1 - baseline.1).powi(2)).sqrt();
     assert!(

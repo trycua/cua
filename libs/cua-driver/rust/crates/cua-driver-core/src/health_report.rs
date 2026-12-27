@@ -91,6 +91,17 @@ pub enum Overall {
     Failed,
 }
 
+/// Process-local screen-capture warm-up readiness reported by platforms that
+/// pre-warm their capture subsystem at daemon startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureReadiness {
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_ms: Option<u64>,
+}
+
 /// Per-check structured data. Kept as a fixed set of optional fields —
 /// not a free-form map — so the JSON shape is statically known. Adding
 /// new optional fields here is non-breaking under `schema_version="1"`;
@@ -120,6 +131,14 @@ pub struct CheckData {
     pub secure_event_input_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_warmup_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility_scope: Option<String>,
 }
 
 impl CheckData {
@@ -138,6 +157,10 @@ impl CheckData {
             && self.input_monitoring.is_none()
             && self.secure_event_input_enabled.is_none()
             && self.error_detail.is_none()
+            && self.capture_ready.is_none()
+            && self.capture_ready_reason.is_none()
+            && self.capture_warmup_ms.is_none()
+            && self.accessibility_scope.is_none()
     }
 }
 
@@ -240,6 +263,17 @@ pub struct Report {
     /// `schema_version="1"`; absent from older drivers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::build_info::BuildInfo>,
+    /// Whether the startup capture warm-up probe has completed a real capture
+    /// in this process. Additive under `schema_version="1"`; absent on
+    /// platforms that do not pre-warm capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready: Option<bool>,
+    /// Machine-readable reason when `capture_ready` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready_reason: Option<String>,
+    /// Elapsed milliseconds of the startup capture warm-up probe, when run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_warmup_ms: Option<u64>,
 }
 
 // ── Provider trait ───────────────────────────────────────────────────────────
@@ -274,6 +308,12 @@ pub trait HealthCheckProvider: Send + Sync {
     /// and moving a blocking probe onto a worker thread is a per-probe
     /// decision that requires knowing the native call is thread-safe.
     async fn run_check(&self, name: &str) -> CheckEntry;
+
+    /// Cached startup capture warm-up readiness for this process, if the
+    /// platform pre-warms capture. Must not trigger a live probe.
+    fn capture_readiness(&self) -> Option<CaptureReadiness> {
+        None
+    }
 }
 
 // ── Filter / rollup logic ────────────────────────────────────────────────────
@@ -377,19 +417,21 @@ pub fn text_summary(report: &Report) -> String {
 /// (which checks to run, how to run each one) are supplied by the
 /// `HealthCheckProvider` passed at construction time.
 pub struct HealthReportTool {
+    def: ToolDef,
     provider: Arc<dyn HealthCheckProvider>,
 }
 
 impl HealthReportTool {
     pub fn new(provider: Arc<dyn HealthCheckProvider>) -> Self {
-        Self { provider }
+        Self {
+            def: def(),
+            provider,
+        }
     }
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
+fn def() -> ToolDef {
+    ToolDef {
         name: "health_report".into(),
         // The description is part of the public contract — downstream
         // consumers depend on it spelling out `schema_version="1"` and the per-
@@ -460,13 +502,13 @@ Stability: schema_version="1" is the contract. Future breaking changes will be `
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
 #[async_trait]
 impl Tool for HealthReportTool {
     fn def(&self) -> &ToolDef {
-        def()
+        &self.def
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
@@ -501,6 +543,7 @@ impl Tool for HealthReportTool {
             }))
             .await;
 
+        let capture_readiness = self.provider.capture_readiness();
         let report = Report {
             schema_version: "1".to_owned(),
             platform: self.provider.platform().to_owned(),
@@ -508,6 +551,11 @@ impl Tool for HealthReportTool {
             overall: compute_overall(&checks),
             checks,
             build: Some(crate::build_info::current()),
+            capture_ready: capture_readiness.as_ref().map(|status| status.ready),
+            capture_ready_reason: capture_readiness
+                .as_ref()
+                .and_then(|status| status.reason.clone()),
+            capture_warmup_ms: capture_readiness.and_then(|status| status.warmup_ms),
         };
 
         let text = text_summary(&report);
@@ -904,5 +952,74 @@ mod tests {
             0,
             "cancelled checks did not release the active counter"
         );
+    }
+
+    #[tokio::test]
+    async fn report_includes_capture_readiness_only_when_provider_supplies_it() {
+        struct ReadinessProvider(CaptureReadiness);
+        #[async_trait]
+        impl HealthCheckProvider for ReadinessProvider {
+            fn platform(&self) -> &'static str {
+                "darwin"
+            }
+            fn check_names(&self) -> &'static [&'static str] {
+                &[NAME_BINARY_VERSION]
+            }
+            async fn run_check(&self, name: &str) -> CheckEntry {
+                CheckEntry::pass(name, "ok")
+            }
+            fn capture_readiness(&self) -> Option<CaptureReadiness> {
+                Some(self.0.clone())
+            }
+        }
+
+        let plain = HealthReportTool::new(Arc::new(FixtureProvider {
+            names: &[NAME_BINARY_VERSION],
+            platform: "linux",
+            fail_names: BTreeSet::new(),
+        }))
+        .invoke(json!({}))
+        .await
+        .structured_content
+        .unwrap();
+        assert!(plain.get("capture_ready").is_none());
+
+        let pending = HealthReportTool::new(Arc::new(ReadinessProvider(CaptureReadiness {
+            ready: false,
+            reason: Some("warming".into()),
+            warmup_ms: None,
+        })))
+        .invoke(json!({}))
+        .await
+        .structured_content
+        .unwrap();
+        assert_eq!(pending["capture_ready"], false);
+        assert_eq!(pending["capture_ready_reason"], "warming");
+        assert!(pending.get("capture_warmup_ms").is_none());
+
+        let ready = HealthReportTool::new(Arc::new(ReadinessProvider(CaptureReadiness {
+            ready: true,
+            reason: None,
+            warmup_ms: Some(95),
+        })))
+        .invoke(json!({}))
+        .await
+        .structured_content
+        .unwrap();
+        assert_eq!(ready["capture_ready"], true);
+        assert!(ready.get("capture_ready_reason").is_none());
+        assert_eq!(ready["capture_warmup_ms"], 95);
+
+        assert!(CheckData::default().is_empty());
+        assert!(!CheckData {
+            capture_ready: Some(false),
+            ..Default::default()
+        }
+        .is_empty());
+        assert!(!CheckData {
+            accessibility_scope: Some("per_app".into()),
+            ..Default::default()
+        }
+        .is_empty());
     }
 }

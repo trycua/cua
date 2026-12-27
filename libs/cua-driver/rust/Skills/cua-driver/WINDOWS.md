@@ -24,7 +24,7 @@ wrapper with extra steps.
 
 ### How the contract is enforced per call: the `delivery_mode` field
 
-Every Windows input tool (`click`,
+Every Windows input tool (`click`, `hover`,
 `drag`, `scroll`, `press_key`, `type_text`) accepts an
 optional `delivery_mode` field: this mirrors the macOS `delivery_mode`
 surface (same name, same two values). The default is `"background"`:
@@ -196,7 +196,8 @@ frontmost state:
   there is no UIA-only workaround: page content (HTML, DOM,
   WebView2's accessible tree) populates only for the focused tab;
   inspecting a background tab requires activating it, which is the
-  visible flip.
+  visible flip. To activate one without a shortcut or focus change, `click`
+  its `TabItem` by `element_token`.
 
   **Prefer the windows-over-tabs pattern**: for each URL you need to
   drive backgrounded, use `launch_app({urls: [url]})`. Chromium-
@@ -341,6 +342,7 @@ gone wrong: re-read "The no-foreground contract" above.
 | Enumerate an app's windows         | `list_windows({pid})`, or read the `windows` array `launch_app` already returns                | `Get-Process \| Where-Object { $_.MainWindowHandle }`                                |
 | Move or resize one exact window    | `set_window_frame({pid, window_id, x, y, width, height})`                                       | PowerShell Add-Type wrappers, Win+Arrow, or title-bar dragging                       |
 | Click / type / scroll / keys       | `click`, `type_text`, `scroll`, `press_key`                                           | `SendInput`, `cliclick`-style C# add-types, AutoHotkey scripts                       |
+| Hover                              | `hover` with `target`, `x`, `y`; a window target draws only the agent cursor, a desktop target moves the real pointer | `SetCursorPos`, `mouse_event` |
 | Drag / drag-and-drop               | `drag({pid, from_x, from_y, to_x, to_y})`                                                       | `SendInput` with `MOUSEEVENTF_MOVE`, mouse_event                                     |
 | Screenshot                         | `get_window_state` (window) or authorized `get_desktop_state` (desktop)                         | `[System.Windows.Forms.Screen]::CopyFromScreen`, `nircmd savescreenshot`             |
 | Quit an app                        | ask the user first, then `press_key({pid,key:"f4",modifiers:["alt"]})`                                     | `taskkill /F`, `Stop-Process -Force`, `Get-Process \| Stop-Process`                  |
@@ -555,8 +557,8 @@ subcommands:
   registers it (idempotent: replaces existing). `kick` runs it
   immediately without waiting for a fresh logon.
 - **`cua-driver recording start|stop|status`**: see `RECORDING.md`.
-  Windows video uses ffmpeg with `gdigrab`; trajectory evidence continues
-  without video when ffmpeg is unavailable.
+  Windows video needs ffmpeg; trajectory evidence continues without video when
+  ffmpeg is unavailable.
 
 Over SSH, never use bare `cua-driver mcp`: the direct runtime rejects Session 0. Start the daemon in the interactive user session and run `cua-driver mcp
 --socket \\.\pipe\cua-driver` from SSH.
@@ -767,11 +769,8 @@ downloads, file pickers, and authentication windows. Avoid `Ctrl+L`, tab
 switching shortcuts, `Start-Process`, and shell activation paths when the user
 expects background operation.
 
-WebView2 inside a non-browser host is not automatically equivalent to a
-standalone Edge target. Use CDP commands only when
-[browser inspection](BROWSER.md) confirms an exact, writable binding for
-the selected `(pid, window_id)`. Otherwise use the native UIA/PX route or
-accept the structured refusal. Use native tools for Firefox.
+The browser tools do not attach to WebView2 inside another app, or to
+Firefox. Use the native UIA/PX route there.
 
 ## Common failure modes (Windows-specific)
 
@@ -872,7 +871,8 @@ registered to auto-start at logon AND whether it's currently running:
 
 ## Recording
 
-Windows recording uses ffmpeg with `gdigrab` and writes the same trajectory
-shape described in `RECORDING.md`. Install ffmpeg on `PATH` for MP4 capture.
+Windows recording encodes the whole virtual desktop, with the pointer, through
+ffmpeg and writes the same trajectory shape described in `RECORDING.md`. Install
+ffmpeg on `PATH` for MP4 capture.
 When it is unavailable, per-turn state and screenshots continue and
 `last_error` reports the missing dependency.

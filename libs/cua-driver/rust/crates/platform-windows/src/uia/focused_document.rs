@@ -5,14 +5,13 @@
 //!
 //! This is a capability probe for no-element foreground typing. It never
 //! activates a window or selects a target. Before the write, every failed
-//! predicate leaves the existing input route available. Once SetValue starts,
+//! predicate leaves the existing input route available. Once the write starts,
 //! failures are unverifiable and must not be retried through another route.
 
-use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use cua_driver_core::single_flight::Claim;
+use cua_driver_core::typed_text::normalize_newlines;
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
@@ -25,6 +24,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::windows_enum::{run_focused_document_uia, UiaDeadlineError};
+use crate::win32::combo::{class_name, send, wide, window_text};
+use crate::win32::edit::{text_for_edit, EM_REPLACESEL};
+
+const EM_GETSEL: u32 = 0x00B0;
+const PACKAGED_NOTEPAD_EDIT: &str = "RichEditD2DPT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusedDocumentTypeOutcome {
@@ -32,6 +36,12 @@ pub(crate) enum FocusedDocumentTypeOutcome {
     Unanswered,
     Confirmed,
     Unknown(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Insertion {
+    value: String,
+    caret: u32,
 }
 
 static PENDING_WRITE: AtomicBool = AtomicBool::new(false);
@@ -46,15 +56,15 @@ pub(crate) fn try_type_focused_document_append(
     }
 
     let text = text.to_owned();
-    let state = Arc::new(AtomicU8::new(0));
-    let worker_state = Arc::clone(&state);
+    let write = Claim::default();
+    let worker_write = write.clone();
     match run_focused_document_uia(target_hwnd, move |cancelled| {
         let outcome = try_type_focused_document_append_unbounded(
             target_hwnd,
             expected_pid,
             &text,
             &cancelled,
-            &worker_state,
+            &worker_write,
         );
         PENDING_WRITE.store(false, Ordering::Release);
         outcome
@@ -62,9 +72,7 @@ pub(crate) fn try_type_focused_document_append(
         Ok(outcome) => outcome,
         Err((error, probe_is_for_target)) => focused_document_worker_error(
             error,
-            state
-                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                .unwrap_or_else(|state| state),
+            !write.cancel(),
             PENDING_WRITE.load(Ordering::Acquire),
             probe_is_for_target,
         ),
@@ -76,7 +84,7 @@ fn try_type_focused_document_append_unbounded(
     expected_pid: Option<u32>,
     text: &str,
     cancelled: &AtomicBool,
-    state: &AtomicU8,
+    write: &Claim,
 ) -> FocusedDocumentTypeOutcome {
     use windows::core::BSTR;
     use windows::Win32::System::Com::{
@@ -147,6 +155,7 @@ fn try_type_focused_document_append_unbounded(
         let Ok(text_pattern) = text_pattern.cast::<IUIAutomationTextPattern>() else {
             return not_applicable("text_pattern_cast_failed");
         };
+        let in_place_edit = in_place_edit(&focused);
         let single_text_selection = unsafe { text_pattern.SupportedTextSelection() }
             .is_ok_and(|selection| selection == SupportedTextSelection_Single);
         let document_matches = unsafe { text_pattern.DocumentRange() }
@@ -155,7 +164,7 @@ fn try_type_focused_document_append_unbounded(
         if !focused_document_eligible(
             exact_foreground_target(target, Some(target_pid)),
             !initial_read_only.as_bool(),
-            initial_value.is_empty(),
+            initial_value.is_empty() || in_place_edit.is_some(),
             single_text_selection,
             document_matches,
         ) {
@@ -187,15 +196,27 @@ fn try_type_focused_document_append_unbounded(
         {
             return not_applicable("document_changed_before_write");
         }
+        let in_place = match in_place_edit {
+            Some(edit) => {
+                let (Some(value), Some(selection)) = (window_text(edit), selection(edit)) else {
+                    return not_applicable("text_or_selection_unavailable_before_write");
+                };
+                Some((edit, plan_insertion(&value, selection, text)))
+            }
+            None => None,
+        };
         // If the UIA deadline fired during pre-write checks, do not start a
         // write after the caller has already returned an unknown result.
         PENDING_WRITE.store(true, Ordering::Release);
-        if cancelled.load(Ordering::Acquire)
-            || state
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+        if cancelled.load(Ordering::Acquire) || !write.begin() {
             return not_applicable("cancelled_before_write");
+        }
+
+        if let Some((edit, insertion)) = in_place {
+            return match insert_in_place(edit, text, insertion) {
+                Ok(()) => FocusedDocumentTypeOutcome::Confirmed,
+                Err(stage) => FocusedDocumentTypeOutcome::Unknown(stage),
+            };
         }
 
         let expected_value = text.to_owned();
@@ -274,7 +295,10 @@ fn try_type_focused_document_append_unbounded(
             }
             Ok(())
         })();
-        classify_focused_document_write(true, write_result)
+        match write_result {
+            Ok(()) => FocusedDocumentTypeOutcome::Confirmed,
+            Err(stage) => FocusedDocumentTypeOutcome::Unknown(stage),
+        }
     })();
 
     outcome
@@ -336,44 +360,77 @@ fn exact_foreground_target(target: HWND, expected_pid: Option<u32>) -> bool {
 fn focused_document_eligible(
     exact_target: bool,
     writable_value: bool,
-    value_is_empty: bool,
+    keeps_existing_text: bool,
     single_text_selection: bool,
     document_matches: bool,
 ) -> bool {
-    exact_target && writable_value && single_text_selection && value_is_empty && document_matches
+    exact_target
+        && writable_value
+        && single_text_selection
+        && keeps_existing_text
+        && document_matches
 }
 
-fn classify_focused_document_write(
-    set_value_attempted: bool,
-    result: Result<(), &'static str>,
-) -> FocusedDocumentTypeOutcome {
-    if !set_value_attempted {
-        return FocusedDocumentTypeOutcome::NotApplicable;
-    }
-    match result {
-        Ok(()) => FocusedDocumentTypeOutcome::Confirmed,
-        Err(stage) => FocusedDocumentTypeOutcome::Unknown(stage),
-    }
+fn in_place_edit(element: &IUIAutomationElement) -> Option<isize> {
+    let hwnd = unsafe { element.CurrentNativeWindowHandle() }.ok()?.0 as isize;
+    (class_name(hwnd) == PACKAGED_NOTEPAD_EDIT).then_some(hwnd)
 }
 
-fn normalize_document_line_endings(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+fn selection(edit: isize) -> Option<(u32, u32)> {
+    let (mut start, mut end) = (0u32, 0u32);
+    send(
+        edit,
+        EM_GETSEL,
+        &mut start as *mut u32 as usize,
+        &mut end as *mut u32 as isize,
+    )?;
+    Some((start, end))
+}
+
+fn plan_insertion(value: &str, (start, end): (u32, u32), text: &str) -> Option<Insertion> {
+    let value: Vec<u16> = normalize_newlines(value).encode_utf16().collect();
+    let text: Vec<u16> = normalize_newlines(text).encode_utf16().collect();
+    let before = value.get(..start as usize)?;
+    let after = value.get(end as usize..)?;
+    Some(Insertion {
+        value: String::from_utf16(&[before, &text, after].concat()).ok()?,
+        caret: start + text.len() as u32,
+    })
+}
+
+fn insert_in_place(
+    edit: isize,
+    text: &str,
+    expected: Option<Insertion>,
+) -> Result<(), &'static str> {
+    let text = wide(&text_for_edit(text, true));
+    send(edit, EM_REPLACESEL, 1, text.as_ptr() as isize)
+        .ok_or("EM_REPLACESEL was not answered after dispatch")?;
+    let expected = expected.ok_or("selection did not fit the text before dispatch")?;
+    let value = window_text(edit).ok_or("window text read-back failed after dispatch")?;
+    if !normalized_text_matches(&expected.value, &value) {
+        return Err("window text read-back did not match after dispatch");
+    }
+    if selection(edit) != Some((expected.caret, expected.caret)) {
+        return Err("caret was not after the typed text after dispatch");
+    }
+    Ok(())
 }
 
 fn normalized_text_matches(expected: &str, actual: &str) -> bool {
-    normalize_document_line_endings(expected) == normalize_document_line_endings(actual)
+    normalize_newlines(expected) == normalize_newlines(actual)
 }
 
 fn focused_document_worker_error(
     error: UiaDeadlineError,
-    state: u8,
+    write_began: bool,
     pending_write: bool,
     probe_is_for_target: bool,
 ) -> FocusedDocumentTypeOutcome {
     if pending_write {
         return FocusedDocumentTypeOutcome::Unknown("focused UIA write is still in flight");
     }
-    if state == 0 {
+    if !write_began {
         return match error {
             UiaDeadlineError::Timeout => FocusedDocumentTypeOutcome::Unanswered,
             UiaDeadlineError::Busy if probe_is_for_target => FocusedDocumentTypeOutcome::Unanswered,
@@ -396,8 +453,8 @@ fn focused_document_worker_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_focused_document_write, focused_document_eligible, focused_document_worker_error,
-        normalize_document_line_endings, normalized_text_matches, FocusedDocumentTypeOutcome,
+        focused_document_eligible, focused_document_worker_error, normalized_text_matches,
+        plan_insertion, FocusedDocumentTypeOutcome, Insertion,
     };
     use crate::uia::windows_enum::UiaDeadlineError;
 
@@ -416,25 +473,43 @@ mod tests {
     }
 
     #[test]
-    fn only_fully_verified_post_write_state_is_confirmed() {
+    fn an_insertion_replaces_only_the_selection_and_counts_utf16_units() {
+        let plan = |value, selection, text| {
+            plan_insertion(value, selection, text).map(|plan| (plan.value, plan.caret))
+        };
+        let planned = |value: &str, caret| Some((value.to_owned(), caret));
+        assert_eq!(plan("", (0, 0), "a/b"), planned("a/b", 3));
+        assert_eq!(plan("one\r\ntwo", (4, 4), "x"), planned("one\nxtwo", 5));
+        assert_eq!(plan("one WRONG end", (4, 9), "x"), planned("one x end", 5));
         assert_eq!(
-            classify_focused_document_write(false, Err("probe failed")),
-            FocusedDocumentTypeOutcome::NotApplicable
+            plan("\u{1f642} end", (3, 3), "\u{1f642}\r\nb"),
+            planned("\u{1f642} \u{1f642}\nbend", 7)
         );
+    }
+
+    #[test]
+    fn an_insertion_after_a_link_counts_its_hidden_field() {
+        let value = "See HYPERLINK \"https://a.test\"the site.\r\nitem";
         assert_eq!(
-            classify_focused_document_write(true, Err("caret failed")),
-            FocusedDocumentTypeOutcome::Unknown("caret failed")
+            plan_insertion(value, (44, 44), "x"),
+            Some(Insertion {
+                value: "See HYPERLINK \"https://a.test\"the site.\nitemx".to_owned(),
+                caret: 45,
+            })
         );
-        assert_eq!(
-            classify_focused_document_write(true, Ok(())),
-            FocusedDocumentTypeOutcome::Confirmed
-        );
+    }
+
+    #[test]
+    fn a_selection_that_does_not_fit_the_value_plans_no_insertion() {
+        assert_eq!(plan_insertion("abc", (4, 4), "x"), None);
+        assert_eq!(plan_insertion("abc", (2, 9), "x"), None);
+        assert_eq!(plan_insertion("\u{1f642}", (1, 1), "x"), None);
     }
 
     #[test]
     fn busy_during_pending_write_disallows_native_fallback() {
         assert!(matches!(
-            focused_document_worker_error(UiaDeadlineError::Busy, 0, true, true),
+            focused_document_worker_error(UiaDeadlineError::Busy, false, true, true),
             FocusedDocumentTypeOutcome::Unknown(_)
         ));
     }
@@ -442,7 +517,7 @@ mod tests {
     #[test]
     fn an_unavailable_worker_before_the_write_allows_native_fallback() {
         assert_eq!(
-            focused_document_worker_error(UiaDeadlineError::Unavailable, 0, false, true),
+            focused_document_worker_error(UiaDeadlineError::Unavailable, false, false, true),
             FocusedDocumentTypeOutcome::NotApplicable
         );
     }
@@ -451,7 +526,7 @@ mod tests {
     fn a_probe_past_its_deadline_or_still_running_before_the_write_sends_no_keys() {
         for error in [UiaDeadlineError::Timeout, UiaDeadlineError::Busy] {
             assert_eq!(
-                focused_document_worker_error(error, 0, false, true),
+                focused_document_worker_error(error, false, false, true),
                 FocusedDocumentTypeOutcome::Unanswered
             );
         }
@@ -460,7 +535,7 @@ mod tests {
     #[test]
     fn a_probe_still_running_for_another_window_allows_native_fallback() {
         assert_eq!(
-            focused_document_worker_error(UiaDeadlineError::Busy, 0, false, false),
+            focused_document_worker_error(UiaDeadlineError::Busy, false, false, false),
             FocusedDocumentTypeOutcome::NotApplicable
         );
     }
@@ -469,7 +544,7 @@ mod tests {
     fn worker_errors_after_write_never_enable_a_second_input_route() {
         for error in [UiaDeadlineError::Timeout, UiaDeadlineError::Unavailable] {
             assert!(matches!(
-                focused_document_worker_error(error, 1, false, true),
+                focused_document_worker_error(error, true, false, true),
                 FocusedDocumentTypeOutcome::Unknown(_)
             ));
         }
@@ -477,10 +552,6 @@ mod tests {
 
     #[test]
     fn line_ending_checks_preserve_blank_lines_and_non_ascii_text() {
-        assert_eq!(
-            normalize_document_line_endings("one\r\n\r\ntwo\rthree\n"),
-            "one\n\ntwo\nthree\n"
-        );
         assert!(normalized_text_matches(
             "one\r\n\r\ntwo\r\u{676d}\u{5dde}\u{4e1c}",
             "one\n\ntwo\n\u{676d}\u{5dde}\u{4e1c}"

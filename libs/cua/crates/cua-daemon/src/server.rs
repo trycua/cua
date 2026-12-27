@@ -177,20 +177,14 @@ pub async fn home_watchdog(
     if !home.is_dir() {
         return;
     }
-    #[cfg(unix)]
-    let initial_id = crate::target_file_id(&home);
+    let home_id = crate::DirIdentity::capture(&home);
     let mut misses = 0;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = tokio::time::sleep(every) => {}
         }
-        #[cfg(unix)]
-        let intact =
-            home.is_dir() && initial_id.is_none_or(|id| crate::target_file_id(&home) == Some(id));
-        #[cfg(not(unix))]
-        let intact = home.is_dir();
-        if intact {
+        if home_id.is_intact(&home) {
             misses = 0;
             continue;
         }
@@ -415,8 +409,66 @@ pub struct DaemonHandle {
     shared: Arc<Shared>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     discovery_path: Option<PathBuf>,
+    watched_home: Option<(PathBuf, crate::DirIdentity)>,
     #[cfg(unix)]
     socket_id: Option<(u64, u64)>,
+}
+
+/// Aborts tasks spawned during [`start`] if startup returns an error before
+/// handing them to [`DaemonHandle`].
+#[derive(Default)]
+struct TaskList(Vec<tokio::task::JoinHandle<()>>);
+
+impl TaskList {
+    fn push(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.0.push(task);
+    }
+
+    fn extend(&mut self, tasks: impl IntoIterator<Item = tokio::task::JoinHandle<()>>) {
+        self.0.extend(tasks);
+    }
+
+    fn into_vec(mut self) -> Vec<tokio::task::JoinHandle<()>> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for TaskList {
+    fn drop(&mut self) {
+        for t in &self.0 {
+            t.abort();
+        }
+    }
+}
+
+/// Aborts a spawned task when dropped before it finishes.
+#[cfg(feature = "spaces")]
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+#[cfg(feature = "spaces")]
+impl<T> AbortOnDrop<T> {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(feature = "spaces")]
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+#[cfg(feature = "spaces")]
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl DaemonHandle {
@@ -466,9 +518,15 @@ impl DaemonHandle {
             after_ms = began.elapsed().as_millis() as u64,
             "shutdown: stopping tasks"
         );
-        for t in self.tasks.drain(..) {
+        for t in &self.tasks {
             t.abort();
+        }
+        for t in self.tasks.drain(..) {
             let _ = t.await;
+        }
+        #[cfg(feature = "spaces")]
+        if let Some(hub) = self.shared.runtime.share_hub() {
+            hub.stop_tasks().await;
         }
         tracing::info!(
             after_ms = began.elapsed().as_millis() as u64,
@@ -491,7 +549,9 @@ impl DaemonHandle {
                 cua_vmm::managed::RuntimeStop::Failed("stopping took too long".into())
             });
             tracing::info!(?stop, "the Linux runtime at daemon shutdown");
-            cua_vmm::managed::record_shutdown(&stop);
+            if self.home_intact() {
+                cua_vmm::managed::record_shutdown(&stop);
+            }
         }
         tracing::info!(
             after_ms = began.elapsed().as_millis() as u64,
@@ -533,6 +593,12 @@ impl DaemonHandle {
             &token,
         );
         false
+    }
+
+    fn home_intact(&self) -> bool {
+        self.watched_home
+            .as_ref()
+            .is_none_or(|(path, id)| id.is_intact(path))
     }
 
     fn cleanup(&self) {
@@ -617,6 +683,10 @@ impl Drop for DaemonHandle {
         for t in &self.tasks {
             t.abort();
         }
+        #[cfg(feature = "spaces")]
+        if let Some(hub) = self.shared.runtime.share_hub() {
+            hub.abort_tasks();
+        }
     }
 }
 
@@ -653,6 +723,7 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         )));
     }
     let (tx, _) = watch::channel(false);
+    let mut tasks = TaskList::default();
     // The daemon hosts local public URLs itself.
     runtime.mark_share_host();
     let features = {
@@ -690,22 +761,33 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     #[cfg(feature = "spaces")]
     {
         let h = host_spaces.clone();
-        tokio::spawn(async move { h.resume_jobs().await });
+        tasks.push(tokio::spawn(async move { h.resume_jobs().await }));
     }
     // Local sandbox lifetimes (`KeepAlive` on a local sandbox) end here,
     // whether or not the client that set them is still around.
     {
         let rt = runtime.clone();
-        tokio::spawn(async move {
+        let mut rx = tx.subscribe();
+        tasks.push(tokio::spawn(async move {
             let mut tick = tokio::time::interval(reap_interval());
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                rt.reap_expired().await;
-                #[cfg(feature = "spaces")]
-                rt.spaces().reap_expired().await;
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    _ = tick.tick() => {}
+                }
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    () = async {
+                        rt.reap_expired().await;
+                        #[cfg(feature = "spaces")]
+                        rt.spaces().reap_expired().await;
+                    } => {}
+                }
             }
-        });
+        }));
     }
     // A macOS Space whose network gateway ended under a running VM (the
     // gateway was stopped by something that stopped the whole app bundle)
@@ -713,14 +795,23 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     // connections to it dropped.
     {
         let rt = runtime.clone();
-        tokio::spawn(async move {
+        let mut rx = tx.subscribe();
+        tasks.push(tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                rt.mend_local().await;
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    _ = tick.tick() => {}
+                }
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => return,
+                    () = rt.mend_local() => {}
+                }
             }
-        });
+        }));
     }
     // The elastic pool's scale-in: idle cloud hosts this home added go at
     // their billing boundary, the least-used one is cordoned when the
@@ -733,42 +824,53 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
             .unwrap_or(30);
         if every > 0 {
             let rt = runtime.clone();
-            tokio::spawn(async move {
+            let mut rx = tx.subscribe();
+            tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(every));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
-                    tick.tick().await;
-                    match rt.spaces().elastic_provision_pending().await {
-                        Ok(h) if !h.is_empty() => tracing::info!(
-                            hosts = h.len(),
-                            "elastic pool added hosts for waiting jobs"
-                        ),
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("elastic pool (waiting jobs): {e}"),
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => return,
+                        _ = tick.tick() => {}
                     }
-                    match rt.spaces().elastic_reconcile().await {
-                        Ok(d) if !d.is_empty() => {
-                            tracing::debug!(decisions = d.len(), "elastic pool reconciled")
-                        }
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!("elastic pool reconcile: {e}"),
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => return,
+                        () = async {
+                            match rt.spaces().elastic_provision_pending().await {
+                                Ok(h) if !h.is_empty() => tracing::info!(
+                                    hosts = h.len(),
+                                    "elastic pool added hosts for waiting jobs"
+                                ),
+                                Ok(_) => {}
+                                Err(e) => tracing::warn!("elastic pool (waiting jobs): {e}"),
+                            }
+                            match rt.spaces().elastic_reconcile().await {
+                                Ok(d) if !d.is_empty() => {
+                                    tracing::debug!(decisions = d.len(), "elastic pool reconciled")
+                                }
+                                Ok(_) => {}
+                                Err(e) => tracing::warn!("elastic pool reconcile: {e}"),
+                            }
+                        } => {}
                     }
                 }
-            });
+            }));
         }
     }
     // Running Spaces' thumbnails stay fresh while a client asks for them
     // (the Spaces apps' notch and previews, SDK scripts); idle otherwise.
     #[cfg(feature = "spaces")]
-    let _thumbnails = runtime.spaces().spawn_thumbnail_refresh();
+    tasks.push(runtime.spaces().spawn_thumbnail_refresh());
     // This computer's processor, memory and disk, sampled every five
     // minutes while nobody watches (the menu bar warning), and published
     // into its relay machine record when it is one.
     #[cfg(feature = "spaces")]
-    let _resources = runtime.spaces().spawn_resources_publisher();
+    tasks.push(runtime.spaces().spawn_resources_publisher());
     // A local Space that stops on its own (out of memory, a crash) is
     // recorded as stopped, and why, for every client.
-    let _stop_watch = runtime.sandboxes().spawn_stop_watch();
+    tasks.push(runtime.sandboxes().spawn_stop_watch());
     let own = std::env::current_exe()
         .ok()
         .and_then(|e| crate::identity::of(&e));
@@ -814,7 +916,6 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         last_activity: std::sync::atomic::AtomicU64::new(unix_now()),
     });
 
-    let mut tasks = Vec::new();
     let mut loopback_url = None;
     if let Some(addr) = config.loopback {
         if !addr.ip().is_loopback() {
@@ -886,8 +987,12 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     {
         tasks.push(t);
     }
+    let home = crate::cua_home();
+    let watched_home = home
+        .is_dir()
+        .then(|| (home.clone(), crate::DirIdentity::capture(&home)));
     tasks.push(tokio::spawn(home_watchdog(
-        crate::cua_home(),
+        home,
         HOME_CHECK,
         shared.shutdown.clone(),
         shared.shutdown.subscribe(),
@@ -1013,15 +1118,18 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
                     }
                 }
                 // A shutdown never waits for a pass that is still working.
-                let pass = tokio::spawn({
+                let mut pass = AbortOnDrop(tokio::spawn({
                     let spaces = spaces.clone();
                     async move { spaces.publish_to_relay().await }
-                });
+                }));
                 let more = tokio::select! {
+                    biased;
                     _ = rx.changed() => {
+                        pass.abort();
+                        let _ = pass.await;
                         return;
                     }
-                    r = pass => match r {
+                    r = &mut pass => match r {
                         Ok(Ok(r)) => {
                             if !r.published.is_empty() || !r.unpublished.is_empty() {
                                 tracing::info!(
@@ -1084,15 +1192,21 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
             tasks.extend(a.daemon_tasks(&shared.runtime, extension_dir));
         }
     }
-    if let Some(p) = &config.discovery_path {
-        Discovery {
+    if let Some(p) = &config.discovery_path
+        && let Err(e) = (Discovery {
             pid: std::process::id(),
             socket_path: socket_path.as_ref().map(|p| p.display().to_string()),
             loopback_url: loopback_url.clone(),
             token: Some(config.token.clone()),
             version: VERSION.into(),
+        })
+        .write(p)
+    {
+        #[cfg(feature = "spaces")]
+        if let Some(hub) = shared.runtime.share_hub() {
+            hub.abort_tasks();
         }
-        .write(p)?;
+        return Err(e.into());
     }
     #[cfg(unix)]
     let watched_socket = socket_path.clone().zip(socket_id);
@@ -1126,8 +1240,9 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         socket_path,
         token: config.token,
         shared,
-        tasks,
+        tasks: tasks.into_vec(),
         discovery_path: config.discovery_path,
+        watched_home,
         #[cfg(unix)]
         socket_id,
     })
@@ -2247,5 +2362,89 @@ impl Shared {
             inflight: Default::default(),
             last_activity: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+}
+
+#[cfg(all(test, feature = "spaces"))]
+mod abort_on_drop_tests {
+    use super::AbortOnDrop;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{Notify, watch};
+
+    struct DropFlag {
+        flag: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::SeqCst);
+            self.notify.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_guard_aborts_inner_task() {
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+
+        let s = started.clone();
+        let flag = DropFlag {
+            flag: dropped.clone(),
+            notify: done.clone(),
+        };
+        let outer = tokio::spawn(async move {
+            let mut pass = AbortOnDrop(tokio::spawn(async move {
+                let _flag = flag;
+                s.notify_one();
+                std::future::pending::<()>().await;
+            }));
+            let _ = (&mut pass).await;
+        });
+
+        started.notified().await;
+        outer.abort();
+        let _ = outer.await;
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .expect("inner task should be aborted when outer task drops");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn shutdown_branch_aborts_and_awaits_inner_task() {
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        let (tx, mut rx) = watch::channel(false);
+
+        let s = started.clone();
+        let flag = DropFlag {
+            flag: dropped.clone(),
+            notify: done,
+        };
+        let outer = tokio::spawn(async move {
+            let mut pass = AbortOnDrop(tokio::spawn(async move {
+                let _flag = flag;
+                s.notify_one();
+                std::future::pending::<()>().await;
+            }));
+            tokio::select! {
+                biased;
+                _ = rx.changed() => {
+                    pass.abort();
+                    let _ = pass.await;
+                }
+                _ = &mut pass => {}
+            }
+        });
+
+        started.notified().await;
+        tx.send(true).unwrap();
+        outer.await.unwrap();
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

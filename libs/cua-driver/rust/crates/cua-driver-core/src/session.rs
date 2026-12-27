@@ -1,37 +1,26 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Session lifecycle hooks.
+//! Session lifecycle: who holds a session id, and when its state is torn down.
 //!
 //! The public SDK runtime owns one shared platform registry; the cua-driver
-//! daemon and every `cua-driver mcp` proxy consume that runtime downstream. A
-//! proxy-minted `session_id` (carried in the daemon request envelope) lets the
-//! daemon OWN and CLEAN UP per-session state.
+//! daemon and every `cua-driver mcp` proxy consume that runtime downstream.
+//! Every session id moves through one state machine, [`EpisodePhase`]: absent,
+//! live, ending while admitted calls drain, then ended. Platforms keep their
+//! own per-session state and register a callback here to drop it when the
+//! session ends, so core needs no dependency on them.
 //!
-//! Recording ownership lives on the core `RecordingSession` directly. But some
-//! session-scoped state is platform-specific (e.g. macOS per-session config
-//! overrides in `platform-macos::tools::SessionConfigRegistry`) and the daemon
-//! cannot reach into a platform crate's private `ToolState`. This module
-//! bridges that gap with a small process-global list
-//! of cleanup callbacks: each platform registers a `Fn(&str)` once at startup,
-//! and the daemon's `session_end` arm fans the disconnecting `session_id` out
-//! to all of them.
-//!
-//! This mirrors the existing screenshot/AX-snapshot callback pattern in
-//! `recording.rs` — a registry-free, platform-pluggable hook set with no
-//! reverse coupling from core into the platform crates.
+//! All of it lives in the [`SessionTable`], under the one lock
+//! [`crate::authority`] owns.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-};
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+use crate::authority::{sessions, settled_sessions, Revival};
+use crate::session_authorization::{ConfiguredRegistry, EffectiveAuthorizationContext};
 
-type SessionEndHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-type SessionReviveHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCleanupFailure {
@@ -46,24 +35,12 @@ pub struct SessionCleanupReport {
     pub failures: Vec<SessionCleanupFailure>,
 }
 
-#[derive(Clone)]
-struct RegisteredSessionEndHook {
-    name: String,
-    callback: SessionEndHook,
-}
-
-struct SessionCleanupProgress {
-    reason: SessionEndReason,
-    hooks: Vec<(u64, RegisteredSessionEndHook)>,
-    completed: HashSet<u64>,
-    failures: Vec<SessionCleanupFailure>,
-    running: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionDeclaration {
-    StartSession,
-    ImplicitFirstAction,
+impl SessionCleanupReport {
+    const COMPLETE: Self = Self {
+        complete: true,
+        in_progress: false,
+        failures: Vec::new(),
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,12 +49,6 @@ pub enum SessionEndReason {
     IdleTimeout,
     ProcessExit,
     Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaptureModality {
-    Window,
-    Desktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,218 +106,152 @@ pub fn infer_transport_metadata(owner: &str) -> (SessionTransport, SessionClient
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionStartObservation {
-    pub declaration: SessionDeclaration,
-    pub revived: bool,
-    pub transport: SessionTransport,
-    pub client_kind: SessionClientKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionObservationState {
-    pub ended: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorThemeCategory {
-    Default,
-    Custom,
-    Unknown,
-}
-
-/// Platform-neutral, content-free cursor state captured immediately before a
-/// session's platform cleanup hooks remove the underlying cursor entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CursorOutcomeObservation {
-    pub observed: bool,
-    pub enabled: bool,
-    /// True only when the platform render state currently reports visible
-    /// pixels for this exact session cursor.
-    pub visible: bool,
-    pub theme: CursorThemeCategory,
-    pub motion_customized: bool,
-    pub active_cursor_count: usize,
-}
-
-/// Convert platform cursor fields to fixed categories without retaining any
-/// raw theme identifier or motion value.
-pub fn bounded_cursor_outcome(
-    observed: bool,
-    enabled: bool,
-    visible: bool,
-    theme_id: Option<&str>,
-    motion_customized: bool,
-    active_cursor_count: usize,
-) -> CursorOutcomeObservation {
-    let theme = if !observed {
-        CursorThemeCategory::Unknown
-    } else {
-        match theme_id.map(str::trim).filter(|value| !value.is_empty()) {
-            None | Some("cua.default") => CursorThemeCategory::Default,
-            Some(_) => CursorThemeCategory::Custom,
-        }
-    };
-    CursorOutcomeObservation {
-        observed,
-        enabled: observed && enabled,
-        visible: observed && enabled && visible,
-        theme,
-        motion_customized: observed && motion_customized,
-        active_cursor_count,
-    }
-}
-
-/// Process-local sink for bounded session telemetry.
-///
-/// `session_id` is supplied only so an observer can update private in-memory
-/// state. Implementations must never serialize, hash, log, or otherwise export
-/// it. The observation structs and completion outcome contain the complete
-/// allowlisted telemetry boundary.
-pub trait SessionObserver: Send + Sync + 'static {
-    fn on_session_started(&self, session_id: &str, observation: SessionStartObservation);
-    fn on_tool_completed(
-        &self,
-        session_id: &str,
-        transport: SessionTransport,
-        computer_action: bool,
-        capture_modality: Option<CaptureModality>,
-        outcome: &crate::server::ToolCompletionObservation,
-    );
-    fn on_session_ended(
-        &self,
-        session_id: &str,
-        reason: SessionEndReason,
-        cursor: Option<CursorOutcomeObservation>,
-    );
-}
-
-static SESSION_OBSERVER: OnceLock<Arc<dyn SessionObserver>> = OnceLock::new();
-type CursorOutcomeReader = Arc<dyn Fn(&str) -> CursorOutcomeObservation + Send + Sync>;
-static CURSOR_OUTCOME_READERS: OnceLock<Mutex<HashMap<u64, CursorOutcomeReader>>> = OnceLock::new();
-static NEXT_CURSOR_OUTCOME_READER_ID: AtomicU64 = AtomicU64::new(1);
+type CursorVisibility = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type RecordingStateReader = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-static RECORDING_STATE_READERS: OnceLock<Mutex<HashMap<u64, RecordingStateReader>>> =
-    OnceLock::new();
-static NEXT_RECORDING_STATE_READER_ID: AtomicU64 = AtomicU64::new(1);
+type ReviveHook = Arc<dyn Fn(&str) + Send + Sync>;
+type EndCallback = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+pub(crate) type GrantChangeHook = Arc<dyn Fn() + Send + Sync>;
 
-pub fn set_session_observer(observer: Arc<dyn SessionObserver>) -> bool {
-    SESSION_OBSERVER.set(observer).is_ok()
+/// One named cleanup callback, run when a session ends.
+#[derive(Clone)]
+struct EndHook {
+    name: String,
+    run: EndCallback,
 }
 
-/// Register the platform's bounded cursor-state reader. The raw session key is
-/// used only for the synchronous process-local lookup; the callback returns a
-/// struct that cannot contain raw cursor values.
-pub fn set_cursor_outcome_reader(reader: CursorOutcomeReader) -> bool {
-    CURSOR_OUTCOME_READERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap()
-        .insert(0, reader);
-    true
+/// A process-wide callback a platform or runtime registered.
+enum SessionHook {
+    CursorVisible(CursorVisibility),
+    RecordingState(RecordingStateReader),
+    End(EndHook),
+    Revive(ReviveHook),
+    GrantChange(GrantChangeHook),
 }
 
-pub fn register_scoped_cursor_outcome_reader(
-    reader: CursorOutcomeReader,
-) -> CursorOutcomeReaderRegistration {
-    let id = NEXT_CURSOR_OUTCOME_READER_ID.fetch_add(1, Ordering::Relaxed);
-    CURSOR_OUTCOME_READERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap()
-        .insert(id, reader);
-    CursorOutcomeReaderRegistration { id }
-}
+/// Keeps one process-wide callback registered; dropping it removes the
+/// callback, so create/shutdown cycles never accumulate stale ones.
+#[must_use]
+pub struct HookRegistration(u64);
 
-pub struct CursorOutcomeReaderRegistration {
-    id: u64,
-}
-
-impl Drop for CursorOutcomeReaderRegistration {
-    fn drop(&mut self) {
-        if let Some(readers) = CURSOR_OUTCOME_READERS.get() {
-            readers.lock().unwrap().remove(&self.id);
-        }
+impl HookRegistration {
+    fn add(hook: SessionHook) -> Self {
+        let mut table = sessions();
+        let id = table.next_id();
+        table.hooks.push((id, hook));
+        Self(id)
     }
 }
 
-pub fn register_scoped_recording_state_reader(
-    reader: RecordingStateReader,
-) -> RecordingStateReaderRegistration {
-    let id = NEXT_RECORDING_STATE_READER_ID.fetch_add(1, Ordering::Relaxed);
-    RECORDING_STATE_READERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap()
-        .insert(id, reader);
-    RecordingStateReaderRegistration { id }
-}
-
-pub struct RecordingStateReaderRegistration {
-    id: u64,
-}
-
-impl Drop for RecordingStateReaderRegistration {
+impl Drop for HookRegistration {
     fn drop(&mut self) {
-        if let Some(readers) = RECORDING_STATE_READERS.get() {
-            readers.lock().unwrap().remove(&self.id);
-        }
+        let mut table = sessions();
+        let index = table.hooks.iter().position(|(id, _)| *id == self.0);
+        let removed = index.map(|index| table.hooks.remove(index));
+        // What the callback captured may itself use the session table.
+        drop(table);
+        drop(removed);
     }
+}
+
+/// Register how the platform tells whether a session's cursor is on screen.
+pub fn register_scoped_cursor_visibility(reader: CursorVisibility) -> HookRegistration {
+    HookRegistration::add(SessionHook::CursorVisible(reader))
+}
+
+pub fn register_scoped_recording_state_reader(reader: RecordingStateReader) -> HookRegistration {
+    HookRegistration::add(SessionHook::RecordingState(reader))
+}
+
+fn cursor_readers() -> Vec<CursorVisibility> {
+    sessions().hooks(|hook| match hook {
+        SessionHook::CursorVisible(reader) => Some(reader.clone()),
+        _ => None,
+    })
 }
 
 pub fn cursor_visible(session_id: &str) -> bool {
-    CURSOR_OUTCOME_READERS
-        .get()
-        .map(|readers| {
-            readers.lock().unwrap().values().any(|reader| {
-                let outcome = reader(session_id);
-                outcome.visible
-            })
-        })
-        .unwrap_or(false)
+    cursor_readers().iter().any(|visible| visible(session_id))
 }
 
 pub fn recording_active(session_id: &str) -> bool {
-    RECORDING_STATE_READERS
-        .get()
-        .map(|readers| {
-            readers
-                .lock()
-                .unwrap()
-                .values()
-                .any(|reader| reader(session_id))
-        })
-        .unwrap_or(false)
+    let readers = sessions().hooks(|hook| match hook {
+        SessionHook::RecordingState(reader) => Some(reader.clone()),
+        _ => None,
+    });
+    readers.iter().any(|read| read(session_id))
 }
 
-/// Private per-call context. The raw caller session id never crosses into a
-/// serialized observation; it is retained only until the bounded completion
-/// callback updates the process-local aggregate.
-pub struct SessionToolContext {
-    session_id: String,
-    transport: SessionTransport,
-    computer_action: bool,
-    capture_modality: Option<CaptureModality>,
+/// Register a callback invoked with the runtime-private session id whenever a
+/// session ends, for the life of the process. It may see an id it never knew
+/// and must treat that as a no-op.
+pub fn register_session_end_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
+    std::mem::forget(register_scoped_session_end_hook(hook));
 }
 
-impl SessionToolContext {
-    pub fn complete(self, outcome: &crate::server::ToolCompletionObservation) {
-        if let Some(observer) = SESSION_OBSERVER.get() {
-            observer.on_tool_completed(
-                &self.session_id,
-                self.transport,
-                self.computer_action,
-                self.capture_modality,
-                outcome,
-            );
+/// Register a runtime-owned cleanup hook. Dropping the returned guard removes
+/// the callback, preventing create/shutdown cycles from accumulating stale
+/// platform and browser hooks.
+pub fn register_scoped_session_end_hook(
+    hook: impl Fn(&str) + Send + Sync + 'static,
+) -> HookRegistration {
+    register_scoped_fallible_session_end_hook("session_state", move |session_id| {
+        hook(session_id);
+        Ok(())
+    })
+}
+
+/// Register a named cleanup hook whose failure is retained for bounded retry.
+/// A successful hook is never run twice for the same lifecycle episode.
+pub fn register_scoped_fallible_session_end_hook(
+    name: impl Into<String>,
+    hook: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+) -> HookRegistration {
+    HookRegistration::add(SessionHook::End(EndHook {
+        name: name.into(),
+        run: Arc::new(hook),
+    }))
+}
+
+/// Register a runtime-owned callback for a successful revival, and for an
+/// ended id whose tombstone is forgotten once its owner transport is gone.
+/// Either way the id is no longer ended. Dropping the returned guard removes
+/// the callback.
+pub fn register_scoped_session_revive_hook(
+    hook: impl Fn(&str) + Send + Sync + 'static,
+) -> HookRegistration {
+    HookRegistration::add(SessionHook::Revive(Arc::new(hook)))
+}
+
+/// Register a runtime-owned callback invoked whenever the process's grant
+/// store changes. Dropping the returned guard removes the callback.
+pub(crate) fn register_grant_change_hook(
+    hook: impl Fn() + Send + Sync + 'static,
+) -> HookRegistration {
+    HookRegistration::add(SessionHook::GrantChange(Arc::new(hook)))
+}
+
+#[doc(hidden)]
+pub fn session_end_hook_count() -> usize {
+    sessions().end_hooks().len()
+}
+
+/// Run every revive hook for `ids`, and hold off every end until the returned
+/// [`Revival`] drops: a racing end then cleans up after the hooks, never
+/// before a late one. The table lock itself is released first, so a hook may
+/// still read session state.
+fn run_revive_hooks(table: MutexGuard<'static, SessionTable>, ids: &[impl AsRef<str>]) -> Revival {
+    let hooks = table.hooks(|hook| match hook {
+        SessionHook::Revive(hook) => Some(hook.clone()),
+        _ => None,
+    });
+    let revival = Revival::begin(table);
+    for id in ids {
+        for hook in &hooks {
+            hook(id.as_ref());
         }
     }
+    revival
 }
-
-static SESSION_END_HOOKS: OnceLock<Mutex<HashMap<u64, RegisteredSessionEndHook>>> = OnceLock::new();
-static NEXT_SESSION_END_HOOK_ID: AtomicU64 = AtomicU64::new(1);
-static SESSION_REVIVE_HOOKS: OnceLock<Mutex<HashMap<u64, SessionReviveHook>>> = OnceLock::new();
-static NEXT_SESSION_REVIVE_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Identity of one lifecycle episode. Every new episode of a session id,
 /// including a revival or a recreation by the owner's next call, gets a
@@ -384,24 +289,20 @@ enum EpisodePhase {
         /// idle sweep never sets it, whatever its reason.
         explicit: bool,
     },
-    /// The entry dedupes the control-connection EOF teardown (the reaper)
-    /// against any stray legacy `session_end` that a mixed-version rollout
-    /// might still send: `fire_session_end` is the single fan-out point and
-    /// must be idempotent because the overlay Remove and recording stop run
-    /// exactly once.
-    ///
-    /// It is also the resurrection guard: later calls on the id are refused,
-    /// so a stray late action cannot recreate session-owned state, except as
-    /// [`Lifecycle::claim`] allows. It is forgotten only when its absence
-    /// admits exactly what it admits (see
-    /// [`Lifecycle::released_tombstones`]), so an ended id is never
+    /// The tombstone runs each cleanup hook once however often the session is
+    /// ended, and guards against resurrection: later calls on the id are
+    /// refused, so a stray late action cannot recreate session-owned state,
+    /// except as [`SessionTable::claim`] allows. It is forgotten only when its
+    /// absence admits exactly what it admits (see
+    /// [`SessionTable::is_released_tombstone`]), so an ended id is never
     /// treated as never-ended by a transport that can still reach it.
     Ended {
         by: EndedBy,
-        /// The transport that held the episode. `None` only for a legacy end
-        /// of an id no transport had claimed.
+        /// The transport that held the episode. `None` only for an end of an
+        /// id no transport had claimed.
         owner: Option<String>,
-        cleanup: Cleanup,
+        /// Hooks still to run; `None` once every one has succeeded.
+        cleanup: Option<Cleanup>,
     },
 }
 
@@ -414,7 +315,7 @@ struct LiveEpisode {
     client_kind: SessionClientKind,
     started_at: Instant,
     /// Last use. Admission, declaration and dispatch completion stamp it
-    /// with `Instant::now()` while holding the lifecycle lock, so stamps only
+    /// with `Instant::now()` while holding the table lock, so stamps only
     /// move forward and the idle sweep reads it with `in_flight` in one
     /// critical section.
     last_activity: Instant,
@@ -442,14 +343,28 @@ enum EndedBy {
     TransportClosed,
 }
 
-enum Cleanup {
-    Pending(SessionCleanupProgress),
-    Done,
+/// The unfinished cleanup of one ended episode.
+struct Cleanup {
+    reason: SessionEndReason,
+    remaining: Vec<EndHook>,
+    failures: Vec<SessionCleanupFailure>,
+    /// One caller has taken `remaining` and is running it.
+    running: bool,
 }
 
-/// Every session's lifecycle state, under one lock.
+impl Cleanup {
+    fn report(&self) -> SessionCleanupReport {
+        SessionCleanupReport {
+            complete: !self.running && self.remaining.is_empty(),
+            in_progress: self.running,
+            failures: self.failures.clone(),
+        }
+    }
+}
+
+/// Everything that changes while the process serves calls, under one lock.
 #[derive(Default)]
-struct Lifecycle {
+pub(crate) struct SessionTable {
     episodes: HashMap<String, Episode>,
     /// Owner transports whose connection has closed
     /// ([`end_sessions_for_owner`]), with when. Their labels are released:
@@ -467,22 +382,24 @@ struct Lifecycle {
     /// labels. Once set, every later dispatch owned by the same runtime
     /// generation fails closed until that runtime is destroyed.
     suspended_runtime_scopes: HashSet<String>,
-    next_episode: u64,
+    /// Contexts trusted hosts delegated, until each is revoked or found
+    /// expired.
+    pub(crate) delegated: Vec<Arc<EffectiveAuthorizationContext>>,
+    /// The process registry, once a call or status read has needed it.
+    pub(crate) registry: Option<ConfiguredRegistry>,
+    /// In-memory startup and live runtime grants (never persisted to disk).
+    pub(crate) grants: crate::authorization::GrantStore,
+    hooks: Vec<(u64, SessionHook)>,
+    /// Revive hooks are running; see [`settled_sessions`].
+    pub(crate) reviving: bool,
+    /// The last id given to an episode or a hook.
+    last_id: u64,
 }
 
 /// How long a closed transport that no label names stays refused. A call it
 /// sent before closing is already being read or dispatched when the close
 /// lands, so it arrives well within one idle TTL.
 const CLOSED_OWNER_GRACE: Duration = DEFAULT_SESSION_IDLE_TTL;
-
-static LIFECYCLE: OnceLock<Mutex<Lifecycle>> = OnceLock::new();
-
-fn lifecycle() -> MutexGuard<'static, Lifecycle> {
-    LIFECYCLE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
 
 /// What a claim on a session id would do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,13 +413,47 @@ enum Claimed {
     Replaces,
 }
 
-/// Who is claiming a session id.
+/// How a session id is being claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Claim {
     /// An ordinary session-requiring call.
     Call,
     /// `start_session`.
     Start,
+}
+
+/// Who claims a session id, and what a new episode would record about them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionClaim<'a> {
+    session: &'a str,
+    public_label: Option<&'a str>,
+    owner: &'a str,
+    implicit: bool,
+    transport: SessionTransport,
+    client_kind: SessionClientKind,
+    idle_ttl: Option<Duration>,
+}
+
+impl<'a> SessionClaim<'a> {
+    /// A claim whose transport is the one its owner id names, implicit when
+    /// the caller gave no label.
+    pub(crate) fn new(
+        session: &'a str,
+        public_label: Option<&'a str>,
+        owner: &'a str,
+        idle_ttl: Option<Duration>,
+    ) -> Self {
+        let (transport, client_kind) = infer_transport_metadata(owner);
+        Self {
+            session,
+            public_label,
+            owner,
+            implicit: public_label.is_none(),
+            transport,
+            client_kind,
+            idle_ttl,
+        }
+    }
 }
 
 impl Episode {
@@ -520,15 +471,22 @@ impl Episode {
         }
     }
 
-    fn is_ending(&self) -> bool {
-        matches!(self.phase, EpisodePhase::Ending { .. })
+    fn status(&self) -> EpisodeStatus {
+        match self.phase {
+            EpisodePhase::Live(_) => EpisodeStatus::Live(self.id),
+            EpisodePhase::Ending { .. } => EpisodeStatus::Ending(self.id),
+            EpisodePhase::Ended { .. } => EpisodeStatus::Ended(self.id),
+        }
     }
 
-    fn ended_by(&self) -> Option<EndedBy> {
-        match &self.phase {
-            EpisodePhase::Ended { by, .. } => Some(*by),
-            _ => None,
-        }
+    fn is_dormant(&self) -> bool {
+        matches!(
+            self.phase,
+            EpisodePhase::Ended {
+                by: EndedBy::Idle,
+                ..
+            }
+        )
     }
 
     /// The transport that holds or last held the episode.
@@ -541,66 +499,111 @@ impl Episode {
         }
     }
 
-    fn cleanup_mut(&mut self) -> Option<&mut SessionCleanupProgress> {
-        match &mut self.phase {
-            EpisodePhase::Ended {
-                cleanup: Cleanup::Pending(progress),
-                ..
-            } => Some(progress),
-            _ => None,
-        }
-    }
-
     /// Defer an end until the in-flight calls finish. A terminal end
     /// overrides a pending idle end, which would keep the session's launch
     /// records.
-    fn defer_end(&mut self, reason: SessionEndReason, explicit: bool) {
+    fn defer_end(&mut self, end: &End<'_>) {
         match &mut self.phase {
             EpisodePhase::Live(live) => {
-                let live = live.clone();
                 self.phase = EpisodePhase::Ending {
-                    live,
-                    reason,
-                    explicit,
+                    live: live.clone(),
+                    reason: end.reason,
+                    explicit: end.explicit,
                 };
             }
             EpisodePhase::Ending {
-                reason: pending,
-                explicit: pending_explicit,
-                ..
+                reason, explicit, ..
             } => {
-                if *pending == SessionEndReason::IdleTimeout {
-                    *pending = reason;
+                if *reason == SessionEndReason::IdleTimeout {
+                    *reason = end.reason;
                 }
-                *pending_explicit |= explicit;
+                *explicit |= end.explicit;
             }
             EpisodePhase::Ended { .. } => {}
         }
     }
 }
 
-impl Lifecycle {
-    fn next_episode_id(&mut self) -> EpisodeId {
-        self.next_episode += 1;
-        EpisodeId(self.next_episode)
+impl SessionTable {
+    fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    /// The registered callbacks `pick` selects, oldest first. Callers run them
+    /// after releasing the table.
+    fn hooks<T>(&self, pick: impl Fn(&SessionHook) -> Option<T>) -> Vec<T> {
+        self.hooks
+            .iter()
+            .filter_map(|(_, hook)| pick(hook))
+            .collect()
+    }
+
+    fn end_hooks(&self) -> Vec<EndHook> {
+        self.hooks(|hook| match hook {
+            SessionHook::End(hook) => Some(hook.clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn grant_change_hooks(&self) -> Vec<GrantChangeHook> {
+        self.hooks(|hook| match hook {
+            SessionHook::GrantChange(hook) => Some(hook.clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn is_suspended(&self, runtime_scope: &str) -> bool {
+        self.suspended_runtime_scopes.contains(runtime_scope)
     }
 
     fn is_closed(&self, owner_transport: &str) -> bool {
         self.closed_transports.contains_key(owner_transport)
     }
 
+    fn live(&self, session_id: &str) -> Option<&LiveEpisode> {
+        self.episodes.get(session_id)?.live()
+    }
+
+    fn status(&self, session_id: &str) -> EpisodeStatus {
+        self.episodes
+            .get(session_id)
+            .map_or(EpisodeStatus::Absent, Episode::status)
+    }
+
+    fn is_ended(&self, session_id: &str) -> bool {
+        matches!(self.status(session_id), EpisodeStatus::Ended(_))
+    }
+
+    /// The unfinished cleanup of an ended session; `None` when there is none
+    /// to run.
+    fn cleanup(&self, session_id: &str) -> Option<&Cleanup> {
+        match &self.episodes.get(session_id)?.phase {
+            EpisodePhase::Ended { cleanup, .. } => cleanup.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn cleanup_mut(&mut self, session_id: &str) -> Option<&mut Option<Cleanup>> {
+        match &mut self.episodes.get_mut(session_id)?.phase {
+            EpisodePhase::Ended { cleanup, .. } if cleanup.is_some() => Some(cleanup),
+            _ => None,
+        }
+    }
+
     /// The one check admission and revival share: whether `owner_transport`
     /// may use `session_id` for `claim`, and what that would do.
     ///
-    /// A closed transport binds no label again, even with a call it sent
-    /// before the close; its own unnamed id is judged like any other. A live
-    /// episode belongs to its owner. An ended one is claimed:
+    /// A suspended runtime claims nothing. A closed transport binds no label
+    /// again, even with a call it sent before the close; its own unnamed id is
+    /// judged like any other. A live episode belongs to its owner. An ended
+    /// one is claimed:
     /// - by its owner's next call, when the idle sweep ended it;
     /// - by another transport's next call, when its owner has closed and it
     ///   was not ended with `end_session`;
     /// - by its owner's `start_session`, or another transport's once the
-    ///   owner has closed. A legacy end that recorded no owner is claimed
-    ///   only where the owner key and id coincide.
+    ///   owner has closed. An end that recorded no owner is claimed only
+    ///   where the owner key and id coincide.
     fn claim(
         &self,
         session_id: &str,
@@ -609,6 +612,9 @@ impl Lifecycle {
     ) -> Result<Claimed, DispatchRefusal> {
         if !is_trackable(session_id) {
             return Err(DispatchRefusal::Ended);
+        }
+        if split_runtime_id(session_id).is_some_and(|(scope, _)| self.is_suspended(scope)) {
+            return Err(DispatchRefusal::Suspended);
         }
         if session_id != owner_transport && self.is_closed(owner_transport) {
             return Err(DispatchRefusal::TransportClosed);
@@ -648,77 +654,44 @@ impl Lifecycle {
         }
     }
 
-    /// Whether an ended session still has cleanup to run. Revival checks this
-    /// under the lifecycle lock, so a terminal end that has started its
-    /// cleanup cannot be overtaken by a revival whose new launches that
-    /// cleanup would then erase.
-    fn cleanup_pending(&self, session_id: &str) -> bool {
-        self.episodes.get(session_id).is_some_and(|episode| {
-            matches!(
-                episode.phase,
-                EpisodePhase::Ended {
-                    cleanup: Cleanup::Pending(_),
-                    ..
-                }
-            )
-        })
-    }
-
-    /// Complete a claim [`Lifecycle::claim`] allowed: refresh the held
-    /// episode, or start a new one bound to `owner_transport`.
-    #[allow(clippy::too_many_arguments)]
-    fn bind(
-        &mut self,
-        claimed: Claimed,
-        session_id: &str,
-        public_label: Option<&str>,
-        owner_transport: &str,
-        implicit: bool,
-        transport: SessionTransport,
-        client_kind: SessionClientKind,
-        idle_ttl: Option<Duration>,
-    ) -> &mut LiveEpisode {
+    /// Complete a claim [`SessionTable::claim`] allowed: refresh the held
+    /// episode, or start a new one bound to the claimant.
+    fn bind(&mut self, claimed: Claimed, claim: &SessionClaim<'_>) -> &mut LiveEpisode {
+        let now = Instant::now();
         if claimed != Claimed::Held {
-            let now = Instant::now();
-            let id = self.next_episode_id();
-            self.episodes.insert(
-                session_id.to_owned(),
-                Episode {
-                    id,
-                    phase: EpisodePhase::Live(LiveEpisode {
-                        public_label: public_label.map(str::to_owned),
-                        implicit,
-                        owner_transport: owner_transport.to_owned(),
-                        transport,
-                        client_kind,
-                        started_at: now,
-                        last_activity: now,
-                        idle_ttl,
-                        in_flight: 0,
-                    }),
-                },
-            );
+            let id = EpisodeId(self.next_id());
+            let phase = EpisodePhase::Live(LiveEpisode {
+                public_label: claim.public_label.map(str::to_owned),
+                implicit: claim.implicit,
+                owner_transport: claim.owner.to_owned(),
+                transport: claim.transport,
+                client_kind: claim.client_kind,
+                started_at: now,
+                last_activity: now,
+                idle_ttl: None,
+                in_flight: 0,
+            });
+            self.episodes
+                .insert(claim.session.to_owned(), Episode { id, phase });
         }
         let live = self
             .episodes
-            .get_mut(session_id)
+            .get_mut(claim.session)
             .and_then(Episode::live_mut)
             .expect("a bound episode is live");
-        if idle_ttl.is_some() {
-            live.idle_ttl = idle_ttl;
-        }
-        live.last_activity = Instant::now();
+        live.idle_ttl = claim.idle_ttl.or(live.idle_ttl);
+        live.last_activity = now;
         live
     }
 
-    /// The ended episodes whose absence admits exactly the
-    /// claims their presence does, for every transport that can still reach
-    /// the daemon. That holds once the episode's owner transport has closed,
-    /// [`CLOSED_OWNER_GRACE`] has passed since (the same boundary after which
-    /// [`Lifecycle::forget_closed_owners`] stops refusing that owner), and the
-    /// episode's cleanup has finished, for a label not ended with
-    /// `end_session`: [`Lifecycle::claim`] already releases it to every other
-    /// transport, as absence would.
+    /// Whether `episode`, the one recorded for `id`, is ended and its absence
+    /// would admit exactly the claims its presence does, for every transport
+    /// that can still reach the daemon. That holds once the episode's owner
+    /// transport has closed, [`CLOSED_OWNER_GRACE`] has passed since (the same
+    /// boundary after which [`forget_closed_owners`] stops refusing that
+    /// owner), and the episode's cleanup has finished, for a label not ended
+    /// with `end_session`: [`SessionTable::claim`] already releases it to
+    /// every other transport, as absence would.
     ///
     /// A label ended with `end_session` stays: other transports' ordinary
     /// calls on it are refused until a `start_session`, and absence would
@@ -726,83 +699,56 @@ impl Lifecycle {
     /// transport can still name as a public `session` label and which is
     /// never released, and every episode a live or recently closed owner
     /// holds or held.
-    fn released_tombstones(&self, now: Instant) -> Vec<String> {
-        self.episodes
-            .iter()
-            .filter(|(id, episode)| self.is_released_tombstone(id, episode, now))
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    /// Whether `episode`, the one recorded for `id`, is a tombstone
-    /// [`Lifecycle::released_tombstones`] would return.
     fn is_released_tombstone(&self, id: &str, episode: &Episode, now: Instant) -> bool {
         match &episode.phase {
             EpisodePhase::Ended {
                 by,
                 owner: Some(owner),
-                cleanup: Cleanup::Done,
+                cleanup: None,
             } => {
                 owner != id
                     && *by != EndedBy::Explicit
-                    && self.closed_transports.get(owner).is_some_and(|closed_at| {
-                        now.saturating_duration_since(*closed_at) >= CLOSED_OWNER_GRACE
-                    })
+                    && self
+                        .closed_transports
+                        .get(owner)
+                        .is_some_and(|closed_at| past_grace(*closed_at, now))
             }
             _ => false,
         }
     }
 
-    /// Forget closed owners past [`CLOSED_OWNER_GRACE`] that no labelled
-    /// episode, live or ended, names.
-    fn forget_closed_owners(&mut self, now: Instant) {
-        forget_closed_owners_in(&self.episodes, &mut self.closed_transports, now);
-    }
-
-    /// Ids whose episode is live or ending and passes `keep`.
-    fn live_ids(&self, keep: impl Fn(&str, &LiveEpisode) -> bool) -> Vec<String> {
+    /// Ids of the episodes that pass `keep`.
+    fn ids(&self, keep: impl Fn(&str, &Episode) -> bool) -> Vec<String> {
         self.episodes
             .iter()
-            .filter(|(id, episode)| episode.live().is_some_and(|live| keep(id, live)))
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    /// Dormant session ids whose last owner passes `keep`.
-    fn dormant_ids(&self, keep: impl Fn(&str, Option<&str>) -> bool) -> Vec<String> {
-        self.episodes
-            .iter()
-            .filter(|(id, episode)| {
-                episode.ended_by() == Some(EndedBy::Idle) && keep(id, episode.owner())
-            })
+            .filter(|(id, episode)| keep(id, episode))
             .map(|(id, _)| id.clone())
             .collect()
     }
 }
 
+fn past_grace(closed_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(closed_at) >= CLOSED_OWNER_GRACE
+}
+
 /// Forget closed owners in `closed` past [`CLOSED_OWNER_GRACE`] that no
-/// labelled episode in `episodes`, live or ended, names. Split from
-/// [`Lifecycle::forget_closed_owners`] so a test can prune its own copy
-/// instead of the process-global set that parallel tests share.
-fn forget_closed_owners_in(
+/// labelled episode in `episodes`, live or ended, names. It takes the two maps
+/// so a test can prune its own copy instead of the process-global set that
+/// parallel tests share.
+fn forget_closed_owners(
     episodes: &HashMap<String, Episode>,
     closed: &mut HashMap<String, Instant>,
     now: Instant,
 ) {
-    if closed
-        .values()
-        .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
-    {
+    if !closed.values().any(|closed_at| past_grace(*closed_at, now)) {
         return;
     }
     let named = episodes
         .iter()
         .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
         .collect::<HashSet<_>>();
-    closed.retain(|owner, closed_at| {
-        now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE
-            || named.contains(owner.as_str())
-    });
+    closed
+        .retain(|owner, closed_at| !past_grace(*closed_at, now) || named.contains(owner.as_str()));
 }
 
 #[derive(Debug, Clone)]
@@ -820,7 +766,7 @@ pub struct LifecycleSessionSnapshot {
     pub expires_in: Duration,
 }
 
-/// Why [`begin_session_dispatch`] did not admit a call.
+/// Why the lifecycle did not admit a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchRefusal {
     /// The lifecycle episode has ended and this call may not start a new one.
@@ -833,34 +779,48 @@ pub enum DispatchRefusal {
     Ending,
     /// The calling transport has closed, and binds no label again.
     TransportClosed,
+    /// The session's runtime received a revoke-all.
+    Suspended,
 }
 
 impl DispatchRefusal {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Ended => "session has ended",
+            Self::Ended => {
+                "session has ended; call start_session to start it again, or use a new session label"
+            }
             Self::CleanupIncomplete => "session cleanup is incomplete; retry the call",
             Self::OwnedByOtherTransport(_) | Self::TransportClosed => {
                 "session is not available to this transport"
             }
-            Self::Ending => "session is ending",
+            Self::Ending => "session is ending; use a new session label",
+            Self::Suspended => {
+                "authorization for this Cua runtime has been suspended by revoke-all; do not work around it, ask the user before continuing"
+            }
         }
     }
 }
 
-/// RAII protection for one admitted session-requiring dispatch. Idle eviction
-/// cannot end the session while this guard is alive. Dropping it refreshes the
-/// idle clock at platform-dispatch completion and completes any end that raced
-/// the call.
-pub struct SessionDispatchGuard {
+/// One admitted call's hold on its session. No end, idle or explicit,
+/// completes while it is alive. Dropping it refreshes the idle clock and, when
+/// it was the last one, completes any end that arrived meanwhile.
+#[must_use]
+pub struct CallLease {
     session_id: String,
 }
 
-impl Drop for SessionDispatchGuard {
+impl CallLease {
+    /// Whether an end arrived after the call was admitted.
+    pub(crate) fn is_ending(&self) -> bool {
+        is_session_ending(&self.session_id)
+    }
+}
+
+impl Drop for CallLease {
     fn drop(&mut self) {
-        let pending = {
-            let mut lifecycle = lifecycle();
-            let Some(episode) = lifecycle.episodes.get_mut(&self.session_id) else {
+        let (reason, explicit, owner) = {
+            let mut table = sessions();
+            let Some(episode) = table.episodes.get_mut(&self.session_id) else {
                 return;
             };
             let Some(live) = episode.live_mut() else {
@@ -873,21 +833,80 @@ impl Drop for SessionDispatchGuard {
                     live,
                     reason,
                     explicit,
-                } if live.in_flight == 0 => {
-                    Some((*reason, *explicit, live.owner_transport.clone()))
-                }
-                _ => None,
+                } if live.in_flight == 0 => (*reason, *explicit, live.owner_transport.clone()),
+                _ => return,
             }
         };
         // Bound to this episode's owner: if another end and a new owner's
         // claim land before this finish, the new episode is left alone.
-        if let Some((reason, explicit, owner)) = pending {
-            finish_session_end(&self.session_id, reason, explicit, Some(&owner), None);
-        }
+        finish_session_end(
+            &self.session_id,
+            End {
+                explicit,
+                bound_to: Some(&owner),
+                ..End::because(reason)
+            },
+        );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Admit one call: decide and bind in one critical section, so an end cannot
+/// land between the check and the binding and leave an ended id silently
+/// recreated. Returns the lease, and whether the call replaced an ended
+/// episode.
+///
+/// A session reclaimed by the idle sweep, named or unnamed, starts a new
+/// episode on its owner's next call instead of refusing every later call, and
+/// so does a label whose owner transport has closed, for any other transport,
+/// unless the label was ended with `end_session`. Its cleanup finishes first,
+/// so snapshots, element tokens, grants, and recordings from the ended episode
+/// stay retired.
+fn claim_episode(
+    claim: &SessionClaim<'_>,
+    kind: Claim,
+) -> Result<(Option<CallLease>, bool), DispatchRefusal> {
+    let claimed = sessions().claim(claim.session, claim.owner, kind)?;
+    if claimed == Claimed::Replaces && !retry_session_cleanup(claim.session).complete {
+        return Err(DispatchRefusal::CleanupIncomplete);
+    }
+    let mut table = sessions();
+    let claimed = table.claim(claim.session, claim.owner, kind)?;
+    let replaced = claimed == Claimed::Replaces;
+    // A terminal end that has started its cleanup cannot be overtaken by a
+    // revival whose new launches that cleanup would then erase.
+    if replaced && table.cleanup(claim.session).is_some() {
+        return Err(DispatchRefusal::CleanupIncomplete);
+    }
+    let live = table.bind(claimed, claim);
+    let lease = (kind == Claim::Call).then(|| {
+        live.in_flight += 1;
+        CallLease {
+            session_id: claim.session.to_owned(),
+        }
+    });
+    drop(table);
+    if replaced {
+        // Platform overlays keep their own late-command tombstones; clear
+        // them, unless an end already reached the new episode.
+        let table = settled_sessions();
+        if matches!(
+            table.episodes.get(claim.session).map(|episode| &episode.phase),
+            Some(EpisodePhase::Live(live)) if live.owner_transport == claim.owner
+        ) {
+            drop(run_revive_hooks(table, &[claim.session]));
+        }
+    }
+    Ok((lease, replaced))
+}
+
+/// Admit one session-requiring call; see [`crate::authority::enter_call`].
+pub(crate) fn begin_call(claim: &SessionClaim<'_>) -> Result<CallLease, DispatchRefusal> {
+    let (lease, _) = claim_episode(claim, Claim::Call)?;
+    Ok(lease.expect("a call claim takes a lease"))
+}
+
+/// Hold a session for work that outlives or runs outside the registry's own
+/// dispatch, with the caller's transport given explicitly.
 pub fn begin_session_dispatch(
     session_id: &str,
     public_label: Option<&str>,
@@ -895,92 +914,19 @@ pub fn begin_session_dispatch(
     implicit: bool,
     transport: SessionTransport,
     client_kind: SessionClientKind,
-) -> Result<SessionDispatchGuard, DispatchRefusal> {
-    begin_session_dispatch_inner(
-        session_id,
+) -> Result<CallLease, DispatchRefusal> {
+    begin_call(&SessionClaim {
+        session: session_id,
         public_label,
-        owner_transport,
+        owner: owner_transport,
         implicit,
         transport,
         client_kind,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn begin_session_dispatch_with_ttl(
-    session_id: &str,
-    public_label: Option<&str>,
-    owner_transport: &str,
-    implicit: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-    idle_ttl: Duration,
-) -> Result<SessionDispatchGuard, DispatchRefusal> {
-    begin_session_dispatch_inner(
-        session_id,
-        public_label,
-        owner_transport,
-        implicit,
-        transport,
-        client_kind,
-        Some(idle_ttl),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn begin_session_dispatch_inner(
-    session_id: &str,
-    public_label: Option<&str>,
-    owner_transport: &str,
-    implicit: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-    idle_ttl: Option<Duration>,
-) -> Result<SessionDispatchGuard, DispatchRefusal> {
-    // A session reclaimed by the idle sweep, named or unnamed, starts a new
-    // lifecycle episode on its owner's next call instead of refusing every
-    // later call, and so does a label whose owner transport has closed, for
-    // any other transport, unless the label was ended with `end_session`. Its
-    // cleanup must have finished first, so snapshots, element tokens, grants,
-    // and recordings from the ended episode stay retired.
-    let claimed = lifecycle().claim(session_id, owner_transport, Claim::Call)?;
-    if claimed == Claimed::Replaces && !retry_session_cleanup(session_id).complete {
-        return Err(DispatchRefusal::CleanupIncomplete);
-    }
-    // Decide and bind in one critical section, so an end cannot land between
-    // the check and the binding and leave an ended id silently recreated.
-    let recreated = {
-        let mut lifecycle = lifecycle();
-        let claimed = lifecycle.claim(session_id, owner_transport, Claim::Call)?;
-        if claimed == Claimed::Replaces && lifecycle.cleanup_pending(session_id) {
-            return Err(DispatchRefusal::CleanupIncomplete);
-        }
-        lifecycle
-            .bind(
-                claimed,
-                session_id,
-                public_label,
-                owner_transport,
-                implicit,
-                transport,
-                client_kind,
-                idle_ttl,
-            )
-            .in_flight += 1;
-        claimed == Claimed::Replaces
-    };
-    if recreated {
-        // Platform overlays keep their own late-command tombstones; clear
-        // them exactly as an explicit start_session revival would.
-        fire_session_revive_for_owner(session_id, owner_transport);
-    }
-    Ok(SessionDispatchGuard {
-        session_id: session_id.to_owned(),
+        idle_ttl: None,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Declare a session without running a call in it.
 pub fn activate_session(
     session_id: &str,
     public_label: Option<&str>,
@@ -988,111 +934,24 @@ pub fn activate_session(
     implicit: bool,
     transport: SessionTransport,
     client_kind: SessionClientKind,
-) -> Result<(), &'static str> {
-    activate_session_inner(
+) -> Result<(), DispatchRefusal> {
+    begin_session_dispatch(
         session_id,
         public_label,
         owner_transport,
         implicit,
         transport,
         client_kind,
-        None,
     )
+    .map(drop)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn activate_session_with_ttl(
-    session_id: &str,
-    public_label: Option<&str>,
-    owner_transport: &str,
-    implicit: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-    idle_ttl: Duration,
-) -> Result<(), &'static str> {
-    activate_session_inner(
-        session_id,
-        public_label,
-        owner_transport,
-        implicit,
-        transport,
-        client_kind,
-        Some(idle_ttl),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn activate_session_inner(
-    session_id: &str,
-    public_label: Option<&str>,
-    owner_transport: &str,
-    implicit: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-    idle_ttl: Option<Duration>,
-) -> Result<(), &'static str> {
-    let mut lifecycle = lifecycle();
-    let claimed = match lifecycle.episodes.get(session_id) {
-        None => Claimed::Fresh,
-        Some(episode) => match episode.live() {
-            None => return Err("session has ended"),
-            Some(live) if live.owner_transport != owner_transport => {
-                return Err("session is not available to this transport");
-            }
-            Some(_) if episode.is_ending() => return Err("session is ending"),
-            Some(_) => Claimed::Held,
-        },
-    };
-    lifecycle.bind(
-        claimed,
-        session_id,
-        public_label,
-        owner_transport,
-        implicit,
-        transport,
-        client_kind,
-        idle_ttl,
-    );
-    Ok(())
-}
-
-/// Atomically declare a lifecycle episode for one authenticated transport.
-///
-/// Unlike calling `revive_session_for_owner` and `activate_session` in two
-/// steps, this does not leave a gap where another transport can claim a
-/// recycled public label after its tombstone is cleared. Cleanup is completed
-/// before the transition, then the claim is rechecked and the new episode
-/// bound in one critical section.
-#[allow(clippy::too_many_arguments)]
-pub fn activate_or_revive_session_for_owner(
-    session_id: &str,
-    public_label: Option<&str>,
-    owner_transport: &str,
-    implicit: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-    idle_ttl: Option<Duration>,
-) -> Result<bool, DispatchRefusal> {
-    let claimed = lifecycle().claim(session_id, owner_transport, Claim::Start)?;
-    if claimed == Claimed::Replaces && !retry_session_cleanup(session_id).complete {
-        return Err(DispatchRefusal::CleanupIncomplete);
-    }
-    let mut lifecycle = lifecycle();
-    let claimed = lifecycle.claim(session_id, owner_transport, Claim::Start)?;
-    if claimed == Claimed::Replaces && lifecycle.cleanup_pending(session_id) {
-        return Err(DispatchRefusal::CleanupIncomplete);
-    }
-    lifecycle.bind(
-        claimed,
-        session_id,
-        public_label,
-        owner_transport,
-        implicit,
-        transport,
-        client_kind,
-        idle_ttl,
-    );
-    Ok(claimed == Claimed::Replaces)
+/// `start_session`: atomically declare or revive an episode for one
+/// authenticated transport. Returns whether it revived an ended one. A public
+/// label is never proof that a new transport owns a prior episode, so nobody
+/// can claim a recycled label between its revival and its binding.
+pub(crate) fn start_session(claim: &SessionClaim<'_>) -> Result<bool, DispatchRefusal> {
+    claim_episode(claim, Claim::Start).map(|(_, revived)| revived)
 }
 
 pub fn session_snapshot(
@@ -1100,8 +959,8 @@ pub fn session_snapshot(
     owner_transport: &str,
     ttl: Duration,
 ) -> Option<LifecycleSessionSnapshot> {
-    let lifecycle = lifecycle();
-    let episode = lifecycle.episodes.get(session_id)?;
+    let table = sessions();
+    let episode = table.episodes.get(session_id)?;
     episode
         .live()
         .filter(|live| live.owner_transport == owner_transport)
@@ -1123,7 +982,7 @@ fn snapshot_of(
         transport: live.transport,
         client_kind: live.client_kind,
         owner_transport: live.owner_transport.clone(),
-        ending: episode.is_ending(),
+        ending: matches!(episode.phase, EpisodePhase::Ending { .. }),
         started_for: live.started_at.elapsed(),
         idle,
         idle_ttl,
@@ -1131,49 +990,398 @@ fn snapshot_of(
     }
 }
 
+pub fn list_session_snapshots(
+    owner_transport: &str,
+    ttl: Duration,
+) -> Vec<LifecycleSessionSnapshot> {
+    snapshots_matching(ttl, |_, live| live.owner_transport == owner_transport)
+}
+
+/// Trusted local-host view scoped to one runtime generation. This is not used
+/// by agent tools; the operator adapter applies redaction before serialization.
+pub fn list_session_snapshots_with_prefix(
+    runtime_prefix: &str,
+    ttl: Duration,
+) -> Vec<LifecycleSessionSnapshot> {
+    snapshots_matching(ttl, |id, _| id.starts_with(runtime_prefix))
+}
+
+fn snapshots_matching(
+    ttl: Duration,
+    keep: impl Fn(&str, &LiveEpisode) -> bool,
+) -> Vec<LifecycleSessionSnapshot> {
+    let table = sessions();
+    let mut live = table
+        .episodes
+        .iter()
+        .filter_map(|(id, episode)| Some((id, episode, episode.live()?)))
+        .filter(|(id, _, live)| keep(id, live))
+        .collect::<Vec<_>>();
+    live.sort_by_key(|(id, _, live)| (live.started_at, *id));
+    live.into_iter()
+        .map(|(id, episode, live)| snapshot_of(id, episode, live, ttl))
+        .collect()
+}
+
 /// Where `session_id`'s lifecycle stands. Protected-resource grants use it to
 /// stay inside the episode they were approved in.
 pub fn episode_status(session_id: &str) -> EpisodeStatus {
-    match lifecycle().episodes.get(session_id) {
-        None => EpisodeStatus::Absent,
-        Some(Episode {
-            id,
-            phase: EpisodePhase::Live(_),
-        }) => EpisodeStatus::Live(*id),
-        Some(Episode {
-            id,
-            phase: EpisodePhase::Ending { .. },
-        }) => EpisodeStatus::Ending(*id),
-        Some(Episode {
-            id,
-            phase: EpisodePhase::Ended { .. },
-        }) => EpisodeStatus::Ended(*id),
+    sessions().status(session_id)
+}
+
+/// Whether `session_id`'s episode has ended. The platform overlays keep their
+/// own render-side tombstone keyed on the same id.
+pub fn is_session_ended(session_id: &str) -> bool {
+    sessions().is_ended(session_id)
+}
+
+/// Whether termination has been requested for a runtime-private lifecycle.
+///
+/// Long-running adapters may use this to relinquish held input before their
+/// lease drops. Cleanup hooks still run only after admitted work has
+/// unwound. This read-only cancellation signal neither grants authority nor
+/// revives a session; callers must use the registry's private id, not a label.
+pub fn is_session_ending(session_id: &str) -> bool {
+    matches!(
+        episode_status(session_id),
+        EpisodeStatus::Ending(_) | EpisodeStatus::Ended(_)
+    )
+}
+
+/// Whether `owner_transport`'s next session-requiring call recreates the
+/// ended lifecycle id instead of being refused: a session of that transport,
+/// named or unnamed, reclaimed only by the idle sweep, or, for any other
+/// transport, a label whose owner transport has since closed and that was
+/// not ended with `end_session`, including one whose tombstone has since
+/// been forgotten. Every other ended id returns `false`, including a label
+/// ended with `end_session` (only `start_session` claims it) and every call
+/// from a closed transport on a label.
+pub fn recreates_on_next_call(session_id: &str, owner_transport: &str) -> bool {
+    matches!(
+        sessions().claim(session_id, owner_transport, Claim::Call),
+        Ok(Claimed::Replaces | Claimed::Fresh)
+    )
+}
+
+/// Why `owner_transport`'s call on an ended session is refused, or `None` when
+/// the session has not ended or the call would recreate it. The same check
+/// admission applies, for callers that refuse before reaching it.
+pub(crate) fn ended_call_refusal(
+    session_id: &str,
+    owner_transport: &str,
+) -> Option<DispatchRefusal> {
+    let table = sessions();
+    if !table.is_ended(session_id) {
+        return None;
+    }
+    table.claim(session_id, owner_transport, Claim::Call).err()
+}
+
+#[doc(hidden)]
+pub fn has_session_activity(session_id: &str) -> bool {
+    sessions().live(session_id).is_some()
+}
+
+#[doc(hidden)]
+pub fn session_idle_duration(session_id: &str) -> Option<Duration> {
+    let table = sessions();
+    Some(table.live(session_id)?.last_activity.elapsed())
+}
+
+/// Number of live lifecycle sessions. Diagnostics only.
+pub fn active_session_count() -> usize {
+    sessions().ids(|_, episode| episode.live().is_some()).len()
+}
+
+/// Whether `id` is a real, trackable session id (not the anonymous fallback).
+fn is_trackable(id: &str) -> bool {
+    !id.is_empty() && id != "default"
+}
+
+/// The runtime generation and public label inside a runtime-private id.
+fn split_runtime_id(session_id: &str) -> Option<(&str, &str)> {
+    let (scope, label) = session_id.strip_prefix("__cua_runtime_")?.split_once(':')?;
+    (scope.len() == 32 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some((scope, label))
+}
+
+pub(crate) fn public_session_label(session_id: &str) -> &str {
+    split_runtime_id(session_id).map_or(session_id, |(_, label)| label)
+}
+
+/// One request to end a session.
+#[derive(Clone, Copy)]
+struct End<'a> {
+    reason: SessionEndReason,
+    /// Whether an `end_session` asked for it.
+    explicit: bool,
+    /// End only an episode this transport still holds, live or dormant.
+    bound_to: Option<&'a str>,
+    /// The idle sweep's test, repeated where the episode ends.
+    idle: Option<IdleCheck>,
+}
+
+impl End<'_> {
+    const EXPLICIT: Self = Self {
+        explicit: true,
+        ..Self::because(SessionEndReason::Explicit)
+    };
+
+    const fn because(reason: SessionEndReason) -> Self {
+        Self {
+            reason,
+            explicit: false,
+            bound_to: None,
+            idle: None,
+        }
+    }
+
+    /// A session reclaimed for inactivity is recreated on its owner's next
+    /// call. Any other end keeps the resurrection guard until an explicit
+    /// `start_session`, except that a label not ended with `end_session` is
+    /// released to other transports once its owner transport closes.
+    fn ended_by(&self) -> EndedBy {
+        if self.reason == SessionEndReason::IdleTimeout {
+            EndedBy::Idle
+        } else if self.explicit {
+            EndedBy::Explicit
+        } else {
+            EndedBy::TransportClosed
+        }
     }
 }
 
-fn session_owner_matches(session_id: &str, owner_transport: &str) -> bool {
-    lifecycle()
+/// The idle sweep's test for one live episode. Admitted work keeps a session
+/// alive however old its last use is.
+#[derive(Debug, Clone, Copy)]
+struct IdleCheck {
+    now: Instant,
+    default_ttl: Duration,
+}
+
+impl IdleCheck {
+    fn expired(self, live: &LiveEpisode) -> bool {
+        // A use after the sweep's `now` is fresh even under a zero TTL.
+        live.in_flight == 0
+            && self
+                .now
+                .checked_duration_since(live.last_activity)
+                .is_some_and(|idle| idle >= live.idle_ttl.unwrap_or(self.default_ttl))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndTransition {
+    /// The idle sweep's candidate was used, or ended, after it was picked, or
+    /// an owner-bound end found the episode held by another transport, or a
+    /// call is in flight; the last such call finishes the end.
+    StillLive,
+    /// The episode's first end.
+    First,
+    /// The episode had already ended.
+    Again,
+}
+
+/// Atomically end a live episode, record why, and register the cleanup the
+/// transition needs, or defer the end behind the calls in flight.
+///
+/// Hooks run after this short critical section. Keeping this transition under
+/// the lock that admission takes prevents a racing first action from
+/// recreating an episode immediately before or after termination, and a
+/// revival from slipping in before the cleanup it would have to wait for.
+fn mark_session_ended(session_id: &str, end: End<'_>) -> EndTransition {
+    if !is_trackable(session_id) {
+        return EndTransition::StillLive;
+    }
+    // Declared before the lock, so replaced callbacks drop after it.
+    let _replaced: Option<Cleanup>;
+    let mut table = settled_sessions();
+    let table = &mut *table;
+    let mut cleanup = Cleanup {
+        reason: end.reason,
+        remaining: table.end_hooks(),
+        failures: Vec::new(),
+        running: false,
+    };
+    let episode = table.episodes.get_mut(session_id);
+    let owner = episode.as_ref().and_then(|episode| episode.owner());
+    if end.bound_to.is_some() && owner != end.bound_to {
+        return EndTransition::StillLive;
+    }
+    // The sweep's idle decision and the end share this critical section, so
+    // a call that started and finished after the sweep picked the session
+    // keeps it alive.
+    let live = episode.as_ref().and_then(|episode| episode.live());
+    if end
+        .idle
+        .is_some_and(|idle| !live.is_some_and(|live| idle.expired(live)))
+    {
+        return EndTransition::StillLive;
+    }
+    if live.is_some_and(|live| live.in_flight > 0) {
+        episode.expect("a live episode exists").defer_end(&end);
+        return EndTransition::StillLive;
+    }
+    if let Some(Episode {
+        phase:
+            EpisodePhase::Ended {
+                by,
+                cleanup: pending,
+                ..
+            },
+        ..
+    }) = episode
+    {
+        let dormant = *by == EndedBy::Idle && end.reason != SessionEndReason::IdleTimeout;
+        // A later end_session also keeps the label from being released.
+        if dormant || end.explicit {
+            *by = end.ended_by();
+        }
+        // A terminal end after an idle end reruns every hook with its own
+        // reason. An idle run still in flight keeps `running` and picks up
+        // the rerun.
+        if dormant {
+            cleanup.running = pending.as_ref().is_some_and(|pending| pending.running);
+            _replaced = pending.replace(cleanup);
+        }
+        return EndTransition::Again;
+    }
+    let owner = owner.map(str::to_owned);
+    let id = match episode {
+        Some(episode) => episode.id,
+        None => EpisodeId(table.next_id()),
+    };
+    let phase = EpisodePhase::Ended {
+        by: end.ended_by(),
+        owner,
+        cleanup: Some(cleanup),
+    };
+    table
         .episodes
-        .get(session_id)
-        .is_some_and(|episode| episode.owner() == Some(owner_transport))
+        .insert(session_id.to_owned(), Episode { id, phase });
+    EndTransition::First
+}
+
+/// Retry only the cleanup hooks that have not yet succeeded for this ended
+/// lifecycle episode. Panics are converted to structured failures so another
+/// explicit end can retry them instead of losing cleanup state.
+pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
+    let (mut reason, mut work) = {
+        let mut table = sessions();
+        let Some(Some(cleanup)) = table.cleanup_mut(session_id) else {
+            return SessionCleanupReport::COMPLETE;
+        };
+        if cleanup.running {
+            return cleanup.report();
+        }
+        cleanup.running = true;
+        (cleanup.reason, std::mem::take(&mut cleanup.remaining))
+    };
+    loop {
+        let mut failed = Vec::new();
+        for hook in work {
+            // Hooks are synchronous and may take seconds (a browser hook walks
+            // the browser's UI to turn remote debugging back off). Callers run
+            // on async workers, so keep the runtime's sockets and timers going
+            // meanwhile.
+            let result = crate::blocking::run_blocking_section(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (hook.run)(session_id)))
+            });
+            if let Err(error) = result.unwrap_or_else(|_| Err("cleanup hook panicked".into())) {
+                failed.push((hook, error));
+            }
+        }
+        let mut table = sessions();
+        let Some(slot) = table.cleanup_mut(session_id) else {
+            return SessionCleanupReport::COMPLETE;
+        };
+        let cleanup = slot.as_mut().expect("the cleanup slot is filled");
+        if cleanup.reason != reason {
+            // A terminal end arrived while these idle hooks ran: run its
+            // hooks before anyone may revive the session.
+            reason = cleanup.reason;
+            work = std::mem::take(&mut cleanup.remaining);
+            continue;
+        }
+        (cleanup.remaining, cleanup.failures) = failed
+            .into_iter()
+            .map(|(hook, error)| {
+                let name = hook.name.clone();
+                (hook, SessionCleanupFailure { hook: name, error })
+            })
+            .unzip();
+        cleanup.running = false;
+        let report = cleanup.report();
+        if report.complete {
+            *slot = None;
+        }
+        return report;
+    }
+}
+
+/// Why the session ended, while its cleanup hooks run or have unfinished
+/// work. A hook reads this to keep state that outlives an idle end; a later
+/// terminal end runs the hooks again with its own reason.
+pub fn session_end_reason(session_id: &str) -> Option<SessionEndReason> {
+    sessions().cleanup(session_id).map(|cleanup| cleanup.reason)
+}
+
+/// Inspect cleanup progress without starting another attempt.
+///
+/// Lifecycle tools use this after requesting an end so one public call runs
+/// each unfinished hook at most once. A later explicit `end_session` call is
+/// the bounded retry boundary for hooks that failed.
+pub fn session_cleanup_status(session_id: &str) -> SessionCleanupReport {
+    sessions()
+        .cleanup(session_id)
+        .map_or(SessionCleanupReport::COMPLETE, Cleanup::report)
+}
+
+/// End a session if [`mark_session_ended`] lets it end now, then run its
+/// cleanup. A later end only retries hooks that have not succeeded.
+fn finish_session_end(session_id: &str, end: End<'_>) -> EndTransition {
+    let transition = mark_session_ended(session_id, end);
+    if transition != EndTransition::StillLive {
+        let _ = retry_session_cleanup(session_id);
+    }
+    transition
+}
+
+/// End a session for a reason nobody gave. Returns
+/// `true` only for the first end of the episode.
+pub fn fire_session_end(session_id: &str) -> bool {
+    finish_session_end(session_id, End::because(SessionEndReason::Unknown)) == EndTransition::First
+}
+
+/// End a session explicitly (the `end_session` tool / `session end` CLI verb):
+/// run every cleanup hook (overlay remove, recording stop, config-override
+/// clear) once its in-flight calls have finished. Idempotent, and a no-op for
+/// the anonymous fallback. A label ended this way stays refused for ordinary
+/// calls until a `start_session`, also after its owner transport closes.
+pub fn end_session(session_id: &str) {
+    finish_session_end(session_id, End::EXPLICIT);
 }
 
 /// End a lifecycle episode only when it belongs to the authenticated
 /// transport. Returns `false` for unknown and foreign ids alike so callers can
 /// provide one non-enumerating response.
 pub fn end_session_for_owner(session_id: &str, owner_transport: &str) -> bool {
-    if !session_owner_matches(session_id, owner_transport) {
-        return false;
+    let held = sessions()
+        .episodes
+        .get(session_id)
+        .is_some_and(|episode| episode.owner() == Some(owner_transport));
+    if held {
+        // Bound to the checked owner, so a release and another transport's
+        // claim landing in between leave the new episode alone.
+        finish_session_end(
+            session_id,
+            End {
+                bound_to: Some(owner_transport),
+                ..End::EXPLICIT
+            },
+        );
     }
-    // Bound to the checked owner, so a release and another transport's claim
-    // landing between the check and the end leave the new episode alone.
-    end_session_with_reason(
-        session_id,
-        SessionEndReason::Explicit,
-        true,
-        Some(owner_transport),
-    );
-    true
+    held
 }
 
 /// End every driver session a trusted transport adapter's session owns,
@@ -1200,44 +1408,6 @@ pub fn end_trusted_adapter_transport(transport_session: &str) -> usize {
     )
 }
 
-pub fn list_session_snapshots(
-    owner_transport: &str,
-    ttl: Duration,
-) -> Vec<LifecycleSessionSnapshot> {
-    snapshots_matching(ttl, |_, live| live.owner_transport == owner_transport)
-}
-
-/// Trusted local-host view scoped to one runtime generation. This is not used
-/// by agent tools; the operator adapter applies redaction before serialization.
-pub fn list_session_snapshots_with_prefix(
-    runtime_prefix: &str,
-    ttl: Duration,
-) -> Vec<LifecycleSessionSnapshot> {
-    snapshots_matching(ttl, |id, _| id.starts_with(runtime_prefix))
-}
-
-fn snapshots_matching(
-    ttl: Duration,
-    keep: impl Fn(&str, &LiveEpisode) -> bool,
-) -> Vec<LifecycleSessionSnapshot> {
-    let lifecycle = lifecycle();
-    let mut snapshots = lifecycle
-        .episodes
-        .iter()
-        .filter_map(|(id, episode)| {
-            let live = episode.live().filter(|live| keep(id, live))?;
-            Some((live.started_at, snapshot_of(id, episode, live, ttl)))
-        })
-        .collect::<Vec<_>>();
-    snapshots.sort_by(|(a_started, a), (b_started, b)| {
-        (a_started, &a.runtime_id).cmp(&(b_started, &b.runtime_id))
-    });
-    snapshots
-        .into_iter()
-        .map(|(_, snapshot)| snapshot)
-        .collect()
-}
-
 /// End every session an owner transport holds because that transport has
 /// closed. The labels it owned are released once their episodes end: another
 /// transport's next call starts a fresh episode, except on a label it ended
@@ -1248,27 +1418,34 @@ fn snapshots_matching(
 pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -> usize {
     forget_released_tombstones();
     let ids = {
-        let mut lifecycle = lifecycle();
+        let mut table = sessions();
         // Refuse the owner before ending what it holds, so a call it sent
         // before closing cannot bind a new episode while the ends below run.
         if is_trackable(owner_transport) {
-            lifecycle
+            table
                 .closed_transports
                 .insert(owner_transport.to_owned(), Instant::now());
         }
-        let mut ids = lifecycle.live_ids(|_, live| live.owner_transport == owner_transport);
-        ids.extend(lifecycle.dormant_ids(|_, owner| owner == Some(owner_transport)));
-        ids
+        table.ids(|_, episode| {
+            episode.owner() == Some(owner_transport)
+                && (episode.live().is_some() || episode.is_dormant())
+        })
     };
     // Each end is bound to this owner, so a label another transport claims
     // in between is not ended by the loop.
     for id in &ids {
-        end_session_with_reason(id, reason, false, Some(owner_transport));
+        finish_session_end(
+            id,
+            End {
+                bound_to: Some(owner_transport),
+                ..End::because(reason)
+            },
+        );
     }
     ids.len()
 }
 
-/// Forget every tombstone [`Lifecycle::released_tombstones`] proves
+/// Forget every tombstone [`SessionTable::is_released_tombstone`] proves
 /// redundant, and the closed owners nothing names any more. Released labels
 /// then no longer accumulate; tombstones of labels ended with `end_session`
 /// and of closed transports' unnamed ids are kept.
@@ -1278,37 +1455,28 @@ pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -
 /// them. Platform render-side tombstones keyed on the id are dropped before
 /// any call can find the id absent and start a fresh episode without a
 /// revival, so that episode's first cursor command reaches the renderer
-/// after the revival. The end-order lock is held throughout, so no end can
-/// change an ended episode in between; a claim that replaces one in the
-/// meantime leaves it live, and it is not forgotten.
+/// after the revival. No end can change an ended episode in between; a claim
+/// that replaces one in the meantime leaves it live, and it is not forgotten.
 pub(crate) fn forget_released_tombstones() -> usize {
-    let registered = revive_hooks()
-        .lock()
-        .unwrap()
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
-    let _ends = end_order();
-    let candidates = lifecycle().released_tombstones(Instant::now());
-    for id in &candidates {
-        for hook in &registered {
-            hook(id.as_str());
-        }
-    }
-    let mut lifecycle = lifecycle();
+    let table = settled_sessions();
+    let now = Instant::now();
+    let candidates = table.ids(|id, episode| table.is_released_tombstone(id, episode, now));
+    let _revival = run_revive_hooks(table, &candidates);
+    let mut table = sessions();
+    let table = &mut *table;
     let now = Instant::now();
     let mut forgotten = 0;
     for id in &candidates {
-        let still_released = lifecycle
+        if table
             .episodes
             .get(id)
-            .is_some_and(|episode| lifecycle.is_released_tombstone(id, episode, now));
-        if still_released {
-            lifecycle.episodes.remove(id);
+            .is_some_and(|episode| table.is_released_tombstone(id, episode, now))
+        {
+            table.episodes.remove(id);
             forgotten += 1;
         }
     }
-    lifecycle.forget_closed_owners(now);
+    forget_closed_owners(&table.episodes, &mut table.closed_transports, now);
     forgotten
 }
 
@@ -1316,648 +1484,25 @@ pub(crate) fn forget_released_tombstones() -> usize {
 /// test can reach the point where its tombstones may be forgotten.
 #[cfg(test)]
 pub(crate) fn age_closed_transport_past_grace(owner_transport: &str) {
-    let mut lifecycle = lifecycle();
-    let closed_at = lifecycle
+    let mut table = sessions();
+    let closed_at = table
         .closed_transports
         .get_mut(owner_transport)
         .expect("the transport has closed");
     *closed_at = Instant::now().checked_sub(CLOSED_OWNER_GRACE).unwrap();
 }
 
-/// Whether `id` is a real, trackable session id (not the anonymous fallback).
-fn is_trackable(id: &str) -> bool {
-    !id.is_empty() && id != "default"
-}
-
-/// Begin bounded observation for a known tool call carrying a public,
-/// caller-declared `session`. Reserved `_session_id` fallbacks and anonymous
-/// identities are deliberately ignored.
-pub fn begin_tool_call(
-    tool_name: &str,
-    args: &serde_json::Value,
-    known_tool: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-) -> Option<SessionToolContext> {
-    begin_tool_call_with_state(tool_name, args, known_tool, transport, client_kind, None)
-}
-
-/// Begin observation with a runtime-owner-provided view of session
-/// state. Runtime owners use this seam because their mutable scope and
-/// tombstone state is keyed by a private runtime generation, while telemetry
-/// must continue to report the caller's stable public session label.
-pub fn begin_tool_call_with_state(
-    tool_name: &str,
-    args: &serde_json::Value,
-    known_tool: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-    observed_state: Option<SessionObservationState>,
-) -> Option<SessionToolContext> {
-    if !known_tool {
-        return None;
-    }
-    let session_id = ["session", "_session_id"].into_iter().find_map(|key| {
-        args.get(key)
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| is_trackable(id))
-    })?;
-    let is_start = tool_name == "start_session";
-    let is_end = tool_name == "end_session";
-    let ended = observed_state
-        .map(|state| state.ended)
-        .unwrap_or_else(|| is_session_ended(session_id));
-    let revived = is_start && ended;
-    if ended && !is_start {
-        return None;
-    }
-
-    let capture_modality = capture_modality_for(tool_name, args);
-    if !is_end {
-        if let Some(observer) = SESSION_OBSERVER.get() {
-            observer.on_session_started(
-                session_id,
-                SessionStartObservation {
-                    declaration: if is_start {
-                        SessionDeclaration::StartSession
-                    } else {
-                        SessionDeclaration::ImplicitFirstAction
-                    },
-                    revived,
-                    transport,
-                    client_kind,
-                },
-            );
-        }
-    }
-
-    SESSION_OBSERVER.get().map(|_| SessionToolContext {
-        session_id: session_id.to_owned(),
-        transport,
-        computer_action: crate::server::is_computer_action(tool_name),
-        capture_modality,
-    })
-}
-
-fn capture_modality_for(tool_name: &str, args: &serde_json::Value) -> Option<CaptureModality> {
-    if let Some(kind) = args
-        .get("target")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|target| target.get("kind"))
-        .and_then(serde_json::Value::as_str)
-    {
-        return match kind {
-            "window" => Some(CaptureModality::Window),
-            "desktop" => Some(CaptureModality::Desktop),
-            _ => None,
-        };
-    }
-    if let Some(scope) = args.get("scope").and_then(serde_json::Value::as_str) {
-        return match scope {
-            "window" => Some(CaptureModality::Window),
-            "desktop" => Some(CaptureModality::Desktop),
-            _ => None,
-        };
-    }
-    if args.get("pid").is_some_and(serde_json::Value::is_number)
-        || args
-            .get("window_id")
-            .is_some_and(serde_json::Value::is_number)
-    {
-        return Some(CaptureModality::Window);
-    }
-    match tool_name {
-        "get_window_state" => Some(CaptureModality::Window),
-        "get_desktop_state" => Some(CaptureModality::Desktop),
-        _ => None,
-    }
-}
-
-/// Taken by every end before it marks an episode ended, and held by
-/// [`fire_session_revive_for_owner`] across its callbacks. Always taken
-/// before the lifecycle lock, never while holding it.
-static END_ORDER: Mutex<()> = Mutex::new(());
-
-fn end_order() -> MutexGuard<'static, ()> {
-    END_ORDER.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn hooks() -> &'static Mutex<HashMap<u64, RegisteredSessionEndHook>> {
-    SESSION_END_HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn revive_hooks() -> &'static Mutex<HashMap<u64, SessionReviveHook>> {
-    SESSION_REVIVE_HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Terminally suspend authorization for one private runtime generation.
-///
-/// The opaque scope is generated inside Cua and is never accepted from a
-/// public tool argument.
-pub fn suspend_runtime_scope(runtime_scope: &str) -> bool {
-    lifecycle()
-        .suspended_runtime_scopes
-        .insert(runtime_scope.to_owned())
-}
-
-pub fn is_runtime_scope_suspended(runtime_scope: &str) -> bool {
-    lifecycle().suspended_runtime_scopes.contains(runtime_scope)
-}
-
-/// Forget a suspend latch only when its owning runtime is being destroyed.
-pub fn forget_suspended_runtime_scope(runtime_scope: &str) -> bool {
-    lifecycle().suspended_runtime_scopes.remove(runtime_scope)
-}
-
-pub(crate) fn public_session_label(session_id: &str) -> &str {
-    let Some(rest) = session_id.strip_prefix("__cua_runtime_") else {
-        return session_id;
-    };
-    let Some((scope, public)) = rest.split_once(':') else {
-        return session_id;
-    };
-    if scope.len() == 32 && scope.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        public
-    } else {
-        session_id
-    }
-}
-
-/// Register a callback invoked with the disconnecting `session_id` whenever a
-/// session ends (graceful proxy EOF → daemon `session_end`). Each platform
-/// registers its session-scoped cleanup here once at startup. Idempotency and
-/// "unknown session id" tolerance are the hook's responsibility — `session_end`
-/// fires once per proxy exit, but a hook should treat a clear of an unseen id
-/// as a no-op.
-pub fn register_session_end_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
-    std::mem::forget(register_scoped_session_end_hook(hook));
-}
-
-/// Register a runtime-owned cleanup hook. Dropping the returned guard removes
-/// the callback, preventing create/shutdown cycles from accumulating stale
-/// platform and browser hooks.
-pub fn register_scoped_session_end_hook(
-    hook: impl Fn(&str) + Send + Sync + 'static,
-) -> SessionEndHookRegistration {
-    register_scoped_fallible_session_end_hook("session_state", move |session_id| {
-        hook(session_id);
-        Ok(())
-    })
-}
-
-/// Register a named cleanup hook whose failure is retained for bounded retry.
-/// A successful hook is never run twice for the same lifecycle episode.
-pub fn register_scoped_fallible_session_end_hook(
-    name: impl Into<String>,
-    hook: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
-) -> SessionEndHookRegistration {
-    let id = NEXT_SESSION_END_HOOK_ID.fetch_add(1, Ordering::Relaxed);
-    hooks().lock().unwrap().insert(
-        id,
-        RegisteredSessionEndHook {
-            name: name.into(),
-            callback: Arc::new(hook),
-        },
-    );
-    SessionEndHookRegistration { id }
-}
-
-pub struct SessionEndHookRegistration {
-    id: u64,
-}
-
-impl Drop for SessionEndHookRegistration {
-    fn drop(&mut self) {
-        hooks().lock().unwrap().remove(&self.id);
-    }
-}
-
-/// Register a runtime-owned callback for a successful revival, and for an
-/// ended id whose tombstone is forgotten once its owner transport is gone.
-/// Either way the id is no longer ended. Dropping the returned guard removes
-/// the callback.
-pub fn register_scoped_session_revive_hook(
-    hook: impl Fn(&str) + Send + Sync + 'static,
-) -> SessionReviveHookRegistration {
-    let id = NEXT_SESSION_REVIVE_HOOK_ID.fetch_add(1, Ordering::Relaxed);
-    revive_hooks().lock().unwrap().insert(id, Arc::new(hook));
-    SessionReviveHookRegistration { id }
-}
-
-pub struct SessionReviveHookRegistration {
-    id: u64,
-}
-
-impl Drop for SessionReviveHookRegistration {
-    fn drop(&mut self) {
-        revive_hooks().lock().unwrap().remove(&self.id);
-    }
-}
-
-/// owned by the same transport. Holding the end-order lock across callbacks
-/// orders a racing end after revival, so its cleanup cannot be followed by a
-/// late overlay resurrection. The lifecycle lock itself is released first,
-/// so a callback may still read session state.
-pub fn fire_session_revive_for_owner(session_id: &str, owner_transport: &str) -> bool {
-    let registered = revive_hooks()
-        .lock()
-        .unwrap()
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
-    let _ends = end_order();
-    if !lifecycle().episodes.get(session_id).is_some_and(|episode| {
-        matches!(&episode.phase, EpisodePhase::Live(live) if live.owner_transport == owner_transport)
-    }) {
-        return false;
-    }
-    for hook in registered {
-        hook(session_id);
-    }
-    true
-}
-
-#[doc(hidden)]
-pub fn session_end_hook_count() -> usize {
-    hooks().lock().unwrap().len()
-}
-
-/// Release process-global session storage after the standalone daemon has
-/// stopped all connection tasks and destroyed its only SDK runtime.
-#[doc(hidden)]
-pub fn release_process_state_for_shutdown() {
-    if let Some(readers) = CURSOR_OUTCOME_READERS.get() {
-        let mut readers = readers.lock().unwrap();
-        readers.clear();
-        readers.shrink_to_fit();
-    }
-    if let Some(readers) = RECORDING_STATE_READERS.get() {
-        let mut readers = readers.lock().unwrap();
-        readers.clear();
-        readers.shrink_to_fit();
-    }
-    if let Some(registered) = SESSION_END_HOOKS.get() {
-        let mut registered = registered.lock().unwrap();
-        registered.clear();
-        registered.shrink_to_fit();
-    }
-    if let Some(registered) = SESSION_REVIVE_HOOKS.get() {
-        let mut registered = registered.lock().unwrap();
-        registered.clear();
-        registered.shrink_to_fit();
-    }
-    if let Some(lifecycle) = LIFECYCLE.get() {
-        let mut lifecycle = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
-        // Episode ids stay monotonic for the life of the process.
-        *lifecycle = Lifecycle {
-            next_episode: lifecycle.next_episode,
-            ..Lifecycle::default()
-        };
-        lifecycle.episodes.shrink_to_fit();
-        lifecycle.closed_transports.shrink_to_fit();
-        lifecycle.suspended_runtime_scopes.shrink_to_fit();
-    }
-}
-
-/// Fan a session-end out to every registered cleanup hook. Called by the daemon
-/// on control-connection EOF (the reaper) and by the legacy `session_end` method
-/// arm. Idempotent: the FIRST fire for a given `session_id` runs every hook; any
-/// later fire for the same id is a no-op. This dedupes the EOF path against a
-/// stray legacy `session_end` (mixed-version rollout) so cursor-remove +
-/// recording-stop run exactly once. Returns `true` only for that first fire;
-/// later calls return `false`. The first fire still returns `true` when no
-/// hooks are registered.
-pub fn fire_session_end(session_id: &str) -> bool {
-    fire_session_end_for_owner(session_id, None)
-}
-
-fn fire_session_end_for_owner(session_id: &str, owner_transport: Option<&str>) -> bool {
-    let transition = mark_session_ended(
-        session_id,
-        owner_transport,
-        SessionEndReason::Unknown,
-        false,
-        None,
-        None,
-    );
-    let _ = retry_session_cleanup(session_id);
-    transition == EndTransition::First
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndTransition {
-    /// The idle sweep's candidate was used, or ended, after it was picked, or
-    /// an owner-bound end found the episode held by another transport, or a
-    /// call was admitted after the end decided; that call finishes it.
-    StillLive,
-    /// The episode's first end.
-    First,
-    /// A terminal end of a session the idle sweep had left dormant.
-    TerminalAfterIdle,
-    /// Already ended; nothing new to clean up.
-    Repeat,
-}
-
-/// Atomically end a live episode, record why, and register the cleanup the
-/// transition needs.
-///
-/// Hooks run after this short critical section. Keeping this transition under
-/// the lifecycle lock that dispatch admission takes prevents a racing first
-/// action from recreating an episode immediately before or after termination,
-/// and a revival from slipping in before the cleanup it would have to wait
-/// for.
-fn mark_session_ended(
-    session_id: &str,
-    owner_transport: Option<&str>,
-    reason: SessionEndReason,
-    explicit: bool,
-    bound_to: Option<&str>,
-    idle: Option<IdleCheck>,
-) -> EndTransition {
-    let _ends = end_order();
-    let mut lifecycle = lifecycle();
-    let lifecycle = &mut *lifecycle;
-    let episode = lifecycle.episodes.get_mut(session_id);
-    // An end bound to an owner ends only an episode that owner still holds,
-    // live or dormant.
-    if let Some(bound) = bound_to {
-        if !episode
-            .as_ref()
-            .is_some_and(|episode| episode.owner() == Some(bound))
-        {
-            return EndTransition::StillLive;
-        }
-    }
-    let live = episode.as_ref().and_then(|episode| episode.live());
-    // The sweep's idle decision and the end share this critical section, so
-    // a call that started and finished after the sweep picked the session
-    // keeps it alive.
-    if idle.is_some_and(|idle| !live.is_some_and(|live| idle.expired(live))) {
-        return EndTransition::StillLive;
-    }
-    let registered_hooks = || {
-        let mut registered = hooks()
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, hook)| (*id, hook.clone()))
-            .collect::<Vec<_>>();
-        registered.sort_by_key(|(id, _)| *id);
-        registered
-    };
-    match episode {
-        // A call admitted after the end released this lock owns the session
-        // now; its guard drop finishes the end.
-        Some(episode) if episode.live().is_some_and(|live| live.in_flight > 0) => {
-            episode.defer_end(reason, explicit);
-            EndTransition::StillLive
-        }
-        Some(Episode {
-            phase: EpisodePhase::Ended { by, cleanup, .. },
-            ..
-        }) => {
-            let transition = if *by == EndedBy::Idle && reason != SessionEndReason::IdleTimeout {
-                *by = if explicit {
-                    EndedBy::Explicit
-                } else {
-                    EndedBy::TransportClosed
-                };
-                EndTransition::TerminalAfterIdle
-            } else {
-                // A later end_session also keeps the label from being
-                // released.
-                if explicit {
-                    *by = EndedBy::Explicit;
-                }
-                EndTransition::Repeat
-            };
-            if transition == EndTransition::TerminalAfterIdle {
-                restart_cleanup(cleanup, reason, registered_hooks());
-            }
-            transition
-        }
-        episode => {
-            // A session reclaimed for inactivity is recreated on its owner's
-            // next call. Any other end keeps the resurrection guard until an
-            // explicit start_session, except that a label not ended with
-            // end_session is released to other transports once its owner
-            // transport closes.
-            let (id, owner) = match episode {
-                Some(episode) => (episode.id, episode.owner().map(str::to_owned)),
-                None => (lifecycle.next_episode_id(), None),
-            };
-            let by = if reason == SessionEndReason::IdleTimeout {
-                EndedBy::Idle
-            } else if explicit {
-                EndedBy::Explicit
-            } else {
-                EndedBy::TransportClosed
-            };
-            let mut cleanup = Cleanup::Done;
-            restart_cleanup(&mut cleanup, reason, registered_hooks());
-            lifecycle.episodes.insert(
-                session_id.to_owned(),
-                Episode {
-                    id,
-                    phase: EpisodePhase::Ended {
-                        by,
-                        owner: owner_transport.map(str::to_owned).or(owner),
-                        cleanup,
-                    },
-                },
-            );
-            EndTransition::First
-        }
-    }
-}
-
-/// A terminal end after an idle end reruns every hook with its own reason.
-/// An idle run still in flight keeps `running` and picks up the rerun.
-fn restart_cleanup(
-    cleanup: &mut Cleanup,
-    reason: SessionEndReason,
-    hooks: Vec<(u64, RegisteredSessionEndHook)>,
-) {
-    match cleanup {
-        Cleanup::Pending(progress) => {
-            progress.reason = reason;
-            progress.hooks = hooks;
-            progress.completed.clear();
-            progress.failures.clear();
-        }
-        Cleanup::Done => {
-            *cleanup = Cleanup::Pending(SessionCleanupProgress {
-                reason,
-                hooks,
-                completed: HashSet::new(),
-                failures: Vec::new(),
-                running: false,
-            });
-        }
-    }
-}
-
-/// Retry only the cleanup hooks that have not yet succeeded for this ended
-/// lifecycle episode. Panics are converted to structured failures so another
-/// explicit end can retry them instead of losing cleanup state.
-pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
-    let complete = || SessionCleanupReport {
-        complete: true,
-        in_progress: false,
-        failures: Vec::new(),
-    };
-    let (mut reason, mut work) = {
-        let mut lifecycle = lifecycle();
-        let Some(progress) = lifecycle
-            .episodes
-            .get_mut(session_id)
-            .and_then(Episode::cleanup_mut)
-        else {
-            return complete();
-        };
-        if progress.running {
-            return SessionCleanupReport {
-                complete: false,
-                in_progress: true,
-                failures: progress.failures.clone(),
-            };
-        }
-        progress.running = true;
-        (
-            progress.reason,
-            progress
-                .hooks
-                .iter()
-                .filter(|(id, _)| !progress.completed.contains(id))
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
-    };
-
-    let mut successes = Vec::new();
-    let mut failures = Vec::new();
-    let mut lifecycle = loop {
-        for (id, hook) in work {
-            // Hooks are synchronous and may take seconds (a browser hook walks
-            // the browser's UI to turn remote debugging back off). Callers run
-            // on async workers, so keep the runtime's sockets and timers going
-            // meanwhile.
-            let result = crate::blocking::run_blocking_section(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (hook.callback)(session_id)
-                }))
-            });
-            match result {
-                Ok(Ok(())) => successes.push(id),
-                Ok(Err(error)) => failures.push(SessionCleanupFailure {
-                    hook: hook.name,
-                    error,
-                }),
-                Err(_) => failures.push(SessionCleanupFailure {
-                    hook: hook.name,
-                    error: "cleanup hook panicked".into(),
-                }),
-            }
-        }
-        let mut lifecycle = lifecycle();
-        match lifecycle
-            .episodes
-            .get_mut(session_id)
-            .and_then(Episode::cleanup_mut)
-        {
-            // A terminal end arrived while these idle hooks ran: run its
-            // hooks before anyone may revive the session.
-            Some(progress) if progress.reason != reason => {
-                reason = progress.reason;
-                work = progress.hooks.clone();
-                successes.clear();
-                failures.clear();
-            }
-            _ => break lifecycle,
-        }
-    };
-    let Some(episode) = lifecycle.episodes.get_mut(session_id) else {
-        return complete();
-    };
-    let EpisodePhase::Ended { cleanup, .. } = &mut episode.phase else {
-        return complete();
-    };
-    let Cleanup::Pending(progress) = cleanup else {
-        return complete();
-    };
-    progress.completed.extend(successes);
-    progress.failures = failures;
-    progress.running = false;
-    let report = SessionCleanupReport {
-        complete: progress.completed.len() == progress.hooks.len(),
-        in_progress: false,
-        failures: progress.failures.clone(),
-    };
-    if report.complete {
-        *cleanup = Cleanup::Done;
-    }
-    report
-}
-
-/// Why the session ended, while its cleanup hooks run or have unfinished
-/// work. A hook reads this to keep state that outlives an idle end; a later
-/// terminal end runs the hooks again with its own reason.
-pub fn session_end_reason(session_id: &str) -> Option<SessionEndReason> {
-    lifecycle()
-        .episodes
-        .get_mut(session_id)
-        .and_then(Episode::cleanup_mut)
-        .map(|progress| progress.reason)
-}
-
-/// Inspect cleanup progress without starting another attempt.
-///
-/// Lifecycle tools use this after requesting an end so one public call runs
-/// each unfinished hook at most once. A later explicit `end_session` call is
-/// the bounded retry boundary for hooks that failed.
-pub fn session_cleanup_status(session_id: &str) -> SessionCleanupReport {
-    let mut lifecycle = lifecycle();
-    let Some(progress) = lifecycle
-        .episodes
-        .get_mut(session_id)
-        .and_then(Episode::cleanup_mut)
-    else {
-        return SessionCleanupReport {
-            complete: true,
-            in_progress: false,
-            failures: Vec::new(),
-        };
-    };
-    SessionCleanupReport {
-        complete: progress.completed.len() == progress.hooks.len(),
-        in_progress: progress.running,
-        failures: progress.failures.clone(),
-    }
-}
-
-/// Revoke every currently tracked session. This is intentionally callable by
-/// a local operator control path without requiring an authorization grant:
-/// revocation can only remove authority, never create it.
-pub fn revoke_all_sessions() -> usize {
-    revoke_sessions_matching(|_| true)
-}
-
-/// Revoke only sessions owned by one runtime-private namespace.
+/// Revoke only sessions owned by one runtime-private namespace. A local
+/// operator may call it without an authorization grant: revocation can only
+/// remove authority, never create it.
 pub fn revoke_sessions_with_prefix(prefix: &str) -> usize {
-    revoke_sessions_matching(|session| session.starts_with(prefix))
-}
-
-fn revoke_sessions_matching(keep: impl Fn(&str) -> bool) -> usize {
-    let sessions = {
-        let lifecycle = lifecycle();
-        let mut sessions = lifecycle.live_ids(|session, _| keep(session));
-        sessions.extend(lifecycle.dormant_ids(|session, _| keep(session)));
-        sessions
-    };
-    for session in &sessions {
-        end_session(session);
+    let ids = sessions().ids(|id, episode| {
+        id.starts_with(prefix) && (episode.live().is_some() || episode.is_dormant())
+    });
+    for id in &ids {
+        end_session(id);
     }
-    sessions.len()
+    ids.len()
 }
 
 /// Forget ended episodes owned by a runtime generation that is itself being
@@ -1966,276 +1511,58 @@ fn revoke_sessions_matching(keep: impl Fn(&str) -> bool) -> usize {
 /// otherwise an operator revocation could be bypassed by reusing the same
 /// public session label on another transport.
 pub fn forget_ended_sessions_with_prefix(prefix: &str) -> usize {
-    let mut lifecycle = lifecycle();
-    let before = lifecycle.episodes.len();
-    lifecycle
+    let mut table = sessions();
+    let forgotten = table
         .episodes
-        .retain(|session, episode| !session.starts_with(prefix) || episode.live().is_some());
-    lifecycle
+        .extract_if(|id, episode| id.starts_with(prefix) && episode.live().is_none())
+        .collect::<Vec<_>>();
+    table
         .closed_transports
         .retain(|owner, _| !owner.starts_with(prefix));
-    before - lifecycle.episodes.len()
+    // A forgotten episode may hold the last reference to a cleanup hook.
+    drop(table);
+    forgotten.len()
 }
 
-/// Whether `fire_session_end` has already run for this `session_id`. The
-/// daemon-side authority for "this session is permanently gone"; the macOS
-/// overlay keeps its own render-side tombstone keyed on the same id.
-pub fn is_session_ended(session_id: &str) -> bool {
-    lifecycle()
-        .episodes
-        .get(session_id)
-        .is_some_and(|episode| episode.ended_by().is_some())
-}
-
-/// Whether `owner_transport`'s next session-requiring call recreates the
-/// ended lifecycle id instead of being refused: a session of that transport,
-/// named or unnamed, reclaimed only by the idle sweep, or, for any other
-/// transport, a label whose owner transport has since closed and that was
-/// not ended with `end_session`, including one whose tombstone has since
-/// been forgotten. Every other ended id returns `false`, including a label
-/// ended with `end_session` (only `start_session` claims it) and every call
-/// from a closed transport on a label.
-pub fn recreates_on_next_call(session_id: &str, owner_transport: &str) -> bool {
-    matches!(
-        lifecycle().claim(session_id, owner_transport, Claim::Call),
-        Ok(Claimed::Replaces | Claimed::Fresh)
-    )
-}
-
-/// Why `owner_transport`'s next session-requiring call on `session_id` would
-/// be refused, or `None` when it would be admitted. The same check admission
-/// applies, for callers that refuse before reaching it.
-pub fn next_call_refusal(session_id: &str, owner_transport: &str) -> Option<DispatchRefusal> {
-    lifecycle()
-        .claim(session_id, owner_transport, Claim::Call)
-        .err()
-}
-
-/// Whether termination has been requested for a runtime-private lifecycle.
+/// Terminally suspend authorization for one private runtime generation.
 ///
-/// Long-running adapters may use this to relinquish held input before their
-/// dispatch guard drops. Cleanup hooks still run only after admitted work has
-/// unwound. This read-only cancellation signal neither grants authority nor
-/// revives a session; callers must use the registry's private id, not a label.
-pub fn is_session_ending(session_id: &str) -> bool {
-    lifecycle()
-        .episodes
-        .get(session_id)
-        .is_some_and(|episode| episode.live().is_none() || episode.is_ending())
+/// The opaque scope is generated inside Cua and is never accepted from a
+/// public tool argument.
+pub fn suspend_runtime_scope(runtime_scope: &str) -> bool {
+    sessions()
+        .suspended_runtime_scopes
+        .insert(runtime_scope.to_owned())
 }
 
-/// Revive a previously-ended session id by clearing its tombstone, so a fresh
-/// `start_session` with a recycled id works as a caller would expect: the id
-/// becomes live again and its actions stop being rejected by the resurrection
-/// guard. Returns whether the id had actually been ended (i.e. was revived).
-///
-/// This is the deliberate, EXPLICIT counterpart to the resurrection guard. The
-/// guard exists so a *stray late action* on a dead id can't silently re-create
-/// session-owned state; reviving requires an explicit `start_session` re-declare
-/// of the same id, which is exactly what a caller reusing an id intends. The
-/// exceptions, such as a label released by its closed owner transport, are
-/// listed on [`Lifecycle::claim`]. No-op for the anonymous fallback
-/// (`"default"` / empty), which is never tracked.
+/// Forget a suspend latch only when its owning runtime is being destroyed.
+pub fn forget_suspended_runtime_scope(runtime_scope: &str) -> bool {
+    sessions().suspended_runtime_scopes.remove(runtime_scope)
+}
+
+/// Forget an ended session, once its cleanup has finished, so its id starts
+/// afresh. Returns whether it had ended. Tools revive through
+/// [`start_session`], which also checks who asks.
+#[doc(hidden)]
 pub fn revive_session(session_id: &str) -> bool {
-    if !is_trackable(session_id) {
+    if !is_session_ended(session_id) || !retry_session_cleanup(session_id).complete {
         return false;
     }
-    if !retry_session_cleanup(session_id).complete {
+    let mut table = sessions();
+    if !table.is_ended(session_id) || table.cleanup(session_id).is_some() {
         return false;
     }
-    let mut lifecycle = lifecycle();
-    if lifecycle.cleanup_pending(session_id) || !is_ended(&lifecycle, session_id) {
-        return false;
-    }
-    lifecycle.episodes.remove(session_id);
-    true
+    table.episodes.remove(session_id).is_some()
 }
 
-fn is_ended(lifecycle: &Lifecycle, session_id: &str) -> bool {
-    lifecycle
-        .episodes
-        .get(session_id)
-        .is_some_and(|episode| episode.ended_by().is_some())
-}
-
-/// Owner-checked revival used by the public `start_session` tool. A public
-/// label is never proof that a new transport owns a prior episode: only the
-/// transport that ended the episode may revive it without a separate trusted
-/// host resume proof, unless that transport has closed and released the
-/// label.
-pub fn revive_session_for_owner(
-    session_id: &str,
-    owner_transport: &str,
-) -> Result<bool, &'static str> {
-    if !is_trackable(session_id) {
-        return Ok(false);
-    }
-    let check = |lifecycle: &Lifecycle| {
-        if !is_ended(lifecycle, session_id) {
-            return Ok(false);
-        }
-        lifecycle
-            .claim(session_id, owner_transport, Claim::Start)
-            .map(|_| true)
-            .map_err(|_| "session is not available to this transport")
-    };
-
-    // Validate ownership before running any cleanup callback. A caller that
-    // merely guesses another transport's public label must not be able to
-    // trigger work for that lifecycle episode.
-    if !check(&lifecycle())? {
-        return Ok(false);
-    }
-    if !retry_session_cleanup(session_id).complete {
-        return Err("session cleanup is incomplete; retry end_session before revival");
-    }
-
-    // Recheck after cleanup because another thread may have completed the
-    // revival while callbacks were running.
-    let mut lifecycle = lifecycle();
-    if !check(&lifecycle)? {
-        return Ok(false);
-    }
-    if lifecycle.cleanup_pending(session_id) {
-        return Err("session cleanup is incomplete; retry end_session before revival");
-    }
-    lifecycle.episodes.remove(session_id);
-    Ok(true)
-}
-
-#[doc(hidden)]
-pub fn has_session_activity(session_id: &str) -> bool {
-    lifecycle()
-        .episodes
-        .get(session_id)
-        .is_some_and(|episode| episode.live().is_some())
-}
-
-#[doc(hidden)]
-pub fn session_idle_duration(session_id: &str) -> Option<Duration> {
-    lifecycle()
-        .episodes
-        .get(session_id)
-        .and_then(Episode::live)
-        .map(|live| live.last_activity.elapsed())
-}
-
-/// End a session explicitly (the `end_session` tool / `session end` CLI verb):
-/// drop its lifecycle record and fan `fire_session_end` out to every cleanup hook
-/// (overlay remove, recording stop, config-override clear). Idempotent via
-/// `fire_session_end`'s dedupe. No-op for the anonymous fallback. A label
-/// ended this way stays refused for ordinary calls until a `start_session`,
-/// also after its owner transport closes.
-pub fn end_session(session_id: &str) {
-    end_session_with_reason(session_id, SessionEndReason::Explicit, true, None);
-}
-
-fn end_session_with_reason(
-    session_id: &str,
-    reason: SessionEndReason,
-    explicit: bool,
-    bound_to: Option<&str>,
-) {
-    if !is_trackable(session_id) {
-        return;
-    }
-    {
-        let mut lifecycle = lifecycle();
-        if let Some(episode) = lifecycle.episodes.get_mut(session_id) {
-            if let Some(live) = episode.live() {
-                if bound_to.is_some_and(|bound| bound != live.owner_transport) {
-                    return;
-                }
-                if live.in_flight > 0 {
-                    episode.defer_end(reason, explicit);
-                    return;
-                }
-            }
-        }
-    }
-    finish_session_end(session_id, reason, explicit, bound_to, None);
-}
-
-fn finish_session_end(
-    session_id: &str,
-    reason: SessionEndReason,
-    explicit: bool,
-    bound_to: Option<&str>,
-    idle: Option<IdleCheck>,
-) -> EndTransition {
-    let transition = mark_session_ended(session_id, None, reason, explicit, bound_to, idle);
-    if transition == EndTransition::StillLive {
-        return transition;
-    }
-    let first_fire = transition == EndTransition::First;
-    let mut cursor_readers = CURSOR_OUTCOME_READERS
-        .get()
-        .map(|readers| {
-            readers
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(id, reader)| (*id, reader.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    cursor_readers.sort_by_key(|(id, _)| *id);
-    let mut fallback = None;
-    let cursor = cursor_readers.into_iter().find_map(|(_, reader)| {
-        let outcome = reader(session_id);
-        if outcome.observed {
-            Some(outcome)
-        } else {
-            fallback.get_or_insert(outcome);
-            None
-        }
-    });
-    let cursor = cursor.or(fallback);
-    let _ = retry_session_cleanup(session_id);
-    if first_fire {
-        if let Some(observer) = SESSION_OBSERVER.get() {
-            observer.on_session_ended(public_session_label(session_id), reason, cursor);
-        }
-    }
-    transition
-}
-
-/// The idle sweep's test for one live episode. Admitted work keeps a session
-/// alive however old its last use is.
-#[derive(Debug, Clone, Copy)]
-struct IdleCheck {
-    now: Instant,
-    default_ttl: Duration,
-}
-
-impl IdleCheck {
-    fn expired(self, live: &LiveEpisode) -> bool {
-        // A use after the sweep's `now` is fresh even under a zero TTL.
-        live.in_flight == 0
-            && self
-                .now
-                .checked_duration_since(live.last_activity)
-                .is_some_and(|idle| idle >= live.idle_ttl.unwrap_or(self.default_ttl))
-    }
-}
-
-/// End every session whose last activity is older than `ttl`, returning the ids
-/// ended. This is the idle-TTL sweep the daemon runs periodically: a
-/// caller-declared session is no longer tied to a connection's lifetime, so a
-/// run that finishes (or crashes) without calling `end_session` is reclaimed
-/// here instead of leaking its cursor / recording. Sessions touched within the
-/// TTL are left untouched.
-pub fn evict_idle(ttl: Duration) -> Vec<String> {
-    evict_idle_matching(ttl, |_| true)
-}
-
-/// Runtime-scoped form of [`evict_idle`]. The namespace prefix is minted by
+/// End every session in `prefix`'s namespace (`""` is the whole process) whose
+/// last activity is older than `ttl`, returning the ids ended. This is the
+/// idle-TTL sweep a [`DriverSurface`](crate::driver_surface::DriverSurface)
+/// runs periodically: a caller-declared session is no longer tied to a
+/// connection's lifetime, so a run that finishes (or crashes) without calling
+/// `end_session` is reclaimed here instead of leaking its cursor / recording.
+/// Sessions touched within the TTL are left untouched. The prefix is minted by
 /// the trusted runtime and never accepted from a tool argument.
 pub fn evict_idle_with_prefix(ttl: Duration, prefix: &str) -> Vec<String> {
-    evict_idle_matching(ttl, |id| id.starts_with(prefix))
-}
-
-fn evict_idle_matching(ttl: Duration, keep: impl Fn(&str) -> bool) -> Vec<String> {
     // The sweep also forgets released tombstones, so the last transports to
     // close do not wait for another close to be forgotten.
     forget_released_tombstones();
@@ -2243,27 +1570,59 @@ fn evict_idle_matching(ttl: Duration, keep: impl Fn(&str) -> bool) -> Vec<String
         now: Instant::now(),
         default_ttl: ttl,
     };
-    let candidates =
-        lifecycle().live_ids(|id, live| is_trackable(id) && keep(id) && idle.expired(live));
-    candidates
-        .into_iter()
-        .filter(|id| {
-            finish_session_end(id, SessionEndReason::IdleTimeout, false, None, Some(idle))
-                != EndTransition::StillLive
-        })
-        .collect()
+    let mut ids = sessions().ids(|id, episode| {
+        id.starts_with(prefix) && episode.live().is_some_and(|live| idle.expired(live))
+    });
+    let end = End {
+        idle: Some(idle),
+        ..End::because(SessionEndReason::IdleTimeout)
+    };
+    ids.retain(|id| finish_session_end(id, end) != EndTransition::StillLive);
+    ids
 }
 
-/// Number of live lifecycle sessions. Diagnostics only.
-pub fn active_session_count() -> usize {
-    lifecycle().live_ids(|_, _| true).len()
+/// Release the process's session and authorization state after the standalone
+/// daemon has stopped all connection tasks and destroyed its only SDK runtime.
+#[doc(hidden)]
+pub fn release_process_state_for_shutdown() {
+    let mut table = sessions();
+    // Ids stay monotonic for the life of the process.
+    let kept = SessionTable {
+        last_id: table.last_id,
+        grants: crate::authorization::GrantStore {
+            startup_configured: table.grants.startup_configured,
+            entries: Vec::new(),
+        },
+        ..SessionTable::default()
+    };
+    let released = std::mem::replace(&mut *table, kept);
+    // Callbacks may use the table while they drop.
+    drop(table);
+    drop(released);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    /// One stdio call by `owner`, unnamed when it uses its own id.
+    fn begin(sid: &str, owner: &str) -> Result<CallLease, DispatchRefusal> {
+        begin_session_dispatch(
+            sid,
+            (sid != owner).then_some("label"),
+            owner,
+            sid == owner,
+            SessionTransport::McpStdio,
+            SessionClientKind::Mcp,
+        )
+    }
+
+    /// `start_session` by `owner`.
+    fn start(sid: &str, owner: &str) -> Result<bool, DispatchRefusal> {
+        start_session(&SessionClaim::new(sid, Some("label"), owner, None))
+    }
 
     #[test]
     fn session_metadata_spellings_match_the_contract_serialization() {
@@ -2359,41 +1718,6 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct ProbeObserver {
-        starts: Mutex<Vec<(String, SessionStartObservation)>>,
-        ends: Mutex<Vec<(String, SessionEndReason, Option<CursorOutcomeObservation>)>>,
-    }
-
-    impl SessionObserver for ProbeObserver {
-        fn on_session_started(&self, id: &str, observation: SessionStartObservation) {
-            self.starts
-                .lock()
-                .unwrap()
-                .push((id.to_owned(), observation));
-        }
-        fn on_tool_completed(
-            &self,
-            _: &str,
-            _: SessionTransport,
-            _: bool,
-            _: Option<CaptureModality>,
-            _: &crate::server::ToolCompletionObservation,
-        ) {
-        }
-        fn on_session_ended(
-            &self,
-            id: &str,
-            reason: SessionEndReason,
-            cursor: Option<CursorOutcomeObservation>,
-        ) {
-            self.ends
-                .lock()
-                .unwrap()
-                .push((id.to_owned(), reason, cursor));
-        }
-    }
-
     /// One completed session-requiring call by the session's own transport.
     fn use_session(session_id: &str) -> Result<(), DispatchRefusal> {
         begin_session_dispatch(
@@ -2407,17 +1731,6 @@ mod tests {
         .map(drop)
     }
 
-    fn probe_observer() -> Arc<ProbeObserver> {
-        static PROBE: OnceLock<Arc<ProbeObserver>> = OnceLock::new();
-        PROBE
-            .get_or_init(|| {
-                let probe = Arc::new(ProbeObserver::default());
-                let _ = set_session_observer(probe.clone());
-                probe
-            })
-            .clone()
-    }
-
     #[test]
     fn cdp_counts_as_a_computer_action_but_binding_and_preparing_do_not() {
         assert!(crate::server::is_computer_action("browser_cdp"));
@@ -2428,7 +1741,7 @@ mod tests {
     #[test]
     fn fire_session_end_is_idempotent_per_id() {
         // Distinct, test-local ids so we don't collide with other tests that
-        // share the process-global ENDED_SESSIONS set.
+        // share the process-wide session table.
         let sid = "test-dedupe-session-AABBCC";
         let calls = Arc::new(AtomicUsize::new(0));
         let calls2 = calls.clone();
@@ -2478,11 +1791,17 @@ mod tests {
             now: Instant::now(),
             default_ttl: Duration::from_millis(10),
         };
-        assert!(idle.expired(lifecycle().episodes[sid].live().unwrap()));
+        assert!(idle.expired(sessions().live(sid).unwrap()));
         // A whole call lands between the sweep's pick and its end.
         use_session(sid).unwrap();
         assert_eq!(
-            finish_session_end(sid, SessionEndReason::IdleTimeout, false, None, Some(idle)),
+            finish_session_end(
+                sid,
+                End {
+                    idle: Some(idle),
+                    ..End::because(SessionEndReason::IdleTimeout)
+                }
+            ),
             EndTransition::StillLive
         );
         assert!(!is_session_ended(sid), "a just-used session stays live");
@@ -2497,11 +1816,17 @@ mod tests {
             now: Instant::now(),
             default_ttl: Duration::ZERO,
         };
-        assert!(idle.expired(lifecycle().episodes[sid].live().unwrap()));
+        assert!(idle.expired(sessions().live(sid).unwrap()));
         std::thread::sleep(Duration::from_millis(2));
         use_session(sid).unwrap();
         assert_eq!(
-            finish_session_end(sid, SessionEndReason::IdleTimeout, false, None, Some(idle)),
+            finish_session_end(
+                sid,
+                End {
+                    idle: Some(idle),
+                    ..End::because(SessionEndReason::IdleTimeout)
+                }
+            ),
             EndTransition::StillLive
         );
         assert!(!is_session_ended(sid));
@@ -2536,27 +1861,6 @@ mod tests {
         // Neither shows up under a zero-TTL sweep (they were never inserted).
         let evicted = evict_idle_with_prefix(Duration::ZERO, "test-anonymous-never-matches");
         assert!(!evicted.iter().any(|s| s == "default" || s.is_empty()));
-    }
-
-    #[test]
-    fn cursor_outcomes_are_fixed_categories_without_raw_values() {
-        let custom =
-            bounded_cursor_outcome(true, true, true, Some("private.customer.theme"), true, 7);
-        assert_eq!(custom.theme, CursorThemeCategory::Custom);
-        assert!(custom.motion_customized);
-        assert_eq!(custom.active_cursor_count, 7);
-        let debug = format!("{custom:?}");
-        let forbidden = "private.customer.theme";
-        assert!(
-            !debug.contains(forbidden),
-            "cursor outcome leaked {forbidden}: {debug}"
-        );
-
-        let unknown = bounded_cursor_outcome(false, true, true, Some("cua.default"), true, 0);
-        assert_eq!(unknown.theme, CursorThemeCategory::Unknown);
-        assert!(!unknown.enabled);
-        assert!(!unknown.visible);
-        assert!(!unknown.motion_customized);
     }
 
     #[test]
@@ -2611,9 +1915,9 @@ mod tests {
 
         assert!(end_session_for_owner(sid, owner_a));
         assert!(is_session_ended(sid));
-        assert!(revive_session_for_owner(sid, owner_b).is_err());
+        assert!(start(sid, owner_b).is_err());
         assert!(is_session_ended(sid));
-        assert_eq!(revive_session_for_owner(sid, owner_a), Ok(true));
+        assert_eq!(start(sid, owner_a), Ok(true));
     }
 
     #[test]
@@ -2625,17 +1929,12 @@ mod tests {
         ] {
             let sid = format!("test-atomic-live-owner-7813-{}", holder.as_str());
             let start = |owner, ttl| {
-                activate_or_revive_session_for_owner(
-                    &sid,
-                    Some("shared-label"),
-                    owner,
-                    false,
-                    holder,
-                    SessionClientKind::Mcp,
-                    ttl,
-                )
+                start_session(&SessionClaim {
+                    transport: holder,
+                    ..SessionClaim::new(&sid, Some("shared-label"), owner, ttl)
+                })
             };
-            let live = || lifecycle().episodes[sid.as_str()].live().unwrap().clone();
+            let live = || sessions().live(&sid).unwrap().clone();
             assert_eq!(start("owner", Some(Duration::from_secs(120))), Ok(false));
             let before = live();
             assert_eq!(
@@ -2670,30 +1969,10 @@ mod tests {
         .unwrap();
         assert!(end_session_for_owner(sid, owner_a));
 
-        assert!(activate_or_revive_session_for_owner(
-            sid,
-            Some("recycled-label"),
-            owner_b,
-            false,
-            SessionTransport::McpHttp,
-            SessionClientKind::Mcp,
-            None,
-        )
-        .is_err());
+        assert!(start(sid, owner_b).is_err());
         assert!(is_session_ended(sid));
 
-        assert_eq!(
-            activate_or_revive_session_for_owner(
-                sid,
-                Some("recycled-label"),
-                owner_a,
-                false,
-                SessionTransport::McpHttp,
-                SessionClientKind::Mcp,
-                None,
-            ),
-            Ok(true)
-        );
+        assert_eq!(start(sid, owner_a), Ok(true));
         assert!(session_snapshot(sid, owner_a, DEFAULT_SESSION_IDLE_TTL).is_some());
         assert!(session_snapshot(sid, owner_b, DEFAULT_SESSION_IDLE_TTL).is_none());
         assert!(end_session_for_owner(sid, owner_a));
@@ -2731,14 +2010,14 @@ mod tests {
         assert!(end_session_for_owner(sid, owner_a));
         assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
 
-        assert!(revive_session_for_owner(sid, owner_b).is_err());
+        assert!(start(sid, owner_b).is_err());
         assert_eq!(
             cleanup_calls.load(Ordering::SeqCst),
             1,
             "a foreign caller must not trigger cleanup callbacks"
         );
 
-        assert_eq!(revive_session_for_owner(sid, owner_a), Ok(true));
+        assert_eq!(start(sid, owner_a), Ok(true));
         assert_eq!(cleanup_calls.load(Ordering::SeqCst), 2);
     }
 
@@ -2750,27 +2029,6 @@ mod tests {
         let owner_a = "test-closed-owner-transport-a";
         let owner_b = "test-closed-owner-transport-b";
         let owner_c = "test-closed-owner-transport-c";
-        let begin = |sid: &str, owner: &str| {
-            begin_session_dispatch(
-                sid,
-                (sid != owner).then_some("label"),
-                owner,
-                sid == owner,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-        };
-        let start = |sid: &str, owner: &str| {
-            activate_or_revive_session_for_owner(
-                sid,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-                None,
-            )
-        };
         drop(begin(owner_a, owner_a).unwrap());
         drop(begin(label, owner_a).unwrap());
         drop(begin(ended_label, owner_a).unwrap());
@@ -2816,10 +2074,6 @@ mod tests {
             Err(DispatchRefusal::TransportClosed),
             "the closed transport cannot start_session its old label either"
         );
-        assert_eq!(
-            revive_session_for_owner(ended_label, owner_a),
-            Err("session is not available to this transport")
-        );
 
         // Another transport starts a fresh episode on a label A did not end.
         assert!(recreates_on_next_call(label, owner_b));
@@ -2862,16 +2116,6 @@ mod tests {
         let explicit = (0..8)
             .map(|n| format!("test-tombstone-bound-explicit-{n}"))
             .collect::<Vec<_>>();
-        let begin = |sid: &str, owner: &str| {
-            begin_session_dispatch(
-                sid,
-                (sid != owner).then_some("label"),
-                owner,
-                sid == owner,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-        };
         // Each revival records whether the id was still ended when it ran.
         let revived = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
         let seen = revived.clone();
@@ -2958,16 +2202,7 @@ mod tests {
         let dormant = "test-close-race-dormant-G1H2I3";
         let owner_a = "test-close-race-transport-a";
         let owner_b = "test-close-race-transport-b";
-        let begin = |sid: &str, owner: &str| {
-            begin_session_dispatch(
-                sid,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-        };
+        let begin = |sid: &str, owner: &str| begin(sid, owner);
         drop(begin(live, owner_a).unwrap());
         drop(begin(dormant, owner_a).unwrap());
         assert_eq!(
@@ -3010,16 +2245,7 @@ mod tests {
         let dormant = "test-double-close-dormant-J4K5L6";
         let owner_a = "test-double-close-transport-a";
         let owner_b = "test-double-close-transport-b";
-        let begin = |sid: &str, owner: &str| {
-            begin_session_dispatch(
-                sid,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-        };
+        let begin = |sid: &str, owner: &str| begin(sid, owner);
         drop(begin(live, owner_a).unwrap());
         drop(begin(dormant, owner_a).unwrap());
         assert_eq!(
@@ -3059,24 +2285,17 @@ mod tests {
         let label = "test-owner-bound-end-M7N8O9";
         let owner_a = "test-owner-bound-end-transport-a";
         let owner_b = "test-owner-bound-end-transport-b";
-        let begin = |owner: &str| {
-            begin_session_dispatch(
-                label,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-        };
+        let begin = |owner| begin(label, owner);
         // A deferred end captured while A held the label finishes only after
         // A closed and B claimed it. Bound to A, it must not end B's episode.
         drop(begin(owner_a).unwrap());
         end_sessions_for_owner(owner_a, SessionEndReason::ProcessExit);
         drop(begin(owner_b).expect("B claims the released label"));
-        finish_session_end(label, SessionEndReason::Explicit, true, Some(owner_a), None);
-        assert!(session_snapshot(label, owner_b, DEFAULT_SESSION_IDLE_TTL).is_some());
-        end_session_with_reason(label, SessionEndReason::Explicit, true, Some(owner_a));
+        let bound = End {
+            bound_to: Some(owner_a),
+            ..End::EXPLICIT
+        };
+        assert_eq!(finish_session_end(label, bound), EndTransition::StillLive);
         assert!(session_snapshot(label, owner_b, DEFAULT_SESSION_IDLE_TTL).is_some());
         assert_eq!(
             end_sessions_for_owner(owner_b, SessionEndReason::ProcessExit),
@@ -3089,23 +2308,18 @@ mod tests {
         let label = "test-explicit-bound-end-P1Q2R3";
         let owner_a = "test-explicit-bound-end-transport-a";
         let owner_b = "test-explicit-bound-end-transport-b";
-        let begin = |owner: &str| {
-            begin_session_dispatch(
-                label,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-        };
+        let begin = |owner| begin(label, owner);
         drop(begin(owner_a).unwrap());
-        assert!(session_owner_matches(label, owner_a));
+        assert!(session_snapshot(label, owner_a, DEFAULT_SESSION_IDLE_TTL).is_some());
         // A closes and B claims the label after A's end_session passed its
         // owner check but before it ended anything.
         end_sessions_for_owner(owner_a, SessionEndReason::ProcessExit);
         drop(begin(owner_b).expect("B claims the released label"));
-        end_session_with_reason(label, SessionEndReason::Explicit, true, Some(owner_a));
+        let bound = End {
+            bound_to: Some(owner_a),
+            ..End::EXPLICIT
+        };
+        finish_session_end(label, bound);
         assert!(session_snapshot(label, owner_b, DEFAULT_SESSION_IDLE_TTL).is_some());
         assert!(!end_session_for_owner(label, owner_a));
         assert!(end_session_for_owner(label, owner_b));
@@ -3121,27 +2335,8 @@ mod tests {
         let label = "test-late-closed-owner-label-K3L4M5";
         let owner_a = "test-late-closed-owner-transport-a";
         let owner_b = "test-late-closed-owner-transport-b";
-        let begin = |owner: &str| {
-            begin_session_dispatch(
-                label,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-        };
-        let start = |owner: &str| {
-            activate_or_revive_session_for_owner(
-                label,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-                None,
-            )
-        };
+        let begin = |owner| begin(label, owner);
+        let start = |owner| start(label, owner);
 
         // A closes while it holds no label; a call it sent earlier lands after.
         assert_eq!(
@@ -3168,17 +2363,7 @@ mod tests {
         let ended_label = "test-forgotten-owner-ended-F7A8B9";
         let owner_a = "test-forgotten-owner-transport-a";
         let owner_b = "test-forgotten-owner-transport-b";
-        let begin = |sid: &str, owner: &str| {
-            begin_session_dispatch(
-                sid,
-                (sid != owner).then_some("label"),
-                owner,
-                sid == owner,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-        };
-        let closed = |owner: &str| lifecycle().is_closed(owner);
+        let closed = |owner: &str| sessions().is_closed(owner);
 
         drop(begin(owner_a, owner_a).unwrap());
         drop(begin(label, owner_a).unwrap());
@@ -3191,18 +2376,7 @@ mod tests {
 
         // Another transport claims both of A's labels.
         drop(begin(label, owner_b).unwrap());
-        assert_eq!(
-            activate_or_revive_session_for_owner(
-                ended_label,
-                Some("label"),
-                owner_b,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-                None,
-            ),
-            Ok(true)
-        );
+        assert_eq!(start(ended_label, owner_b), Ok(true));
 
         // With no ended episode left naming A, its late calls stay refused.
         assert!(is_session_ended(owner_a));
@@ -3232,17 +2406,7 @@ mod tests {
         let label = "test-grace-closed-owner-label-G1H2";
         let idle = "test-grace-closed-owner-transport-idle";
         let labelled = "test-grace-closed-owner-transport-labelled";
-        drop(
-            begin_session_dispatch(
-                label,
-                Some("label"),
-                labelled,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-            .unwrap(),
-        );
+        drop(begin(label, labelled).unwrap());
         assert_eq!(
             end_sessions_for_owner(idle, SessionEndReason::ProcessExit),
             0
@@ -3253,19 +2417,19 @@ mod tests {
         );
 
         {
-            let lifecycle = lifecycle();
+            let table = sessions();
             // Prune a copy: pruning the shared set past the grace would
             // forget owners that tests running in parallel just closed.
-            let mut closed = lifecycle
+            let mut closed = table
                 .closed_transports
                 .iter()
                 .filter(|(owner, _)| [idle, labelled].contains(&owner.as_str()))
                 .map(|(owner, closed_at)| (owner.clone(), *closed_at))
                 .collect::<HashMap<_, _>>();
             let now = Instant::now();
-            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now);
+            forget_closed_owners(&table.episodes, &mut closed, now);
             assert!(closed.contains_key(idle) && closed.contains_key(labelled));
-            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now + CLOSED_OWNER_GRACE);
+            forget_closed_owners(&table.episodes, &mut closed, now + CLOSED_OWNER_GRACE);
             assert!(!closed.contains_key(idle), "nothing names it");
             assert!(
                 closed.contains_key(labelled),
@@ -3279,17 +2443,7 @@ mod tests {
     fn every_new_episode_of_an_id_gets_a_larger_episode_id() {
         let sid = "test-episode-id-revival-P4Q5";
         let owner = "test-episode-id-revival-owner";
-        let start = || {
-            activate_or_revive_session_for_owner(
-                sid,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-                None,
-            )
-        };
+        let start = || start(sid, owner);
         let live = || match episode_status(sid) {
             EpisodeStatus::Live(id) => id,
             other => panic!("expected a live episode, got {other:?}"),
@@ -3301,15 +2455,7 @@ mod tests {
         assert_eq!(live(), first, "a repeated start keeps its episode");
 
         // An end while a call is in flight leaves the episode ending.
-        let guard = begin_session_dispatch(
-            sid,
-            Some("label"),
-            owner,
-            false,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
+        let guard = begin(sid, owner).unwrap();
         assert!(end_session_for_owner(sid, owner));
         assert_eq!(episode_status(sid), EpisodeStatus::Ending(first));
         drop(guard);
@@ -3320,18 +2466,8 @@ mod tests {
         assert!(second > first);
 
         // The idle sweep's recreation by the next call is a new episode too.
-        assert_eq!(evict_idle_matching(Duration::ZERO, |id| id == sid).len(), 1);
-        drop(
-            begin_session_dispatch(
-                sid,
-                Some("label"),
-                owner,
-                false,
-                SessionTransport::McpStdio,
-                SessionClientKind::Mcp,
-            )
-            .unwrap(),
-        );
+        assert_eq!(evict_idle_with_prefix(Duration::ZERO, sid).len(), 1);
+        drop(begin(sid, owner).unwrap());
         assert!(live() > second);
         assert!(end_session_for_owner(sid, owner));
         forget_ended_sessions_with_prefix(sid);
@@ -3431,15 +2567,13 @@ mod tests {
     fn trusted_idle_ttl_override_controls_snapshot_and_eviction() {
         let sid = "test-trusted-lifecycle-ttl-A9B0C1";
         let owner = "test-trusted-lifecycle-ttl-owner";
-        activate_session_with_ttl(
+        let ttl = Duration::from_millis(1);
+        start_session(&SessionClaim::new(
             sid,
             Some("trusted-ttl"),
             owner,
-            false,
-            SessionTransport::Daemon,
-            SessionClientKind::PythonSdk,
-            Duration::from_millis(1),
-        )
+            Some(ttl),
+        ))
         .unwrap();
         let snapshot = session_snapshot(sid, owner, Duration::from_secs(3600)).unwrap();
         assert!(snapshot.expires_in <= Duration::from_millis(1));
@@ -3671,16 +2805,7 @@ mod tests {
         entered_rx.recv().unwrap();
         end_session(sid);
         assert!(
-            activate_or_revive_session_for_owner(
-                sid,
-                Some("named"),
-                owner,
-                false,
-                SessionTransport::Daemon,
-                SessionClientKind::Cli,
-                None,
-            )
-            .is_err(),
+            start(sid, owner).is_err(),
             "revival must wait for the terminal end's hooks"
         );
 
@@ -3693,66 +2818,14 @@ mod tests {
                 Some(SessionEndReason::Explicit)
             ]
         );
-        assert_eq!(
-            activate_or_revive_session_for_owner(
-                sid,
-                Some("named"),
-                owner,
-                false,
-                SessionTransport::Daemon,
-                SessionClientKind::Cli,
-                None,
-            ),
-            Ok(true)
-        );
+        assert_eq!(start(sid, owner), Ok(true));
         end_session(sid);
     }
 
+    /// An end that finds a call in flight waits for it instead of running
+    /// cleanup under it.
     #[test]
-    fn a_revival_during_a_slow_end_stays_active() {
-        let sid = "__cua_runtime_slow-end:named";
-        let owner = "slow-end-owner";
-        let start = || {
-            activate_or_revive_session_for_owner(
-                sid,
-                Some("named"),
-                owner,
-                false,
-                SessionTransport::Daemon,
-                SessionClientKind::Cli,
-                None,
-            )
-        };
-        start().unwrap();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Mutex::new(release_rx);
-        let reader = register_scoped_cursor_outcome_reader(Arc::new(move |id| {
-            if id == sid {
-                entered_tx.send(()).unwrap();
-                release_rx.lock().unwrap().recv().unwrap();
-            }
-            bounded_cursor_outcome(false, false, false, None, false, 0)
-        }));
-
-        let end = std::thread::spawn(|| end_session(sid));
-        entered_rx.recv().unwrap();
-        // The end is waiting on a cursor reader; a revival in that window
-        // runs the cleanup itself before activating the new episode.
-        assert_eq!(start(), Ok(true));
-        release_tx.send(()).unwrap();
-        end.join().unwrap();
-
-        assert!(has_session_activity(sid));
-        drop(reader);
-        end_session(sid);
-    }
-
-    /// An end that found no call in flight and released the records lock
-    /// still loses to a call admitted before it removes the record: the
-    /// removal waits for that call instead of running cleanup under it.
-    #[test]
-    fn an_end_waits_for_a_call_admitted_after_it_decided() {
+    fn an_end_waits_for_the_call_in_flight() {
         let sid = "test-end-after-admit-SE5";
         let reasons = Arc::new(Mutex::new(Vec::new()));
         let seen = reasons.clone();
@@ -3771,8 +2844,7 @@ mod tests {
             SessionClientKind::Direct,
         )
         .unwrap();
-        // The end's second critical section, reached after its in-flight check.
-        finish_session_end(sid, SessionEndReason::Explicit, true, None, None);
+        end_session(sid);
         assert!(
             !is_session_ended(sid),
             "the admitted call keeps its session"
@@ -3794,17 +2866,8 @@ mod tests {
         let label = "test-late-explicit-end-L4T3";
         let owner_a = "test-late-explicit-end-transport-a";
         let owner_b = "test-late-explicit-end-transport-b";
-        let call = begin_session_dispatch(
-            label,
-            Some("label"),
-            owner_a,
-            false,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        // The end's second critical section, reached after its in-flight check.
-        finish_session_end(label, SessionEndReason::Explicit, true, None, None);
+        let call = begin(label, owner_a).unwrap();
+        end_session(label);
         drop(call);
         assert!(is_session_ended(label));
         end_sessions_for_owner(owner_a, SessionEndReason::ProcessExit);
@@ -3835,13 +2898,56 @@ mod tests {
             }
         });
 
-        end_session_with_reason(sid, SessionEndReason::IdleTimeout, false, None);
+        finish_session_end(sid, End::because(SessionEndReason::IdleTimeout));
         end_session(sid);
         drop(guard);
 
         assert_eq!(*reasons.lock().unwrap(), [Some(SessionEndReason::Explicit)]);
         assert!(is_session_ended(sid));
-        assert!(revive_session_for_owner(sid, owner).is_ok());
+        assert_eq!(start(sid, owner), Ok(true));
+    }
+
+    /// Revoke-all latches the runtime before it ends the sessions it can see.
+    /// A call that passed its context check just before must not start an
+    /// episode, under an old label or a fresh one, that nothing would end.
+    #[test]
+    fn a_suspended_runtime_admits_no_call_and_starts_no_session() {
+        let scope = "5afe0000000000000000000000000001";
+        let owner = format!("__cua_runtime_{scope}:transport");
+        let old = format!("__cua_runtime_{scope}:old");
+        let fresh = format!("__cua_runtime_{scope}:fresh");
+        let running = begin(&old, &owner).unwrap();
+        assert!(suspend_runtime_scope(scope));
+        for sid in [&old, &fresh, &owner] {
+            assert_eq!(begin(sid, &owner).err(), Some(DispatchRefusal::Suspended));
+            assert_eq!(start(sid, &owner), Err(DispatchRefusal::Suspended));
+        }
+        // The suspension stops new calls, not the end of running ones.
+        assert_eq!(revoke_sessions_with_prefix(&owner[..owner.len() - 9]), 1);
+        drop(running);
+        assert!(is_session_ended(&old));
+        assert_eq!(episode_status(&fresh), EpisodeStatus::Absent);
+        assert!(forget_suspended_runtime_scope(scope));
+        drop(begin(&fresh, &owner).unwrap());
+        end_session(&fresh);
+        forget_ended_sessions_with_prefix(&owner[..owner.len() - 9]);
+    }
+
+    /// Dropping a registration releases what its callback captured, which may
+    /// itself use the session table.
+    #[test]
+    fn a_callback_may_use_the_session_table_while_it_drops() {
+        struct UsesTable;
+        impl Drop for UsesTable {
+            fn drop(&mut self) {
+                let _ = session_end_hook_count();
+            }
+        }
+        let captured = UsesTable;
+        let hook = register_scoped_session_end_hook(move |_| {
+            let _ = &captured;
+        });
+        drop(hook);
     }
 
     #[test]
@@ -3849,178 +2955,6 @@ mod tests {
         // The anonymous fallback is never tracked, so there is nothing to revive.
         assert!(!revive_session("default"));
         assert!(!revive_session(""));
-    }
-
-    #[test]
-    fn tool_context_accepts_trusted_implicit_session_and_uses_fixed_action_classes() {
-        let _ = probe_observer();
-        assert!(begin_tool_call(
-            "click",
-            &serde_json::json!({"_session_id": "private-fallback"}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .is_some());
-        assert!(begin_tool_call(
-            "click",
-            &serde_json::json!({"session": "default"}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .is_none());
-
-        let pointer = begin_tool_call(
-            "click",
-            &serde_json::json!({"session": "test-action-pointer-AB12"}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        assert!(pointer.computer_action);
-
-        let page_write = begin_tool_call(
-            "browser_cdp",
-            &serde_json::json!({
-                "session": "test-action-page-write-CD34",
-                "method": "Input.insertText",
-                "params": {"text": "not retained"}
-            }),
-            true,
-            SessionTransport::McpHttp,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        assert!(page_write.computer_action);
-        assert!(!format!("{}", page_write.computer_action).contains("not retained"));
-
-        let state_read = begin_tool_call(
-            "get_window_state",
-            &serde_json::json!({"session": "test-action-read-GH78"}),
-            true,
-            SessionTransport::Daemon,
-            SessionClientKind::Direct,
-        )
-        .unwrap();
-        assert!(!state_read.computer_action);
-
-        assert_eq!(
-            capture_modality_for(
-                "click",
-                &serde_json::json!({
-                    "target": {"kind": "window", "pid": 7, "window_id": 9}
-                }),
-            ),
-            Some(CaptureModality::Window)
-        );
-        assert_eq!(
-            capture_modality_for(
-                "click",
-                &serde_json::json!({
-                    "target": {"kind": "desktop", "display_id": "primary"}
-                }),
-            ),
-            Some(CaptureModality::Desktop)
-        );
-    }
-
-    #[test]
-    fn observer_distinguishes_explicit_idle_revival_and_control_cleanup() {
-        let probe = probe_observer();
-        let _ = set_cursor_outcome_reader(Arc::new(|_| {
-            bounded_cursor_outcome(true, true, true, Some("cua.default"), false, 2)
-        }));
-        let explicit = "test-observer-explicit-IJ90";
-        begin_tool_call(
-            "start_session",
-            &serde_json::json!({"session": explicit}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        end_session(explicit);
-
-        let idle = "test-observer-idle-KL12";
-        begin_tool_call(
-            "click",
-            &serde_json::json!({"session": idle}),
-            true,
-            SessionTransport::McpHttp,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        end_session_with_reason(idle, SessionEndReason::IdleTimeout, false, None);
-
-        let revived = "test-observer-revived-MN34";
-        use_session(revived).unwrap();
-        end_session(revived);
-        begin_tool_call(
-            "start_session",
-            &serde_json::json!({"session": revived}),
-            true,
-            SessionTransport::Daemon,
-            SessionClientKind::PythonSdk,
-        )
-        .unwrap();
-
-        let control = "test-observer-control-OP56";
-        begin_tool_call(
-            "click",
-            &serde_json::json!({"session": control}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        fire_session_end(control);
-
-        let runtime_owned = "test-observer-runtime-owned-QR78";
-        begin_tool_call_with_state(
-            "click",
-            &serde_json::json!({"session": runtime_owned}),
-            true,
-            SessionTransport::Daemon,
-            SessionClientKind::Direct,
-            Some(SessionObservationState { ended: false }),
-        )
-        .unwrap();
-
-        let starts = probe.starts.lock().unwrap();
-        assert!(starts.iter().any(|(id, observation)| {
-            id == explicit
-                && observation.declaration == SessionDeclaration::StartSession
-                && !observation.revived
-                && observation.client_kind == SessionClientKind::Mcp
-        }));
-        assert!(starts.iter().any(|(id, observation)| {
-            id == idle
-                && observation.declaration == SessionDeclaration::ImplicitFirstAction
-                && observation.transport == SessionTransport::McpHttp
-        }));
-        assert!(starts
-            .iter()
-            .any(|(id, observation)| id == revived && observation.revived));
-        assert!(starts.iter().any(|(id, observation)| {
-            id == runtime_owned
-                && observation.declaration == SessionDeclaration::ImplicitFirstAction
-        }));
-        drop(starts);
-
-        let ends = probe.ends.lock().unwrap();
-        assert!(ends.iter().any(|(id, reason, cursor)| {
-            id == explicit
-                && *reason == SessionEndReason::Explicit
-                && cursor.is_some_and(|value| {
-                    value.theme == CursorThemeCategory::Default && value.active_cursor_count == 2
-                })
-        }));
-        assert!(ends
-            .iter()
-            .any(|(id, reason, _)| { id == idle && *reason == SessionEndReason::IdleTimeout }));
-        assert!(!ends.iter().any(|(id, _, _)| id == control));
     }
 
     /// cua-spacesd's `/mcp` ends a run by its public transport id, while the

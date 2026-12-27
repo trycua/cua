@@ -6,22 +6,7 @@
 //! [`PointerGate::holds`] rechecks before every later event.
 
 use super::*;
-use crate::interaction::policy::{self, Miss, Point};
-
-/// A layout point for pointer input and, when it was translated from window
-/// coordinates on niri, the window rectangle that translation used. The
-/// pointer gate refuses the point if the window no longer has that rectangle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AimedPoint {
-    pub point: (i32, i32),
-    pub rect: Option<Rect>,
-}
-
-impl From<(i32, i32)> for AimedPoint {
-    fn from(point: (i32, i32)) -> Self {
-        Self { point, rect: None }
-    }
-}
+use std::cell::RefCell;
 
 fn placed_or_refuse(window: &Window) -> Result<&Placed> {
     window.placement.as_ref().map_err(|unplaced| {
@@ -76,8 +61,8 @@ pub(super) fn aim_at(window: &Window, x: i32, y: i32) -> Result<AimedPoint> {
 /// the layout again before every event, so a window that moved, or a pointer
 /// space that changed, refuses the next one. Two equal snapshots cannot see a
 /// move away and back between them, nor an animation niri does not report.
-pub struct PointerGate<C = fn(Instant) -> Result<UnixStream>> {
-    ipc: Ipc<C>,
+struct PointerGate<C = fn(Instant) -> Result<UnixStream>> {
+    ipc: RefCell<Ipc<C>>,
     window: Option<u64>,
     /// The points, each carrying the rectangle it was admitted on.
     points: Vec<AimedPoint>,
@@ -85,14 +70,19 @@ pub struct PointerGate<C = fn(Instant) -> Result<UnixStream>> {
     space: (i32, i32, u32, u32),
 }
 
-impl<C: FnMut(Instant) -> Result<UnixStream>> PointerGate<C> {
+impl<C: FnMut(Instant) -> Result<UnixStream>> InputGate for PointerGate<C> {
+    fn window(&self) -> Option<u64> {
+        self.window
+    }
+
     /// Recheck the admitted action right before an event that acts on the
     /// target: the first motion, the first press, and each wheel tick. A
     /// window target must also still hold keyboard focus, read back from
     /// niri: a lock or layer-shell surface can take it without moving it.
-    pub fn holds(&mut self) -> Result<()> {
+    fn holds(&self, _req: crate::input::Request<'_>) -> Result<()> {
+        let mut ipc = self.ipc.borrow_mut();
         if let Some(id) = self.window {
-            let scene = self.ipc.scene().map_err(input_unavailable)?;
+            let scene = ipc.scene().map_err(input_unavailable)?;
             let window = scene.window(id).map_err(input_unavailable)?;
             pointer_admission(&window, &self.points)?;
             let pid = scene
@@ -100,75 +90,80 @@ impl<C: FnMut(Instant) -> Result<UnixStream>> PointerGate<C> {
                 .iter()
                 .find(|w| w.id == id)
                 .and_then(|w| w.pid);
-            confirm_focus(
-                &mut self.ipc,
-                id,
-                pid,
-                interaction::operation_deadline(FOCUS_CONFIRM_TIMEOUT),
-            )?;
+            let deadline = ipc.request().deadline(FOCUS_CONFIRM_TIMEOUT);
+            confirm_focus(&mut ipc, id, pid, deadline)?;
         }
-        let current =
-            pointer_space_of(&self.ipc.query(Request::Outputs)?).map_err(input_unavailable)?;
-        super::super::pointer_space_holds(self.space, current)
+        let current = pointer_space_of(&ipc.query(Request::Outputs)?).map_err(input_unavailable)?;
+        pointer_space_holds(self.space, current)
     }
 }
 
-/// What a niri pointer action addresses.
-pub enum Target {
-    /// A window by id, focused once the action is admitted.
-    Window(u64),
-    /// Pixels of the single output, as `get_desktop_state` shows it.
-    Desktop,
-    /// Nothing to check beyond the session and the pointer space.
-    Unaddressed,
+/// Refuse when the pointer space no longer matches the extent the session
+/// scales `motion_absolute` by: every motion would land elsewhere.
+fn pointer_space_holds(
+    session: (i32, i32, u32, u32),
+    (x, y, width, height): (i32, i32, u32, u32),
+) -> Result<()> {
+    let current = (x, y, width.max(1), height.max(1));
+    anyhow::ensure!(
+        session == current,
+        "foreground_unavailable: the niri pointer space changed from {session:?} to {current:?}; take a new screenshot"
+    );
+    Ok(())
 }
 
 /// The one entry point for niri pointer input: refuse points the virtual
 /// pointer in `space` cannot reach (`motion_absolute`
 /// clamps into it, so a moved point lands elsewhere), admit `target` on the
 /// current layout, and recheck it right before the first event. Call
-/// [`PointerGate::holds`] before every later one.
-pub fn prepare_target(
-    target: Target,
+/// [`InputGate::holds`] before every later one.
+pub(super) fn prepare_target(
+    req: crate::input::Request<'_>,
+    target: PointerTarget,
     space: (i32, i32, u32, u32),
     points: &[AimedPoint],
-) -> Result<Option<PointerGate>> {
+) -> Result<Option<Box<dyn InputGate>>> {
     let (origin_x, origin_y, width, height) = space;
-    if let Some((x, y)) = points
-        .iter()
-        .map(|aimed| aimed.point)
-        .find(|&(x, y)| !super::super::pointer_reaches(origin_x, origin_y, width, height, x, y))
-    {
+    if let Some((x, y)) = points.iter().map(|aimed| aimed.point).find(|&(x, y)| {
+        !super::super::pointer::pointer_reaches(origin_x, origin_y, width, height, x, y)
+    }) {
         bail!("foreground_unavailable: point ({x}, {y}) is outside the niri pointer space");
     }
-    let mut gate = PointerGate {
-        ipc: ipc(),
-        window: None,
-        points: points.to_vec(),
-        space,
-    };
+    let mut ipc = ipc().for_input(req);
     let scene = match target {
-        Target::Window(id) => settled_window(|deadline| gate.ipc.scene_until(deadline), id),
-        _ => gate.ipc.scene(),
+        PointerTarget::Window(id) => settled_window(req, |deadline| ipc.scene_until(deadline), id),
+        _ => ipc.scene(),
     }
     .map_err(input_unavailable)?;
-    match target {
-        Target::Window(id) => {
+    let (window, points) = match target {
+        PointerTarget::Window(id) => {
             let rect = gate_pointer(&scene, id, points)?;
-            activate_in(&mut gate.ipc, id, None, FOCUS_CONFIRM_TIMEOUT)
-                .map_err(input_unavailable)?;
-            gate.window = Some(id);
-            gate.points = admitted_on(points, rect);
+            activate_in(&mut ipc, id, None, FOCUS_CONFIRM_TIMEOUT).map_err(input_unavailable)?;
+            (Some(id), admitted_on(points, rect))
         }
-        Target::Desktop => desktop_admission(&scene, &gate.points)?,
-        Target::Unaddressed => return Ok(None),
-    }
-    gate.holds()?;
-    Ok(Some(gate))
+        PointerTarget::Desktop => {
+            desktop_admission(&scene, points)?;
+            (None, points.to_vec())
+        }
+        PointerTarget::Unaddressed => return Ok(None),
+    };
+    let gate = PointerGate {
+        ipc: RefCell::new(ipc),
+        window,
+        points,
+        space,
+    };
+    gate.holds(req)?;
+    Ok(Some(Box::new(gate)))
 }
 
-fn settled_window(scene: impl FnMut(Instant) -> Result<Scene>, id: u64) -> Result<Scene> {
+fn settled_window(
+    req: crate::input::Request<'_>,
+    scene: impl FnMut(Instant) -> Result<Scene>,
+    id: u64,
+) -> Result<Scene> {
     settled(
+        req.deadline(SETTLE_CAP),
         scene,
         |scene| scene.window(id).map(|window| window.placement).ok(),
         || {
@@ -210,16 +205,14 @@ fn pointer_admission(window: &Window, points: &[AimedPoint]) -> Result<()> {
         rect,
     } in points
     {
-        let moved_from = rect.filter(|expected| {
-            !policy::fresh(expected, &interaction::facts::Fact::Known(placed.rect))
-        });
+        let moved_from = rect.filter(|expected| *expected != placed.rect);
         let point = Point {
             fresh: moved_from.is_none(),
             on_window: placed.covers(x, y),
             shown: placed.area.contains(x, y),
             unobscured: placed.hits(x, y),
         };
-        let reason = match policy::reach(&point) {
+        let reason = match reach(&point) {
             Ok(()) => continue,
             Err(Miss::Stale) => format!(
                 "niri window {} moved from {:?} to {:?} after its coordinates were computed; take a new screenshot",
@@ -305,16 +298,18 @@ mod tests {
         }));
         let admitted = one_output(fake.lock().unwrap().windows.clone());
         let rect = gate_pointer(&admitted, 7, &[(150, 100).into()]).unwrap();
-        let mut gate = PointerGate {
-            ipc: fake_ipc(&fake),
+        let gate = PointerGate {
+            ipc: RefCell::new(fake_ipc(&fake)),
             window: Some(7),
             points: admitted_on(&[(150, 100).into()], rect),
             space: admitted.pointer_space().unwrap(),
         };
-        gate.holds().unwrap();
+        gate.holds(crate::input::Request::default()).unwrap();
         fake.lock().unwrap().windows[0]["is_focused"] = json!(false);
         assert_eq!(
-            gate.holds().unwrap_err().to_string(),
+            gate.holds(crate::input::Request::default())
+                .unwrap_err()
+                .to_string(),
             "foreground_unavailable: niri did not confirm focus on window 7 (focused: none)"
         );
     }
@@ -324,6 +319,7 @@ mod tests {
         let at = |x: f64| Ok(one_output(vec![floating(7, 1, (x, 60.0), (300, 200))]));
         let mut reads = 0;
         let settling = settled_window(
+            crate::input::Request::default(),
             |_| {
                 reads += 1;
                 at(if reads == 1 { 90.0 } else { 100.0 })
@@ -340,6 +336,7 @@ mod tests {
         );
         let mut x = 0.0;
         let moving = settled_window(
+            crate::input::Request::default(),
             |_| {
                 x += 10.0;
                 at(x)
@@ -502,6 +499,19 @@ mod tests {
         assert!(
             desktop_admission(&scene, &[(150, 50).into()]).is_err(),
             "the bounding-box gap is not on any output"
+        );
+    }
+
+    #[test]
+    fn an_output_added_while_settling_refuses_the_pointer_input() {
+        pointer_space_holds((0, 0, 854, 480), (0, 0, 854, 480)).unwrap();
+        // The session scaled for one output; a second one doubles the extent,
+        // so (350, 80) would land near (700, 80).
+        assert_eq!(
+            pointer_space_holds((0, 0, 854, 480), (0, 0, 1707, 480))
+                .unwrap_err()
+                .to_string(),
+            "foreground_unavailable: the niri pointer space changed from (0, 0, 854, 480) to (0, 0, 1707, 480); take a new screenshot"
         );
     }
 }

@@ -541,7 +541,7 @@ async fn live_no_stale_cursors_after_a_run_ends() {
     let moved = call(
         2,
         "tools/call",
-        json!({"name": "click", "arguments": {"button": "none", "x": 300, "y": 600}}),
+        json!({"name": "hover", "arguments": {"x": 300, "y": 600}}),
     )
     .await
     .unwrap();

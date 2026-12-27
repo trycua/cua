@@ -15,8 +15,7 @@ implementations, testkit, and helper crates.
 | `platform-linux` | Linux AT-SPI, X11/Wayland, capture, and input support |
 | `cua-driver-testkit` | Test-only helpers for spawning the daemon and parsing responses |
 | `cua-driver-uia` | Windows UIAccess worker |
-| `cursor-overlay` | Cross-platform semantic cursor renderer and bounded compiled-theme loader |
-| `cursor-theme-cli` | Short-lived dotLottie validation, compilation, preview, and installation sidecar |
+| `cursor-overlay` | Agent cursor state, tile rasterizer, and the one overlay host behind each platform's window |
 
 Platform crates are selected with `cfg(target_os)` from the main driver crate.
 Keep platform-specific behavior inside the matching `platform-<os>` crate.
@@ -25,7 +24,7 @@ Keep platform-specific behavior inside the matching `platform-<os>` crate.
 
 The [internal protocol](scripts/daemon-lanes/protocol.md) pairs one ordered
 JSON command and event stream with a read-only local frame ring. See the
-[TLA+ model](crates/cua-driver/models/daemon_lanes.md) for the concurrency
+[TLA+ model](crates/cua-driver-live/models/daemon_lanes.md) for the concurrency
 properties and the [Linux replay](scripts/daemon-lanes/README.md) for the
 performance comparison and reproduction steps.
 

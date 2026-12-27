@@ -39,37 +39,34 @@ pub fn install(t: Arc<dyn Transport>) -> bool {
     TRANSPORT.set(t).is_ok()
 }
 
+/// Only the first event from a signed-in account needs to read the OS roots.
+const HTTP: cua_auth::http::Shape = cua_auth::http::Shape {
+    connect_timeout: Duration::from_secs(10),
+    timeout: Duration::from_secs(10),
+    user_agent: Some("cua-spaces"),
+};
+
 /// The relay: `POST <relay>/v1/push/events` with the signed-in account.
-pub struct RelayTransport {
-    http: reqwest::Client,
-}
+#[derive(Default)]
+pub struct RelayTransport {}
 
 impl RelayTransport {
-    pub fn new() -> RelayTransport {
-        RelayTransport {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .user_agent("cua-spaces")
-                .build()
-                .unwrap_or_default(),
-        }
-    }
-}
-
-impl Default for RelayTransport {
-    fn default() -> Self {
-        Self::new()
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
 impl Transport for RelayTransport {
     fn send(&self, event: PushEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let http = self.http.clone();
         Box::pin(async move {
             let session = std::sync::Arc::new(cua_auth::Session::from_env());
             // Not signed in: there is no account to push to.
             let Ok(token) = session.access_token(false).await else {
                 return;
+            };
+            let http = match cua_auth::http::shared_async(HTTP).await {
+                Ok(http) => http,
+                Err(e) => return tracing::debug!("push event not sent: {e}"),
             };
             let relay = cua_host::relay::relay_url_from_env();
             let url = format!("{}/v1/push/events", relay.trim_end_matches('/'));

@@ -32,6 +32,7 @@ pub mod channel;
 pub mod env;
 pub mod experimental;
 pub mod filetable;
+pub mod memory;
 pub mod plan_limit;
 pub mod version;
 

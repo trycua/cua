@@ -291,7 +291,15 @@ impl Candidate {
         if s.jobs_max > 0 && s.jobs_running + self.pending_jobs >= s.jobs_max {
             return Some(format!("{} runs its most jobs", self.name));
         }
-        if self.measured().is_some_and(|m| m.memory_pressure >= 2) {
+        if let Some(m) = self.measured()
+            && m.memory_pressure >= 2
+        {
+            if s.memory_total_mb > 0 {
+                return Some(format!(
+                    "{}'s memory pressure is critical ({} of {} MiB available)",
+                    self.name, m.memory_available_mb, s.memory_total_mb
+                ));
+            }
             return Some(format!("{}'s memory pressure is critical", self.name));
         }
         if self.free_millicpus() < i64::from(self.cpu_need(need)) {
@@ -928,6 +936,47 @@ mod tests {
         });
         let hosts = vec![warm, host("calm", 8000, 16384)];
         assert_eq!(rank(&hosts, &need(1000, 1024), Policy::Spread), vec![1, 0]);
+    }
+
+    #[test]
+    fn memory_pressure_allows_warn_and_reports_mib_on_critical() {
+        let mut warn = host("box", 16000, 32768);
+        warn.status.as_mut().unwrap().memory_total_mb = 7_990;
+        warn.status.as_mut().unwrap().measured = Some(pb::HostMeasured {
+            memory_available_mb: 6_550,
+            memory_pressure: 1,
+            ..Default::default()
+        });
+        assert_eq!(warn.misfit(&need(1000, 1024)), None);
+
+        let mut crit = host("box", 16000, 32768);
+        crit.status.as_mut().unwrap().memory_total_mb = 7_990;
+        crit.status.as_mut().unwrap().measured = Some(pb::HostMeasured {
+            memory_available_mb: 600,
+            memory_pressure: 2,
+            ..Default::default()
+        });
+        let why = crit.misfit(&need(1000, 1024)).unwrap();
+        assert!(
+            why.starts_with("box's memory pressure is critical"),
+            "{why}"
+        );
+        assert_eq!(
+            why,
+            "box's memory pressure is critical (600 of 7990 MiB available)"
+        );
+
+        let mut unknown_total = host("box", 16000, 32768);
+        unknown_total.status.as_mut().unwrap().memory_total_mb = 0;
+        unknown_total.status.as_mut().unwrap().measured = Some(pb::HostMeasured {
+            memory_available_mb: 0,
+            memory_pressure: 2,
+            ..Default::default()
+        });
+        assert_eq!(
+            unknown_total.misfit(&need(1000, 1024)).as_deref(),
+            Some("box's memory pressure is critical")
+        );
     }
 
     #[test]

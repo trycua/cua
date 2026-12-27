@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pure helpers for discovery-only Linux X11 fallback metadata and snapshot
-//! token gating.
+//! Discovery-only Linux X11 fallback metadata.
 //!
 //! Kept free of X11 and AT-SPI I/O so the unit tests run on every host, not
 //! only on Linux.
@@ -23,24 +22,11 @@ pub(crate) fn render_x11_fallback_markdown(title: &str, query: Option<&str>) -> 
     }
 }
 
-/// Mint an `element_token` only when a snapshot was published and the node is
-/// a member of that snapshot (`snapshot_index` comes from the same membership
-/// predicate used to build the snapshot payload).
-pub(crate) fn snapshot_token(
-    snapshot_id: Option<u32>,
-    snapshot_index: Option<usize>,
-) -> Option<String> {
-    Some(cua_driver_core::element_token::token_for(
-        snapshot_id?,
-        snapshot_index?,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{render_x11_fallback_markdown, snapshot_token};
+    use super::render_x11_fallback_markdown;
     use cua_driver_contract::{ToolOutput, WindowStateOutput};
-    use cua_driver_core::element_query::project_elements_for_query;
+    use cua_driver_core::accessibility::{Node, Projection};
     use serde_json::json;
 
     #[test]
@@ -91,24 +77,36 @@ mod tests {
                 rendered,
                 "{rendered:?}"
             );
-            let projected = project_elements_for_query(
-                vec![json!({ "element_index": 0 })],
-                Some("Run"),
-                &rendered,
-            );
-            assert!(projected.is_empty(), "{projected:?}");
+            let node = Node {
+                index: Some(0),
+                role: "button",
+                ..Default::default()
+            };
+            let projected = Projection::new([node], Some(1), Some("Run"), &rendered);
+            assert!(projected.elements.is_empty(), "{:?}", projected.elements);
         }
     }
 
     #[test]
     fn snapshot_token_requires_both_snapshot_and_membership_index() {
+        let mut node = Node {
+            index: Some(1),
+            role: "button",
+            ..Default::default()
+        };
         assert_eq!(
-            snapshot_token(Some(7), Some(1)).as_deref(),
-            Some("s00000007:1")
+            node.element(Some(7)).unwrap()["element_token"],
+            "s00000007:1"
         );
-        assert_eq!(snapshot_token(Some(7), None), None);
-        assert_eq!(snapshot_token(None, Some(1)), None);
-        assert_eq!(snapshot_token(None, None), None);
+        assert!(node.element(None).unwrap().get("element_token").is_none());
+        node.discovery_only = true;
+        assert!(node
+            .element(Some(7))
+            .unwrap()
+            .get("element_token")
+            .is_none());
+        node.index = None;
+        assert!(node.element(Some(7)).is_none());
     }
 
     #[test]

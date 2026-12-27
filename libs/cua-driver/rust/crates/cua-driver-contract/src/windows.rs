@@ -314,12 +314,46 @@ pub struct WindowInfo {
     pub kind: Option<String>,
 }
 
-/// [`WindowInfo::kind`] of the window-sharing indicator macOS attaches to a
-/// captured app.
-pub const WINDOW_KIND_SHARING_INDICATOR: &str = "window_sharing_indicator";
+/// What a native window is to a caller. Each platform classifies its windows
+/// once, where it reads them. Listing, event tracking and target selection
+/// share the answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowKind {
+    #[default]
+    Normal,
+    /// A dialog, alert or sheet that takes its owner's input.
+    ModalOrSheet,
+    /// A nonmodal popup such as autocomplete, while another window keeps
+    /// keyboard focus.
+    TransientPopup,
+    /// The control macOS attaches to an app while something captures it.
+    SharingIndicator,
+    /// Decoration that no tool can read or focus. Never listed.
+    BackdropIgnore,
+}
 
-/// [`WindowInfo::kind`] of a non-focus-taking auxiliary popup on macOS.
-pub const WINDOW_KIND_PASSIVE_POPUP: &str = "passive_popup";
+impl WindowKind {
+    /// [`WindowInfo::kind`]. Windows a caller may choose carry none.
+    pub const fn tag(self) -> Option<&'static str> {
+        match self {
+            Self::SharingIndicator => Some("window_sharing_indicator"),
+            Self::TransientPopup => Some("passive_popup"),
+            Self::Normal | Self::ModalOrSheet | Self::BackdropIgnore => None,
+        }
+    }
+
+    pub fn from_tag(tag: Option<&str>) -> Self {
+        [Self::SharingIndicator, Self::TransientPopup]
+            .into_iter()
+            .find(|kind| kind.tag() == tag)
+            .unwrap_or_default()
+    }
+
+    /// Whether a call that names no window may mean this one.
+    pub const fn is_target(self) -> bool {
+        matches!(self, Self::Normal | Self::ModalOrSheet)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct ListWindowsOutput {

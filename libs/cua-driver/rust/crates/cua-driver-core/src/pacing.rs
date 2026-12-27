@@ -8,8 +8,11 @@
 //! Cursor motion never blocks dispatch. See `Skills/cua-driver/EMBEDDING.md`.
 
 use crate::desktop_state::Dispatch;
-use serde_json::Value;
-use std::{future::Future, ops::Range, time::Duration};
+use std::{
+    future::Future,
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 pub const MOUSE_PRIMER_ENV: &str = "CUA_DRIVER_MOUSE_PRIMER_MS";
 pub const CLICK_GAP_ENV: &str = "CUA_DRIVER_CLICK_GAP_MS";
@@ -59,14 +62,28 @@ macro_rules! once {
     };
 }
 
-once!(
-    mouse_primer_settle,
-    mouse_gap_from_env(MOUSE_PRIMER_ENV, DEFAULT_MOUSE_PRIMER)
-);
-once!(
-    click_gap,
-    mouse_gap_from_env(CLICK_GAP_ENV, DEFAULT_CLICK_GAP)
-);
+// Keep independent caches. A protected click and a foreground click can
+// run in either order in the same host. Explicit host timings win in both.
+fn mouse_timing(
+    name: &str,
+    normal: Duration,
+    slots: &'static [std::sync::OnceLock<Duration>; 2],
+) -> Duration {
+    let direct = crate::desktop_state::DesktopMode::foreground();
+    *slots[usize::from(direct)]
+        .get_or_init(|| mouse_gap_from_env(name, if direct { MIN_MOUSE_GAP } else { normal }))
+}
+
+pub fn mouse_primer_settle() -> Duration {
+    static TIMES: [std::sync::OnceLock<Duration>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    mouse_timing(MOUSE_PRIMER_ENV, DEFAULT_MOUSE_PRIMER, &TIMES)
+}
+
+pub fn click_gap() -> Duration {
+    static TIMES: [std::sync::OnceLock<Duration>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    mouse_timing(CLICK_GAP_ENV, DEFAULT_CLICK_GAP, &TIMES)
+}
+
 once!(
     multi_click_gap,
     mouse_gap_from_env(MULTI_CLICK_GAP_ENV, DEFAULT_MULTI_CLICK_GAP)
@@ -110,6 +127,118 @@ pub fn wait_until_stable(
             return Settle::TimedOut;
         }
         sleep(poll.min(cap.saturating_sub(now())));
+    }
+}
+
+fn poll_until_with<T>(
+    timeout: Duration,
+    poll: Duration,
+    now: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    loop {
+        if let Some(answer) = check() {
+            return Some(answer);
+        }
+        let left = timeout.saturating_sub(now());
+        if left.is_zero() {
+            return None;
+        }
+        sleep(poll.min(left));
+    }
+}
+
+/// Ask `check` every `poll`, blocking, until it answers or `timeout` runs out.
+/// It is asked at least once, and once more when the time is up.
+pub fn poll_until<T>(
+    timeout: Duration,
+    poll: Duration,
+    check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let start = Instant::now();
+    poll_until_with(
+        timeout,
+        poll,
+        move || start.elapsed(),
+        std::thread::sleep,
+        check,
+    )
+}
+
+/// [`poll_until`] for a change that something announces: `pause` blocks until
+/// the announcement, for at most the time left that it is given.
+pub fn await_until<T>(
+    timeout: Duration,
+    pause: impl FnMut(Duration),
+    check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let start = Instant::now();
+    poll_until_with(
+        timeout,
+        Duration::MAX,
+        move || start.elapsed(),
+        pause,
+        check,
+    )
+}
+
+fn poll_until_held_with(
+    timeout: Duration,
+    poll: Duration,
+    stable: Duration,
+    now: impl Fn() -> Duration,
+    sleep: impl FnMut(Duration),
+    mut ready: impl FnMut() -> bool,
+) -> bool {
+    let mut since = None;
+    poll_until_with(timeout, poll, &now, sleep, || {
+        let t = now();
+        if !ready() {
+            since = None;
+            return None;
+        }
+        let start = *since.get_or_insert(t);
+        (t.saturating_sub(start) >= stable).then_some(())
+    })
+    .is_some()
+}
+
+/// Wait until `ready()` has answered yes for `stable`, asking every `poll`,
+/// blocking, for at most `timeout`. One no starts the stable time over.
+pub fn poll_until_held(
+    timeout: Duration,
+    poll: Duration,
+    stable: Duration,
+    ready: impl FnMut() -> bool,
+) -> bool {
+    let start = Instant::now();
+    poll_until_held_with(
+        timeout,
+        poll,
+        stable,
+        move || start.elapsed(),
+        std::thread::sleep,
+        ready,
+    )
+}
+
+/// Ask `check` after every `poll`, without blocking the runtime, until it
+/// holds or `timeout` runs out: for a change that was only just requested.
+pub async fn poll_after<F: std::future::Future<Output = bool>>(
+    timeout: Duration,
+    poll: Duration,
+    mut check: impl FnMut() -> F,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        tokio::time::sleep(poll).await;
+        if check().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
     }
 }
 
@@ -163,11 +292,8 @@ pub enum UnitKind {
 
 /// The `delay_ms` a call asked for: the default when absent, clamped to
 /// [`MAX_DELAY_MS`].
-pub fn delay_from_args(args: &Value) -> u64 {
-    args.get("delay_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_DELAY_MS)
-        .min(MAX_DELAY_MS)
+pub fn delay(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(DEFAULT_DELAY_MS).min(MAX_DELAY_MS)
 }
 
 /// Whether `delay_ms` selects batched delivery.
@@ -214,10 +340,6 @@ pub fn plan_chunks(kinds: &[UnitKind], max: usize) -> Vec<Range<usize>> {
 /// Host opt-in to synchronous macOS reports and full X11 waits, including in batches.
 pub const BATCH_PACING_ENV: &str = "CUA_DRIVER_BATCH_PACING";
 
-/// Cursor motion never stalls an interaction; retained as zero for callers
-/// that inspect the constant.
-pub const BATCH_GLIDE_WAIT: Duration = Duration::ZERO;
-
 /// Upper bound for reporting a window change during a batched step.
 /// Applies to clients that have not acknowledged X11 input.
 pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(65);
@@ -248,8 +370,8 @@ pub async fn scope<F: Future>(pacing: StepPacing, future: F) -> F::Output {
     context.scope(future).await
 }
 
-/// Whether the action being dispatched is a step of a `run_steps` batch or a
-/// `run_script` program, as opposed to a call the agent made directly.
+/// Whether the action being dispatched is a step of a `run_steps` batch, as
+/// opposed to a call the agent made directly.
 pub fn in_batch() -> bool {
     Dispatch::current().step.is_some()
 }
@@ -274,12 +396,6 @@ pub(crate) fn full(env: Option<&str>) -> bool {
     env.is_some_and(|value| value.trim().eq_ignore_ascii_case("full"))
 }
 
-/// Cursor motion never stalls an interaction: both direct and batched actions
-/// execute immediately while the cursor glides and retargets concurrently.
-pub fn glide_wait_limit(_direct: Duration) -> Duration {
-    Duration::ZERO
-}
-
 /// How long the step's result waits for a window change, given the report
 /// window of a direct call.
 pub fn report_window(direct: Duration) -> Duration {
@@ -294,6 +410,144 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// #6082: the wait ends at the first answer, gives up at the timeout, and
+    /// never sleeps past it, so a long poll interval cannot stretch the bound.
+    #[test]
+    fn poll_until_ends_at_the_first_answer_or_the_timeout() {
+        let now = Cell::new(Duration::ZERO);
+        let mut sleeps = Vec::new();
+        let mut reads = 0;
+        let answer = poll_until_with(
+            ms(5000),
+            ms(1),
+            || now.get(),
+            |d| {
+                sleeps.push(d);
+                now.set(now.get() + d);
+            },
+            || {
+                reads += 1;
+                (reads >= 3).then_some(reads)
+            },
+        );
+        assert_eq!(answer, Some(3));
+        assert_eq!(sleeps, vec![ms(1), ms(1)]);
+        assert_eq!(now.get(), ms(2));
+
+        let now = Cell::new(Duration::ZERO);
+        let mut sleeps = Vec::new();
+        let mut reads = 0;
+        let timed_out = poll_until_with(
+            ms(30),
+            ms(5000),
+            || now.get(),
+            |d| {
+                sleeps.push(d);
+                now.set(now.get() + d);
+            },
+            || {
+                reads += 1;
+                None::<()>
+            },
+        );
+        assert_eq!(timed_out, None);
+        assert_eq!(reads, 2);
+        assert_eq!(sleeps, vec![ms(30)]);
+        assert_eq!(now.get(), ms(30));
+    }
+
+    #[test]
+    fn a_held_wait_starts_over_when_the_condition_lapses() {
+        let now = Cell::new(Duration::ZERO);
+        let mut reads = 0;
+        let held = poll_until_held_with(
+            ms(5000),
+            ms(1),
+            ms(20),
+            || now.get(),
+            |d| now.set(now.get() + d),
+            || {
+                reads += 1;
+                reads != 4
+            },
+        );
+        // Reads 1..=3 hold at 0..=2 ms, read 4 lapses at 3 ms, and read 5 restarts
+        // the 20 ms hold at 4 ms, finishing on read 25 at 24 ms.
+        assert!(held);
+        assert_eq!(reads, 25);
+        assert_eq!(now.get(), ms(24));
+
+        let now = Cell::new(Duration::ZERO);
+        assert!(!poll_until_held_with(
+            ms(10),
+            ms(1),
+            ms(5000),
+            || now.get(),
+            |d| now.set(now.get() + d),
+            || true,
+        ));
+        assert_eq!(now.get(), ms(10));
+
+        let now = Cell::new(Duration::ZERO);
+        assert!(!poll_until_held_with(
+            ms(10),
+            ms(1),
+            ms(0),
+            || now.get(),
+            |d| now.set(now.get() + d),
+            || false,
+        ));
+        assert_eq!(now.get(), ms(10));
+
+        // A coarse 25 ms oversleep on the first sleep still completes deterministically
+        // once read 2 observes 25 ms elapsed since read 1.
+        let now = Cell::new(Duration::ZERO);
+        let mut reads = 0;
+        let mut sleeps = 0;
+        let held = poll_until_held_with(
+            ms(5000),
+            ms(1),
+            ms(20),
+            || now.get(),
+            |d| {
+                sleeps += 1;
+                let step = if sleeps == 1 { d.max(ms(25)) } else { d };
+                now.set(now.get() + step);
+            },
+            || {
+                reads += 1;
+                reads != 4
+            },
+        );
+        assert!(held);
+        assert_eq!(reads, 2);
+        assert_eq!(now.get(), ms(25));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_after_a_request_never_reads_at_once() {
+        let started = tokio::time::Instant::now();
+        let reads = Cell::new(0);
+        assert!(
+            poll_after(ms(0), ms(10), || {
+                assert!(started.elapsed() >= ms(10));
+                reads.set(reads.get() + 1);
+                std::future::ready(true)
+            })
+            .await
+        );
+        assert_eq!(reads.get(), 1);
+        assert!(started.elapsed() >= ms(10));
+
+        let reads = Cell::new(0);
+        let check = || {
+            reads.set(reads.get() + 1);
+            std::future::ready(false)
+        };
+        assert!(!poll_after(ms(25), ms(10), check).await);
+        assert_eq!(reads.get(), 3);
     }
 
     #[test]
@@ -414,9 +668,9 @@ mod tests {
 
     #[test]
     fn default_is_batched_and_clamped() {
-        assert_eq!(delay_from_args(&serde_json::json!({})), 0);
-        assert_eq!(delay_from_args(&serde_json::json!({"delay_ms": 30})), 30);
-        assert_eq!(delay_from_args(&serde_json::json!({"delay_ms": 9000})), 200);
+        assert_eq!(delay(None), 0);
+        assert_eq!(delay(Some(30)), 30);
+        assert_eq!(delay(Some(9000)), 200);
         assert!(is_batched(0));
         assert!(!is_batched(1));
     }
@@ -483,10 +737,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cursor_motion_never_stalls_direct_or_batched_calls() {
+    async fn a_direct_call_reports_in_full() {
         assert_eq!(current(), StepPacing::Single);
-        let direct = Duration::from_secs(8);
-        assert_eq!(glide_wait_limit(direct), Duration::ZERO);
         assert_eq!(
             report_window(Duration::from_millis(300)),
             Duration::from_millis(300)
@@ -494,10 +746,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_batched_step_caps_report_window_and_never_waits_on_glide() {
+    async fn a_batched_step_caps_the_report_window() {
         scope(StepPacing::Batched, async {
             assert_eq!(current(), StepPacing::Batched);
-            assert_eq!(glide_wait_limit(Duration::from_secs(8)), Duration::ZERO);
             assert_eq!(
                 report_window(Duration::from_millis(300)),
                 BATCH_REPORT_WINDOW
@@ -510,7 +761,6 @@ mod tests {
     async fn the_caps_never_lengthen_a_shorter_wait() {
         scope(StepPacing::Batched, async {
             let short = Duration::from_millis(40);
-            assert_eq!(glide_wait_limit(short), Duration::ZERO);
             assert_eq!(report_window(short), short);
         })
         .await;
@@ -558,5 +808,34 @@ mod tests {
             resolve(StepPacing::Single, Some("full")),
             StepPacing::Single
         );
+    }
+
+    #[test]
+    fn an_announced_change_is_read_after_each_pause_and_once_more_at_the_end() {
+        let ms = Duration::from_millis;
+        let (pauses, reads) = (Cell::new(0), Cell::new(0));
+        // The announcement ends the pause at once: nothing else is slept.
+        let found = await_until(
+            Duration::from_secs(3600),
+            |left| {
+                assert!(left > Duration::from_secs(3000));
+                pauses.set(pauses.get() + 1);
+            },
+            || {
+                reads.set(reads.get() + 1);
+                (reads.get() == 3).then_some("shown")
+            },
+        );
+        assert_eq!((found, pauses.get(), reads.get()), (Some("shown"), 2, 3));
+
+        // Nothing announced: the one pause gets all the time there is.
+        reads.set(0);
+        let started = Instant::now();
+        let missed = await_until(ms(20), std::thread::sleep, || {
+            reads.set(reads.get() + 1);
+            None::<()>
+        });
+        assert!(missed.is_none() && started.elapsed() >= ms(20));
+        assert_eq!(reads.get(), 2);
     }
 }

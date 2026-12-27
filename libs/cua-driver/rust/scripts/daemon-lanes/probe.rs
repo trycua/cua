@@ -63,8 +63,7 @@ enum Reader {
 async fn connect(path: &str, native: bool) -> Result<(Writer, Reader, Option<FrameReader>)> {
     if native {
         let client = Client::connect(path, Surface::Live(Default::default()))
-            .await?
-            .context("v1 required")?;
+            .await?;
         let reader = Reader::Native(client.reader);
         Ok((
             Box::new(client.writer),

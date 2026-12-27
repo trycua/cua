@@ -11,246 +11,111 @@
 //! scale. No AX walk, no pid/window_id. This is the capture surface for actions
 //! with a primary-display desktop target and screen-absolute coordinates.
 //!
-//! Mirrors `get_window_state.rs`'s vision ToolResult shape: an `image_png`
+//! Mirrors `get_window_state.rs`'s vision result shape: a PNG or JPEG image
 //! content part (or a written-out file path), a text summary line, and a
 //! `structuredContent` object.
 
-use async_trait::async_trait;
-use cua_driver_contract::DesktopMetadata;
-use cua_driver_core::{
-    protocol::{Content, ToolResult},
-    tool::{Tool, ToolDef},
-    tool_args::desktop_state_input,
-};
-use serde_json::Value;
-use std::sync::Arc;
+use crate::capture::CapturedDisplay;
+use cua_driver_core::image_utils::ScreenshotEncoding;
+use cua_driver_core::os_backend::{Answer, DesktopImage, Display, Refusal};
 
-use super::ToolState;
-
-pub struct GetDesktopStateTool {
-    state: Arc<ToolState>,
+struct EncodedDesktopImage {
+    bytes: Vec<u8>,
+    size: (u32, u32),
+    original: (u32, u32),
 }
 
-impl GetDesktopStateTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "get_desktop_state".into(),
-        description: "Capture the full display. The long edge is capped at \
-            `max_image_dimension` (the configured default, 1366 px, unless given; \
-            pass 0 for full-size native capture); pixels of the returned image map \
-            back to the screen through the session's desktop capture scale or its \
-            `capture_id`. Use its PNG as the coordinate source for actions whose \
-            target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true \
-            screen size and backing scale factor. Vision-only: no AX tree walk."
-            .into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "screenshot_out_file": { "type": "string", "description": "Write PNG here instead of base64." },
-                "metadata_only": cua_driver_core::tool_schema::desktop_metadata_schema(),
-                "max_image_dimension": cua_driver_core::tool_schema::desktop_max_image_dimension_schema()
-            },
-            "additionalProperties": false
-        }),
-        read_only: true,
-        destructive: false,
-        idempotent: false,
-        open_world: false,
+/// Encode a captured desktop frame in a single pass, resizing it first when
+/// `cap > 0` and an edge still exceeds `cap`: ScreenCaptureKit has already
+/// scaled its frames, a fallback frame is native.
+fn encode_desktop_image(
+    display: CapturedDisplay,
+    cap: u32,
+    encoding: ScreenshotEncoding,
+) -> anyhow::Result<EncodedDesktopImage> {
+    let (bytes, width, height) = display.image.encode(cap, encoding)?;
+    Ok(EncodedDesktopImage {
+        bytes,
+        size: (width, height),
+        original: display.native_size,
     })
 }
 
-#[async_trait]
-impl Tool for GetDesktopStateTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let capture_args = args.clone();
-        let input = match desktop_state_input(args) {
-            Ok(input) => input,
-            Err(result) => return result,
-        };
-        match input.metadata_only {
-            Some(DesktopMetadata::Display) => return display_metadata().await,
-            Some(DesktopMetadata::Pointer) => return pointer_metadata().await,
-            None => {}
-        }
-        // Call arg > session override > global config, as get_window_state.
-        let max_image_dimension = input.max_image_dimension.or_else(|| {
-            use cua_driver_core::tool_args::ArgsExt;
-            let session_id = capture_args.opt_str("_session_id");
-            let cfg = self.state.config.read().unwrap();
-            Some(
-                self.state
-                    .session_config
-                    .effective_max_image_dimension(session_id.as_deref(), &cfg),
-            )
+impl super::backend::Native {
+    pub(super) fn capture_desktop(
+        &self,
+        session: Option<&str>,
+        cap: Option<u32>,
+        encoding: ScreenshotEncoding,
+    ) -> Result<DesktopImage, Refusal> {
+        let cap = cap.unwrap_or_else(|| {
+            self.state
+                .session_config
+                .effective_max_image_dimension(session, &self.state.config.read().unwrap())
         });
-        let max_image_dimension = max_image_dimension.filter(|cap| *cap > 0);
-        let screenshot_out_file = input.screenshot_out_file.map(|s| {
-            // Expand ~ prefix (mirrors get_window_state).
-            if let Some(relative) = s.strip_prefix("~/") {
-                let home = std::env::var("HOME").unwrap_or_default();
-                format!("{home}/{relative}")
-            } else {
-                s
-            }
-        });
-
-        // True screen geometry (points + backing scale). Safe off the main thread.
-        let (screen_width, screen_height, scale_factor) = match main_screen_size() {
-            Some(t) => t,
-            None => return ToolResult::error("No main display detected."),
-        };
-
-        // Capture the full display at native size, then downsize below if
-        // `max_image_dimension` caps it. Run the blocking display capture off
-        // the async runtime.
-        let out_file = screenshot_out_file.clone();
-        let res = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<(
-                Vec<u8>,
-                Option<String>,
-                u32,
-                u32,
-                (u32, u32),
-                cursor_overlay::capture_exclusion::AgentOverlayCapture,
-            )> {
-                // The agent reads this image, so the Driver's own cursor and
-                // session pill must not sit over the controls it is reading.
-                let (png, overlay_capture) =
-                    crate::capture::screenshot_display_bytes_excluding_overlay()?;
-                let full = crate::capture::png_dimensions(&png)?;
-                // Capped image: later desktop-scope pixels from it are
-                // mapped back at dispatch and by its capture_id.
-                let png = match max_image_dimension {
-                    Some(cap) if full.0.max(full.1) > cap => {
-                        crate::capture::resize_png_if_needed(&png, cap)?
-                    }
-                    _ => png,
-                };
-                let (w, h) = crate::capture::png_dimensions(&png)?;
-                if let Some(ref path) = out_file {
-                    std::fs::write(path, &png)?;
-                    Ok((png, Some(path.clone()), w, h, full, overlay_capture))
-                } else {
-                    Ok((png, None, w, h, full, overlay_capture))
-                }
-            },
-        )
-        .await;
-
-        let (png, file_path, screenshot_width, screenshot_height, full_size, overlay_capture) =
-            match res {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => return capture_failed(e),
-                Err(e) => return ToolResult::error(format!("Desktop screenshot task error: {e}")),
-            };
-
-        let native_width = match u32::try_from(screen_width) {
-            Ok(width) => width,
-            Err(_) => return ToolResult::error("Desktop screen width is out of range."),
-        };
-        let native_height = match u32::try_from(screen_height) {
-            Ok(height) => height,
-            Err(_) => return ToolResult::error("Desktop screen height is out of range."),
-        };
-        let capture_id = match self.state.capture_bindings.publish_desktop(
-            &capture_args,
-            png.clone(),
-            (screenshot_width, screenshot_height),
-            (native_width, native_height),
-        ) {
-            Ok(capture_id) => capture_id,
-            Err(error) => return error,
-        };
-
-        let mut content: Vec<Content> = Vec::new();
-        if file_path.is_none() {
-            use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-            content.push(Content::image_png(BASE64.encode(&png)));
-        }
-        let mut summary = format!(
-            "desktop screenshot {screenshot_width}x{screenshot_height} px \
-             (screen {screen_width}x{screen_height} pts @ {scale_factor}x)"
+        let (width, height, scale) =
+            main_screen_size().ok_or_else(|| Refusal::failed("No main display detected."))?;
+        let screen = (
+            u32::try_from(width)
+                .map_err(|_| Refusal::failed("Desktop screen width is out of range."))?,
+            u32::try_from(height)
+                .map_err(|_| Refusal::failed("Desktop screen height is out of range."))?,
         );
-        cursor_overlay::capture_exclusion::append_summary_note(&mut summary, &overlay_capture);
-        content.push(Content::text(summary));
-
-        let mut structured = serde_json::json!({
-            "platform": "macos",
-            "display": "primary",
-            "screenshot_width": screenshot_width,
-            "screenshot_height": screenshot_height,
-            "screen_width": screen_width,
-            "screen_height": screen_height,
-            "scale_factor": scale_factor,
-            "screenshot_mime_type": "image/png",
-            "capture_id": capture_id,
-            "agent_overlay_capture": overlay_capture,
-        });
-        if full_size != (screenshot_width, screenshot_height) {
-            structured["screenshot_original_width"] = serde_json::json!(full_size.0);
-            structured["screenshot_original_height"] = serde_json::json!(full_size.1);
-        }
-        if let Some(ref fp) = file_path {
-            structured["screenshot_file_path"] = serde_json::json!(fp);
-        }
-
-        ToolResult {
-            content,
-            is_error: None,
-            structured_content: Some(structured),
-            action_record: None,
-        }
+        let (display, overlay) = crate::capture::screenshot_display_image_excluding_overlay(cap)
+            .map_err(capture_failed)?;
+        let EncodedDesktopImage {
+            bytes,
+            size,
+            original,
+        } = encode_desktop_image(display, cap, encoding).map_err(capture_failed)?;
+        Ok(DesktopImage {
+            bytes,
+            encoding,
+            size,
+            original,
+            screen,
+            scale,
+            overlay,
+            extra: serde_json::json!({}),
+            note: String::new(),
+            windows: String::new(),
+        })
     }
 }
 
 /// A display that stayed off is a typed `display_asleep` refusal; any other
 /// capture failure is a plain error.
-fn capture_failed(error: anyhow::Error) -> ToolResult {
+fn capture_failed(error: anyhow::Error) -> Refusal {
     let message = format!("Desktop screenshot failed: {error}");
     if !error.is::<crate::display_awake::DisplayAsleep>() {
-        return ToolResult::error(message);
+        return Refusal::failed(message);
     }
-    ToolResult::error(message.clone()).with_structured(serde_json::json!({
-        "status": "refused",
-        "code": crate::display_awake::DISPLAY_ASLEEP,
-        "refusal": { "code": crate::display_awake::DISPLAY_ASLEEP, "message": message }
-    }))
+    let code = crate::display_awake::DISPLAY_ASLEEP;
+    let refusal = serde_json::json!({ "code": code, "message": message });
+    let fields = serde_json::json!({ "status": "refused", "refusal": refusal });
+    Refusal::other(code, message, fields)
 }
 
-async fn display_metadata() -> ToolResult {
-    match main_screen_size() {
-        Some((w, h, scale)) => {
-            // Matches Swift text format 1:1.
-            ToolResult::text(format!("✅ Main display: {w}x{h} points @ {scale}x")).with_structured(
-                serde_json::json!({
-                    "width": w, "height": h, "scale_factor": scale,
-                }),
-            )
-        }
-        None => ToolResult::error("No main display detected."),
-    }
+pub(super) fn display_metadata() -> Result<Display, Refusal> {
+    let (width, height, scale) =
+        main_screen_size().ok_or_else(|| Refusal::failed("No main display detected."))?;
+    Ok(Display {
+        width,
+        height,
+        unit: "points",
+        scale,
+        monitors: None,
+    })
 }
 
-async fn pointer_metadata() -> ToolResult {
+pub(super) async fn pointer_metadata() -> Result<Answer, Refusal> {
     match tokio::task::spawn_blocking(super::cursor_tools::pointer_location).await {
         Ok(Some((x, y))) => {
             let (x, y) = (x as i64, y as i64);
-            ToolResult::text(format!("Cursor at ({x}, {y})"))
-                .with_structured(serde_json::json!({"x":x, "y":y}))
+            let facts = serde_json::json!({ "x": x, "y": y });
+            Ok(Answer::new(format!("Cursor at ({x}, {y})"), facts))
         }
-        _ => ToolResult::error("Failed to get cursor position"),
+        _ => Err(Refusal::failed("Failed to get cursor position")),
     }
 }
 
@@ -342,32 +207,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_has_no_pid_or_window_id_and_is_read_only() {
-        let d = def();
-        assert!(d.read_only, "get_desktop_state must be read_only");
-        assert!(!d.destructive);
-        assert!(!d.idempotent);
-        assert!(!d.open_world);
-
-        let props = d.input_schema["properties"].as_object().unwrap();
-        assert!(!props.contains_key("pid"), "must not accept pid");
-        assert!(
-            !props.contains_key("window_id"),
-            "must not accept window_id"
-        );
-        assert!(props.contains_key("session"));
-        assert!(props.contains_key("screenshot_out_file"));
-        assert_eq!(
-            d.input_schema["additionalProperties"],
-            serde_json::json!(false)
-        );
-    }
-
-    #[test]
     fn a_display_that_stays_off_is_a_typed_refusal() {
         let refused = capture_failed(anyhow::Error::from(crate::display_awake::DisplayAsleep));
-        assert_eq!(refused.is_error, Some(true));
-        let structured = refused.structured_content.unwrap();
+        let structured = refused.fields();
         assert_eq!(structured["status"], "refused");
         assert_eq!(structured["code"], "display_asleep");
         assert_eq!(structured["refusal"]["code"], "display_asleep");
@@ -375,7 +217,133 @@ mod tests {
         assert!(message.starts_with("Desktop screenshot failed: display_asleep: "));
 
         let failed = capture_failed(anyhow::anyhow!("SCShareableContent::get failed"));
-        assert_eq!(failed.is_error, Some(true));
-        assert!(failed.structured_content.is_none());
+        assert!(failed.fields().is_null());
+    }
+
+    /// A frame ScreenCaptureKit already scaled is encoded as it is, and still
+    /// reports the display's full size, whichever encoding is asked for.
+    #[test]
+    fn a_gpu_scaled_frame_keeps_the_display_size_in_both_encodings() {
+        use cua_driver_core::image_utils::{capped_dimensions, CapturedImage, RgbaFrame};
+        const NATIVE: (u32, u32) = (302, 196);
+        const CAP: u32 = 136;
+        let (width, height) = capped_dimensions(NATIVE.0, NATIVE.1, CAP);
+        let rgba = vec![0x5a; (width * height * 4) as usize];
+        for (encoding, magic) in [
+            (ScreenshotEncoding::Png, &b"\x89PNG"[..]),
+            (
+                ScreenshotEncoding::Jpeg { quality: 85 },
+                &b"\xff\xd8\xff"[..],
+            ),
+        ] {
+            let display = CapturedDisplay {
+                image: CapturedImage::Rgba(RgbaFrame {
+                    width,
+                    height,
+                    rgba: rgba.clone(),
+                }),
+                native_size: NATIVE,
+            };
+            let encoded = encode_desktop_image(display, CAP, encoding).expect("encode");
+            assert_eq!(encoded.size, (width, height));
+            assert_eq!(encoded.original, NATIVE);
+            assert!(encoded.bytes.starts_with(magic));
+        }
+    }
+
+    #[test]
+    fn single_pass_encode_preserves_dimensions_scaling_and_png_format() {
+        use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+
+        // A capture that nothing scaled before the encoder.
+        let encode_desktop_image = |image: CapturedImage, cap: u32| {
+            let native_size = image.dimensions()?;
+            let display = CapturedDisplay { image, native_size };
+            encode_desktop_image(display, cap, ScreenshotEncoding::Png)
+        };
+
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+        let make_frame = |width: u32, height: u32| {
+            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    rgba.extend_from_slice(&[
+                        ((x * 7 + y) & 0xff) as u8,
+                        ((y * 11 + 3) & 0xff) as u8,
+                        ((x ^ y) & 0xff) as u8,
+                        255,
+                    ]);
+                }
+            }
+            RgbaFrame {
+                width,
+                height,
+                rgba,
+            }
+        };
+
+        let legacy_encode = |raw: CapturedImage, cap: u32| {
+            let mut png = raw.into_png().expect("legacy into_png");
+            let original = crate::capture::png_dimensions(&png).expect("legacy original dims");
+            let size = if cap > 0 && original.0.max(original.1) > cap {
+                png = crate::capture::resize_png_if_needed(&png, cap).expect("legacy resize");
+                crate::capture::png_dimensions(&png).expect("legacy resized dims")
+            } else {
+                original
+            };
+            (png, size, original)
+        };
+
+        let cases = [
+            (64, 32, 0),
+            (64, 32, 64),
+            (64, 32, 128),
+            (64, 32, 16),
+            (24, 48, 12),
+            (100, 57, 33),
+        ];
+
+        for (width, height, cap) in cases {
+            let frame = make_frame(width, height);
+            let raw_rgba = CapturedImage::Rgba(frame.clone());
+            let encoded =
+                encode_desktop_image(raw_rgba.clone(), cap).expect("rgba single-pass encode");
+            let (expected_png, expected_size, expected_original) = legacy_encode(raw_rgba, cap);
+
+            assert!(
+                encoded.bytes.starts_with(PNG_MAGIC),
+                "output must be valid PNG"
+            );
+            assert_eq!(encoded.original, (width, height));
+            assert_eq!(encoded.original, expected_original);
+            assert_eq!(encoded.size, expected_size);
+            assert_eq!(
+                crate::capture::png_dimensions(&encoded.bytes).expect("ihdr dimensions"),
+                encoded.size
+            );
+            assert_eq!(encoded.bytes, expected_png);
+
+            // Fallback PNG input preserves exact bytes/dimensions too.
+            let initial_png = CapturedImage::Rgba(frame).into_png().expect("seed png");
+            let raw_png = CapturedImage::Png(initial_png.clone());
+            let from_png = encode_desktop_image(raw_png, cap).expect("png fallback encode");
+            assert!(from_png.bytes.starts_with(PNG_MAGIC));
+            assert_eq!(from_png.original, expected_original);
+            assert_eq!(from_png.size, expected_size);
+            if cap == 0 || width.max(height) <= cap {
+                assert_eq!(from_png.bytes, initial_png);
+            } else {
+                assert_eq!(from_png.bytes, expected_png);
+            }
+        }
+
+        let bad_rgba = CapturedImage::Rgba(RgbaFrame {
+            width: 4,
+            height: 4,
+            rgba: vec![0; 3],
+        });
+        assert!(encode_desktop_image(bad_rgba, 1366).is_err());
+        assert!(encode_desktop_image(CapturedImage::Png(b"not-a-png".to_vec()), 1366).is_err());
     }
 }

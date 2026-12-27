@@ -14,11 +14,11 @@ on:
       - "libs/cua-driver/rust/include/**"
       - "libs/cua-driver/rust/tests/**"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-contract/**"
       - "libs/cua-driver/rust/crates/cua-driver-bindgen/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
-      - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
@@ -49,11 +49,11 @@ on:
       - "libs/cua-driver/rust/include/**"
       - "libs/cua-driver/rust/tests/**"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-contract/**"
       - "libs/cua-driver/rust/crates/cua-driver-bindgen/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
-      - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
@@ -197,7 +197,7 @@ jobs:
             libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
       - name: Build the release-mode MCP server
         working-directory: libs/cua-driver/rust
-        run: cargo build --locked --release -p cua-driver --features cua-driver/portal-input
+        run: cargo build --locked --release -p cua-driver --features cua-driver/portal-input,cua-driver/portal-capture
       - name: Install pinned MCP clients
         working-directory: .github/scripts/cua-driver-mcp-compat
         run: npm ci --ignore-scripts
@@ -422,7 +422,7 @@ jobs:
         working-directory: libs/cua-driver/python
         run: |
           CUA_DRIVER_REQUIRE_UNIFFI=1 PYTHONPATH=src \
-            python -m unittest tests/test_uniffi_loader.py tests/test_remote_channel.py tests/test_cursor_motion.py -v
+            python -m unittest tests/test_uniffi_loader.py tests/test_remote_channel.py -v
           CUA_DRIVER_REQUIRE_UNIFFI=1 PYTHONPATH=src python -c \
             "import cua_driver; missing = [name for name in cua_driver.__all__ if not hasattr(cua_driver, name)]; assert not missing, f'unresolved package exports: {missing}'"
 

@@ -1921,7 +1921,6 @@ pub struct Oidc {
     pub client_id: String,
     /// Requested scope.
     pub scope: String,
-    http: reqwest::Client,
 }
 
 fn ensure_crypto_provider() {
@@ -1939,14 +1938,6 @@ impl Oidc {
             issuer: issuer.into().trim_end_matches('/').to_string(),
             client_id: client_id.into(),
             scope: DEFAULT_SCOPE.into(),
-            // Shared: a session is read per relay call, and a client per
-            // read re-read the OS roots each time (F53).
-            http: http::shared(http::Shape {
-                connect_timeout: Duration::from_secs(15),
-                timeout: Duration::from_secs(60),
-                user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),
-            })
-            .expect("http client"),
         }
     }
 
@@ -1965,9 +1956,21 @@ impl Oidc {
         )
     }
 
+    /// The shared client, asked for per request: most sessions only read the
+    /// stored credentials, and a client reads the OS roots (F53).
+    async fn http(&self) -> Result<reqwest::Client> {
+        http::shared_async(http::Shape {
+            connect_timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(60),
+            user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),
+        })
+        .await
+    }
+
     async fn form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, serde_json::Value)> {
         let r = self
-            .http
+            .http()
+            .await?
             .post(url)
             .header("accept", "application/json")
             .form(form)
@@ -1984,7 +1987,7 @@ impl Oidc {
     /// Fetches the discovery document.
     pub async fn discover(&self) -> Result<Discovery> {
         let url = format!("{}/.well-known/openid-configuration", self.issuer);
-        let r = self.http.get(&url).send().await.map_err(net_err)?;
+        let r = self.http().await?.get(&url).send().await.map_err(net_err)?;
         if !r.status().is_success() {
             return Err(Error::Http(format!(
                 "OIDC discovery failed (HTTP {})",

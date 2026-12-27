@@ -21,7 +21,7 @@
 //! targets and decisions.
 
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,15 @@ pub struct AuditEntry {
     /// HMAC-SHA256 of `hash` under the audit key; empty while locked.
     #[serde(default)]
     pub mac: String,
+}
+
+impl AuditEntry {
+    pub(crate) fn head(&self) -> Head {
+        Head {
+            seq: self.seq,
+            hash: self.hash.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -168,6 +177,7 @@ impl Verification {
 pub struct AuditLog {
     path: PathBuf,
     head: Head,
+    needs_separator: bool,
 }
 
 impl AuditLog {
@@ -181,7 +191,22 @@ impl AuditLog {
         let v = verify_file(&path, None, None)?;
         // Opening never refuses a damaged log: appends keep chaining from the
         // last readable line and verification keeps reporting the damage.
-        Ok(Self { path, head: v.head })
+        // lines() accepts a complete last record without a trailing newline.
+        // Keep the next append from joining two JSON objects on that line.
+        let needs_separator = if v.ok() && v.entries != 0 {
+            let mut file = std::fs::File::open(&path)?;
+            file.seek(SeekFrom::End(-1))?;
+            let mut byte = [0u8];
+            file.read_exact(&mut byte)?;
+            byte[0] != b'\n'
+        } else {
+            false
+        };
+        Ok(Self {
+            path,
+            head: v.head,
+            needs_separator,
+        })
     }
 
     /// The current head.
@@ -191,33 +216,67 @@ impl AuditLog {
 
     /// Appends an event. `key` is the audit MAC key (`None` while locked).
     pub fn append(&mut self, event: AuditEvent, key: Option<&SecretKey>) -> Result<AuditEntry> {
-        let seq = self.head.seq + 1;
-        let ts_ms = crate::now_ms();
-        let prev = self.head.hash.clone();
+        let entry = Self::prepare(&self.head, event, key);
+        self.append_prepared(&entry)?;
+        Ok(entry)
+    }
+
+    pub(crate) fn prepare(head: &Head, event: AuditEvent, key: Option<&SecretKey>) -> AuditEntry {
+        Self::prepare_at(head, event, key, crate::now_ms())
+    }
+
+    pub(crate) fn prepare_at(
+        head: &Head,
+        event: AuditEvent,
+        key: Option<&SecretKey>,
+        ts_ms: u64,
+    ) -> AuditEntry {
+        let seq = head.seq + 1;
+        let prev = head.hash.clone();
         let authless = key.is_none();
         let hash = entry_hash(seq, ts_ms, &event, &prev, authless);
         let mac = key
             .map(|k| hex::encode(k.mac(hash.as_bytes())))
             .unwrap_or_default();
-        let entry = AuditEntry {
+        AuditEntry {
             seq,
             ts_ms,
             event,
             prev,
             authless,
-            hash: hash.clone(),
+            hash,
             mac,
-        };
-        let mut line = serde_json::to_vec(&entry).expect("serializable");
+        }
+    }
+
+    pub(crate) fn append_prepared(&mut self, entry: &AuditEntry) -> Result<()> {
+        if entry.seq != self.head.seq + 1 || entry.prev != self.head.hash {
+            return Err(Error::Corrupt("delivery audit sequence changed".into()));
+        }
+        let mut line = serde_json::to_vec(entry).expect("serializable");
         line.push(b'\n');
         if line.len() > MAX_LINE_BYTES {
             return Err(Error::Invalid("audit entry too large".into()));
         }
         let mut f = OpenOptions::new().append(true).open(&self.path)?;
+        if self.needs_separator {
+            f.write_all(b"\n")?;
+            self.needs_separator = false;
+        }
         f.write_all(&line)?;
+        // A complete write consumes the sequence even if the sync fails.
+        // The next event must not reuse it.
+        self.head = entry.head();
         f.sync_data()?;
-        self.head = Head { seq, hash };
-        Ok(entry)
+        Ok(())
+    }
+
+    pub(crate) fn sync(&self) -> Result<()> {
+        OpenOptions::new()
+            .append(true)
+            .open(&self.path)?
+            .sync_data()?;
+        Ok(())
     }
 
     /// Reads the most recent `limit` entries (newest last).
@@ -245,6 +304,82 @@ impl AuditLog {
         verify_file(&self.path, key, anchor)
     }
 
+    // The only records allowed after the exact sealed prefix are locked
+    // events. They remain unauthenticated and cannot count as deliveries.
+    pub(crate) fn delivery_prefix(
+        &mut self,
+        key: &SecretKey,
+        base: &Head,
+        plan: &[AuditEntry],
+    ) -> Result<Option<usize>> {
+        let mut done = 0;
+        let mut locked = false;
+        let mut matched = base.seq == 0;
+        let verified = verify_entries(&self.path, Some(key), Some(&self.head), |entry| {
+            if entry.seq == base.seq {
+                matched = entry.head() == *base;
+            } else if entry.seq > base.seq {
+                if entry.authless {
+                    locked = true;
+                } else if !locked && plan.get(done) == Some(entry) {
+                    done += 1;
+                } else {
+                    matched = false;
+                }
+            }
+        })?;
+        if !matched || verified.head != self.head {
+            return Ok(None);
+        }
+        if verified.ok() {
+            return Ok(Some(done));
+        }
+        // A crash can leave a short final write. Only extend a byte-for-byte
+        // prefix of the next sealed entry at EOF. Never truncate the log.
+        if !locked
+            && let Some(next) = plan.get(done)
+            && self.finish_short_write(next)?
+            && self.verify(Some(key), Some(&self.head))?.ok()
+        {
+            return Ok(Some(done + 1));
+        }
+        Ok(None)
+    }
+
+    fn finish_short_write(&mut self, next: &AuditEntry) -> Result<bool> {
+        if next.prev != self.head.hash || next.seq != self.head.seq + 1 {
+            return Ok(false);
+        }
+        let mut reader = BufReader::new(std::fs::File::open(&self.path)?);
+        for _ in 0..self.head.seq {
+            if reader.skip_until(b'\n')? == 0 {
+                return Ok(false);
+            }
+        }
+        let mut expected = serde_json::to_vec(next)?;
+        expected.push(b'\n');
+        let mut tail = Vec::new();
+        reader.take(expected.len() as u64).read_to_end(&mut tail)?;
+        if tail.is_empty() || tail.len() >= expected.len() || !expected.starts_with(&tail) {
+            return Ok(false);
+        }
+        let repair = OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut file| {
+                file.write_all(&expected[tail.len()..])?;
+                file.sync_data()
+            });
+        if let Err(e) = repair {
+            // Leave recovery pending. The owner must still be able to revoke
+            // access when audit storage is full.
+            tracing::warn!(error = %e, "keyvault audit repair deferred");
+            return Ok(false);
+        }
+        self.head = next.head();
+        Ok(true)
+    }
+
     /// The file path.
     pub fn path(&self) -> &Path {
         &self.path
@@ -264,6 +399,15 @@ pub fn verify_file(
     key: Option<&SecretKey>,
     anchor: Option<&Head>,
 ) -> Result<Verification> {
+    verify_entries(path, key, anchor, |_| {})
+}
+
+fn verify_entries(
+    path: &Path,
+    key: Option<&SecretKey>,
+    anchor: Option<&Head>,
+    mut visit: impl FnMut(&AuditEntry),
+) -> Result<Verification> {
     let mut head = Head::genesis();
     let mut entries = 0u64;
     let mut unauthenticated = 0u64;
@@ -280,6 +424,7 @@ pub fn verify_file(
         }
         let line = match line {
             Ok(l) => l,
+            Err(e) if e.kind() != std::io::ErrorKind::InvalidData => return Err(e.into()),
             Err(_) => {
                 tamper = Some(Tamper {
                     line: lineno,
@@ -364,10 +509,8 @@ pub fn verify_file(
                 break;
             }
         }
-        head = Head {
-            seq: e.seq,
-            hash: e.hash.clone(),
-        };
+        visit(&e);
+        head = e.head();
         entries += 1;
         if let Some(a) = anchor
             && a.seq == e.seq

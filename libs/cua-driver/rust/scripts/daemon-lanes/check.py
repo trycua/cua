@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Cua AI, Inc.
-"""Linux cross-version CLI/MCP and producer-death checks using the plain binaries."""
+"""Linux CLI/MCP and producer-death checks using the plain binaries."""
 
 import argparse
 import fcntl
@@ -17,11 +17,11 @@ from pathlib import Path
 from run import CALL, checked, daemon_session, line, mcp, start, uds
 
 
-def compatibility(daemon, client, v1):
-    with daemon_session(daemon) as (_, path, _, env):
+def cli_and_mcp(driver):
+    with daemon_session(driver) as (_, path, _, env):
         for name, status in [("get_config", 0), ("no_such_tool_here", 64)]:
             result = subprocess.run(
-                [client, "call", name, "{}", "--socket", path],
+                [driver, "call", name, "{}", "--socket", path],
                 input=b"",
                 capture_output=True,
                 timeout=30,
@@ -32,7 +32,7 @@ def compatibility(daemon, client, v1):
                 assert result.stdout.strip()
         for flags in ([], ["--text-only"]):
             with start(
-                client,
+                driver,
                 "mcp",
                 "--socket",
                 path,
@@ -48,29 +48,15 @@ def compatibility(daemon, client, v1):
                     ("ping", {}),
                 ]:
                     mcp(proxy, method, params)
-                if v1:
-                    proxy.stdin.write(
-                        line({"jsonrpc": "2.0", "id": [], "method": "server/discover"})
-                    )
-                    proxy.stdin.flush()
-                    reply = json.loads(proxy.stdout.readline())
-                    assert reply["error"]["code"] == -32600 and reply["id"] is None
+                proxy.stdin.write(
+                    line({"jsonrpc": "2.0", "id": [], "method": "server/discover"})
+                )
+                proxy.stdin.flush()
+                reply = json.loads(proxy.stdout.readline())
+                assert reply["error"]["code"] == -32600 and reply["id"] is None
                 proxy.stdin.close()
                 assert proxy.wait(timeout=10) == 0
-        with uds(path) as sock, sock.makefile("rb") as reader:
-            sock.sendall(line({"method": "packed_mcp_stream", "args": {}}))
-            assert checked(json.loads(reader.readline()))["packed_mcp_stream"] == 1
-            for method, params in [
-                ("initialize", {}),
-                ("ping", {}),
-                ("tools/list", {}),
-                ("tools/call", CALL),
-            ]:
-                sock.sendall(line(dict(jsonrpc="2.0", method=method, params=params, id=1)))
-                value = checked(json.loads(reader.readline()))
-                if method == "tools/list":
-                    assert "computer" in {item["name"] for item in value["tools"]}
-        print(f"Passed CLI, MCP, text-only, EOF and packed compatibility ({daemon}, {client})")
+        print("Passed CLI, MCP, text-only and EOF")
 
 
 def kill_consumer(driver):
@@ -169,13 +155,10 @@ def kill_producer(driver):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("main", type=Path)
-    parser.add_argument("candidate", type=Path)
+    parser.add_argument("driver", type=Path)
     args = parser.parse_args()
     if not __debug__:
         parser.error("run with assertions enabled")
-    compatibility(args.main, args.candidate, False)
-    compatibility(args.candidate, args.main, False)
-    compatibility(args.candidate, args.candidate, True)
-    kill_consumer(args.candidate)
-    kill_producer(args.candidate)
+    cli_and_mcp(args.driver)
+    kill_consumer(args.driver)
+    kill_producer(args.driver)

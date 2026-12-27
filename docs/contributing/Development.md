@@ -164,9 +164,10 @@ do not duplicate that matrix. Start with:
 
 Windows and macOS desktop tests need a real user session. Windows requires an
 active console or RDP session. macOS requires a logged-in session with
-Accessibility and Screen Recording permissions. The hosted Linux Sway and
-nested-compositor runners create controlled sessions; GNOME, KDE, and real
-Xorg validation use an existing graphical login.
+Accessibility and Screen Recording permissions. The hosted Linux Sway, niri,
+GNOME, KDE, and nested-compositor runners create controlled sessions; real Xorg
+and checks on a maintainer's own GNOME or KDE desktop use an existing graphical
+login.
 
 ## Documentation
 

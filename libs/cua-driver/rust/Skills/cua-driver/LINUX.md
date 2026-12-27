@@ -106,8 +106,7 @@ from the new screenshot.
 **When the active model takes no images.** Some clients drop image content
 entirely, so `get_window_state` returns an image the reader never sees.
 The loop still closes for most questions, and none of this needs a vision model:
-`verify_state` proves state and returns a real `satisfied` / `unsatisfied` /
-`unknown` verdict; an out-of-band read such as
+the tree of a fresh `get_window_state` proves state; an out-of-band read such as
 `xprop -root _NET_ACTIVE_WINDOW` proves which window holds focus; and scanning the
 written capture for colour transitions (PIL or equivalent) proves coarse layout.
 What none of them prove is that a specific small control was activated. For that
@@ -188,7 +187,7 @@ whose click opened a popup that is still mapped, as before #7358.
 
 ## Hover in the background (X11)
 
-`click` with `button:"none"` with `target:{kind:"window", pid, window_id}` and x,y in window
+`hover` with `target:{kind:"window", pid, window_id}` and x,y in window
 screenshot pixels hovers the app through a **second XInput2 master pointer** of
 Cua's own (no uinput device is needed; verified on Xvfb + xfwm4).
 The user's core pointer, its position, the keyboard focus and the stacking
@@ -206,7 +205,7 @@ pointer was left: a click after a hover carries its own target (an
 pointer rests on them, so read them with `get_window_state` right away.
 
 `get_window_state` rows end with `@(cx,cy) WxH` (centre and size in window
-screenshot pixels, the x,y that `click` takes), so a
+screenshot pixels, the x,y that `click` and `hover` take), so a
 text-only model can aim a hover from the text alone.
 
 The hover pointer rests where it was put until the next hover or the end of
@@ -219,8 +218,8 @@ Limits, stated rather than papered over:
 | Surface | Background hover |
 |---|---|
 | X11 / XWayland client, XFCE or any EWMH WM | yes (second master pointer); refuses `target_occluded` / `point_outside_window` before sending anything |
-| X11, `click {button:"none", scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
-| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `click {button:"none", scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
+| X11, `hover {scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
+| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `hover {scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
 | Hyprland with the Cua plugin | yes (agent seat), unchanged |
 | XWayland clients under a compositor | not verified: XWayland masters are driven by the compositor, so `XIWarpPointer` on an added master may not move; treat as `hover_unavailable` unless the reply says `hover_delivered` |
 | Other Wayland compositors (GNOME, KDE, niri, sway) | no per-window hover without moving the compositor's pointer: the reply has `hover_delivered:false`, `code:"hover_unavailable"`; only the drawn agent cursor moved |
@@ -293,11 +292,11 @@ Each input rung and its stable public route:
 
 | Modality                        | `delivery_mode`           | `route`                                                              | Postcondition proof                                      |
 | ------------------------------- | ------------------------- | -------------------------------------------------------------------- | -------------------------------------------------------- |
-| Element click (`element_token`) | `background`              | `accessibility`                                                      | Use `verify_state`; invocation alone is not confirmation |
-| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input` | Use `verify_state` or multimodal reading                 |
-| Pixel (px) click, escalated     | `foreground`              | `global_input`                                                       | Use `verify_state` or multimodal reading                 |
+| Element click (`element_token`) | `background`              | `accessibility`                                                      | Read the window; invocation alone is not confirmation    |
+| **element px action (x,y)**     | `background`              | `accessibility` when AT-SPI-at-point lands, otherwise `global_input` | Read the tree or the screenshot                          |
+| Pixel (px) click, escalated     | `foreground`              | `global_input`                                                       | Read the tree or the screenshot                          |
 | `type_text` into editable       | `background`              | `accessibility`                                                      | `confirmed` only with `value_readback` evidence          |
-| `type_text`, non-editable focus | `background`/`foreground` | `synthetic_events` or `global_input`                                 | Use `verify_state` or multimodal reading                 |
+| `type_text`, non-editable focus | `background`/`foreground` | `synthetic_events` or `global_input`                                 | Read the tree or the screenshot                          |
 
 **A background element px action does land on X11**: for an AX-exposing app it
 takes the focus-free AT-SPI `do_action`-at-point path (`x11_atspi`), exactly
@@ -316,8 +315,11 @@ genuine background limitation, and `foreground` is the documented escalation.)
 
 ## Wayland
 
-Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` to enable native Wayland support. It
-must be in the daemon's own environment: an export in an interactive shell
+Native Wayland support is on by default on Hyprland and Omarchy, GNOME, KDE,
+Sway, niri and the Cua compositors. Other compositors take the X11 routes
+through XWayland. Set `CUA_DRIVER_RS_ENABLE_WAYLAND=0` to take those routes
+everywhere, or `=1` to use native Wayland on any compositor. The variable must
+be in the daemon's own environment: an export in an interactive shell
 does not reach a daemon that a user service started. The driver selects a
 backend from compositor capabilities:
 
@@ -382,12 +384,12 @@ canonical harness runner. Compositors that expose no wlr-screencopy protocol,
 including KDE/KWin, record through the xdg-desktop-portal ScreenCast: the
 first `start_recording` with `record_video:true` opens the desktop's screen
 share dialog, the granted monitor is remembered through a restore token, and
-frames are encoded with ffmpeg. That route exists only in builds with the
-`portal-capture` feature (the Nix package); other builds report the missing
-feature in `last_error` instead of failing silently. It also needs the
-PipeWire client library (`libpipewire-0.3-0` on Debian and Ubuntu), which the
-driver loads only when that recording starts; without it, that recording
-reports the missing library and every other tool works. Portal-backed GNOME
+frames are encoded with ffmpeg. Release and Nix builds include that route; a
+source build without the `portal-capture` feature reports the missing feature
+in `last_error` instead of failing silently. It also needs the PipeWire client
+library (`libpipewire-0.3-0` on Debian and Ubuntu), which the driver loads only
+when that recording starts; without it, that recording reports the missing
+library and every other tool works. Portal-backed GNOME
 recording is still an evidence gap. Capture and recording availability
 therefore depend on the compositor, installed helpers, build features, and
 portal grant.
@@ -589,8 +591,9 @@ If a tool call surprises you on Linux:
    "is there a bus"), the discovered `DBUS_SESSION_BUS_ADDRESS`, and
    `ffmpeg` availability (for recording).
 2. Check `XDG_SESSION_TYPE`: X11 still has toolkit-specific delivery limits; `wayland`
-   needs `CUA_DRIVER_RS_ENABLE_WAYLAND=1` for the native backend,
-   else XWayland.
+   uses the native backend on the compositors listed under _Wayland_ above,
+   else XWayland unless `CUA_DRIVER_RS_ENABLE_WAYLAND=1`. `doctor` names the
+   route in use.
 3. **Empty AT-SPI tree** (`get_window_state` returns `degraded:true`): in
    order of likelihood: (a) the daemon isn't on the desktop session bus
    (headless / container / `runuser` / root-against-user-session; see
@@ -635,7 +638,7 @@ ask the user.
 | Sway/wlroots            | AT-SPI, native discovery, full-display and cropped-window screencopy, foreground input, semantic background actions, and video | Raw background pointer and keyboard input remains focus-bound                                                                                                                                                  |
 | Hyprland/Omarchy        | Experimental source candidate with separate discovery-foundation and bounded two-seat app evidence                             | Default plugin is discovery-only; raw background v3 qualification is limited to the exact native Calc/Inkscape packages and a private agent US keymap; user Caps-to-Ctrl/Super remaps do not alter agent semantics; complete native harness and release acceptance are separate gates |
 | GNOME/Mutter            | AT-SPI, WinRects geometry and activation, capture, and portal/libei foreground input                                           | Requires the helper and portal grant; portal video parity remains open                                                                                                                                         |
-| KDE/KWin                | AT-SPI and generic discovery where exposed; where the operator enabled it, exact window geometry, capture and `bring_to_front` | Raw input at a window runs only in the foreground with the KWin helper's input gate loaded, else refuses with `foreground_unavailable`; otherwise window capture returns `surface_identity_unproven`; video needs a `portal-capture` build and a portal monitor grant                     |
+| KDE/KWin                | AT-SPI and generic discovery where exposed; where the operator enabled it, exact window geometry, capture and `bring_to_front` | Raw input at a window runs only in the foreground with the KWin helper's input gate loaded, else refuses with `foreground_unavailable`; otherwise window capture returns `surface_identity_unproven`; video needs the PipeWire client library and a portal monitor grant                  |
 | Nested `cua-compositor` | Versioned direct per-surface input, native GTK 31/31, capture/scope 5/5, and partial Electron coverage                         | The complete shared matrix remains experimental; do not infer standard-Wayland support                                                                                                                         |
 
 See [WORKFLOW.md](WORKFLOW.md) for exact targeting and verification and `RECORDING.md` for session

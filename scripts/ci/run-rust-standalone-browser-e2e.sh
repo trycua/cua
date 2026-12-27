@@ -37,7 +37,7 @@ if [[ "${HOST_OS}" == Linux ]]; then
   # Published Linux artifacts include the portal/libei route. Compile the
   # browser matrix with the same feature set so GNOME/KDE setup cannot be
   # misclassified from a default-feature test binary that falls back to wtype.
-  CARGO_DRIVER_FEATURE_ARGS=(--features portal-input)
+  CARGO_DRIVER_FEATURE_ARGS=(--features portal-input,portal-capture)
 fi
 if [[ "${HOST_OS}" == Linux ]] \
     && [[ "${XDG_SESSION_TYPE:-}" == wayland ]] \
@@ -145,7 +145,7 @@ else
   fi
   tests+=(
     standalone_browser_existing_profile
-    standalone_browser_existing_profile_setup
+    standalone_browser_remote_debugging_off
     standalone_browser_multi_tab
     standalone_browser_prepare_isolated
     standalone_browser_roundtrip
@@ -156,8 +156,8 @@ else
     # macOS-only native-chrome keyboard regressions, the background
     # web-press no-op report (#4243), the first-read page content rows
     # (#4126), background pixel clicks that land at their point on web
-    # content (#5484), and background pixel clicks on web popup items
-    # (#7696).
+    # content (#5484), background pixel clicks on web popup items
+    # (#7696), and background clicks and keys on web menu buttons (#7664).
     tests+=(
       standalone_browser_native_omnibox_select_all
       standalone_browser_background_web_click_noop
@@ -165,6 +165,7 @@ else
       standalone_browser_web_type_text_verification
       standalone_browser_background_canvas_pixel_click
       standalone_browser_background_web_popup_pixel_click
+      standalone_browser_background_web_menu_button
     )
   fi
 fi

@@ -489,11 +489,11 @@ impl ServiceProvider for DesktopServiceProvider {
     }
 
     fn tool_provider(&self) -> Option<Arc<dyn cua_driver_core::server::ToolProvider>> {
-        // Share the provider bundle's registry so the Driver service, /mcp
+        // Share the provider bundle's driver so the Driver service, /mcp
         // and the desktop services drive one cua-driver (one cursor overlay).
-        self.state.backend.tool_registry().map(|registry| {
+        self.state.backend.driver().map(|driver| {
             Arc::new(InputTools {
-                inner: registry as Arc<dyn cua_driver_core::server::ToolProvider>,
+                inner: driver as Arc<dyn cua_driver_core::server::ToolProvider>,
                 activity: self.state.activity.clone(),
             }) as Arc<dyn cua_driver_core::server::ToolProvider>
         })
@@ -578,7 +578,7 @@ pub(crate) fn agent_cursor_event(event: &cua_driver_core::cursor_hook::CursorHoo
 /// Whether a driver tool injects input (so it must not overlap a probe).
 pub(crate) fn injects_input(tool: &str) -> bool {
     const INPUT: &[&str] = &[
-        "click", "type", "press", "key", "scroll", "drag", "move", "mouse", "hotkey",
+        "click", "hover", "type", "press", "key", "scroll", "drag", "move", "mouse", "hotkey",
     ];
     let tool = tool.to_ascii_lowercase();
     INPUT.iter().any(|word| tool.contains(word))
@@ -586,8 +586,12 @@ pub(crate) fn injects_input(tool: &str) -> bool {
 
 #[tonic::async_trait]
 impl cua_driver_core::server::ToolProvider for InputTools {
-    fn tools_list(&self) -> serde_json::Value {
-        self.inner.tools_list()
+    async fn tools_list(&self) -> serde_json::Value {
+        self.inner.tools_list().await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        self.inner.admission_inventory()
     }
 
     async fn invoke_tool(

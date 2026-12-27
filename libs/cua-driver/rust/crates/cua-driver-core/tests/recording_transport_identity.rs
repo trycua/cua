@@ -21,8 +21,12 @@ impl ToolProvider for CaptureProvider {
         true
     }
 
-    fn tools_list(&self) -> Value {
-        json!({"tools": []})
+    async fn tools_list(&self) -> Value {
+        self.admission_inventory().into_owned()
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(json!({"tools": []}))
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {

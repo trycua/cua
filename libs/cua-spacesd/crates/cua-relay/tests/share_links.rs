@@ -26,25 +26,11 @@ const DOMAIN: &str = "relay.test";
 const SID: &str = "0123456789abcdef";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// A free TCP port for a share listener the relay binds itself. The tests in
-/// this file run in parallel in one process, and a port that was only probed
-/// and released can be handed to a second test before the first test's relay
-/// binds it. The second test's share then listens nowhere, and its dials land
-/// in the first test's share instead. Never hand the same port out twice.
-fn free_port() -> u16 {
-    static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    loop {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let mut taken = HANDED_OUT.lock().unwrap();
-        if !taken.contains(&port) {
-            taken.push(port);
-            return port;
-        }
-    }
+/// Reads the non-zero port assigned by `POST /v1/machines/{id}/tcp-shares`.
+fn allocated_port(v: &Value) -> u16 {
+    let port = u16::try_from(v["port"].as_u64().expect("port integer")).expect("port u16");
+    assert_ne!(port, 0, "expected a bound port: {v}");
+    port
 }
 
 /// A mock identity provider: discovery, a token endpoint that checks PKCE,
@@ -183,8 +169,8 @@ struct Opts {
     limits: ShareLimits,
     trusted_proxies: &'static str,
     keep_path_mode: bool,
-    /// A one-port pool of public TCP shares.
-    tcp_port: Option<u16>,
+    /// Port pool for public TCP shares (`Some((0, 0))` uses OS-assigned ports).
+    tcp_ports: Option<(u16, u16)>,
     /// Per-share connection cap and byte rate of TCP shares (defaults when unset).
     tcp_caps: Option<(u32, u64)>,
 }
@@ -197,7 +183,7 @@ impl Default for Opts {
             limits: ShareLimits::default(),
             trusted_proxies: "",
             keep_path_mode: false,
-            tcp_port: None,
+            tcp_ports: None,
             tcp_caps: None,
         }
     }
@@ -234,15 +220,17 @@ impl Env {
             state_file: Some(state.path().join("machines.json")),
             host_domain: o.host_mode.then(|| DOMAIN.to_owned()),
             keep_path_mode: o.keep_path_mode,
-            tcp_shares: o.tcp_port.map(|p| cua_relay::tcp_shares::TcpShareConfig {
-                ports: (p, p),
-                listen: std::net::IpAddr::from([127, 0, 0, 1]),
-                public_host: "tcp.relay.test".into(),
-                srv_domain: Some(DOMAIN.into()),
-                max_conns_per_share: o.tcp_caps.map(|c| c.0).unwrap_or(64),
-                bytes_per_sec: o.tcp_caps.map(|c| c.1).unwrap_or(4 << 20),
-                ..cua_relay::tcp_shares::TcpShareConfig::default()
-            }),
+            tcp_shares: o
+                .tcp_ports
+                .map(|ports| cua_relay::tcp_shares::TcpShareConfig {
+                    ports,
+                    listen: std::net::IpAddr::from([127, 0, 0, 1]),
+                    public_host: "tcp.relay.test".into(),
+                    srv_domain: Some(DOMAIN.into()),
+                    max_conns_per_share: o.tcp_caps.map(|c| c.0).unwrap_or(64),
+                    bytes_per_sec: o.tcp_caps.map(|c| c.1).unwrap_or(4 << 20),
+                    ..cua_relay::tcp_shares::TcpShareConfig::default()
+                }),
             public_url: Some(base.clone()),
             share_web: o.web.then(|| ShareWebConfig {
                 client_id: "share-web".into(),
@@ -437,6 +425,7 @@ async fn a_browser_signs_in_once_and_reaches_the_app_on_its_own_origin() {
         .starts_with("text/html"));
     assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(r.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
     assert_eq!(r.headers()["x-robots-tag"], "noindex, nofollow");
     assert_eq!(
         r.headers()[header::CONTENT_SECURITY_POLICY],
@@ -449,6 +438,64 @@ async fn a_browser_signs_in_once_and_reaches_the_app_on_its_own_origin() {
         .map(|v| v.to_str().unwrap().to_owned())
         .collect();
     assert_eq!(cookies, ["a=1; Path=/"]);
+}
+
+#[tokio::test]
+async fn isolated_share_over_h2c_keeps_sameorigin_frame_options() {
+    let env = Env::start(Opts::default()).await;
+    let host = env.private_host(SID);
+    let cookie = env.sign_in(&host, "ada").await;
+
+    let addr = env.base.strip_prefix("http://").unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!("http://{host}/html"))
+        .version(axum::http::Version::HTTP_2)
+        .header(header::HOST, &host)
+        .header(header::COOKIE, &cookie)
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.version(), axum::http::Version::HTTP_2);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert_eq!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY],
+        "frame-ancestors 'self'"
+    );
+
+    // Relay-generated responses on isolated share origins still get DENY over h2c.
+    let other = env.private_host("fedcba9876543210");
+    let req = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!("http://{other}/html"))
+        .version(axum::http::Version::HTTP_2)
+        .header(header::HOST, &other)
+        .header(header::COOKIE, &cookie)
+        .header(header::ACCEPT, "text/html")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.version(), axum::http::Version::HTTP_2);
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+
+    drop(sender);
+    conn_task.abort();
 }
 
 #[tokio::test]
@@ -467,6 +514,8 @@ async fn the_cookie_is_good_for_one_share_origin_and_nothing_else() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::FOUND, "sent to sign in again");
+    assert_eq!(r.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
     let r = env
         .get(&other, "/x")
         .header(header::COOKIE, cookie.clone())
@@ -1006,10 +1055,9 @@ async fn forwarded_for_is_ignored_without_trusted_proxies() {
 #[tokio::test]
 async fn a_tcp_share_carries_raw_bytes_to_its_share_and_closes() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let port = free_port();
     let env = Env::start(Opts {
         web: false,
-        tcp_port: Some(port),
+        tcp_ports: Some((0, 0)),
         ..Opts::default()
     })
     .await;
@@ -1044,7 +1092,7 @@ async fn a_tcp_share_carries_raw_bytes_to_its_share_and_closes() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
     let v: Value = r.json().await.unwrap();
-    assert_eq!(v["port"], port);
+    let port = allocated_port(&v);
     assert_eq!(v["address"], format!("tcp.relay.test:{port}"));
     assert!(v["srv_name"].as_str().unwrap().starts_with("mc-"), "{v}");
     // Bytes go through the relay, the computer's tunnel and back.
@@ -1097,10 +1145,9 @@ async fn a_tcp_share_carries_raw_bytes_to_its_share_and_closes() {
 #[tokio::test]
 async fn a_tcp_share_holds_its_connection_cap_and_byte_rate() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let port = free_port();
     let env = Env::start(Opts {
         web: false,
-        tcp_port: Some(port),
+        tcp_ports: Some((0, 0)),
         tcp_caps: Some((2, 64 * 1024)),
         ..Opts::default()
     })
@@ -1117,6 +1164,7 @@ async fn a_tcp_share_holds_its_connection_cap_and_byte_rate() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
     let echo = |mut s: tokio::net::TcpStream| async move {
         s.write_all(b"ping").await.unwrap();
         let mut got = [0u8; 4];
@@ -1186,11 +1234,10 @@ async fn a_tcp_share_holds_its_connection_cap_and_byte_rate() {
 async fn an_edge_carries_tcp_shares_for_its_token_only_and_checks_hosts_and_allowlists() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     const EDGE_TOKEN: &str = "edge-token-0123456789abcdef0123456789abcdef";
-    let port = free_port();
     let relay = Relay::new(RelayConfig {
         tokens: vec![EDGE_TOKEN.into()],
         tcp_shares: Some(cua_relay::tcp_shares::TcpShareConfig {
-            ports: (port, port),
+            ports: (0, 0),
             listen: std::net::IpAddr::from([127, 0, 0, 1]),
             public_host: "edge.example".into(),
             edge: true,
@@ -1241,7 +1288,10 @@ async fn an_edge_carries_tcp_shares_for_its_token_only_and_checks_hosts_and_allo
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::CREATED, "{:?}", r.text().await);
+    let status = r.status();
+    let body = r.text().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let port = allocated_port(&serde_json::from_str(&body).unwrap());
 
     // A connection that does not dial the share's host is dropped.
     let mut wrong = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -1275,10 +1325,9 @@ async fn an_edge_carries_tcp_shares_for_its_token_only_and_checks_hosts_and_allo
 #[tokio::test]
 async fn a_tcp_share_refuses_addresses_outside_its_allowlist() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let port = free_port();
     let env = Env::start(Opts {
         web: false,
-        tcp_port: Some(port),
+        tcp_ports: Some((0, 0)),
         ..Opts::default()
     })
     .await;
@@ -1294,6 +1343,7 @@ async fn a_tcp_share_refuses_addresses_outside_its_allowlist() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -1309,10 +1359,9 @@ async fn a_tcp_share_refuses_addresses_outside_its_allowlist() {
 #[tokio::test]
 async fn a_tcp_share_ends_its_connections_at_its_data_cap() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let port = free_port();
     let env = Env::start(Opts {
         web: false,
-        tcp_port: Some(port),
+        tcp_ports: Some((0, 0)),
         ..Opts::default()
     })
     .await;
@@ -1328,6 +1377,7 @@ async fn a_tcp_share_ends_its_connections_at_its_data_cap() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -1372,6 +1422,45 @@ async fn a_tcp_share_ends_its_connections_at_its_data_cap() {
         .unwrap();
     assert_eq!(v["max_bytes"], 8192);
     assert!(v["bytes"].as_u64().unwrap() >= 8192, "{v}");
+}
+
+#[tokio::test]
+async fn a_tcp_share_rejects_allocation_when_its_only_port_is_occupied() {
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let busy = occupied.local_addr().unwrap().port();
+    let env = Env::start(Opts {
+        web: false,
+        tcp_ports: Some((busy, busy)),
+        ..Opts::default()
+    })
+    .await;
+    let url = format!("{}/v1/machines/{}/tcp-shares", env.base, env.machine);
+    let r = env
+        .http
+        .post(&url)
+        .bearer_auth(env.token("ada"))
+        .json(&json!({"token": TOKEN, "target_port": 7777}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let l: Value = env
+        .http
+        .get(&url)
+        .bearer_auth(env.token("ada"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(l["shares"], json!([]));
+    assert!(!env
+        .relay
+        .audit_kinds("ada")
+        .iter()
+        .any(|k| k == "tcp_share_opened"));
+    drop(occupied);
 }
 
 /// A Minecraft Java handshake for `host`.

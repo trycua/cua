@@ -28,9 +28,9 @@
 use arbitrary::Unstructured;
 use cua_driver_contract::{
     ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, InvokeMenuInput,
+    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, HoverInput, InvokeMenuInput,
     ListSessionsInput, PressKeyInput, ScrollInput, SetAgentCursorInput, SetWindowFrameInput,
-    StartSessionInput, ToolInput, TypeTextInput, VerifyStateInput,
+    StartSessionInput, ToolInput, TypeTextInput,
 };
 use cua_driver_core::authorization::PermissionMode;
 use cua_driver_core::protocol::{Request, Response, ToolResult};
@@ -261,8 +261,12 @@ struct RecordingProvider {
 
 #[async_trait::async_trait]
 impl ToolProvider for RecordingProvider {
-    fn tools_list(&self) -> Value {
-        serde_json::json!({"tools": []})
+    async fn tools_list(&self) -> Value {
+        self.admission_inventory().into_owned()
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
     }
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
@@ -475,13 +479,13 @@ typed_inputs!(
     SetWindowFrameInput,
     InvokeMenuInput,
     ClickInput,
+    HoverInput,
     DragInput,
     ScrollInput,
     TypeTextInput,
     ClipboardReadInput,
     ClipboardWriteInput,
     PressKeyInput,
-    VerifyStateInput,
 );
 
 /// Raw bytes as JSON text offered to every typed contract input.

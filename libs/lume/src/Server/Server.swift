@@ -167,6 +167,7 @@ final class Server: @unchecked Sendable {
 
     private let portNumber: UInt16
     private let controller: LumeController
+    let telemetryClient: TelemetryClient
     private var routes: [Route]
     // _channelLock guards both _serverChannel and _eventLoopGroup, which are
     // written in start() and read in stop() — potentially from different tasks.
@@ -185,9 +186,13 @@ final class Server: @unchecked Sendable {
 
     // MARK: - Initialization
 
-    init(port: UInt16 = LumeChannel.current.lumePort) {
+    init(
+        port: UInt16 = LumeChannel.current.lumePort,
+        telemetryClient: TelemetryClient = .shared
+    ) {
         self.portNumber = port
         self.controller = LumeController()
+        self.telemetryClient = telemetryClient
         self.routes = []
         self.setupRoutes()
     }
@@ -498,6 +503,48 @@ final class Server: @unchecked Sendable {
 
     // MARK: - Request Handling
 
+    // Operations whose handlers record `lume_operation_completed` once their
+    // detached background work finishes. Skipping the synchronous 202 event
+    // guarantees at most one completion event per HTTP request.
+    private static let asyncCompletionOperations: Swift.Set<String> = ["pull_start", "push"]
+
+    static func operationTelemetryDetails(
+        operation: String, body: Data?
+    ) -> (guestOS: String?, properties: [String: Any]) {
+        switch operation {
+        case "create":
+            guard let body,
+                let request = try? JSONDecoder().decode(CreateVMRequest.self, from: body)
+            else {
+                return (nil, [:])
+            }
+            let osType = request.os.lowercased()
+            return (osType, ["os_type": osType, "cpu": request.cpu])
+        case "run":
+            guard let body else { return (nil, ["headless": false]) }
+            guard let request = try? JSONDecoder().decode(RunVMRequest.self, from: body) else {
+                return (nil, [:])
+            }
+            return (nil, ["headless": request.noDisplay ?? false])
+        case "pull", "pull_start":
+            guard let body,
+                let request = try? JSONDecoder().decode(PullRequest.self, from: body)
+            else {
+                return (nil, [:])
+            }
+            return (
+                nil,
+                [
+                    "image": TelemetryClient.imageId(
+                        request.image, registry: request.registry, organization: request.organization
+                    )
+                ]
+            )
+        default:
+            return (nil, [:])
+        }
+    }
+
     func handleRequest(_ request: HTTPRequest) async throws -> HTTPResponse {
         Logger.info(
             "Parsed request",
@@ -512,34 +559,53 @@ final class Server: @unchecked Sendable {
         }
 
         let operation = TelemetryClient.httpOperation(method: route.method, routePath: route.path)
+        let method = route.method.uppercased()
+        let shouldRecordOperation =
+            method != "GET" && method != "HEAD" && !TelemetryClient.isReadOnlyOperation(operation)
         let startedAt = Date()
         let response: HTTPResponse
         do {
             response = try await route.handler(request)
-            let success = response.statusCode.rawValue < 400
-            let errorClass: TelemetryErrorClass
-            switch response.statusCode {
-            case .badRequest: errorClass = .invalidParams
-            case .notFound: errorClass = .notFound
-            case .internalServerError: errorClass = .internalError
-            default: errorClass = .none
+            let deferredToAsyncCompletion =
+                response.statusCode == .accepted
+                && Self.asyncCompletionOperations.contains(operation)
+            if shouldRecordOperation && !deferredToAsyncCompletion {
+                let success = response.statusCode.rawValue < 400
+                let errorClass: TelemetryErrorClass
+                switch response.statusCode {
+                case .badRequest: errorClass = .invalidParams
+                case .notFound: errorClass = .notFound
+                case .conflict: errorClass = .conflict
+                case .internalServerError: errorClass = .internalError
+                default: errorClass = .none
+                }
+                let details = Self.operationTelemetryDetails(
+                    operation: operation, body: request.body)
+                telemetryClient.recordOperationCompleted(
+                    operation: operation,
+                    transport: .http,
+                    success: success,
+                    errorClass: errorClass,
+                    elapsed: Date().timeIntervalSince(startedAt),
+                    guestOS: details.guestOS,
+                    phase: response.statusCode == .accepted ? "accepted" : "completed",
+                    additionalProperties: details.properties
+                )
             }
-            TelemetryClient.shared.recordOperationCompleted(
-                operation: operation,
-                transport: .http,
-                success: success,
-                errorClass: errorClass,
-                elapsed: Date().timeIntervalSince(startedAt),
-                phase: response.statusCode == .accepted ? "accepted" : "completed"
-            )
         } catch {
-            TelemetryClient.shared.recordOperationCompleted(
-                operation: operation,
-                transport: .http,
-                success: false,
-                errorClass: .internalError,
-                elapsed: Date().timeIntervalSince(startedAt)
-            )
+            if shouldRecordOperation {
+                let details = Self.operationTelemetryDetails(
+                    operation: operation, body: request.body)
+                telemetryClient.recordOperationCompleted(
+                    operation: operation,
+                    transport: .http,
+                    success: false,
+                    errorClass: .internalError,
+                    elapsed: Date().timeIntervalSince(startedAt),
+                    guestOS: details.guestOS,
+                    additionalProperties: details.properties
+                )
+            }
             throw error
         }
 

@@ -451,6 +451,111 @@ fn pid() -> u32 {
     std::process::id()
 }
 
+/// Rewrite the dialog state during the driver's activation handshake, even
+/// on window managers that don't publish _NET_WM_STATE_FOCUSED themselves.
+/// The only difference between the two cases is the initial modal bit.
+fn modal_activation(already_modal: bool) {
+    if !native_x11_session() {
+        return;
+    }
+    let mut driver = McpDriver::spawn_unrecorded().expect("start source-built Linux driver");
+    let desktop = Desktop::connect();
+    let conn = &desktop.conn;
+    let map = |title, x| {
+        map_window(
+            conn,
+            desktop.root,
+            title,
+            (x, 80, 360, 240),
+            CreateWindowAux::new().event_mask(EventMask::KEY_PRESS),
+            pid(),
+        )
+    };
+    let dialog = map("CuaModalDialog", 80);
+    let prior = map("CuaModalPrior", 520);
+    desktop.activate(prior);
+    assert!(desktop.wait_active(prior));
+    let state = atom(conn, b"_NET_WM_STATE");
+    let modal = atom(conn, b"_NET_WM_STATE_MODAL");
+    let focused = atom(conn, b"_NET_WM_STATE_FOCUSED");
+    let protocols = atom(conn, b"WM_PROTOCOLS");
+    let ping = atom(conn, b"_NET_WM_PING");
+    let set = |property, values: &[u32]| {
+        conn.change_property32(PropMode::REPLACE, dialog, property, AtomEnum::ATOM, values)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    set(protocols, &[ping]);
+    set(state, already_modal.then_some(modal).as_slice());
+
+    let call = std::thread::spawn(move || {
+        driver.call(
+            "type_text",
+            serde_json::json!({
+                "pid": pid(), "window_id": dialog, "text": "abc", "delivery_mode": "foreground"
+            }),
+        )
+    });
+    let mut activated = false;
+    let mut text = String::new();
+    loop {
+        match conn.poll_for_event().unwrap() {
+            Some(Event::ClientMessage(mut msg))
+                if msg.type_ == protocols
+                    && msg.data.as_data32()[0] == ping
+                    && msg.window == dialog =>
+            {
+                if !activated {
+                    set(state, &[modal, focused]);
+                    activated = true;
+                }
+                msg.window = desktop.root;
+                conn.send_event(false, desktop.root, EventMask::SUBSTRUCTURE_NOTIFY, msg)
+                    .unwrap();
+                conn.flush().unwrap();
+            }
+            Some(Event::KeyPress(key)) => {
+                assert_eq!(key.event, dialog, "input escaped to the prior window");
+                let symbols = conn
+                    .get_keyboard_mapping(key.detail, 1)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                text.push(char::from_u32(symbols.keysyms[0]).unwrap());
+            }
+            None if call.is_finished() => break,
+            None => std::thread::sleep(Duration::from_millis(2)),
+            _ => {}
+        }
+    }
+    let response = call.join().unwrap();
+    assert!(activated, "no activation handshake: {}", response.text());
+    if already_modal {
+        assert!(!response.is_error(), "{}", response.text());
+        assert_eq!(text, "abc");
+    } else {
+        assert!(response.is_error());
+        let reason = response.text();
+        assert!(reason.contains("target opened a modal window"), "{reason}");
+        assert!(!reason.contains("lock state is unknown"), "{reason}");
+        assert!(text.is_empty(), "input after revocation: {text}");
+    }
+    assert!(desktop.wait_active(prior), "prior focus was not restored");
+}
+
+#[test]
+#[ignore]
+fn x11_foreground_type_text_into_an_existing_modal_restores_focus() {
+    modal_activation(true);
+}
+
+#[test]
+#[ignore]
+fn x11_foreground_modal_during_activation_reports_revocation() {
+    modal_activation(false);
+}
+
 #[test]
 #[ignore]
 fn x11_foreground_type_text_restores_the_prior_active_window() {

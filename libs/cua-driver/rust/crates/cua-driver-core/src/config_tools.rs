@@ -5,7 +5,7 @@
 //! so the driver core has no dependency on the renderer.
 
 use crate::{
-    config_file, fast_path, image_defaults,
+    config_file, image_defaults,
     protocol::ToolResult,
     tool::{ToolDef, ToolRegistry},
     tool_args::ArgsExt,
@@ -105,7 +105,6 @@ pub fn register(
             "description":"Max dimension for screenshot resizing (0 = no limit)."
         }),
     );
-    properties.insert("fast_path".into(), fast_path::wire::config_schema());
     let settings = Arc::new(Settings {
         config,
         sessions,
@@ -124,14 +123,8 @@ pub fn register(
             name: "set_config".into(),
             description: "Update driver configuration. Changes to max_image_dimension take effect immediately.\n\n\
                 Pass each setting as its own field, e.g. `{\"max_image_dimension\": 0}`.\n\n\
-                `cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` \
-                (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. \
-                `cursor.motion: \"default\"` clears every saved cursor motion default.\n\n\
-                `cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge \
-                for every cursor at once.\n\n\
-                `cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are \
-                `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, \
-                `off` or `default`. All apply to every cursor at once.\n\n\
+                `cursor.badges` (`minimal` default, `verbose`, or `off`) sets when agent \
+                cursors show their session name, for every cursor at once.\n\n\
                 `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` \
                 (1 or more), or `0` to clear, are saved defaults for `get_window_state` \
                 reads that omit the argument and pass no `query` or `full_output`. A per-call \
@@ -172,7 +165,6 @@ impl Settings {
             "max_image_dimension": dimension,
             "image": image_defaults::config_json(),
             "get_window_state": walk_defaults::config_json(self.limits),
-            "fast_path": fast_path::wire::config_value(),
         });
         if read_only {
             payload["schema_version"] = json!(1);
@@ -208,12 +200,6 @@ impl Settings {
         }
         if !immediate.is_empty() {
             parts.push(format!("{} (applies now)", immediate.join(", ")));
-        }
-        if let Some(mode) = fast_path::wire::apply_config_args(args)? {
-            parts.push(format!(
-                "fast_path={} (applies now, not saved)",
-                mode.as_str()
-            ));
         }
         if let Some(dim) = dimension {
             if let Some((sessions, id)) = session {

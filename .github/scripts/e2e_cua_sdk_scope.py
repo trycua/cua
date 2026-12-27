@@ -62,7 +62,6 @@ PATHS = (
     *(
         f"libs/cua-driver/rust/crates/{crate}/**"
         for crate in (
-            "cua-cursor-motion",
             "cua-driver-contract",
             "cua-driver-core",
             "cua-driver-sdk",

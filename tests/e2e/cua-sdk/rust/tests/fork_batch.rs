@@ -83,23 +83,50 @@ async fn fork_many_from_a_memory_checkpoint() {
                     .await?;
                 let mut ready = vec![];
                 let mut summary = None;
+                let mut first_err: Option<String> = None;
                 while let Some(ev) = batch.next().await? {
                     match ev {
                         cua::ForkBatchEvent::Item { item } => {
-                            assert!(summary.is_none(), "items stream before the summary");
-                            forks.push(item.name.clone());
-                            assert!(item.error.is_empty(), "{item:?}");
-                            ready.push(item);
+                            if summary.is_some() {
+                                first_err
+                                    .get_or_insert_with(|| "items stream before the summary".into());
+                            }
+                            if !item.name.is_empty() {
+                                forks.push(item.name.clone());
+                            }
+                            if !item.error.is_empty() {
+                                first_err
+                                    .get_or_insert_with(|| format!("fork item failed: {item:?}"));
+                            } else {
+                                ready.push(item);
+                            }
                         }
                         cua::ForkBatchEvent::Done { summary: s } => summary = Some(s),
                         _ => {}
                     }
                 }
+                if let Some(err) = first_err {
+                    return Err(err.into());
+                }
                 let s = summary.ok_or("no summary")?;
-                assert_eq!((s.ok, s.failed), (3, 0), "{s:?}");
-                assert!(s.peak_parallel.get("local").copied().unwrap_or(0) <= 2, "{s:?}");
+                if (s.ok, s.failed) != (3, 0) {
+                    return Err(format!("unexpected fork summary: {s:?}").into());
+                }
+                if ready.len() != 3 {
+                    return Err(format!("expected 3 ready fork items, got {}", ready.len()).into());
+                }
+                if s.peak_parallel.get("local").copied().unwrap_or(0) > 2 {
+                    return Err(format!("peak_parallel exceeded 2: {s:?}").into());
+                }
                 for item in &ready {
-                    assert_eq!(item.space, format!("local:{}", item.name));
+                    let expected_space = format!("local:{}", item.name);
+                    if item.space != expected_space {
+                        return Err(format!(
+                            "expected space {expected_space}, got {}",
+                            item.space
+                        )
+                        .into());
+                    }
                     let fork = sbx.connect(item.name.clone()).await?;
                     let env = wait_env(&fork, 120).await?;
                     sh_ok(&env, "true").await?;

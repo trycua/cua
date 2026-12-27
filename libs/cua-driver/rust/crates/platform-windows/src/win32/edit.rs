@@ -23,7 +23,7 @@ const ES_MULTILINE: i32 = 0x0004;
 const ES_PASSWORD: i32 = 0x0020;
 pub(crate) const ES_READONLY: i32 = 0x0800;
 const EM_SETSEL: u32 = 0x00B1;
-const EM_REPLACESEL: u32 = 0x00C2;
+pub(crate) const EM_REPLACESEL: u32 = 0x00C2;
 
 /// A native edit control found behind a UIA element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

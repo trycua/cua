@@ -545,6 +545,8 @@ enum InvokeMode {
     Regular,
     #[cfg(target_os = "windows")]
     TrustedAdapter,
+    #[cfg(target_os = "windows")]
+    TrustedBrowserView,
 }
 
 async fn invoke_runtime_to_json(
@@ -556,12 +558,20 @@ async fn invoke_runtime_to_json(
     let shutdown_message = match mode {
         InvokeMode::Regular => "the Cua Driver SDK has been shut down",
         #[cfg(target_os = "windows")]
-        InvokeMode::TrustedAdapter => "the owning Cua Driver runtime has been shut down",
+        InvokeMode::TrustedAdapter | InvokeMode::TrustedBrowserView => {
+            "the owning Cua Driver runtime has been shut down"
+        }
     };
     let result = match mode {
         InvokeMode::Regular => runtime.invoke(&name, arguments).await,
         #[cfg(target_os = "windows")]
         InvokeMode::TrustedAdapter => runtime.invoke_from_trusted_adapter(&name, arguments).await,
+        #[cfg(target_os = "windows")]
+        InvokeMode::TrustedBrowserView => {
+            runtime
+                .invoke_browser_view_from_trusted_adapter(arguments)
+                .await
+        }
     }
     .ok_or_else(|| AbiFailure::new(CuaDriverStatus::Shutdown, shutdown_message))?;
     serde_json::to_string(&result)
@@ -807,12 +817,16 @@ pub unsafe extern "C" fn cua_driver_list_tools_json_v1(
 ) -> CuaDriverStatus {
     with_ffi_guard(out_error, || {
         let driver = required_handle(handle)?;
-        let tools = driver.runtime.tools_list().ok_or_else(|| {
-            AbiFailure::new(
-                CuaDriverStatus::Shutdown,
-                "the Cua Driver SDK has been shut down",
-            )
-        })?;
+        let tools = driver
+            .runtime
+            .tools_list()
+            .map_err(|error| AbiFailure::new(CuaDriverStatus::RuntimeUnavailable, error))?
+            .ok_or_else(|| {
+                AbiFailure::new(
+                    CuaDriverStatus::Shutdown,
+                    "the Cua Driver SDK has been shut down",
+                )
+            })?;
         let out_json = out_json.as_mut().ok_or_else(|| {
             AbiFailure::new(CuaDriverStatus::NullPointer, "out_json must not be null")
         })?;
@@ -1559,6 +1573,22 @@ impl NativeAbiDriver {
         name: &str,
         arguments: Value,
     ) -> Result<Value, DriverError> {
+        self.invoke_trusted(name, arguments, false).await
+    }
+
+    pub(crate) async fn invoke_browser_view_from_trusted_adapter(
+        &self,
+        arguments: Value,
+    ) -> Result<Value, DriverError> {
+        self.invoke_trusted("browser_cdp", arguments, true).await
+    }
+
+    async fn invoke_trusted(
+        &self,
+        name: &str,
+        arguments: Value,
+        internal_browser_view: bool,
+    ) -> Result<Value, DriverError> {
         let runtime = {
             let handle = *self.handle.lock().unwrap();
             if handle.is_null() {
@@ -1577,10 +1607,14 @@ impl NativeAbiDriver {
         // ABI executor's blocking-pool threads from outliving the host.
         #[cfg(not(target_os = "windows"))]
         {
-            let result = runtime
-                .invoke_from_trusted_adapter(name, arguments)
-                .await
-                .ok_or(DriverError::Shutdown)?;
+            let result = if internal_browser_view {
+                runtime
+                    .invoke_browser_view_from_trusted_adapter(arguments)
+                    .await
+            } else {
+                runtime.invoke_from_trusted_adapter(name, arguments).await
+            }
+            .ok_or(DriverError::Shutdown)?;
             serde_json::to_value(result).map_err(|error| DriverError::Protocol {
                 reason: format!("serialize {name} trusted-adapter result: {error}"),
             })
@@ -1589,7 +1623,12 @@ impl NativeAbiDriver {
         // Windows the call moves to the ABI executor's Per-Monitor V2 threads.
         #[cfg(target_os = "windows")]
         {
-            self.invoke_on_executor_from_trusted_adapter(runtime, name, arguments)
+            let mode = if internal_browser_view {
+                InvokeMode::TrustedBrowserView
+            } else {
+                InvokeMode::TrustedAdapter
+            };
+            self.invoke_on_executor_from_trusted_adapter(runtime, name, arguments, mode)
                 .await
         }
     }
@@ -1600,6 +1639,7 @@ impl NativeAbiDriver {
         runtime: Arc<DriverRuntime>,
         name: &str,
         arguments: Value,
+        mode: InvokeMode,
     ) -> Result<Value, DriverError> {
         let (receiver, guard) = {
             let (sender, receiver) = oneshot::channel();
@@ -1608,7 +1648,7 @@ impl NativeAbiDriver {
                 runtime,
                 name.to_owned(),
                 arguments,
-                InvokeMode::TrustedAdapter,
+                mode,
                 rust_completion,
                 context,
             ) {

@@ -284,7 +284,7 @@ fn await_front_layer_zero_window(driver: &mut McpDriver, window_id: u64) -> Opti
     }
 }
 
-fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
+fn element_by_id(snapshot: &ToolResponse, identifier: &str) -> serde_json::Value {
     let index = element_index_by_id(snapshot.tree_text(), identifier)
         .unwrap_or_else(|| panic!("{identifier} element_index not found"));
     snapshot.structured()["elements"]
@@ -294,7 +294,13 @@ fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
                 .iter()
                 .find(|element| element["element_index"].as_u64() == Some(index))
         })
-        .and_then(|element| element["element_token"].as_str())
+        .cloned()
+        .unwrap_or_else(|| panic!("{identifier} missing from structured elements"))
+}
+
+fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
+    element_by_id(snapshot, identifier)["element_token"]
+        .as_str()
         .unwrap_or_else(|| panic!("{identifier} element_token not found"))
         .to_owned()
 }
@@ -439,11 +445,8 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
             let moving = scope.spawn(|| {
                 let snapshot = snapshot_elements(&mut peer, pid, wid);
                 assert!(!snapshot.is_error(), "peer snapshot: {}", snapshot.text());
-                let motion = peer.call(
-                    "set_agent_cursor",
-                    serde_json::json!({"motion": {"idle_hide_ms": 0, "glide_duration_ms": 0}}),
-                );
-                assert!(!motion.is_error(), "cursor motion: {}", motion.text());
+                let shown = peer.call("set_agent_cursor", serde_json::json!({"enabled": true}));
+                assert!(!shown.is_error(), "show cursor: {}", shown.text());
                 let deadline = std::time::Instant::now() + Duration::from_secs(60);
                 let mut first = true;
                 let mut x = 120;
@@ -451,8 +454,8 @@ fn harness_appkit_exact_activation_with_agent_cursor() {
                     && std::time::Instant::now() < deadline
                 {
                     let moved = peer.call(
-                        "click",
-                        serde_json::json!({"button":"none",
+                        "hover",
+                        serde_json::json!({
                             "target": {"kind": "window", "pid": pid, "window_id": wid},
                             "x": x,
                             "y": 100
@@ -1557,6 +1560,38 @@ fn harness_appkit_set_value_replaces_a_non_bmp_value_whole() {
     );
 }
 
+/// set_value keeps a numeric-looking value exact in a text field, and still
+/// gives a slider the number.
+#[test]
+#[ignore]
+fn harness_appkit_set_value_keeps_numeric_text_exact() {
+    run_background_case(
+        "set_value_numeric_text",
+        DriverRoute::MacosAxValue,
+        |pid, wid, driver| {
+            for (identifier, value) in [("txt-input", "007"), ("sld-value", "42")] {
+                let before = snapshot_elements(driver, pid, wid);
+                let set = driver.call(
+                    "set_value",
+                    serde_json::json!({
+                        "pid": pid as i64,
+                        "window_id": wid,
+                        "element_token": element_token_by_id(&before, identifier),
+                        "value": value
+                    }),
+                );
+                assert!(!set.is_error(), "set_value failed: {}", set.text());
+                let shown = element_by_id(&snapshot_elements(driver, pid, wid), identifier);
+                assert_eq!(
+                    shown["value"].as_str(),
+                    Some(value),
+                    "{identifier} does not hold {value:?}: {shown}"
+                );
+            }
+        },
+    );
+}
+
 #[test]
 #[ignore]
 fn harness_appkit_a_content_bearing_group_stays_addressable() {
@@ -2582,9 +2617,7 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                         refused.raw
                     );
                     assert!(
-                        refused.text().contains("\nNext: ")
-                            && refused.structured()["hint"].is_string()
-                            && refused.structured()["next_call"]["tool"] == "get_window_state",
+                        refused.text().contains("Snapshot again"),
                         "{tool} refusal gave no next step: {}",
                         refused.raw
                     );

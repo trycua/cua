@@ -325,7 +325,7 @@ jobs:
         working-directory: libs/cua-driver/rust
         env:
           CUA_DRIVER_GIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: cargo build --release --locked -p cua-driver --features cua-driver/portal-input
+        run: cargo build --release --locked -p cua-driver --features cua-driver/portal-input,cua-driver/portal-capture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-driver-linux-${{ matrix.arch }}

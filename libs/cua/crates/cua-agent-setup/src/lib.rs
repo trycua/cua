@@ -1163,8 +1163,7 @@ impl AgentSetup {
     }
 
     /// [`Self::configure_mcp`] without its removal of the retired
-    /// `cua-spaces` entry, so only `server` changes (`cua-driver connect
-    /// --replace`).
+    /// `cua-spaces` entry, so only `server` changes.
     pub fn configure_mcp_only(
         &self,
         agents: &[String],

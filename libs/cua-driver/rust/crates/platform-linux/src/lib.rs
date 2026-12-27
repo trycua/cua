@@ -17,10 +17,6 @@
 // host) but its native backends are cfg'd out, which strands the shared
 // helpers they call. They are live on Linux, where dead_code stays enforced.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error.
-#![allow(clippy::result_large_err)]
-
 use cua_driver_core::tool::ToolRegistry;
 
 pub mod health_report;
@@ -60,12 +56,6 @@ pub mod proc_fs;
 pub mod browser_platform;
 
 #[cfg(target_os = "linux")]
-mod browser_setup_ui;
-
-#[cfg(target_os = "linux")]
-mod browser_consent_ui;
-
-#[cfg(target_os = "linux")]
 pub mod installed_apps;
 
 #[cfg(target_os = "linux")]
@@ -84,11 +74,15 @@ pub mod atspi;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod atspi_state;
 
-// Pure Linux cold-start walk-timeout selection, Chromium/Electron identity
-// matching, and process-lifetime tracking; un-gated so unit tests run on every
+// AT-SPI cold-bridge retry policy; un-gated so its unit tests run on every
 // host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod walk_timeout;
+pub(crate) mod atspi_bridge_retry;
+
+// Chromium/Electron identity matching; un-gated so its unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod chromium;
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -106,7 +100,7 @@ pub mod recording_hooks;
 pub mod security_prompt;
 
 #[cfg(target_os = "linux")]
-pub mod video_wayland;
+mod video;
 
 #[cfg(target_os = "linux")]
 pub mod wayland;
@@ -115,11 +109,6 @@ pub mod wayland;
 // their unit tests run on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod wayland_display;
-
-// Pure generic-Wayland foreign-toplevel browser cardinality rules; un-gated so
-// their unit tests run on every host.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod wayland_browser_cardinality;
 
 // Pure generic-Wayland foreign-toplevel PID correlation, systemd user unit
 // parsing, XDG desktop-entry Exec parsing, and capture ownership verification;
@@ -326,12 +315,9 @@ pub fn register_tools_with_cursor_and_provider(
 ) -> ToolRegistry {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
-    #[cfg(target_os = "linux")]
-    wayland::overlay::set_config(cfg.clone());
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);
-        overlay::run_on_thread();
     }
     tools::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
 }

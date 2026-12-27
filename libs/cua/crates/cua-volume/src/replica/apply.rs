@@ -443,6 +443,9 @@ impl Inner {
         self.applied_tx.send_replace(Pos::ZERO);
         for p in st.peers.values_mut() {
             p.acked = Pos::ZERO;
+            p.answered = Pos::ZERO;
+            p.missed_acks = 0;
+            p.ack_rtt_ms = None;
         }
     }
 

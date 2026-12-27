@@ -29,15 +29,16 @@ use serde_json::{json, Value};
 
 use crate::capture_runtime::CaptureService;
 use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
+use crate::observations::NATIVE_WINDOW_PIXELS_ARG;
 use crate::protocol::ToolResult;
-use crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
 
 /// The optional per-call action argument naming the pixel dimensions of the
 /// rescaled screenshot that supplied the action's coordinates.
 pub const COORDINATE_SPACE_ARG: &str = "coordinate_space";
 
 /// Tools that accept [`COORDINATE_SPACE_ARG`].
-pub const COORDINATE_SPACE_TOOLS: &[&str] = &["click", "drag", "scroll", "type_text", "press_key"];
+pub const COORDINATE_SPACE_TOOLS: &[&str] =
+    &["click", "hover", "drag", "scroll", "type_text", "press_key"];
 
 /// Most window frames retained per session; the oldest entry is evicted past this.
 const MAX_WINDOWS_PER_SESSION: usize = 128;
@@ -248,12 +249,21 @@ pub fn record_tool_result(tool: &str, args: &Value, structured: Option<&Value>) 
     }
     match tool {
         "get_window_state" => record_window_state(&mut map, key, args, structured),
-        "get_desktop_state" => record_desktop_state(&mut map, key, structured),
+        "get_desktop_state" => record_desktop_state(&mut map, key, args, structured),
         _ => {}
     }
     if map.get(key).is_some_and(SessionFrames::is_empty) {
         map.remove(key);
     }
+}
+
+/// Whether a read only shows pixels: it never becomes the frame an action's
+/// coordinates are measured in.
+fn is_observation_only(args: &Value, structured: Option<&Value>) -> bool {
+    let flag = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
+    flag(args, "display_only")
+        || flag(args, "_observation_only")
+        || structured.is_some_and(|s| flag(s, "display_only"))
 }
 
 fn record_window_state(
@@ -262,13 +272,7 @@ fn record_window_state(
     args: &Value,
     structured: Option<&Value>,
 ) {
-    let observation_only = args.get("display_only").and_then(Value::as_bool) == Some(true)
-        || args.get("_observation_only").and_then(Value::as_bool) == Some(true)
-        || structured
-            .and_then(|s| s.get("display_only"))
-            .and_then(Value::as_bool)
-            == Some(true);
-    if observation_only {
+    if is_observation_only(args, structured) {
         return;
     }
     let Some(structured) = structured else {
@@ -303,8 +307,8 @@ fn record_window_state(
         return;
     }
     // Keep the prior screenshot frame across reads that omitted a screenshot
-    // (explicit `include_screenshot: false` or fast-path `since` re-reads) only
-    // while the window size did not change (if the backend's SnapshotStore
+    // (explicit `include_screenshot: false` or a cheap `since` re-read) only
+    // while the window size did not change (if the backend's Observations
     // dropped it, the backend itself refuses with screenshot_context_missing).
     if let Some(now) = window_size {
         if let Some(previous) = entry.windows.get(&(pid, window_id)) {
@@ -320,8 +324,12 @@ fn record_window_state(
 fn record_desktop_state(
     map: &mut HashMap<String, SessionFrames>,
     session: &str,
+    args: &Value,
     structured: Option<&Value>,
 ) {
+    if is_observation_only(args, structured) {
+        return;
+    }
     let dims = structured.and_then(|s| {
         positive_f64(s.get("screenshot_width")).zip(positive_f64(s.get("screenshot_height")))
     });
@@ -369,9 +377,7 @@ pub fn map_args(
     if let Some(object) = args.as_object_mut() {
         object.remove(COORDINATE_SPACE_ARG);
     }
-    if args.get(NATIVE_WINDOW_PIXELS_ARG) == Some(&Value::Bool(true))
-        || args.get("_native_coordinates") == Some(&Value::Bool(true))
-    {
+    if args.get(NATIVE_WINDOW_PIXELS_ARG) == Some(&Value::Bool(true)) {
         return Ok(());
     }
     let pairs = coordinate_pairs(tool);
@@ -461,7 +467,7 @@ fn resolve_target_dimensions(
         let Ok(id) = capture_service.parse_capture_id(raw_id) else {
             return Ok(None);
         };
-        let Ok(binding) = capture_service.binding_from_args(args) else {
+        let Ok(binding) = capture_service.session_binding(session_key(args)) else {
             return Ok(None);
         };
         let Ok(capture) = capture_service.read_for_perception(id, &binding) else {
@@ -887,6 +893,50 @@ mod tests {
     }
 
     #[test]
+    fn display_only_desktop_reads_never_touch_the_desktop_frame() {
+        let sid = "cs-test-desktop-display-only";
+        let desktop = || {
+            let map = store().lock().unwrap_or_else(|e| e.into_inner());
+            map.get(sid).and_then(|frames| frames.desktop)
+        };
+        let read = |extra: Value, structured: Option<Value>| {
+            let mut args = json!({"_session_id": sid});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            record_tool_result("get_desktop_state", &args, structured.as_ref());
+        };
+        let shot = |w: u32, h: u32| json!({"screenshot_width": w, "screenshot_height": h});
+        let mut marked = shot(400, 200);
+        marked["display_only"] = json!(true);
+        let previews = [
+            (json!({"display_only": true}), Some(shot(400, 200))),
+            (json!({"_observation_only": true}), Some(shot(400, 200))),
+            (json!({}), Some(marked)),
+            (json!({"display_only": true}), None),
+            (json!({"_observation_only": true}), None),
+        ];
+
+        // A preview before any capture does not establish a frame.
+        for (args, structured) in previews.clone() {
+            read(args, structured);
+            assert_eq!(desktop(), None);
+        }
+        // A preview after a capture neither replaces nor clears its frame. A
+        // JPEG that is not a preview does define the frame.
+        let mut jpeg = shot(1000, 500);
+        jpeg["screenshot_mime_type"] = json!("image/jpeg");
+        read(json!({"screenshot_format": "jpeg"}), Some(jpeg));
+        for (args, structured) in previews {
+            read(args, structured);
+            assert_eq!(desktop(), Some((1000.0, 500.0)));
+        }
+        read(json!({"display_only": false}), Some(shot(800, 400)));
+        assert_eq!(desktop(), Some((800.0, 400.0)));
+        forget_session(sid);
+    }
+
+    #[test]
     fn tree_only_read_keeps_frame_at_same_size_and_clears_on_resize_or_error() {
         let sid = "cs-test-tree-only";
         let captures = CaptureService::default();
@@ -1089,9 +1139,7 @@ mod tests {
     fn capture_id_uses_exact_encoded_dimensions_and_preserves_edge_bounds() {
         let sid = "cs-test-capture";
         let captures = CaptureService::default();
-        let binding = captures
-            .binding_from_args(&json!({"_session_id": sid}))
-            .unwrap();
+        let binding = captures.session_binding(Some(sid)).unwrap();
         let capture_id = captures
             .publish(CapturePublication {
                 png_bytes: png(10, 6),

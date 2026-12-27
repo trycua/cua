@@ -17,8 +17,8 @@
 \*               returns, as bring_to_front's worker does (#6980)
 \*               (main today: FALSE)
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config invoke_menu_cancel.cfg invoke_menu_cancel.tla
+\* Check with EveryState:
+\*   everystate -config invoke_menu_cancel.cfg invoke_menu_cancel.tla
 \*     main today: MC2 fails, the next action runs while the cancelled worker still presses
 \*   ... -config invoke_menu_cancel_fixed.cfg     every invariant holds
 \*   ... -config invoke_menu_cancel_pre6953.cfg   MC1 fails, a cancelled call presses
@@ -38,7 +38,7 @@ Init == /\ call = "waiting" /\ worker = "resolving" /\ cancelled = FALSE
         /\ pressedAfterCancel = FALSE /\ overlapped = FALSE
 
 \* The dispatch future is dropped while it awaits the worker: CancelOnDrop
-\* sets the flag (:533-537); the call's DesktopCall drops, and the lane frees
+\* sets the flag; the call's DesktopCall drops, and the lane frees
 \* once no lease clone is left (tool.rs:218-226); the pid lease `_mutation`
 \* drops with the future (:776). The worker keeps the lane and the pid lease
 \* only when it holds clones of them.
@@ -48,8 +48,8 @@ CallerGoes ==
   /\ pidLease' = IF WorkerLease /\ worker # "done" THEN "worker" ELSE "free"
   /\ UNCHANGED <<worker, next, pressedAfterCancel, overlapped>>
 
-\* invoke_path_in_background (:662-710): resolve the menu path, then
-\* PressAdmission::admit reads the flag immediately before perform_action (:545-552).
+\* press_in_background: resolve the menu path, then
+\* PressAdmission::admit reads the flag immediately before perform_action.
 WorkerChecks ==
   /\ worker = "resolving"
   /\ worker' = IF Admission /\ cancelled THEN "done" ELSE "checked"

@@ -87,12 +87,7 @@ pub(super) fn text(pid: u32, target: HWND) -> Option<String> {
     (!name.trim().is_empty()).then_some(name)
 }
 
-pub(super) fn append(
-    text: String,
-    nodes: &mut Vec<UiaNode>,
-    lines: &mut Vec<(usize, String)>,
-    state: &mut WalkState<'_>,
-) {
+pub(super) fn append(text: String, state: &mut WalkState<'_>) {
     if !state.enter(1, 1) {
         return;
     }
@@ -117,9 +112,7 @@ pub(super) fn append(
         in_web_content: false,
     };
     let row = format_node_line(&node);
-    state.budget.observe_row(&row);
-    lines.push((node.depth, row));
-    nodes.push(node);
+    state.push(node, 1, None, Some(row));
 }
 
 #[cfg(test)]
@@ -140,28 +133,22 @@ mod tests {
         let mut budget = WalkBudget::new(1000, 1);
         budget.count_matches("Help");
         let mut state = WalkState::new(&mut budget, 1);
-        let (mut nodes, mut lines) = (Vec::new(), Vec::new());
-        append(
-            "Help\n- [5] Button".into(),
-            &mut nodes,
-            &mut lines,
-            &mut state,
-        );
+        append("Help\n- [5] Button".into(), &mut state);
         assert!(state.complete);
         assert_eq!(
             state
                 .budget
-                .filter_query_rows(&lines, "Help")
+                .filter_query_rows(&state.lines, "Help")
                 .lines()
                 .count(),
             1
         );
-        assert_eq!(lines[0].1, r#"- ToolTip "Help - [5] Button""#);
-        assert!(nodes[0].element_index.is_none());
-        assert!(nodes[0].actions.is_empty());
-        assert_eq!(nodes[0].element_ptr, 0);
-        append("Help".into(), &mut nodes, &mut lines, &mut state);
+        assert_eq!(state.lines[0].1, r#"- ToolTip "Help - [5] Button""#);
+        assert!(state.nodes[0].element_index.is_none());
+        assert!(state.nodes[0].actions.is_empty());
+        assert_eq!(state.nodes[0].element_ptr, 0);
+        append("Help".into(), &mut state);
         assert!(!state.complete);
-        assert_eq!((nodes.len(), lines.len()), (1, 1));
+        assert_eq!((state.nodes.len(), state.lines.len()), (1, 1));
     }
 }

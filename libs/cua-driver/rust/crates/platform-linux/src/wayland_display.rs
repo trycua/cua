@@ -102,15 +102,15 @@ pub(crate) fn resolve_socket_path(
 }
 
 /// Wayland compositor with an IPC socket attested against `WAYLAND_DISPLAY`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WaylandCompositor {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum IpcCompositor {
     Niri,
     Hyprland,
     Sway,
     Umbriel,
 }
 
-impl WaylandCompositor {
+impl IpcCompositor {
     fn unavailable_prefix(self) -> &'static str {
         match self {
             Self::Niri => "niri window enumeration unavailable",
@@ -120,7 +120,7 @@ impl WaylandCompositor {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Niri => "niri",
             Self::Hyprland => "Hyprland",
@@ -129,7 +129,7 @@ impl WaylandCompositor {
         }
     }
 
-    fn socket_env_var(self) -> &'static str {
+    pub(crate) fn socket_env_var(self) -> &'static str {
         match self {
             Self::Niri => "NIRI_SOCKET",
             Self::Hyprland => "HYPRLAND_INSTANCE_SIGNATURE",
@@ -154,7 +154,8 @@ pub(crate) enum IpcSocketState {
 /// `WAYLAND_DISPLAY` instead of silently falling back to X11/XWayland.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MissingDisplayContext<'a> {
-    pub wayland_opted_in: bool,
+    /// [`crate::desktop::wayland_choice`].
+    pub wayland_choice: Option<bool>,
     pub wayland_display: WaylandDisplayState,
     pub wayland_socket_set: bool,
     pub injected: bool,
@@ -163,15 +164,23 @@ pub(crate) struct MissingDisplayContext<'a> {
     pub desktop_vars: [Option<&'a str>; 3],
     /// Probed state for each compositor whose IPC socket env var is set,
     /// ordered by precedence (`[Niri, Hyprland, Sway, Umbriel]`).
-    pub ipc_sockets: [(WaylandCompositor, Option<IpcSocketState>); 4],
+    pub ipc_sockets: [(IpcCompositor, Option<IpcSocketState>); 4],
 }
 
-fn declared_compositor(desktop_vars: &[Option<&str>]) -> Option<WaylandCompositor> {
-    const ORDER: [(&str, WaylandCompositor); 4] = [
-        ("niri", WaylandCompositor::Niri),
-        ("hyprland", WaylandCompositor::Hyprland),
-        ("sway", WaylandCompositor::Sway),
-        ("umbriel", WaylandCompositor::Umbriel),
+/// Whether a session without a usable `WAYLAND_DISPLAY` was meant to take the
+/// native backend: the env var says so, or it is silent and there is no X11
+/// display to work with. An X11 session therefore never looks for a
+/// compositor it was not told about.
+pub(crate) fn expects_native_wayland(choice: Option<bool>, display_set: bool) -> bool {
+    choice.unwrap_or(!display_set)
+}
+
+fn declared_compositor(desktop_vars: &[Option<&str>]) -> Option<IpcCompositor> {
+    const ORDER: [(&str, IpcCompositor); 4] = [
+        ("niri", IpcCompositor::Niri),
+        ("hyprland", IpcCompositor::Hyprland),
+        ("sway", IpcCompositor::Sway),
+        ("umbriel", IpcCompositor::Umbriel),
     ];
     let has_token = |needle: &str| {
         desktop_vars.iter().flatten().any(|value| {
@@ -186,14 +195,16 @@ fn declared_compositor(desktop_vars: &[Option<&str>]) -> Option<WaylandComposito
         .find_map(|&(needle, compositor)| has_token(needle).then_some(compositor))
 }
 
-/// Return an actionable error naming `WAYLAND_DISPLAY` when native Wayland is
-/// opted in and `WAYLAND_DISPLAY` is unset or empty inside a Wayland session,
+/// Return an actionable error naming `WAYLAND_DISPLAY` when the session
+/// [`expects_native_wayland`] and `WAYLAND_DISPLAY` is unset or empty inside a Wayland session,
 /// so `list_windows` does not silently return an empty XWayland list or a
 /// misleading X11 error. Returns `None` for normal X11 sessions, stale dead
-/// IPC signatures alongside `DISPLAY`, injected sessions, non-opted-in
-/// sessions, and non-empty `WAYLAND_DISPLAY`.
+/// IPC signatures alongside `DISPLAY`, injected sessions, sessions that opted
+/// out, and non-empty `WAYLAND_DISPLAY`.
 pub(crate) fn missing_display_message(ctx: &MissingDisplayContext<'_>) -> Option<String> {
-    if !ctx.wayland_opted_in || ctx.injected || ctx.wayland_display == WaylandDisplayState::Present
+    if !expects_native_wayland(ctx.wayland_choice, ctx.display_set)
+        || ctx.injected
+        || ctx.wayland_display == WaylandDisplayState::Present
     {
         return None;
     }
@@ -273,7 +284,7 @@ pub(crate) fn missing_display_message(ctx: &MissingDisplayContext<'_>) -> Option
                  attested against the Wayland socket"
             ));
         }
-        if comp == WaylandCompositor::Hyprland {
+        if comp == IpcCompositor::Hyprland {
             return Some(format!(
                 "{prefix}: WAYLAND_DISPLAY {state_word}; export WAYLAND_DISPLAY \
                  (for example WAYLAND_DISPLAY=wayland-1) and HYPRLAND_INSTANCE_SIGNATURE for \
@@ -302,7 +313,7 @@ mod tests {
 
     fn base_context() -> MissingDisplayContext<'static> {
         MissingDisplayContext {
-            wayland_opted_in: true,
+            wayland_choice: Some(true),
             wayland_display: WaylandDisplayState::Unset,
             wayland_socket_set: false,
             injected: false,
@@ -310,17 +321,17 @@ mod tests {
             session_type: None,
             desktop_vars: [None, None, None],
             ipc_sockets: [
-                (WaylandCompositor::Niri, None),
-                (WaylandCompositor::Hyprland, None),
-                (WaylandCompositor::Sway, None),
-                (WaylandCompositor::Umbriel, None),
+                (IpcCompositor::Niri, None),
+                (IpcCompositor::Hyprland, None),
+                (IpcCompositor::Sway, None),
+                (IpcCompositor::Umbriel, None),
             ],
         }
     }
 
     fn with_socket(
         mut ctx: MissingDisplayContext<'static>,
-        compositor: WaylandCompositor,
+        compositor: IpcCompositor,
         state: IpcSocketState,
     ) -> MissingDisplayContext<'static> {
         for (entry, slot) in &mut ctx.ipc_sockets {
@@ -452,7 +463,7 @@ mod tests {
         for display_set in [false, true] {
             let mut ctx = with_socket(
                 base_context(),
-                WaylandCompositor::Hyprland,
+                IpcCompositor::Hyprland,
                 IpcSocketState::Live,
             );
             ctx.display_set = display_set;
@@ -468,7 +479,7 @@ mod tests {
 
         let mut empty = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         empty.wayland_display = WaylandDisplayState::Empty;
@@ -481,7 +492,7 @@ mod tests {
 
         let mut declared = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Absent,
         );
         declared.display_set = true;
@@ -505,7 +516,7 @@ mod tests {
 
         let absent_no_display = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Absent,
         );
         let message = missing_display_message(&absent_no_display).unwrap();
@@ -517,7 +528,7 @@ mod tests {
 
         let inconclusive = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Inconclusive,
         );
         let message = missing_display_message(&inconclusive).unwrap();
@@ -529,7 +540,7 @@ mod tests {
 
         let mut inherited = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         inherited.wayland_socket_set = true;
@@ -541,20 +552,36 @@ mod tests {
     }
 
     #[test]
-    fn missing_display_message_skips_x11_stale_signatures_and_non_opted_in_sessions() {
+    fn missing_display_message_skips_x11_stale_signatures_and_opted_out_sessions() {
         assert_eq!(missing_display_message(&base_context()), None);
 
-        let mut not_opted_in = with_socket(
-            base_context(),
-            WaylandCompositor::Hyprland,
-            IpcSocketState::Live,
-        );
-        not_opted_in.wayland_opted_in = false;
-        assert_eq!(missing_display_message(&not_opted_in), None);
+        // The env var decides either way. Left unset, a DISPLAY keeps the
+        // session on X11, and without one the compositor is the only route.
+        for (choice, display_set, reported) in [
+            (Some(false), false, false),
+            (Some(false), true, false),
+            (None, true, false),
+            (None, false, true),
+            (Some(true), false, true),
+            (Some(true), true, true),
+        ] {
+            let mut live = with_socket(
+                base_context(),
+                IpcCompositor::Hyprland,
+                IpcSocketState::Live,
+            );
+            live.wayland_choice = choice;
+            live.display_set = display_set;
+            assert_eq!(
+                missing_display_message(&live).is_some(),
+                reported,
+                "{choice:?} display_set={display_set}"
+            );
+        }
 
         let mut injected = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         injected.injected = true;
@@ -562,7 +589,7 @@ mod tests {
 
         let mut present = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         present.wayland_display = WaylandDisplayState::Present;
@@ -570,7 +597,7 @@ mod tests {
 
         let mut explicit_x11 = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         explicit_x11.display_set = true;
@@ -579,7 +606,7 @@ mod tests {
 
         let mut stale_with_display = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Absent,
         );
         stale_with_display.display_set = true;
@@ -590,7 +617,7 @@ mod tests {
 
         let mut inconclusive_other_desktop = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Inconclusive,
         );
         inconclusive_other_desktop.display_set = true;
@@ -602,10 +629,10 @@ mod tests {
     fn missing_display_message_covers_other_compositors_and_niri_precedence() {
         let mut both_live = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
-        both_live = with_socket(both_live, WaylandCompositor::Niri, IpcSocketState::Live);
+        both_live = with_socket(both_live, IpcCompositor::Niri, IpcSocketState::Live);
         both_live.desktop_vars = [Some("Hyprland"), None, None];
         let message = missing_display_message(&both_live).unwrap();
         assert!(
@@ -615,11 +642,7 @@ mod tests {
             "{message}"
         );
 
-        let sway = with_socket(
-            base_context(),
-            WaylandCompositor::Sway,
-            IpcSocketState::Live,
-        );
+        let sway = with_socket(base_context(), IpcCompositor::Sway, IpcSocketState::Live);
         let message = missing_display_message(&sway).unwrap();
         assert!(
             message.starts_with("Sway IPC window enumeration unavailable:")
@@ -628,11 +651,7 @@ mod tests {
             "{message}"
         );
 
-        let umbriel = with_socket(
-            base_context(),
-            WaylandCompositor::Umbriel,
-            IpcSocketState::Live,
-        );
+        let umbriel = with_socket(base_context(), IpcCompositor::Umbriel, IpcSocketState::Live);
         let message = missing_display_message(&umbriel).unwrap();
         assert!(
             message.starts_with("Umbriel window enumeration unavailable:")

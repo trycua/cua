@@ -189,6 +189,28 @@ reset_local_tcc_after_ad_hoc_change() {
     echo "Re-grant them to the new app with: cua-driver-local permissions grant" >&2
 }
 
+# Sign nested helpers before sealing the outer bundle (without `--deep`) so the
+# dedicated launch helper keeps its distinct identifier and hardened runtime +
+# library validation flags without inheriting the main bundle's entitlements.
+sign_local_bundle() {
+    local sign_id="$1"
+    local app_stage="$2"
+    local nested
+    if [ -f "$app_stage/Contents/Helpers/cua-launch-helper" ]; then
+        codesign_bounded 20 --force --options runtime,library \
+            --identifier com.trycua.driver.launch-helper \
+            --sign "$sign_id" "$app_stage/Contents/Helpers/cua-launch-helper" 2>/dev/null || return 1
+    fi
+    if [ -d "$app_stage/Contents/MacOS" ]; then
+        for nested in "$app_stage/Contents/MacOS"/*; do
+            [ -f "$nested" ] || continue
+            [ "$(basename "$nested")" = "cua-driver-local" ] && continue
+            codesign_bounded 20 --force --sign "$sign_id" "$nested" 2>/dev/null || return 1
+        done
+    fi
+    codesign_bounded 20 --force --sign "$sign_id" "$app_stage" 2>/dev/null
+}
+
 # Signs a staged local app without touching the live installation. Strict mode
 # refuses the ad-hoc path; non-strict mode keeps it available for casual local
 # development but makes the resulting TCC reset impossible to miss.
@@ -199,7 +221,7 @@ sign_staged_local_app() {
     sign_id="$(ensure_local_signing_identity)"
 
     if [ "$sign_id" != "-" ] \
-       && codesign_bounded 20 --force --deep --sign "$sign_id" "$app_stage" 2>/dev/null; then
+       && sign_local_bundle "$sign_id" "$app_stage"; then
         requirement="$(designated_requirement "$app_stage")"
         signing_class="$(classify_designated_requirement "$requirement")"
         if [ "$signing_class" = "certificate-backed" ]; then
@@ -228,7 +250,7 @@ sign_staged_local_app() {
     fi
 
     clean_partial_bundle_signature "$app_stage"
-    if ! codesign_bounded 20 --force --deep --sign - "$app_stage" 2>/dev/null; then
+    if ! sign_local_bundle - "$app_stage"; then
         clean_partial_bundle_signature "$app_stage"
         echo "${RED}Error: codesign of staged CuaDriverLocal.app failed; live installation was not changed.${NORMAL}" >&2
         return 1

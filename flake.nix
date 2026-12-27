@@ -11,6 +11,14 @@
     nixpkgs-ffmpeg.url = "github:NixOS/nixpkgs/5b31ff946309736077f0c4ee23bb85d0a0a1c181";
     flake-utils.url = "github:numtide/flake-utils";
     crane.url = "github:ipetkov/crane";
+    # Rust for the E2E shells, at the version the driver workspace pins in
+    # rust-toolchain.toml; nixos-26.05 stays on an older rustc. To move: change
+    # that file, then run `nix flake update rust-overlay` if the locked
+    # revision predates the release.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -20,6 +28,7 @@
       nixpkgs-ffmpeg,
       flake-utils,
       crane,
+      rust-overlay,
       ...
     }:
     flake-utils.lib.eachSystem
@@ -43,6 +52,12 @@
               "ffmpeg ${ffmpeg.version} from nixpkgs-ffmpeg is older than ${ffmpegMinVersion} (CVE-2026-137907)";
             ffmpeg;
           craneLib = crane.mkLib pkgs;
+          # The driver's own pin, so these shells build with the toolchain
+          # rustup picks on every other runner. The Tauri fixture resolves its
+          # dependencies fresh, and they already need more than nixpkgs' rustc.
+          e2eRustToolchain =
+            (rust-overlay.lib.mkRustBin { } pkgs).fromRustupToolchainFile
+              ./libs/cua-driver/rust/rust-toolchain.toml;
 
           # cua-driver builds inside libs/: its crates reach the shared
           # cua-telemetry crate in the libs/cua workspace (which inherits that
@@ -156,10 +171,10 @@
             # copies and crashes PyGObject during Gtk import.
             # Extra packages come first so a lane can shadow a base tool.
             packages = extraPackages ++ (with pkgs; [
-              cargo
               clang
               chromium
               dbus
+              e2eRustToolchain
               ffmpegPinned
               gobject-introspection
               grim
@@ -167,8 +182,6 @@
               nodejs
               pkg-config
               procps
-              rustc
-              rustfmt
               sway
               unzip
               wf-recorder

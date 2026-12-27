@@ -69,6 +69,40 @@ fn pick_owner<R>(
     })
 }
 
+type BackendAnswer = (
+    BackendKind,
+    std::result::Result<(), VmmError>,
+    Arc<dyn VmmRuntime>,
+);
+
+/// Deletes `name` from the owning backend in `answers`, or, when every backend
+/// answered [`VmmError::NotFound`], removes any orphaned per-instance host
+/// state from those backends without starting a stopped engine.
+///
+/// When any backend returned an error other than `NotFound`, that error is
+/// returned and no orphan cleanup runs so a live instance's host state is
+/// never wiped while its backend is unreachable.
+async fn delete_from(name: &str, answers: Vec<BackendAnswer>) -> RuntimeResult<()> {
+    let runtimes: Vec<Arc<dyn VmmRuntime>> = answers.iter().map(|(_, _, rt)| rt.clone()).collect();
+    match pick_owner(name, answers) {
+        Ok((_, rt)) => rt.delete(name).await.map_err(rt_err),
+        Err(RuntimeError::NotFound(_)) => {
+            let mut removed = false;
+            for rt in runtimes {
+                if rt.cleanup_orphan(name).await.map_err(rt_err)? {
+                    removed = true;
+                }
+            }
+            if removed {
+                Ok(())
+            } else {
+                Err(RuntimeError::NotFound(name.into()))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn rt_err(e: VmmError) -> RuntimeError {
     match e {
         VmmError::NotFound(n) => RuntimeError::NotFound(n),
@@ -1447,21 +1481,24 @@ impl VmmLocal {
         }
     }
 
-    /// The backend that owns `name`.
-    /// Asks every backend at once (a slow engine does not hold up the
-    /// others), in [`Self::backends`] order.
-    async fn owner(&self, name: &str) -> RuntimeResult<(BackendKind, Arc<dyn VmmRuntime>)> {
+    /// Asks every backend for `name` at once (a slow engine does not hold up
+    /// the others), in [`Self::backends`] order.
+    async fn probe_backends(&self, name: &str) -> Vec<BackendAnswer> {
         let asks = Self::backends().into_iter().map(|kind| async move {
             let rt = self.runtime(kind).await.ok()?;
             let status = rt.status(name).await.map(|_| ());
             Some((kind, status, rt))
         });
-        let answers = futures_util::future::join_all(asks)
+        futures_util::future::join_all(asks)
             .await
             .into_iter()
             .flatten()
-            .collect();
-        pick_owner(name, answers)
+            .collect()
+    }
+
+    /// The backend that owns `name`.
+    async fn owner(&self, name: &str) -> RuntimeResult<(BackendKind, Arc<dyn VmmRuntime>)> {
+        pick_owner(name, self.probe_backends(name).await)
     }
 }
 
@@ -3184,8 +3221,7 @@ impl LocalRuntime for VmmLocal {
     }
 
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
-        let (_, rt) = self.owner(name).await?;
-        rt.delete(name).await.map_err(rt_err)
+        delete_from(name, self.probe_backends(name).await).await
     }
 
     async fn delete_if_owned(
@@ -3621,11 +3657,21 @@ pub async fn setup(
         components,
         dry_run,
         cua_vmm::qemu::install_qemu,
-        cua_vmm::lume::install_lume,
+        start_lume,
         install_runsc,
         kvm_step,
     )
     .await
+}
+
+/// `cua runtime setup lume`: the doctor's plan, done the way a macOS create
+/// gets its Lume. It starts `lume serve` with the Lume `runtime.lume` picks,
+/// after setting up the pinned built-in Lume (checked by SHA-256 and
+/// signature) when there is none and the setting allows it, and returns once
+/// it answers. It never runs Lume's install script, which installs the latest
+/// release unchecked, with a LaunchAgent.
+async fn start_lume() -> std::result::Result<(), VmmError> {
+    LumeRuntime::with_defaults().ensure_serving().await
 }
 
 /// `cua runtime setup runsc`: registers gVisor with the container engine
@@ -3712,7 +3758,7 @@ async fn setup_with(
     components: &[String],
     dry_run: bool,
     install_qemu: impl AsyncFn() -> cua_vmm::Result<()>,
-    install_lume: impl AsyncFn() -> cua_vmm::Result<()>,
+    start_lume: impl AsyncFn() -> cua_vmm::Result<()>,
     install_runsc: impl AsyncFn() -> cua_vmm::Result<()>,
     kvm: impl AsyncFn(bool) -> Option<cua_proto::daemon::v1::SetupStep>,
 ) -> Result<Vec<cua_proto::daemon::v1::SetupStep>> {
@@ -3791,7 +3837,7 @@ async fn setup_with(
                 install_runsc().await
             }
             BackendKind::Qemu => install_qemu().await,
-            BackendKind::Lume => install_lume().await,
+            BackendKind::Lume => start_lume().await,
             BackendKind::Firecracker => install_microvm().await,
             BackendKind::Vz => install_vz().await,
             BackendKind::Containerization => {
@@ -4484,6 +4530,266 @@ mod tests {
             ],
         );
         assert!(matches!(r, Ok((BackendKind::Lume, ()))));
+    }
+
+    #[tokio::test]
+    async fn delete_cleans_orphan_only_when_every_backend_reports_not_found() {
+        use cua_vmm::lume::LumeConfig;
+        use cua_vmm::{CheckpointInfo, Instance, InstanceSummary};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        struct StubRuntime {
+            kind: BackendKind,
+            deletes: AtomicUsize,
+            cleanups: AtomicUsize,
+        }
+
+        impl StubRuntime {
+            fn new(kind: BackendKind) -> Arc<Self> {
+                Arc::new(Self {
+                    kind,
+                    deletes: AtomicUsize::new(0),
+                    cleanups: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        #[async_trait]
+        impl VmmRuntime for StubRuntime {
+            fn kind(&self) -> BackendKind {
+                self.kind
+            }
+            async fn ensure_base(
+                &self,
+                _: &ImageSource,
+                _: &str,
+            ) -> std::result::Result<CheckpointInfo, VmmError> {
+                Err(VmmError::invalid("unused"))
+            }
+            async fn start(&self, _: &StartSpec) -> std::result::Result<Instance, VmmError> {
+                Err(VmmError::invalid("unused"))
+            }
+            async fn stop(&self, _: &str) -> std::result::Result<(), VmmError> {
+                Ok(())
+            }
+            async fn fork(&self, _: &str, _: &str) -> std::result::Result<(), VmmError> {
+                Ok(())
+            }
+            async fn checkpoint(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> std::result::Result<CheckpointInfo, VmmError> {
+                Err(VmmError::invalid("unused"))
+            }
+            async fn list(&self) -> std::result::Result<Vec<InstanceSummary>, VmmError> {
+                Ok(vec![])
+            }
+            async fn status(&self, name: &str) -> std::result::Result<Status, VmmError> {
+                Err(VmmError::NotFound(name.into()))
+            }
+            async fn delete(&self, _: &str) -> std::result::Result<(), VmmError> {
+                self.deletes.fetch_add(1, SeqCst);
+                Ok(())
+            }
+            async fn cleanup_orphan(&self, _: &str) -> std::result::Result<bool, VmmError> {
+                self.cleanups.fetch_add(1, SeqCst);
+                Ok(false)
+            }
+            async fn endpoints(&self, _: &str) -> std::result::Result<Endpoints, VmmError> {
+                Err(VmmError::invalid("unused"))
+            }
+        }
+
+        async fn fake_lume_http(
+            status_line: &'static str,
+            body: &'static str,
+        ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_bg = seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let seen_req = seen_bg.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if let Some(first) = String::from_utf8_lossy(&buf[..n]).lines().next() {
+                            seen_req.lock().unwrap().push(first.to_string());
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (format!("http://{addr}"), seen)
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let make_orphan = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("network.json"), b"{}").unwrap();
+            std::fs::write(dir.join("ports.json"), b"[3211]").unwrap();
+            dir
+        };
+
+        // (a) Every backend returns NotFound: orphan dir is removed without
+        // calling GET /lume/host/status or DELETE (never starts lume serve).
+        let (url_404, seen_404) = fake_lume_http(
+            "404 Not Found",
+            r#"{"message":"Virtual machine not found: t2"}"#,
+        )
+        .await;
+        let lume_404 = Arc::new(LumeRuntime::new(LumeConfig {
+            url: url_404,
+            spawn_serve: false,
+            root: root.path().to_path_buf(),
+            ..LumeConfig::default()
+        }));
+        let orphan = make_orphan("t2");
+        let lume_status = lume_404.status("t2").await.map(|_| ());
+        assert!(matches!(lume_status, Err(VmmError::NotFound(_))));
+        let other = StubRuntime::new(BackendKind::Container);
+        delete_from(
+            "t2",
+            vec![
+                (
+                    BackendKind::Container,
+                    Err(VmmError::NotFound("t2".into())),
+                    other.clone(),
+                ),
+                (BackendKind::Lume, lume_status, lume_404.clone()),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(!orphan.exists(), "orphan dir must be removed");
+        assert_eq!(other.deletes.load(SeqCst), 0);
+        assert_eq!(other.cleanups.load(SeqCst), 1);
+        assert_eq!(
+            seen_404.lock().unwrap().as_slice(),
+            ["GET /lume/vms/t2 HTTP/1.1"]
+        );
+
+        // Deleting again when no orphan dir remains returns NotFound.
+        let again = delete_from(
+            "t2",
+            vec![(
+                BackendKind::Lume,
+                Err(VmmError::NotFound("t2".into())),
+                lume_404.clone(),
+            )],
+        )
+        .await;
+        assert!(matches!(again, Err(RuntimeError::NotFound(n)) if n == "t2"));
+
+        // (b) Unreachable Lume (e.g. lume serve down or HTTP 500): preserve
+        // orphan dir and return the unreachable error.
+        let orphan_down = make_orphan("live-vm");
+        let lume_stub = StubRuntime::new(BackendKind::Lume);
+        let err = delete_from(
+            "live-vm",
+            vec![
+                (
+                    BackendKind::Container,
+                    Err(VmmError::NotFound("live-vm".into())),
+                    other.clone(),
+                ),
+                (
+                    BackendKind::Lume,
+                    Err(VmmError::missing(
+                        "lume serve at http://127.0.0.1:7777",
+                        "not reachable",
+                    )),
+                    lume_404.clone(),
+                ),
+                (
+                    BackendKind::Lume,
+                    Err(VmmError::NotFound("live-vm".into())),
+                    lume_stub.clone(),
+                ),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Other(m) if m.contains("lume serve")),
+            "{err:?}"
+        );
+        assert!(
+            orphan_down.exists(),
+            "orphan dir must stay while Lume is down"
+        );
+        assert_eq!(lume_stub.cleanups.load(SeqCst), 0);
+
+        let (url_500, _) =
+            fake_lume_http("500 Internal Server Error", r#"{"message":"boom"}"#).await;
+        let lume_500 = Arc::new(LumeRuntime::new(LumeConfig {
+            url: url_500,
+            spawn_serve: false,
+            root: root.path().to_path_buf(),
+            ..LumeConfig::default()
+        }));
+        let err = delete_from(
+            "live-vm",
+            vec![(
+                BackendKind::Lume,
+                lume_500.status("live-vm").await.map(|_| ()),
+                lume_500,
+            )],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RuntimeError::Other(_)), "{err:?}");
+        assert!(orphan_down.exists(), "orphan dir must stay on Lume 500");
+
+        // (c) Another backend unreachable while Lume reports NotFound: preserve dir.
+        let err = delete_from(
+            "live-vm",
+            vec![
+                (
+                    BackendKind::Container,
+                    Err(VmmError::other("docker unreachable")),
+                    other.clone(),
+                ),
+                (
+                    BackendKind::Lume,
+                    Err(VmmError::NotFound("live-vm".into())),
+                    lume_404.clone(),
+                ),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, RuntimeError::Other(_)), "{err:?}");
+        assert!(orphan_down.exists());
+
+        // (d) Another backend owns the name: delete there, do not clean Lume dir.
+        let owner = StubRuntime::new(BackendKind::Container);
+        delete_from(
+            "live-vm",
+            vec![
+                (BackendKind::Container, Ok(()), owner.clone()),
+                (
+                    BackendKind::Lume,
+                    Err(VmmError::NotFound("live-vm".into())),
+                    lume_404,
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner.deletes.load(SeqCst), 1);
+        assert!(orphan_down.exists());
     }
 
     /// A start the backend refuses outright (Lume's argument check, or an
@@ -5539,6 +5845,89 @@ mod tests {
         let row = doctor.iter().find(|c| c.name == "container").unwrap();
         assert!(row.detail.contains("missing: runsc"), "{}", row.detail);
         assert!(row.detail.contains(RUNSC_PLAN), "{}", row.detail);
+    }
+
+    const LUME_SERVE: &str = "start `lume serve`";
+    const LUME_BUILTIN: &str =
+        "download the built-in Lume (about 6 MB, signed); start `lume serve`";
+
+    /// An Apple silicon Mac whose `lume serve` does not answer, with the
+    /// Lume row `cua_vmm::auto` writes for it: `binary` says whether a Lume
+    /// is installed, `builtin` whether `runtime.lume` allows the built-in one.
+    fn lume_report(binary: bool, builtin: bool) -> cua_vmm::auto::DoctorReport {
+        use cua_vmm::auto::BackendStatus;
+        let mut r = qemu_report(true);
+        r.host.os = cua_vmm::host::HostOs::Macos;
+        r.host.arch = cua_vmm::Arch::Aarch64;
+        r.lume.supported_host = true;
+        r.lume.binary = binary.then(|| "/opt/homebrew/bin/lume".into());
+        let (detail, provisioning) = match (binary, builtin) {
+            (true, _) => ("lume installed but not serving", vec![LUME_SERVE]),
+            (false, true) => (
+                "built-in Lume, set up on first use",
+                vec![
+                    "download the built-in Lume (about 6 MB, signed)",
+                    LUME_SERVE,
+                ],
+            ),
+            (false, false) => (
+                "Lume is not installed on this Mac (macOS VMs are set to use this Mac's own Lume)",
+                vec![],
+            ),
+        };
+        r.backends.push(BackendStatus {
+            backend: super::BackendKind::Lume,
+            ready: false,
+            provisionable: binary || builtin,
+            detail: detail.into(),
+            missing: if binary || builtin {
+                vec![]
+            } else {
+                vec!["lume".into()]
+            },
+            provisioning: provisioning.into_iter().map(String::from).collect(),
+        });
+        r
+    }
+
+    /// #5721: `setup lume` does the plan the doctor shows, through the one
+    /// Lume step (`lume serve`, after the built-in Lume when there is none),
+    /// whether or not a Lume is installed. With `runtime.lume = system` and
+    /// no Lume on this Mac there is no plan: the doctor's reason, and
+    /// nothing runs.
+    #[tokio::test]
+    async fn setup_lume_does_the_plan_the_doctor_shows() {
+        use cua_proto::daemon::v1::CheckStatus::{Error, Installable, Ok};
+        for (binary, builtin, plan) in [
+            (true, true, LUME_SERVE),
+            (true, false, LUME_SERVE),
+            (false, true, LUME_BUILTIN),
+        ] {
+            let case = format!("binary={binary} builtin={builtin}");
+            let (steps, n) = setup_full(lume_report(binary, builtin), &["lume"], true, true).await;
+            assert_eq!(steps.len(), 1, "{case}: {steps:?}");
+            assert_eq!(steps[0].status, Installable as i32, "{case}: {steps:?}");
+            assert_eq!(steps[0].detail, format!("would: {plan}"), "{case}");
+            assert_eq!(n, [0, 0, 0], "{case}: a dry run runs nothing");
+
+            let (steps, n) = setup_full(lume_report(binary, builtin), &["lume"], false, true).await;
+            assert_eq!(steps[0].status, Ok as i32, "{case}: {steps:?}");
+            assert_eq!(steps[0].detail, format!("installed ({plan})"), "{case}");
+            assert_eq!(n, [0, 1, 0], "{case}: the Lume step runs once");
+            // Bare `cua runtime setup` picks Lume up the same way.
+            let (steps, n) = setup_full(lume_report(binary, builtin), &[], false, true).await;
+            assert_eq!(steps[0].name, "lume", "{case}: {steps:?}");
+            assert_eq!(n, [0, 1, 0], "{case}");
+        }
+        for dry in [true, false] {
+            let (steps, n) = setup_full(lume_report(false, false), &["lume"], dry, true).await;
+            assert_eq!(steps[0].status, Error as i32, "{steps:?}");
+            assert!(
+                steps[0].detail.contains("use this Mac's own Lume"),
+                "{steps:?}"
+            );
+            assert_eq!(n, [0, 0, 0]);
+        }
     }
 
     fn backend_report(

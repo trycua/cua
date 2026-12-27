@@ -76,6 +76,7 @@ export function createDriver<T extends Availability>(
       if (driver.isAvailable()) return driver
       sleep(250)
     }
+    if (driver.isAvailable()) return driver
   }
 
   if (!warned) {

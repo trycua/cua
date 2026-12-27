@@ -70,7 +70,7 @@ pub use paths::{
     REQUIRE_DRIVER_BIN_ENV,
 };
 pub use raw::RawDriver;
-pub use reaper::{spawn_in_job, ChildReaper};
+pub use reaper::{retry_executable_file_busy, spawn_in_job, ChildReaper};
 pub use response::ToolResponse;
 
 use std::time::Duration;

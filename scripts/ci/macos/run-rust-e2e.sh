@@ -422,6 +422,9 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
   run_test webkit-background-paste "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
     --ignored --exact webkit_background_paste_runs_the_edit_menu_item \
     --nocapture --test-threads=1
+  run_test web-set-value-numeric-text "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
+    --ignored --exact web_set_value_keeps_numeric_text_exact \
+    --nocapture --test-threads=1
 fi
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   NATIVE_FILTER_MATCHES=0
@@ -447,7 +450,6 @@ macos-swiftui-menu-open-ax-background|harness_swiftui_menu_button_background
 macos-swiftui-menu-open-after-user-input-ax-background|harness_swiftui_menu_button_waits_for_the_user_to_go_idle
 macos-swiftui-menu-open-while-typing-ax-background|harness_swiftui_menu_button_never_rises_while_the_user_types
 macos-swiftui-form-toggle-label-ax-not-applicable|harness_swiftui_form_toggle_label
-macos-swiftui-verify-state-ax-not-applicable|harness_swiftui_verify_state
 EOF
 
   if native_retry_filter_active; then

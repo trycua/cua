@@ -5,18 +5,16 @@ import Compression
 import CoreGraphics
 import Foundation
 
-/// Reads Cua Driver's default cursor theme (`cursor-overlay/assets/
-/// cua.default.lottie`, copied verbatim into this target's resources by
-/// `scripts/sync-cursor-assets.sh`) and evaluates the subset of Lottie it
-/// uses: shape layers with static bezier paths, fills, strokes, and animated
-/// layer opacity, position and scale.
+/// Reads the sample's cursor artwork (`Resources/cua.default.lottie`) and
+/// evaluates the subset of Lottie it uses: shape layers with static bezier
+/// paths, fills, strokes, and animated layer opacity, position and scale.
 ///
-/// Like the driver's own overlay, only the palette key (Cua blue) is recolored
-/// with the session fill; white outlines stay white.
+/// Only the palette key (Cua blue) is recolored with the session fill; white
+/// outlines stay white.
 struct DotLottie {
     var animations: [String: LottieAnimation]
 
-    /// The palette key the driver recolors.
+    /// The palette key to recolor.
     static let paletteKey: [Double] = [0.3686274509803922, 0.7529411764705882, 0.9098039215686274]
 
     init(data: Data) throws {

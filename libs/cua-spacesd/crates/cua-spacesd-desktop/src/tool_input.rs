@@ -22,7 +22,7 @@
 //! refusal from the driver when its background route cannot reach the target.
 //!
 //! Windows desktop leases also forward hover (a move while no button is held)
-//! through `click(button="none")`. Other hover produces no tool call. A key's down edge
+//! through `hover`. Other hover produces no tool call. A key's down edge
 //! is a whole press; clicks and drags are folded until release rather than
 //! delivered as held edges.
 
@@ -423,8 +423,7 @@ impl InteractiveInputLease for ToolInputLease {
                 let mut arguments = desktop_pointer_arguments();
                 arguments.insert("x".into(), x.into());
                 arguments.insert("y".into(), y.into());
-                arguments.insert("button".into(), "none".into());
-                calls.push(("click", arguments));
+                calls.push(("hover", arguments));
                 run = index + 1;
             }
         }
@@ -699,10 +698,8 @@ mod tests {
             tools.0.lock().unwrap().clone(),
             vec![
                 (
-                    "click".into(),
-                    desktop_pointer(
-                        json!({"button":"none", "scope":"desktop", "x":-1280.0, "y":100.0})
-                    )
+                    "hover".into(),
+                    desktop_pointer(json!({"scope":"desktop", "x":-1280.0, "y":100.0}))
                 ),
                 (
                     "press_key".into(),
@@ -715,10 +712,8 @@ mod tests {
                     )
                 ),
                 (
-                    "click".into(),
-                    desktop_pointer(
-                        json!({"button":"none", "scope":"desktop", "x":-321.0, "y":499.0})
-                    )
+                    "hover".into(),
+                    desktop_pointer(json!({"scope":"desktop", "x":-321.0, "y":499.0}))
                 ),
             ]
         );
@@ -751,10 +746,8 @@ mod tests {
             tools.0.lock().unwrap().clone(),
             vec![
                 (
-                    "click".into(),
-                    desktop_pointer(
-                        json!({"button":"none", "scope":"desktop", "x":320.0, "y":200.0})
-                    )
+                    "hover".into(),
+                    desktop_pointer(json!({"scope":"desktop", "x":320.0, "y":200.0}))
                 ),
                 (
                     "drag".into(),
@@ -764,10 +757,8 @@ mod tests {
                     }))
                 ),
                 (
-                    "click".into(),
-                    desktop_pointer(
-                        json!({"button":"none", "scope":"desktop", "x":1279.0, "y":799.0})
-                    )
+                    "hover".into(),
+                    desktop_pointer(json!({"scope":"desktop", "x":1279.0, "y":799.0}))
                 ),
             ]
         );
@@ -798,10 +789,8 @@ mod tests {
                     )
                 ),
                 (
-                    "click".into(),
-                    desktop_pointer(
-                        json!({"button":"none", "scope":"desktop", "x":959.0, "y":599.0})
-                    )
+                    "hover".into(),
+                    desktop_pointer(json!({"scope":"desktop", "x":959.0, "y":599.0}))
                 ),
                 (
                     "scroll".into(),

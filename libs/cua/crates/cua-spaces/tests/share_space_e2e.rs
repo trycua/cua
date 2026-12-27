@@ -238,10 +238,10 @@ async fn e2e_share_a_space_with_a_second_account() {
     let moved = bob_space
         .call_tool(
             None,
-            "click",
+            "hover",
             args(
                 json!({"x": 211, "y": 157, "target": {"kind": "desktop", "display_id": "primary"},
-                        "delivery_mode": "foreground", "button": "none"}),
+                        "delivery_mode": "foreground"}),
             ),
             Some(t),
         )

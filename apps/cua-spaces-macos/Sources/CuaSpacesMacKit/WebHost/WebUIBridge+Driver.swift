@@ -192,7 +192,7 @@ extension WebUIBridge {
                     return "\(name) is off for Cua Spaces"
                 }
                 _ = try driver.call("get_desktop_state", ["metadata_only": "display"])
-                _ = try driver.call("click", ["button": "none", "x": 200, "y": 200, "session": setupCursorSession])
+                _ = try driver.call("hover", ["x": 200, "y": 200, "session": setupCursorSession])
                 return nil
             } catch let error as EmbeddedDriver.CallError where error.message == "Cua Driver isn't running" {
                 return Self.notRunningReason(driver).map { "Cua Driver isn't running. \($0)" } ?? error.message

@@ -280,13 +280,8 @@ fn spawn_fake_ignoring_term(link: &Path, record: &Path, tpm_dir: &Path) -> std::
     child
 }
 
-pub(super) fn tpm_state(name: &str, dir: &Path) -> QemuState {
-    serde_json::from_value(serde_json::json!({
-        "name":name, "kind":"instance", "arch":"aarch64", "os":"windows",
-        "disk":dir.join("disk"), "disk_format":"qcow2", "firmware":{"type":"bios"},
-        "cpus":2, "memory_mb":4096, "created_at":0, "tpm":true
-    }))
-    .unwrap()
+fn tpm_state(name: &str, dir: &Path) -> QemuState {
+    test_instance_state(name, dir, true)
 }
 
 #[test]

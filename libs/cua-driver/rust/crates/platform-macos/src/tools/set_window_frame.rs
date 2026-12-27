@@ -1,40 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_contract::SetWindowFrameInput;
-use cua_driver_core::{
-    action_record::{
-        effect_from_value_readback, ActionEvidence, ActionExecutionRecord, ActionTransport,
-        ActualDelivery, EvidenceKind, RequestedDelivery,
-    },
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
-use serde_json::Value;
-
+use cua_driver_core::desktop_state::desktop;
+use std::time::{Duration, Instant};
 pub(crate) mod parking;
-
-pub struct SetWindowFrameTool;
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| {
-        let contract = cua_driver_contract::tool_contract("set_window_frame")
-            .expect("set_window_frame contract");
-        ToolDef {
-            name: contract.name,
-            description: contract.description,
-            input_schema: contract.input_schema,
-            read_only: contract.annotations.read_only,
-            destructive: contract.annotations.destructive,
-            idempotent: contract.annotations.idempotent,
-            open_world: contract.annotations.open_world,
-        }
-    })
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Frame {
@@ -151,6 +121,68 @@ fn initial_mutations(
     }
 }
 
+/// Gap between two looks at a frame when no window event arrives, between two
+/// corrections, and how long a frame with two written components must match.
+const FRAME_TICK: Duration = Duration::from_millis(50);
+/// How long the app may take to apply the frame.
+const FRAME_SETTLE: Duration = Duration::from_secs(1);
+/// How many corrections a frame that does not settle gets.
+const FRAME_CORRECTIONS: u32 = 6;
+
+/// When to look at a written frame again, correct it, or stop.
+struct FrameSettle {
+    deadline: Instant,
+    next_correction: Instant,
+    corrections: u32,
+    /// Position and size were both written, so one can still roll the other
+    /// back after a match.
+    can_roll_back: bool,
+    matched_since: Option<Instant>,
+}
+
+struct FrameStep {
+    /// Write the component that differs again.
+    correct: bool,
+    /// Wait for a window event until then; `None` when the wait is over.
+    wait_until: Option<Instant>,
+}
+
+impl FrameSettle {
+    fn new(now: Instant, mutations: usize) -> Self {
+        Self {
+            deadline: now + FRAME_SETTLE,
+            next_correction: now + FRAME_TICK,
+            corrections: 0,
+            can_roll_back: mutations > 1,
+            matched_since: None,
+        }
+    }
+
+    /// What follows a read at `now` that did or did not match the request.
+    fn next(&mut self, now: Instant, matches: bool) -> FrameStep {
+        self.matched_since = matches.then(|| self.matched_since.unwrap_or(now));
+        let settled = self
+            .matched_since
+            .is_some_and(|since| !self.can_roll_back || now >= since + FRAME_TICK);
+        if settled || now >= self.deadline {
+            return FrameStep {
+                correct: false,
+                wait_until: None,
+            };
+        }
+        let correct = self.corrections < FRAME_CORRECTIONS && now >= self.next_correction;
+        if correct {
+            self.corrections += 1;
+            self.next_correction = now + FRAME_TICK;
+        }
+        let held = self.matched_since.unwrap_or(now) + FRAME_TICK;
+        FrameStep {
+            correct,
+            wait_until: Some(held.min(self.deadline)),
+        }
+    }
+}
+
 fn window_server_frame(window_id: u32) -> Option<Frame> {
     crate::windows::window_bounds_by_id(window_id).map(|bounds| Frame {
         x: bounds.x,
@@ -195,9 +227,8 @@ fn apply_frame(
     use crate::ax::bindings::{copy_bool_attr, perform_action, set_bool_attr};
     use crate::{
         ax::bindings::{
-            ax_get_window_id, copy_ax_windows_including, element_screen_rect,
-            is_attribute_settable, kAXErrorSuccess, set_point_attr, set_size_attr,
-            AXUIElementCreateApplication, AXUIElementSetMessagingTimeout,
+            element_screen_rect, is_attribute_settable, kAXErrorSuccess, set_point_attr,
+            set_size_attr, window_of_app, Ax,
         },
         windows::WindowOwner,
     };
@@ -239,250 +270,225 @@ fn apply_frame(
     }
 
     unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
+        let app = Ax::app_within(pid, 2.0)
+            .ok_or_else(|| format!("could not create an accessibility element for pid {pid}"))?;
+        let window = window_of_app(*app, pid, window_id).ok_or_else(|| {
+            format!(
+                "window_id {window_id} belongs to pid {pid} in WindowServer but has no matching AXWindow"
+            )
+        })?;
+        window.set_timeout(2.0);
+        let target = *window;
+        let before = window_server_frame(window_id);
+        let logical = element_screen_rect(target).map(Frame::from_ax);
+        // On a smaller fallback display even a fixed-size window can
+        // return its title bar to the visible area. Keep explicit resize
+        // requests strict and adjust only automatic restoration.
+        let requested = if matches!(operation, Operation::Restore(..))
+            && !is_attribute_settable(target, "AXSize")
+        {
+            logical
+                .filter(|f| f.is_valid())
+                .or(before)
+                .map_or(requested, |current| requested.with_current_size(current))
+        } else {
+            requested
+        };
+        let mutations = initial_mutations(requested, logical, before);
+        if !is_attribute_settable(target, "AXPosition") {
             return Err(format!(
-                "could not create an accessibility element for pid {pid}"
+                "window_id {window_id} does not expose a settable AXPosition"
             ));
         }
-        AXUIElementSetMessagingTimeout(app, 2.0);
-        let windows = copy_ax_windows_including(app, pid, window_id);
-        let target = windows
-            .iter()
-            .copied()
-            .find(|window| ax_get_window_id(*window) == Some(window_id));
-
-        let result = if let Some(target) = target {
-            AXUIElementSetMessagingTimeout(target, 2.0);
-            let before = window_server_frame(window_id);
-            let logical = element_screen_rect(target).map(Frame::from_ax);
-            // On a smaller fallback display even a fixed-size window can
-            // return its title bar to the visible area. Keep explicit resize
-            // requests strict and adjust only automatic restoration.
-            let requested = if matches!(operation, Operation::Restore(..))
-                && !is_attribute_settable(target, "AXSize")
-            {
-                logical
-                    .filter(|f| f.is_valid())
-                    .or(before)
-                    .map_or(requested, |current| requested.with_current_size(current))
-            } else {
-                requested
-            };
-            let mutations = initial_mutations(requested, logical, before);
-            if !is_attribute_settable(target, "AXPosition") {
-                Err(format!(
-                    "window_id {window_id} does not expose a settable AXPosition"
-                ))
-            } else if mutations.contains(&FrameMutation::Size)
-                && !is_attribute_settable(target, "AXSize")
-            {
-                Err(format!(
-                    "window_id {window_id} does not expose a settable AXSize"
-                ))
-            } else {
-                let before = before.ok_or_else(|| {
-                    format!(
-                        "could not read the current WindowServer frame of window_id {window_id}"
-                    )
-                });
-                before.and_then(|before| {
-                    let current = logical.filter(|f| f.is_valid()).unwrap_or(before);
-                    let minimized = if matches!(operation, Operation::Direct) {
-                        None
-                    } else {
-                        copy_bool_attr(target, "AXMinimized")
-                    };
-                    let pending = match &mut operation {
-                        Operation::Direct => None,
-                        Operation::Move(journal) => journal.prepare(
-                            input,
-                            current,
-                            minimized,
-                            before.is_thumbnail_of(current),
-                            !is_attribute_settable(target, "AXSize"),
-                        )?,
-                        Operation::Restore(_, Some(display))
-                            if !parking::overlaps(display, current) =>
-                        {
-                            return Err("window already moved off the agent display".into());
-                        }
-                        Operation::Restore(..) => {
-                            if minimized == Some(true) {
-                                set_bool_attr(target, "AXMinimized", false);
-                            }
-                            None
-                        }
-                    };
-                    let mut mutation_errors = Vec::new();
-                    let apply_mutations = |mutations: &[FrameMutation]| {
-                        let mut errors = Vec::new();
-                        for mutation in mutations {
-                            let (attribute, error) = match mutation {
-                                FrameMutation::Position => (
-                                    "AXPosition",
-                                    set_point_attr(target, "AXPosition", requested.x, requested.y),
-                                ),
-                                FrameMutation::Size => (
-                                    "AXSize",
-                                    set_size_attr(
-                                        target,
-                                        "AXSize",
-                                        requested.width,
-                                        requested.height,
-                                    ),
-                                ),
-                            };
-                            if error != kAXErrorSuccess {
-                                errors
-                                    .push(format!("{attribute} was rejected with AXError {error}"));
-                            }
-                        }
-                        errors
-                    };
-                    mutation_errors.extend(apply_mutations(mutations));
-
-                    let mut observed = None;
-                    for attempt in 0..20 {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-
-                        // Tahoe can settle either mutation while rolling the other one
-                        // back. Correct only the component that still differs so the two
-                        // writes converge instead of continually undoing each other.
-                        if attempt < 6 {
-                            if let Some(rect) = element_screen_rect(target) {
-                                let corrections =
-                                    corrective_mutations(requested, Frame::from_ax(rect));
-                                mutation_errors.extend(apply_mutations(corrections));
-                            }
-                        }
-
-                        // Confirmation comes from WindowServer, not the AX values written
-                        // above. This is also the coordinate source exposed by list_windows.
-                        if let Some(frame) = window_server_frame(window_id) {
-                            observed = Some(frame);
-                            if frame.approximately_eq(requested, 2.0) {
-                                break;
-                            }
-                        }
-                    }
-                    let confirmed =
-                        observed.is_some_and(|frame| frame.approximately_eq(requested, 2.0));
-                    let changed =
-                        observed.is_some_and(|frame| !frame.approximately_eq(before, 2.0));
-                    let settled = || {
-                        element_screen_rect(target)
-                            .map(Frame::from_ax)
-                            .filter(|f| f.is_valid())
-                    };
-                    match operation {
-                        Operation::Direct => {}
-                        Operation::Move(journal) => {
-                            if let Some(pending) = pending {
-                                if let Some(frame) = settled().or(observed) {
-                                    journal.finish(pending, frame);
-                                }
-                            }
-                        }
-                        Operation::Restore(entry, _) => {
-                            if entry.minimized.or(minimized) == Some(true) {
-                                set_bool_attr(target, "AXMinimized", true);
-                            } else if !entry.thumbnail
-                                && observed.is_some_and(|f| f.is_thumbnail_of(requested))
-                                && settled().is_some_and(|f| f.approximately_eq(requested, 2.0))
-                            {
-                                // Stage Manager is showing a scaled down copy of a formerly full window.
-                                perform_action(target, "AXRaise");
-                            }
-                        }
-                    }
-                    Ok(FrameOutcome {
-                        requested,
-                        observed,
-                        confirmed,
-                        changed,
-                        mutation_errors,
-                    })
-                })
-            }
-        } else {
-            Err(format!(
-                "window_id {window_id} belongs to pid {pid} in WindowServer but has no matching AXWindow"
-            ))
-        };
-
-        for window in windows {
-            CFRelease(window as CFTypeRef);
+        if mutations.contains(&FrameMutation::Size) && !is_attribute_settable(target, "AXSize") {
+            return Err(format!(
+                "window_id {window_id} does not expose a settable AXSize"
+            ));
         }
-        CFRelease(app as CFTypeRef);
-        result
-    }
-}
-
-fn action_record(outcome: &FrameOutcome) -> ActionExecutionRecord {
-    let effect = effect_from_value_readback(
-        outcome.confirmed,
-        outcome.changed,
-        outcome.observed.is_some(),
-    );
-    let mut builder = ActionExecutionRecord::builder(
-        effect,
-        ActionTransport::MacosAxWindowFrame,
-        RequestedDelivery::NotApplicable,
-    )
-    .actual_delivery(ActualDelivery::NotApplicable)
-    .detail(format!(
-        "requested={:?} observed={:?} mutation_errors={:?}",
-        outcome.requested, outcome.observed, outcome.mutation_errors,
-    ));
-    if outcome.observed.is_some() {
-        builder = builder.evidence(ActionEvidence {
-            kind: EvidenceKind::ValueReadback,
-            detail: if outcome.confirmed {
-                "WindowServer matched the requested frame within 2 points".into()
-            } else {
-                "WindowServer returned a frame that did not match the request".into()
-            },
-        });
-    }
-    builder.build().expect("set_window_frame record is valid")
-}
-
-#[async_trait]
-impl Tool for SetWindowFrameTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let input: SetWindowFrameInput =
-            match cua_driver_core::tool_args::parse_typed_input("set_window_frame", args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-        let outcome = match tokio::task::spawn_blocking(move || mutate_and_verify(&input)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => return ToolResult::error(format!("set_window_frame: {error}")),
-            Err(error) => {
-                return ToolResult::error(format!(
-                    "set_window_frame: blocking task failed: {error}"
-                ));
+        let before = before.ok_or_else(|| {
+            format!("could not read the current WindowServer frame of window_id {window_id}")
+        })?;
+        let current = logical.filter(|f| f.is_valid()).unwrap_or(before);
+        let minimized = if matches!(operation, Operation::Direct) {
+            None
+        } else {
+            copy_bool_attr(target, "AXMinimized")
+        };
+        let pending = match &mut operation {
+            Operation::Direct => None,
+            Operation::Move(journal) => journal.prepare(
+                input,
+                current,
+                minimized,
+                before.is_thumbnail_of(current),
+                !is_attribute_settable(target, "AXSize"),
+            )?,
+            Operation::Restore(_, Some(display)) if !parking::overlaps(display, current) => {
+                return Err("window already moved off the agent display".into());
+            }
+            Operation::Restore(..) => {
+                if minimized == Some(true) {
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+                    set_bool_attr(target, "AXMinimized", false);
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+                }
+                None
             }
         };
-        ToolResult::text(if outcome.confirmed {
-            "Set and verified the requested window frame."
-        } else if outcome.observed.is_none() {
-            "The native window mutation was attempted, but its resulting frame could not be read back."
-        } else {
-            "The window frame did not settle at the requested geometry."
+        let mut epoch = desktop().snapshot().epoch;
+        let mut mutation_errors = Vec::new();
+        let apply_mutations = |mutations: &[FrameMutation]| {
+            let mut errors = Vec::new();
+            for mutation in mutations {
+                let (attribute, error) = match mutation {
+                    FrameMutation::Position => (
+                        "AXPosition",
+                        set_point_attr(target, "AXPosition", requested.x, requested.y),
+                    ),
+                    FrameMutation::Size => (
+                        "AXSize",
+                        set_size_attr(target, "AXSize", requested.width, requested.height),
+                    ),
+                };
+                if error != kAXErrorSuccess {
+                    errors.push(format!("{attribute} was rejected with AXError {error}"));
+                }
+            }
+            errors
+        };
+        mutation_errors.extend(apply_mutations(mutations));
+
+        let mut observed = None;
+        let mut settle = FrameSettle::new(Instant::now(), mutations.len());
+        loop {
+            // Confirmation comes from WindowServer, not the AX values written
+            // above. This is also the coordinate source exposed by list_windows.
+            let frame = window_server_frame(window_id);
+            observed = frame.or(observed);
+            let matches = frame.is_some_and(|frame| frame.approximately_eq(requested, 2.0));
+            let next = settle.next(Instant::now(), matches);
+            // Tahoe can settle either mutation while rolling the other one
+            // back. Correct only the component that still differs so the two
+            // writes converge instead of continually undoing each other.
+            if next.correct {
+                if let Some(rect) = element_screen_rect(target) {
+                    let corrections = corrective_mutations(requested, Frame::from_ax(rect));
+                    mutation_errors.extend(apply_mutations(corrections));
+                }
+            }
+            let Some(until) = next.wait_until else {
+                break;
+            };
+            // The window's own move and resize events wake the next read.
+            desktop().changed_after(epoch, until);
+            epoch = desktop().snapshot().epoch;
+        }
+        let confirmed = observed.is_some_and(|frame| frame.approximately_eq(requested, 2.0));
+        let changed = observed.is_some_and(|frame| !frame.approximately_eq(before, 2.0));
+        let settled = || {
+            element_screen_rect(target)
+                .map(Frame::from_ax)
+                .filter(|f| f.is_valid())
+        };
+        match operation {
+            Operation::Direct => {}
+            Operation::Move(journal) => {
+                if let Some(pending) = pending {
+                    if let Some(frame) = settled().or(observed) {
+                        journal.finish(pending, frame);
+                    }
+                }
+            }
+            Operation::Restore(entry, _) => {
+                if entry.minimized.or(minimized) == Some(true) {
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+                    set_bool_attr(target, "AXMinimized", true);
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+                } else if !entry.thumbnail
+                    && observed.is_some_and(|f| f.is_thumbnail_of(requested))
+                    && settled().is_some_and(|f| f.approximately_eq(requested, 2.0))
+                {
+                    // Stage Manager is showing a scaled down copy of a formerly full window.
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+                    perform_action(target, "AXRaise");
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
+                }
+            }
+        }
+        Ok(FrameOutcome {
+            requested,
+            observed,
+            confirmed,
+            changed,
+            mutation_errors,
         })
-        .with_action_record(action_record(&outcome))
     }
+}
+
+fn readback(outcome: FrameOutcome) -> cua_driver_core::os_backend::FrameReadback {
+    FrameReadback {
+        transport: ActionTransport::MacosAxWindowFrame,
+        confirmed: outcome.confirmed,
+        changed: outcome.changed,
+        evidence: outcome.observed.map(|_| {
+            if outcome.confirmed {
+                "WindowServer matched the requested frame within 2 points"
+            } else {
+                "WindowServer returned a frame that did not match the request"
+            }
+        }),
+        detail: format!(
+            "requested={:?} observed={:?} mutation_errors={:?}",
+            outcome.requested, outcome.observed, outcome.mutation_errors,
+        ),
+    }
+}
+
+use cua_driver_core::{action_record::ActionTransport, os_backend::FrameReadback};
+pub(super) fn set_frame(
+    input: cua_driver_contract::SetWindowFrameInput,
+) -> Result<FrameReadback, String> {
+    mutate_and_verify(&input).map(readback)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_that_matches_ends_the_wait_and_two_written_components_must_hold() {
+        let start = Instant::now();
+        let mut one = FrameSettle::new(start, 1);
+        assert!(one.next(start, true).wait_until.is_none());
+
+        let mut two = FrameSettle::new(start, 2);
+        let ms = Duration::from_millis;
+        assert_eq!(two.next(start, true).wait_until, Some(start + FRAME_TICK));
+        // Rolled back inside the hold: the match starts over.
+        assert!(two.next(start + ms(20), false).wait_until.is_some());
+        assert!(two.next(start + ms(40), true).wait_until.is_some());
+        assert!(two.next(start + ms(60), true).wait_until.is_some());
+        assert!(two.next(start + ms(90), true).wait_until.is_none());
+    }
+
+    #[test]
+    fn a_frame_that_never_matches_gets_paced_corrections_until_the_deadline() {
+        let start = Instant::now();
+        let mut settle = FrameSettle::new(start, 2);
+        let mut corrected = Vec::new();
+        // Window events can wake the wait far more often than the tick.
+        for at in 0u64.. {
+            let step = settle.next(start + Duration::from_millis(at), false);
+            if step.correct {
+                corrected.push(at);
+            }
+            if step.wait_until.is_none() {
+                assert_eq!(u128::from(at), FRAME_SETTLE.as_millis());
+                break;
+            }
+        }
+        assert_eq!(corrected, [50, 100, 150, 200, 250, 300]);
+    }
 
     #[test]
     fn frame_validation_rejects_non_positive_or_non_finite_size() {
@@ -693,14 +699,15 @@ mod tests {
             width: 800.0,
             height: 600.0,
         };
-        let record = action_record(&FrameOutcome {
+        let record = readback(FrameOutcome {
             requested: frame,
             observed: None,
             confirmed: false,
             changed: false,
             mutation_errors: vec!["AXPosition timed out".into()],
-        });
-        let projection = record.stable_projection().expect("valid projection");
+        })
+        .record();
+        let projection = record.public_result().expect("valid projection");
         assert_eq!(
             projection.effect,
             cua_driver_core::action_record::ActionEffect::Unverifiable

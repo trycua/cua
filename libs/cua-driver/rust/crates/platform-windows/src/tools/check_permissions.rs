@@ -3,11 +3,7 @@
 
 use std::fmt::Write as _;
 
-#[cfg(target_os = "windows")]
-use async_trait::async_trait;
-#[cfg(target_os = "windows")]
-use cua_driver_core::tool::Tool;
-use cua_driver_core::{protocol::ToolResult, tool::ToolDef};
+use cua_driver_core::{os_backend::Answer, tool::ToolDef};
 use serde_json::{json, Value};
 
 // ── check_permissions ─────────────────────────────────────────────────────────
@@ -31,24 +27,8 @@ const DAEMON_NOTE: &str = "Standalone daemon: this integrity level belongs to th
     launching shell's token when started manually). Bare `cua-driver mcp` in an interactive \
     session owns a direct runtime and inherits its launcher's token instead.";
 
-pub struct CheckPermissionsTool {
-    host_owns_permission_ux: bool,
-    host_bundle_id: Option<String>,
-}
-
-impl CheckPermissionsTool {
-    pub fn new(host_owns_permission_ux: bool, host_bundle_id: Option<String>) -> Self {
-        Self {
-            host_owns_permission_ux,
-            host_bundle_id,
-        }
-    }
-}
-
-static PERMS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-pub(crate) fn def() -> &'static ToolDef {
-    PERMS_DEF.get_or_init(|| ToolDef {
+pub(crate) fn def() -> ToolDef {
+    ToolDef {
         name: "check_permissions".into(),
         description: "Report the answering process's Windows integrity level, UIA/PostMessage \
             availability, and `source` attribution (standalone `driver-daemon` vs direct or \
@@ -62,7 +42,7 @@ pub(crate) fn def() -> &'static ToolDef {
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +119,7 @@ fn permission_source_for(
     })
 }
 
-fn build_tool_result(il_rid: Option<u32>, source: Value) -> ToolResult {
+fn report(il_rid: Option<u32>, source: Value) -> Answer {
     let (is_elevated, il_name) = integrity_level_info(il_rid);
     // Distinguish the unavailable case from a real measurement — don't
     // render a fake RID 0x0000 or a fake elevation status when the lookup
@@ -194,14 +174,17 @@ fn build_tool_result(il_rid: Option<u32>, source: Value) -> ToolResult {
             let _ = write!(status_text, "\nNote: {note}");
         }
     }
-    ToolResult::text(status_text).with_structured(json!({
-        "elevated": is_elevated,
-        "integrity_level": il_name,
-        "integrity_level_rid": il_rid,
-        "uia": true,
-        "post_message": true,
-        "source": source,
-    }))
+    Answer::new(
+        status_text,
+        json!({
+            "elevated": is_elevated,
+            "integrity_level": il_name,
+            "integrity_level_rid": il_rid,
+            "uia": true,
+            "post_message": true,
+            "source": source,
+        }),
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -253,66 +236,56 @@ fn current_process_identity() -> ProcessIdentity {
     }
 }
 
+/// The integrity level of this process and whose process it is.
 #[cfg(target_os = "windows")]
-#[async_trait]
-impl Tool for CheckPermissionsTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, _args: Value) -> ToolResult {
-        // `elevated` reports the answering process's actual token integrity
-        // level, NOT the legacy `TokenIsElevated` UAC-elevation flag. The two
-        // diverge in two important cases that matter to cua-driver:
-        //
-        //   1. RID-500 built-in Administrator — runs at High IL all the time
-        //      because RID 500 has no UAC split token (FilterAdministratorToken=0
-        //      default). `TokenIsElevated` returns false (never UAC-prompted)
-        //      but the IL is High and admin-level access works fine.
-        //
-        //   2. Task-Scheduler-spawned processes registered at RunLevel=Highest
-        //      and triggered by AtLogon — Task Scheduler hands out the user's
-        //      full admin token without going through the UAC prompt path, so
-        //      `TokenIsElevated` returns false while IL is High. This is the
-        //      common case for cua-driver's autostart task on non-RID-500
-        //      admin users — the daemon IS at High IL (cross-AppContainer UIA
-        //      works, Calculator-class UWP apps drive cleanly) but the legacy
-        //      flag reports it as a "standard user", which confused everyone
-        //      tracking #1602 / #1601. See issue #1640.
-        //
-        // #1646 / dogfood-iteration-3: PR #1647's in-process windows-rs
-        // implementation of TokenIntegrityLevel STILL misreported the IL.
-        // Verified externally on the cuademo dogfood VM: a daemon at
-        // demonstrably High IL (RID 0x3000 by direct PowerShell-C# Win32
-        // read against the daemon's pid) was reported by the daemon's own
-        // check_permissions as Medium IL (RID 0x2000). Both code paths used
-        // identical Win32 APIs (OpenProcess + OpenProcessToken +
-        // GetTokenInformation(TokenIntegrityLevel=25)), yet they disagreed.
-        // Root cause unclear — possibly a subtle interaction between the
-        // windows-rs crate's bindings and the named-pipe server's thread
-        // security context, possibly a Vec-buffer alignment issue that
-        // doesn't reproduce in standalone testing. RevertToSelf +
-        // OpenProcess(GetCurrentProcessId()) didn't help.
-        //
-        // Pragmatic workaround: shell out to PowerShell and run the same
-        // C# Win32 helper that's verified to return the correct IL. Cost
-        // is one PowerShell spawn (~100-200ms) per check_permissions call,
-        // which is acceptable — check_permissions is a low-frequency,
-        // user-initiated diagnostic, not a hot path.
-        let process = current_process_identity();
-        let il_rid: Option<u32> = read_self_integrity_level_via_powershell(process.pid);
-        let source = permission_source(
-            self.host_owns_permission_ux,
-            self.host_bundle_id.as_deref(),
-            &process,
-        );
-        build_tool_result(il_rid, source)
-    }
+pub(super) fn check(host_owns_permission_ux: bool, host_bundle_id: Option<&str>) -> Answer {
+    // `elevated` reports the answering process's actual token integrity
+    // level, NOT the legacy `TokenIsElevated` UAC-elevation flag. The two
+    // diverge in two important cases that matter to cua-driver:
+    //
+    //   1. RID-500 built-in Administrator — runs at High IL all the time
+    //      because RID 500 has no UAC split token (FilterAdministratorToken=0
+    //      default). `TokenIsElevated` returns false (never UAC-prompted)
+    //      but the IL is High and admin-level access works fine.
+    //
+    //   2. Task-Scheduler-spawned processes registered at RunLevel=Highest
+    //      and triggered by AtLogon — Task Scheduler hands out the user's
+    //      full admin token without going through the UAC prompt path, so
+    //      `TokenIsElevated` returns false while IL is High. This is the
+    //      common case for cua-driver's autostart task on non-RID-500
+    //      admin users — the daemon IS at High IL (cross-AppContainer UIA
+    //      works, Calculator-class UWP apps drive cleanly) but the legacy
+    //      flag reports it as a "standard user", which confused everyone
+    //      tracking #1602 / #1601. See issue #1640.
+    //
+    // #1646 / dogfood-iteration-3: PR #1647's in-process windows-rs
+    // implementation of TokenIntegrityLevel STILL misreported the IL.
+    // Verified externally on the cuademo dogfood VM: a daemon at
+    // demonstrably High IL (RID 0x3000 by direct PowerShell-C# Win32
+    // read against the daemon's pid) was reported by the daemon's own
+    // check_permissions as Medium IL (RID 0x2000). Both code paths used
+    // identical Win32 APIs (OpenProcess + OpenProcessToken +
+    // GetTokenInformation(TokenIntegrityLevel=25)), yet they disagreed.
+    // Root cause unclear — possibly a subtle interaction between the
+    // windows-rs crate's bindings and the named-pipe server's thread
+    // security context, possibly a Vec-buffer alignment issue that
+    // doesn't reproduce in standalone testing. RevertToSelf +
+    // OpenProcess(GetCurrentProcessId()) didn't help.
+    //
+    // Pragmatic workaround: shell out to PowerShell and run the same
+    // C# Win32 helper that's verified to return the correct IL. Cost
+    // is one PowerShell spawn (~100-200ms) per check_permissions call,
+    // which is acceptable — check_permissions is a low-frequency,
+    // user-initiated diagnostic, not a hot path.
+    let process = current_process_identity();
+    let il_rid = read_self_integrity_level_via_powershell(process.pid);
+    let source = permission_source(host_owns_permission_ux, host_bundle_id, &process);
+    report(il_rid, source)
 }
 
 /// Read the given process's token integrity level (RID) by shelling out
 /// to PowerShell and running a P/Invoke-based C# helper. See the long
-/// comment in `CheckPermissionsTool::invoke` for why the in-process
+/// comment in [`check`] for why the in-process
 /// windows-rs approach was abandoned (issue #1646 / dogfood iteration 3).
 ///
 /// Returns `Some(rid)` on success (e.g. `0x3000` for High), `None` if
@@ -380,7 +353,6 @@ if ($null -ne $rid) {{ Write-Output ([int]$rid) }}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::protocol::Content;
 
     fn sample_process(
         pid: u32,
@@ -392,13 +364,6 @@ mod tests {
             parent_pid,
             session_id,
             executable: r"C:\Users\alice\.cua-driver\cua-driver.exe".to_owned(),
-        }
-    }
-
-    fn text_of(result: &ToolResult) -> &str {
-        match result.content.first().expect("text block") {
-            Content::Text { text, .. } => text,
-            other => panic!("expected text content, got {other:?}"),
         }
     }
 
@@ -423,8 +388,8 @@ mod tests {
     fn standalone_daemon_and_direct_mcp_report_distinct_sources() {
         let daemon_source =
             permission_source_for(false, false, None, &sample_process(100, Some(50), Some(1)));
-        let daemon = build_tool_result(Some(0x3000), daemon_source);
-        let daemon_sc = daemon.structured_content.as_ref().expect("structured");
+        let daemon = report(Some(0x3000), daemon_source);
+        let daemon_sc = &daemon.facts;
         assert_eq!(daemon_sc["elevated"], true);
         assert_eq!(daemon_sc["integrity_level"], "High");
         assert_eq!(daemon_sc["integrity_level_rid"], 0x3000);
@@ -437,15 +402,15 @@ mod tests {
         assert_eq!(daemon_sc["source"]["parent_pid"], 50);
         assert_eq!(daemon_sc["source"]["session_id"], 1);
         assert!(daemon_sc["source"].get("host_bundle_id").is_none());
-        let daemon_text = text_of(&daemon);
+        let daemon_text = &daemon.summary;
         assert!(daemon_text.contains("Process integrity level: High (RID 0x3000, elevated)"));
         assert!(daemon_text.contains("Answering process: driver-daemon (pid 100, session 1)"));
         assert!(!daemon_text.contains("\nNote:"));
 
         let mcp_source =
             permission_source_for(true, false, None, &sample_process(200, Some(150), Some(1)));
-        let mcp = build_tool_result(Some(0x2000), mcp_source);
-        let mcp_sc = mcp.structured_content.as_ref().expect("structured");
+        let mcp = report(Some(0x2000), mcp_source);
+        let mcp_sc = &mcp.facts;
         assert_eq!(mcp_sc["elevated"], false);
         assert_eq!(mcp_sc["integrity_level"], "Medium");
         assert_eq!(mcp_sc["integrity_level_rid"], 0x2000);
@@ -458,7 +423,7 @@ mod tests {
         let note = mcp_sc["source"]["note"].as_str().expect("note");
         assert!(note.contains(r"--socket \\.\pipe\cua-driver"), "{note}");
         assert!(note.contains("without dropping privileges"), "{note}");
-        let mcp_text = text_of(&mcp);
+        let mcp_text = &mcp.summary;
         assert!(mcp_text.contains("Process integrity level: Medium (RID 0x2000, non-elevated)"));
         assert!(mcp_text.contains("Answering process: host (direct runtime, pid 200, session 1)"));
         assert!(mcp_text.contains("\nNote: Direct runtime:"));
@@ -480,12 +445,12 @@ mod tests {
             assert!(source["parent_pid"].is_null());
             assert!(source["session_id"].is_null());
 
-            let result = build_tool_result(None, source);
-            let sc = result.structured_content.as_ref().expect("structured");
+            let result = report(None, source);
+            let sc = &result.facts;
             assert_eq!(sc["elevated"], false);
             assert_eq!(sc["integrity_level"], "Unavailable");
             assert!(sc["integrity_level_rid"].is_null());
-            let text = text_of(&result);
+            let text = &result.summary;
             assert!(text.contains("Process integrity level: Unavailable (token query failed)"));
             assert!(text.contains("Answering process: host (embedded, pid 300)"));
             assert!(!text.contains("session "));
@@ -494,11 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_definition_and_constructor_expose_expected_metadata() {
-        let tool = CheckPermissionsTool::new(true, Some("com.example.app".to_owned()));
-        assert!(tool.host_owns_permission_ux);
-        assert_eq!(tool.host_bundle_id.as_deref(), Some("com.example.app"));
-
+    fn tool_definition_exposes_expected_metadata() {
         let tool_def = def();
         assert_eq!(tool_def.name, "check_permissions");
         assert!(tool_def.read_only);

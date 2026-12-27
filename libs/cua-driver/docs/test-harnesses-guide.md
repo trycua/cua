@@ -226,7 +226,6 @@ These run without a repo-local GUI application and normally run without
 | `protocol_*_test.rs`                   | MCP handshake, tool calls, sessions, media, and errors        |
 | `schema_*_test.rs`                     | Shared schema and backend consistency                         |
 | `transport_config_persistence_test.rs` | CLI configuration persistence across processes                |
-| `protocol_element_token_test.rs`       | Element-token protocol behavior                               |
 | `tool_boundary_fuzz_smoke.rs`          | Tool-call boundary fuzz targets over seeds and random bytes   |
 
 These tests should be fast, deterministic, and safe to run on ordinary CI
@@ -414,9 +413,24 @@ authoritative frame and buffer geometry, observation, capture, and verified
 target activation. A portal/libei grant persists until the user revokes it, so
 subsequent driver processes do not reopen the consent dialog.
 KDE requires the optional Cua KWin helper with its input gate (protocol 2),
-built against the host's KWin; no canonical row builds it yet. Portal
-availability by itself is not evidence that input can be sent safely to a
-named window.
+built against the host's KWin. Portal availability by itself is not evidence
+that input can be sent safely to a named window.
+The `gnome` and `kde` lanes run GNOME Shell on Mutter's headless backend and
+KWin on its virtual backend, with the distribution's portal and PipeWire. Their
+observer reads focus, stacking and geometry from the compositor's Cua helper,
+which the driver reads too, so those two lanes have no second source for window
+state; delivery is still judged by the fixture's own state. The runner consents
+once per session, by pressing the button of the portal's real dialog, and every
+test's daemon starts from that grant. Neither lane runs the GTK4 selection
+fixture, which is X11-only, and GNOME has no overlay-idle rows, because Mutter
+has no layer shell. Both limits are written to the artifacts as typed
+limitations.
+On KDE two shared contracts differ. A right or double click addressed by element
+must refuse with `foreground_unavailable` in the foreground, because the KWin
+input gate takes only a point the caller verified; the same gestures by pixel are
+delivered. And the typed SDK cell uses the daemon that launched the fixture
+instead of an in-process runtime, as on macOS: KWin grants its interfaces only to
+the registered driver binary.
 Standard Wayland does not expose the physical pointer position, so canonical
 Wayland rows do not claim the real-cursor preservation oracle. Focus, full
 occlusion, sentinel input isolation, liveness, and fixture-state oracles remain
@@ -453,6 +467,10 @@ publish a performance number. Read it accordingly:
   superseded within the same refresh is never shown. It is retained as evidence
   but measures no presentation, so the cell repeats that action instead of
   counting it, and fails only if it cannot gather its samples at all;
+- feedback must arrive after the presentation it reports. The headless KDE
+  session gets 1 ms of slack: its output has no display to measure, so KWin
+  stamps the next frame boundary and waits for it with a timer in whole
+  milliseconds, rounded down;
 - a compositor with an incomparable presentation clock, or one that cannot
   attribute a presentation, records a typed limitation
   (`wayland-presentation-latency-limitation.json`) instead of a missing
@@ -628,12 +646,12 @@ hierarchy:
    [`action-support.md`](action-support.md).
 2. **Preserve exact-source validation.** Every accepted platform run must record
    one immutable source SHA and retain the typed evidence contract.
-3. **Close representative-desktop gaps.** Hosted Sway passes the complete
-   Electron, Tauri, GTK3, capture, and desktop-scope catalogs. A real GNOME 46
-   session passes GTK3, capture, and desktop scope, but still needs the shared
-   renderer catalog and portal-video parity. Plasma 6 still needs a verified
-   KWin activation adapter and its first accepted behavioral lane. Issue `#1922`
-   tracks the grouped backend work.
+3. **Close representative-desktop gaps.** Hosted Sway, niri, GNOME, and KDE
+   sessions pass the complete Electron, Tauri, GTK3, capture, and desktop-scope
+   catalogs. They have one output at scale 1 and no GPU. A real GNOME 46 login
+   passes GTK3, capture, and desktop scope, but still needs the shared renderer
+   catalog and portal-video parity; a real Plasma 6 login still needs its first
+   accepted lane. Issue `#1922` tracks the grouped backend work.
 4. **Add representative toolkit surfaces.** GTK4, Qt5/Qt6, VTE, VCL, and GL
    canvases remain optional real-app gaps; shared Electron/Tauri coverage does
    not substitute for those native stacks.
@@ -731,7 +749,7 @@ Perception tests have four owners, and each tests different code:
 | `libs/cua-driver/rust/crates/cua-perception/scripts/tests/` | Model artifact tooling and quality measurement scripts | `ci-cua-perception-release.yml` |
 | `libs/cua-driver/tests/perception-demo/` | Visual demo evidence sanitizing, caching, and envelopes | `ci-test-scripts.yml` |
 | `.github/scripts/tests/test_cua_perception_*.py`, `test_perception_release.py` | Perception release, review-trigger, and review-pipeline workflows and `.github/scripts` helpers | `ci-test-scripts.yml`, `ci-cua-perception-release.yml` |
-| `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_capture_loop_test.rs` | Driver's desktop capture, parse, capture-bound click, and reobserve loop, with a deterministic developer-only worker and with the published extension installed from its signed release catalog | Capture lane of the canonical macOS, Windows, and Linux X11 desktop E2E |
+| `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_capture_loop_test.rs` | Driver's desktop capture, parse, capture-bound click, and reobserve loop, with a deterministic local worker and with the published release that `cua-driver perception install` downloads | Capture lane of the canonical macOS, Windows, and Linux X11 desktop E2E |
 | `libs/cua-driver/rust/crates/cua-driver-e2e/tests/perception_s1_decision_loop_test.rs` | The same loop with the published extension (OmniParser) and a resident Cua-S1-4B choosing the region, plus consumed and expired capture refusals | `s1-perception` lane of the Linux X11 runner, selected only by `ci-cua-s1-weights.yml` |
 
 Add a perception test to the directory that owns the code it exercises.

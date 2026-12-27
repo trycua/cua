@@ -731,6 +731,41 @@ impl Drop for CloneGuard {
     }
 }
 
+fn is_reserved_root_entry(name: &str) -> bool {
+    ["owned", "xdg", "tmp", "derive"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Removes `dir` only when it is a real directory (not a symlink or file).
+fn remove_dir_if_dir(dir: &std::path::Path) {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Tracks a newly created per-instance directory owned by a `start_vm` attempt
+/// (`Some(dir)`), or `None` when the directory already existed.
+///
+/// Dropping this value is intentionally a no-op (fail-closed): `start_vm`
+/// crosses `.await` points (`managed_ssh`, `prepare_linux`, `client.create`,
+/// and the post-failure `client.get` lookup), and synchronously deleting `dir`
+/// in `Drop` on future cancellation could wipe a directory owned by a
+/// concurrent create or an in-flight `client.create`. Callers explicitly take
+/// the path and call `LumeRuntime::remove_new_dir_if_absent` on failure; a
+/// cancelled attempt leaves at most an orphan directory for `cleanup_orphan`.
+struct NewDirGuard(Option<PathBuf>);
+
+impl NewDirGuard {
+    fn is_armed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
 impl LumeRuntime {
     pub fn new(cfg: LumeConfig) -> Self {
         let client = LumeClient::new(serving_url(&cfg.url));
@@ -766,6 +801,68 @@ impl LumeRuntime {
     fn forget_gpu(&self, name: &str) {
         if let Err(e) = self.gpu().after_delete(name) {
             tracing::warn!(vm = name, error = %e, "could not update the GPU preference");
+        }
+    }
+
+    /// Returns `self.cfg.root.join(name)` when `name` is a valid single-segment
+    /// instance name that does not collide with an internal directory under
+    /// `self.cfg.root`.
+    fn instance_dir(&self, name: &str) -> Option<PathBuf> {
+        if validate_name(name).is_err() || is_reserved_root_entry(name) {
+            return None;
+        }
+        Some(self.cfg.root.join(name))
+    }
+
+    /// Atomically creates `self.cfg.root.join(name)` if it does not already
+    /// exist, returning an armed guard only when this call created it.
+    fn create_new_instance_dir(&self, name: &str) -> Result<NewDirGuard> {
+        let Some(dir) = self.instance_dir(name) else {
+            return Err(VmmError::invalid(format!(
+                "reserved or invalid Lume instance name '{name}'"
+            )));
+        };
+        std::fs::create_dir_all(&self.cfg.root)?;
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Ok(NewDirGuard(Some(dir))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(NewDirGuard(None)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Removes a newly created per-instance directory only when Lume positively
+    /// confirms `name` does not exist and `dir` is still a real directory.
+    /// Existing VMs (`Ok(Some(_))`) and lookup errors (`Err(_)`) fail closed so
+    /// a live or concurrent VM's state is never removed.
+    async fn remove_new_dir_if_absent(&self, name: &str, dir: Option<PathBuf>) {
+        if let Some(dir) = dir
+            && matches!(self.client.get(name).await, Ok(None))
+        {
+            remove_dir_if_dir(&dir);
+        }
+    }
+
+    /// Removes orphaned per-instance host state under `self.cfg.root.join(name)`
+    /// (gateway, state directory, and GPU preference) without contacting or
+    /// starting `lume serve`. Returns `Ok(true)` when a directory was removed.
+    async fn remove_orphan_dir(&self, name: &str) -> Result<bool> {
+        let Some(dir) = self.instance_dir(name) else {
+            return Ok(false);
+        };
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        self.stop_gateway(name).await;
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                self.forget_gpu(name);
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -1331,6 +1428,22 @@ impl LumeRuntime {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
+    }
+
+    /// Persist only after the VM exists and its create ownership is checked,
+    /// but before boot: the gateway reads these settings on its first start.
+    fn save_start_metadata(
+        &self,
+        spec: &StartSpec,
+        settings: Option<&crate::network::NetworkSettings>,
+    ) -> Result<()> {
+        if let Some(settings) = settings {
+            self.keep_network(&spec.name, settings)?;
+        } else {
+            self.forget_network(&spec.name);
+        }
+        self.save_ports(&spec.name, &spec.ports);
+        Ok(())
     }
 
     /// [`Self::instance`], reached through the VM's network gateway when it
@@ -2548,21 +2661,16 @@ impl LumeRuntime {
         // through the gateway's forwards). No protection runs it on Apple's
         // NAT as before.
         let settings = crate::network::spec_settings(spec);
-        match crate::network::gate(BackendKind::Lume, &spec.name, &settings)? {
-            Some(crate::network::NetworkPlan::Open { .. }) => self.forget_network(&spec.name),
+        let network = match crate::network::gate(BackendKind::Lume, &spec.name, &settings)? {
+            Some(crate::network::NetworkPlan::Open { .. }) => None,
             Some(_) => return Err(VmmError::Other(crate::network::WHY_LUME.into())),
-            None if protected(&settings) => self.keep_network(&spec.name, &settings)?,
+            None if protected(&settings) => Some(&settings),
             None => {
-                self.forget_network(&spec.name);
                 crate::types::reject_restricted_network(BackendKind::Lume, spec)?;
                 crate::egress::check(BackendKind::Lume, &spec.egress)?;
+                None
             }
-        }
-        // Record the published guest ports before anything starts: the VM's
-        // gateway forwards exactly the ports recorded here, so recording
-        // them only after boot (`finish_start`) left a first start's
-        // gateway with SSH alone and the host with no route to cua-spacesd.
-        self.save_ports(&spec.name, &spec.ports);
+        };
         crate::types::reject_injection(BackendKind::Lume, spec)?;
         if macos_guest(spec) {
             macos_mount_shares(&spec.mounts)?;
@@ -2571,24 +2679,6 @@ impl LumeRuntime {
             crate::types::reject_mounts(BackendKind::Lume, spec)?;
         }
         self.ensure_serving().await?;
-        // Linux disk VMs always get SSH access: the caller's or a managed
-        // per-instance key (seeded through cloud-init).
-        let owned;
-        let spec = if spec.os == GuestOs::Linux
-            && spec.ssh.is_none()
-            && spec.cloud_init_user_data.is_none()
-            && (matches!(spec.image, ImageSource::Disk { .. })
-                || self.linux_state(&spec.name).is_some())
-        {
-            let dir = self.cfg.root.join(&spec.name);
-            std::fs::create_dir_all(&dir)?;
-            let mut s = spec.clone();
-            s.ssh = crate::cloudinit::managed_ssh(&dir).await;
-            owned = s;
-            &owned
-        } else {
-            spec
-        };
         let existing = self.client.get(&spec.name).await?;
         let create_id = spec
             .labels
@@ -2601,6 +2691,36 @@ impl LumeRuntime {
         {
             return Err(VmmError::AlreadyExists(spec.name.clone()));
         }
+        if existing.is_some() {
+            self.save_start_metadata(spec, network)?;
+        }
+        // Linux disk VMs always get SSH access: the caller's or a managed
+        // per-instance key (seeded through cloud-init). Run only after the
+        // create-ownership check so a conflicting create never touches an
+        // existing VM's directory, and track a newly created directory with
+        // atomic `create_dir` so failed pre-creates remove it only once Lume
+        // confirms the VM does not exist (while cancellation fails closed).
+        let mut new_dir = NewDirGuard(None);
+        let owned;
+        let spec = if spec.os == GuestOs::Linux
+            && spec.ssh.is_none()
+            && spec.cloud_init_user_data.is_none()
+            && (matches!(spec.image, ImageSource::Disk { .. })
+                || (existing.is_some() && self.linux_state(&spec.name).is_some()))
+        {
+            let dir = self.cfg.root.join(&spec.name);
+            if existing.is_none() {
+                new_dir = self.create_new_instance_dir(&spec.name)?;
+            } else {
+                std::fs::create_dir_all(&dir)?;
+            }
+            let mut s = spec.clone();
+            s.ssh = crate::cloudinit::managed_ssh(&dir).await;
+            owned = s;
+            &owned
+        } else {
+            spec
+        };
         // A stopped VM with a saved state (a fork of a checkpoint, a
         // suspended Space) resumes with the host name it was saved with.
         let resumes_state = existing
@@ -2684,6 +2804,8 @@ impl LumeRuntime {
                         &self.cfg.root,
                         create_id.clone(),
                     );
+                    self.save_start_metadata(spec, network)
+                        .inspect_err(|_| made.done())?;
                     OwnedVms::default().touch(&base);
                     crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())
                         .inspect_err(|_| made.done())?;
@@ -2745,6 +2867,8 @@ impl LumeRuntime {
                     &self.cfg.root,
                     create_id.clone(),
                 );
+                self.save_start_metadata(spec, network)
+                    .inspect_err(|_| made.done())?;
                 OwnedVms::default().touch(&base);
                 // A clone inherits the base's CPU, memory and disk: apply the
                 // requested ones before the first boot.
@@ -2783,9 +2907,31 @@ impl LumeRuntime {
                         "lume boots disk images for Linux guests only",
                     ));
                 }
-                let (disk, seed) = self.prepare_linux(spec, path).await?;
-                let size_gb = std::fs::metadata(&disk)?.len().div_ceil(1 << 30).max(1);
-                self.client
+                if !new_dir.is_armed() {
+                    new_dir = self.create_new_instance_dir(&spec.name)?;
+                }
+                let (disk, seed) = match self.prepare_linux(spec, path).await {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        self.remove_new_dir_if_absent(&spec.name, new_dir.take())
+                            .await;
+                        return Err(e);
+                    }
+                };
+                let size_gb = match std::fs::metadata(&disk) {
+                    Ok(meta) => meta.len().div_ceil(1 << 30).max(1),
+                    Err(e) => {
+                        self.remove_new_dir_if_absent(&spec.name, new_dir.take())
+                            .await;
+                        return Err(e.into());
+                    }
+                };
+                // Take ownership before awaiting `client.create` so future
+                // cancellation fails closed instead of removing a directory
+                // that Lume may now own.
+                let owned_dir = new_dir.take();
+                if let Err(e) = self
+                    .client
                     .create(&CreateVm {
                         name: spec.name.clone(),
                         os: "linux".into(),
@@ -2796,7 +2942,11 @@ impl LumeRuntime {
                         ipsw: None,
                         storage: None,
                     })
-                    .await?;
+                    .await
+                {
+                    self.remove_new_dir_if_absent(&spec.name, owned_dir).await;
+                    return Err(e);
+                }
                 *created = true;
                 OwnedVms::default().mark_with_create(
                     &spec.name,
@@ -2804,6 +2954,7 @@ impl LumeRuntime {
                     None,
                     create_id.as_deref(),
                 );
+                self.save_start_metadata(spec, network)?;
                 crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
                 // Creation is asynchronous; wait until the VM shell exists.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -3698,15 +3849,10 @@ impl Runtime for LumeRuntime {
         // its login item): start it rather than leave a Space that cannot
         // be deleted.
         self.ensure_serving().await?;
-        let dir = self.cfg.root.join(name);
         let Some(vm) = self.client.get(name).await? else {
             // A create cut off before Lume had the VM may have left cua's
             // own state for it.
-            self.stop_gateway(name).await;
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir)?;
-                self.forget_gpu(name);
-            }
+            self.remove_orphan_dir(name).await?;
             return Err(VmmError::NotFound(name.into()));
         };
         if vm.status == "running" {
@@ -3715,11 +3861,17 @@ impl Runtime for LumeRuntime {
         self.stop_gateway(name).await;
         self.client.delete(name).await?;
         OwnedVms::default().forget(name);
-        if dir.exists() {
+        if let Some(dir) = self.instance_dir(name)
+            && std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir())
+        {
             std::fs::remove_dir_all(dir)?;
         }
         self.forget_gpu(name);
         Ok(())
+    }
+
+    async fn cleanup_orphan(&self, name: &str) -> Result<bool> {
+        self.remove_orphan_dir(name).await
     }
 
     async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
@@ -5598,5 +5750,230 @@ mod tests {
                 .get("forwards")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphan_removes_metadata_gateway_and_gpu_without_starting_serve() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphan = dir.path().join("orphan-vm");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("network.json"), b"{}").unwrap();
+        std::fs::write(orphan.join("ports.json"), b"[3211]").unwrap();
+        std::fs::write(orphan.join(GATEWAY_FILE), b"{}").unwrap();
+        let gw_run = gateway_run_dir(&orphan);
+        std::fs::create_dir_all(&gw_run).unwrap();
+
+        let pref = Arc::new(gpu::tests::FakePref::default());
+        let gpu = gpu::Gpu::new(dir.path(), pref.as_ref());
+        gpu.enable("orphan-vm").unwrap();
+        gpu.before_start("orphan-vm").unwrap();
+        assert_eq!(*pref.0.lock().unwrap(), (true, 1));
+
+        let (url, seen) = fake_lume_vms(vec![], &[]).await;
+        let rt = rt_at(url, dir.path()).with_gpu_preference(pref.clone());
+        assert!(Runtime::cleanup_orphan(&rt, "orphan-vm").await.unwrap());
+        assert!(!orphan.exists());
+        assert!(!gw_run.exists());
+        assert_eq!(*pref.0.lock().unwrap(), (false, 2));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "cleanup_orphan must not contact lume serve: {:?}",
+            seen.lock().unwrap()
+        );
+
+        // Removing again when nothing remains reports false, and works with a dead endpoint.
+        let dead = rt_at("http://127.0.0.1:9".into(), dir.path());
+        assert!(!Runtime::cleanup_orphan(&dead, "orphan-vm").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cleanup_orphan_rejects_invalid_reserved_files_and_symlinks() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("lume-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        for reserved in ["owned", "xdg", "tmp", "derive"] {
+            let p = root.join(reserved);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("keep"), b"ok").unwrap();
+        }
+        std::fs::write(root.join("serve.log"), b"log").unwrap();
+        std::fs::write(root.join("gpu-preference.json"), b"{}").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_target = parent.path().join("target");
+            std::fs::create_dir_all(&link_target).unwrap();
+            std::fs::write(link_target.join("keep"), b"ok").unwrap();
+            std::os::unix::fs::symlink(&link_target, root.join("sym-vm")).unwrap();
+        }
+
+        let rt = rt_at("http://127.0.0.1:9".into(), &root);
+        for name in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "a/b",
+            r"a\b",
+            "/tmp/x",
+            "-bad",
+            ".hidden",
+            "owned",
+            "Owned",
+            "xdg",
+            "tmp",
+            "derive",
+            "serve.log",
+            "gpu-preference.json",
+        ] {
+            assert!(
+                !Runtime::cleanup_orphan(&rt, name).await.unwrap(),
+                "expected no cleanup for {name:?}"
+            );
+        }
+        assert!(outside.exists());
+        for reserved in ["owned", "xdg", "tmp", "derive"] {
+            assert!(root.join(reserved).join("keep").exists(), "{reserved}");
+        }
+        assert!(root.join("serve.log").exists());
+        assert!(root.join("gpu-preference.json").exists());
+
+        #[cfg(unix)]
+        {
+            assert!(!Runtime::cleanup_orphan(&rt, "sym-vm").await.unwrap());
+            assert!(std::fs::symlink_metadata(root.join("sym-vm")).is_ok());
+            assert!(parent.path().join("target").join("keep").exists());
+        }
+    }
+
+    #[test]
+    fn new_dir_guard_tracks_only_created_dirs_and_fails_closed_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let rt = rt_at("http://127.0.0.1:9".into(), root.path());
+
+        let fresh = root.path().join("fresh-vm");
+        {
+            let guard = rt.create_new_instance_dir("fresh-vm").unwrap();
+            assert!(guard.is_armed());
+            std::fs::write(fresh.join("id_ed25519"), b"key").unwrap();
+        }
+        assert!(
+            fresh.join("id_ed25519").exists(),
+            "dropping guard without explicit cleanup must fail closed"
+        );
+
+        let taken = root.path().join("taken-vm");
+        {
+            let mut guard = rt.create_new_instance_dir("taken-vm").unwrap();
+            assert!(guard.is_armed());
+            assert_eq!(guard.take(), Some(taken.clone()));
+            assert!(!guard.is_armed());
+            assert_eq!(guard.take(), None);
+        }
+        assert!(taken.exists());
+
+        let existing = root.path().join("existing-vm");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("ports.json"), b"[8080]").unwrap();
+        {
+            let mut guard = rt.create_new_instance_dir("existing-vm").unwrap();
+            assert!(!guard.is_armed());
+            assert_eq!(guard.take(), None);
+        }
+        assert!(
+            existing.join("ports.json").exists(),
+            "pre-existing dir must never be deleted"
+        );
+
+        assert!(rt.create_new_instance_dir("owned").is_err());
+        assert!(rt.create_new_instance_dir("../escape").is_err());
+
+        // `remove_dir_if_dir` removes real directories and skips files and symlinks.
+        remove_dir_if_dir(&taken);
+        assert!(!taken.exists());
+        let plain_file = root.path().join("plain-file");
+        std::fs::write(&plain_file, b"ok").unwrap();
+        remove_dir_if_dir(&plain_file);
+        assert!(plain_file.exists());
+        #[cfg(unix)]
+        {
+            let target = root.path().join("sym-target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("keep"), b"ok").unwrap();
+            let link = root.path().join("sym-link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            remove_dir_if_dir(&link);
+            assert!(std::fs::symlink_metadata(&link).is_ok());
+            assert!(target.join("keep").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn new_dir_guard_remove_if_absent_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Unreachable endpoint -> Err -> preserved.
+        let dead = rt_at("http://127.0.0.1:9".into(), root.path());
+        let mut guard = dead.create_new_instance_dir("vm-dead").unwrap();
+        dead.remove_new_dir_if_absent("vm-dead", guard.take()).await;
+        assert!(root.path().join("vm-dead").exists());
+
+        // HTTP 500 -> Err -> preserved.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"message":"internal error"}"#;
+                let resp = format!(
+                    "HTTP/1.1 500 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let err_rt = rt_at(err_url, root.path());
+        let mut guard = err_rt.create_new_instance_dir("vm-500").unwrap();
+        err_rt
+            .remove_new_dir_if_absent("vm-500", guard.take())
+            .await;
+        assert!(root.path().join("vm-500").exists());
+
+        // Present VM -> Ok(Some(_)) -> preserved; absent VM -> Ok(None) -> removed;
+        // None dir -> no lookup and nothing removed.
+        let (url, seen) = fake_lume_vms(
+            vec![serde_json::json!({
+                "name": "vm-present", "os": "linux", "cpuCount": 2,
+                "memorySize": 2u64 << 30,
+                "diskSize": { "allocated": 1u64 << 30, "total": 20u64 << 30 },
+                "display": "1024x768", "status": "stopped"
+            })],
+            &[],
+        )
+        .await;
+        let rt = rt_at(url, root.path());
+
+        let mut guard = rt.create_new_instance_dir("vm-present").unwrap();
+        rt.remove_new_dir_if_absent("vm-present", guard.take())
+            .await;
+        assert!(root.path().join("vm-present").exists());
+
+        let mut guard = rt.create_new_instance_dir("vm-absent").unwrap();
+        rt.remove_new_dir_if_absent("vm-absent", guard.take()).await;
+        assert!(!root.path().join("vm-absent").exists());
+
+        seen.lock().unwrap().clear();
+        let unowned = root.path().join("vm-unowned");
+        std::fs::create_dir_all(&unowned).unwrap();
+        let mut guard = rt.create_new_instance_dir("vm-unowned").unwrap();
+        rt.remove_new_dir_if_absent("vm-unowned", guard.take())
+            .await;
+        assert!(unowned.exists());
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

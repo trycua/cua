@@ -14,8 +14,8 @@
 \*                         file and the pipe lock go (:2274-2279), then
 \*                         sdk.shutdown waits for in-flight calls (:2280)
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config serve_drain.cfg serve_drain.tla
+\* Check with EveryState:
+\*   everystate -config serve_drain.cfg serve_drain.tla
 \*     unix: every invariant holds
 \*   ... -config serve_drain_windows.cfg  SD1 and SD2 fail
 EXTENDS Naturals
@@ -43,8 +43,8 @@ Drain == /\ pc = "draining" /\ pc' = "released"
             ELSE UNCHANGED <<conn, proxy>>
          /\ lock' = IF Platform = "windows" THEN "free" ELSE lock
          /\ UNCHANGED <<successor, overlap, leakedProxy>>
-\* sdk.shutdown: Closed, then the lifecycle write guard waits for admitted
-\* calls (cua-driver-sdk/src/runtime.rs:284-287).
+\* sdk.shutdown: Closed, then the in-flight write guard waits for admitted
+\* calls (DriverSurface::shutdown in cua-driver-core/src/driver_surface.rs).
 SdkDown == /\ pc = "released" /\ conn # "calling" /\ pc' = "sdkdown"
            /\ leakedProxy' = (proxy = "active")
            /\ UNCHANGED <<conn, proxy, lock, successor, overlap>>

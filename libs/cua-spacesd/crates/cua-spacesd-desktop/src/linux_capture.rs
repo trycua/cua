@@ -511,9 +511,7 @@ pub(super) fn deliver_action(
         .map_err(crate::driver_input::targeted_error)
     };
     let report = match action {
-        "click" if str_arg(arguments, "button") == Some("none") => {
-            pointer("x", "y", PointerOp::Move)?
-        }
+        "hover" => pointer("x", "y", PointerOp::Move)?,
         "click" => pointer(
             "x",
             "y",

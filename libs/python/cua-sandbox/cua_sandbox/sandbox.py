@@ -422,6 +422,23 @@ def _remove_orphan_container(name: str) -> bool:
         return False
 
 
+def _baremetal_qemu_arch(image: Image, arch: Optional[str] = None) -> Optional[str]:
+    """Return the normalized QEMU arch for ``QEMURuntime(mode='bare-metal')``.
+
+    Returns ``None`` for non-Linux images without an explicit override so
+    ``QEMUBaremetalRuntime`` keeps its own default (``x86_64``).
+    """
+    from cua_sandbox.runtime.compat import default_qemu_arch
+    from cua_sandbox.runtime.qemu_installer import optional_qemu_arch
+
+    explicit = optional_qemu_arch(arch) or optional_qemu_arch(getattr(image, "arch", None))
+    if explicit:
+        return explicit
+    if image.os_type == "linux":
+        return default_qemu_arch(image)
+    return None
+
+
 def _auto_runtime(
     image: Image,
     *,
@@ -429,6 +446,7 @@ def _auto_runtime(
     memory_mb: Optional[int] = None,
     server_port: Optional[int] = None,
     engine: Optional[str] = None,
+    arch: Optional[str] = None,
 ) -> "Runtime":
     """Pick a runtime automatically based on image.os_type and image.kind.
 
@@ -438,7 +456,7 @@ def _auto_runtime(
     (``runtime="qemu"``/``"lume"``/``"gvisor"``/``"runc"``) picks the adapter
     for it.
     """
-    rt = _pick_runtime(image, cpu=cpu, memory_mb=memory_mb, engine=engine)
+    rt = _pick_runtime(image, cpu=cpu, memory_mb=memory_mb, engine=engine, arch=arch)
     if server_port is not None:
         # NativeRuntime (and the QEMU wrappers that delegate to it) read it.
         rt.server_port = server_port
@@ -451,6 +469,7 @@ def _pick_runtime(
     cpu: Optional[int] = None,
     memory_mb: Optional[int] = None,
     engine: Optional[str] = None,
+    arch: Optional[str] = None,
 ) -> "Runtime":
     import platform as _plat
 
@@ -460,6 +479,15 @@ def _pick_runtime(
     if memory_mb is not None:
         shape["memory_mb"] = memory_mb
         vm_shape["memory_mb"] = memory_mb
+
+    def _baremetal_qemu() -> "Runtime":
+        from cua_sandbox.runtime.qemu import QEMURuntime
+
+        kwargs = dict(vm_shape)
+        resolved_arch = _baremetal_qemu_arch(image, arch=arch)
+        if resolved_arch is not None:
+            kwargs["arch"] = resolved_arch
+        return QEMURuntime(mode="bare-metal", **kwargs)
 
     if image.kind is None:
         raise ValueError(
@@ -474,9 +502,7 @@ def _pick_runtime(
 
         return LumeRuntime(**shape)
     if engine == "qemu":
-        from cua_sandbox.runtime.qemu import QEMURuntime
-
-        return QEMURuntime(mode="bare-metal", **vm_shape)
+        return _baremetal_qemu()
 
     if image.kind == "container":
         from cua_sandbox.runtime.docker import DockerRuntime
@@ -504,30 +530,31 @@ def _pick_runtime(
 
     # If image has a disk path (from_file), use bare-metal QEMU
     if image._disk_path:
-        from cua_sandbox.runtime.qemu import QEMURuntime
-
-        return QEMURuntime(mode="bare-metal", **vm_shape)
+        return _baremetal_qemu()
 
     # Linux VM or Windows VM → prefer Docker-wrapped QEMU; fall back to bare-metal
-    from cua_sandbox.runtime.qemu import QEMURuntime
-
     if image.os_type == "linux":
         # A Linux VM boots the pinned containerDisk under bare-metal QEMU.
         # Docker-wrapped QEMU cannot reach that path at all: resolve_image()
         # hands it the XFCE *container* image, so asking for a VM used to
         # quietly get you a container.
-        from cua_sandbox.runtime.compat import _has_qemu
+        from cua_sandbox.runtime.compat import _has_qemu_for
 
-        if not _has_qemu():
+        target_arch = _baremetal_qemu_arch(image, arch=arch) or "x86_64"
+        if not _has_qemu_for(target_arch):
+            apt_pkg = "qemu-system-arm" if target_arch == "aarch64" else "qemu-system-x86"
+            dnf_pkg = "qemu-system-aarch64" if target_arch == "aarch64" else "qemu-system-x86"
             raise RuntimeError(
                 "Image.linux() is a VM and needs QEMU, which was not found on "
-                "this host. Install it:\n"
-                "  Debian/Ubuntu:  sudo apt install qemu-system-x86\n"
-                "  Fedora/RHEL:    sudo dnf install qemu-system-x86\n"
+                f"this host (qemu-system-{target_arch}). Install it:\n"
+                f"  Debian/Ubuntu:  sudo apt install {apt_pkg}\n"
+                f"  Fedora/RHEL:    sudo dnf install {dnf_pkg}\n"
                 "  macOS:          brew install qemu\n"
                 "Or pass an explicit runtime= if you want a different one."
             )
-        return QEMURuntime(mode="bare-metal", **vm_shape)
+        return _baremetal_qemu()
+
+    from cua_sandbox.runtime.qemu import QEMURuntime
 
     if image.os_type == "windows":
         # Windows bare-metal QEMU works on any host with qemu-system-x86_64
@@ -535,7 +562,7 @@ def _pick_runtime(
             from cua_sandbox.runtime.docker import _has_docker
 
             if not _has_docker():
-                return QEMURuntime(mode="bare-metal", **vm_shape)
+                return _baremetal_qemu()
         except Exception:
             pass
 
@@ -1514,14 +1541,18 @@ class Sandbox:
             return sb
         if runtime_type == "qemu-baremetal":
             from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
+            from cua_sandbox.runtime.qemu_installer import optional_qemu_arch
 
             image = Image.from_dict(state["image"])
+            # State files without an arch predate aarch64 guests: their snapshots
+            # are x86_64 and load under no other QEMU.
+            arch = optional_qemu_arch(state.get("arch")) or "x86_64"
             rt = QEMUBaremetalRuntime(
                 api_port=state.get("api_port", 8000),
                 vnc_display=state.get("vnc_display", 0),
                 memory_mb=state.get("memory_mb", 4096),
                 cpu_count=state.get("cpu_count", 2),
-                arch=state.get("arch", "x86_64"),
+                arch=arch,
                 qmp_port=state.get("qmp_port", 4444),
                 use_sdk=False,
             )
@@ -1881,6 +1912,7 @@ class Sandbox:
                 adb_serial=_adb_serial,
                 sdk_root=_sdk_root,
                 os_type=image.os_type,
+                arch=getattr(runtime, "arch", None),
                 status="running",
             )
 

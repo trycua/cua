@@ -1626,7 +1626,7 @@ class _UniffiFfiConverterOptionalTypeActionNextCall(_UniffiConverterRustBuffer):
 
 @dataclass
 class ActionResult:
-    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], committed:typing.Optional[ActionCommit] = _DEFAULT, hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str]):
+    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], committed:typing.Optional[ActionCommit] = _DEFAULT, hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall]):
         self.effect = effect
         self.route = route
         self.delivery = delivery
@@ -1640,13 +1640,12 @@ class ActionResult:
             self.committed = committed
         self.hint = hint
         self.next_call = next_call
-        self.fast_path = fast_path
 
 
 
 
     def __str__(self):
-        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, committed={}, hint={}, next_call={}, fast_path={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.committed, self.hint, self.next_call, self.fast_path)
+        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, committed={}, hint={}, next_call={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.committed, self.hint, self.next_call)
     def __eq__(self, other):
         if self.effect != other.effect:
             return False
@@ -1668,8 +1667,6 @@ class ActionResult:
             return False
         if self.next_call != other.next_call:
             return False
-        if self.fast_path != other.fast_path:
-            return False
         return True
 
 class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
@@ -1686,7 +1683,6 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
             committed=_UniffiFfiConverterOptionalTypeActionCommit.read(buf),
             hint=_UniffiFfiConverterOptionalString.read(buf),
             next_call=_UniffiFfiConverterOptionalTypeActionNextCall.read(buf),
-            fast_path=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -1701,7 +1697,6 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionCommit.check_lower(value.committed)
         _UniffiFfiConverterOptionalString.check_lower(value.hint)
         _UniffiFfiConverterOptionalTypeActionNextCall.check_lower(value.next_call)
-        _UniffiFfiConverterOptionalString.check_lower(value.fast_path)
 
     @staticmethod
     def write(value, buf):
@@ -1715,7 +1710,6 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionCommit.write(value.committed, buf)
         _UniffiFfiConverterOptionalString.write(value.hint, buf)
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
-        _UniffiFfiConverterOptionalString.write(value.fast_path, buf)
 
 class _UniffiFfiConverterBoolean:
     @classmethod
@@ -1809,94 +1803,6 @@ class _UniffiFfiConverterTypeAppInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.launch_path, buf)
         _UniffiFfiConverterOptionalString.write(value.kind, buf)
         _UniffiFfiConverterOptionalString.write(value.last_used, buf)
-
-class _UniffiFfiConverterFloat64(_UniffiConverterPrimitiveFloat):
-    @staticmethod
-    def read(buf):
-        return buf.read_double()
-
-    @staticmethod
-    def write(value, buf):
-        buf.write_double(value)
-
-class _UniffiFfiConverterOptionalFloat64(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterFloat64.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterFloat64.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterFloat64.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-@dataclass
-class BoundsExpectation:
-    def __init__(self, *, x:float, y:float, width:float, height:float, tolerance_px:typing.Optional[float]):
-        self.x = x
-        self.y = y
-        self.width = width
-        self.height = height
-        self.tolerance_px = tolerance_px
-
-
-
-
-    def __str__(self):
-        return "BoundsExpectation(x={}, y={}, width={}, height={}, tolerance_px={})".format(self.x, self.y, self.width, self.height, self.tolerance_px)
-    def __eq__(self, other):
-        if self.x != other.x:
-            return False
-        if self.y != other.y:
-            return False
-        if self.width != other.width:
-            return False
-        if self.height != other.height:
-            return False
-        if self.tolerance_px != other.tolerance_px:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeBoundsExpectation(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return BoundsExpectation(
-            x=_UniffiFfiConverterFloat64.read(buf),
-            y=_UniffiFfiConverterFloat64.read(buf),
-            width=_UniffiFfiConverterFloat64.read(buf),
-            height=_UniffiFfiConverterFloat64.read(buf),
-            tolerance_px=_UniffiFfiConverterOptionalFloat64.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterFloat64.check_lower(value.x)
-        _UniffiFfiConverterFloat64.check_lower(value.y)
-        _UniffiFfiConverterFloat64.check_lower(value.width)
-        _UniffiFfiConverterFloat64.check_lower(value.height)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.tolerance_px)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterFloat64.write(value.x, buf)
-        _UniffiFfiConverterFloat64.write(value.y, buf)
-        _UniffiFfiConverterFloat64.write(value.width, buf)
-        _UniffiFfiConverterFloat64.write(value.height, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.tolerance_px, buf)
 
 class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
     CLASS_NAME = "u64"
@@ -2041,6 +1947,15 @@ class _UniffiFfiConverterTypeActionTarget(_UniffiConverterRustBuffer):
             _UniffiFfiConverterString.write(value.display_id, buf)
 
 
+
+class _UniffiFfiConverterFloat64(_UniffiConverterPrimitiveFloat):
+    @staticmethod
+    def read(buf):
+        return buf.read_double()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_double(value)
 
 
 
@@ -2274,8 +2189,6 @@ class ClickButton(enum.Enum):
 
     MIDDLE = 2
 
-    NONE = 3
-
 
 
 class _UniffiFfiConverterTypeClickButton(_UniffiConverterRustBuffer):
@@ -2288,8 +2201,6 @@ class _UniffiFfiConverterTypeClickButton(_UniffiConverterRustBuffer):
             return ClickButton.RIGHT
         if variant == 3:
             return ClickButton.MIDDLE
-        if variant == 4:
-            return ClickButton.NONE
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
@@ -2299,8 +2210,6 @@ class _UniffiFfiConverterTypeClickButton(_UniffiConverterRustBuffer):
         if value == ClickButton.RIGHT:
             return
         if value == ClickButton.MIDDLE:
-            return
-        if value == ClickButton.NONE:
             return
         raise ValueError(value)
 
@@ -2312,8 +2221,6 @@ class _UniffiFfiConverterTypeClickButton(_UniffiConverterRustBuffer):
             buf.write_i32(2)
         if value == ClickButton.MIDDLE:
             buf.write_i32(3)
-        if value == ClickButton.NONE:
-            buf.write_i32(4)
 
 
 
@@ -2705,648 +2612,6 @@ class _UniffiFfiConverterTypeCursorBadgeSelection(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiFfiConverterOptionalBoolean.write(value.show_session_label, buf)
 
-
-
-
-
-
-class CursorEffectSetting(enum.Enum):
-    """
-    One cursor effect: `on`, `off`, or `default` (the style's own setting).
-"""
-
-    ON = 0
-
-    OFF = 1
-
-    DEFAULT = 2
-
-
-
-class _UniffiFfiConverterTypeCursorEffectSetting(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return CursorEffectSetting.ON
-        if variant == 2:
-            return CursorEffectSetting.OFF
-        if variant == 3:
-            return CursorEffectSetting.DEFAULT
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if type(value) is bool:
-            value = CursorEffectSetting.ON if value else CursorEffectSetting.OFF
-        if value == CursorEffectSetting.ON:
-            return
-        if value == CursorEffectSetting.OFF:
-            return
-        if value == CursorEffectSetting.DEFAULT:
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if type(value) is bool:
-            value = CursorEffectSetting.ON if value else CursorEffectSetting.OFF
-        if value == CursorEffectSetting.ON:
-            buf.write_i32(1)
-        if value == CursorEffectSetting.OFF:
-            buf.write_i32(2)
-        if value == CursorEffectSetting.DEFAULT:
-            buf.write_i32(3)
-
-
-
-class _UniffiFfiConverterOptionalTypeCursorEffectSetting(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorEffectSetting.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorEffectSetting.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorEffectSetting.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-@dataclass
-class CursorMotionEffects:
-    """
-    Per-effect overrides for the agent cursor. An omitted field keeps the current setting.
-    `on` and `off` set it; `default` restores the style default.
-"""
-    def __init__(self, *, trail:typing.Optional[typing.Union[CursorEffectSetting, bool]], glow:typing.Optional[typing.Union[CursorEffectSetting, bool]], magnet:typing.Optional[typing.Union[CursorEffectSetting, bool]], ripple:typing.Optional[typing.Union[CursorEffectSetting, bool]], squish:typing.Optional[typing.Union[CursorEffectSetting, bool]]):
-        self.trail = trail
-        self.glow = glow
-        self.magnet = magnet
-        self.ripple = ripple
-        self.squish = squish
-
-
-
-
-    def __str__(self):
-        return "CursorMotionEffects(trail={}, glow={}, magnet={}, ripple={}, squish={})".format(self.trail, self.glow, self.magnet, self.ripple, self.squish)
-    def __eq__(self, other):
-        if self.trail != other.trail:
-            return False
-        if self.glow != other.glow:
-            return False
-        if self.magnet != other.magnet:
-            return False
-        if self.ripple != other.ripple:
-            return False
-        if self.squish != other.squish:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeCursorMotionEffects(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return CursorMotionEffects(
-            trail=_UniffiFfiConverterOptionalTypeCursorEffectSetting.read(buf),
-            glow=_UniffiFfiConverterOptionalTypeCursorEffectSetting.read(buf),
-            magnet=_UniffiFfiConverterOptionalTypeCursorEffectSetting.read(buf),
-            ripple=_UniffiFfiConverterOptionalTypeCursorEffectSetting.read(buf),
-            squish=_UniffiFfiConverterOptionalTypeCursorEffectSetting.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.check_lower(value.trail)
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.check_lower(value.glow)
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.check_lower(value.magnet)
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.check_lower(value.ripple)
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.check_lower(value.squish)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.write(value.trail, buf)
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.write(value.glow, buf)
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.write(value.magnet, buf)
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.write(value.ripple, buf)
-        _UniffiFfiConverterOptionalTypeCursorEffectSetting.write(value.squish, buf)
-
-@dataclass
-class CursorMotionEffectsOutput:
-    """
-    Effects in use after applying overrides to the style's defaults.
-"""
-    def __init__(self, *, trail:bool, glow:bool, magnet:bool, ripple:bool, squish:bool):
-        self.trail = trail
-        self.glow = glow
-        self.magnet = magnet
-        self.ripple = ripple
-        self.squish = squish
-
-
-
-
-    def __str__(self):
-        return "CursorMotionEffectsOutput(trail={}, glow={}, magnet={}, ripple={}, squish={})".format(self.trail, self.glow, self.magnet, self.ripple, self.squish)
-    def __eq__(self, other):
-        if self.trail != other.trail:
-            return False
-        if self.glow != other.glow:
-            return False
-        if self.magnet != other.magnet:
-            return False
-        if self.ripple != other.ripple:
-            return False
-        if self.squish != other.squish:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeCursorMotionEffectsOutput(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return CursorMotionEffectsOutput(
-            trail=_UniffiFfiConverterBoolean.read(buf),
-            glow=_UniffiFfiConverterBoolean.read(buf),
-            magnet=_UniffiFfiConverterBoolean.read(buf),
-            ripple=_UniffiFfiConverterBoolean.read(buf),
-            squish=_UniffiFfiConverterBoolean.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterBoolean.check_lower(value.trail)
-        _UniffiFfiConverterBoolean.check_lower(value.glow)
-        _UniffiFfiConverterBoolean.check_lower(value.magnet)
-        _UniffiFfiConverterBoolean.check_lower(value.ripple)
-        _UniffiFfiConverterBoolean.check_lower(value.squish)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterBoolean.write(value.trail, buf)
-        _UniffiFfiConverterBoolean.write(value.glow, buf)
-        _UniffiFfiConverterBoolean.write(value.magnet, buf)
-        _UniffiFfiConverterBoolean.write(value.ripple, buf)
-        _UniffiFfiConverterBoolean.write(value.squish, buf)
-
-
-
-
-
-
-class CursorMotionStyle(enum.Enum):
-
-    SIGNATURE_ARC = 0
-
-    SPRING_SETTLE = 1
-
-    MAGNETIC = 2
-
-    COMET_SWOOP = 3
-
-    ADAPTIVE = 4
-
-    CLASSIC = 5
-
-
-
-class _UniffiFfiConverterTypeCursorMotionStyle(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return CursorMotionStyle.SIGNATURE_ARC
-        if variant == 2:
-            return CursorMotionStyle.SPRING_SETTLE
-        if variant == 3:
-            return CursorMotionStyle.MAGNETIC
-        if variant == 4:
-            return CursorMotionStyle.COMET_SWOOP
-        if variant == 5:
-            return CursorMotionStyle.ADAPTIVE
-        if variant == 6:
-            return CursorMotionStyle.CLASSIC
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if value == CursorMotionStyle.SIGNATURE_ARC:
-            return
-        if value == CursorMotionStyle.SPRING_SETTLE:
-            return
-        if value == CursorMotionStyle.MAGNETIC:
-            return
-        if value == CursorMotionStyle.COMET_SWOOP:
-            return
-        if value == CursorMotionStyle.ADAPTIVE:
-            return
-        if value == CursorMotionStyle.CLASSIC:
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if value == CursorMotionStyle.SIGNATURE_ARC:
-            buf.write_i32(1)
-        if value == CursorMotionStyle.SPRING_SETTLE:
-            buf.write_i32(2)
-        if value == CursorMotionStyle.MAGNETIC:
-            buf.write_i32(3)
-        if value == CursorMotionStyle.COMET_SWOOP:
-            buf.write_i32(4)
-        if value == CursorMotionStyle.ADAPTIVE:
-            buf.write_i32(5)
-        if value == CursorMotionStyle.CLASSIC:
-            buf.write_i32(6)
-
-
-
-class _UniffiFfiConverterOptionalTypeCursorMotionStyle(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorMotionStyle.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorMotionStyle.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorMotionStyle.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-
-
-
-
-
-class CursorMotionTiming(enum.Enum):
-
-    NATIVE = 0
-
-    FITTS = 1
-
-    FIXED = 2
-
-    RELAXED = 3
-
-    STEADY = 4
-
-    CALM = 5
-
-    DELIBERATE = 6
-
-
-
-class _UniffiFfiConverterTypeCursorMotionTiming(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return CursorMotionTiming.NATIVE
-        if variant == 2:
-            return CursorMotionTiming.FITTS
-        if variant == 3:
-            return CursorMotionTiming.FIXED
-        if variant == 4:
-            return CursorMotionTiming.RELAXED
-        if variant == 5:
-            return CursorMotionTiming.STEADY
-        if variant == 6:
-            return CursorMotionTiming.CALM
-        if variant == 7:
-            return CursorMotionTiming.DELIBERATE
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if value == CursorMotionTiming.NATIVE:
-            return
-        if value == CursorMotionTiming.FITTS:
-            return
-        if value == CursorMotionTiming.FIXED:
-            return
-        if value == CursorMotionTiming.RELAXED:
-            return
-        if value == CursorMotionTiming.STEADY:
-            return
-        if value == CursorMotionTiming.CALM:
-            return
-        if value == CursorMotionTiming.DELIBERATE:
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if value == CursorMotionTiming.NATIVE:
-            buf.write_i32(1)
-        if value == CursorMotionTiming.FITTS:
-            buf.write_i32(2)
-        if value == CursorMotionTiming.FIXED:
-            buf.write_i32(3)
-        if value == CursorMotionTiming.RELAXED:
-            buf.write_i32(4)
-        if value == CursorMotionTiming.STEADY:
-            buf.write_i32(5)
-        if value == CursorMotionTiming.CALM:
-            buf.write_i32(6)
-        if value == CursorMotionTiming.DELIBERATE:
-            buf.write_i32(7)
-
-
-
-class _UniffiFfiConverterOptionalTypeCursorMotionTiming(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorMotionTiming.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorMotionTiming.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorMotionTiming.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterOptionalTypeCursorMotionEffectsOutput(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorMotionEffectsOutput.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorMotionEffectsOutput.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorMotionEffectsOutput.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-@dataclass
-class CursorMotionOutput:
-    def __init__(self, *, start_handle:float, end_handle:float, arc_size:float, arc_flow:float, spring:float, glide_duration_ms:float, dwell_after_click_ms:float, idle_hide_ms:float, turn_radius:float, style:typing.Optional[CursorMotionStyle], timing:typing.Optional[CursorMotionTiming], effects:typing.Optional[CursorMotionEffectsOutput]):
-        self.start_handle = start_handle
-        self.end_handle = end_handle
-        self.arc_size = arc_size
-        self.arc_flow = arc_flow
-        self.spring = spring
-        self.glide_duration_ms = glide_duration_ms
-        self.dwell_after_click_ms = dwell_after_click_ms
-        self.idle_hide_ms = idle_hide_ms
-        self.turn_radius = turn_radius
-        self.style = style
-        self.timing = timing
-        self.effects = effects
-
-
-
-
-    def __str__(self):
-        return "CursorMotionOutput(start_handle={}, end_handle={}, arc_size={}, arc_flow={}, spring={}, glide_duration_ms={}, dwell_after_click_ms={}, idle_hide_ms={}, turn_radius={}, style={}, timing={}, effects={})".format(self.start_handle, self.end_handle, self.arc_size, self.arc_flow, self.spring, self.glide_duration_ms, self.dwell_after_click_ms, self.idle_hide_ms, self.turn_radius, self.style, self.timing, self.effects)
-    def __eq__(self, other):
-        if self.start_handle != other.start_handle:
-            return False
-        if self.end_handle != other.end_handle:
-            return False
-        if self.arc_size != other.arc_size:
-            return False
-        if self.arc_flow != other.arc_flow:
-            return False
-        if self.spring != other.spring:
-            return False
-        if self.glide_duration_ms != other.glide_duration_ms:
-            return False
-        if self.dwell_after_click_ms != other.dwell_after_click_ms:
-            return False
-        if self.idle_hide_ms != other.idle_hide_ms:
-            return False
-        if self.turn_radius != other.turn_radius:
-            return False
-        if self.style != other.style:
-            return False
-        if self.timing != other.timing:
-            return False
-        if self.effects != other.effects:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeCursorMotionOutput(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return CursorMotionOutput(
-            start_handle=_UniffiFfiConverterFloat64.read(buf),
-            end_handle=_UniffiFfiConverterFloat64.read(buf),
-            arc_size=_UniffiFfiConverterFloat64.read(buf),
-            arc_flow=_UniffiFfiConverterFloat64.read(buf),
-            spring=_UniffiFfiConverterFloat64.read(buf),
-            glide_duration_ms=_UniffiFfiConverterFloat64.read(buf),
-            dwell_after_click_ms=_UniffiFfiConverterFloat64.read(buf),
-            idle_hide_ms=_UniffiFfiConverterFloat64.read(buf),
-            turn_radius=_UniffiFfiConverterFloat64.read(buf),
-            style=_UniffiFfiConverterOptionalTypeCursorMotionStyle.read(buf),
-            timing=_UniffiFfiConverterOptionalTypeCursorMotionTiming.read(buf),
-            effects=_UniffiFfiConverterOptionalTypeCursorMotionEffectsOutput.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterFloat64.check_lower(value.start_handle)
-        _UniffiFfiConverterFloat64.check_lower(value.end_handle)
-        _UniffiFfiConverterFloat64.check_lower(value.arc_size)
-        _UniffiFfiConverterFloat64.check_lower(value.arc_flow)
-        _UniffiFfiConverterFloat64.check_lower(value.spring)
-        _UniffiFfiConverterFloat64.check_lower(value.glide_duration_ms)
-        _UniffiFfiConverterFloat64.check_lower(value.dwell_after_click_ms)
-        _UniffiFfiConverterFloat64.check_lower(value.idle_hide_ms)
-        _UniffiFfiConverterFloat64.check_lower(value.turn_radius)
-        _UniffiFfiConverterOptionalTypeCursorMotionStyle.check_lower(value.style)
-        _UniffiFfiConverterOptionalTypeCursorMotionTiming.check_lower(value.timing)
-        _UniffiFfiConverterOptionalTypeCursorMotionEffectsOutput.check_lower(value.effects)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterFloat64.write(value.start_handle, buf)
-        _UniffiFfiConverterFloat64.write(value.end_handle, buf)
-        _UniffiFfiConverterFloat64.write(value.arc_size, buf)
-        _UniffiFfiConverterFloat64.write(value.arc_flow, buf)
-        _UniffiFfiConverterFloat64.write(value.spring, buf)
-        _UniffiFfiConverterFloat64.write(value.glide_duration_ms, buf)
-        _UniffiFfiConverterFloat64.write(value.dwell_after_click_ms, buf)
-        _UniffiFfiConverterFloat64.write(value.idle_hide_ms, buf)
-        _UniffiFfiConverterFloat64.write(value.turn_radius, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionStyle.write(value.style, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionTiming.write(value.timing, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionEffectsOutput.write(value.effects, buf)
-
-class _UniffiFfiConverterOptionalTypeCursorMotionEffects(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorMotionEffects.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorMotionEffects.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorMotionEffects.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-@dataclass
-class CursorMotionSelection:
-    """
-    Cursor motion applied at session start or updated in a running session.
-"""
-    def __init__(self, *, style:typing.Optional[CursorMotionStyle], timing:typing.Optional[CursorMotionTiming], effects:typing.Optional[CursorMotionEffects], start_handle:typing.Optional[float], end_handle:typing.Optional[float], arc_size:typing.Optional[float], arc_flow:typing.Optional[float], spring:typing.Optional[float], glide_duration_ms:typing.Optional[float], dwell_after_click_ms:typing.Optional[float], idle_hide_ms:typing.Optional[float], turn_radius:typing.Optional[float]):
-        self.style = style
-        self.timing = timing
-        self.effects = effects
-        self.start_handle = start_handle
-        self.end_handle = end_handle
-        self.arc_size = arc_size
-        self.arc_flow = arc_flow
-        self.spring = spring
-        self.glide_duration_ms = glide_duration_ms
-        self.dwell_after_click_ms = dwell_after_click_ms
-        self.idle_hide_ms = idle_hide_ms
-        self.turn_radius = turn_radius
-
-
-
-
-    def __str__(self):
-        return "CursorMotionSelection(style={}, timing={}, effects={}, start_handle={}, end_handle={}, arc_size={}, arc_flow={}, spring={}, glide_duration_ms={}, dwell_after_click_ms={}, idle_hide_ms={}, turn_radius={})".format(self.style, self.timing, self.effects, self.start_handle, self.end_handle, self.arc_size, self.arc_flow, self.spring, self.glide_duration_ms, self.dwell_after_click_ms, self.idle_hide_ms, self.turn_radius)
-    def __eq__(self, other):
-        if self.style != other.style:
-            return False
-        if self.timing != other.timing:
-            return False
-        if self.effects != other.effects:
-            return False
-        if self.start_handle != other.start_handle:
-            return False
-        if self.end_handle != other.end_handle:
-            return False
-        if self.arc_size != other.arc_size:
-            return False
-        if self.arc_flow != other.arc_flow:
-            return False
-        if self.spring != other.spring:
-            return False
-        if self.glide_duration_ms != other.glide_duration_ms:
-            return False
-        if self.dwell_after_click_ms != other.dwell_after_click_ms:
-            return False
-        if self.idle_hide_ms != other.idle_hide_ms:
-            return False
-        if self.turn_radius != other.turn_radius:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeCursorMotionSelection(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return CursorMotionSelection(
-            style=_UniffiFfiConverterOptionalTypeCursorMotionStyle.read(buf),
-            timing=_UniffiFfiConverterOptionalTypeCursorMotionTiming.read(buf),
-            effects=_UniffiFfiConverterOptionalTypeCursorMotionEffects.read(buf),
-            start_handle=_UniffiFfiConverterOptionalFloat64.read(buf),
-            end_handle=_UniffiFfiConverterOptionalFloat64.read(buf),
-            arc_size=_UniffiFfiConverterOptionalFloat64.read(buf),
-            arc_flow=_UniffiFfiConverterOptionalFloat64.read(buf),
-            spring=_UniffiFfiConverterOptionalFloat64.read(buf),
-            glide_duration_ms=_UniffiFfiConverterOptionalFloat64.read(buf),
-            dwell_after_click_ms=_UniffiFfiConverterOptionalFloat64.read(buf),
-            idle_hide_ms=_UniffiFfiConverterOptionalFloat64.read(buf),
-            turn_radius=_UniffiFfiConverterOptionalFloat64.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterOptionalTypeCursorMotionStyle.check_lower(value.style)
-        _UniffiFfiConverterOptionalTypeCursorMotionTiming.check_lower(value.timing)
-        _UniffiFfiConverterOptionalTypeCursorMotionEffects.check_lower(value.effects)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.start_handle)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.end_handle)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.arc_size)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.arc_flow)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.spring)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.glide_duration_ms)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.dwell_after_click_ms)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.idle_hide_ms)
-        _UniffiFfiConverterOptionalFloat64.check_lower(value.turn_radius)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterOptionalTypeCursorMotionStyle.write(value.style, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionTiming.write(value.timing, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionEffects.write(value.effects, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.start_handle, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.end_handle, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.arc_size, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.arc_flow, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.spring, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.glide_duration_ms, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.dwell_after_click_ms, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.idle_hide_ms, buf)
-        _UniffiFfiConverterOptionalFloat64.write(value.turn_radius, buf)
-
 @dataclass
 class CursorPointOutput:
     def __init__(self, *, x:float, y:float):
@@ -3382,324 +2647,6 @@ class _UniffiFfiConverterTypeCursorPointOutput(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiFfiConverterFloat64.write(value.x, buf)
         _UniffiFfiConverterFloat64.write(value.y, buf)
-
-
-
-
-
-
-class CursorReducedMotion(enum.Enum):
-
-    AUTO = 0
-
-    ON = 1
-
-    OFF = 2
-
-
-
-class _UniffiFfiConverterTypeCursorReducedMotion(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return CursorReducedMotion.AUTO
-        if variant == 2:
-            return CursorReducedMotion.ON
-        if variant == 3:
-            return CursorReducedMotion.OFF
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if value == CursorReducedMotion.AUTO:
-            return
-        if value == CursorReducedMotion.ON:
-            return
-        if value == CursorReducedMotion.OFF:
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if value == CursorReducedMotion.AUTO:
-            buf.write_i32(1)
-        if value == CursorReducedMotion.ON:
-            buf.write_i32(2)
-        if value == CursorReducedMotion.OFF:
-            buf.write_i32(3)
-
-
-
-@dataclass
-class CursorThemeOutput:
-    def __init__(self, *, id:str, version:str, profile:str, reduced_motion:CursorReducedMotion, fallback:typing.Optional[str]):
-        self.id = id
-        self.version = version
-        self.profile = profile
-        self.reduced_motion = reduced_motion
-        self.fallback = fallback
-
-
-
-
-    def __str__(self):
-        return "CursorThemeOutput(id={}, version={}, profile={}, reduced_motion={}, fallback={})".format(self.id, self.version, self.profile, self.reduced_motion, self.fallback)
-    def __eq__(self, other):
-        if self.id != other.id:
-            return False
-        if self.version != other.version:
-            return False
-        if self.profile != other.profile:
-            return False
-        if self.reduced_motion != other.reduced_motion:
-            return False
-        if self.fallback != other.fallback:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeCursorThemeOutput(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return CursorThemeOutput(
-            id=_UniffiFfiConverterString.read(buf),
-            version=_UniffiFfiConverterString.read(buf),
-            profile=_UniffiFfiConverterString.read(buf),
-            reduced_motion=_UniffiFfiConverterTypeCursorReducedMotion.read(buf),
-            fallback=_UniffiFfiConverterOptionalString.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterString.check_lower(value.id)
-        _UniffiFfiConverterString.check_lower(value.version)
-        _UniffiFfiConverterString.check_lower(value.profile)
-        _UniffiFfiConverterTypeCursorReducedMotion.check_lower(value.reduced_motion)
-        _UniffiFfiConverterOptionalString.check_lower(value.fallback)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterString.write(value.id, buf)
-        _UniffiFfiConverterString.write(value.version, buf)
-        _UniffiFfiConverterString.write(value.profile, buf)
-        _UniffiFfiConverterTypeCursorReducedMotion.write(value.reduced_motion, buf)
-        _UniffiFfiConverterOptionalString.write(value.fallback, buf)
-
-@dataclass
-class CursorThemeSelection:
-    def __init__(self, *, theme_id:str, reduced_motion:CursorReducedMotion):
-        self.theme_id = theme_id
-        self.reduced_motion = reduced_motion
-
-
-
-
-    def __str__(self):
-        return "CursorThemeSelection(theme_id={}, reduced_motion={})".format(self.theme_id, self.reduced_motion)
-    def __eq__(self, other):
-        if self.theme_id != other.theme_id:
-            return False
-        if self.reduced_motion != other.reduced_motion:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeCursorThemeSelection(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return CursorThemeSelection(
-            theme_id=_UniffiFfiConverterString.read(buf),
-            reduced_motion=_UniffiFfiConverterTypeCursorReducedMotion.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterString.check_lower(value.theme_id)
-        _UniffiFfiConverterTypeCursorReducedMotion.check_lower(value.reduced_motion)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterString.write(value.theme_id, buf)
-        _UniffiFfiConverterTypeCursorReducedMotion.write(value.reduced_motion, buf)
-
-
-
-
-
-
-class CursorAction(enum.Enum):
-
-    IDLE = 0
-
-    OBSERVE = 1
-
-    CLICK = 2
-
-    DRAG = 3
-
-    SCROLL = 4
-
-    TEXT = 5
-
-    KEY = 6
-
-    NAVIGATE = 7
-
-    APP = 8
-
-    TRANSFER = 9
-
-    RECORD = 10
-
-    SYSTEM = 11
-
-
-
-class _UniffiFfiConverterTypeCursorAction(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return CursorAction.IDLE
-        if variant == 2:
-            return CursorAction.OBSERVE
-        if variant == 3:
-            return CursorAction.CLICK
-        if variant == 4:
-            return CursorAction.DRAG
-        if variant == 5:
-            return CursorAction.SCROLL
-        if variant == 6:
-            return CursorAction.TEXT
-        if variant == 7:
-            return CursorAction.KEY
-        if variant == 8:
-            return CursorAction.NAVIGATE
-        if variant == 9:
-            return CursorAction.APP
-        if variant == 10:
-            return CursorAction.TRANSFER
-        if variant == 11:
-            return CursorAction.RECORD
-        if variant == 12:
-            return CursorAction.SYSTEM
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if value == CursorAction.IDLE:
-            return
-        if value == CursorAction.OBSERVE:
-            return
-        if value == CursorAction.CLICK:
-            return
-        if value == CursorAction.DRAG:
-            return
-        if value == CursorAction.SCROLL:
-            return
-        if value == CursorAction.TEXT:
-            return
-        if value == CursorAction.KEY:
-            return
-        if value == CursorAction.NAVIGATE:
-            return
-        if value == CursorAction.APP:
-            return
-        if value == CursorAction.TRANSFER:
-            return
-        if value == CursorAction.RECORD:
-            return
-        if value == CursorAction.SYSTEM:
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if value == CursorAction.IDLE:
-            buf.write_i32(1)
-        if value == CursorAction.OBSERVE:
-            buf.write_i32(2)
-        if value == CursorAction.CLICK:
-            buf.write_i32(3)
-        if value == CursorAction.DRAG:
-            buf.write_i32(4)
-        if value == CursorAction.SCROLL:
-            buf.write_i32(5)
-        if value == CursorAction.TEXT:
-            buf.write_i32(6)
-        if value == CursorAction.KEY:
-            buf.write_i32(7)
-        if value == CursorAction.NAVIGATE:
-            buf.write_i32(8)
-        if value == CursorAction.APP:
-            buf.write_i32(9)
-        if value == CursorAction.TRANSFER:
-            buf.write_i32(10)
-        if value == CursorAction.RECORD:
-            buf.write_i32(11)
-        if value == CursorAction.SYSTEM:
-            buf.write_i32(12)
-
-
-
-@dataclass
-class CursorVisualOutput:
-    def __init__(self, *, requested_action:CursorAction, resolved_action:CursorAction, modifiers:typing.List[str], phase:str, frame:int, preempted_count:int):
-        self.requested_action = requested_action
-        self.resolved_action = resolved_action
-        self.modifiers = modifiers
-        self.phase = phase
-        self.frame = frame
-        self.preempted_count = preempted_count
-
-
-
-
-    def __str__(self):
-        return "CursorVisualOutput(requested_action={}, resolved_action={}, modifiers={}, phase={}, frame={}, preempted_count={})".format(self.requested_action, self.resolved_action, self.modifiers, self.phase, self.frame, self.preempted_count)
-    def __eq__(self, other):
-        if self.requested_action != other.requested_action:
-            return False
-        if self.resolved_action != other.resolved_action:
-            return False
-        if self.modifiers != other.modifiers:
-            return False
-        if self.phase != other.phase:
-            return False
-        if self.frame != other.frame:
-            return False
-        if self.preempted_count != other.preempted_count:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeCursorVisualOutput(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return CursorVisualOutput(
-            requested_action=_UniffiFfiConverterTypeCursorAction.read(buf),
-            resolved_action=_UniffiFfiConverterTypeCursorAction.read(buf),
-            modifiers=_UniffiFfiConverterSequenceString.read(buf),
-            phase=_UniffiFfiConverterString.read(buf),
-            frame=_UniffiFfiConverterUInt64.read(buf),
-            preempted_count=_UniffiFfiConverterUInt64.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterTypeCursorAction.check_lower(value.requested_action)
-        _UniffiFfiConverterTypeCursorAction.check_lower(value.resolved_action)
-        _UniffiFfiConverterSequenceString.check_lower(value.modifiers)
-        _UniffiFfiConverterString.check_lower(value.phase)
-        _UniffiFfiConverterUInt64.check_lower(value.frame)
-        _UniffiFfiConverterUInt64.check_lower(value.preempted_count)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterTypeCursorAction.write(value.requested_action, buf)
-        _UniffiFfiConverterTypeCursorAction.write(value.resolved_action, buf)
-        _UniffiFfiConverterSequenceString.write(value.modifiers, buf)
-        _UniffiFfiConverterString.write(value.phase, buf)
-        _UniffiFfiConverterUInt64.write(value.frame, buf)
-        _UniffiFfiConverterUInt64.write(value.preempted_count, buf)
 
 class _UniffiFfiConverterOptionalTypeActionTarget(_UniffiConverterRustBuffer):
     @classmethod
@@ -3945,96 +2892,6 @@ class _UniffiFfiConverterTypeElementFrame(_UniffiConverterRustBuffer):
         _UniffiFfiConverterFloat64.write(value.h, buf)
 
 @dataclass
-class ElementSelector:
-    def __init__(self, *, role:typing.Optional[str], label_contains:typing.Optional[str]):
-        self.role = role
-        self.label_contains = label_contains
-
-
-
-
-    def __str__(self):
-        return "ElementSelector(role={}, label_contains={})".format(self.role, self.label_contains)
-    def __eq__(self, other):
-        if self.role != other.role:
-            return False
-        if self.label_contains != other.label_contains:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeElementSelector(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return ElementSelector(
-            role=_UniffiFfiConverterOptionalString.read(buf),
-            label_contains=_UniffiFfiConverterOptionalString.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterOptionalString.check_lower(value.role)
-        _UniffiFfiConverterOptionalString.check_lower(value.label_contains)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterOptionalString.write(value.role, buf)
-        _UniffiFfiConverterOptionalString.write(value.label_contains, buf)
-
-@dataclass
-class ElementPredicate:
-    def __init__(self, *, selector:ElementSelector, exists:typing.Optional[bool], value_equals:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool]):
-        self.selector = selector
-        self.exists = exists
-        self.value_equals = value_equals
-        self.enabled = enabled
-        self.selected = selected
-
-
-
-
-    def __str__(self):
-        return "ElementPredicate(selector={}, exists={}, value_equals={}, enabled={}, selected={})".format(self.selector, self.exists, self.value_equals, self.enabled, self.selected)
-    def __eq__(self, other):
-        if self.selector != other.selector:
-            return False
-        if self.exists != other.exists:
-            return False
-        if self.value_equals != other.value_equals:
-            return False
-        if self.enabled != other.enabled:
-            return False
-        if self.selected != other.selected:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeElementPredicate(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return ElementPredicate(
-            selector=_UniffiFfiConverterTypeElementSelector.read(buf),
-            exists=_UniffiFfiConverterOptionalBoolean.read(buf),
-            value_equals=_UniffiFfiConverterOptionalString.read(buf),
-            enabled=_UniffiFfiConverterOptionalBoolean.read(buf),
-            selected=_UniffiFfiConverterOptionalBoolean.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterTypeElementSelector.check_lower(value.selector)
-        _UniffiFfiConverterOptionalBoolean.check_lower(value.exists)
-        _UniffiFfiConverterOptionalString.check_lower(value.value_equals)
-        _UniffiFfiConverterOptionalBoolean.check_lower(value.enabled)
-        _UniffiFfiConverterOptionalBoolean.check_lower(value.selected)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterTypeElementSelector.write(value.selector, buf)
-        _UniffiFfiConverterOptionalBoolean.write(value.exists, buf)
-        _UniffiFfiConverterOptionalString.write(value.value_equals, buf)
-        _UniffiFfiConverterOptionalBoolean.write(value.enabled, buf)
-        _UniffiFfiConverterOptionalBoolean.write(value.selected, buf)
-
-@dataclass
 class EndSessionInput:
     def __init__(self, *, session:typing.Optional[str]):
         self.session = session
@@ -4185,32 +3042,23 @@ class _UniffiFfiConverterOptionalTypeCursorBadgeOutput(_UniffiConverterRustBuffe
 
 @dataclass
 class GetAgentCursorStateOutput:
-    def __init__(self, *, session:str, enabled:bool, position:typing.Optional[CursorPointOutput], theme:CursorThemeOutput, visual_state:CursorVisualOutput, motion:CursorMotionOutput, badge:typing.Optional[CursorBadgeOutput]):
+    def __init__(self, *, session:str, enabled:bool, position:typing.Optional[CursorPointOutput], badge:typing.Optional[CursorBadgeOutput]):
         self.session = session
         self.enabled = enabled
         self.position = position
-        self.theme = theme
-        self.visual_state = visual_state
-        self.motion = motion
         self.badge = badge
 
 
 
 
     def __str__(self):
-        return "GetAgentCursorStateOutput(session={}, enabled={}, position={}, theme={}, visual_state={}, motion={}, badge={})".format(self.session, self.enabled, self.position, self.theme, self.visual_state, self.motion, self.badge)
+        return "GetAgentCursorStateOutput(session={}, enabled={}, position={}, badge={})".format(self.session, self.enabled, self.position, self.badge)
     def __eq__(self, other):
         if self.session != other.session:
             return False
         if self.enabled != other.enabled:
             return False
         if self.position != other.position:
-            return False
-        if self.theme != other.theme:
-            return False
-        if self.visual_state != other.visual_state:
-            return False
-        if self.motion != other.motion:
             return False
         if self.badge != other.badge:
             return False
@@ -4223,9 +3071,6 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
             session=_UniffiFfiConverterString.read(buf),
             enabled=_UniffiFfiConverterBoolean.read(buf),
             position=_UniffiFfiConverterOptionalTypeCursorPointOutput.read(buf),
-            theme=_UniffiFfiConverterTypeCursorThemeOutput.read(buf),
-            visual_state=_UniffiFfiConverterTypeCursorVisualOutput.read(buf),
-            motion=_UniffiFfiConverterTypeCursorMotionOutput.read(buf),
             badge=_UniffiFfiConverterOptionalTypeCursorBadgeOutput.read(buf),
         )
 
@@ -4234,9 +3079,6 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
         _UniffiFfiConverterString.check_lower(value.session)
         _UniffiFfiConverterBoolean.check_lower(value.enabled)
         _UniffiFfiConverterOptionalTypeCursorPointOutput.check_lower(value.position)
-        _UniffiFfiConverterTypeCursorThemeOutput.check_lower(value.theme)
-        _UniffiFfiConverterTypeCursorVisualOutput.check_lower(value.visual_state)
-        _UniffiFfiConverterTypeCursorMotionOutput.check_lower(value.motion)
         _UniffiFfiConverterOptionalTypeCursorBadgeOutput.check_lower(value.badge)
 
     @staticmethod
@@ -4244,9 +3086,6 @@ class _UniffiFfiConverterTypeGetAgentCursorStateOutput(_UniffiConverterRustBuffe
         _UniffiFfiConverterString.write(value.session, buf)
         _UniffiFfiConverterBoolean.write(value.enabled, buf)
         _UniffiFfiConverterOptionalTypeCursorPointOutput.write(value.position, buf)
-        _UniffiFfiConverterTypeCursorThemeOutput.write(value.theme, buf)
-        _UniffiFfiConverterTypeCursorVisualOutput.write(value.visual_state, buf)
-        _UniffiFfiConverterTypeCursorMotionOutput.write(value.motion, buf)
         _UniffiFfiConverterOptionalTypeCursorBadgeOutput.write(value.badge, buf)
 
 
@@ -4316,7 +3155,7 @@ class _UniffiFfiConverterOptionalTypeDesktopMetadata(_UniffiConverterRustBuffer)
 
 @dataclass
 class GetDesktopStateInput:
-    def __init__(self, *, session:typing.Optional[str], screenshot_out_file:typing.Optional[str], max_image_dimension:typing.Optional[int] = _DEFAULT, metadata_only:typing.Optional[DesktopMetadata] = _DEFAULT):
+    def __init__(self, *, session:typing.Optional[str], screenshot_out_file:typing.Optional[str], max_image_dimension:typing.Optional[int] = _DEFAULT, metadata_only:typing.Optional[DesktopMetadata] = _DEFAULT, screenshot_format:typing.Optional[str] = _DEFAULT, screenshot_quality:typing.Optional[int] = _DEFAULT, display_only:typing.Optional[bool] = _DEFAULT):
         self.session = session
         self.screenshot_out_file = screenshot_out_file
         if max_image_dimension is _DEFAULT:
@@ -4327,12 +3166,24 @@ class GetDesktopStateInput:
             self.metadata_only = None
         else:
             self.metadata_only = metadata_only
+        if screenshot_format is _DEFAULT:
+            self.screenshot_format = None
+        else:
+            self.screenshot_format = screenshot_format
+        if screenshot_quality is _DEFAULT:
+            self.screenshot_quality = None
+        else:
+            self.screenshot_quality = screenshot_quality
+        if display_only is _DEFAULT:
+            self.display_only = None
+        else:
+            self.display_only = display_only
 
 
 
 
     def __str__(self):
-        return "GetDesktopStateInput(session={}, screenshot_out_file={}, max_image_dimension={}, metadata_only={})".format(self.session, self.screenshot_out_file, self.max_image_dimension, self.metadata_only)
+        return "GetDesktopStateInput(session={}, screenshot_out_file={}, max_image_dimension={}, metadata_only={}, screenshot_format={}, screenshot_quality={}, display_only={})".format(self.session, self.screenshot_out_file, self.max_image_dimension, self.metadata_only, self.screenshot_format, self.screenshot_quality, self.display_only)
     def __eq__(self, other):
         if self.session != other.session:
             return False
@@ -4341,6 +3192,12 @@ class GetDesktopStateInput:
         if self.max_image_dimension != other.max_image_dimension:
             return False
         if self.metadata_only != other.metadata_only:
+            return False
+        if self.screenshot_format != other.screenshot_format:
+            return False
+        if self.screenshot_quality != other.screenshot_quality:
+            return False
+        if self.display_only != other.display_only:
             return False
         return True
 
@@ -4352,6 +3209,9 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
             screenshot_out_file=_UniffiFfiConverterOptionalString.read(buf),
             max_image_dimension=_UniffiFfiConverterOptionalUInt32.read(buf),
             metadata_only=_UniffiFfiConverterOptionalTypeDesktopMetadata.read(buf),
+            screenshot_format=_UniffiFfiConverterOptionalString.read(buf),
+            screenshot_quality=_UniffiFfiConverterOptionalUInt32.read(buf),
+            display_only=_UniffiFfiConverterOptionalBoolean.read(buf),
         )
 
     @staticmethod
@@ -4360,6 +3220,9 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.screenshot_out_file)
         _UniffiFfiConverterOptionalUInt32.check_lower(value.max_image_dimension)
         _UniffiFfiConverterOptionalTypeDesktopMetadata.check_lower(value.metadata_only)
+        _UniffiFfiConverterOptionalString.check_lower(value.screenshot_format)
+        _UniffiFfiConverterOptionalUInt32.check_lower(value.screenshot_quality)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.display_only)
 
     @staticmethod
     def write(value, buf):
@@ -4367,6 +3230,9 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.screenshot_out_file, buf)
         _UniffiFfiConverterOptionalUInt32.write(value.max_image_dimension, buf)
         _UniffiFfiConverterOptionalTypeDesktopMetadata.write(value.metadata_only, buf)
+        _UniffiFfiConverterOptionalString.write(value.screenshot_format, buf)
+        _UniffiFfiConverterOptionalUInt32.write(value.screenshot_quality, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.display_only, buf)
 
 @dataclass
 class GetSessionInput:
@@ -4553,6 +3419,63 @@ class _UniffiFfiConverterOptionalTypeInputDeliveryMode(_UniffiConverterRustBuffe
             raise InternalError("Unexpected flag byte for optional type")
 
 @dataclass
+class HoverInput:
+    def __init__(self, *, x:float, y:float, target:typing.Optional[ActionTarget], delivery_mode:typing.Optional[InputDeliveryMode] = _DEFAULT, session:typing.Optional[str]):
+        self.x = x
+        self.y = y
+        self.target = target
+        if delivery_mode is _DEFAULT:
+            self.delivery_mode = None
+        else:
+            self.delivery_mode = delivery_mode
+        self.session = session
+
+
+
+
+    def __str__(self):
+        return "HoverInput(x={}, y={}, target={}, delivery_mode={}, session={})".format(self.x, self.y, self.target, self.delivery_mode, self.session)
+    def __eq__(self, other):
+        if self.x != other.x:
+            return False
+        if self.y != other.y:
+            return False
+        if self.target != other.target:
+            return False
+        if self.delivery_mode != other.delivery_mode:
+            return False
+        if self.session != other.session:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeHoverInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return HoverInput(
+            x=_UniffiFfiConverterFloat64.read(buf),
+            y=_UniffiFfiConverterFloat64.read(buf),
+            target=_UniffiFfiConverterOptionalTypeActionTarget.read(buf),
+            delivery_mode=_UniffiFfiConverterOptionalTypeInputDeliveryMode.read(buf),
+            session=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterFloat64.check_lower(value.x)
+        _UniffiFfiConverterFloat64.check_lower(value.y)
+        _UniffiFfiConverterOptionalTypeActionTarget.check_lower(value.target)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.check_lower(value.delivery_mode)
+        _UniffiFfiConverterOptionalString.check_lower(value.session)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterFloat64.write(value.x, buf)
+        _UniffiFfiConverterFloat64.write(value.y, buf)
+        _UniffiFfiConverterOptionalTypeActionTarget.write(value.target, buf)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.write(value.delivery_mode, buf)
+        _UniffiFfiConverterOptionalString.write(value.session, buf)
+
+@dataclass
 class InvokeMenuInput:
     """
     Exact, immediate-child application menu path to resolve and invoke through
@@ -4561,11 +3484,14 @@ class InvokeMenuInput:
     macOS, three periods in a label also match the ellipsis character that
     native menu titles use (`Save As...` finds `Save As…`).
 """
-    def __init__(self, *, pid:int, window_id:int, path:typing.List[str], delivery_mode:typing.Optional[InputDeliveryMode], session:typing.Optional[str]):
+    def __init__(self, *, pid:int, window_id:int, path:typing.List[str], delivery_mode:typing.Optional[InputDeliveryMode] = _DEFAULT, session:typing.Optional[str]):
         self.pid = pid
         self.window_id = window_id
         self.path = path
-        self.delivery_mode = delivery_mode
+        if delivery_mode is _DEFAULT:
+            self.delivery_mode = None
+        else:
+            self.delivery_mode = delivery_mode
         self.session = session
 
 
@@ -5485,6 +4411,31 @@ class _UniffiFfiConverterOptionalSequenceTypeVisualRegionKind(_UniffiConverterRu
             return None
         elif flag == 1:
             return _UniffiFfiConverterSequenceTypeVisualRegionKind.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+class _UniffiFfiConverterOptionalFloat64(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterFloat64.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterFloat64.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterFloat64.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
@@ -6411,207 +5362,6 @@ class _UniffiFfiConverterTypeParseVisualRegionsOutput(_UniffiConverterRustBuffer
         _UniffiFfiConverterTypeVisualParseTiming.write(value.timing, buf)
         _UniffiFfiConverterOptionalString.write(value.request_id, buf)
 
-
-
-
-
-
-class VerificationStatus(enum.Enum):
-
-    SATISFIED = 0
-
-    UNSATISFIED = 1
-
-    UNKNOWN = 2
-
-
-
-class _UniffiFfiConverterTypeVerificationStatus(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return VerificationStatus.SATISFIED
-        if variant == 2:
-            return VerificationStatus.UNSATISFIED
-        if variant == 3:
-            return VerificationStatus.UNKNOWN
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if value == VerificationStatus.SATISFIED:
-            return
-        if value == VerificationStatus.UNSATISFIED:
-            return
-        if value == VerificationStatus.UNKNOWN:
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if value == VerificationStatus.SATISFIED:
-            buf.write_i32(1)
-        if value == VerificationStatus.UNSATISFIED:
-            buf.write_i32(2)
-        if value == VerificationStatus.UNKNOWN:
-            buf.write_i32(3)
-
-
-
-
-
-
-
-
-class UnknownReason(enum.Enum):
-
-    INVALID_PREDICATE = 0
-
-    UNSUPPORTED_PREDICATE = 1
-
-    UNTRUSTED_SOURCE = 2
-
-    MULTI_MATCH = 3
-
-    TARGET_MISSING = 4
-
-    OBSERVATION_UNAVAILABLE = 5
-
-    STABILITY_UNPROVEN = 6
-
-
-
-class _UniffiFfiConverterTypeUnknownReason(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        variant = buf.read_i32()
-        if variant == 1:
-            return UnknownReason.INVALID_PREDICATE
-        if variant == 2:
-            return UnknownReason.UNSUPPORTED_PREDICATE
-        if variant == 3:
-            return UnknownReason.UNTRUSTED_SOURCE
-        if variant == 4:
-            return UnknownReason.MULTI_MATCH
-        if variant == 5:
-            return UnknownReason.TARGET_MISSING
-        if variant == 6:
-            return UnknownReason.OBSERVATION_UNAVAILABLE
-        if variant == 7:
-            return UnknownReason.STABILITY_UNPROVEN
-        raise InternalError("Raw enum value doesn't match any cases")
-
-    @staticmethod
-    def check_lower(value):
-        if value == UnknownReason.INVALID_PREDICATE:
-            return
-        if value == UnknownReason.UNSUPPORTED_PREDICATE:
-            return
-        if value == UnknownReason.UNTRUSTED_SOURCE:
-            return
-        if value == UnknownReason.MULTI_MATCH:
-            return
-        if value == UnknownReason.TARGET_MISSING:
-            return
-        if value == UnknownReason.OBSERVATION_UNAVAILABLE:
-            return
-        if value == UnknownReason.STABILITY_UNPROVEN:
-            return
-        raise ValueError(value)
-
-    @staticmethod
-    def write(value, buf):
-        if value == UnknownReason.INVALID_PREDICATE:
-            buf.write_i32(1)
-        if value == UnknownReason.UNSUPPORTED_PREDICATE:
-            buf.write_i32(2)
-        if value == UnknownReason.UNTRUSTED_SOURCE:
-            buf.write_i32(3)
-        if value == UnknownReason.MULTI_MATCH:
-            buf.write_i32(4)
-        if value == UnknownReason.TARGET_MISSING:
-            buf.write_i32(5)
-        if value == UnknownReason.OBSERVATION_UNAVAILABLE:
-            buf.write_i32(6)
-        if value == UnknownReason.STABILITY_UNPROVEN:
-            buf.write_i32(7)
-
-
-
-class _UniffiFfiConverterOptionalTypeUnknownReason(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeUnknownReason.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeUnknownReason.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeUnknownReason.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-@dataclass
-class PredicateOutcome:
-    def __init__(self, *, index:int, status:VerificationStatus, unknown_reason:typing.Optional[UnknownReason], observed_json:typing.Optional[str]):
-        self.index = index
-        self.status = status
-        self.unknown_reason = unknown_reason
-        self.observed_json = observed_json
-
-
-
-
-    def __str__(self):
-        return "PredicateOutcome(index={}, status={}, unknown_reason={}, observed_json={})".format(self.index, self.status, self.unknown_reason, self.observed_json)
-    def __eq__(self, other):
-        if self.index != other.index:
-            return False
-        if self.status != other.status:
-            return False
-        if self.unknown_reason != other.unknown_reason:
-            return False
-        if self.observed_json != other.observed_json:
-            return False
-        return True
-
-class _UniffiFfiConverterTypePredicateOutcome(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return PredicateOutcome(
-            index=_UniffiFfiConverterUInt64.read(buf),
-            status=_UniffiFfiConverterTypeVerificationStatus.read(buf),
-            unknown_reason=_UniffiFfiConverterOptionalTypeUnknownReason.read(buf),
-            observed_json=_UniffiFfiConverterOptionalString.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterUInt64.check_lower(value.index)
-        _UniffiFfiConverterTypeVerificationStatus.check_lower(value.status)
-        _UniffiFfiConverterOptionalTypeUnknownReason.check_lower(value.unknown_reason)
-        _UniffiFfiConverterOptionalString.check_lower(value.observed_json)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterUInt64.write(value.index, buf)
-        _UniffiFfiConverterTypeVerificationStatus.write(value.status, buf)
-        _UniffiFfiConverterOptionalTypeUnknownReason.write(value.unknown_reason, buf)
-        _UniffiFfiConverterOptionalString.write(value.observed_json, buf)
-
 @dataclass
 class PressKeyInput:
     def __init__(self, *, key:str, target:typing.Optional[ActionTarget], session:typing.Optional[str], modifiers:typing.Optional[typing.List[str]]):
@@ -6889,56 +5639,6 @@ class _UniffiFfiConverterTypeSessionStateOutput(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiFfiConverterString.write(value.session, buf)
 
-class _UniffiFfiConverterOptionalTypeCursorMotionSelection(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorMotionSelection.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorMotionSelection.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorMotionSelection.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterOptionalTypeCursorThemeSelection(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorThemeSelection.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorThemeSelection.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorThemeSelection.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
 class _UniffiFfiConverterOptionalTypeCursorBadgeSelection(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -6966,20 +5666,12 @@ class _UniffiFfiConverterOptionalTypeCursorBadgeSelection(_UniffiConverterRustBu
 
 @dataclass
 class SetAgentCursorInput:
-    def __init__(self, *, session:str, enabled:typing.Optional[bool] = _DEFAULT, motion:typing.Optional[CursorMotionSelection] = _DEFAULT, theme:typing.Optional[CursorThemeSelection] = _DEFAULT, badge:typing.Optional[CursorBadgeSelection] = _DEFAULT):
+    def __init__(self, *, session:str, enabled:typing.Optional[bool] = _DEFAULT, badge:typing.Optional[CursorBadgeSelection] = _DEFAULT):
         self.session = session
         if enabled is _DEFAULT:
             self.enabled = None
         else:
             self.enabled = enabled
-        if motion is _DEFAULT:
-            self.motion = None
-        else:
-            self.motion = motion
-        if theme is _DEFAULT:
-            self.theme = None
-        else:
-            self.theme = theme
         if badge is _DEFAULT:
             self.badge = None
         else:
@@ -6989,15 +5681,11 @@ class SetAgentCursorInput:
 
 
     def __str__(self):
-        return "SetAgentCursorInput(session={}, enabled={}, motion={}, theme={}, badge={})".format(self.session, self.enabled, self.motion, self.theme, self.badge)
+        return "SetAgentCursorInput(session={}, enabled={}, badge={})".format(self.session, self.enabled, self.badge)
     def __eq__(self, other):
         if self.session != other.session:
             return False
         if self.enabled != other.enabled:
-            return False
-        if self.motion != other.motion:
-            return False
-        if self.theme != other.theme:
             return False
         if self.badge != other.badge:
             return False
@@ -7009,8 +5697,6 @@ class _UniffiFfiConverterTypeSetAgentCursorInput(_UniffiConverterRustBuffer):
         return SetAgentCursorInput(
             session=_UniffiFfiConverterString.read(buf),
             enabled=_UniffiFfiConverterOptionalBoolean.read(buf),
-            motion=_UniffiFfiConverterOptionalTypeCursorMotionSelection.read(buf),
-            theme=_UniffiFfiConverterOptionalTypeCursorThemeSelection.read(buf),
             badge=_UniffiFfiConverterOptionalTypeCursorBadgeSelection.read(buf),
         )
 
@@ -7018,67 +5704,13 @@ class _UniffiFfiConverterTypeSetAgentCursorInput(_UniffiConverterRustBuffer):
     def check_lower(value):
         _UniffiFfiConverterString.check_lower(value.session)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.enabled)
-        _UniffiFfiConverterOptionalTypeCursorMotionSelection.check_lower(value.motion)
-        _UniffiFfiConverterOptionalTypeCursorThemeSelection.check_lower(value.theme)
         _UniffiFfiConverterOptionalTypeCursorBadgeSelection.check_lower(value.badge)
 
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterString.write(value.session, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.enabled, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionSelection.write(value.motion, buf)
-        _UniffiFfiConverterOptionalTypeCursorThemeSelection.write(value.theme, buf)
         _UniffiFfiConverterOptionalTypeCursorBadgeSelection.write(value.badge, buf)
-
-class _UniffiFfiConverterOptionalTypeCursorMotionOutput(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorMotionOutput.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorMotionOutput.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorMotionOutput.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterOptionalTypeCursorThemeOutput(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeCursorThemeOutput.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeCursorThemeOutput.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeCursorThemeOutput.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
 
 @dataclass
 class SetAgentCursorOutput:
@@ -7086,26 +5718,20 @@ class SetAgentCursorOutput:
     The settings applied by this update. Read the live overlay separately
     with `get_agent_cursor_state` after it processes the commands.
 """
-    def __init__(self, *, session:str, enabled:typing.Optional[bool], motion:typing.Optional[CursorMotionOutput], theme:typing.Optional[CursorThemeOutput], badge:typing.Optional[CursorBadgeOutput]):
+    def __init__(self, *, session:str, enabled:typing.Optional[bool], badge:typing.Optional[CursorBadgeOutput]):
         self.session = session
         self.enabled = enabled
-        self.motion = motion
-        self.theme = theme
         self.badge = badge
 
 
 
 
     def __str__(self):
-        return "SetAgentCursorOutput(session={}, enabled={}, motion={}, theme={}, badge={})".format(self.session, self.enabled, self.motion, self.theme, self.badge)
+        return "SetAgentCursorOutput(session={}, enabled={}, badge={})".format(self.session, self.enabled, self.badge)
     def __eq__(self, other):
         if self.session != other.session:
             return False
         if self.enabled != other.enabled:
-            return False
-        if self.motion != other.motion:
-            return False
-        if self.theme != other.theme:
             return False
         if self.badge != other.badge:
             return False
@@ -7117,8 +5743,6 @@ class _UniffiFfiConverterTypeSetAgentCursorOutput(_UniffiConverterRustBuffer):
         return SetAgentCursorOutput(
             session=_UniffiFfiConverterString.read(buf),
             enabled=_UniffiFfiConverterOptionalBoolean.read(buf),
-            motion=_UniffiFfiConverterOptionalTypeCursorMotionOutput.read(buf),
-            theme=_UniffiFfiConverterOptionalTypeCursorThemeOutput.read(buf),
             badge=_UniffiFfiConverterOptionalTypeCursorBadgeOutput.read(buf),
         )
 
@@ -7126,16 +5750,12 @@ class _UniffiFfiConverterTypeSetAgentCursorOutput(_UniffiConverterRustBuffer):
     def check_lower(value):
         _UniffiFfiConverterString.check_lower(value.session)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.enabled)
-        _UniffiFfiConverterOptionalTypeCursorMotionOutput.check_lower(value.motion)
-        _UniffiFfiConverterOptionalTypeCursorThemeOutput.check_lower(value.theme)
         _UniffiFfiConverterOptionalTypeCursorBadgeOutput.check_lower(value.badge)
 
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterString.write(value.session, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.enabled, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionOutput.write(value.motion, buf)
-        _UniffiFfiConverterOptionalTypeCursorThemeOutput.write(value.theme, buf)
         _UniffiFfiConverterOptionalTypeCursorBadgeOutput.write(value.badge, buf)
 
 @dataclass
@@ -7242,23 +5862,17 @@ class _UniffiFfiConverterTypeSnapshotImage(_UniffiConverterRustBuffer):
 
 @dataclass
 class StartSessionInput:
-    def __init__(self, *, session:typing.Optional[str], cursor_theme:typing.Optional[CursorThemeSelection], cursor_motion:typing.Optional[CursorMotionSelection], cursor_badge:typing.Optional[CursorBadgeSelection]):
+    def __init__(self, *, session:typing.Optional[str], cursor_badge:typing.Optional[CursorBadgeSelection]):
         self.session = session
-        self.cursor_theme = cursor_theme
-        self.cursor_motion = cursor_motion
         self.cursor_badge = cursor_badge
 
 
 
 
     def __str__(self):
-        return "StartSessionInput(session={}, cursor_theme={}, cursor_motion={}, cursor_badge={})".format(self.session, self.cursor_theme, self.cursor_motion, self.cursor_badge)
+        return "StartSessionInput(session={}, cursor_badge={})".format(self.session, self.cursor_badge)
     def __eq__(self, other):
         if self.session != other.session:
-            return False
-        if self.cursor_theme != other.cursor_theme:
-            return False
-        if self.cursor_motion != other.cursor_motion:
             return False
         if self.cursor_badge != other.cursor_badge:
             return False
@@ -7269,23 +5883,17 @@ class _UniffiFfiConverterTypeStartSessionInput(_UniffiConverterRustBuffer):
     def read(buf):
         return StartSessionInput(
             session=_UniffiFfiConverterOptionalString.read(buf),
-            cursor_theme=_UniffiFfiConverterOptionalTypeCursorThemeSelection.read(buf),
-            cursor_motion=_UniffiFfiConverterOptionalTypeCursorMotionSelection.read(buf),
             cursor_badge=_UniffiFfiConverterOptionalTypeCursorBadgeSelection.read(buf),
         )
 
     @staticmethod
     def check_lower(value):
         _UniffiFfiConverterOptionalString.check_lower(value.session)
-        _UniffiFfiConverterOptionalTypeCursorThemeSelection.check_lower(value.cursor_theme)
-        _UniffiFfiConverterOptionalTypeCursorMotionSelection.check_lower(value.cursor_motion)
         _UniffiFfiConverterOptionalTypeCursorBadgeSelection.check_lower(value.cursor_badge)
 
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterOptionalString.write(value.session, buf)
-        _UniffiFfiConverterOptionalTypeCursorThemeSelection.write(value.cursor_theme, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionSelection.write(value.cursor_motion, buf)
         _UniffiFfiConverterOptionalTypeCursorBadgeSelection.write(value.cursor_badge, buf)
 
 @dataclass
@@ -7293,26 +5901,23 @@ class StartSessionOutput:
     """
     Successful structured result returned by `start_session`.
 """
-    def __init__(self, *, state:SessionStateOutput, active:bool, revived:bool, cursor_motion:typing.Optional[CursorMotionSelection], cursor_badge:typing.Optional[CursorBadgeSelection]):
+    def __init__(self, *, state:SessionStateOutput, active:bool, revived:bool, cursor_badge:typing.Optional[CursorBadgeSelection]):
         self.state = state
         self.active = active
         self.revived = revived
-        self.cursor_motion = cursor_motion
         self.cursor_badge = cursor_badge
 
 
 
 
     def __str__(self):
-        return "StartSessionOutput(state={}, active={}, revived={}, cursor_motion={}, cursor_badge={})".format(self.state, self.active, self.revived, self.cursor_motion, self.cursor_badge)
+        return "StartSessionOutput(state={}, active={}, revived={}, cursor_badge={})".format(self.state, self.active, self.revived, self.cursor_badge)
     def __eq__(self, other):
         if self.state != other.state:
             return False
         if self.active != other.active:
             return False
         if self.revived != other.revived:
-            return False
-        if self.cursor_motion != other.cursor_motion:
             return False
         if self.cursor_badge != other.cursor_badge:
             return False
@@ -7325,7 +5930,6 @@ class _UniffiFfiConverterTypeStartSessionOutput(_UniffiConverterRustBuffer):
             state=_UniffiFfiConverterTypeSessionStateOutput.read(buf),
             active=_UniffiFfiConverterBoolean.read(buf),
             revived=_UniffiFfiConverterBoolean.read(buf),
-            cursor_motion=_UniffiFfiConverterOptionalTypeCursorMotionSelection.read(buf),
             cursor_badge=_UniffiFfiConverterOptionalTypeCursorBadgeSelection.read(buf),
         )
 
@@ -7334,7 +5938,6 @@ class _UniffiFfiConverterTypeStartSessionOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterTypeSessionStateOutput.check_lower(value.state)
         _UniffiFfiConverterBoolean.check_lower(value.active)
         _UniffiFfiConverterBoolean.check_lower(value.revived)
-        _UniffiFfiConverterOptionalTypeCursorMotionSelection.check_lower(value.cursor_motion)
         _UniffiFfiConverterOptionalTypeCursorBadgeSelection.check_lower(value.cursor_badge)
 
     @staticmethod
@@ -7342,155 +5945,7 @@ class _UniffiFfiConverterTypeStartSessionOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterTypeSessionStateOutput.write(value.state, buf)
         _UniffiFfiConverterBoolean.write(value.active, buf)
         _UniffiFfiConverterBoolean.write(value.revived, buf)
-        _UniffiFfiConverterOptionalTypeCursorMotionSelection.write(value.cursor_motion, buf)
         _UniffiFfiConverterOptionalTypeCursorBadgeSelection.write(value.cursor_badge, buf)
-
-class _UniffiFfiConverterOptionalTypeBoundsExpectation(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeBoundsExpectation.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeBoundsExpectation.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeBoundsExpectation.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-@dataclass
-class WindowPredicate:
-    def __init__(self, *, exists:typing.Optional[bool], bounds:typing.Optional[BoundsExpectation]):
-        self.exists = exists
-        self.bounds = bounds
-
-
-
-
-    def __str__(self):
-        return "WindowPredicate(exists={}, bounds={})".format(self.exists, self.bounds)
-    def __eq__(self, other):
-        if self.exists != other.exists:
-            return False
-        if self.bounds != other.bounds:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeWindowPredicate(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return WindowPredicate(
-            exists=_UniffiFfiConverterOptionalBoolean.read(buf),
-            bounds=_UniffiFfiConverterOptionalTypeBoundsExpectation.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterOptionalBoolean.check_lower(value.exists)
-        _UniffiFfiConverterOptionalTypeBoundsExpectation.check_lower(value.bounds)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterOptionalBoolean.write(value.exists, buf)
-        _UniffiFfiConverterOptionalTypeBoundsExpectation.write(value.bounds, buf)
-
-class _UniffiFfiConverterOptionalTypeWindowPredicate(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeWindowPredicate.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeWindowPredicate.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeWindowPredicate.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterOptionalTypeElementPredicate(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterTypeElementPredicate.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterTypeElementPredicate.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterTypeElementPredicate.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-@dataclass
-class StatePredicate:
-    def __init__(self, *, window:typing.Optional[WindowPredicate], element:typing.Optional[ElementPredicate]):
-        self.window = window
-        self.element = element
-
-
-
-
-    def __str__(self):
-        return "StatePredicate(window={}, element={})".format(self.window, self.element)
-    def __eq__(self, other):
-        if self.window != other.window:
-            return False
-        if self.element != other.element:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeStatePredicate(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return StatePredicate(
-            window=_UniffiFfiConverterOptionalTypeWindowPredicate.read(buf),
-            element=_UniffiFfiConverterOptionalTypeElementPredicate.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterOptionalTypeWindowPredicate.check_lower(value.window)
-        _UniffiFfiConverterOptionalTypeElementPredicate.check_lower(value.element)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterOptionalTypeWindowPredicate.write(value.window, buf)
-        _UniffiFfiConverterOptionalTypeElementPredicate.write(value.element, buf)
 
 @dataclass
 class TypeTextInput:
@@ -7533,172 +5988,6 @@ class _UniffiFfiConverterTypeTypeTextInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterString.write(value.text, buf)
         _UniffiFfiConverterOptionalTypeActionTarget.write(value.target, buf)
         _UniffiFfiConverterOptionalString.write(value.session, buf)
-
-class _UniffiFfiConverterSequenceTypeStatePredicate(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        for item in value:
-            _UniffiFfiConverterTypeStatePredicate.check_lower(item)
-
-    @classmethod
-    def write(cls, value, buf):
-        items = len(value)
-        buf.write_i32(items)
-        for item in value:
-            _UniffiFfiConverterTypeStatePredicate.write(item, buf)
-
-    @classmethod
-    def read(cls, buf):
-        count = buf.read_i32()
-        if count < 0:
-            raise InternalError("Unexpected negative sequence length")
-
-        return [
-            _UniffiFfiConverterTypeStatePredicate.read(buf) for i in range(count)
-        ]
-
-@dataclass
-class VerifyStateInput:
-    def __init__(self, *, pid:int, window_id:int, expect:typing.List[StatePredicate], session:typing.Optional[str], timeout_ms:typing.Optional[int], stable_samples:typing.Optional[int], include_screenshot:typing.Optional[bool]):
-        self.pid = pid
-        self.window_id = window_id
-        self.expect = expect
-        self.session = session
-        self.timeout_ms = timeout_ms
-        self.stable_samples = stable_samples
-        self.include_screenshot = include_screenshot
-
-
-
-
-    def __str__(self):
-        return "VerifyStateInput(pid={}, window_id={}, expect={}, session={}, timeout_ms={}, stable_samples={}, include_screenshot={})".format(self.pid, self.window_id, self.expect, self.session, self.timeout_ms, self.stable_samples, self.include_screenshot)
-    def __eq__(self, other):
-        if self.pid != other.pid:
-            return False
-        if self.window_id != other.window_id:
-            return False
-        if self.expect != other.expect:
-            return False
-        if self.session != other.session:
-            return False
-        if self.timeout_ms != other.timeout_ms:
-            return False
-        if self.stable_samples != other.stable_samples:
-            return False
-        if self.include_screenshot != other.include_screenshot:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeVerifyStateInput(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return VerifyStateInput(
-            pid=_UniffiFfiConverterInt64.read(buf),
-            window_id=_UniffiFfiConverterUInt64.read(buf),
-            expect=_UniffiFfiConverterSequenceTypeStatePredicate.read(buf),
-            session=_UniffiFfiConverterOptionalString.read(buf),
-            timeout_ms=_UniffiFfiConverterOptionalUInt64.read(buf),
-            stable_samples=_UniffiFfiConverterOptionalUInt64.read(buf),
-            include_screenshot=_UniffiFfiConverterOptionalBoolean.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterInt64.check_lower(value.pid)
-        _UniffiFfiConverterUInt64.check_lower(value.window_id)
-        _UniffiFfiConverterSequenceTypeStatePredicate.check_lower(value.expect)
-        _UniffiFfiConverterOptionalString.check_lower(value.session)
-        _UniffiFfiConverterOptionalUInt64.check_lower(value.timeout_ms)
-        _UniffiFfiConverterOptionalUInt64.check_lower(value.stable_samples)
-        _UniffiFfiConverterOptionalBoolean.check_lower(value.include_screenshot)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterInt64.write(value.pid, buf)
-        _UniffiFfiConverterUInt64.write(value.window_id, buf)
-        _UniffiFfiConverterSequenceTypeStatePredicate.write(value.expect, buf)
-        _UniffiFfiConverterOptionalString.write(value.session, buf)
-        _UniffiFfiConverterOptionalUInt64.write(value.timeout_ms, buf)
-        _UniffiFfiConverterOptionalUInt64.write(value.stable_samples, buf)
-        _UniffiFfiConverterOptionalBoolean.write(value.include_screenshot, buf)
-
-class _UniffiFfiConverterSequenceTypePredicateOutcome(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        for item in value:
-            _UniffiFfiConverterTypePredicateOutcome.check_lower(item)
-
-    @classmethod
-    def write(cls, value, buf):
-        items = len(value)
-        buf.write_i32(items)
-        for item in value:
-            _UniffiFfiConverterTypePredicateOutcome.write(item, buf)
-
-    @classmethod
-    def read(cls, buf):
-        count = buf.read_i32()
-        if count < 0:
-            raise InternalError("Unexpected negative sequence length")
-
-        return [
-            _UniffiFfiConverterTypePredicateOutcome.read(buf) for i in range(count)
-        ]
-
-@dataclass
-class VerifyStateOutput:
-    def __init__(self, *, status:VerificationStatus, stable:bool, elapsed_ms:int, samples:int, predicates:typing.List[PredicateOutcome]):
-        self.status = status
-        self.stable = stable
-        self.elapsed_ms = elapsed_ms
-        self.samples = samples
-        self.predicates = predicates
-
-
-
-
-    def __str__(self):
-        return "VerifyStateOutput(status={}, stable={}, elapsed_ms={}, samples={}, predicates={})".format(self.status, self.stable, self.elapsed_ms, self.samples, self.predicates)
-    def __eq__(self, other):
-        if self.status != other.status:
-            return False
-        if self.stable != other.stable:
-            return False
-        if self.elapsed_ms != other.elapsed_ms:
-            return False
-        if self.samples != other.samples:
-            return False
-        if self.predicates != other.predicates:
-            return False
-        return True
-
-class _UniffiFfiConverterTypeVerifyStateOutput(_UniffiConverterRustBuffer):
-    @staticmethod
-    def read(buf):
-        return VerifyStateOutput(
-            status=_UniffiFfiConverterTypeVerificationStatus.read(buf),
-            stable=_UniffiFfiConverterBoolean.read(buf),
-            elapsed_ms=_UniffiFfiConverterUInt64.read(buf),
-            samples=_UniffiFfiConverterUInt64.read(buf),
-            predicates=_UniffiFfiConverterSequenceTypePredicateOutcome.read(buf),
-        )
-
-    @staticmethod
-    def check_lower(value):
-        _UniffiFfiConverterTypeVerificationStatus.check_lower(value.status)
-        _UniffiFfiConverterBoolean.check_lower(value.stable)
-        _UniffiFfiConverterUInt64.check_lower(value.elapsed_ms)
-        _UniffiFfiConverterUInt64.check_lower(value.samples)
-        _UniffiFfiConverterSequenceTypePredicateOutcome.check_lower(value.predicates)
-
-    @staticmethod
-    def write(value, buf):
-        _UniffiFfiConverterTypeVerificationStatus.write(value.status, buf)
-        _UniffiFfiConverterBoolean.write(value.stable, buf)
-        _UniffiFfiConverterUInt64.write(value.elapsed_ms, buf)
-        _UniffiFfiConverterUInt64.write(value.samples, buf)
-        _UniffiFfiConverterSequenceTypePredicateOutcome.write(value.predicates, buf)
 
 
 
@@ -8642,6 +6931,126 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
 
 
 
+class CursorAction(enum.Enum):
+
+    IDLE = 0
+
+    OBSERVE = 1
+
+    CLICK = 2
+
+    DRAG = 3
+
+    SCROLL = 4
+
+    TEXT = 5
+
+    KEY = 6
+
+    NAVIGATE = 7
+
+    APP = 8
+
+    TRANSFER = 9
+
+    RECORD = 10
+
+    SYSTEM = 11
+
+
+
+class _UniffiFfiConverterTypeCursorAction(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return CursorAction.IDLE
+        if variant == 2:
+            return CursorAction.OBSERVE
+        if variant == 3:
+            return CursorAction.CLICK
+        if variant == 4:
+            return CursorAction.DRAG
+        if variant == 5:
+            return CursorAction.SCROLL
+        if variant == 6:
+            return CursorAction.TEXT
+        if variant == 7:
+            return CursorAction.KEY
+        if variant == 8:
+            return CursorAction.NAVIGATE
+        if variant == 9:
+            return CursorAction.APP
+        if variant == 10:
+            return CursorAction.TRANSFER
+        if variant == 11:
+            return CursorAction.RECORD
+        if variant == 12:
+            return CursorAction.SYSTEM
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == CursorAction.IDLE:
+            return
+        if value == CursorAction.OBSERVE:
+            return
+        if value == CursorAction.CLICK:
+            return
+        if value == CursorAction.DRAG:
+            return
+        if value == CursorAction.SCROLL:
+            return
+        if value == CursorAction.TEXT:
+            return
+        if value == CursorAction.KEY:
+            return
+        if value == CursorAction.NAVIGATE:
+            return
+        if value == CursorAction.APP:
+            return
+        if value == CursorAction.TRANSFER:
+            return
+        if value == CursorAction.RECORD:
+            return
+        if value == CursorAction.SYSTEM:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == CursorAction.IDLE:
+            buf.write_i32(1)
+        if value == CursorAction.OBSERVE:
+            buf.write_i32(2)
+        if value == CursorAction.CLICK:
+            buf.write_i32(3)
+        if value == CursorAction.DRAG:
+            buf.write_i32(4)
+        if value == CursorAction.SCROLL:
+            buf.write_i32(5)
+        if value == CursorAction.TEXT:
+            buf.write_i32(6)
+        if value == CursorAction.KEY:
+            buf.write_i32(7)
+        if value == CursorAction.NAVIGATE:
+            buf.write_i32(8)
+        if value == CursorAction.APP:
+            buf.write_i32(9)
+        if value == CursorAction.TRANSFER:
+            buf.write_i32(10)
+        if value == CursorAction.RECORD:
+            buf.write_i32(11)
+        if value == CursorAction.SYSTEM:
+            buf.write_i32(12)
+
+
+
+
+
+
+
+
 class Platform(enum.Enum):
 
     MACOS = 0
@@ -8711,11 +7120,6 @@ __all__ = [
     "ClickPosition",
     "InputDeliveryMode",
     "ClickButton",
-    "CursorEffectSetting",
-    "CursorMotionStyle",
-    "CursorMotionTiming",
-    "CursorReducedMotion",
-    "CursorAction",
     "DesktopMetadata",
     "SessionLifecycleState",
     "SessionClientKindOutput",
@@ -8723,12 +7127,11 @@ __all__ = [
     "VisualRegionKind",
     "VisualCaptureSource",
     "VisualActionCoordinateSpace",
-    "VerificationStatus",
-    "UnknownReason",
     "ScrollDirection",
     "ScrollBy",
     "VisualParseErrorCode",
     "CheckedState",
+    "CursorAction",
     "Platform",
     "ActionDelivery",
     "ActionError",
@@ -8737,7 +7140,6 @@ __all__ = [
     "ActionNextCall",
     "ActionResult",
     "AppInfo",
-    "BoundsExpectation",
     "ClickInput",
     "ClipboardReadInput",
     "ClipboardReadOutput",
@@ -8745,19 +7147,10 @@ __all__ = [
     "ClipboardWriteOutput",
     "CursorBadgeOutput",
     "CursorBadgeSelection",
-    "CursorMotionEffects",
-    "CursorMotionEffectsOutput",
-    "CursorMotionOutput",
-    "CursorMotionSelection",
     "CursorPointOutput",
-    "CursorThemeOutput",
-    "CursorThemeSelection",
-    "CursorVisualOutput",
     "DragInput",
     "ElementCustomAction",
     "ElementFrame",
-    "ElementSelector",
-    "ElementPredicate",
     "EndSessionInput",
     "EndSessionOutput",
     "GetAgentCursorStateInput",
@@ -8765,6 +7158,7 @@ __all__ = [
     "GetDesktopStateInput",
     "GetSessionInput",
     "GetWindowStateInput",
+    "HoverInput",
     "InvokeMenuInput",
     "ListAppsInput",
     "ListAppsOutput",
@@ -8785,7 +7179,6 @@ __all__ = [
     "VisualParseWarning",
     "VisualParseTiming",
     "ParseVisualRegionsOutput",
-    "PredicateOutcome",
     "PressKeyInput",
     "ScrollInput",
     "SessionStateOutput",
@@ -8795,11 +7188,7 @@ __all__ = [
     "SnapshotImage",
     "StartSessionInput",
     "StartSessionOutput",
-    "WindowPredicate",
-    "StatePredicate",
     "TypeTextInput",
-    "VerifyStateInput",
-    "VerifyStateOutput",
     "VisualParseError",
     "WindowElement",
     "WindowObservation",

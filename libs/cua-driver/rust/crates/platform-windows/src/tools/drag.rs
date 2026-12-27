@@ -1,118 +1,44 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::{ClickButton, DragInput};
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
+    action_record::{ActionTransport, ActualDelivery},
+    os_backend::{DeliveryOutcome, Refusal},
 };
-use serde_json::{json, Value};
-use std::sync::Arc;
+use serde_json::json;
 
-use super::impl_::{
-    bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key, screenshot_scale,
-    ToolState,
-};
+#[cfg(test)]
+use super::impl_::ToolState;
+use super::impl_::{bitmap_to_screen, pin_overlay_above, resolve_cursor_key, screenshot_scale};
 
-async fn track_overlay_drag(
-    key: String,
-    from: (f64, f64),
-    to: (f64, f64),
-    duration_ms: u64,
-    steps: usize,
-) {
-    if key.is_empty() || !crate::overlay::is_enabled(&key) {
-        return;
-    }
-    crate::overlay::send_command(
-        key.clone(),
-        cursor_overlay::OverlayCommand::SetPressed(true),
-    );
-    let steps = steps.max(1);
-    let step_delay = std::time::Duration::from_millis(duration_ms / steps as u64);
-    for index in 0..=steps {
-        let t = index as f64 / steps as f64;
-        let x = from.0 + (to.0 - from.0) * t;
-        let y = from.1 + (to.1 - from.1) * t;
-        crate::overlay::send_command(key.clone(), cursor_overlay::track_pointer_command(x, y));
-        if index < steps && !step_delay.is_zero() {
-            tokio::time::sleep(step_delay).await;
-        }
-    }
-    crate::overlay::send_command(key, cursor_overlay::OverlayCommand::SetPressed(false));
-}
-
-// ── drag ─────────────────────────────────────────────────────────────────────
-
-pub struct DragTool {
-    pub(crate) state: Arc<ToolState>,
-}
-
-static DRAG_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for DragTool {
-    fn def(&self) -> &ToolDef {
-        DRAG_DEF.get_or_init(|| ToolDef {
-            name: "drag".into(),
-            description: "Drag between window screenshot points. Background \
-                title-bar moves, border resizes and modified drags return background_unavailable. \
-                Foreground activates the window and refuses with foreground_unavailable if the start is \
-                still covered. Foreground and desktop drags use SendInput to hold modifiers through \
-                release.".into(),
-            input_schema: json!({"type":"object","required":["from_x","from_y","to_x","to_y"],"properties":{
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id for screen-absolute coordinates."},
-                "pid":{"type":"integer","description":"Target process ID."},
-                "window_id":{"type":"integer","description":"Target window handle (HWND). Optional — driver picks frontmost window of pid when omitted."},
-                "from_x":{"type":"number","description":"Drag-start X in window-local screenshot pixels."},
-                "from_y":{"type":"number","description":"Drag-start Y in window-local screenshot pixels."},
-                "to_x":{"type":"number","description":"Drag-end X in window-local screenshot pixels."},
-                "to_y":{"type":"number","description":"Drag-end Y in window-local screenshot pixels."},
-                "duration_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"Wall-clock duration of drag path. Default: 500."},
-                "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Number of intermediate WM_MOUSEMOVE events. Default: 20."},
-                "modifier": cua_driver_core::tool_schema::modifier_schema(),
-                "button": cua_driver_core::tool_schema::button_schema(),
-                "delivery_mode": crate::input::delivery::delivery_mode_schema()
-            },"additionalProperties":false}),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
-    }
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl super::backend::Native {
+    pub(super) async fn deliver_drag(
+        &self,
+        drag: cua_driver_core::os_backend::Drag,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        let cua_driver_core::os_backend::Drag {
+            call,
+            pid,
+            window_id,
+            points,
+            button: button_str,
+            modifiers,
+            duration_ms,
+            steps,
+        } = drag;
+        let delivery = call.delivery;
+        let [(from_x, from_y), (to_x, to_y)] = points;
         use crate::input::delivery::{DeliveryMode, EventKind};
-        use cua_driver_core::tool_args::ArgsExt;
-        let cursor_key = resolve_cursor_key(&args);
-        if args.get("scope").and_then(Value::as_str) == Some("desktop")
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none()
-        {
-            let input = match parse_typed_projection::<DragInput>("drag", &args) {
-                Ok(input) => input,
-                Err(error) => return error,
-            };
-            let from_x = input.from_x as i32;
-            let from_y = input.from_y as i32;
-            let to_x = input.to_x as i32;
-            let to_y = input.to_y as i32;
-            let duration_ms = input.duration_ms.unwrap_or(500);
-            let steps = input.steps.unwrap_or(20) as usize;
-            let button = input.button.unwrap_or(ClickButton::Left).as_str();
-            let modifiers = input.modifier.unwrap_or_default();
-            // Issue #5783: resolve the window that actually owns the drag
-            // start point instead of the foreground window. A desktop-scope
-            // drag is coordinate-routed, so the pointer press lands on
-            // whatever sits under (from_x, from_y). For a `WS_EX_NOACTIVATE`
-            // overlay (Wails floating ball) the foreground window is never
-            // the ball at all, so a foreground-based target would always be
-            // a different window and the drag could never move it. Mirror
-            // the desktop click path, which resolves the root window under
-            // the point via WindowFromPoint.
+        let cursor_key = resolve_cursor_key(&call);
+        let button = button_str;
+        let Some(pid) = pid else {
+            let (from_x, from_y, to_x, to_y) =
+                (from_x as i32, from_y as i32, to_x as i32, to_y as i32);
             let hwnd = match crate::input::mouse::window_root_at_point(from_x, from_y) {
                 Ok(hwnd) => hwnd,
-                Err(error) => return ToolResult::error(error.to_string()),
+                Err(error) => return Err(Refusal::failed(error.to_string())),
             };
             let native_drag = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
@@ -124,12 +50,12 @@ impl Tool for DragTool {
                     to_y,
                     duration_ms,
                     steps,
-                    button,
+                    &button,
                     &modifier_refs,
                 )
             });
-            let visual_drag = track_overlay_drag(
-                cursor_key.clone(),
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_key,
                 (f64::from(from_x), f64::from(from_y)),
                 (f64::from(to_x), f64::from(to_y)),
                 duration_ms,
@@ -137,93 +63,34 @@ impl Tool for DragTool {
             );
             let (native_drag, ()) = tokio::join!(native_drag, visual_drag);
             return match native_drag {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y}) (scope:desktop)."
-                ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput",
-                    "from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y},
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("desktop drag task failed: {error}")),
+                Ok(Ok(())) => Ok(DeliveryOutcome::untargeted(
+                    ActionTransport::WindowsSendInput,
+                    format!(
+                        "Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y}) (scope:desktop)."
+                    ),
+                )),
+                Ok(Err(error)) => Err(Refusal::failed(error.to_string())),
+                Err(error) => Err(Refusal::failed(format!(
+                    "desktop drag task failed: {error}"
+                ))),
             };
-        }
-        // Swift error wording 1:1.
-        let raw_pid = match args.get("pid").and_then(|v| v.as_i64()) {
-            Some(p) => p,
-            None => return ToolResult::error("Missing required integer field pid."),
         };
-        let pid = raw_pid as u32;
-        let delivery = DeliveryMode::from_args(&args);
-        let modifiers: Vec<String> = args.str_array("modifier");
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
-            return ToolResult::error(
+            return Err(Refusal::other(
+                "background_unavailable",
                 "drag modifiers require delivery_mode:\"foreground\" on Windows; posted \
                  messages and pen injection cannot carry live modifier-key state",
-            )
-            .with_structured(json!({
-                "code": "background_unavailable",
-                "effect": "refused",
-                "escalation": {
+                json!({"effect": "refused", "escalation": {
                     "recommended": "foreground",
                     "reason": "Windows modifier drags require SendInput so the target observes live modifier state"
-                }
-            }));
+                }}),
+            ));
         }
 
-        // Accepts numeric JSON as either float or integer — coerce both to f64.
-        let coerce = |key: &str| -> Option<f64> {
-            args.opt_f64(key)
-                .or_else(|| args.opt_i64(key).map(|i| i as f64))
-        };
-        let from_x_opt = coerce("from_x");
-        let from_y_opt = coerce("from_y");
-        let to_x_opt = coerce("to_x");
-        let to_y_opt = coerce("to_y");
-        let (mut from_x, mut from_y, mut to_x, mut to_y) =
-            match (from_x_opt, from_y_opt, to_x_opt, to_y_opt) {
-                (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
-                _ => {
-                    return ToolResult::error(
-                        "from_x, from_y, to_x, and to_y are all required (window-local pixels).",
-                    )
-                }
-            };
-
-        let hwnd_opt = args.opt_u64("window_id");
-        let duration_ms = args.u64_or("duration_ms", 500);
-        let steps = args.u64_or("steps", 20) as usize;
-        let button = args.str_or("button", "left");
-
-        {
-            let ratio = match screenshot_scale(&self.state, &args, pid, hwnd_opt) {
-                Ok(ratio) => ratio,
-                Err(refusal) => return refusal,
-            };
-            from_x *= ratio;
-            from_y *= ratio;
-            to_x *= ratio;
-            to_y *= ratio;
-        }
-
-        let hwnd = match hwnd_opt {
-            Some(h) => h,
-            None => {
-                let windows = spawn_blocking(move || crate::win32::list_windows(Some(pid)))
-                    .await
-                    .unwrap_or_default();
-                match windows.first() {
-                    Some(w) => w.hwnd,
-                    None => {
-                        return ToolResult::error(format!(
-                            "No windows found for pid {pid}. Provide window_id."
-                        ))
-                    }
-                }
-            }
-        };
-
+        let ratio = screenshot_scale(&self.state, &call, pid, window_id)?;
+        let [(from_x, from_y), (to_x, to_y)] =
+            cua_driver_core::os_backend::scale_points(points, ratio);
+        let hwnd = super::impl_::input_window(pid, window_id).await?;
         // Compute screen-coord endpoints. Same correction as the click
         // tools — bitmap pixels are anchored to the DWM-frame top-left,
         // not the client area top-left (see `bitmap_to_screen` doc).
@@ -246,10 +113,10 @@ impl Tool for DragTool {
                     .await
                     .unwrap_or(false);
             if is_winui3 {
-                return crate::input::delivery::background_unavailable_error(
+                return Err(crate::input::delivery::background_unavailable_error(
                     hwnd,
                     EventKind::MouseMove,
-                );
+                ));
             }
         }
 
@@ -265,17 +132,15 @@ impl Tool for DragTool {
             let target = hwnd;
             let btn = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+            self.state
+                .cursor_registry
+                .aim(&cursor_key, sx_from as f64, sy_from as f64);
             if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
-                return refusal;
+                return Err(refusal);
             }
-            crate::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: sx_from as f64,
-                    y: sy_from as f64,
-                },
-            );
+            self.state
+                .cursor_registry
+                .click(&cursor_key, sx_from as f64, sy_from as f64);
             let inj = spawn_blocking(move || {
                 crate::input::inject::inject_drag_screen(
                     target,
@@ -287,8 +152,8 @@ impl Tool for DragTool {
                     &btn,
                 )
             });
-            let visual_drag = track_overlay_drag(
-                cursor_key.clone(),
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_key,
                 (f64::from(sx_from), f64::from(sy_from)),
                 (f64::from(sx_to), f64::from(sy_to)),
                 duration_ms,
@@ -296,17 +161,21 @@ impl Tool for DragTool {
             );
             let (inj, ()) = tokio::join!(inj, visual_drag);
             return match inj {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent drag via synthetic-pen injection on pid {raw_pid} \
+                Ok(Ok(())) => Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsTargetedInjection,
+                    ActualDelivery::Unknown,
+                    format!(
+                        "✅ Sent drag via synthetic-pen injection on pid {pid} \
                          from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                          (delivery_mode:background, PostMessage would have been dropped)."
+                    ),
                 )),
-                Ok(Err(e)) => crate::input::delivery::background_injection_error(
+                Ok(Err(e)) => Err(crate::input::delivery::background_injection_error(
                     hwnd,
                     EventKind::MouseMove,
                     &e,
-                ),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                )),
+                Err(e) => Err(Refusal::task(e)),
             };
         }
         // delivery_mode:"foreground" — SendInput-based drag. Required for WPF
@@ -332,8 +201,8 @@ impl Tool for DragTool {
                     &modifier_refs,
                 )
             });
-            let visual_drag = track_overlay_drag(
-                cursor_key.clone(),
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_key,
                 (f64::from(sx_from), f64::from(sy_from)),
                 (f64::from(sx_to), f64::from(sy_to)),
                 duration_ms,
@@ -346,27 +215,17 @@ impl Tool for DragTool {
                 format!(" ({} button)", button)
             };
             return match send_result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent drag{button_suffix} via SendInput on pid {raw_pid} \
+                Ok(Ok(())) => Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsSendInput,
+                    delivery,
+                    format!(
+                        "✅ Sent drag{button_suffix} via SendInput on pid {pid} \
                      from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                      in {duration_ms}ms / {steps} steps (delivery_mode:foreground)."
+                    ),
                 )),
-                Ok(Err(e)) => {
-                    let message = e.to_string();
-                    if message.starts_with("foreground_unavailable:") {
-                        // Nothing was sent; give callers the structured code
-                        // and its recovery hint rather than bare text.
-                        ToolResult::error(message).with_structured(json!({
-                            "code": "foreground_unavailable",
-                            "effect": "refused",
-                            "pid": raw_pid,
-                            "window_id": hwnd,
-                        }))
-                    } else {
-                        ToolResult::error(message)
-                    }
-                }
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                Ok(Err(e)) => Err(foreground_input_error(e, hwnd)),
+                Err(e) => Err(Refusal::task(e)),
             };
         }
 
@@ -385,14 +244,16 @@ impl Tool for DragTool {
         .ok()
         .flatten();
         if let Some(region) = nc_hit {
-            return crate::input::delivery::background_unavailable_error_with_cause(
-                hwnd,
-                EventKind::MouseMove,
-                format!(
-                    "the drag starts on the window's {region} (WM_NCHITTEST), and moving \
+            return Err(
+                crate::input::delivery::background_unavailable_error_with_cause(
+                    hwnd,
+                    EventKind::MouseMove,
+                    format!(
+                        "the drag starts on the window's {region} (WM_NCHITTEST), and moving \
                      or resizing a top-level window requires the OS interactive \
                      move/resize loop, which posted mouse messages cannot drive. \
                      Re-issue the same drag with delivery_mode:\"foreground\"."
+                    ),
                 ),
             );
         }
@@ -406,17 +267,15 @@ impl Tool for DragTool {
         // Move the agent cursor to the drag-start, show the press state, and
         // track the same interpolated step count and duration while the
         // posted-message drag runs.
-        overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+        self.state
+            .cursor_registry
+            .aim(&cursor_key, sx_from as f64, sy_from as f64);
         if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
-            return refusal;
+            return Err(refusal);
         }
-        crate::overlay::send_command(
-            cursor_key.clone(),
-            cursor_overlay::OverlayCommand::ClickPulse {
-                x: sx_from as f64,
-                y: sy_from as f64,
-            },
-        );
+        self.state
+            .cursor_registry
+            .click(&cursor_key, sx_from as f64, sy_from as f64);
 
         let button_c = button.clone();
         let result = spawn_blocking(move || {
@@ -434,8 +293,8 @@ impl Tool for DragTool {
                 &button_c,
             )
         });
-        let visual_drag = track_overlay_drag(
-            cursor_key.clone(),
+        let visual_drag = self.state.cursor_registry.drag(
+            &cursor_key,
             (f64::from(sx_from), f64::from(sy_from)),
             (f64::from(sx_to), f64::from(sy_to)),
             duration_ms,
@@ -451,23 +310,26 @@ impl Tool for DragTool {
                 } else {
                     format!(" ({} button)", button)
                 };
-                ToolResult::text(format!(
-                    "✅ Posted drag{button_suffix} to pid {raw_pid} \
+                Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsTargetedInjection,
+                    ActualDelivery::Unknown,
+                    format!(
+                        "✅ Posted drag{button_suffix} to pid {pid} \
                      from window-pixel ({}, {}) → ({}, {}), \
                      screen ({sx_from}, {sy_from}) → ({sx_to}, {sy_to}) \
                      in {duration_ms}ms / {steps} steps.",
-                    from_x as i32, from_y as i32, to_x as i32, to_y as i32,
+                        from_x as i32, from_y as i32, to_x as i32, to_y as i32,
+                    ),
                 ))
             }
-            Ok(Err(e)) => ToolResult::error(e.to_string()),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+            Ok(Err(e)) => Err(Refusal::failed(e.to_string())),
+            Err(e) => Err(Refusal::task(e)),
         }
     }
 }
 
 #[cfg(test)]
 mod drag_modifier_tests {
-    use super::DragTool;
     use cua_driver_core::tool::Tool;
     use serde_json::json;
 
@@ -476,9 +338,7 @@ mod drag_modifier_tests {
     // lookup or input, so an unknown pid never reaches the OS.
     #[tokio::test]
     async fn background_drag_with_modifiers_is_refused_before_input() {
-        let tool = DragTool {
-            state: super::ToolState::new(None),
-        };
+        let tool = super::ToolState::new(None).tool(cua_driver_core::os_backend::Operation::Drag);
         for delivery in [json!(null), json!("background")] {
             let mut args = json!({
                 "pid": 0x7fff_fff0_i64,

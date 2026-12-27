@@ -159,6 +159,12 @@ pub(super) struct PeerState {
     pub tail: Pos,
     /// Owner's view: the replica has applied through this.
     pub acked: Pos,
+    /// The newest position it has acknowledged since its link came up.
+    /// `acked` can move back (a heartbeat handled late, a machine putting
+    /// itself right); this does not, so an old answer never looks new.
+    pub answered: Pos,
+    /// The volume it last said it belongs to (empty until it says).
+    pub lineage: String,
     pub pending: u64,
     pub problem: Option<String>,
     /// When the detector last turned alive and stayed so.
@@ -179,11 +185,33 @@ pub(super) struct PeerState {
     /// When that run of refusals began.
     pub first_refusal: Option<Instant>,
     /// How long its acknowledgements take (a moving average, ms): a machine
-    /// that takes longer than half the wait is not waited for.
-    pub ack_rtt_ms: f64,
+    /// that takes longer than half the wait is not waited for. `None` until
+    /// an acknowledgement is timed or after resetting on reconnect/lineage change.
+    pub ack_rtt_ms: Option<f64>,
     /// Writes in a row that waited for its acknowledgement in vain: a
     /// machine that does not answer is not waited for until it does.
     pub missed_acks: u32,
+}
+
+impl PeerState {
+    /// The machine says it has applied through `applied`; returns whether
+    /// that is news. Only news counts as an answer: a repeated or late
+    /// acknowledgement says nothing about the writes it has not answered.
+    pub(super) fn answer(&mut self, applied: Pos) -> bool {
+        let news = applied > self.answered;
+        if news {
+            self.answered = applied;
+            self.missed_acks = 0;
+        }
+        news
+    }
+
+    /// Whether the machine belongs to another volume than `mine`. Until it
+    /// joins this one, nothing here is meant for it, and its eras are of no
+    /// concern to this volume.
+    pub(super) fn other_lineage(&self, mine: &str) -> bool {
+        !self.lineage.is_empty() && self.lineage != mine
+    }
 }
 
 pub(super) struct State {
@@ -198,12 +226,9 @@ pub(super) struct State {
     pub handbacks: u64,
     pub fenced_writes: u64,
     pub conflict_copies: u64,
-    /// Our own recent writes by position, for the read-your-writes wait.
     pub healthy: bool,
     /// When a local operation last needed to order a write itself.
     pub authority_wanted: Option<Instant>,
-    /// When each recent record was written here (to time acknowledgements).
-    pub written_at: std::collections::BTreeMap<Pos, Instant>,
 }
 
 #[derive(Default)]
@@ -231,6 +256,8 @@ pub(super) struct Inner {
     /// machine said goodbye).
     pub tick_wake: Notify,
     pub acks: watch::Sender<u64>,
+    /// Writes that had to wait for another machine's copy.
+    pub ack_waits: AtomicU64,
     pub applied_tx: watch::Sender<Pos>,
     pub closed: AtomicBool,
     pub frozen: watch::Sender<bool>,
@@ -351,7 +378,6 @@ impl ReplicaNode {
                 conflict_copies: 0,
                 healthy: true,
                 authority_wanted: None,
-                written_at: Default::default(),
             }),
             gate: tokio::sync::Mutex::new(()),
             links: Mutex::new(HashMap::new()),
@@ -359,6 +385,7 @@ impl ReplicaNode {
             wake: Notify::new(),
             tick_wake: Notify::new(),
             acks,
+            ack_waits: AtomicU64::new(0),
             applied_tx,
             closed: AtomicBool::new(false),
             frozen,
@@ -557,6 +584,12 @@ impl ReplicaNode {
         )
     }
 
+    /// Writes that waited for another machine's copy so far, whether or not
+    /// it came.
+    pub fn ack_waits(&self) -> u64 {
+        self.inner.ack_waits.load(Ordering::Relaxed)
+    }
+
     /// What this machine's log and outbox know about `key` (for a failure's
     /// report).
     pub async fn debug_key(&self, key: &str) -> String {
@@ -727,6 +760,8 @@ impl Inner {
             applied: Pos::ZERO,
             tail: Pos::ZERO,
             acked: Pos::ZERO,
+            answered: Pos::ZERO,
+            lineage: String::new(),
             pending: 0,
             problem: None,
             alive_since: None,
@@ -741,7 +776,7 @@ impl Inner {
             missed_acks: 0,
             refusals: 0,
             first_refusal: None,
-            ack_rtt_ms: 0.0,
+            ack_rtt_ms: None,
         })
     }
 
@@ -905,9 +940,14 @@ impl Inner {
             },
         );
         *link.hello.lock().expect("hello") = Some(h.clone());
+        // Shipping starts as soon as the link is registered, so what the
+        // hello says (which volume, how far) must be known before.
+        if chan == Chan::Control {
+            me.peer_up(h).await;
+        }
         me.register(&link);
         if chan == Chan::Control {
-            me.peer_up(&link, h).await;
+            me.wake.notify_one();
         }
         Ok(link)
     }
@@ -968,9 +1008,14 @@ impl Inner {
             move |l| me2.unregister(&l),
         );
         *link.hello.lock().expect("hello") = Some(h.clone());
+        // As in `handshake`: the hello first, then the link.
+        let control = h.chan == Chan::Control;
+        if control {
+            self.peer_up(h).await;
+        }
         self.register(&link);
-        if h.chan == Chan::Control {
-            self.peer_up(&link, h).await;
+        if control {
+            self.wake.notify_one();
         }
         Ok(())
     }
@@ -986,8 +1031,9 @@ impl Inner {
         self.handshake(stream, chan, true, Some(peer)).await
     }
 
-    /// A control link came up (either direction).
-    async fn peer_up(self: &Arc<Self>, _link: &Arc<Link>, h: Hello) {
+    /// A control link came up (either direction); the caller registers it
+    /// afterwards.
+    pub(super) async fn peer_up(self: &Arc<Self>, h: Hello) {
         let now = Instant::now();
         let mut reconcile = false;
         let mut join = false;
@@ -1019,6 +1065,7 @@ impl Inner {
             p.det.arrival(now);
             p.facts = h.facts.clone();
             p.heard_ms = self.wall_ms();
+            p.lineage = h.lineage.clone();
             p.applied = h.applied;
             p.tail = h.tail;
             // What a machine of another volume has applied says nothing
@@ -1028,7 +1075,9 @@ impl Inner {
             } else {
                 divergence.unwrap_or(h.applied)
             };
+            p.answered = p.acked;
             p.missed_acks = 0;
+            p.ack_rtt_ms = None;
             p.backoff = self.cfg.dial_backoff_min;
             p.dialing = false;
             let _ = owner_now;
@@ -1045,7 +1094,6 @@ impl Inner {
             let me = self.clone();
             tokio::spawn(async move { me.reconcile_eras().await });
         }
-        self.wake.notify_one();
     }
 
     /// Frame dispatch.
@@ -1125,6 +1173,7 @@ impl Inner {
         let now = Instant::now();
         let mut reconcile = false;
         let mut join: Option<Hello> = None;
+        let joined_us;
         {
             let mut st = self.st.lock().await;
             if !b.lineage.is_empty() && b.lineage != st.eras.lineage {
@@ -1156,7 +1205,14 @@ impl Inner {
                 m.last_seen_ms = self.wall_ms();
             }
             let wall = self.wall_ms();
+            let mine = st.eras.lineage.clone();
             let p = self.peer_state(&mut st, peer);
+            let was_other_lineage = p.other_lineage(&mine);
+            if !b.lineage.is_empty() {
+                p.lineage = b.lineage;
+            }
+            let other_lineage = p.other_lineage(&mine);
+            joined_us = was_other_lineage && !other_lineage;
             p.det.arrival(now);
             p.facts = b.facts;
             p.applied = b.applied;
@@ -1167,10 +1223,18 @@ impl Inner {
             // The beat is the machine's own account of how far it got
             // (it moves back when the machine puts itself right after a
             // takeover, or starts over after joining another volume).
-            if b.applied > p.acked {
-                p.missed_acks = 0;
+            // What a machine of another volume has applied says nothing
+            // about this one.
+            if other_lineage {
+                p.acked = Pos::ZERO;
+            } else {
+                p.answer(b.applied);
+                p.acked = b.applied;
             }
-            p.acked = b.applied;
+        }
+        if joined_us {
+            // Shipping to it was held back until now.
+            self.wake.notify_one();
         }
         if let Some(h) = join {
             let me = self.clone();

@@ -30,6 +30,11 @@
 //! - [`SHARE_HOST_STATE`] in the caller's `env` disables isolation entirely for
 //!   tests that intentionally observe host-owned state. The marker itself is
 //!   never forwarded to the child.
+//!
+//! A disposable GNOME or KDE session needs what its user did once: turn window
+//! capture on, and consent to input in the desktop portal's dialog. The runner
+//! does both and names the resulting home in `CUA_E2E_OPERATOR_HOME`; every
+//! root then starts from those grants and from nothing else in that home.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,6 +57,36 @@ const STATE_VARIABLES: &[(&str, &str)] = &[
     ("XDG_CONFIG_HOME", ".config"),
     ("XDG_STATE_HOME", ".local/state"),
 ];
+
+/// Home of the session's operator, set by runners that own the whole desktop.
+#[cfg(target_os = "linux")]
+const OPERATOR_HOME: &str = "CUA_E2E_OPERATOR_HOME";
+
+/// What an operator grants the driver once per desktop, relative to their home:
+/// the KWin adapter's switch and the portal's restore tokens.
+#[cfg(target_os = "linux")]
+const OPERATOR_GRANTS: &[&str] = &[
+    ".cua-driver/kwin-window-capture",
+    ".config/cua-driver/libei-persistent.token",
+    ".config/cua-driver/screencast-video.token",
+];
+
+/// Copy the grants the operator has. A grant they never gave stays absent.
+#[cfg(target_os = "linux")]
+fn copy_operator_grants(operator_home: &Path, root: &Path) -> std::io::Result<()> {
+    for grant in OPERATOR_GRANTS {
+        let source = operator_home.join(grant);
+        if !source.is_file() {
+            continue;
+        }
+        let target = root.join(grant);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(source, target)?;
+    }
+    Ok(())
+}
 
 /// Host app-discovery locations that must survive the `HOME` redirect.
 fn host_discovery_env() -> Vec<(&'static str, PathBuf)> {
@@ -82,7 +117,7 @@ pub struct IsolatedStateRoot {
 }
 
 impl IsolatedStateRoot {
-    /// Create a fresh, empty per-user state root.
+    /// Create a fresh per-user state root, empty but for the operator's grants.
     pub fn new() -> std::io::Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("cua-driver-test-home-")
@@ -91,6 +126,10 @@ impl IsolatedStateRoot {
             if !relative.is_empty() {
                 std::fs::create_dir_all(dir.path().join(relative))?;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(operator_home) = std::env::var_os(OPERATOR_HOME) {
+            copy_operator_grants(Path::new(&operator_home), dir.path())?;
         }
         Ok(Self { dir })
     }
@@ -197,6 +236,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_operators_grants_are_copied_into_a_root() {
+        let operator = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            (".config/cua-driver/libei-persistent.token", "token"),
+            (".cua-driver/config.json", "{}"),
+        ] {
+            let path = operator.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        copy_operator_grants(operator.path(), root.path()).unwrap();
+        let token = root
+            .path()
+            .join(".config/cua-driver/libei-persistent.token");
+        assert_eq!(std::fs::read_to_string(token).unwrap(), "token");
+        assert!(!root.path().join(".cua-driver").exists());
     }
 
     #[test]

@@ -1904,6 +1904,48 @@ async fn deliveries_are_authorized_in_the_log_and_the_kill_switch_wipes_them() {
     assert!(r.broker.verify_audit(&r.cua).await.unwrap().ok());
 }
 
+/// Saves of the sealed index so far (the rollback anchor counts them).
+fn index_saves(r: &Rig) -> u64 {
+    let anchor = std::fs::read(r._dir.path().join("keyvault.generation")).unwrap();
+    let by_vault: std::collections::BTreeMap<String, u64> =
+        serde_json::from_slice(&anchor).unwrap();
+    by_vault.into_values().sum()
+}
+
+/// A browser profile is one item per cookie, and each save seals the whole
+/// index: a delivery's saves must not grow with its items.
+#[tokio::test]
+async fn a_delivery_of_many_items_saves_the_index_as_often_as_one() {
+    let r = rig().await;
+    import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let all: Vec<String> = all_items(&r).await.into_iter().map(|i| i.id).collect();
+    assert_eq!(all.len(), 2);
+    let mut saves = vec![];
+    for items in [vec![all[0].clone()], all.clone()] {
+        let before = index_saves(&r);
+        r.broker
+            .teleport(
+                &r.cua,
+                TeleportRequest {
+                    token: None,
+                    items: items.clone(),
+                    target: "dev-1".into(),
+                    include_passwords: false,
+                    launch: false,
+                },
+            )
+            .await
+            .unwrap();
+        saves.push(index_saves(&r) - before);
+        let tail = r.broker.audit_tail(&r.cua, items.len()).await.unwrap();
+        let delivered: Vec<_> = tail.iter().filter_map(|e| e.event.item.clone()).collect();
+        assert_eq!(delivered, items);
+        assert!(tail.iter().all(|e| e.event.kind == "teleport.deliver"));
+    }
+    assert_eq!(saves[0], saves[1]);
+    assert!(r.broker.verify_audit(&r.cua).await.unwrap().ok());
+}
+
 /// A direct teleport says where it is: reading (when macOS asks for the
 /// Keychain), saving only when asked, then the backend's packing, upload
 /// and import. Without a sink nothing changes.

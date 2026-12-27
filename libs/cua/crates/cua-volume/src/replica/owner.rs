@@ -147,10 +147,6 @@ impl Inner {
             op,
             at_ms: self.wall_ms(),
         })?;
-        st.written_at.insert(pos, Instant::now());
-        while st.written_at.len() > 4096 {
-            st.written_at.pop_first();
-        }
         self.applied_tx.send_replace(pos);
         Ok(pos)
     }
@@ -272,7 +268,8 @@ impl Inner {
                     copies += 1;
                     possible += 1;
                 } else if p.missed_acks < 2
-                    && p.ack_rtt_ms * 2.0 < self.cfg.ack_wait.as_millis() as f64
+                    && p.ack_rtt_ms
+                        .is_none_or(|ms| ms * 2.0 < self.cfg.ack_wait.as_millis() as f64)
                 {
                     possible += 1;
                 }
@@ -284,8 +281,11 @@ impl Inner {
     /// Waits up to `ack_wait` for enough copies of `pos`; the write never
     /// fails because a machine is away.
     pub(super) async fn wait_durable(&self, pos: Pos) -> (usize, bool) {
-        let deadline = Instant::now() + self.cfg.ack_wait;
+        // Tokio's clock, the one the sleep below runs on, so that a test can
+        // pause both.
+        let deadline = tokio::time::Instant::now() + self.cfg.ack_wait;
         let mut rx = self.acks.subscribe();
+        let mut waited = false;
         loop {
             let (copies, want, possible) = {
                 let st = self.st.lock().await;
@@ -300,7 +300,7 @@ impl Inner {
             if want < 2 || possible < want {
                 return (copies, false);
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
                 // Whoever did not answer in time is not waited for again
                 // until it answers.
@@ -314,6 +314,10 @@ impl Inner {
                     }
                 }
                 return (copies, false);
+            }
+            if !waited {
+                waited = true;
+                self.ack_waits.fetch_add(1, Ordering::Relaxed);
             }
             tokio::select! {
                 _ = rx.changed() => {}
@@ -959,13 +963,6 @@ impl Inner {
                     pos.seq += 1;
                 }
                 let last = recs.last().map_or(Pos::ZERO, |r| r.pos);
-                let now = Instant::now();
-                for r in &recs {
-                    st.written_at.insert(r.pos, now);
-                }
-                while st.written_at.len() > 4096 {
-                    st.written_at.pop_first();
-                }
                 st.log.append_batch(recs)?;
                 self.applied_tx.send_replace(last);
                 self.clear_intent();

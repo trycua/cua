@@ -89,15 +89,36 @@ Older versions of `install-local.sh` installed over the released `lume`; those f
 
 ## Testing Offline Unattended Setup
 
-Use a local Apple restore image to exercise the vanilla macOS flow end to end:
+Use an unused VM name and a local Apple restore image. Replace the example
+IPSW path with your file. Record `lume --version`, the preset and the guest
+build so another contributor can repeat the test.
+
+In one terminal, create the guest and leave the viewer running:
 
 ```bash
-lume create macos-tahoe --ipsw ~/Downloads/macos-tahoe.ipsw --unattended tahoe
-lume run macos-tahoe
-lume ssh macos-tahoe 'id -un'
+lume create macos-test --ipsw ~/Downloads/macos-tahoe.ipsw --unattended tahoe
+lume run macos-test --display native --vnc disabled --no-clipboard-device --no-audio-device
 ```
 
-The guest should report `lume`, accept SSH with the default `lume` password,
-and boot without Setup Assistant. Tahoe is the currently verified preset;
-Sequoia's remaining Accessibility-step issue is tracked in
-[#2155](https://github.com/trycua/cua/issues/2155).
+Wait for the desktop without interacting with Setup Assistant. In a second
+terminal, check SSH, the boot time and the logged-in desktop:
+
+```bash
+lume ssh macos-test 'sw_vers; sysctl -n kern.boottime; id -un; stat -f "%Su" /dev/console; pgrep -x Finder; pgrep -x Dock'
+```
+
+Both users should be `lume`, Finder and Dock should each return a PID, and
+the viewer should show an unobstructed desktop. An SSH response alone can
+arrive before the GUI is ready.
+
+Run `lume restart macos-test` in the second terminal. Lume returns as soon
+as it requests the restart. When SSH is available again, rerun the `lume ssh`
+command above. Confirm that `kern.boottime` has changed and that the same
+user and desktop checks pass. Check the viewer again for Setup Assistant.
+
+Run `lume shutdown macos-test` and wait for `lume ls` to show the VM as
+stopped. Keep any credentials in the installer output private.
+
+The example uses the Tahoe preset. On Sequoia, a contributor reported
+that Setup Assistant opened the Accessibility step even though the
+offline checks passed (see [#2155](https://github.com/trycua/cua/issues/2155)).

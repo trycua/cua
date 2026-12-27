@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
-use serde_json::{json, Value};
+#[cfg(test)]
+use cua_driver_core::tool::Tool;
+#[cfg(test)]
+use serde_json::json;
 
 use super::impl_::window_record_json;
 use crate::x11::WindowInfo;
@@ -40,87 +38,33 @@ fn retain_listed(
     }
 }
 
-// ── list_windows ─────────────────────────────────────────────────────────────
+use cua_driver_core::os_backend::{Refusal, WindowFilter, WindowList};
 
-pub struct ListWindowsTool;
-static LIST_WINDOWS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for ListWindowsTool {
-    fn def(&self) -> &ToolDef {
-        LIST_WINDOWS_DEF.get_or_init(|| ToolDef {
-            name: "list_windows".into(),
-            description: "List top-level windows. Each record includes z_index (integer or null; \
-                higher values are closer to the front; null means stacking order is unavailable \
-                and callers must not infer one). To select a frontmost candidate, take the maximum \
-                integer z_index; if every value is null, use an explicit fallback instead of \
-                relying on array order. Filter with `app` or `pid`: an unfiltered call lists \
-                every window on the host.".into(),
-            input_schema: json!({"type":"object","properties":{
-                "pid":{"type":"integer","description":"Only list windows owned by this process ID."},
-                "app":{"type":"string","description":cua_driver_core::tool_args::LIST_WINDOWS_APP_FILTER_DESCRIPTION},
-                "on_screen_only":{"type":"boolean","description":"When true, filter to visible windows only. Default false."}
-            },"additionalProperties":false}),
-            read_only: true, destructive: false, idempotent: true, open_world: false,
-        })
+pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, Refusal> {
+    let filter_pid = filter.pid;
+    let on_screen_only = filter.on_screen_only;
+    let (mut windows, kwin_note) = crate::wayland::list_windows_checked_with_note(filter_pid)
+        .map_err(|error| Refusal::failed(format!("{error:#}")))?;
+    let none_listed = windows.is_empty();
+    retain_listed(
+        &mut windows,
+        on_screen_only,
+        filter.app.as_deref(),
+        crate::proc_fs::is_process_live,
+    );
+    if crate::wayland::is_wayland() {
+        crate::wayland::remember_observed_window_origins(&windows);
     }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let filter_pid = args.opt_u64("pid").map(|v| v as u32);
-        let on_screen_only = args.bool_or("on_screen_only", false);
-        let (mut windows, kwin_note) = match tokio::task::spawn_blocking(move || {
-            crate::wayland::list_windows_checked_with_note(filter_pid)
-        })
-        .await
-        {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => return ToolResult::error(format!("{error:#}")),
-            Err(error) => return ToolResult::error(format!("Task error: {error}")),
-        };
-        let none_listed = windows.is_empty();
-        retain_listed(
-            &mut windows,
-            on_screen_only,
-            args.opt_str("app").as_deref(),
-            crate::proc_fs::is_process_live,
-        );
-        if crate::wayland::is_wayland() {
-            crate::wayland::remember_observed_window_origins(&windows);
-        }
-        let mut lines = vec![format!("Found {} windows:", windows.len())];
-        for w in &windows {
-            lines.push(format!(
-                "  window_id={} pid={} \"{}\" {}x{}+{}+{}{}",
-                w.xid,
-                w.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
-                w.title,
-                w.width,
-                w.height,
-                w.x,
-                w.y,
-                if w.app_name.is_empty() {
-                    String::new()
-                } else {
-                    format!(" app={}", w.app_name)
-                }
-            ));
-        }
-        // Only in the text: a structured field would change the cross-platform
-        // output record and its generated bindings.
-        if let (true, Some(note)) = (
-            none_listed,
-            filter_pid.and_then(crate::atspi::unlisted_window_note),
-        ) {
-            lines.push(note);
-        }
-        if let Some(note) = kwin_note {
-            lines.push(note);
-        }
-        let structured =
-            json!({ "windows": windows.iter().map(window_record_json).collect::<Vec<_>>() });
-        ToolResult::text(lines.join("\n")).with_structured(structured)
+    let mut notes = Vec::new();
+    if none_listed {
+        notes.extend(filter_pid.and_then(crate::atspi::unlisted_window_note));
     }
+    notes.extend(kwin_note);
+    Ok(WindowList {
+        records: windows.iter().map(window_record_json).collect(),
+        notes,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -192,7 +136,10 @@ mod tests {
     async fn reports_error_when_no_display_is_configured() {
         const CHILD: &str = "CUA_TEST_LIST_WINDOWS_NO_DISPLAY";
         if std::env::var_os(CHILD).is_some() {
-            let result = ListWindowsTool.invoke(json!({})).await;
+            let result = crate::tools::impl_::ToolState::new()
+                .tool(cua_driver_core::os_backend::Operation::ListWindows)
+                .invoke(json!({}))
+                .await;
             assert_eq!(result.is_error, Some(true), "{result:?}");
             assert!(result.structured_content.is_none());
             let text = serde_json::to_value(result).unwrap()["content"][0]["text"]
@@ -230,13 +177,23 @@ mod tests {
     async fn reports_wayland_display_error_when_hyprland_has_no_wayland_display() {
         const CHILD: &str = "CUA_TEST_LIST_WINDOWS_HYPRLAND_NO_WAYLAND";
         if std::env::var_os(CHILD).is_some() {
-            let result = ListWindowsTool.invoke(json!({})).await;
+            let result = crate::tools::impl_::ToolState::new()
+                .tool(cua_driver_core::os_backend::Operation::ListWindows)
+                .invoke(json!({}))
+                .await;
             assert_eq!(result.is_error, Some(true), "{result:?}");
             assert!(result.structured_content.is_none());
             let text = serde_json::to_value(result).unwrap()["content"][0]["text"]
                 .as_str()
                 .unwrap()
                 .to_owned();
+            if crate::desktop::wayland_choice() == Some(false) {
+                assert!(
+                    text.contains("X11 window enumeration unavailable"),
+                    "{text}"
+                );
+                return;
+            }
             assert!(
                 text.contains("Hyprland window enumeration unavailable")
                     && text.contains("WAYLAND_DISPLAY"),
@@ -244,9 +201,12 @@ mod tests {
             );
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
+        // By default and opted in, the missing variable is named; opted out,
+        // the X11 route answers for itself.
+        for choice in ["", "1", "0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
             .args([
                 "--exact",
                 "tools::list_windows::tests::reports_wayland_display_error_when_hyprland_has_no_wayland_display",
@@ -254,17 +214,18 @@ mod tests {
             .env_clear()
             .env("HOME", dir.path())
             .env("XDG_RUNTIME_DIR", dir.path())
-            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
+            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", choice)
             .env("HYPRLAND_INSTANCE_SIGNATURE", "test_sig")
             .env(CHILD, "1");
-        if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-            child.env("LD_LIBRARY_PATH", ld_library_path);
+            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+                child.env("LD_LIBRARY_PATH", ld_library_path);
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "{choice:?}: {result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
         }
-        let result = child.output().unwrap();
-        assert!(result.status.success(), "{result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-            "{result:?}"
-        );
     }
 }

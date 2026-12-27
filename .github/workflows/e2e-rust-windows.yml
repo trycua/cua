@@ -412,7 +412,7 @@ jobs:
           ref: ${{ needs.source.outputs.sha }}
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       # The regression probe builds in debug. Only install-local builds
-      # the release binary, UIA helper and cursor theme together.
+      # the release binary and UIA helper together.
       - uses: ./.github/actions/rust-cache
         if: matrix.smoke == 'regression'
         with:
@@ -504,7 +504,7 @@ jobs:
             $connected = $false
             foreach ($attempt in 1..30) {
               if ($daemon.HasExited) { throw "installed daemon exited early with code $($daemon.ExitCode)" }
-              $config = (& $installed --socket $socket call get_config '{}' 2>$null | Out-String).Trim()
+              $config = (& $installed call --socket $socket get_config '{}' 2>$null | Out-String).Trim()
               if ($LASTEXITCODE -eq 0) {
                 $config | Tee-Object -FilePath $configPath
                 $connected = $true

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -21,9 +21,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::authorization::{ModeBehavior, PermissionMode, RiskClass, ENFORCEMENT_ADAPTERS};
+use crate::authorization::{enforcement_adapter, ModeBehavior, PermissionMode, RiskClass};
 use crate::dispatch_identity::DispatchIdentity;
 use crate::session::{EpisodeId, EpisodeStatus};
+use crate::session_manifest::now_unix_ms;
 
 const DEFAULT_REQUEST_TTL: Duration = Duration::from_secs(2 * 60);
 
@@ -403,14 +404,11 @@ impl ProtectedResourceGrants {
         idle_ttl: Duration,
         absolute_ttl: Duration,
     ) -> Result<Option<ResourceGrant>, ConsentError> {
-        let descriptor = ENFORCEMENT_ADAPTERS
-            .iter()
-            .find(|descriptor| descriptor.id == adapter_id)
-            .ok_or_else(|| {
-                ConsentError::Provider(format!(
-                    "protected resource adapter '{adapter_id}' is not registered"
-                ))
-            })?;
+        let descriptor = enforcement_adapter(adapter_id).ok_or_else(|| {
+            ConsentError::Provider(format!(
+                "protected resource adapter '{adapter_id}' is not registered"
+            ))
+        })?;
         if let Some(manifest) = context.capability_manifest() {
             manifest
                 .authorize_protected_resource(adapter_id, &resource)
@@ -649,13 +647,6 @@ fn digest_resource(adapter_id: &str, resource: &Value) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn now_unix_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-}
-
 fn remaining(request: &ConsentRequest) -> Result<Duration, ConsentError> {
     let remaining_ms = request
         .expires_unix_ms
@@ -771,7 +762,7 @@ mod tests {
         transport: Option<&str>,
     ) -> DispatchIdentity {
         DispatchIdentity::resolve(
-            crate::dispatch_identity::RuntimeScope::new(context.runtime_scope_key()),
+            context.runtime_scope().clone(),
             None,
             transport,
             &serde_json::json!({ "session": label }),
@@ -1021,15 +1012,12 @@ mod tests {
 
     /// Start (or revive) `session`'s lifecycle episode, owned by itself.
     fn start_episode(session: &str) -> bool {
-        crate::session::activate_or_revive_session_for_owner(
+        crate::session::start_session(&crate::session::SessionClaim::new(
             session,
             Some("label"),
             session,
-            false,
-            crate::session::SessionTransport::McpStdio,
-            crate::session::SessionClientKind::Mcp,
             None,
-        )
+        ))
         .unwrap()
     }
 
@@ -1245,7 +1233,7 @@ mod tests {
         // A caller that names the victim's private ids in reserved keys still
         // resolves to its own identity, which holds no grant.
         let forged = DispatchIdentity::resolve(
-            crate::dispatch_identity::RuntimeScope::new(context.runtime_scope_key()),
+            context.runtime_scope().clone(),
             None,
             None,
             &serde_json::json!({

@@ -55,10 +55,12 @@ jobs:
           filter: blob:none
           sparse-checkout: |
             /.github/ci-areas.json
+            /.github/scripts/ci_gate_bench_image_catalog.py
             /.github/scripts/ci_gate_driver_bound.py
             /.github/scripts/ci_gate_main_merge.py
             /.github/scripts/ci_gate_post_publish_installer.py
             /.github/scripts/ci_gate_scope.py
+            /.github/scripts/ci_gate_spaces_bundle_cua.py
             /.github/scripts/ci_graph.py
             /.github/scripts/cua_driver_certification.py
             /.github/scripts/cua_driver_e2e_gate_paths.py
@@ -176,7 +178,7 @@ jobs:
       #  - A fork (community): untrusted code, which never runs on our Macs. Its sign-off is a successful
       #    `CI: Quick` run (ci-quick.yml, `bin/ci --quick`) on the head commit in GitHub Actions: a
       #    pull_request job with a read-only token and no secrets.
-      # Three pull requests are opened by release workflows, not people, so nobody signs them off on a Mac:
+      # Five pull requests are opened by release workflows, not people, so nobody signs them off on a Mac:
       #  - Release Please pull requests need no sign-off (below).
       #  - The cua-sandbox driver-bound pull request (release-please.yml, sync_cua_sandbox_driver_bound.py)
       #    is signed off by the same `CI: Quick` run as a fork, and only when ci_gate_driver_bound.py,
@@ -190,6 +192,19 @@ jobs:
       #    from post-publish-installer-<run id>-<attempt> in this repository into main, it is open and not
       #    a draft, its head is the gated commit (or the queue ref names it), and it modifies only the
       #    three installer bookkeeping files. Anything else, or any error, means the `local-ci` status.
+      #  - The Cua Spaces bundled cua version pull request (release-spaces-bundle-cua.yml) is likewise
+      #    signed off by `CI: Quick` only when ci_gate_spaces_bundle_cua.py, read from the base commit,
+      #    confirms the release App opened it from chore/cua-spaces-bundle-cua-<x.y.z> in this repository
+      #    into main, it is open and not a draft, its head is the gated commit (or the queue ref names it),
+      #    and it modifies only apps/cua-spaces-macos/BUNDLED_CUA_VERSION. Anything else, or any error,
+      #    means the `local-ci` status.
+      #  - The benchmark image catalog pull request (cd-bench-images.yml) is likewise signed off by
+      #    `CI: Quick` only when ci_gate_bench_image_catalog.py, read from the base commit, confirms the
+      #    release App opened it from chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7> in this
+      #    repository into main, it is open and not a draft, its head is the gated commit (or the queue
+      #    ref names it), and it modifies only libs/images/bench/<bench>/lock.json for that matching
+      #    benchmark (plus optionally libs/images/sandbox-images.json and libs/cua-bench/cua_bench/images.py).
+      #    Anything else, or any error, means the `local-ci` status.
       # For every other pull request, members' and agents' alike, no opener, label, title or commit
       # trailer changes the sign-off.
       # The requirement is report-only (a warning) until the repository variable REQUIRE_LOCAL_CI is
@@ -248,6 +263,22 @@ jobs:
               if [[ "$verdict" == post-publish-installer ]]; then
                 kind=post-publish-installer
                 what="a successful CI: Quick run (automated post-publish installer promotion pull request)"
+              fi
+            elif [[ "$head_ref" == chore/cua-spaces-bundle-cua-* ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_spaces_bundle_cua.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == spaces-bundle-cua ]]; then
+                kind=spaces-bundle-cua
+                what="a successful CI: Quick run (automated Cua Spaces bundled cua pull request)"
+              fi
+            elif [[ "$head_ref" == chore/bench-*-catalog-* ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_bench_image_catalog.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == bench-image-catalog ]]; then
+                kind=bench-image-catalog
+                what="a successful CI: Quick run (automated benchmark image catalog pull request)"
               fi
             fi
           else
@@ -425,13 +456,18 @@ jobs:
           done
           failed=0
           again=0
+          iso_utc='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          run_id_re='^[0-9]{1,18}$'
           for workflow in $(cut -f1 <<<"$current" | sort -u); do
             verdict=skipped
             name=$(awk -F'\t' -v w="$workflow" '$1 == w {print $3; exit}' <<<"$current")
             newest=1
+            approved_ts=
+            approved_id=
             # Newest first by creation time (then id); a row without a time sorts by id.
             for run in $(awk -F'\t' -v w="$workflow" '$1 == w {print $6 "\t" $2}' <<<"$current" | sort -t$'\t' -k1,1r -k2,2nr | cut -f2); do
               conclusion=$(awk -F'\t' -v r="$run" '$2 == r {print $4}' <<<"$current")
+              created_at=$(awk -F'\t' -v w="$workflow" -v r="$run" '$1 == w && $2 == r {print $6; exit}' <<<"$current")
               if [[ "$workflow" == *:queue && "$conclusion" == skipped ]]; then continue; fi
               # A cancelled run that GitHub cancelled at creation through concurrency has a sibling run of the
               # same workflow on the same head created at the same moment or later (a labeled event right after
@@ -450,7 +486,27 @@ jobs:
               jobs=$(api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" \
                 --jq '.jobs[] | select(.conclusion != "skipped") | "\(.name)\t\(.conclusion)"') || exit 1
               if [[ -z "$jobs" ]]; then
-                [[ "$conclusion" =~ ^(success|skipped|neutral)$ ]] && continue
+                if [[ "$conclusion" =~ ^(success|skipped|neutral)$ ]]; then
+                  if [[ "$workflow" != *:queue && -z "$approved_ts" && "$created_at" =~ $iso_utc && "$run" =~ $run_id_re ]]; then
+                    approved_ts=${created_at//[-TZ:]/}
+                    approved_id=$run
+                  fi
+                  continue
+                fi
+                # When a fork PR fires multiple pull_request events on one head (for example opened then
+                # edited or labeled), approving the newest run leaves older duplicates completed with
+                # action_required and zero jobs. Ignore such an older duplicate once a newer PR run of
+                # the same workflow already completed success, skipped or neutral (with both UTC
+                # creation times known). Lone or newer action_required runs, missing or non-UTC
+                # timestamps, runs with any job, older failures, and merge_group runs still fail closed.
+                if [[ "$workflow" != *:queue && "$conclusion" == action_required && -n "$approved_ts" && "$created_at" =~ $iso_utc && "$run" =~ $run_id_re ]]; then
+                  created_ts=${created_at//[-TZ:]/}
+                  if (( 10#$created_ts < 10#$approved_ts || (10#$created_ts == 10#$approved_ts && 10#$run < 10#$approved_id) )); then
+                    zero_jobs=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=all&per_page=1" \
+                      --jq '.total_count == 0 and .jobs == []') || exit 1
+                    if [[ "$zero_jobs" == true ]]; then continue; fi
+                  fi
+                fi
                 jobs="run"$'\t'"$conclusion"
               fi
               verdict=pass
@@ -553,6 +609,10 @@ jobs:
             msg="The CI: Quick workflow has no successful run on this head commit of the automated driver-bound pull request. (${sha:0:10}: ${state:-not run yet})"
           elif [[ "$KIND" == post-publish-installer ]]; then
             msg="The CI: Quick workflow has no successful run on this head commit of the automated post-publish installer pull request. (${sha:0:10}: ${state:-not run yet})"
+          elif [[ "$KIND" == spaces-bundle-cua ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated Cua Spaces bundled cua pull request. (${sha:0:10}: ${state:-not run yet})"
+          elif [[ "$KIND" == bench-image-catalog ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated benchmark image catalog pull request. (${sha:0:10}: ${state:-not run yet})"
           else
             msg="The CI: Quick workflow has no successful run on this head commit. (${sha:0:10}: ${state:-not run yet}; a first-time contributor's run needs a maintainer to approve it)"
           fi

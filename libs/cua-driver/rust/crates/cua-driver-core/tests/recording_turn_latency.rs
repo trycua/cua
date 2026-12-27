@@ -3,20 +3,19 @@
 
 //! D-MAC-7 regression: recording must not multiply action latency.
 //!
-//! The platform application-state hook is process-global, so this file runs
-//! in its own test binary with a deliberately slow fake accessibility
-//! provider. A walk that ignored its budget used to hold every recorded action
-//! for the full provider latency (33 s per click on a Tk window), including
-//! clicks refused before any input was dispatched.
+//! The accessibility provider here is deliberately slow. A walk that ignored
+//! its budget used to hold every recorded action for the full provider latency
+//! (33 s per click on a Tk window), including clicks refused before any input
+//! was dispatched.
+
+mod support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::recording::{
-    set_budgeted_ax_snapshot_fn, set_screenshot_fn, StateCaptureBudget, StopBy,
-};
+use cua_driver_core::recording::{RecordingSession, StateCaptureBudget, StopBy};
 use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
 use serde_json::{json, Value};
 
@@ -30,10 +29,8 @@ const BUDGETED_PID: i64 = 4102;
 
 static STATE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-fn install_hooks() {
-    let png = cua_driver_core::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
-    set_screenshot_fn(move |_, _| Some(png.clone()));
-    set_budgeted_ax_snapshot_fn(|window_id, pid, budget: StateCaptureBudget| {
+fn observe_slow_provider(recording: &RecordingSession) {
+    support::observe_white_window(recording, Duration::ZERO, |window_id, pid, budget| {
         STATE_CALLS.fetch_add(1, Ordering::SeqCst);
         match pid {
             Some(SLOW_PID) => {
@@ -93,6 +90,7 @@ fn registry(output_dir: &std::path::Path) -> ToolRegistry {
             open_world: false,
         },
     }));
+    observe_slow_provider(&registry.recording);
     registry
         .recording
         .start_with_state_budget(
@@ -113,7 +111,6 @@ fn evidence(turn: &std::path::Path) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_actions_stay_bounded_with_a_slow_accessibility_provider() {
-    install_hooks();
     let directory = tempfile::tempdir().unwrap();
     let registry = registry(directory.path());
     let backstop = StateCaptureBudget {

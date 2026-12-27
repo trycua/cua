@@ -9,9 +9,9 @@
 //! - NSRunningApplication / NSWorkspace for app enumeration and lifecycle
 //! - CGWindow / ScreenCaptureKit for window enumeration and screenshots
 
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error, so
-// clippy's result_large_err does not apply.
+// Tool helpers return `Result<_, Refusal>`: the error arm is the whole answer,
+// built once per call and handed to core, not an error that propagates through
+// a hot path.
 #![allow(clippy::result_large_err)]
 
 #[cfg(target_os = "macos")]
@@ -21,8 +21,6 @@ pub mod apps;
 #[cfg(target_os = "macos")]
 pub mod ax;
 #[cfg(target_os = "macos")]
-mod background_mutation;
-#[cfg(target_os = "macos")]
 pub mod browser;
 #[cfg(target_os = "macos")]
 pub mod capture;
@@ -31,21 +29,22 @@ pub mod capture_consent;
 #[cfg(target_os = "macos")]
 pub mod cursor;
 #[cfg(target_os = "macos")]
-pub mod damage_watch;
-#[cfg(target_os = "macos")]
 pub mod display_awake;
 #[cfg(target_os = "macos")]
 pub mod document_edit;
 #[cfg(target_os = "macos")]
-mod events;
-#[cfg(target_os = "macos")]
-pub mod fast_path_guard;
-#[cfg(target_os = "macos")]
-pub mod focus_arbiter;
-#[cfg(target_os = "macos")]
-pub mod focus_guard;
+#[doc(hidden)]
+pub mod events;
+// Asks the system for nothing, so its tests run on every host.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod focus;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
+#[cfg(target_os = "macos")]
+pub mod grant_prompt;
+#[cfg(target_os = "macos")]
+pub mod hid_activity;
 #[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
@@ -54,7 +53,6 @@ pub mod key_focus_guard;
 mod permission_observation;
 #[cfg(target_os = "macos")]
 pub mod permissions;
-#[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 pub mod pointer_shape;
 #[cfg(target_os = "macos")]
@@ -66,10 +64,6 @@ pub mod security_prompt;
 #[cfg(target_os = "macos")]
 pub mod session;
 #[cfg(target_os = "macos")]
-pub mod session_resources;
-#[cfg(all(test, target_os = "macos"))]
-mod step_latency_bench;
-#[cfg(target_os = "macos")]
 pub mod terminal;
 #[cfg(target_os = "macos")]
 pub mod tools;
@@ -80,7 +74,12 @@ pub mod virtual_display;
 #[cfg(target_os = "macos")]
 pub mod window_change_detector;
 #[cfg(target_os = "macos")]
+mod window_kind;
+#[cfg(target_os = "macos")]
 pub mod windows;
+
+#[cfg(target_os = "macos")]
+pub use ax::main_thread::{run_main_runloop, stop_main_runloop};
 
 use cua_driver_core::tool::ToolRegistry;
 
@@ -158,13 +157,6 @@ pub fn register_tools_with_cursor_and_provider(
         if session::has_graphic_access() {
             cursor::shape::install();
         }
-        // This adapter drives `push_cursor_event` from the cursor write path in
-        // `cursor::state`, so declare cursor tracking as supported. The Windows
-        // adapter makes no such declaration, which is how an embedder
-        // learns it must publish the limitation instead of waiting for events
-        // that will never arrive. Unconditional: emission depends on the
-        // registry write path, not on the overlay or on graphic access.
-        cua_driver_core::cursor_hook::declare_cursor_hook_emitter();
         // Keep the display awake while tools run, so the screen saver and
         // display sleep do not lock the session mid-task.
         display_awake::install();

@@ -1,6 +1,6 @@
 # Two-lane daemon transport on Linux
 
-[Protocol and migration notes](protocol.md) · [Measurements by run](measurements.csv) · [Model and counterexamples](../../crates/cua-driver/models/daemon_lanes.md)
+[Protocol and migration notes](protocol.md) · [Measurements by run](measurements.csv) · [Model and counterexamples](../../crates/cua-driver-live/models/daemon_lanes.md)
 
 This compares `cua-driver` on main at `dafa3ed31d7c11495f613eb145474296e55cfb38`
 with the two-lane prototype at `97d03240b31b88e5a5e53c60c83ed4a400abd0a2`.
@@ -210,7 +210,7 @@ shared pages.
 
 ## Correctness checks
 
-- **Model.** [EveryState and TLC](../../crates/cua-driver/models/daemon_lanes.md)
+- **Model.** [EveryState and TLC](../../crates/cua-driver-live/models/daemon_lanes.md)
   each reached 8,481 distinct states at depth 25 with deadlock checking on.
   The base model passed. Each checker rejected all ten mutations for the
   expected property. This checks the modeled interleavings and fairness
@@ -222,7 +222,7 @@ shared pages.
   The [ring tests](../../crates/cua-driver-core/src/ipc/lanes/tests.rs)
   cover 1080p BGRA capacity, concurrent reuse with changing payloads,
   stale descriptors, malformed headers and reader death. The
-  [actor tests](../../crates/cua-driver/src/live/transport/tests.rs)
+  [actor tests](../../crates/cua-driver-live/src/transport/tests.rs)
   exercise Stop and cancellation while a one-byte pipe blocks the writer.
   The Linux byte-relay regression failed with separate descriptor and
   acknowledgement writes. It passed 20 consecutive runs with a single
@@ -233,7 +233,8 @@ shared pages.
   policy restrictions, and mapping release on disconnect.
 - **Real daemons.** [check.py](check.py) tested old clients with v1,
   v1 clients with old daemons and v1 at both ends. It checked CLI status,
-  MCP, text-only calls, packed clients and EOF. Killing one of two MCP
+  MCP, text-only calls, packed clients and EOF. (Daemons from before v1 are no
+  longer supported, so check.py now tests one build.) Killing one of two MCP
   clients released only its mapping and descriptor. The survivor could
   still call `get_config`. Killing the daemon produced EOF for a reader
   holding a sealed, unlinked, read-only mode-0600 memfd. Releasing the
@@ -397,8 +398,7 @@ agent-box run python3 -B "$script/build.py" "$main" "$out/main-idle" --plain
 agent-box run python3 -B "$script/build.py" "$v1" "$out/v1-idle" --plain
 agent-box run python3 -B "$script/build.py" "$main" "$out/main-video"
 agent-box run python3 -B "$script/build.py" "$v1" "$out/v1-video" --probe
-agent-test run python3 -B "$script/check.py" \
-    "$out/main-idle/cua-driver" "$out/v1-idle/cua-driver"
+agent-test run python3 -B "$script/check.py" "$out/v1-idle/cua-driver"
 agent-test gui python3 -B "$script/check_x11.py" "$out/v1-idle/cua-driver"
 
 agent-box run python3 -B "$script/run.py" \
@@ -437,7 +437,7 @@ to the specified output. Use the plain build for compatibility checks.
 Keep the raw JSON files for reanalysis. Delete the temporary output and
 any build target created solely for this experiment when finished.
 
-Run the model commands from [the model notes](../../crates/cua-driver/models/daemon_lanes.md).
+Run the model commands from [the model notes](../../crates/cua-driver-live/models/daemon_lanes.md).
 For the Rust checks on Linux, start in `libs/cua-driver/rust`. The host
 has the Windows GNU target and MinGW installed.
 

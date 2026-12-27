@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::{
     authorization::PermissionMode,
+    observations::Observations,
     protocol::ToolResult,
     session_authorization::{
         EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
@@ -32,6 +33,12 @@ impl Tool for Probe {
         &self.def
     }
 
+    fn has_independent_input_lane(&self, _args: &Value) -> bool {
+        // Probes never send native input. Exact-window calls need not wait
+        // behind another test's physical desktop action and its retry timer.
+        true
+    }
+
     async fn invoke(&self, args: Value) -> ToolResult {
         self.calls.lock().unwrap().push(args.clone());
         self.pacings
@@ -51,14 +58,13 @@ impl Tool for Probe {
             ToolResult::text("set_value done").with_structured(json!({
                 "effect":"unverifiable", "committed":"unproven", "value":"private text"
             }))
-        } else if self.def.name == "click" && args["button"] == "none" {
+        } else if self.def.name == "hover" {
             // Its producers attach their own record; nothing guesses one.
-            ToolResult::text("hover done").with_action_record(
-                crate::action_record::ActionExecutionRecord::cursor_move(
-                    crate::action_record::ActionTransport::AgentCursorOverlay,
-                    &args,
-                ),
+            crate::os_backend::DeliveryOutcome::untargeted(
+                crate::action_record::ActionTransport::AgentCursorOverlay,
+                "hover done",
             )
+            .into()
         } else {
             ToolResult::text(format!("{} done", self.def.name))
         }
@@ -79,7 +85,7 @@ impl Harness {
         for name in super::BATCHABLE_TOOLS
             .iter()
             .copied()
-            .chain(["get_window_state", "invoke_menu"])
+            .chain(["get_window_state"])
         {
             let log = Arc::new(Mutex::new(Vec::new()));
             calls.insert(name, log.clone());
@@ -113,7 +119,7 @@ impl Harness {
                             "amount": {"type": "integer", "minimum": 1, "maximum": 50},
                             "x": {"type": "number"},
                             "y": {"type": "number"},
-                            "button": crate::tool_schema::click_button_schema(),
+                            "button": crate::tool_schema::button_schema(),
                             "target": {"type": "object"},
                             "full_output": {"type": "boolean"},
                             "max_elements": {"type": "integer", "minimum": 1}
@@ -131,12 +137,9 @@ impl Harness {
         }
         // Snapshot 1 is live and was taken of window 9 of pid 42; any other
         // token is stale.
-        registry.set_token_window_resolver(Arc::new(|args| {
-            args["element_token"]
-                .as_str()
-                .filter(|token| token.starts_with("s00000001:"))
-                .map(|_| (42, 9))
-        }));
+        let reads = Arc::new(Observations::new());
+        reads.publish_as(1, 42, 9, ());
+        registry.set_observations(reads);
         registry.register_session_tools();
         let registry = Arc::new(registry);
         registry.init_self_weak();
@@ -383,7 +386,7 @@ async fn validates_every_step_before_running_any() {
         ),
         (
             json!({"tool": "click", "args": {"bogus": 1}}),
-            "invalid arguments",
+            "unknown argument bogus",
         ),
         (
             json!({"tool": "click", "args": {"_session_id": "x"}}),
@@ -393,7 +396,12 @@ async fn validates_every_step_before_running_any() {
             json!({"tool": "click", "args": {"session": "other"}}),
             "differs from the batch",
         ),
-        (json!({"tool": "click", "extra": 1}), "invalid arguments"),
+        (
+            json!({"tool": "click", "extra": 1}),
+            "unknown argument extra",
+        ),
+        (json!({}), "names no tool"),
+        (json!({"click": {}, "press_key": {}}), "one action per step"),
         (json!({"tool": "click", "args": 5}), "must be an object"),
     ];
     for (bad, expected) in cases {
@@ -479,21 +487,32 @@ async fn observation_inherits_the_window_and_stays_bounded() {
     );
 }
 
-// The paused clock moves only when the batch sleeps, so a slow runner cannot
-// push the elapsed time past the upper bound.
 #[tokio::test(start_paused = true)]
 async fn pauses_between_steps_but_not_after_the_last() {
     let harness = Harness::new();
-    let started = tokio::time::Instant::now();
-    harness
-        .run(json!({"delay_ms": 120, "steps": [
-            {"tool": "click", "args": {"pid": 42}},
-            {"tool": "click", "args": {"pid": 42}},
-        ]}))
-        .await;
-    let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(120), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(240), "{elapsed:?}");
+    let batch = harness.run(json!({"delay_ms": 120, "steps": [
+        {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+        {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+        {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+    ]}));
+    tokio::pin!(batch);
+
+    // Poll without letting the runtime auto-advance to unrelated timers.
+    // The first action is immediate; each following action needs a full pause.
+    for completed in 1..3 {
+        assert!(futures_util::poll!(batch.as_mut()).is_pending());
+        assert_eq!(harness.hits("click"), completed);
+        tokio::time::advance(Duration::from_millis(119)).await;
+        assert!(futures_util::poll!(batch.as_mut()).is_pending());
+        assert_eq!(harness.hits("click"), completed);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+
+    let std::task::Poll::Ready(result) = futures_util::poll!(batch.as_mut()) else {
+        panic!("the batch must return without a pause after the last action");
+    };
+    assert_eq!(harness.hits("click"), 3);
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
 }
 
 #[tokio::test]
@@ -616,25 +635,6 @@ async fn observe_true_reads_a_diff_and_since_null_reads_in_full() {
 }
 
 #[tokio::test]
-async fn common_tool_name_slips_map_to_the_batchable_tool() {
-    let harness = Harness::new();
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "press", "args": {"pid": 1}},
-            {"tool": "type", "args": {"pid": 1, "text": "x"}},
-        ]}))
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.hits("press_key"), 1);
-    assert_eq!(harness.hits("type_text"), 1);
-
-    let refused = harness
-        .run(json!({"steps": [{"tool": "get_window_state", "args": {"pid": 1}}]}))
-        .await;
-    assert_eq!(refused.is_error, Some(true));
-}
-
-#[tokio::test]
 async fn scroll_steps_accept_dx_dy_like_a_direct_call() {
     let harness = Harness::new();
     // The live-check shape: {"dy": 500} in a batch step.
@@ -672,16 +672,14 @@ async fn scroll_steps_accept_dx_dy_like_a_direct_call() {
 }
 
 #[tokio::test]
-async fn a_trailing_read_becomes_the_observation_and_a_middle_one_points_to_observe() {
+async fn a_trailing_read_becomes_the_observation_and_any_other_read_is_refused() {
     let harness = Harness::new();
-    // The v035 / live-check shape: act, act, then get_window_state as a step.
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "click", "args": {"pid": 7, "window_id": 3, "text": "x"}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "max_elements": 70}},
-        ]}))
-        .await;
+    let act = json!({"tool": "click", "args": {"pid": 7, "window_id": 3}});
+    let read = |max: u64| {
+        json!({"tool": "get_window_state",
+            "args": {"pid": 7, "window_id": 3, "max_elements": max}})
+    };
+    let result = harness.run(json!({"steps": [act, act, read(70)]})).await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
     let structured = result.structured_content.unwrap();
     assert_eq!(structured["total"], 2, "the read is not counted as a step");
@@ -689,60 +687,82 @@ async fn a_trailing_read_becomes_the_observation_and_a_middle_one_points_to_obse
     let observed = harness.last("get_window_state");
     assert_eq!(observed["max_elements"], 70);
     assert_eq!(observed["since"], "latest");
-    assert_eq!(harness.hits("click"), 2);
 
-    // v036: a read between actions (act, read, act, read) is skipped with a
-    // note instead of rejecting the whole batch; the last read is `observe`.
-    let skipped = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "query": "AXTextField"}},
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "max_elements": 90}},
-        ]}))
-        .await;
-    assert_ne!(skipped.is_error, Some(true), "{}", text(&skipped));
-    let message = text(&skipped);
-    assert!(message.contains("2. get_window_state skipped"), "{message}");
-    assert_eq!(harness.hits("click"), 4);
-    assert_eq!(harness.hits("get_window_state"), 2, "only the end read ran");
-    assert_eq!(harness.last("get_window_state")["max_elements"], 90);
-
-    // With no read at the end, the last skipped read is the end read.
-    let looked = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "query": "Wiki"}},
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-        ]}))
-        .await;
-    assert_ne!(looked.is_error, Some(true), "{}", text(&looked));
-    assert_eq!(harness.hits("get_window_state"), 3);
-    assert_eq!(harness.last("get_window_state")["query"], "Wiki");
-
-    // v036: a trailing read plus an explicit observe merge; observe wins.
+    // An explicit `observe` wins over the arguments of the read it merges with.
     let both = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "get_window_state", "args": {"pid": 7, "window_id": 3, "max_elements": 40}},
-        ], "observe": {"include_screenshot": true, "max_elements": 60}}))
+        .run(json!({"steps": [act, read(40)],
+            "observe": {"include_screenshot": true, "max_elements": 60}}))
         .await;
     assert_ne!(both.is_error, Some(true), "{}", text(&both));
-    assert_eq!(harness.hits("get_window_state"), 4);
     let observed = harness.last("get_window_state");
     assert_eq!(observed["max_elements"], 60);
     assert_eq!(observed["include_screenshot"], true);
 
-    // A batch of reads only still points at the direct call.
-    let refused = harness
-        .run(json!({"steps": [{"tool": "get_window_state", "args": {"pid": 7, "window_id": 3}}]}))
+    let (clicks, reads) = (harness.hits("click"), harness.hits("get_window_state"));
+    for steps in [json!([act, read(40), act]), json!([read(40)])] {
+        let refused = harness.run(json!({"steps": steps})).await;
+        assert_eq!(refused.is_error, Some(true), "{steps}");
+        assert!(
+            text(&refused).contains("`get_window_state` cannot run in a batch"),
+            "{}",
+            text(&refused)
+        );
+        assert!(text(&refused).contains("pass `observe`"));
+    }
+    assert_eq!(harness.hits("click"), clicks);
+    assert_eq!(harness.hits("get_window_state"), reads);
+}
+
+/// The batch neither finds targets nor polls for state, and says what to do
+/// instead before it runs anything.
+#[tokio::test]
+async fn target_lookup_and_state_checks_are_refused_before_anything_runs() {
+    let harness = Harness::new();
+    let act = json!({"tool": "click", "args": {"pid": 7, "window_id": 3}});
+    for (step, expected) in [
+        (
+            json!({"click": {"pid": 7, "role": "button", "name": "Save"}}),
+            "pass the row's element_token",
+        ),
+        (
+            json!({"tool": "click", "args": {"app": "Notes", "x": 1, "y": 1}}),
+            "unknown argument app",
+        ),
+        (
+            json!({"wait_for": {"text": "Ready"}}),
+            "`wait_for` is not supported",
+        ),
+        (
+            json!({"tool": "click", "args": {"pid": 7}, "expect": [{"text": "Saved"}]}),
+            "`expect` is not supported",
+        ),
+    ] {
+        let result = harness.run(json!({"steps": [act, step]})).await;
+        assert_eq!(result.is_error, Some(true), "{step}");
+        let message = text(&result);
+        assert!(message.contains("step 2"), "{step}: {message}");
+        assert!(message.contains(expected), "{step}: {message}");
+    }
+    assert_eq!(harness.hits("click"), 0);
+    let result = harness.run(json!({"app": "Notes", "steps": [act]})).await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.hits("click"), 0);
+}
+
+#[tokio::test]
+async fn a_token_names_the_window_when_the_batch_gives_only_a_pid() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"pid": 42, "steps": [
+            {"tool": "click", "args": {"element_token": "s00000001:3"}},
+            {"tool": "press_key", "args": {"key": "return"}},
+        ], "observe": {}}))
         .await;
-    assert_eq!(refused.is_error, Some(true));
-    assert!(
-        text(&refused).contains("reads state and a batch only acts"),
-        "{}",
-        text(&refused)
-    );
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    for tool in ["click", "press_key", "get_window_state"] {
+        let call = harness.last(tool);
+        assert_eq!((&call["pid"], &call["window_id"]), (&json!(42), &json!(9)));
+    }
 }
 
 #[tokio::test]
@@ -806,44 +826,6 @@ async fn a_typed_window_target_step_after_a_token_step_runs() {
     let observed = harness.last("get_window_state");
     assert_eq!(observed["pid"], 4091);
     assert_eq!(observed["window_id"], 8);
-}
-
-// A typed `target` names the step's window, so a selector beside it would be
-// silently dropped; the plan refuses it before any step runs.
-#[tokio::test]
-async fn a_typed_target_step_refuses_a_window_or_element_selector() {
-    for selector in [
-        json!({"app": "Mousepad"}),
-        json!({"window": "Untitled"}),
-        json!({"role": "button", "name": "Save"}),
-    ] {
-        let harness = Harness::new();
-        let mut args = json!({
-            "target": {"kind": "window", "pid": 4090, "window_id": 7},
-            "key": "s", "modifiers": ["ctrl"],
-        });
-        for (key, value) in selector.as_object().unwrap() {
-            args[key] = value.clone();
-        }
-        let result = harness
-            .run(json!({
-                "pid": 4090,
-                "window_id": 7,
-                "steps": [
-                    {"tool": "click", "args": {"x": 1, "y": 1}},
-                    {"tool": "press_key", "args": args},
-                ],
-            }))
-            .await;
-        assert_eq!(result.is_error, Some(true), "{selector}: {}", text(&result));
-        assert!(
-            text(&result).contains("`target` names the window"),
-            "{selector}: {}",
-            text(&result)
-        );
-        assert_eq!(harness.hits("click"), 0, "{selector}");
-        assert_eq!(harness.hits("press_key"), 0, "{selector}");
-    }
 }
 
 #[cfg(test)]
@@ -969,13 +951,13 @@ async fn a_flat_step_means_the_same_as_the_nested_form() {
     let nested_result = nested
         .run(json!({"steps": [
             {"tool": "press_key", "args": {"pid": 42, "key": "s", "modifiers": ["cmd"]}},
-            {"tool": "press_key", "args": {"pid": 42, "key": "return"}, "timeout_ms": 500},
+            {"tool": "press_key", "args": {"pid": 42, "key": "return"}},
         ]}))
         .await;
     let flat_result = flat
         .run(json!({"steps": [
             {"tool": "press_key", "pid": 42, "key": "s", "modifiers": ["cmd"]},
-            {"tool": "press_key", "pid": 42, "key": "return", "timeout_ms": 500},
+            {"tool": "press_key", "pid": 42, "key": "return"},
         ]}))
         .await;
     assert_ne!(
@@ -1010,26 +992,4 @@ async fn args_mixed_with_a_stray_field_is_still_refused() {
         text(&result)
     );
     assert_eq!(harness.hits("press_key"), 0);
-}
-
-#[test]
-fn a_refused_step_line_names_the_structured_reason() {
-    // A refusal's first line is cut at the message limit before it says why
-    // ("... call bring_to_fr..."); the line carries the
-    // structured reason and the popup's type_select instead.
-    let refusal = json!({
-        "code": "background_unavailable",
-        "reason": "popup_menu_would_raise_window",
-        "type_select": "activation_showed_windows",
-    });
-    assert_eq!(
-        super::refusal_reason_note(Some(&refusal)),
-        " (reason: popup_menu_would_raise_window, type_select: activation_showed_windows)"
-    );
-    assert_eq!(
-        super::refusal_reason_note(Some(&json!({"reason": "window_not_key"}))),
-        " (reason: window_not_key)"
-    );
-    assert_eq!(super::refusal_reason_note(Some(&json!({"code": "x"}))), "");
-    assert_eq!(super::refusal_reason_note(None), "");
 }

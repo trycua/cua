@@ -154,6 +154,15 @@ pub fn shared(shape: Shape) -> reqwest::Result<reqwest::Client> {
     Ok(client)
 }
 
+/// [`shared`] for async code: a first use reads the roots on a blocking
+/// thread, so it does not hold up a runtime worker.
+pub async fn shared_async(shape: Shape) -> crate::Result<reqwest::Client> {
+    tokio::task::spawn_blocking(move || shared(shape))
+        .await
+        .map_err(crate::http_err)?
+        .map_err(crate::http_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -62,7 +62,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -851,42 +852,18 @@ pub(crate) fn routes() -> Router<Relay> {
 pub const PHONE_NOT_THE_POOL: &str =
     "a phone is not one of the account's computers: it cannot take part in the pool";
 
-/// Runs before the pool's handlers read a body: a phone is refused whatever it
-/// sends (a malformed body must not get a different answer than a good one).
-pub async fn phone_guard(
-    State(relay): State<Relay>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    if let Err(r) = refuse_phone(&relay, request.headers()).await {
-        return r;
-    }
-    next.run(request).await
-}
+struct PoolCaller(Identity, String);
 
-async fn refuse_phone(relay: &Relay, headers: &HeaderMap) -> Result<(), Response> {
-    // An unauthenticated or unenrolled caller gets the handler's own answer.
-    let Ok(who) = crate::device_api::account(relay, headers).await else {
-        return Ok(());
-    };
-    let Ok(device) = crate::device_api::enrolled(relay, headers, &who) else {
-        return Ok(());
-    };
-    if relay.devices.is_phone(&device) {
-        relay.devices.audit_throttled(
-            &format!("mobile_denied:{device}:pool"),
-            &who.account,
-            crate::devices::AuditEvent::new("mobile_denied")
-                .device(Some(device.as_str()))
-                .detail("pool"),
-        );
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "mobile_denied",
-            PHONE_NOT_THE_POOL,
-        ));
+/// Runs before any pool handler reads a query string or body, so
+/// unauthenticated callers, unenrolled devices, and phones are refused
+/// regardless of the payload they send.
+impl FromRequestParts<Relay> for PoolCaller {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let (who, device) = caller(state, &parts.headers).await?;
+        Ok(Self(who, device))
     }
-    Ok(())
 }
 
 /// The caller: an enrolled device of an account that is not a phone.
@@ -964,11 +941,7 @@ fn status_view(a: &Account, now: Instant) -> Value {
     })
 }
 
-async fn status(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let (who, _) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
+async fn status(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -998,13 +971,9 @@ struct LeaseBody {
 /// Acquires or renews the account's lease.
 async fn lease(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<LeaseBody>,
 ) -> Response {
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1128,13 +1097,9 @@ struct ReleaseBody {
 
 async fn release(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<ReleaseBody>,
 ) -> Response {
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1165,13 +1130,9 @@ struct AppendBody {
 /// Appends entries under the current epoch.
 async fn append(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<AppendBody>,
 ) -> Response {
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1343,13 +1304,9 @@ struct ReadQuery {
 
 async fn read_log(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, _): PoolCaller,
     Query(q): Query<ReadQuery>,
 ) -> Response {
-    let (who, _) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1386,14 +1343,10 @@ struct SnapshotBody {
 
 async fn put_snapshot(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<SnapshotBody>,
 ) -> Response {
     use base64::Engine as _;
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1468,12 +1421,8 @@ async fn put_snapshot(
     .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
 }
 
-async fn read_snapshot(State(relay): State<Relay>, headers: HeaderMap) -> Response {
+async fn read_snapshot(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
     use base64::Engine as _;
-    let (who, _) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1501,13 +1450,9 @@ struct RpcBody {
 /// A client's request to the holder: waits for its answer.
 async fn rpc(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<RpcBody>,
 ) -> Response {
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1598,13 +1543,9 @@ struct TakeBody {
 /// The holder takes waiting requests (a long poll).
 async fn take(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<TakeBody>,
 ) -> Response {
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1668,13 +1609,9 @@ fn ok() -> u16 {
 
 async fn reply(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<ReplyBody>,
 ) -> Response {
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1713,14 +1650,10 @@ struct MemberBody {
 /// Registers the calling device's pool key, signed by its device key.
 async fn member(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<MemberBody>,
 ) -> Response {
     use base64::Engine as _;
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1777,11 +1710,7 @@ async fn member(
 }
 
 /// The account's keyring, its version and members.
-async fn read_keys(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let (who, _) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
+async fn read_keys(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
@@ -1874,13 +1803,9 @@ fn check_keyring(
 /// Replaces the keyring if it is still the version the device saw.
 async fn put_keys(
     State(relay): State<Relay>,
-    headers: HeaderMap,
+    PoolCaller(who, device): PoolCaller,
     Json(body): Json<PutKeysBody>,
 ) -> Response {
-    let (who, device) = match caller(&relay, &headers).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,

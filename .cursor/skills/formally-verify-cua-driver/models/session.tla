@@ -3,21 +3,22 @@
 ---- MODULE session ----
 \* One lifecycle session id in cua-driver-core/src/session.rs: calls (one at a time), an
 \* explicit end (end_session, transport EOF, revoke), the idle sweep, cleanup
-\* hooks and start_session revival. The session's state is spread over
-\* LIFECYCLE_RECORDS (rec, inflight, pending, fresh), ENDED_SESSIONS and
-\* IDLE_ENDED_SESSIONS (tomb), and SESSION_CLEANUP_PROGRESS (cleanup).
+\* hooks and start_session revival. The session's state is one Episode in the
+\* SessionTable that authority.rs guards with one lock: a live or ending phase
+\* (rec, inflight, pending, fresh) or an ended one (tomb, cleanup).
 \*
-\* Two switches select the code. TRUE is the guarded behaviour:
-\*   IdleRecheck  the sweep re-checks the record under the records lock that
-\*                removes it (mark_session_ended, since #6773)
-\*   EndRecheck   every end re-checks in_flight under the records lock that
-\*                removes the record, and defers behind a call it finds
-\*                (main today: FALSE)
+\* Two switches select the code. TRUE is the guarded behaviour, and the driver
+\* has both (mark_session_ended):
+\*   IdleRecheck  the sweep re-checks the episode under the lock that ends it
+\*                (since #6773)
+\*   EndRecheck   every end re-checks in_flight under the lock that ends the
+\*                episode, and defers behind a call it finds
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config session.cfg session.tla
-\*     main today: SE5 fails, an explicit end races a call admitted after it
-\*   ... -config session_fixed.cfg     both re-checks: every invariant holds
+\* Check with EveryState:
+\*   everystate -config session_fixed.cfg session.tla
+\*     the driver: every invariant holds
+\*   ... -config session.cfg           no EndRecheck: SE5 fails, an explicit
+\*                                     end races a call admitted after it
 \*   ... -config session_pre6773.cfg   SE2 fails, the sweep ends a used session
 EXTENDS Naturals
 CONSTANTS Implicit, IdleRecheck, EndRecheck
@@ -27,16 +28,16 @@ vars == <<rec, inflight, pending, fresh, tomb, cleanup, call, ending, sweepPc,
           usedAfterPick, idleEndedBusy, overlap>>
 \* rec: "none" | "live". pending: the deferred end on the record, "no" | reason.
 \* tomb: "none" | "idle" (revived by its owner's next call) | "terminal".
-\* call: "idle" | "running" (admitted; its SessionDispatchGuard is alive).
+\* call: "idle" | "running" (admitted; its CallLease is alive).
 \* ending: "none", or the reason of an end that decided to finish under the
-\*   records lock and released it (finish_session_end not run yet).
+\*   table lock and released it (finish_session_end not run yet).
 
 Init == /\ rec = "none" /\ inflight = 0 /\ pending = "no" /\ fresh = TRUE
         /\ tomb = "none" /\ cleanup = "done" /\ call = "idle"
         /\ ending = "none" /\ sweepPc = "idle"
         /\ usedAfterPick = FALSE /\ idleEndedBusy = FALSE /\ overlap = FALSE
 
-\* mark_session_ended (:1288-1340): record out, tombstone in, cleanup
+\* mark_session_ended: live phase out, tombstone in, cleanup
 \* registered; the hooks run after it. busy: an admitted call is still running.
 Finish(reason, busy) ==
   /\ rec' = "none" /\ inflight' = 0 /\ pending' = "no" /\ fresh' = FALSE
@@ -45,8 +46,8 @@ Finish(reason, busy) ==
   /\ overlap' = (overlap \/ busy)
   /\ idleEndedBusy' = (idleEndedBusy \/ (reason = "idle" /\ usedAfterPick))
 
-\* begin_session_dispatch_inner (:448-541): one critical section over
-\* ended -> idle_ended -> records. Refuses a terminal tombstone, a pending end,
+\* authority::enter_call -> claim_episode: SessionTable::claim and bind in one
+\* critical section. Refuses a terminal tombstone, a pending end,
 \* and an idle tombstone whose cleanup has not finished; in_flight += 1.
 Admit ==
   /\ call = "idle" /\ pending = "no"
@@ -57,9 +58,9 @@ Admit ==
   /\ usedAfterPick' = (usedAfterPick \/ sweepPc = "picked")
   /\ UNCHANGED <<pending, cleanup, ending, sweepPc, idleEndedBusy, overlap>>
 
-\* SessionDispatchGuard::drop (:387-404): under the records lock in_flight -= 1,
+\* CallLease::drop: under the table lock in_flight -= 1,
 \* the clock refreshes and the deferred end is taken; finish_session_end runs it
-\* after the lock is released (:400-403).
+\* after the lock is released.
 CallEnds ==
   /\ call = "running" /\ call' = "idle"
   /\ inflight' = 0 /\ pending' = "no"
@@ -73,7 +74,7 @@ TimePasses ==
   /\ UNCHANGED <<rec, inflight, pending, tomb, cleanup, call, ending, sweepPc,
                  usedAfterPick, idleEndedBusy, overlap>>
 
-\* end_session_with_reason (:1692-1714) under the records lock: defer behind a
+\* An end's first look at the episode under the table lock: defer behind a
 \* call in flight, or decide to finish and release the lock.
 EndCheck ==
   /\ ending = "none" /\ rec = "live"
@@ -83,8 +84,8 @@ EndCheck ==
   /\ UNCHANGED <<rec, inflight, fresh, tomb, cleanup, call, sweepPc,
                  usedAfterPick, idleEndedBusy, overlap>>
 
-\* finish_session_end -> mark_session_ended (:1722, :1296-1302) for a decided
-\* end. With idle = None it removes the record without reading in_flight.
+\* finish_session_end -> mark_session_ended for a decided end. Without
+\* EndRecheck it ends the episode without reading in_flight.
 EndFinish ==
   /\ ending # "none" /\ ending' = "none"
   /\ CASE rec = "live" /\ EndRecheck /\ inflight > 0 ->
@@ -93,22 +94,21 @@ EndFinish ==
        [] rec = "live" ->
             Finish(ending, call = "running")
        [] OTHER ->
-            \* a terminal end over an idle tombstone reruns cleanup (:1307-1310)
+            \* a terminal end over an idle tombstone reruns cleanup
             /\ tomb' = IF tomb = "idle" /\ ending = "explicit" THEN "terminal" ELSE tomb
             /\ cleanup' = IF tomb = "idle" /\ ending = "explicit" THEN "pending" ELSE cleanup
             /\ UNCHANGED <<rec, inflight, pending, fresh, idleEndedBusy, overlap>>
   /\ UNCHANGED <<call, sweepPc, usedAfterPick>>
 
-\* evict_idle_matching (:1790-1810): pick expired records under the records lock ...
+\* evict_idle_with_prefix: pick expired episodes under the table lock ...
 SweepPick ==
   /\ sweepPc = "idle" /\ rec = "live" /\ inflight = 0 /\ ~fresh
   /\ sweepPc' = "picked" /\ usedAfterPick' = FALSE
   /\ UNCHANGED <<rec, inflight, pending, fresh, tomb, cleanup, call, ending,
                  idleEndedBusy, overlap>>
-\* ... then end each one. Today mark_session_ended re-runs IdleCheck::expired
-\* under the lock that removes the record (:1296-1300), measured from the sweep's
-\* own `now`, so any use after the pick keeps it (:1770-1776). Before #6773 the
-\* end went through end_session_with_reason, which read only in_flight.
+\* ... then end each one. mark_session_ended re-runs IdleCheck::expired under
+\* the lock that ends the episode, measured from the sweep's own `now`, so any
+\* use after the pick keeps it. Before #6773 the end read only in_flight.
 SweepEnd ==
   /\ sweepPc = "picked" /\ sweepPc' = "idle"
   /\ CASE rec = "live" /\ inflight = 0 /\ (IdleRecheck => ~usedAfterPick) ->
@@ -120,12 +120,12 @@ SweepEnd ==
             UNCHANGED <<rec, inflight, pending, fresh, tomb, cleanup, idleEndedBusy, overlap>>
   /\ UNCHANGED <<call, ending, usedAfterPick>>
 
-\* retry_session_cleanup (:1350): every remaining hook succeeds this time
+\* retry_session_cleanup: every remaining hook succeeds this time
 CleanupDone ==
   /\ cleanup = "pending" /\ cleanup' = "done"
   /\ UNCHANGED <<rec, inflight, pending, fresh, tomb, call, ending, sweepPc,
                  usedAfterPick, idleEndedBusy, overlap>>
-\* start_session -> activate_or_revive_session_for_owner (:614): cleanup first,
+\* start_session -> claim_episode: cleanup first,
 \* then tombstone out and record in.
 Revive ==
   /\ tomb # "none" /\ cleanup = "done" /\ call = "idle"

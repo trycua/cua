@@ -14,8 +14,10 @@
 
 use self::snapshot as cache;
 use anyhow::Result;
+use cua_driver_core::accessibility::{Frame, Node};
 
 pub mod native;
+pub(crate) use native::Changes;
 pub mod snapshot;
 pub use native::ensure_listener_active;
 pub use native::InputMayHaveLanded;
@@ -111,6 +113,34 @@ pub struct AtspiNode {
 }
 
 impl AtspiNode {
+    pub(crate) fn row(&self, bounds: Option<(i32, i32, u32, u32)>) -> Node<'_> {
+        // A sibling ordinal disambiguates otherwise unnamed value controls.
+        // Neither the ordinal nor the numeric value is the control's name.
+        let description = self.description.as_deref();
+        let unlabelled = self.name.is_none()
+            && description
+                .is_some_and(|d| d.starts_with(crate::atspi::native::UNLABELLED_NOTE_PREFIX));
+        Node {
+            index: self.element_index,
+            discovery_only: self.snapshot_address().is_none(),
+            role: &self.role,
+            depth: self.depth,
+            parent: self.parent_element_index,
+            in_web_content: self.in_web_content,
+            label: self.name.as_deref().or(description.filter(|_| !unlabelled)),
+            unlabelled,
+            description: description.filter(|d| !d.is_empty()),
+            value: self.value.as_deref(),
+            enabled: self.enabled,
+            selected: self.selected,
+            checked: self.checked,
+            expanded: self.expanded,
+            actions: &self.actions,
+            frame: bounds.map(|(x, y, w, h)| Frame::Pixels(x, y, w, h)),
+            ..Default::default()
+        }
+    }
+
     /// Index and proven AT-SPI identity required for membership in
     /// [`snapshot::AtspiSnapshot`]. Nodes missing either (such as X11 property
     /// fallback rows or AT-SPI nodes whose well-known bus owner could not be
@@ -207,7 +237,10 @@ impl AtspiTreeResult {
                 &cua_driver_core::element_query::Query::parse(q),
                 max_elements.unwrap_or(usize::MAX),
             ),
-            None => (walked.markdown, false),
+            None => (
+                cua_driver_core::accessibility::walk::render_lines(&walked.rows),
+                false,
+            ),
         };
         let (truncated, truncation_reason, nodes_visited, nodes_pending) = match &walked.truncation
         {
@@ -256,7 +289,7 @@ pub(crate) fn walk_tree_for_recording(
     if let Ok(Some(walked)) =
         native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
     {
-        if !walked.markdown.is_empty() {
+        if !walked.rows.is_empty() {
             return AtspiTreeResult::from_walked(walked, None, None);
         }
     }
@@ -298,7 +331,17 @@ fn root_only(tree: &native::WalkedTree) -> bool {
 /// settles, not even on the last attempt: on KWin it means that no frame
 /// matched the window, which a cold bridge may not have published yet.
 fn walk_settled(tree: &native::WalkedTree, is_last: bool) -> bool {
-    !tree.markdown.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
+    !tree.rows.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
+}
+
+fn bridge_retry_tracker(
+) -> &'static std::sync::Mutex<cua_driver_core::walk_budget::cold_start::ColdStartTracker> {
+    static TRACKER: std::sync::OnceLock<
+        std::sync::Mutex<cua_driver_core::walk_budget::cold_start::ColdStartTracker>,
+    > = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| {
+        std::sync::Mutex::new(cua_driver_core::walk_budget::cold_start::ColdStartTracker::new())
+    })
 }
 
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
@@ -320,22 +363,35 @@ pub fn walk_tree_bounded_within(
     // enumerating the app's tree yet. Retry a few times with a short backoff
     // while the tree is suspiciously root-only, so the first get_window_state
     // after launch returns the real tree instead of an empty one. See #1927.
-    // Every retry runs against what is LEFT of the caller's budget.
-    const MAX_ATTEMPTS: usize = 4;
-    const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(150);
+    // Once a live `(pid, xid)` instance has either published children or
+    // completed one full cold-bridge retry window, subsequent reads run one
+    // pass instead of sleeping 450 ms on every call for root-only or
+    // non-AT-SPI X11 windows. Every retry runs against what is LEFT of the
+    // caller's budget.
+    use crate::atspi_bridge_retry::{
+        cold_bridge_max_attempts, should_mark_bridge_warm, COLD_BRIDGE_RETRY_BACKOFF,
+    };
     let started = std::time::Instant::now();
     let kwin = crate::wayland::kwin_capture::listed(xid);
     // A popup never matches a frame, so there is nothing to wait for.
     if crate::wayland::kwin_capture::popup_owner(xid).is_some() {
         return AtspiTreeResult::kwin_unavailable(started.elapsed());
     }
+    let instance_id = crate::proc_fs::process_instance_id(pid);
+    let bridge_warm = bridge_retry_tracker()
+        .lock()
+        .unwrap()
+        .is_warm(pid, xid, instance_id);
+    let max_attempts = cold_bridge_max_attempts(bridge_warm);
     let mut native_failure = None;
     let mut last_partial: Option<native::WalkedTree> = None;
-    for attempt in 0..MAX_ATTEMPTS {
+    let mut completed_attempts = 0usize;
+    for attempt in 0..max_attempts {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
         }
+        completed_attempts = attempt + 1;
         match native::walk_tree_bounded_with_timeout(
             pid,
             xid,
@@ -347,9 +403,23 @@ pub fn walk_tree_bounded_within(
             Ok(Some(walked)) => {
                 // Only retry a possible cold bridge. Keep partial results
                 // and honor the original budget even for a root-only walk.
-                let is_last = attempt == MAX_ATTEMPTS - 1
-                    || timeout.saturating_sub(started.elapsed()) <= RETRY_BACKOFF;
+                let is_last = attempt == max_attempts - 1
+                    || timeout.saturating_sub(started.elapsed()) <= COLD_BRIDGE_RETRY_BACKOFF;
                 if walk_settled(&walked, is_last) {
+                    if !bridge_warm
+                        && should_mark_bridge_warm(
+                            attempt,
+                            !root_only(&walked),
+                            walked.truncation.is_some(),
+                            native_failure.is_some(),
+                            false,
+                        )
+                    {
+                        bridge_retry_tracker()
+                            .lock()
+                            .unwrap()
+                            .mark_warm(pid, xid, instance_id);
+                    }
                     return AtspiTreeResult::from_walked(walked, query, max_elements);
                 }
                 if walked.truncation.is_some() {
@@ -357,19 +427,37 @@ pub fn walk_tree_bounded_within(
                     last_partial = Some(walked);
                     break;
                 }
-                if !walked.markdown.is_empty() {
+                if !walked.rows.is_empty() {
                     last_partial = Some(walked);
                 }
             }
             Ok(None) => {}
             Err(error) => native_failure = Some(error.to_string()),
         }
-        if attempt < MAX_ATTEMPTS - 1 {
-            std::thread::sleep(RETRY_BACKOFF);
+        if attempt < max_attempts - 1 {
+            std::thread::sleep(COLD_BRIDGE_RETRY_BACKOFF);
         }
     }
+    if !bridge_warm
+        && completed_attempts > 0
+        && should_mark_bridge_warm(
+            completed_attempts - 1,
+            false,
+            last_partial
+                .as_ref()
+                .is_some_and(|walked| walked.truncation.is_some())
+                || timeout.saturating_sub(started.elapsed()).is_zero(),
+            native_failure.is_some(),
+            kwin,
+        )
+    {
+        bridge_retry_tracker()
+            .lock()
+            .unwrap()
+            .mark_warm(pid, xid, instance_id);
+    }
     if let Some(walked) = last_partial {
-        if !walked.markdown.is_empty() || walked.truncation.is_some() {
+        if !walked.rows.is_empty() || walked.truncation.is_some() {
             let mut result = AtspiTreeResult::from_walked(walked, query, max_elements);
             if result.nodes.is_empty() {
                 if kwin {
@@ -486,41 +574,27 @@ fn no_windows_message(pid: u32, note: Option<String>) -> String {
 /// success.
 pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
     if let Some(observed) = cache::cached_element(pid, None, idx) {
-        return TokenElement::new(idx, observed, WindowProof::NotRequired)
-            .act(native::perform_action_ref, |idx| {
-                native::perform_action(pid, idx)
-            });
+        return TokenElement::new(idx, observed, false).act(
+            |object| native::perform_action_ref(crate::input::Request::default(), object),
+            |idx| native::perform_action(pid, idx),
+        );
     }
     native::perform_action(pid, idx)
-}
-
-pub fn perform_action_walked(pid: u32, xid: u64, node: &AtspiNode) -> Result<(String, bool, bool)> {
-    let (identity, object_ref) = walked_object(node)?;
-    require_window_element(pid, xid, WindowElement::Identity(identity))?;
-    native::perform_action_ref(object_ref)
-}
-
-/// The proven identity and the D-Bus object of a walked node: what an action
-/// on that node addresses.
-fn walked_object(node: &AtspiNode) -> Result<(AtspiIdentity, &native::ObjectRef)> {
-    match (&node.identity, &node.object_ref) {
-        (Some(identity), Some(object_ref)) => Ok((identity.clone(), object_ref)),
-        _ => Err(anyhow::anyhow!(
-            "the walked element has no proven AT-SPI identity"
-        )),
-    }
 }
 
 /// [`perform_action`] on the exact object a snapshot observed. Never re-walks
 /// or retargets by index: when the object is gone the error downcasts to
 /// [`native::CachedElementGone`] so the caller can refuse as stale.
-pub fn perform_action_observed(element: &cache::CachedElement) -> Result<(String, bool, bool)> {
+pub fn perform_action_observed(
+    req: crate::input::Request<'_>,
+    element: &cache::CachedElement,
+) -> Result<(String, bool, bool)> {
     let Some(object_ref) = element.object_ref.as_ref() else {
         return Err(
             native::CachedElementGone("observed element has no D-Bus address".into()).into(),
         );
     };
-    native::perform_action_ref(object_ref)
+    native::perform_action_ref(req, object_ref)
 }
 
 /// Whether the exact object a snapshot observed is on screen right now
@@ -549,11 +623,12 @@ pub fn element_enabled_observed(element: &cache::CachedElement) -> Result<Option
 pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
     if let Some(observed) = cache::cached_element(pid, None, idx) {
         return focus_token(
+            crate::input::Request::default(),
             pid,
-            &TokenElement::new(idx, observed, WindowProof::NotRequired),
+            &TokenElement::new(idx, observed, false),
         );
     }
-    native::focus_element(pid, idx)
+    native::focus_element(crate::input::Request::default(), pid, idx)
 }
 
 pub use native::ScrollProgress;
@@ -592,7 +667,14 @@ pub fn list_windows_checked(
 /// `Ok(Some(action))` when an element was actuated, `Ok(None)` when no
 /// actionable element covers the point (caller falls back to the X11 path).
 pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Option<AtPointHit>> {
-    perform_action_at_point_in(pid, 0, win_x, win_y, false)
+    perform_action_at_point_in(
+        crate::input::Request::default(),
+        pid,
+        0,
+        win_x,
+        win_y,
+        false,
+    )
 }
 
 pub use native::is_focus_taking_role;
@@ -609,6 +691,7 @@ pub use native::AtPointHit;
 /// not give it the keyboard focus a following `type_text` needs) is left
 /// alone and `Ok(None)` is returned; see [`is_focus_taking_role`].
 pub fn perform_action_at_point_in(
+    req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     win_x: i32,
@@ -649,7 +732,7 @@ pub fn perform_action_at_point_in(
                         element.role
                     );
                 } else if let Some(object_ref) = element.object_ref {
-                    match native::perform_action_ref(&object_ref) {
+                    match native::perform_action_ref(req, &object_ref) {
                         Ok((action, _, _)) => {
                             return Ok(Some(AtPointHit::fired(
                                 action,
@@ -668,8 +751,8 @@ pub fn perform_action_at_point_in(
         }
     }
     walk_unless_fired(
-        native::perform_action_at_point_in(pid, xid, win_x, win_y, skip_focus_roles),
-        || native::perform_action_at_point(pid, win_x, win_y, skip_focus_roles),
+        native::perform_action_at_point_in(req, pid, xid, win_x, win_y, skip_focus_roles),
+        || native::perform_action_at_point(req, pid, win_x, win_y, skip_focus_roles),
     )
 }
 
@@ -696,12 +779,13 @@ fn walk_unless_fired(
 /// generally (no `CoordType::Screen`, which reports (0,0)). See
 /// [`native::perform_action_at_screen_point`].
 pub fn perform_action_at_screen_point(
+    req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     screen_x: i32,
     screen_y: i32,
 ) -> Result<Option<String>> {
-    native::perform_action_at_screen_point(pid, xid, screen_x, screen_y)
+    native::perform_action_at_screen_point(req, pid, xid, screen_x, screen_y)
 }
 
 /// Try to type text into any editable field in the window via AT-SPI EditableText.
@@ -714,8 +798,12 @@ pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
 
 /// Like [`type_into_editable`], returning the exact accessible written and its
 /// pre-write snapshot so the caller can read it back and verify the insert.
-pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenEditable> {
-    native::type_into_editable_target(pid, text)
+pub(crate) fn type_into_editable_target(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    text: &str,
+) -> Result<WrittenEditable> {
+    native::type_into_editable_target(req, pid, text)
 }
 
 /// Set the text value of element `idx` within pid's app tree via AT-SPI.
@@ -762,8 +850,12 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
 
 /// Like [`insert_text`], returning the exact accessible written and its
 /// pre-write snapshot so the caller can read it back and verify the insert.
-pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenEditable>> {
-    native::insert_text_target(pid, text)
+pub(crate) fn insert_text_target(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    text: &str,
+) -> Result<Option<WrittenEditable>> {
+    native::insert_text_target(req, pid, text)
 }
 
 /// Classify what holds keyboard focus so `type_text` can target the focused
@@ -825,18 +917,12 @@ fn cached_bounds(pid: u32, xid: Option<u64>, idx: usize) -> Option<(i32, i32, u3
     }
 }
 
-pub use native::{is_window_membership_unproven, WindowElement, WindowProof};
+pub use native::{is_window_membership_unproven, require_window_element, WindowElement};
 
 /// Whether `get_window_state` may bind this snapshot's elements to window
 /// `xid` as element tokens. See [`native::snapshot_binds_window_for`].
 pub fn snapshot_binds_window(pid: u32, xid: u64, window_scoped: bool, trusted: bool) -> bool {
     native::snapshot_binds_window_for(pid, xid, window_scoped, trusted)
-}
-
-/// Prove from a fresh walk that `element` still belongs to window `xid`
-/// before acting for that window. See [`native::require_window_element`].
-pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<WindowProof> {
-    native::require_window_element(pid, xid, element)
 }
 
 /// The element an element token names, carried from token resolution to the
@@ -855,11 +941,11 @@ pub struct TokenElement {
 }
 
 impl TokenElement {
-    pub fn new(index: usize, observed: cache::CachedElement, proof: WindowProof) -> Self {
+    pub fn new(index: usize, observed: cache::CachedElement, window_scoped: bool) -> Self {
         Self {
             index,
             observed,
-            may_reresolve: proof == WindowProof::NotRequired,
+            may_reresolve: !window_scoped,
         }
     }
 
@@ -881,8 +967,12 @@ impl TokenElement {
             Ok(done) => return Ok(done),
             Err(error) => error,
         };
-        // Input that may have landed is never sent again by index.
-        if !self.may_reresolve || input_may_have_landed(&error) {
+        // Input that may have landed is never sent again by index, and a Qt
+        // single-line field's refusal is the observed widget's own answer.
+        if !self.may_reresolve
+            || input_may_have_landed(&error)
+            || error.is::<native::QtLineEditSetsText>()
+        {
             return Err(error);
         }
         tracing::debug!(
@@ -894,27 +984,24 @@ impl TokenElement {
 }
 
 /// Give the token's element keyboard focus without activating its window.
-pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
-    token.act(native::focus_element_ref, |idx| {
-        native::focus_element(pid, idx)
-    })
+pub fn focus_token(req: crate::input::Request<'_>, pid: u32, token: &TokenElement) -> Result<bool> {
+    token.act(
+        |object| native::focus_element_ref(req, object),
+        |idx| native::focus_element(req, pid, idx),
+    )
 }
 
-/// Type into the token's editable.
-pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
-    type_into_token_target(pid, token, text).map(drop)
-}
-
-/// Like [`type_into_token`], returning the exact accessible written (including
+/// Write `text` into `token`, returning the exact accessible written (including
 /// when `token` re-resolved by index) and its pre-write snapshot for read-back.
 pub(crate) fn type_into_token_target(
+    req: crate::input::Request<'_>,
     pid: u32,
     token: &TokenElement,
     text: &str,
 ) -> Result<WrittenEditable> {
     token.act(
-        |object| native::type_into_editable_ref_target(object, text),
-        |idx| native::type_into_editable_at_target(pid, idx, text),
+        |object| native::type_into_editable_ref_target(req, object, text),
+        |idx| native::type_into_editable_at_target(req, pid, idx, text),
     )
 }
 
@@ -922,11 +1009,11 @@ pub(crate) fn type_into_token_target(
 pub(crate) fn verify_typed(
     written: &WrittenEditable,
     text: &str,
-) -> crate::type_text_readback::ReadbackVerdict {
+) -> cua_driver_core::typed_text::ReadbackVerdict {
     native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
-pub(crate) fn kwin_window_frame(
+pub(crate) fn window_frame(
     pid: u32,
     xid: u64,
     budget: std::time::Duration,
@@ -934,14 +1021,14 @@ pub(crate) fn kwin_window_frame(
     native::resolve_kwin_frame_ref(pid, xid, budget)
 }
 
-pub(crate) fn probe_kwin_frame_focus(
+pub(crate) fn probe_frame_focus(
     frame: &native::ObjectRef,
     budget: std::time::Duration,
 ) -> crate::kwin_input_ready::ClientFocus {
     native::probe_kwin_frame_focus(frame, budget)
 }
 
-pub(crate) fn sync_kwin_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
+pub(crate) fn sync_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
     native::sync_kwin_frame(frame, budget);
 }
 
@@ -964,15 +1051,8 @@ pub(crate) fn snapshot_token_editable(
 pub(crate) fn read_readback_ref(
     object_ref: &native::ObjectRef,
     budget: std::time::Duration,
-) -> crate::type_text_readback::ReadbackValue {
+) -> cua_driver_core::typed_text::ReadbackValue {
     native::read_readback_ref(object_ref, budget)
-}
-
-/// [`set_value`] on the token's element. `Err` messages starting with
-/// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
-/// route at all.
-pub fn set_value_token(pid: u32, token: &TokenElement, value: &str) -> Result<()> {
-    write_token_value(pid, token, value).map(drop)
 }
 
 /// Return the exact option label when a selection was made. The match
@@ -1210,7 +1290,6 @@ mod budget_tests {
                 object_ref: None,
             };
         native::WalkedTree {
-            markdown: "- [0] frame \"Untitled\"\n  - [1] push button \"OK\"\n".into(),
             rows: vec![
                 (0, "- [0] frame \"Untitled\"".into()),
                 (1, "- [1] push button \"OK\"".into()),
@@ -1249,7 +1328,6 @@ mod budget_tests {
         tree.rows.truncate(1);
         assert!(!walk_settled(&tree, false));
         assert!(walk_settled(&tree, true));
-        tree.markdown.clear();
         tree.rows.clear();
         tree.nodes.clear();
         tree.window_scoped = false;
@@ -1345,7 +1423,7 @@ mod budget_tests {
 
     #[test]
     fn x11_property_metadata_does_not_advertise_snapshot_rows_or_actions() {
-        use cua_driver_core::snapshot_store::SnapshotPayload;
+        use cua_driver_core::observations::SnapshotPayload;
 
         let result = x11_property_tree(42, "Fallback window".into(), "fixture".into(), None);
         assert_eq!(result.tree_markdown, "- window \"Fallback window\"\n");
@@ -1377,7 +1455,7 @@ mod budget_tests {
     #[test]
     fn x11_fallback_handles_empty_metadata_line_breaks_and_empty_snapshot() {
         use cua_driver_core::element_token::token_for;
-        use cua_driver_core::snapshot_store::SnapshotPayload;
+        use cua_driver_core::observations::SnapshotPayload;
 
         let empty = x11_property_tree(7, String::new(), String::new(), None);
         assert_eq!(empty.tree_markdown, "- window \"\"\n");
@@ -1421,7 +1499,7 @@ mod budget_tests {
 mod token_dispatch_tests {
     use super::*;
 
-    fn token(proof: WindowProof) -> TokenElement {
+    fn token(window_scoped: bool) -> TokenElement {
         let path = "/window_b/text";
         TokenElement::new(
             3,
@@ -1442,7 +1520,7 @@ mod token_dispatch_tests {
                 in_web_content: false,
                 bounds: None,
             },
-            proof,
+            window_scoped,
         )
     }
 
@@ -1454,23 +1532,16 @@ mod token_dispatch_tests {
     fn stale_kwin_token_cannot_cross_into_the_first_application_window() {
         // A precedes B in the application walk, but B was first in its snapshot.
         let (a, b) = (0, 1);
-        assert!(native::kwin_window_proof(None, Some(b)).is_err());
-        assert!(native::kwin_window_proof(Some(a), Some(b)).is_err());
-        assert!(native::kwin_window_proof(Some(b), None).is_err());
-        let proof = native::kwin_window_proof(Some(b), Some(b)).unwrap();
-        let error = token(proof)
+        let belongs = |element, frame: Option<usize>| {
+            native::window_element_membership(element, frame, || frame.is_some())
+        };
+        assert!(belongs(None, Some(b)).is_err());
+        assert!(belongs(Some(a), Some(b)).is_err());
+        assert!(belongs(Some(b), None).is_err());
+        belongs(Some(b), Some(b)).unwrap();
+        let error = token(true)
             .act(gone, |idx| {
                 panic!("stale window B token targeted window A at index {idx}")
-            })
-            .unwrap_err();
-        assert!(error.is::<native::CachedElementGone>());
-    }
-
-    #[test]
-    fn a_proven_token_never_re_resolves_its_index() {
-        let error = token(WindowProof::Proven)
-            .act(gone, |_| {
-                panic!("re-resolved the index after a window proof")
             })
             .unwrap_err();
         assert!(error.is::<native::CachedElementGone>());
@@ -1481,69 +1552,18 @@ mod token_dispatch_tests {
         let sent = |_: &native::ObjectRef| -> Result<String> {
             Err(InputMayHaveLanded("EditableText.InsertText did not answer in time".into()).into())
         };
-        let error = token(WindowProof::NotRequired)
+        let error = token(false)
             .act(sent, |_| panic!("re-sent input that may have landed"))
             .unwrap_err();
         assert!(input_may_have_landed(&error));
         // A failure before anything was sent still re-resolves.
-        let retried = token(WindowProof::NotRequired).act(gone, |_| Ok("by index".to_owned()));
+        let retried = token(false).act(gone, |_| Ok("by index".to_owned()));
         assert_eq!(retried.unwrap(), "by index");
     }
 
     #[test]
-    fn a_walked_action_addresses_the_node_it_walked_not_another_window_at_its_index() {
-        // Window A's snapshot is retained with an element at the same index
-        // as the consent control a walk of window B found.
-        let pid = 515_252;
-        let node = |path: &str| AtspiNode {
-            element_index: Some(3),
-            role: "push button".into(),
-            name: Some("Cancel".into()),
-            value: None,
-            checked: None,
-            expanded: None,
-            enabled: Some(true),
-            selected: None,
-            focused: None,
-            description: None,
-            document_uri: None,
-            actions: vec!["click".into()],
-            element_key: 0,
-            identity: Some(AtspiIdentity {
-                bus_name: ":1.42".into(),
-                path: path.into(),
-                frame_bus_name: ":1.42".into(),
-                frame_path: "/frame".into(),
-            }),
-            depth: 0,
-            parent_element_index: None,
-            in_web_content: false,
-            object_ref: Some(native::ObjectRef {
-                bus: ":1.42".into(),
-                path: path.into(),
-            }),
-        };
-        cache::update_snapshot(pid, 1, &[node("/window_a/button")], &[]);
-        let walked = node("/window_b/button");
-        let (identity, object) = walked_object(&walked).expect("walked node is addressable");
-        assert_eq!(identity.path, "/window_b/button");
-        assert_eq!(object.path, "/window_b/button");
-        // The PID-only lookup the earlier dispatch used names window A's node.
-        let pid_only = cache::cached_element(pid, None, 3).and_then(|element| element.object_ref);
-        assert_eq!(
-            pid_only.map(|object| object.path).as_deref(),
-            Some("/window_a/button")
-        );
-        cache::forget_window(pid, 1);
-
-        let mut unproven = node("/window_b/button");
-        unproven.identity = None;
-        assert!(walked_object(&unproven).is_err());
-    }
-
-    #[test]
     fn an_unproven_session_re_resolves_only_after_the_observed_object_fails() {
-        let unproven = token(WindowProof::NotRequired);
+        let unproven = token(false);
         let reresolved = unproven.act(gone, |idx| Ok(format!("index {idx}")));
         assert_eq!(reresolved.unwrap(), "index 3");
         let observed = unproven.act(

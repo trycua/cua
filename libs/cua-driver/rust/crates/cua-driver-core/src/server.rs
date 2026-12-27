@@ -8,8 +8,10 @@ use std::time::Instant;
 use tracing::warn;
 
 use crate::authorization::authorize_tool_call;
+use crate::driver_surface::DriverSurface;
 use crate::mcp_result::{conforming_tool_result, tool_error_result};
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
+use crate::session::SessionTransport;
 use crate::tool::ToolRegistry;
 
 /// Runtime contract consumed by protocol adapters such as MCP.
@@ -20,12 +22,14 @@ use crate::tool::ToolRegistry;
 /// from reaching through the SDK into its private platform registry.
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
-    fn tools_list(&self) -> serde_json::Value;
-    /// Most providers synthesize their inventory, but an SDK adapter can
-    /// borrow the startup snapshot for call admission. Listing stays fresh.
-    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
-        std::borrow::Cow::Owned(self.tools_list())
-    }
+    /// Live tool inventory for `tools/list`, including any per-tool
+    /// current-state notes that may require asynchronous resolution.
+    async fn tools_list(&self) -> serde_json::Value;
+
+    /// Synchronous, static inventory used for call admission. Providers such as
+    /// the SDK adapter borrow their startup snapshot here so admission stays
+    /// free of I/O while [`tools_list`](Self::tools_list) stays fresh.
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value>;
 
     fn is_known_tool(&self, _name: &str) -> bool {
         true
@@ -40,8 +44,12 @@ pub trait ToolProvider: Send + Sync {
 
 #[async_trait::async_trait]
 impl ToolProvider for ToolRegistry {
-    fn tools_list(&self) -> serde_json::Value {
-        ToolRegistry::tools_list(self)
+    async fn tools_list(&self) -> serde_json::Value {
+        ToolRegistry::tools_list_live(self).await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(ToolRegistry::tools_list(self))
     }
 
     fn is_known_tool(&self, name: &str) -> bool {
@@ -58,23 +66,51 @@ impl ToolProvider for ToolRegistry {
     }
 }
 
-/// Receives privacy-bounded observations from the stdio MCP transport.
-///
-/// The observer never receives tool arguments, text/image content, response
-/// bodies, arbitrary MCP metadata, or raw errors. HTTP dispatch reuses the
-/// bounded tool timer directly; HTTP session-start telemetry remains deferred
-/// until the transport has explicit session semantics.
-pub trait StdioObserver: Send + Sync + 'static {
-    fn on_session_started(&self, metadata: InitializeMetadata);
-    fn on_tool_completed(&self, outcome: ToolCompletionObservation);
+/// A shut-down surface offers no tools and answers no call.
+#[async_trait::async_trait]
+impl ToolProvider for DriverSurface {
+    async fn tools_list(&self) -> serde_json::Value {
+        if !self.is_running() {
+            return serde_json::json!({"tools": []});
+        }
+        self.registry().tools_list_live().await
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(self.registry().tools_list())
+    }
+
+    fn is_known_tool(&self, name: &str) -> bool {
+        DriverSurface::is_known_tool(self, name)
+    }
+
+    async fn invoke_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let result = DriverSurface::invoke_from_trusted_adapter(self, name, arguments)
+            .await
+            .ok_or("the Cua Driver runtime has been shut down")?;
+        serde_json::to_value(result).map_err(|error| format!("Serialize error: {error}"))
+    }
 }
 
-static STDIO_OBSERVER: OnceLock<Arc<dyn StdioObserver>> = OnceLock::new();
+/// Receives privacy-bounded observations of MCP and daemon requests.
+///
+/// The observer never receives tool arguments, text/image content, response
+/// bodies, arbitrary MCP metadata, or raw errors.
+pub trait ServerObserver: Send + Sync + 'static {
+    fn on_session_started(&self, metadata: InitializeMetadata);
+    fn on_tool_completed(&self, outcome: ToolCompletionObservation, transport: SessionTransport);
+}
 
-/// Register the process-wide stdio observer. Registration is intentionally
+static SERVER_OBSERVER: OnceLock<Arc<dyn ServerObserver>> = OnceLock::new();
+
+/// Register the process-wide server observer. Registration is intentionally
 /// one-shot so a second subsystem cannot replace the privacy policy at runtime.
-pub fn set_stdio_observer(observer: Arc<dyn StdioObserver>) -> bool {
-    STDIO_OBSERVER.set(observer).is_ok()
+pub fn set_server_observer(observer: Arc<dyn ServerObserver>) -> bool {
+    SERVER_OBSERVER.set(observer).is_ok()
 }
 
 /// Coarse duration buckets used by tool-completion observations.
@@ -261,10 +297,8 @@ pub enum ToolRefusalCode {
     BrowserBindingStale,
     BrowserWrongTargetRefused,
     BrowserTabNotFound,
-    BrowserEndpointOwnerMismatch,
     BrowserConsentRequired,
     BrowserConsentRevoked,
-    BrowserReconnectExhausted,
     BrowserActionUnavailable,
     BrowserOriginOutsideScope,
     Other,
@@ -280,10 +314,8 @@ impl ToolRefusalCode {
             Self::BrowserBindingStale => "browser_binding_stale",
             Self::BrowserWrongTargetRefused => "browser_wrong_target_refused",
             Self::BrowserTabNotFound => "browser_tab_not_found",
-            Self::BrowserEndpointOwnerMismatch => "browser_endpoint_owner_mismatch",
             Self::BrowserConsentRequired => "browser_consent_required",
             Self::BrowserConsentRevoked => "browser_consent_revoked",
-            Self::BrowserReconnectExhausted => "browser_reconnect_exhausted",
             Self::BrowserActionUnavailable => "browser_action_unavailable",
             Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
             Self::Other => "other",
@@ -302,36 +334,11 @@ impl ToolRefusalCode {
             Some("browser_binding_stale") => Self::BrowserBindingStale,
             Some("browser_wrong_target_refused") => Self::BrowserWrongTargetRefused,
             Some("browser_tab_not_found") => Self::BrowserTabNotFound,
-            Some("browser_endpoint_owner_mismatch") => Self::BrowserEndpointOwnerMismatch,
             Some("browser_consent_required") => Self::BrowserConsentRequired,
             Some("browser_consent_revoked") => Self::BrowserConsentRevoked,
-            Some("browser_reconnect_exhausted") => Self::BrowserReconnectExhausted,
             Some("browser_action_unavailable") => Self::BrowserActionUnavailable,
             Some("browser_origin_outside_scope") => Self::BrowserOriginOutsideScope,
             Some(_) | None => Self::Other,
-        }
-    }
-}
-
-impl From<crate::browser::refusal::BrowserRefusalCode> for ToolRefusalCode {
-    fn from(code: crate::browser::refusal::BrowserRefusalCode) -> Self {
-        use crate::browser::refusal::BrowserRefusalCode;
-        match code {
-            BrowserRefusalCode::BrowserRouteUnavailable => Self::BrowserRouteUnavailable,
-            BrowserRefusalCode::BrowserRequiresSetup => Self::BrowserRequiresSetup,
-            BrowserRefusalCode::BrowserBindingAmbiguous => Self::BrowserBindingAmbiguous,
-            BrowserRefusalCode::BrowserBindingStale => Self::BrowserBindingStale,
-            BrowserRefusalCode::BrowserWrongTargetRefused => Self::BrowserWrongTargetRefused,
-            BrowserRefusalCode::BrowserTabNotFound => Self::BrowserTabNotFound,
-            BrowserRefusalCode::BrowserEndpointOwnerMismatch => Self::BrowserEndpointOwnerMismatch,
-            BrowserRefusalCode::BrowserConsentRequired => Self::BrowserConsentRequired,
-            BrowserRefusalCode::BrowserConsentRevoked => Self::BrowserConsentRevoked,
-            BrowserRefusalCode::BrowserReconnectExhausted => Self::BrowserReconnectExhausted,
-            BrowserRefusalCode::BrowserActionUnavailable => Self::BrowserActionUnavailable,
-            BrowserRefusalCode::BrowserOriginOutsideScope => Self::BrowserOriginOutsideScope,
-            // Not a browser-specific code: the shared background refusal is
-            // classified through `ToolErrorClass::BackgroundUnavailable`.
-            BrowserRefusalCode::BackgroundUnavailable => Self::Other,
         }
     }
 }
@@ -483,14 +490,18 @@ impl ToolObservationTimer {
     }
 }
 
-/// Notify the registered observer about a proxy-path initialize request.
-pub fn observe_proxy_session_started(metadata: InitializeMetadata) {
-    notify_session_started(metadata);
+/// Tell the registered observer about an MCP `initialize` request.
+pub fn observe_session_started(metadata: InitializeMetadata) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_session_started(metadata);
+    }
 }
 
-/// Notify the registered observer about a proxy-path tool result.
-pub fn observe_proxy_tool_completed(outcome: ToolCompletionObservation) {
-    notify_tool_completed(outcome);
+/// Tell the registered observer about one tool result served over `transport`.
+pub fn observe_tool_completed(outcome: ToolCompletionObservation, transport: SessionTransport) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_tool_completed(outcome, transport);
+    }
 }
 
 /// Build a completion timer from a `tools/call` request while extracting only
@@ -531,18 +542,6 @@ pub fn tool_observation_timer(
         valid_params,
         path,
     ))
-}
-
-fn notify_session_started(metadata: InitializeMetadata) {
-    if let Some(observer) = STDIO_OBSERVER.get() {
-        observer.on_session_started(metadata);
-    }
-}
-
-fn notify_tool_completed(outcome: ToolCompletionObservation) {
-    if let Some(observer) = STDIO_OBSERVER.get() {
-        observer.on_tool_completed(outcome);
-    }
 }
 
 const MAX_TOOL_NAME_CHARS: usize = 64;
@@ -749,9 +748,7 @@ fn size_bucket(size: usize) -> OutputSizeBucket {
 }
 
 /// Dispatch one MCP JSON-RPC request against the registry (initialize /
-/// tools/list / tools/call). Shared by the stdio loop above and the
-/// daemon's HTTP transport (`cua-driver`'s `mcp_http`) so both speak the
-/// exact same MCP semantics.
+/// tools/list / tools/call).
 pub async fn handle_request(
     req: Request,
     id: serde_json::Value,
@@ -857,7 +854,7 @@ async fn dispatch_request(
             Response::ok(id, initialize_result())
         }
 
-        "tools/list" => Response::ok(id, provider.tools_list()),
+        "tools/list" => Response::ok(id, provider.tools_list().await),
 
         "tools/call" => match req.tool_call() {
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),
@@ -945,8 +942,12 @@ mod dispatch_contract_tests {
             name == "get_config"
         }
 
-        fn tools_list(&self) -> serde_json::Value {
-            serde_json::json!({"tools": [{"name": "get_config"}]})
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": [{"name": "get_config"}]}))
         }
 
         async fn invoke_tool(
@@ -1012,8 +1013,12 @@ mod dispatch_contract_tests {
             true
         }
 
-        fn tools_list(&self) -> serde_json::Value {
-            serde_json::json!({"tools": []})
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
         }
 
         async fn invoke_tool(
@@ -1101,8 +1106,12 @@ mod observation_tests {
 
     #[async_trait::async_trait]
     impl ToolProvider for CapturingProvider {
-        fn tools_list(&self) -> serde_json::Value {
-            serde_json::json!({"tools": []})
+        async fn tools_list(&self) -> serde_json::Value {
+            self.admission_inventory().into_owned()
+        }
+
+        fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+            std::borrow::Cow::Owned(serde_json::json!({"tools": []}))
         }
 
         fn is_known_tool(&self, _name: &str) -> bool {
@@ -1358,7 +1367,7 @@ mod observation_tests {
 
     #[test]
     fn browser_refusal_allowlist_matches_the_public_contract() {
-        use crate::browser::refusal::BrowserRefusalCode;
+        use crate::browser::BrowserRefusalCode;
         for code in [
             BrowserRefusalCode::BrowserRouteUnavailable,
             BrowserRefusalCode::BrowserRequiresSetup,
@@ -1366,13 +1375,12 @@ mod observation_tests {
             BrowserRefusalCode::BrowserBindingStale,
             BrowserRefusalCode::BrowserWrongTargetRefused,
             BrowserRefusalCode::BrowserTabNotFound,
-            BrowserRefusalCode::BrowserEndpointOwnerMismatch,
             BrowserRefusalCode::BrowserConsentRequired,
             BrowserRefusalCode::BrowserConsentRevoked,
-            BrowserRefusalCode::BrowserReconnectExhausted,
             BrowserRefusalCode::BrowserActionUnavailable,
         ] {
-            assert_eq!(ToolRefusalCode::from(code).as_str(), code.as_str());
+            let observed = ToolRefusalCode::from_wire_code(Some(code.as_str()));
+            assert_eq!(observed.as_str(), code.as_str());
         }
         let unknown = Response::ok(
             serde_json::json!(1),

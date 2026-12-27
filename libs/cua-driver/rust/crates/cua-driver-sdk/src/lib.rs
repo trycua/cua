@@ -11,11 +11,11 @@
 use cua_driver_contract::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
     EndSessionOutput, GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput,
-    GetWindowStateInput, InvokeMenuInput, ListAppsInput, ListAppsOutput, ListSessionsInput,
-    ListSessionsOutput, ListWindowsInput, ListWindowsOutput, ParseVisualRegionsInput,
-    PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput, SetWindowFrameInput,
-    SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput, ToolOutput, TypeTextInput,
-    VerifyStateInput, VerifyStateOutput, WindowStateOutput,
+    GetWindowStateInput, HoverInput, InvokeMenuInput, ListAppsInput, ListAppsOutput,
+    ListSessionsInput, ListSessionsOutput, ListWindowsInput, ListWindowsOutput,
+    ParseVisualRegionsInput, PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput,
+    SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput,
+    ToolOutput, TypeTextInput, WindowStateOutput,
 };
 use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
@@ -30,7 +30,6 @@ use thiserror::Error;
 mod abi;
 mod activity_observer;
 mod authorization_host;
-mod cursor_motion;
 mod embedded;
 pub mod remote;
 pub mod remote_foreign;
@@ -46,7 +45,6 @@ pub use authorization_host::{
     DriverAuthorizationAction, DriverAuthorizationDecision, DriverAuthorizationHost,
     DriverAuthorizationHostError, DriverAuthorizationRequest,
 };
-pub use cursor_motion::*;
 pub use embedded::*;
 use remote::{DriverEnvelopeChannel, RemoteBoundSession, RemoteDriverClient};
 pub use remote_mcp::{
@@ -62,8 +60,8 @@ static PERCEPTION_CLIENT_RESOLVER: OnceLock<
 > = OnceLock::new();
 
 /// Configure the binary-owned resolver for optional installed perception.
-/// Every runtime consults it per `parse_visual_regions` request, so extension
-/// install, update, and removal take effect on a running Driver. Language SDKs
+/// Every runtime consults it per `parse_visual_regions` request, so installing
+/// or removing the worker takes effect on a running Driver. Language SDKs
 /// without a binary host retain the typed unavailable tool.
 #[doc(hidden)]
 pub fn configure_perception_client_resolver(
@@ -121,7 +119,6 @@ pub struct ToolResult {
     pub is_error: bool,
     pub error_code: Option<String>,
     pub action: Option<ActionResult>,
-    pub verification: Option<VerifyStateOutput>,
     pub degraded: bool,
     pub raw_json: String,
 }
@@ -354,17 +351,12 @@ impl DaemonBackend {
         // result from an earlier process generation.
         let socket_path = self.socket_path.clone();
         let request_path = socket_path.clone();
-        let metadata = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
+        let reply = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
             .await
             .map_err(|error| DriverError::Protocol {
                 reason: format!("daemon compatibility task failed: {error}"),
-            })?
-            .map_err(|error| DriverError::Transport {
-                socket_path,
-                reason: error.to_string(),
             })?;
-        validate_daemon_metadata(&metadata)?;
-        Ok(metadata)
+        check_daemon_metadata(&socket_path, reply)
     }
 }
 
@@ -380,6 +372,21 @@ impl Drop for DaemonBackend {
         };
         let _ = send_request(&self.socket_path, &request);
     }
+}
+
+/// Accept a daemon's answer to a metadata request only when it speaks this
+/// SDK's exact contract. For the CLI, which asks over its own connection.
+#[doc(hidden)]
+pub fn check_daemon_metadata(
+    socket_path: &str,
+    reply: Result<DaemonMetadata, impl std::fmt::Display>,
+) -> Result<DaemonMetadata, DriverError> {
+    let metadata = reply.map_err(|error| DriverError::Transport {
+        socket_path: socket_path.to_owned(),
+        reason: error.to_string(),
+    })?;
+    validate_daemon_metadata(&metadata)?;
+    Ok(metadata)
 }
 
 fn validate_daemon_metadata(metadata: &DaemonMetadata) -> Result<(), DriverError> {
@@ -668,10 +675,10 @@ macro_rules! desktop_tool_methods {
     ($callback:ident) => {
         $callback! {
             get_desktop_state: GetDesktopStateInput,
-            verify_state: VerifyStateInput,
             parse_visual_regions: ParseVisualRegionsInput,
             set_window_frame: SetWindowFrameInput,
             invoke_menu: InvokeMenuInput,
+            hover: HoverInput,
             drag: DragInput,
             scroll: ScrollInput,
             clipboard_read: ClipboardReadInput,
@@ -1392,7 +1399,14 @@ impl CuaDriver {
     /// Canonical tool inventory for MCP and other protocol adapters.
     pub async fn list_tools_json(&self) -> Result<String, DriverError> {
         let result = match &self.backend {
-            DriverBackend::Embedded(runtime) => runtime.tools_list()?,
+            DriverBackend::Embedded(runtime) => {
+                let runtime = runtime.clone();
+                tokio::task::spawn_blocking(move || runtime.tools_list())
+                    .await
+                    .map_err(|error| DriverError::Protocol {
+                        reason: format!("list task failed: {error}"),
+                    })??
+            }
             DriverBackend::PrivateWorker(worker) => worker.list_tools().await?,
             DriverBackend::Remote(remote) => remote.list_tools().await?,
             DriverBackend::Daemon(daemon) => {
@@ -1672,6 +1686,33 @@ impl CuaDriver {
         self.invoke(name, arguments).await
     }
 
+    /// Rust-only ingress for packed `browser`'s pinned read-only `view.js`
+    /// snapshot. Only available on the in-process embedded backend; never
+    /// reachable from public SDK callers, the C ABI, or any wire transport.
+    #[doc(hidden)]
+    pub async fn call_browser_view_from_trusted_adapter(
+        &self,
+        arguments: Value,
+    ) -> Result<ToolResult, DriverError> {
+        if !arguments.is_object() {
+            return Err(DriverError::InvalidArguments {
+                tool: "browser_cdp".into(),
+                reason: "arguments must be a JSON object".into(),
+            });
+        }
+        match &self.backend {
+            DriverBackend::Embedded(runtime) => {
+                let raw = runtime
+                    .invoke_browser_view_from_trusted_adapter(arguments)
+                    .await?;
+                normalize_result("browser_cdp", raw)
+            }
+            _ => Err(DriverError::Protocol {
+                reason: "internal browser view is only available on an in-process runtime".into(),
+            }),
+        }
+    }
+
     async fn invoke_typed<T: ToolInput>(
         &self,
         name: &str,
@@ -1749,12 +1790,6 @@ impl ToolResult {
     /// Typed action facts when this result came from an action tool.
     pub fn action(&self) -> Option<&ActionResult> {
         self.action.as_ref()
-    }
-
-    /// Typed tri-state postcondition result when this result came from
-    /// `verify_state`.
-    pub fn verification(&self) -> Option<&VerifyStateOutput> {
-        self.verification.as_ref()
     }
 
     fn typed_success<T: ToolOutput>(self, tool: &str) -> Result<T, DriverError> {
@@ -1935,20 +1970,6 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
     } else {
         None
     };
-    let verification = if !is_error && tool == VerifyStateInput::TOOL_NAME {
-        let structured = structured.ok_or_else(|| DriverError::Protocol {
-            reason: "verify_state response omitted VerifyStateOutput".into(),
-        })?;
-        Some(
-            serde_json::from_value::<VerifyStateOutput>(structured.clone()).map_err(|error| {
-                DriverError::Protocol {
-                    reason: format!("verify_state returned an invalid VerifyStateOutput: {error}"),
-                }
-            })?,
-        )
-    } else {
-        None
-    };
     let degraded = structured
         .and_then(|value| value.get("degraded"))
         .and_then(Value::as_bool)
@@ -1961,7 +1982,6 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
         is_error,
         error_code,
         action,
-        verification,
         degraded,
         raw_json: raw.to_string(),
     })
@@ -2152,6 +2172,7 @@ mod tests {
                     session: Some("dpi-embedded-abi".into()),
                     screenshot_out_file: Some(output.to_string_lossy().into_owned()),
                     max_image_dimension: None,
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -2527,8 +2548,6 @@ mod tests {
         driver
             .start_session(StartSessionInput {
                 session: Some(public.clone()),
-                cursor_theme: None,
-                cursor_motion: None,
                 cursor_badge: None,
             })
             .await
@@ -3063,13 +3082,13 @@ mod tests {
                 session: Some("run-1".into()),
                 screenshot_out_file: None,
                 max_image_dimension: None,
+                ..Default::default()
             })
             .await
             .unwrap();
         assert_eq!(result.text, "captured");
         assert_eq!(result.images[0].mime_type, "image/png");
         assert!(result.action().is_none());
-        assert!(result.verification().is_none());
 
         let request = server.join().unwrap();
         assert_eq!(request["method"], "call");
@@ -3149,7 +3168,7 @@ mod tests {
     }
 
     #[test]
-    fn result_normalization_exposes_typed_action_and_verification_views() {
+    fn result_normalization_exposes_the_typed_action_view() {
         let action = normalize_result(
             "type_text",
             serde_json::json!({
@@ -3168,28 +3187,6 @@ mod tests {
             action.action().map(|value| value.effect),
             Some(cua_driver_contract::ActionEffect::Confirmed)
         );
-        assert!(action.verification().is_none());
-
-        let verification = normalize_result(
-            "verify_state",
-            serde_json::json!({
-                "content": [{"type": "text", "text": "satisfied"}],
-                "structuredContent": {
-                    "status": "satisfied",
-                    "stable": true,
-                    "elapsed_ms": 42,
-                    "samples": 2,
-                    "predicates": []
-                },
-                "isError": false
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            verification.verification().map(|value| value.status),
-            Some(cua_driver_contract::VerificationStatus::Satisfied)
-        );
-        assert!(verification.action().is_none());
     }
 
     #[test]
@@ -3340,8 +3337,6 @@ mod tests {
         let output = driver
             .start_session(StartSessionInput {
                 session: Some("run-2".into()),
-                cursor_theme: None,
-                cursor_motion: None,
                 cursor_badge: None,
             })
             .await
@@ -3557,9 +3552,8 @@ mod tests {
             ),
             #[cfg(target_os = "macos")]
             (
-                "click",
+                "hover",
                 serde_json::json!({
-                    "button": "none",
                     "x": 10,
                     "y": 20,
                     "scope": "window",

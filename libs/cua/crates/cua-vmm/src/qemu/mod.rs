@@ -4269,6 +4269,24 @@ const QEMU_LAUNCH: &str = "\"$0\" \"$@\" </dev/null >>\"$CUA_QEMU_LOG\" 2>&1 & e
 const TPM_LAUNCH: &str = r#""$CUA_SWTPM" socket --daemon --tpm2 --terminate --ctrl "type=unixio,path=$CUA_TPM_DIR/swtpm.sock" --pid "file=$CUA_TPM_RECORD" --tpmstate "dir=$CUA_TPM_DIR" </dev/null >>"$CUA_TPM_DIR/../swtpm.log" 2>&1 || exit 1
 "$0" "$@" </dev/null >>"$CUA_QEMU_LOG" 2>&1 & echo $!"#;
 
+#[cfg(test)]
+fn test_instance_state(name: &str, dir: &Path, tpm: bool) -> QemuState {
+    serde_json::from_value(serde_json::json!({
+        "name": name,
+        "kind": "instance",
+        "arch": "aarch64",
+        "os": "windows",
+        "disk": dir.join("disk"),
+        "disk_format": "qcow2",
+        "firmware": {"type": "bios"},
+        "cpus": 2,
+        "memory_mb": 4096,
+        "created_at": 0,
+        "tpm": tpm,
+    }))
+    .unwrap()
+}
+
 #[cfg(all(test, unix))]
 mod tpm_tests;
 
@@ -5419,8 +5437,7 @@ mod tests {
         );
         let dir = r.dir("vm1");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut st = tpm_tests::tpm_state("vm1", &dir);
-        st.tpm = false;
+        let mut st = test_instance_state("vm1", &dir, false);
         st.create_id = Some("create-a".into());
         r.save(&st).unwrap();
         // Wrong create_id cannot delete or overwrite.

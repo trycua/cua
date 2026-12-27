@@ -6,14 +6,9 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["yaml", "rego", "script"]
+default = ["yaml", "rego"]
 yaml = ["dep:regex"]
 rego = ["dep:regorus"]
-# `run_script` tool: an embedded QuickJS engine (rquickjs and quickjs-ng,
-# both MIT). Compiled in by default on every platform, and the tool is
-# offered unless the operator turns it off at runtime. Without this feature
-# the tool is not offered at all.
-script = ["dep:rquickjs"]
 
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
@@ -25,7 +20,7 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = "0.1"
-serde_yaml_ng = "0.10"
+serde_yaml_ng = { workspace = true }
 regex = { version = "1", optional = true }
 regorus = { version = "0.10.1", optional = true }
 # Used by the shared `image_utils` module — pure PNG/JPEG/resize/crosshair
@@ -43,18 +38,15 @@ futures-util = "0.3"
 uuid = { workspace = true }
 base64 = { workspace = true }
 sha2 = "0.10"
-indexmap = "2"
 url = "2.5"
 # Canonical (NFD) comparison of app names (`app_names`), as macOS stores
 # file names decomposed; already in the graph through `url`'s IDNA support.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 time = { workspace = true }
-fs2 = { workspace = true }
 # Validate the raw wire payload; serde permits some shapes the schema rejects.
 jsonschema = { version = "0.46", default-features = false }
 # Private per-request working directory for the optional perception worker.
 tempfile = "3"
-rquickjs = { version = "0.14", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -83,8 +75,3 @@ windows = { version = "0.61", features = [
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-
-# `fast_path_standalone` lets the std-only fast_path checks compile alone
-# with `rustc --test` (no workspace build needed); see fast_path/mod.rs.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fast_path_standalone)"] }

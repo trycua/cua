@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use cua_driver_core::image_utils::ScreenshotEncoding;
 use cua_driver_core::os_backend::DesktopImage;
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
@@ -22,20 +23,17 @@ impl super::backend::Native {
         &self,
         _session: Option<&str>,
         cap: Option<u32>,
+        encoding: ScreenshotEncoding,
     ) -> Result<DesktopImage, ToolResult> {
         let failed = |error| ToolResult::error(format!("Desktop screenshot failed: {error}"));
         let (sw, sh) = physical_screen_size();
         let (raw, overlay) =
             crate::capture::screenshot_display_image_excluding_overlay().map_err(failed)?;
         let original = raw.dimensions().map_err(failed)?;
-        let (png, w, h) = raw
-            .encode(
-                cap.unwrap_or(0),
-                cua_driver_core::image_utils::ScreenshotEncoding::Png,
-            )
-            .map_err(failed)?;
+        let (bytes, w, h) = raw.encode(cap.unwrap_or(0), encoding).map_err(failed)?;
         Ok(DesktopImage {
-            png,
+            bytes,
+            encoding,
             size: (w, h),
             original,
             screen: (sw as u32, sh as u32),

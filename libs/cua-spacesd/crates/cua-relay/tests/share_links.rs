@@ -437,6 +437,7 @@ async fn a_browser_signs_in_once_and_reaches_the_app_on_its_own_origin() {
         .starts_with("text/html"));
     assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(r.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
     assert_eq!(r.headers()["x-robots-tag"], "noindex, nofollow");
     assert_eq!(
         r.headers()[header::CONTENT_SECURITY_POLICY],
@@ -449,6 +450,64 @@ async fn a_browser_signs_in_once_and_reaches_the_app_on_its_own_origin() {
         .map(|v| v.to_str().unwrap().to_owned())
         .collect();
     assert_eq!(cookies, ["a=1; Path=/"]);
+}
+
+#[tokio::test]
+async fn isolated_share_over_h2c_keeps_sameorigin_frame_options() {
+    let env = Env::start(Opts::default()).await;
+    let host = env.private_host(SID);
+    let cookie = env.sign_in(&host, "ada").await;
+
+    let addr = env.base.strip_prefix("http://").unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!("http://{host}/html"))
+        .version(axum::http::Version::HTTP_2)
+        .header(header::HOST, &host)
+        .header(header::COOKIE, &cookie)
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.version(), axum::http::Version::HTTP_2);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert_eq!(
+        resp.headers()[header::CONTENT_SECURITY_POLICY],
+        "frame-ancestors 'self'"
+    );
+
+    // Relay-generated responses on isolated share origins still get DENY over h2c.
+    let other = env.private_host("fedcba9876543210");
+    let req = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(format!("http://{other}/html"))
+        .version(axum::http::Version::HTTP_2)
+        .header(header::HOST, &other)
+        .header(header::COOKIE, &cookie)
+        .header(header::ACCEPT, "text/html")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.version(), axum::http::Version::HTTP_2);
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+
+    drop(sender);
+    conn_task.abort();
 }
 
 #[tokio::test]
@@ -467,6 +526,8 @@ async fn the_cookie_is_good_for_one_share_origin_and_nothing_else() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::FOUND, "sent to sign in again");
+    assert_eq!(r.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
     let r = env
         .get(&other, "/x")
         .header(header::COOKIE, cookie.clone())

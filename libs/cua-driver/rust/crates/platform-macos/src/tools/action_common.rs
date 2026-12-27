@@ -15,6 +15,7 @@ use crate::window_change_detector::{
     Changes, Snapshot as WindowChangeSnapshot, WindowChangeDetector,
 };
 use crate::windows::OnScreenWindows;
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct GuardedTimings {
@@ -204,10 +205,7 @@ impl BackgroundPixelFocus {
             known.pinned_window,
             cua_driver_core::desktop_state::Dispatch::draw_cursor(),
         ) {
-            crate::cursor::overlay::send_command(
-                cursor_key.to_owned(),
-                cursor_overlay::OverlayCommand::PinAbove(wid.into()),
-            );
+            OVERLAY.send(cursor_key, OverlayCommand::PinAbove(wid.into()));
         }
         Ok(focus)
     }
@@ -237,6 +235,16 @@ impl BackgroundPixelFocus {
         // A target that confirmed its activation has made whatever change the
         // focus record causes, so the frontmost app can be read right away.
         // The next action keeps the distance this wait gave it.
+        //
+        // Without that confirmation the settle stays in full. The input is
+        // only queued, and nothing reports that the target handled it, so an
+        // unchanged front process or key focus now does not rule out a
+        // self-activation a moment later. The desktop's focus epoch can trail
+        // the change by a second. The order watch also undoes late
+        // activations, but not key focus that moved while the user's app
+        // stayed in front, and it may be absent. Restoring at the first sign
+        // of a shift is no better: the prologue causes one itself, and the
+        // target must handle the input before it loses its active state.
         if self.confirmed {
             crate::input::order::FAST_CLICK.note();
         } else {

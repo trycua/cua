@@ -136,6 +136,7 @@ class NativeRuntime(Runtime):
         self.ready_timeout = ready_timeout
         self.server_port = server_port
         self.environment = dict(environment or {})
+        self._ephemeral_by_name: dict[str, bool] = {}
 
     # ── subclass hooks ───────────────────────────────────────────────────
 
@@ -167,7 +168,8 @@ class NativeRuntime(Runtime):
     # ── Runtime API ──────────────────────────────────────────────────────
 
     async def start(self, image: Image, name: str, **opts: Any) -> RuntimeInfo:
-        ephemeral = opts.pop("ephemeral", True)
+        ephemeral_opt = opts.pop("ephemeral", None)
+        ephemeral = self.ephemeral if ephemeral_opt is None else bool(ephemeral_opt)
         # The portable sandbox options (Sandbox.create(command=, env=,
         # services=, wait_for=)).
         command = opts.pop("command", None)
@@ -267,6 +269,7 @@ class NativeRuntime(Runtime):
         except BaseException:
             await self._delete_quietly(name)
             raise
+        self._ephemeral_by_name[name] = ephemeral
         if ephemeral:
             logger.debug("sandbox %r is ephemeral; it is deleted on destroy()", name)
         return info
@@ -315,13 +318,15 @@ class NativeRuntime(Runtime):
             logger.warning("Failed to remove sandbox %r after a failed start: %s", name, error)
 
     async def stop(self, name: str) -> None:
-        if self.ephemeral:
+        if self._ephemeral_by_name.get(name, self.ephemeral):
             await self.delete(name)
+            self._ephemeral_by_name.pop(name, None)
         else:
             await self.suspend(name)
 
     async def delete(self, name: str) -> None:
         await local_runtime().sandboxes().delete(name)
+        self._ephemeral_by_name.pop(name, None)
 
     async def suspend(self, name: str) -> None:
         await (await self._handle(name)).suspend()

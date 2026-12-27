@@ -15,7 +15,7 @@ use crate::session::{DispatchRefusal, SessionClaim};
 use crate::tool::{ToolDef, ToolRegistry};
 use crate::tool_args::parse_typed_input;
 use cua_driver_contract::{
-    CursorMotionStyle, EndSessionInput, GetSessionInput, ListSessionsInput, ListSessionsOutput,
+    EndSessionInput, GetSessionInput, ListSessionsInput, ListSessionsOutput,
     SessionClientKindOutput, SessionLifecycleState, SessionOutput, SessionTransportOutput,
     StartSessionInput,
 };
@@ -106,52 +106,12 @@ fn lifecycle_output(snapshot: crate::session::LifecycleSessionSnapshot) -> Sessi
     }
 }
 
-/// Reject an invalid `cursor_motion` with a message that lists the allowed
-/// values, before any session state changes.
-fn invalid_cursor_motion(args: &Value) -> Option<ToolResult> {
-    let motion = args.get("cursor_motion").filter(|value| !value.is_null())?;
-    let reject = |message: String| {
-        Some(ToolResult::error(message).with_structured(json!({ "code": "invalid_cursor_motion" })))
-    };
-    let Some(motion) = motion.as_object() else {
-        return reject("start_session.cursor_motion must be an object.".into());
-    };
-    if let Some(style) = motion.get("style").filter(|value| !value.is_null()) {
-        let valid = style
-            .as_str()
-            .is_some_and(|name| CursorMotionStyle::parse(name).is_some());
-        if !valid {
-            return reject(format!(
-                "invalid cursor_motion.style {style}; expected one of {}",
-                CursorMotionStyle::ALL
-                    .map(CursorMotionStyle::as_str)
-                    .join(", ")
-            ));
-        }
-    }
-    if let Some(timing) = motion.get("timing").filter(|value| !value.is_null()) {
-        let names = cua_driver_contract::CursorMotionTiming::ALL
-            .map(cua_driver_contract::CursorMotionTiming::as_str);
-        let valid = timing.as_str().is_some_and(|name| names.contains(&name));
-        if !valid {
-            return reject(format!(
-                "invalid cursor_motion.timing {timing}; expected one of {}",
-                names.join(", ")
-            ));
-        }
-    }
-    None
-}
-
 // ── start_session ─────────────────────────────────────────────────────────────
 
 fn start_session(args: Value) -> ToolResult {
     let Some(id) = session_id_of(&args) else {
         return ToolResult::error("start_session requires an authenticated transport lease or a non-empty `session` label.");
     };
-    if let Some(error) = invalid_cursor_motion(&args) {
-        return error;
-    }
     let input = match parse_typed_input::<StartSessionInput>("start_session", args.clone()) {
         Ok(input) => input,
         Err(result) => return result,
@@ -185,8 +145,7 @@ fn start_session(args: Value) -> ToolResult {
         },
         active: true,
         revived,
-        cursor_motion: input.cursor_motion.clone(),
-        cursor_badge: input.cursor_badge.clone(),
+        cursor_badge: input.cursor_badge,
     })
     .expect("start_session output serializes");
     ToolResult::text(format!(
@@ -374,48 +333,14 @@ mod tests {
     }
 
     #[test]
-    fn start_session_echoes_cursor_motion() {
-        let id = format!("session-tool-motion-{}", std::process::id());
-        let result = start_session(json!({
-            "session": id,
-            "cursor_motion": {"style": "magnetic", "timing": "fitts", "effects": {"trail": true}}
-        }));
-        assert_ne!(result.is_error, Some(true));
-        let structured = result.structured_content.as_ref().unwrap();
-        assert_eq!(structured["cursor_motion"]["style"], "magnetic");
-        assert_eq!(structured["cursor_motion"]["timing"], "fitts");
-        assert_eq!(structured["cursor_motion"]["effects"]["trail"], "on");
+    fn start_session_echoes_the_badge_only_when_the_call_set_it() {
+        let id = format!("session-tool-badge-{}", std::process::id());
+        let badge = json!({"show_session_label": false});
+        let set = start_session(json!({"session": id, "cursor_badge": badge}));
+        assert_eq!(set.structured_content.unwrap()["cursor_badge"], badge);
+        let plain = start_session(json!({"session": id}));
+        assert_eq!(plain.structured_content.unwrap().get("cursor_badge"), None);
         end_session(json!({"session": id}));
-
-        // Optional: absent unless the call set it.
-        let plain_id = format!("session-tool-no-motion-{}", std::process::id());
-        let plain = start_session(json!({"session": plain_id}));
-        assert!(plain
-            .structured_content
-            .as_ref()
-            .unwrap()
-            .get("cursor_motion")
-            .is_none());
-        end_session(json!({"session": plain_id}));
-    }
-
-    #[test]
-    fn start_session_rejects_unknown_cursor_motion_with_allowed_values() {
-        let id = format!("session-tool-bad-motion-{}", std::process::id());
-        let bad_style = start_session(json!({"session": id, "cursor_motion": {"style": "wobble"}}));
-        assert_eq!(bad_style.is_error, Some(true));
-        assert_eq!(result_code(&bad_style), Some("invalid_cursor_motion"));
-        let message = format!("{:?}", bad_style.content);
-        for style in CursorMotionStyle::ALL {
-            assert!(message.contains(style.as_str()), "{message}");
-        }
-        let bad_timing = start_session(json!({"session": id, "cursor_motion": {"timing": "slow"}}));
-        assert_eq!(result_code(&bad_timing), Some("invalid_cursor_motion"));
-        let bad_effect =
-            start_session(json!({"session": id, "cursor_motion": {"effects": {"sparkle": true}}}));
-        assert_eq!(bad_effect.is_error, Some(true));
-        // Nothing was started by a rejected call.
-        assert!(!crate::session::has_session_activity(&id));
     }
 
     #[test]

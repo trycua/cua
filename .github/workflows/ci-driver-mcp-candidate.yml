@@ -83,9 +83,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Linux ]]; then
-            cargo build --locked -p cua-driver -p cursor-theme-cli --features cua-driver/portal-input,cua-driver/portal-capture
+            cargo build --locked -p cua-driver --features cua-driver/portal-input,cua-driver/portal-capture
           else
-            cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-uia
+            cargo build --locked -p cua-driver -p cua-driver-uia
           fi
       - name: Bundle exact binaries and provenance
         run: |
@@ -101,7 +101,7 @@ jobs:
           assert source == os.environ["EXPECTED_SOURCE_SHA"]
           assert not subprocess.check_output(["git", "status", "--porcelain"], text=True).strip()
           windows = os.environ["RUNNER_OS"] == "Windows"
-          names = ["cua-driver", "cua-cursor-theme"] + (["cua-driver-uia"] if windows else [])
+          names = ["cua-driver"] + (["cua-driver-uia"] if windows else [])
           binaries = [Path("libs/cua-driver/rust/target/debug") / (name + (".exe" if windows else "")) for name in names]
           assert all(path.is_file() and path.stat().st_size > 0 for path in binaries)
           bundle = Path("mcp-candidate")

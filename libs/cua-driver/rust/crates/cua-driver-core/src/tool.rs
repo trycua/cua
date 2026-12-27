@@ -910,7 +910,6 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
 /// - `session.lifecycle.start`, `session.lifecycle.read`,
 ///   `session.lifecycle.list`, `session.lifecycle.end`
 /// - `agent_cursor.move`, `agent_cursor.set_enabled`,
-///   `agent_cursor.set_motion`, `agent_cursor.set_theme`,
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
 /// - `browser.state`, `browser.prepare`, `browser.cdp`
@@ -7744,8 +7743,6 @@ mod capability_tests {
         // agent cursor
         "agent_cursor.move",
         "agent_cursor.set_enabled",
-        "agent_cursor.set_motion",
-        "agent_cursor.set_theme",
         "agent_cursor.set_badge",
         "agent_cursor.state",
         // recording
@@ -8379,17 +8376,7 @@ mod argument_shape_tests {
 
     #[test]
     fn set_config_key_value_alias_matches_the_direct_field_for_every_key() {
-        for key in [
-            "max_image_dimension",
-            "cursor.motion",
-            "cursor.motion.style",
-            "cursor.motion.timing",
-            "cursor.motion.effects.trail",
-            "cursor.motion.effects.glow",
-            "cursor.motion.effects.magnet",
-            "cursor.motion.effects.ripple",
-            "cursor.motion.effects.squish",
-        ] {
+        for key in ["max_image_dimension", "cursor.badges"] {
             let mut aliased = json!({"key": key, "value": "default"});
             normalize_argument_aliases("set_config", &mut aliased).unwrap();
             assert_eq!(aliased, json!({key: "default"}), "{key}");

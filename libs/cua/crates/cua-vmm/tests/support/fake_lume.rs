@@ -27,6 +27,9 @@ pub fn temp_home() -> &'static std::path::Path {
     .path()
 }
 
+/// Custom handler for `POST /lume/vms` in [`FakeLume`].
+pub type CreateHandler = fn(&mut FakeLume, &str) -> (u16, Value);
+
 #[derive(Default)]
 pub struct FakeLume {
     pub vms: BTreeMap<String, Value>,
@@ -36,6 +39,14 @@ pub struct FakeLume {
     /// `POST /lume/vms/:name/run` never answers (a boot a cancelled create
     /// cut off).
     pub hang_run: bool,
+    /// `POST /lume/vms` never answers (a create a cancelled start cut off).
+    pub hang_create: bool,
+    /// Custom handler for `POST /lume/vms` (Linux VM creation).
+    pub on_create: Option<CreateHandler>,
+    /// Hook run after a `GET /lume/vms/:name` response is computed.
+    pub after_get: Option<fn(&mut FakeLume, &str)>,
+    /// When true, `GET /lume/vms/:name` returns HTTP 500.
+    pub fail_get: bool,
     /// Observe local metadata at the boot request, before `finish_start`.
     pub before_run: Option<fn(&str)>,
     /// A booted VM stops on its own before it gets an address (the guest
@@ -167,33 +178,50 @@ fn handle(st: &mut FakeLume, method: &str, path: &str, body: Value) -> (u16, Val
             st.vms.insert(new, vm);
             (200, json!({ "message": "cloned" }))
         }
+        ("POST", "/lume/vms") => {
+            let vm = body["name"].as_str().unwrap_or("").to_string();
+            if let Some(on_create) = st.on_create {
+                on_create(st, &vm)
+            } else {
+                (404, json!({ "message": "no route POST /lume/vms" }))
+            }
+        }
         ("GET", "/lume/vms") => (200, Value::Array(st.vms.values().cloned().collect())),
-        ("GET", _) => match st.vms.get_mut(name) {
-            Some(vm) => {
-                if let Some(left) = vm.get("stoppingPolls").and_then(Value::as_u64) {
-                    if left > 0 {
-                        vm["stoppingPolls"] = json!(left - 1);
-                    } else {
-                        vm.as_object_mut().unwrap().remove("stoppingPolls");
+        ("GET", _) => {
+            if st.fail_get {
+                return (500, json!({ "message": "lume error" }));
+            }
+            let resp = match st.vms.get_mut(name) {
+                Some(vm) => {
+                    if let Some(left) = vm.get("stoppingPolls").and_then(Value::as_u64) {
+                        if left > 0 {
+                            vm["stoppingPolls"] = json!(left - 1);
+                        } else {
+                            vm.as_object_mut().unwrap().remove("stoppingPolls");
+                            vm["status"] = json!("stopped");
+                        }
+                    }
+                    if let Some(left) = vm.get("restoringPolls").and_then(Value::as_u64) {
+                        if left > 0 {
+                            vm["restoringPolls"] = json!(left - 1);
+                        } else {
+                            vm.as_object_mut().unwrap().remove("restoringPolls");
+                            vm["savedState"] = json!(false);
+                        }
+                    }
+                    let seen = vm.clone();
+                    if vm.get("crashing").is_some() {
                         vm["status"] = json!("stopped");
                     }
+                    (200, seen)
                 }
-                if let Some(left) = vm.get("restoringPolls").and_then(Value::as_u64) {
-                    if left > 0 {
-                        vm["restoringPolls"] = json!(left - 1);
-                    } else {
-                        vm.as_object_mut().unwrap().remove("restoringPolls");
-                        vm["savedState"] = json!(false);
-                    }
-                }
-                let seen = vm.clone();
-                if vm.get("crashing").is_some() {
-                    vm["status"] = json!("stopped");
-                }
-                (200, seen)
+                None => not_found(name),
+            };
+            if let Some(after_get) = st.after_get {
+                after_get(st, name);
             }
-            None => not_found(name),
-        },
+            resp
+        }
         ("PATCH", _) => {
             if st.fail_set {
                 return (400, json!({ "message": "set refused" }));
@@ -339,8 +367,11 @@ pub async fn serve(state: Arc<Mutex<FakeLume>>) -> String {
                 let mut first = head.lines().next().unwrap_or("").split(' ');
                 let (method, path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
                 let body = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
-                let hang =
-                    method == "POST" && path.ends_with("/run") && state.lock().unwrap().hang_run;
+                let hang = {
+                    let st = state.lock().unwrap();
+                    (method == "POST" && path.ends_with("/run") && st.hang_run)
+                        || (method == "POST" && path == "/lume/vms" && st.hang_create)
+                };
                 if hang {
                     state
                         .lock()

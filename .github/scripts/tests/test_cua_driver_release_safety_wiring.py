@@ -148,7 +148,6 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
     assert not upload["name"].startswith("cua-driver-rs-")
     binaries = {
         "cua-driver",
-        "cua-cursor-theme",
         "cua-launch-helper",
         "libcua_driver_sdk.dylib",
         "cua_driver_node_runtime.node",
@@ -169,7 +168,7 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
         name = upload["name"].replace("${{ matrix.arch }}", arch)
         assert downloads[name] == root.replace("${{ matrix.target }}", target)
     assert (
-        'chmod +x "$ARM64" "$X86" "$THEME_ARM64" "$THEME_X86" "$HELPER_ARM64" "$HELPER_X86"'
+        'chmod +x "$ARM64" "$X86" "$HELPER_ARM64" "$HELPER_X86"'
         in lipo["run"].split("lipo -create")[0]
     )
     for binary in binaries:

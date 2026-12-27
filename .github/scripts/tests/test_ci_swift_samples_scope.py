@@ -86,10 +86,8 @@ class ScopeTests(unittest.TestCase):
 
     def test_lane_specific_inputs(self):
         self.assertTrue(run("infinite-canvas", ["examples/infinite-canvas-swift/Sources/CanvasModel/Camera.swift"]))
-        self.assertTrue(run("infinite-canvas", ["libs/cua-driver/rust/crates/cursor-overlay/assets/cua.default.lottie"]))
         self.assertTrue(run("infinite-canvas", [".github/workflows/ci-infinite-canvas-swift.yml"]))
         self.assertFalse(run("infinite-canvas", [".github/workflows/ci-openkoalabot-example-samples.yml"]))
-        self.assertFalse(run("openkoalabot", ["libs/cua-driver/rust/crates/cursor-overlay/assets/cua.default.lottie"]))
         for f in (
             "examples/openkoalabot-example-swift/Sources/OpenKoalaBotExample/App/A.swift",
             "examples/openkoalabot-example-scenario/scenario.json",

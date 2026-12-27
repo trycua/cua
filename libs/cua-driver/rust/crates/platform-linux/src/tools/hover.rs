@@ -16,6 +16,7 @@ use super::impl_::{
 };
 use super::seat_input;
 use crate::wayland::agent_seat::{self, Action, DeliveryRoute::Background};
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 impl Native {
     pub(super) async fn move_pointer(
@@ -68,13 +69,13 @@ impl Native {
                 .await;
         }
         let cursor_id = resolve_cursor_key(&call);
-        crate::overlay::send_command_for(cursor_id.clone(), cursor_overlay::OverlayCommand::Unpin);
+        OVERLAY.send(&cursor_id, OverlayCommand::Unpin);
         // End pointing upper-left (45°) — matches Swift's
         // `AgentCursor.animateAndWait(endAngleDegrees: 45)` convention so the
         // overlay arrow settles to the natural macOS-style pose.
         // Use the acknowledged animation path so a first-ever move seeds and
         // displays the session cursor just as reliably as a coordinate click.
-        reveal_pointer_action_for(&self.state, &cursor_id, x, y, false).await;
+        reveal_pointer_action_for(&self.state, &cursor_id, x, y, false);
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1}); the user pointer was unchanged."
         ))
@@ -124,12 +125,9 @@ impl Native {
                 .and_then(Result::ok)
         };
         let cursor_id = resolve_cursor_key(call);
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
         if let Some((sx, sy)) = screen {
-            reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false).await;
+            reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false);
         }
         let moved = format!(
             "Agent cursor '{cursor_id}' moved over window {xid} at ({shot_x:.0}, {shot_y:.0})"
@@ -558,16 +556,16 @@ mod window_hover_result_tests {
 mod session_cursor_target_tests {
     use super::super::impl_::ToolState;
     use super::reveal_pointer_action_for;
-    #[tokio::test]
-    async fn pointer_position_survives_an_unavailable_overlay() {
+    #[test]
+    fn pointer_position_survives_an_unavailable_overlay() {
         let state = ToolState::new();
-        reveal_pointer_action_for(&state, "no-renderer", 123.0, 456.0, true).await;
+        reveal_pointer_action_for(&state, "no-renderer", 123.0, 456.0, true);
 
         let cursor = state
             .cursor_registry
             .get("no-renderer")
             .expect("pointer action records its position independently of rendering");
-        assert!(cursor.config.enabled, "input must revive its agent cursor");
-        assert_eq!(cursor.x.zip(cursor.y), Some((123.0, 456.0)));
+        assert!(cursor.enabled, "input must revive its agent cursor");
+        assert_eq!(cursor.position, Some((123.0, 456.0)));
     }
 }

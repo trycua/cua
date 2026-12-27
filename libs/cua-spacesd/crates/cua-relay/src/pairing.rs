@@ -537,11 +537,7 @@ pub const PHONE_NO_PAIRING: &str =
     "a phone cannot add a computer: do it from a computer already in your account";
 
 fn error(e: PairingError) -> Response {
-    (
-        e.status(),
-        Json(serde_json::json!({"error": e.to_string()})),
-    )
-        .into_response()
+    crate::api::error(e.status(), e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -566,9 +562,7 @@ async fn account(
     headers: &HeaderMap,
 ) -> Result<(Identity, Option<String>, bool), Response> {
     let (who, gate) = crate::api::account_caller(relay, headers).await?;
-    let gate = gate.map_err(|m| {
-        (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": m}))).into_response()
-    })?;
+    let gate = gate.map_err(|m| crate::api::error(StatusCode::FORBIDDEN, m))?;
     let proven = matches!(
         gate,
         crate::device_api::Gate::Device(_) | crate::device_api::Gate::Off

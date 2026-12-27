@@ -142,7 +142,7 @@ pub fn desktop_max_image_dimension_schema() -> Value {
     json!({
         "type": "integer",
         "minimum": 0,
-        "description": "Optional long-edge cap for the returned PNG, in pixels (aspect ratio \
+        "description": "Optional long-edge cap for the returned image, in pixels (aspect ratio \
             preserved). Pass 0 for full-size native capture. When omitted, macOS uses the \
             configured default (1366 unless changed via config), while Linux and Windows \
             return the full-size capture. When the cap downsizes the image, the response \

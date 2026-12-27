@@ -53,6 +53,7 @@ use crate::x11_mpx_pool::{
 };
 use crate::x11_text_plan::{self, KEY_DELAY_MS, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
 use anyhow::{anyhow, bail, Context, Result};
+use cursor_overlay::{OverlayCommand, OVERLAY};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
 use std::cell::{Cell, RefCell};
@@ -1937,12 +1938,11 @@ pub fn send_parallel_virtual_pointer_drags(
                             emit_relative_motion(req, pool.pointer(item.cursor_id)?, dx, dy)?;
                             // Keep the agent cursor overlay tracking the drag so
                             // the gesture is visible, not just its endpoints.
-                            crate::overlay::send_command_for(
-                                item.cursor_id.to_owned(),
-                                cursor_overlay::OverlayCommand::SnapTo {
+                            OVERLAY.send(
+                                item.cursor_id,
+                                OverlayCommand::SnapTo {
                                     x: ix as f64,
                                     y: iy as f64,
-                                    heading_radians: Some((dy as f64).atan2(dx as f64)),
                                 },
                             );
                         }
@@ -2787,12 +2787,11 @@ pub fn send_virtual_pointer_drag(
                 let (dx, dy) = (ix - last_x, iy - last_y);
                 if dx != 0 || dy != 0 {
                     emit_relative_motion(req, device, dx, dy)?;
-                    crate::overlay::send_command_for(
-                        cursor_id.to_owned(),
-                        cursor_overlay::OverlayCommand::SnapTo {
+                    OVERLAY.send(
+                        cursor_id,
+                        OverlayCommand::SnapTo {
                             x: ix as f64,
                             y: iy as f64,
-                            heading_radians: Some((dy as f64).atan2(dx as f64)),
                         },
                     );
                 }

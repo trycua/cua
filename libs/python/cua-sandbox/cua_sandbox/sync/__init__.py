@@ -13,6 +13,7 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import inspect
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional
 
@@ -29,19 +30,33 @@ def _in_event_loop() -> bool:
     return True
 
 
-def _run(coro: Any) -> Any:
-    """Run a coroutine synchronously."""
-    if not _in_event_loop():
-        return asyncio.run(coro)
-    # We're inside an existing event loop (e.g. Jupyter) - use nest_asyncio pattern
-    try:
-        import nest_asyncio
-    except ModuleNotFoundError:
+def _close_if_unstarted(coro: Any) -> None:
+    """Close ``coro`` if it has never been stepped, avoiding unawaited warnings."""
+    if inspect.iscoroutine(coro) and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
         coro.close()
+
+
+def _call_run(run: Callable[[Any], Any], coro: Any) -> Any:
+    try:
+        return run(coro)
+    except BaseException:
+        _close_if_unstarted(coro)
         raise
 
-    nest_asyncio.apply()
-    return asyncio.get_running_loop().run_until_complete(coro)
+
+def _run(coro: Any) -> Any:
+    """Run a coroutine synchronously."""
+    try:
+        if not _in_event_loop():
+            return asyncio.run(coro)
+        # We're inside an existing event loop (e.g. Jupyter) - use nest_asyncio pattern
+        import nest_asyncio
+
+        nest_asyncio.apply()
+        return asyncio.get_running_loop().run_until_complete(coro)
+    except BaseException:
+        _close_if_unstarted(coro)
+        raise
 
 
 @contextmanager
@@ -56,7 +71,11 @@ def _one_loop() -> Iterator[Callable[[Any], Any]]:
         yield _run
         return
     with asyncio.Runner() as runner:
-        yield runner.run
+
+        def run(coro: Any) -> Any:
+            return _call_run(runner.run, coro)
+
+        yield run
 
 
 class _SyncProxy:
@@ -71,7 +90,7 @@ class _SyncProxy:
         if asyncio.iscoroutinefunction(attr):
 
             def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-                return self._run(attr(*args, **kwargs))
+                return _call_run(self._run, attr(*args, **kwargs))
 
             return sync_wrapper
         # If the attribute is an interface object, wrap it too

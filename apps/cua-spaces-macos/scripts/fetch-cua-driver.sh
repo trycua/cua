@@ -3,9 +3,8 @@
 # Copyright (c) 2026 Cua AI, Inc.
 
 # Prints the folder holding the Cua Driver the app bundles in
-# Contents/Helpers (cua-driver and cua-cursor-theme): $CUA_DRIVER_DIR when
-# set, else the release pinned in cua-driver.release.json, downloaded once
-# into .build/cua-driver/<version>/.
+# Contents/Helpers: $CUA_DRIVER_DIR when set, else the release pinned in
+# cua-driver.release.json, downloaded once into .build/cua-driver/<version>/.
 #
 #   scripts/fetch-cua-driver.sh [arm64 x86_64]
 #

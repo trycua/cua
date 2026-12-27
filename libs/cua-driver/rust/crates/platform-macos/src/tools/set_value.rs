@@ -29,7 +29,7 @@ use crate::ax::bindings::{
 };
 use crate::key_focus_guard::KEY_FOCUS;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::pacing::poll_until;
+use cua_driver_core::pacing::{poll_until, poll_until_held};
 
 use super::action_common::run_guarded;
 use super::popup::{select_popup_option, PopupMenuWouldRaise};
@@ -649,7 +649,12 @@ fn keystrokes_for_host(plan: WritePlan, host: TextFieldHost) -> WritePlan {
 
 const COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// Longest wait for one `AXFocused` write to take effect.
 const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
+/// How long focus must hold to count before [`FOCUS_SETTLE`] is over. One read
+/// can precede AppKit putting the remembered first responder back.
+const FOCUS_HOLD: std::time::Duration = std::time::Duration::from_millis(15);
+const READ_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 pub(super) fn is_binding_target_role(role: &str, subrole: &str) -> bool {
     role == "AXTextField" && !matches!(subrole, "AXSearchField" | "AXSecureTextField")
@@ -765,17 +770,18 @@ fn refused_keystroke_plan(plan: &WritePlan, advertised: &[String]) -> Option<Wri
 /// AppKit can clobber an accepted `AXFocused` write with the window's
 /// remembered first responder.
 fn take_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
-    if crate::input::ax_actions::is_element_focused(pid, element_ptr) {
-        return true;
-    }
-    for _ in 0..2 {
-        let _ = crate::input::ax_actions::focus_element(element_ptr);
-        std::thread::sleep(FOCUS_SETTLE);
-        if crate::input::ax_actions::is_element_focused(pid, element_ptr) {
-            return true;
-        }
-    }
-    false
+    let focused = || crate::input::ax_actions::is_element_focused(pid, element_ptr);
+    focused()
+        || (0..2).any(|_| {
+            let _ = crate::input::ax_actions::focus_element(element_ptr);
+            focus_settled(FOCUS_SETTLE, focused)
+        })
+}
+
+/// Whether the field has focus: as soon as it held for [`FOCUS_HOLD`], or by
+/// one last read once `timeout` is over.
+fn focus_settled(timeout: std::time::Duration, mut focused: impl FnMut() -> bool) -> bool {
+    poll_until_held(timeout, READ_POLL, FOCUS_HOLD, &mut focused) || focused()
 }
 
 /// True only when the app's focused element is readable and is another
@@ -805,14 +811,9 @@ fn needs_clear_first(current: &str, value: &str) -> bool {
 
 /// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`].
 fn await_value(element: AXUIElementRef, expected: &str) -> bool {
-    poll_until(
-        KEY_CONFIRM_TIMEOUT,
-        std::time::Duration::from_millis(5),
-        || {
-            (unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected))
-                .then_some(())
-        },
-    )
+    poll_until(KEY_CONFIRM_TIMEOUT, READ_POLL, || {
+        (unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected)).then_some(())
+    })
     .is_some()
 }
 
@@ -833,11 +834,23 @@ impl std::fmt::Display for NoKeyLanded {
 impl std::error::Error for NoKeyLanded {}
 
 /// Whether a first key that did not show left the field as it was before
-/// typing, read again after one more confirmation window so a late key is
-/// not mistaken for none.
-fn first_key_never_landed(element: AXUIElementRef, baseline: &str) -> bool {
-    std::thread::sleep(KEY_CONFIRM_TIMEOUT);
-    unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(baseline)
+/// typing, watched for one more confirmation window (`timeout`) so a late key
+/// is not mistaken for none. A changed value ends the watch. An unchanged one
+/// takes the whole window: nothing tells a slow app from a field that never
+/// sees the key, and the late key would be added to the AXValue fallback.
+fn first_key_never_landed(
+    timeout: std::time::Duration,
+    baseline: &str,
+    mut read: impl FnMut() -> Option<String>,
+) -> bool {
+    let mut last = None;
+    let changed = poll_until(timeout, READ_POLL, || {
+        last = read();
+        last.as_deref()
+            .is_some_and(|value| value != baseline)
+            .then_some(())
+    });
+    changed.is_none() && last.as_deref() == Some(baseline)
 }
 
 /// Type `value` into the focused, empty field one character at a time. Each
@@ -868,7 +881,8 @@ fn type_confirmed(
         crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
         typed.push(ch);
         if !await_value(element, &typed) {
-            if sent == 0 && first_key_never_landed(element, baseline) {
+            let read = || unsafe { copy_string_attr(element, "AXValue") };
+            if sent == 0 && first_key_never_landed(KEY_CONFIRM_TIMEOUT, baseline, read) {
                 return Err(NoKeyLanded.into());
             }
             anyhow::bail!(
@@ -1497,13 +1511,14 @@ fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
 mod tests {
     use super::{
         apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
-        classify_write, commit_written_value, file_name_needs_rename, honest_verdict,
-        is_file_name_cell, is_get_info_name_field, judge_commit, keystrokes_for_host,
-        needs_clear_first, not_applied_result, refused_keystroke_plan, text_field_host,
-        write_not_applied, write_plan, SetValueOutcome, TextFieldHost, WritePlan,
+        classify_write, commit_written_value, file_name_needs_rename, first_key_never_landed,
+        focus_settled, honest_verdict, is_file_name_cell, is_get_info_name_field, judge_commit,
+        keystrokes_for_host, needs_clear_first, not_applied_result, refused_keystroke_plan,
+        text_field_host, write_not_applied, write_plan, SetValueOutcome, TextFieldHost, WritePlan,
         GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
     };
     use cua_driver_contract::ActionCommit;
+    use std::time::Duration;
 
     #[test]
     fn a_listed_file_name_is_a_file_name_cell() {
@@ -1738,7 +1753,6 @@ mod tests {
 
     #[test]
     fn a_reread_ends_early_only_on_the_requested_value() {
-        use std::time::Duration;
         let ms = Duration::from_millis;
         let settled = |after: Option<&str>, waited| {
             let (verified, changed) = classify_write(Some("old"), after, "new", false);
@@ -1950,6 +1964,44 @@ mod tests {
         assert!(!needs_clear_first("ab", "a"));
         assert!(!needs_clear_first("", "a"));
         assert!(!needs_clear_first("", ""));
+    }
+
+    #[test]
+    fn focus_that_holds_ends_the_wait_and_a_clobbered_read_does_not() {
+        // A wait that did not end early would run for an hour.
+        let hour = Duration::from_secs(3600);
+        assert!(focus_settled(hour, || true));
+
+        // Focus reads true once, is clobbered, then lands for good.
+        let mut reads = 0;
+        assert!(focus_settled(hour, || {
+            reads += 1;
+            reads == 1 || reads > 3
+        }));
+        assert!(reads > 4, "accepted a single read of focus");
+    }
+
+    #[test]
+    fn focus_at_the_deadline_counts_and_no_focus_fails() {
+        assert!(focus_settled(Duration::ZERO, || true));
+        assert!(!focus_settled(Duration::ZERO, || false));
+    }
+
+    #[test]
+    fn a_late_first_key_ends_the_watch_and_an_unchanged_field_waits_it_out() {
+        let text = |value: &str| Some(value.to_owned());
+        let hour = Duration::from_secs(3600);
+        // An unreadable value is not a change.
+        let mut reads = [text("old"), None, text("a")].into_iter();
+        assert!(!first_key_never_landed(hour, "old", || reads
+            .next()
+            .unwrap()));
+
+        let window = Duration::from_millis(20);
+        let start = std::time::Instant::now();
+        assert!(first_key_never_landed(window, "old", || text("old")));
+        assert!(start.elapsed() >= window);
+        assert!(!first_key_never_landed(window, "old", || None));
     }
 
     #[test]

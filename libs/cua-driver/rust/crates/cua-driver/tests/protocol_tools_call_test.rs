@@ -314,7 +314,7 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
         &mut d,
         3,
         "set_config",
-        serde_json::json!({"get_window_state.max_depth": 26, "cursor.halo": "off"}),
+        serde_json::json!({"get_window_state.max_depth": 26, "cursor.badges": "off"}),
     );
     assert_eq!(refused["isError"], true, "{refused}");
     assert_eq!(
@@ -323,9 +323,9 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
     );
     let unchanged = call(&mut d, 5, "get_config", serde_json::json!({}));
     assert_eq!(
-        unchanged["structuredContent"]["cursor"]["halo"],
-        built_in["structuredContent"]["cursor"]["halo"],
-        "a refused set_config saved cursor.halo"
+        unchanged["structuredContent"]["cursor"]["badges"],
+        built_in["structuredContent"]["cursor"]["badges"],
+        "a refused set_config saved cursor.badges"
     );
     assert_eq!(
         unchanged["structuredContent"]["get_window_state"],

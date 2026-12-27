@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.13](https://github.com/trycua/cua/compare/cua-sdk-v0.35.12...cua-sdk-v0.35.13) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua:** clean up orphaned Lume dirs on delete and Linux pre-create failure ([#10597](https://github.com/trycua/cua/issues/10597)) ([9716724](https://github.com/trycua/cua/commit/9716724769427ecaac00c6a1f308a05908708850)), closes [#10331](https://github.com/trycua/cua/issues/10331)
+
 ## [0.35.12](https://github.com/trycua/cua/compare/cua-sdk-v0.35.11...cua-sdk-v0.35.12) (2026-12-27)
 
 

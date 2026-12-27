@@ -131,13 +131,6 @@ pub struct SessionObservationState {
     pub ended: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorThemeCategory {
-    Default,
-    Custom,
-    Unknown,
-}
-
 /// Platform-neutral, content-free cursor state captured immediately before a
 /// session's platform cleanup hooks remove the underlying cursor entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,35 +140,20 @@ pub struct CursorOutcomeObservation {
     /// True only when the platform render state currently reports visible
     /// pixels for this exact session cursor.
     pub visible: bool,
-    pub theme: CursorThemeCategory,
-    pub motion_customized: bool,
     pub active_cursor_count: usize,
 }
 
-/// Convert platform cursor fields to fixed categories without retaining any
-/// raw theme identifier or motion value.
+/// Describe one session's cursor. An unobserved cursor is neither on nor shown.
 pub fn bounded_cursor_outcome(
     observed: bool,
     enabled: bool,
     visible: bool,
-    theme_id: Option<&str>,
-    motion_customized: bool,
     active_cursor_count: usize,
 ) -> CursorOutcomeObservation {
-    let theme = if !observed {
-        CursorThemeCategory::Unknown
-    } else {
-        match theme_id.map(str::trim).filter(|value| !value.is_empty()) {
-            None | Some("cua.default") => CursorThemeCategory::Default,
-            Some(_) => CursorThemeCategory::Custom,
-        }
-    };
     CursorOutcomeObservation {
         observed,
         enabled: observed && enabled,
         visible: observed && enabled && visible,
-        theme,
-        motion_customized: observed && motion_customized,
         active_cursor_count,
     }
 }
@@ -2171,24 +2149,13 @@ mod tests {
     }
 
     #[test]
-    fn cursor_outcomes_are_fixed_categories_without_raw_values() {
-        let custom =
-            bounded_cursor_outcome(true, true, true, Some("private.customer.theme"), true, 7);
-        assert_eq!(custom.theme, CursorThemeCategory::Custom);
-        assert!(custom.motion_customized);
-        assert_eq!(custom.active_cursor_count, 7);
-        let debug = format!("{custom:?}");
-        let forbidden = "private.customer.theme";
-        assert!(
-            !debug.contains(forbidden),
-            "cursor outcome leaked {forbidden}: {debug}"
-        );
-
-        let unknown = bounded_cursor_outcome(false, true, true, Some("cua.default"), true, 0);
-        assert_eq!(unknown.theme, CursorThemeCategory::Unknown);
-        assert!(!unknown.enabled);
-        assert!(!unknown.visible);
-        assert!(!unknown.motion_customized);
+    fn an_unobserved_cursor_is_neither_enabled_nor_visible() {
+        let seen = bounded_cursor_outcome(true, true, true, 7);
+        assert!(seen.enabled && seen.visible);
+        assert_eq!(seen.active_cursor_count, 7);
+        assert!(!bounded_cursor_outcome(true, false, true, 1).visible);
+        let unknown = bounded_cursor_outcome(false, true, true, 0);
+        assert!(!unknown.enabled && !unknown.visible);
     }
 
     #[test]
@@ -3166,7 +3133,7 @@ mod tests {
                 entered_tx.send(()).unwrap();
                 release_rx.lock().unwrap().recv().unwrap();
             }
-            bounded_cursor_outcome(false, false, false, None, false, 0)
+            bounded_cursor_outcome(false, false, false, 0)
         }));
 
         let end = std::thread::spawn(|| end_session(sid));
@@ -3396,7 +3363,7 @@ mod tests {
     fn observer_distinguishes_explicit_idle_revival_and_control_cleanup() {
         let probe = probe_observer();
         let _reader = register_scoped_cursor_outcome_reader(Arc::new(|_| {
-            bounded_cursor_outcome(true, true, true, Some("cua.default"), false, 2)
+            bounded_cursor_outcome(true, true, true, 2)
         }));
         let explicit = "test-observer-explicit-IJ90";
         begin_tool_call(
@@ -3479,9 +3446,7 @@ mod tests {
         assert!(ends.iter().any(|(id, reason, cursor)| {
             id == explicit
                 && *reason == SessionEndReason::Explicit
-                && cursor.is_some_and(|value| {
-                    value.theme == CursorThemeCategory::Default && value.active_cursor_count == 2
-                })
+                && cursor.is_some_and(|value| value.visible && value.active_cursor_count == 2)
         }));
         assert!(ends
             .iter()

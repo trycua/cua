@@ -548,6 +548,130 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
     let _ = daemon.wait();
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_with_explicit_socket_serves_packed_surface_by_default_and_legacy_when_opted_out() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::Builder::new()
+        .prefix("cua-sock-packed-")
+        .tempdir_in("/tmp")
+        .expect("tempdir");
+    let socket = tmp.path().join("daemon.sock");
+    let home = tmp.path().join("home");
+    let driver_home = tmp.path().join("driver-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let driver = env!("CARGO_BIN_EXE_cua-driver");
+
+    let mut daemon = Command::new(driver)
+        .args([
+            "serve",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--no-permissions-gate",
+            "--no-overlay",
+        ])
+        .env("HOME", &home)
+        .env("CUA_DRIVER_RS_HOME", &driver_home)
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn serve");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if UnixStream::connect(&socket).is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon socket never came up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let list_tools = |extra_args: &[&str]| -> Vec<String> {
+        let mut child = Command::new(driver)
+            .args(["mcp", "--socket", socket.to_str().unwrap()])
+            .args(extra_args)
+            .env("HOME", &home)
+            .env("CUA_DRIVER_RS_HOME", &driver_home)
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp --socket");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send_recv = |req: Value| -> Value {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "EOF waiting for MCP reply");
+            serde_json::from_str(&line).expect("mcp json")
+        };
+        let init = send_recv(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "socket-packed-test", "version": "0"}
+            }
+        }));
+        assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
+        let listed = send_recv(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }));
+        drop(stdin);
+        let output = child.wait_with_output().expect("wait mcp");
+        assert!(
+            output.status.success(),
+            "mcp {extra_args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        listed["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    assert_eq!(list_tools(&[]), ["apps", "computer", "browser"]);
+    let legacy = list_tools(&["--legacy-mcp"]);
+    assert!(
+        legacy.iter().any(|name| name == "list_windows"),
+        "{legacy:?}"
+    );
+    assert!(!legacy.iter().any(|name| name == "computer"), "{legacy:?}");
+
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "explicit --socket clients must not stop the daemon"
+    );
+
+    let stop = Command::new(driver)
+        .args(["stop", "--socket", socket.to_str().unwrap()])
+        .env("HOME", &home)
+        .env("CUA_DRIVER_RS_HOME", &driver_home)
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .output()
+        .expect("stop daemon");
+    assert!(stop.status.success(), "{stop:?}");
+    let _ = daemon.wait();
+}
+
 #[test]
 fn packed_browser_denies_isolated_profiles_outside_capability_manifest() {
     use std::io::{BufRead, BufReader, Write};

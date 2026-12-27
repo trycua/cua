@@ -69,7 +69,7 @@ class Mcp:
         if desktop:
             command = ["mcp"]
         elif live_pid is None:
-            command = ["mcp", "--socket", socket]
+            command = ["mcp", "--legacy-mcp", "--socket", socket]
         else:
             command = [*live_command, "--pid", str(live_pid)]
         if foreground:

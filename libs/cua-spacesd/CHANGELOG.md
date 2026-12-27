@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.24.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.4...cua-spacesd-v0.24.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** add HTTP security headers and normalize error responses ([#10596](https://github.com/trycua/cua/issues/10596)) ([cfa03dd](https://github.com/trycua/cua/commit/cfa03dd5cf8412959e5b01daa043a5f49e8c1474))
+
+## [0.24.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.3...cua-spacesd-v0.24.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** authenticate requests before parsing body or query ([#10583](https://github.com/trycua/cua/issues/10583)) ([d863cd5](https://github.com/trycua/cua/commit/d863cd5aa7bc1c3adce43c5743654741872a5792))
+
 ## [0.24.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.2...cua-spacesd-v0.24.3) (2026-12-26)
 
 

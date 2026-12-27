@@ -9,17 +9,18 @@ use serde_json::json;
 use super::impl_::{
     coordinate_scale, desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
     foreground_budget, input_error_result, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
-    press_x11_drag_start, resolve_cursor_key, screenshot_scale, spawn_blocking_bounded,
-    synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
-    unavailable_webkit_background, window_local_to_screen, PointerRoute,
+    keys_refused_while_action_runs, parse_mouse_button, press_x11_drag_start, resolve_cursor_key,
+    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
+    unavailable_chromium_background, unavailable_synthetic_pointer_background,
+    unavailable_wayland_focused_input_background, unavailable_webkit_background,
+    window_local_to_screen, PointerRoute,
 };
 use super::seat_input;
 use crate::wayland::agent_seat::{
     self, Action,
     DeliveryRoute::{Background, Foreground},
 };
+use cursor_overlay::{OverlayCommand, OVERLAY};
 
 #[cfg(test)]
 #[test]
@@ -44,92 +45,6 @@ fn coordinate_drag_keeps_wayland_background_refusal_ahead_of_screenshot_context(
         !resolved.load(Ordering::SeqCst),
         "drag snapshot context must not be consulted before the native refusal"
     );
-}
-
-async fn track_overlay_drag_for(
-    cursor_id: String,
-    from: (f64, f64),
-    to: (f64, f64),
-    duration_ms: u64,
-    steps: usize,
-) {
-    track_overlay_drag_with(
-        |command| crate::overlay::send_command_for(cursor_id.clone(), command),
-        from,
-        to,
-        duration_ms,
-        steps,
-    )
-    .await;
-}
-
-async fn track_overlay_drag_with(
-    send: impl Fn(cursor_overlay::OverlayCommand),
-    from: (f64, f64),
-    to: (f64, f64),
-    duration_ms: u64,
-    steps: usize,
-) {
-    send(cursor_overlay::OverlayCommand::SetEnabled(true));
-    let _pressed = cursor_overlay::PressedVisualGuard::new(&send);
-    let steps = steps.max(1);
-    let step_delay = std::time::Duration::from_millis(duration_ms / steps as u64);
-    for index in 0..=steps {
-        let t = index as f64 / steps as f64;
-        let x = from.0 + (to.0 - from.0) * t;
-        let y = from.1 + (to.1 - from.1) * t;
-        send(cursor_overlay::track_pointer_command(x, y));
-        if index < steps && !step_delay.is_zero() {
-            tokio::time::sleep(step_delay).await;
-        }
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn cancelled_overlay_drag_releases_visual_press_without_native_commands() {
-    use std::{cell::RefCell, future::Future, task::Context};
-    let commands = RefCell::new(Vec::new());
-    let mut drag = Box::pin(track_overlay_drag_with(
-        |command| commands.borrow_mut().push(command),
-        (10.0, 20.0),
-        (30.0, 40.0),
-        2000,
-        20,
-    ));
-    let mut context = Context::from_waker(std::task::Waker::noop());
-    assert!(drag.as_mut().poll(&mut context).is_pending());
-    assert!(matches!(
-        commands.borrow()[1],
-        cursor_overlay::OverlayCommand::SetPressed(true)
-    ));
-    drop(drag);
-    let commands = commands.borrow();
-    assert_eq!(commands.len(), 4);
-    assert!(matches!(
-        commands.last(),
-        Some(cursor_overlay::OverlayCommand::SetPressed(false))
-    ));
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn completed_overlay_drag_balances_visual_press_once() {
-    use std::cell::RefCell;
-    let pressed = RefCell::new(Vec::new());
-    track_overlay_drag_with(
-        |command| {
-            if let cursor_overlay::OverlayCommand::SetPressed(value) = command {
-                pressed.borrow_mut().push(value);
-            }
-        },
-        (10.0, 20.0),
-        (30.0, 40.0),
-        0,
-        2,
-    )
-    .await;
-    assert_eq!(*pressed.borrow(), vec![true, false]);
 }
 
 // ── drag ─────────────────────────────────────────────────────────────────────
@@ -210,21 +125,15 @@ impl super::backend::Native {
                     )
                 },
             );
-            let visual_drag = track_overlay_drag_for(
-                cursor_id.clone(),
+            self.state.cursor_registry.show(&cursor_id);
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_id,
                 overlay_from,
                 overlay_to,
                 duration_ms,
                 steps,
             );
             let (result, ()) = tokio::join!(result, visual_drag);
-            if matches!(&result, Ok(Ok(()))) {
-                self.state.cursor_registry.remember_position(
-                    &cursor_id,
-                    overlay_to.0,
-                    overlay_to.1,
-                );
-            }
             return match result {
                 Ok(Ok(())) => ToolResult::text("Dragged on the desktop.").with_structured(
                     json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
@@ -354,10 +263,13 @@ impl super::backend::Native {
             // the overlay clock only after accepting and pressing the button.
             let acknowledged = acknowledged.await.is_ok();
             let result = if acknowledged {
-                overlay_snap_to_for(&cursor_id, from.0, from.1, None);
+                self.state.cursor_registry.show(&cursor_id);
+                self.state
+                    .cursor_registry
+                    .follow(&cursor_id, from.0, from.1);
                 tokio::select! {
                     result = &mut dispatch => result,
-                    () = track_overlay_drag_for(cursor_id.clone(), from, to, duration_ms, steps) => {
+                    () = self.state.cursor_registry.drag(&cursor_id, from, to, duration_ms, steps) => {
                         dispatch.await
                     }
                 }
@@ -367,10 +279,7 @@ impl super::backend::Native {
             return seat_input::finished(route, result, acknowledged);
         }
 
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::PinAbove(xid));
         let wayland_points = match crate::wayland::is_wayland()
             .then(|| {
                 crate::wayland::window_local_to_output(
@@ -403,18 +312,10 @@ impl super::backend::Native {
             .and_then(|result| result.ok())
         };
         if let Some((sx_from, sy_from)) = screen_from {
-            overlay_glide_to_for(&cursor_id, sx_from, sy_from, None);
-            self.state
-                .cursor_registry
-                .remember_position(&cursor_id, sx_from, sy_from);
-            overlay_snap_to_for(&cursor_id, sx_from, sy_from, None);
-            crate::overlay::send_command_for(
-                cursor_id.clone(),
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: sx_from,
-                    y: sy_from,
-                },
-            );
+            let cursors = &self.state.cursor_registry;
+            cursors.show(&cursor_id);
+            cursors.follow(&cursor_id, sx_from, sy_from);
+            cursors.click(&cursor_id, sx_from, sy_from);
         }
         // Native Wayland: emit press + interpolated motion + release as one
         // virtual-pointer (wlroots) or libei (GNOME/KDE) sequence, output-relative
@@ -464,21 +365,15 @@ impl super::backend::Native {
             );
             let ((from_output_x, from_output_y), (to_output_x, to_output_y)) =
                 (from_aimed.point, to_aimed.point);
-            let visual_drag = track_overlay_drag_for(
-                cursor_id.clone(),
+            self.state.cursor_registry.show(&cursor_id);
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_id,
                 (f64::from(from_output_x), f64::from(from_output_y)),
                 (f64::from(to_output_x), f64::from(to_output_y)),
                 duration_ms,
                 steps,
             );
             let (drag_result, ()) = tokio::join!(drag_result, visual_drag);
-            if matches!(&drag_result, Ok(Ok(()))) {
-                self.state.cursor_registry.remember_position(
-                    &cursor_id,
-                    f64::from(to_output_x),
-                    f64::from(to_output_y),
-                );
-            }
             return match drag_result {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Posted drag ({button_str}) to pid {pid} \
@@ -530,19 +425,15 @@ impl super::backend::Native {
                     .map(|(value, _report)| value)
                 },
             );
-            let visual_drag = track_overlay_drag_for(
-                cursor_id.clone(),
+            self.state.cursor_registry.show(&cursor_id);
+            let visual_drag = self.state.cursor_registry.drag(
+                &cursor_id,
                 (screen_from_x, screen_from_y),
                 (screen_to_x, screen_to_y),
                 duration_ms,
                 steps,
             );
             let (drag_result, ()) = tokio::join!(drag_result, visual_drag);
-            if matches!(&drag_result, Ok(Ok(()))) {
-                self.state
-                    .cursor_registry
-                    .remember_position(&cursor_id, screen_to_x, screen_to_y);
-            }
             return match drag_result {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "Dragged ({button_str}) to pid {pid} from ({from_x:.0}, {from_y:.0}) \
@@ -575,10 +466,7 @@ impl super::backend::Native {
                 Ok(Err(e)) => return ToolResult::error(format!("{e:#}")),
                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
             };
-            crate::overlay::send_command_for(
-                cursor_id.clone(),
-                cursor_overlay::OverlayCommand::SetPressed(true),
-            );
+            OVERLAY.send(&cursor_id, OverlayCommand::SetPressed(true));
             let cursor_id_for_task = cursor_id.clone();
             let drag_result = spawn_blocking_bounded(
                 "drag",
@@ -613,18 +501,9 @@ impl super::backend::Native {
                 },
             )
             .await;
-            crate::overlay::send_command_for(
-                cursor_id.clone(),
-                cursor_overlay::OverlayCommand::SetPressed(false),
-            );
+            OVERLAY.send(&cursor_id, OverlayCommand::SetPressed(false));
             if matches!(&drag_result, Ok(Ok(_))) {
-                crate::overlay::send_command_for(
-                    cursor_id.clone(),
-                    cursor_overlay::track_pointer_command(stx, sty),
-                );
-                self.state
-                    .cursor_registry
-                    .remember_position(&cursor_id, stx, sty);
+                self.state.cursor_registry.follow(&cursor_id, stx, sty);
             }
             return match drag_result {
                 Ok(Ok(effect)) => {
@@ -649,10 +528,7 @@ impl super::backend::Native {
                 crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
             );
         }
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::SetPressed(true),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::SetPressed(true));
         let press_result = press_x11_drag_start(
             foreground_budget(0),
             move |req| {
@@ -710,13 +586,7 @@ impl super::backend::Native {
                             })
                             .await
                         {
-                            self.state
-                                .cursor_registry
-                                .remember_position(&cursor_id, sx, sy);
-                            crate::overlay::send_command_for(
-                                cursor_id.clone(),
-                                cursor_overlay::track_pointer_command(sx, sy),
-                            );
+                            self.state.cursor_registry.follow(&cursor_id, sx, sy);
                         }
                         if step_delay_ms > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(step_delay_ms))
@@ -748,10 +618,7 @@ impl super::backend::Native {
                 Err(e) => Err(anyhow::anyhow!("Task error: {e}")),
             };
         }
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::SetPressed(false),
-        );
+        OVERLAY.send(&cursor_id, OverlayCommand::SetPressed(false));
 
         if result.is_ok() {
             if let Ok(Ok((sx_to, sy_to))) =
@@ -760,13 +627,7 @@ impl super::backend::Native {
                 })
                 .await
             {
-                crate::overlay::send_command_for(
-                    cursor_id.clone(),
-                    cursor_overlay::track_pointer_command(sx_to, sy_to),
-                );
-                self.state
-                    .cursor_registry
-                    .remember_position(&cursor_id, sx_to, sy_to);
+                self.state.cursor_registry.follow(&cursor_id, sx_to, sy_to);
             }
         }
 

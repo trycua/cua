@@ -8,8 +8,8 @@ use cua_driver_core::typed_text::{retype_dropped_tail, typed_text_observed};
 use serde_json::json;
 
 use super::impl_::{
-    element_target_rect, focus_cached_element_for_foreground, overlay_glide_to, pin_overlay_above,
-    position_keyboard_cursor, resolve_cursor_key, resolve_onscreen_point_with_scroll,
+    focus_cached_element_for_foreground, pin_overlay_above, position_keyboard_cursor,
+    resolve_cursor_key, resolve_onscreen_point_with_scroll,
 };
 
 impl super::backend::Native {
@@ -96,20 +96,14 @@ impl super::backend::Native {
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(
-                &cursor_key,
-                cx as f64,
-                cy as f64,
-                element_target_rect(Some(element), (0, 0)),
-            );
+            self.state
+                .cursor_registry
+                .aim(&cursor_key, cx as f64, cy as f64);
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
             {
                 return refusal;
             }
-            self.state
-                .cursor_registry
-                .remember_position(&cursor_key, cx as f64, cy as f64);
         } else if point.is_none() {
             // Untargeted text still gives a named session visible feedback:
             // its remembered position, or the window centre on the first action.
@@ -251,13 +245,9 @@ impl super::backend::Native {
             {
                 return refusal;
             }
-            crate::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: cx as f64,
-                    y: cy as f64,
-                },
-            );
+            self.state
+                .cursor_registry
+                .click(&cursor_key, cx as f64, cy as f64);
         }
 
         // CUA-543 routing: PostMessage WM_CHAR doesn't reach modern

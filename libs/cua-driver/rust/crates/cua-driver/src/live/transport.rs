@@ -608,15 +608,10 @@ async fn requests(
                 #[cfg(feature = "experimental-realtime")]
                 if live.push != push && matches!(&call, Call::Turn(turn) if !turn.stop) {
                     for session in ["live-actor", "live-lookup"] {
-                        // Native input can reveal a hidden cursor again. Keep that
-                        // move within one render tick too. Zero restores automatic timing.
                         let result = super::invoke(
                             &live.driver,
                             "set_agent_cursor",
-                            json!({
-                                "session":session, "enabled":!push,
-                                "motion":{"glide_duration_ms":if push {1} else {0}}
-                            }),
+                            json!({"session":session, "enabled":!push}),
                         )
                         .await?;
                         anyhow::ensure!(!result.is_error, "cannot configure cursor overlay");

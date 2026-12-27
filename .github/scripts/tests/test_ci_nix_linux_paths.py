@@ -93,25 +93,10 @@ class TestCiNixLinuxPaths(unittest.TestCase):
                 self.assertFalse(self.pull_request_selected((path,)))
                 self.assertTrue(self.workflow_selected((path,)))
 
-    def test_gallery_only_changes_do_not_select_the_five_job_matrix(self) -> None:
-        gallery_only = (
-            "libs/cua-driver/rust/crates/cursor-overlay/examples/export_gallery_frames.rs",
-            "libs/cua-driver/scripts/cursor-gallery.sh",
-            "libs/cua-driver/tools/cursor-gallery/app.js",
-            "libs/cua-driver/tools/cursor-gallery/capture-gallery.mjs",
-            "libs/cua-driver/tools/cursor-gallery/README.md",
-            "libs/cua-driver/tools/cursor-gallery/index.html",
-            "libs/cua-driver/tools/cursor-gallery/styles.css",
-            "docs/content/docs/cua-driver/guides/operate.mdx",
-            "docs/public/img/cua-driver/cursor-themes/delivery-target-context.gif",
-        )
-
-        self.assertFalse(self.workflow_selected(gallery_only))
-
     def test_production_nix_and_workflow_changes_still_select_the_matrix(self) -> None:
         covered_changes = (
-            "libs/cua-driver/rust/crates/cursor-overlay/src/render_state.rs",
-            "libs/cua-driver/rust/crates/cursor-overlay/assets/cua.default.cua-theme",
+            "libs/cua-driver/rust/crates/cursor-overlay/src/raster.rs",
+            "libs/cua-driver/rust/crates/cursor-overlay/assets/Inter.ttf",
             "libs/cua-driver/rust/crates/cua-driver/src/main.rs",
             "nix/cua-driver/package.nix",
             "flake.lock",
@@ -121,14 +106,6 @@ class TestCiNixLinuxPaths(unittest.TestCase):
         for path in covered_changes:
             with self.subTest(path=path):
                 self.assertTrue(self.workflow_selected((path,)))
-
-    def test_gallery_exclusion_does_not_hide_mixed_production_changes(self) -> None:
-        changed_paths = (
-            "libs/cua-driver/rust/crates/cursor-overlay/examples/export_gallery_frames.rs",
-            "libs/cua-driver/rust/crates/cursor-overlay/src/lib.rs",
-        )
-
-        self.assertTrue(self.workflow_selected(changed_paths))
 
 
 if __name__ == "__main__":

@@ -109,7 +109,7 @@ pub(super) fn display_metadata() -> Result<Display, Refusal> {
 }
 
 pub(super) async fn pointer_metadata() -> Result<Answer, Refusal> {
-    match tokio::task::spawn_blocking(super::cursor_tools::pointer_location).await {
+    match tokio::task::spawn_blocking(super::cursor_tools::settled_pointer_location).await {
         Ok(Some((x, y))) => {
             let (x, y) = (x as i64, y as i64);
             let facts = serde_json::json!({ "x": x, "y": y });

@@ -378,7 +378,7 @@ impl super::backend::Native {
         wid: u32,
         prior_front: Option<i32>,
     ) -> Result<DeliveryOutcome, Refusal> {
-        let pointer_before = spawn_blocking(super::cursor_tools::pointer_location)
+        let pointer_before = spawn_blocking(super::cursor_tools::settled_pointer_location)
             .await
             .ok()
             .flatten();

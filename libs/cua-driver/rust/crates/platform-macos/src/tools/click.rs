@@ -25,7 +25,7 @@ use cua_driver_core::action_record::{
     ActionEffect, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind,
 };
 use cua_driver_core::background_input::BackgroundAction;
-use cua_driver_core::desktop_state::{desktop, spawn_blocking, DesktopMode, Dispatch};
+use cua_driver_core::desktop_state::{desktop, spawn_blocking, Dispatch};
 use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
 use serde_json::json;
@@ -37,7 +37,7 @@ use crate::ax::bindings::{
     AXUIElementRef, Ax,
 };
 use crate::events::{AxSignal, AxWait};
-use crate::input::mouse::{button_named, click_desktop, click_pid, Aim, PidClick};
+use crate::input::mouse::{button_named, click_desktop, click_pid, Aim, CursorReturn, PidClick};
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::{Changes, WindowChangeDetector};
 use crate::windows::ActionWindowSnapshot;
@@ -969,7 +969,7 @@ impl super::backend::Native {
                 pointer,
                 count,
                 &modifiers,
-                !DesktopMode::foreground(),
+                CursorReturn::for_desktop(),
                 &|| Ok(()),
                 windows.as_deref(),
             )
@@ -1806,9 +1806,9 @@ impl PixelPost {
                 // `--foreground` host mode leaves the pointer at the target.
                 let unchecked = || Ok(());
                 let point = clicked.get();
-                let restore = !DesktopMode::foreground();
+                let cursor = CursorReturn::for_desktop();
                 click_desktop(
-                    prompt, point, pointer, count, &modifiers, restore, &unchecked,
+                    prompt, point, pointer, count, &modifiers, cursor, &unchecked,
                 )
             };
             if self.owner_verified {
@@ -2391,8 +2391,9 @@ impl ElementClick {
             let modifiers: Vec<&str> = self.modifiers.iter().map(String::as_str).collect();
             let click = || {
                 let unchecked = || Ok(());
+                let cursor = CursorReturn::Inline;
                 click_desktop(
-                    prompt, center, button, self.count, &modifiers, true, &unchecked,
+                    prompt, center, button, self.count, &modifiers, cursor, &unchecked,
                 )
             };
             crate::input::skylight::with_foreground_hid_activation_prepared(
@@ -2835,7 +2836,7 @@ fn select_by_click(
             left,
             1,
             &modifiers,
-            true,
+            CursorReturn::Inline,
             &unchecked,
         )?;
     } else {

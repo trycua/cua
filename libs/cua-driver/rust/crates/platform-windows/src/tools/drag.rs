@@ -34,9 +34,12 @@ impl super::backend::Native {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
+            // Keep the UIPI check on the HWND under the start point without
+            // activating or restacking it: Windows routes the drag and owns any
+            // focus change, matching the desktop click path.
             let native_drag = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                crate::input::mouse::send_drag_synthesized(
+                crate::input::mouse::send_drag_synthesized_desktop(
                     hwnd,
                     from_x,
                     from_y,

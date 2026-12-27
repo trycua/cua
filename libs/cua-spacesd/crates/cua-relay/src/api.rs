@@ -517,7 +517,8 @@ async fn register(
         );
     }
     // An id currently connected with a static relay token belongs to that
-    // (self-hosted) machine: an account cannot take it over.
+    // (self-hosted) machine: an account cannot take it over. Checked here to
+    // refuse early; `Relay::register_machine` settles it.
     if relay
         .machine(&body.id)
         .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
@@ -672,8 +673,7 @@ async fn register(
         .and_then(|p| p.name.clone())
         .or_else(|| body.name.clone());
     let registered = relay
-        .directory
-        .register(
+        .register_machine(
             &who,
             &body.id,
             name.as_deref(),

@@ -133,6 +133,7 @@ impl AtspiNode {
             value: self.value.as_deref(),
             enabled: self.enabled,
             selected: self.selected,
+            focused: self.focused,
             checked: self.checked,
             expanded: self.expanded,
             actions: &self.actions,

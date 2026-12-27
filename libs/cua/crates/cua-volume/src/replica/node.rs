@@ -247,7 +247,8 @@ pub(super) struct Inner {
     pub transport: Arc<dyn Transport>,
     pub counters: Arc<Counters>,
     pub st: tokio::sync::Mutex<State>,
-    /// One applier of records, snapshots and rebases at a time.
+    /// One applier of records, snapshots, rebases and the owner's own writes
+    /// at a time. Taken before `st`, never while holding it.
     pub gate: tokio::sync::Mutex<()>,
     pub links: Mutex<HashMap<MachineId, PeerLinks>>,
     pub facts: Mutex<Facts>,

@@ -149,6 +149,11 @@ impl Inner {
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        // A pull from the old owner that is still waiting for an answer holds
+        // the gate, and the new owner's writes with it.
+        if let Some(l) = self.data_link_now(&plan.owner) {
+            l.close();
+        }
         self.announce(recs).await;
         self.wake.notify_one();
     }
@@ -226,6 +231,11 @@ impl Inner {
     /// The owner gives the volume back to a clearly more reliable machine
     /// that has been up and caught up for a while.
     pub(super) async fn maybe_handoff(self: &Arc<Self>) {
+        // Not in the middle of a write, whose record is not in the log yet;
+        // the next tick looks again.
+        let Ok(_gate) = self.gate.try_lock() else {
+            return;
+        };
         let mut st = self.st.lock().await;
         if st.eras.owner() != self.me {
             return;
@@ -260,7 +270,7 @@ impl Inner {
         };
         let epoch = st.eras.epoch() + 1;
         st.last_takeover_try = Some(Instant::now());
-        // Nothing is written while the offer is out (the lock is held), so
+        // Nothing is written while the offer is out (the gate is held), so
         // the base is exact.
         let r = link
             .call(

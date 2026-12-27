@@ -335,7 +335,27 @@ impl Inner {
         }
     }
 
-    async fn reconcile_locked(self: &Arc<Self>) -> Result<()> {
+    /// Puts the head of `op`'s key back to what it was before `op`, unless
+    /// something else changed it since (gate held).
+    pub(super) async fn rewind(&self, op: &Op) -> Result<()> {
+        let head = self.store.head(op.key()).await?;
+        let ours = match op {
+            Op::Put { meta, .. } => head.is_some_and(|h| h.version == meta.version),
+            Op::Delete { .. } => head.is_none(),
+        };
+        if !ours {
+            return Ok(());
+        }
+        match self.store.set_head(op.key(), op.prev().cloned()).await {
+            // A presence record keeps only its newest version: there is
+            // nothing to go back to.
+            Err(Error::NotFound(_)) => self.store.set_head(op.key(), None).await,
+            r => r,
+        }
+    }
+
+    /// [`Inner::reconcile_eras`] with the gate held.
+    pub(super) async fn reconcile_locked(&self) -> Result<()> {
         let tail_records = {
             let mut st = self.st.lock().await;
             let Some(keep) = st.eras.divergence(st.log.tail()) else {
@@ -347,23 +367,7 @@ impl Inner {
         tracing::debug!(n = tail_records.len(), first = ?tail_records.last().map(|r| r.op.key().to_string()), "replica: tail cut");
         // Newest first: rewind each head to what it was before.
         for rec in &tail_records {
-            match &rec.op {
-                Op::Put { meta, prev } => {
-                    if self
-                        .store
-                        .head(&meta.key)
-                        .await?
-                        .is_some_and(|h| h.version == meta.version)
-                    {
-                        self.store.set_head(&meta.key, prev.clone()).await?;
-                    }
-                }
-                Op::Delete { key, prev, .. } => {
-                    if self.store.head(key).await?.is_none() {
-                        self.store.set_head(key, prev.clone()).await?;
-                    }
-                }
-            }
+            self.rewind(&rec.op).await?;
         }
         // Oldest first: they go to the new owner as changes against what
         // each key was before.

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.46.8](https://github.com/trycua/cua/compare/cua-spaces-v0.46.7...cua-spaces-v0.46.8) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-sandbox-core:** preserve and fail closed on network settings across forks and checkpoints ([#10731](https://github.com/trycua/cua/issues/10731)) ([7e60d9d](https://github.com/trycua/cua/commit/7e60d9ddca77cc4e90f4dba435565c0255f7d656))
+* **cua-spaces:** require affirmative relay evidence before deleting pool hosts in elastic_reconcile ([#10730](https://github.com/trycua/cua/issues/10730)) ([2164516](https://github.com/trycua/cua/commit/216451601b6667372863f6a3c2c54e44e603bceb))
+* **cua-vmm:** fail closed on unreadable or invalid Lume network.json and persist durable policy ([#10726](https://github.com/trycua/cua/issues/10726)) ([4a806b9](https://github.com/trycua/cua/commit/4a806b92b5642610d51d301da38c4c2fbb2ea364))
+* **cua-vmm:** validate untrusted disk image headers in Rust before qemu-img and enforce checkpoint containment ([#10724](https://github.com/trycua/cua/issues/10724)) ([7116b50](https://github.com/trycua/cua/commit/7116b500cc93419b486370c98ea5f2d651cef6a7))
+* **spaces-macos:** bundle cua 0.36.3 in Cua Spaces ([#10732](https://github.com/trycua/cua/issues/10732)) ([0f0ccd5](https://github.com/trycua/cua/commit/0f0ccd5b36aa9e8948df1032fe6663b192b206c1))
+
 ## [0.46.7](https://github.com/trycua/cua/compare/cua-spaces-v0.46.6...cua-spaces-v0.46.7) (2026-12-27)
 
 

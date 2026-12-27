@@ -399,17 +399,22 @@ mod mcp_runtime_selection_tests {
     #[test]
     fn default_mcp_on_all_oses_serves_the_packed_surface_unless_opted_out() {
         use super::mcp_serves_packed_surface as packed;
-        // Normal default `cua-driver mcp` (direct on Linux/Windows, CuaDriver.app daemon on macOS).
+        // Normal default `cua-driver mcp` and explicit `--socket <path>` serve packed by default.
         assert!(packed(None, false, false, false, false));
-        for (socket, embedded, legacy, text_only, envelopes) in [
-            // Explicit --socket, embedded host, --legacy-mcp, --text-only, envelopes.
-            (Some("service"), false, false, false, false),
-            (None, true, false, false, false),
-            (None, false, true, false, false),
-            (None, false, false, true, false),
-            (None, false, false, false, true),
-        ] {
-            assert!(!packed(socket, embedded, legacy, text_only, envelopes));
+        assert!(packed(Some("service"), false, false, false, false));
+        for socket in [None, Some("service")] {
+            for (embedded, legacy, text_only, envelopes) in [
+                // Embedded host, --legacy-mcp, --text-only, and envelopes keep legacy.
+                (true, false, false, false),
+                (false, true, false, false),
+                (false, false, true, false),
+                (false, false, false, true),
+            ] {
+                assert!(
+                    !packed(socket, embedded, legacy, text_only, envelopes),
+                    "socket={socket:?} embedded={embedded} legacy={legacy} text_only={text_only} envelopes={envelopes}"
+                );
+            }
         }
     }
 
@@ -761,18 +766,18 @@ fn run_private_worker(generation: String) -> i32 {
 
 /// The packed `apps` and `computer` surface is the default MCP surface across
 /// all three OSes: direct runtime on Linux/Windows, and stream-upgraded inside
-/// signed `CuaDriver.app` on macOS so TCC attribution and ScreenCaptureKit
-/// stay attached to the app bundle without re-prompting. Explicit legacy,
-/// embedded, `--socket`, `--text-only`, or envelope selectors
-/// keep the full legacy tool list.
+/// signed `CuaDriver.app` on macOS (or any explicit `--socket` daemon) so TCC
+/// attribution and ScreenCaptureKit stay attached to the app bundle without
+/// re-prompting. Explicit legacy, embedded, `--text-only`, or envelope
+/// selectors keep the full legacy tool list.
 fn mcp_serves_packed_surface(
-    socket: Option<&str>,
+    _socket: Option<&str>,
     embedded: bool,
     legacy: bool,
     text_only: bool,
     envelopes: bool,
 ) -> bool {
-    socket.is_none() && !embedded && !legacy && !text_only && !envelopes
+    !embedded && !legacy && !text_only && !envelopes
 }
 
 /// Returns the process exit status.

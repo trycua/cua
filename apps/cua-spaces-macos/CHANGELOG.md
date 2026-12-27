@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.11](https://github.com/trycua/cua/compare/cua-spaces-v0.46.10...cua-spaces-v0.46.11) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** enforce live fail-closed Space network rules on manual hotspots ([#10737](https://github.com/trycua/cua/issues/10737)) ([95e8b6c](https://github.com/trycua/cua/commit/95e8b6c0a5ae9fb9f2ec7913a27208615521715d))
+
 ## [0.46.10](https://github.com/trycua/cua/compare/cua-spaces-v0.46.9...cua-spaces-v0.46.10) (2026-12-27)
 
 

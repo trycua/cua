@@ -669,8 +669,8 @@ async fn an_account_being_erased_stays_out_of_the_mesh() {
     // Two erasures at once: the account stays out until both are done. Its
     // device and its machine are still known, as they are between the steps
     // of an erasure.
-    let first = relay.mesh().begin_erase(sub);
-    let second = relay.mesh().begin_erase(sub);
+    let first = relay.begin_erase(sub);
+    let second = relay.begin_erase(sub);
     let refused = Some(StatusCode::UNAUTHORIZED);
     let door = &relay;
     let connect = |headers: Headers| async move { challenged(door, headers).await.err() };

@@ -261,7 +261,7 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
     let machine_token = bearer(headers, header::AUTHORIZATION.as_str())
         .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX));
     if let Some(token) = machine_token {
-        let record = relay.directory.machine_for_token(token).ok_or_else(|| {
+        let record = relay.machine_for_token(token).ok_or_else(|| {
             auth_log::rejected(headers, Route::Machines, Reason::UnknownMachineToken, None);
             error(StatusCode::UNAUTHORIZED, "invalid computer token")
         })?;
@@ -280,7 +280,8 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
         auth_log::rejected(headers, Route::Machines, Reason::MissingToken, None);
         return Err(error(StatusCode::UNAUTHORIZED, "missing account token"));
     };
-    oidc.validate(token)
+    relay
+        .account_for_token(oidc, token)
         .await
         .map(|who| {
             let g = gate(relay, session_header(headers), &who);
@@ -345,7 +346,8 @@ impl FromRequestParts<Relay> for RegisterCaller {
                 .peek(code)
                 .and_then(|p| {
                     // Revoking a device also voids the codes it made.
-                    if pairing_creator_revoked(state, &p) {
+                    // So does erasing the account.
+                    if pairing_creator_revoked(state, &p) || state.admit(&p.identity()).is_err() {
                         Err(crate::pairing::PairingError::Invalid)
                     } else {
                         Ok(p)
@@ -460,8 +462,7 @@ fn authorize(caller: &Caller, relay: &Relay, id: &str) -> Result<(MachineRecord,
         )),
         Caller::Account(who, _) => {
             let record = relay
-                .directory
-                .get(id)
+                .machine_record(id)
                 .ok_or_else(|| directory_error(DirectoryError::NotFound))?;
             // Machines not shared with the caller are indistinguishable from
             // missing ones.
@@ -547,7 +548,7 @@ async fn register(
     if let Some(record) = &existing {
         if record.owner.id == who.account {
             let by_machine = bearer(&headers, MACHINE_AUTHORIZATION_HEADER)
-                .and_then(|t| relay.directory.machine_for_token(t))
+                .and_then(|t| relay.machine_for_token(t))
                 .is_some_and(|m| m.id == record.id);
             let live = relay.machine(&record.id).filter(|m| {
                 matches!(&m.registrant, Registrant::Account(owner) if owner == &record.owner.id)

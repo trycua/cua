@@ -430,6 +430,7 @@ async fn an_unknown_account_is_a_200_with_zero_counts() {
         "teams",
         "grants",
         "pending_deletions",
+        "tcp_shares",
     ] {
         assert_eq!(v[k], 0, "{k}: {v}");
     }
@@ -643,7 +644,7 @@ async fn it_erases_one_account_everywhere_and_nobody_elses_and_survives_a_restar
     // Her device session is gone with her device.
     let (s, _) = ada.get(&env.base, "/v1/devices").await;
     assert!(!s.is_success(), "{s}");
-    assert_eq!(env.call(&b, &ada).await, StatusCode::FORBIDDEN);
+    assert_eq!(env.call(&b, &ada).await, StatusCode::UNAUTHORIZED);
 
     // Others' data: Bob's machine lost only her share; her machine is gone
     // from Bob's list; Cy's data is intact; the teams are cleaned.
@@ -718,6 +719,7 @@ async fn it_erases_one_account_everywhere_and_nobody_elses_and_survives_a_restar
         "teams",
         "grants",
         "pending_deletions",
+        "tcp_shares",
     ] {
         assert_eq!(again[k], 0, "{k}: {again}");
     }

@@ -19,6 +19,7 @@
 //! synchronous and never waits on the network; when an answer arrives that
 //! changes someone's plan, the meter is told to re-resolve them.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -164,7 +165,9 @@ struct Inner {
     org: Arc<OrgAccess>,
     ttl: Duration,
     cache: Mutex<HashMap<String, Cached>>,
-    inflight: Mutex<HashSet<String>>,
+    /// The lookup running for each user. Forgetting a user drops theirs, and
+    /// its answer is then not kept.
+    inflight: Mutex<HashMap<String, u64>>,
     on_change: OnceLock<OnChange>,
     counters: PlanCounters,
     permits: tokio::sync::Semaphore,
@@ -252,13 +255,15 @@ impl EntitlementPlans {
     /// snapshot without them (now, not throttled). True when they were
     /// cached. Idempotent; the snapshot is rewritten every call.
     pub async fn forget(&self, user: &str) -> std::io::Result<bool> {
-        let existed = self
-            .inner
-            .cache
-            .lock()
-            .expect("plan cache")
-            .remove(user)
-            .is_some();
+        let existed = {
+            let mut cache = self.inner.cache.lock().expect("plan cache");
+            self.inner
+                .inflight
+                .lock()
+                .expect("plan inflight")
+                .remove(user);
+            cache.remove(user).is_some()
+        };
         self.inner.write_snapshot().await?;
         Ok(existed)
     }
@@ -361,30 +366,40 @@ impl EntitlementPlans {
 
 impl Inner {
     async fn refresh(self: Arc<Self>, user: String) {
-        if !self
+        let lookup = self.counters.lookups.fetch_add(1, Ordering::Relaxed);
+        match self
             .inflight
             .lock()
             .expect("plan inflight")
-            .insert(user.clone())
+            .entry(user.clone())
         {
-            return;
-        }
-        struct Done<'a>(&'a Inner, &'a str);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                self.0
-                    .inflight
-                    .lock()
-                    .expect("plan inflight")
-                    .remove(self.1);
+            Entry::Occupied(_) => return,
+            Entry::Vacant(free) => free.insert(lookup),
+        };
+        struct Done<'a>(&'a Inner, &'a str, u64);
+        impl Done<'_> {
+            fn is_current(&self) -> bool {
+                let inflight = self.0.inflight.lock().expect("plan inflight");
+                inflight.get(self.1) == Some(&self.2)
             }
         }
-        let _done = Done(&self, &user);
-        self.counters.lookups.fetch_add(1, Ordering::Relaxed);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut inflight = self.0.inflight.lock().expect("plan inflight");
+                if inflight.get(self.1) == Some(&self.2) {
+                    inflight.remove(self.1);
+                }
+            }
+        }
+        let running = Done(&self, &user, lookup);
         let answer = self.fetch_with_retry(&user).await;
         let now = Instant::now();
         let changed = {
             let mut cache = self.cache.lock().expect("plan cache");
+            // Forgotten while it was asked about.
+            if !running.is_current() {
+                return;
+            }
             if cache.len() >= MAX_ENTRIES && !cache.contains_key(&user) {
                 let cutoff = now.checked_sub(self.ttl * 10).unwrap_or(now);
                 cache.retain(|_, c| c.used >= cutoff);
@@ -671,6 +686,30 @@ mod tests {
         let plans = EntitlementPlans::new(Arc::new(org), None);
         let got = plans.inner.fetch_with_retry("ada").await;
         assert!(got.is_ok(), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_a_forgotten_user_is_not_kept() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let org = OrgAccess::new(crate::org_access::OrgAccessConfig {
+            api_url: Some(format!("http://{addr}")),
+            ..Default::default()
+        });
+        let plans = EntitlementPlans::new(Arc::new(org), None);
+        let lookup = tokio::spawn(plans.inner.clone().refresh("ada".into()));
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut asked, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(asked.read(&mut buf).await.unwrap() > 0);
+        assert!(!plans.forget("ada").await.unwrap());
+        asked
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"orgs\":[]}")
+            .await
+            .unwrap();
+        lookup.await.unwrap();
+        assert!(plans.inner.cache.lock().unwrap().is_empty());
+        assert!(plans.inner.inflight.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

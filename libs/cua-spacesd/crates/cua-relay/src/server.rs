@@ -514,6 +514,13 @@ impl Machine {
         }
     }
 
+    /// Forgets that `user` used this machine: nothing is metered as them any
+    /// more.
+    #[cfg(feature = "hosted")]
+    pub(crate) fn forget_client(&self, user: &str) {
+        self.clients.lock().expect("clients").remove(user);
+    }
+
     /// The account user who most recently used this machine (within the
     /// presence linger): who a machine-minted ticket (a viewer's media
     /// WebSocket) most likely belongs to, for metering only.
@@ -566,6 +573,8 @@ pub struct Relay {
     /// Plans from the Spaces API's entitlements, when that is the source.
     #[cfg(feature = "hosted")]
     pub(crate) plans: Option<crate::plan_source::EntitlementPlans>,
+    /// Accounts being erased, and the requests that hold accounts.
+    pub(crate) erasures: Arc<crate::erasure::Erasures>,
     /// Who reached each machine, and whose access was revoked (tickets).
     pub(crate) grants: Arc<crate::grants::Grants>,
     /// Pairing codes ("add a machine" by link or QR).
@@ -796,6 +805,7 @@ impl Relay {
             org,
             #[cfg(feature = "hosted")]
             plans,
+            erasures: Arc::default(),
             grants: Arc::new(grants),
             pairing: Arc::new(pairing),
             spaces: Arc::new(spaces),
@@ -864,6 +874,12 @@ impl Relay {
             } else {
                 Router::new()
             })
+            // Every route above; `proxy` has its own scope. Outside one no
+            // account credential is good.
+            .route_layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                erasure_scope,
+            ))
             .fallback(proxy)
             .layer(axum::middleware::from_fn_with_state(self.clone(), cors))
             .layer(axum::middleware::from_fn_with_state(
@@ -1083,8 +1099,9 @@ impl Relay {
         if ticket.user.is_empty() {
             return true;
         }
-        // An account deleted since the ticket was minted (CUA-1950).
-        if self.grants.erased_since(&ticket.user, ticket.issued) {
+        // An account deleted since the ticket was minted, or being deleted
+        // (CUA-1950).
+        if self.admit_ticket(ticket).is_err() {
             return false;
         }
         let (seen, mark) = self.grants.lookup(id, &ticket.user);
@@ -1985,7 +2002,7 @@ async fn machine_connect_inner(
     } else {
         let record = bearer(&headers, header::AUTHORIZATION.as_str())
             .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX))
-            .and_then(|t| relay.directory.machine_for_token(t));
+            .and_then(|t| relay.machine_for_token(t));
         match record {
             Some(record) if record.id == id && relay.directory.is_detached(&record) => {
                 return text(StatusCode::FORBIDDEN, crate::api::DETACHED_MESSAGE)
@@ -2558,6 +2575,50 @@ pub(crate) async fn security_headers(request: Request, next: axum::middleware::N
     response
 }
 
+async fn erasure_scope(
+    State(relay): State<Relay>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    in_erasure_scope(&relay, request, |request| next.run(request)).await
+}
+
+/// Runs `handle`, which may hold the accounts it acts for or on, and answers
+/// for it when one of them is erased meanwhile ([`crate::erasure`]).
+async fn in_erasure_scope<F>(
+    relay: &Relay,
+    request: Request,
+    handle: impl FnOnce(Request) -> F,
+) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    let json = is_json_api_path(request.uri().path());
+    let mut asked = HeaderMap::new();
+    if let Some(v) = request.headers().get(header::CONTENT_TYPE) {
+        asked.insert(header::CONTENT_TYPE, v.clone());
+    }
+    let (status, code, message) = match relay.erasures.run(handle(request)).await {
+        Ok(response) => return response,
+        Err(crate::erasure::Holds::Caller) => (
+            StatusCode::UNAUTHORIZED,
+            GrpcCode::Unauthenticated,
+            crate::erasure::ERASED,
+        ),
+        // The caller's own sign-in is fine: only the computer is gone.
+        Err(crate::erasure::Holds::Owner) => (
+            StatusCode::NOT_FOUND,
+            GrpcCode::NotFound,
+            "no such computer",
+        ),
+    };
+    if json {
+        crate::api::error(status, message)
+    } else {
+        refuse(&asked, status, code, message)
+    }
+}
+
 fn is_json_api_path(path: &str) -> bool {
     path == "/.well-known/jwks.json"
         || (path.starts_with("/v1/")
@@ -3058,7 +3119,7 @@ async fn authorize_account_client(
         // A signed-in browser on a private share origin: the relay verified
         // its cookie already (machine, share and host bound).
         _ if share_session.is_some() => share_session.clone(),
-        (Some(token), Some(oidc)) => match oidc.validate(token).await {
+        (Some(token), Some(oidc)) => match relay.account_for_token(oidc, token).await {
             Ok(identity) => Some(identity),
             Err(e)
                 if !has_forwardable_credential(
@@ -3081,6 +3142,25 @@ async fn authorize_account_client(
         },
         _ => None,
     };
+    // Its owner's account is being erased, or was since the lookup: the same
+    // answers as for an id nobody registered.
+    if !record.owner.id.is_empty() && !relay.hold_owner(&record) {
+        return Err(if relay.config.push.is_some() {
+            refuse(
+                headers,
+                StatusCode::FORBIDDEN,
+                GrpcCode::PermissionDenied,
+                "this computer is not shared with your account",
+            )
+        } else {
+            refuse(
+                headers,
+                StatusCode::BAD_GATEWAY,
+                GrpcCode::Unavailable,
+                format!("computer {id:?} is not registered"),
+            )
+        });
+    }
     if !record.sharing && !is_health {
         return Err(refuse(
             headers,
@@ -3548,8 +3628,11 @@ fn thread_grant(
     }
 }
 
-async fn proxy(state: State<Relay>, request: Request) -> Response {
-    let mut response = proxy_inner(state, request).await;
+async fn proxy(State(relay): State<Relay>, request: Request) -> Response {
+    let mut response = in_erasure_scope(&relay, request, |request| {
+        proxy_inner(State(relay.clone()), request)
+    })
+    .await;
     response
         .extensions_mut()
         .insert(crate::conn_metrics::Kind::Client);

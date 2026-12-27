@@ -69,6 +69,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::api::{error, Caller};
 use crate::devices::AuditEvent;
+use crate::erasure::Holds;
+use crate::persist::Durable;
 use crate::server::{Registrant, Relay};
 
 /// How often the reconcile sweep runs.
@@ -454,18 +456,30 @@ impl TcpShares {
 
     /// Queues the allocations file (written by the writer thread: the
     /// allocations lock is never held across the disk).
-    fn save(&self, allocations: &BTreeMap<u16, Allocation>) {
+    fn save(&self, allocations: &BTreeMap<u16, Allocation>) -> Durable {
         if !self.file.is_persisted() {
-            return;
+            return Durable::ready();
         }
         let body = Persisted {
             allocations: allocations.values().cloned().collect(),
         };
-        self.file
-            .replace(move |out| {
-                serde_json::to_writer_pretty(&mut *out, &body).map_err(std::io::Error::other)
-            })
-            .detach();
+        self.file.replace(move |out| {
+            serde_json::to_writer_pretty(&mut *out, &body).map_err(std::io::Error::other)
+        })
+    }
+
+    /// Account deletion: closes the shares of `owner`'s computers. The file is
+    /// rewritten every call, so a retry after a failed write finishes the job.
+    /// Returns how many there were.
+    #[cfg(feature = "hosted")]
+    pub(crate) async fn erase_account(&self, owner: &str) -> std::io::Result<usize> {
+        let mut closed = 0;
+        for a in self.list().into_iter().filter(|a| a.owner == owner) {
+            closed += usize::from(self.remove_and_stop(a.port).is_some());
+        }
+        let saved = self.save(&self.allocations.lock().expect("allocations"));
+        saved.await?;
+        Ok(closed)
     }
 
     /// Waits until the allocations file holds every write queued so far
@@ -691,7 +705,7 @@ impl TcpShares {
         let port = free[rand::random::<u32>() as usize % free.len()];
         let a = self.build_allocation(machine, owner, port, req, &v);
         g.insert(port, a.clone());
-        self.save(&g);
+        self.save(&g).detach();
         Ok(a)
     }
 
@@ -701,7 +715,7 @@ impl TcpShares {
         let a = g.get_mut(&port).filter(|a| a.machine == machine)?;
         a.lease_until = (now_secs() + self.config.lease.as_secs()).min(a.ends);
         let a = a.clone();
-        self.save(&g);
+        self.save(&g).detach();
         Some(a)
     }
 
@@ -711,7 +725,7 @@ impl TcpShares {
     fn remove_and_stop(&self, port: u16) -> Option<Allocation> {
         let mut g = self.allocations.lock().expect("allocations");
         let a = g.remove(&port)?;
-        self.save(&g);
+        self.save(&g).detach();
         let live = self.live.lock().expect("live").remove(&port);
         drop(g);
         if let Some(l) = live {
@@ -783,9 +797,15 @@ pub async fn reconcile(relay: &Relay, tcp: &Arc<TcpShares>) {
         }
     }
     for (a, reason) in ended {
-        if tcp.remove_and_stop(a.port).is_some() {
-            audit(relay, &a, "tcp_share_closed", reason);
-        }
+        // An erasure of its owner closes it without a word in the audit log.
+        let close = async {
+            if relay.erasures.hold(&[&a.owner], Holds::Owner).is_ok()
+                && tcp.remove_and_stop(a.port).is_some()
+            {
+                audit(relay, &a, "tcp_share_closed", reason);
+            }
+        };
+        let _ = relay.erasures.run(close).await;
     }
     // Listeners for every allocation (after a restart, or one that failed).
     for a in tcp.list() {
@@ -893,7 +913,7 @@ fn commit_bound(
     }
     let a = tcp.build_allocation(machine, owner, port, req, v);
     g.insert(port, a.clone());
-    tcp.save(&g);
+    tcp.save(&g).detach();
     live.insert(port, spawn_listener(relay, tcp, port, listener));
     Ok(Commit::Added(a))
 }

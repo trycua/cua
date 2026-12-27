@@ -719,7 +719,12 @@ impl Meter {
                 None => return,
             }
         };
-        self.resolve(user, email.as_deref());
+        let a = self.assignment(user, email.as_deref());
+        let mut st = self.state.lock().expect("meter");
+        // Not put back when they were erased meanwhile.
+        if st.users.contains_key(user) {
+            apply(&mut st, user, email.as_deref(), a);
+        }
     }
 
     /// Where relay teams come from, so a paying team pools its members.
@@ -1450,7 +1455,7 @@ async fn usage(Extract(relay): Extract<Relay>, headers: HeaderMap) -> Response {
         auth_log::rejected(&headers, Route::Machines, Reason::MissingToken, None);
         return error(StatusCode::UNAUTHORIZED, "missing account token");
     };
-    match oidc.validate(token).await {
+    match relay.account_for_token(oidc, token).await {
         Ok(who) => {
             // The first read after a purchase or a restart asks the Spaces
             // API before answering, so the app shows the real plan.

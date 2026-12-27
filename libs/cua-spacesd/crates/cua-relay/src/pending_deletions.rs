@@ -328,7 +328,7 @@ fn authorize(relay: &Relay, headers: &HeaderMap, id: &str) -> Result<(), Respons
             return Ok(());
         }
     }
-    let other = match relay.directory.machine_for_token(token) {
+    let other = match relay.machine_for_token(token) {
         Some(r) if r.id == id => return Ok(()),
         Some(_) => true,
         None => relay

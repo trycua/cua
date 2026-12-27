@@ -383,7 +383,7 @@ pub(crate) async fn account(relay: &Relay, headers: &HeaderMap) -> Result<Identi
             "missing account token",
         ));
     };
-    oidc.validate(token).await.map_err(|e| {
+    relay.account_for_token(oidc, token).await.map_err(|e| {
         auth_log::rejected(headers, Route::Devices, e.reason, Some(&e.facts));
         error(
             StatusCode::UNAUTHORIZED,

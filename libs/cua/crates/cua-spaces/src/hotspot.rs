@@ -258,6 +258,17 @@ impl Space {
 }
 
 impl Hotspot {
+    /// A hotspot that is served until dropped, without a guest's half.
+    #[cfg(test)]
+    pub(crate) fn fake(space: Space, id: &str) -> Hotspot {
+        Hotspot {
+            space,
+            hotspot_id: id.into(),
+            socks_address: "127.0.0.1:1080".into(),
+            task: Some(tokio::spawn(std::future::pending())),
+        }
+    }
+
     /// Hotspot id.
     pub fn id(&self) -> &str {
         &self.hotspot_id
@@ -349,11 +360,11 @@ impl crate::Spaces {
     /// socket closes and the new daemon has no hotspot), until it is
     /// stopped or replaced.
     fn supervise_hotspot(&self, key: String, id: String, options: HotspotOptions) {
-        use crate::reattach::{Attempt, Health, Policy, supervise};
+        use crate::reattach::{Health, Policy, supervise};
         let spaces = self.clone();
         // The hotspot this supervisor last saw; another id means a caller
         // replaced it (and started its own supervisor).
-        let mine = Arc::new(std::sync::Mutex::new(Some(id)));
+        let mine = Arc::new(std::sync::Mutex::new(id));
         tokio::spawn(async move {
             let health = {
                 let (spaces, key, mine) = (spaces.clone(), key.clone(), mine.clone());
@@ -367,13 +378,8 @@ impl crate::Spaces {
                                 None => return Health::Gone,
                             }
                         };
-                        {
-                            let mut m = mine.lock().expect("hotspot id");
-                            match m.as_deref() {
-                                None => *m = Some(id.clone()),
-                                Some(seen) if seen != id => return Health::Gone,
-                                _ => {}
-                            }
+                        if *mine.lock().expect("hotspot id") != id {
+                            return Health::Gone;
                         }
                         if !running {
                             return Health::Down;
@@ -395,37 +401,50 @@ impl crate::Spaces {
                 move || {
                     let (spaces, key, mine, options) =
                         (spaces.clone(), key.clone(), mine.clone(), options.clone());
-                    async move {
-                        let space = spaces.space(&key).await.map_err(|e| e.to_string())?;
-                        // Hold the map across the start so a stop cannot slip in.
-                        let mut map = spaces.inner.hotspots.lock().await;
-                        if !map.contains_key(&key) {
-                            return Ok(Attempt::Unsupported);
-                        }
-                        let fresh = match space.start_hotspot(options).await {
-                            Ok(fresh) => fresh,
-                            Err(e) => {
-                                if matches!(
-                                    e,
-                                    crate::Error::Env(cua_spacesd_client::Error::Transport(_))
-                                ) {
-                                    drop(map);
-                                    spaces.forget_stale_connection(&key).await;
-                                }
-                                return Err(e.to_string());
-                            }
-                        };
-                        tracing::info!(space = %key, "hotspot re-attached after the guest daemon restarted");
-                        *mine.lock().expect("hotspot id") = Some(fresh.id().to_string());
-                        if let Some(old) = map.insert(key, fresh) {
-                            drop(old);
-                        }
-                        Ok(Attempt::Attached)
-                    }
+                    async move { spaces.reattach_hotspot(&key, &mine, options).await }
                 }
             };
             supervise(Policy::default(), health, reattach).await;
         });
+    }
+
+    /// Starts the hotspot of `key` again for the supervisor whose hotspot is
+    /// `mine`, and makes the new one `mine`. One that was stopped or
+    /// replaced meanwhile is left alone: these `options` (and the rules
+    /// their dialer applies) are no longer the Space's.
+    async fn reattach_hotspot(
+        &self,
+        key: &str,
+        mine: &std::sync::Mutex<String>,
+        options: HotspotOptions,
+    ) -> std::result::Result<crate::reattach::Attempt, String> {
+        use crate::reattach::Attempt;
+        let space = self.space(key).await.map_err(|e| e.to_string())?;
+        // Hold the map across the start so a stop cannot slip in.
+        let mut map = self.inner.hotspots.lock().await;
+        let still_mine = map
+            .get(key)
+            .is_some_and(|h| h.id() == mine.lock().expect("hotspot id").as_str());
+        if !still_mine {
+            return Ok(Attempt::Unsupported);
+        }
+        let fresh = match space.start_hotspot(options).await {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                if matches!(
+                    e,
+                    crate::Error::Env(cua_spacesd_client::Error::Transport(_))
+                ) {
+                    drop(map);
+                    self.forget_stale_connection(key).await;
+                }
+                return Err(e.to_string());
+            }
+        };
+        tracing::info!(space = %key, "hotspot re-attached after the guest daemon restarted");
+        *mine.lock().expect("hotspot id") = fresh.id().to_string();
+        map.insert(key.to_string(), fresh);
+        Ok(Attempt::Attached)
     }
 
     /// Stops the hotspot of one Space, or of every Space when `None`.
@@ -468,5 +487,53 @@ impl crate::Spaces {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reattach::Attempt;
+
+    #[tokio::test]
+    async fn a_superseded_supervisor_leaves_the_newer_hotspot_alone() {
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        guest.state.advertise(&["hotspot"]);
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::Spaces::builder().home(home.path()).build();
+        let key = spaces
+            .add(&guest.url(), None, Some("s".into()))
+            .await
+            .unwrap()
+            .id;
+        let space = spaces.space(&key).await.unwrap();
+        let newer = Hotspot::fake(space, "newer");
+        spaces
+            .inner
+            .hotspots
+            .lock()
+            .await
+            .insert(key.clone(), newer);
+
+        let stale = std::sync::Mutex::new("older".to_string());
+        let r = spaces
+            .reattach_hotspot(&key, &stale, HotspotOptions::default())
+            .await;
+        assert_eq!(r, Ok(Attempt::Unsupported));
+        assert_eq!(spaces.inner.hotspots.lock().await[&key].id(), "newer");
+
+        // Its own supervisor does ask the guest, which here has no hotspot.
+        let own = std::sync::Mutex::new("newer".to_string());
+        let r = spaces
+            .reattach_hotspot(&key, &own, HotspotOptions::default())
+            .await;
+        assert!(r.unwrap_err().contains("mock: hotspot"));
+
+        // Stopped meanwhile: nothing to bring back.
+        spaces.inner.hotspots.lock().await.remove(&key);
+        let r = spaces
+            .reattach_hotspot(&key, &own, HotspotOptions::default())
+            .await;
+        assert_eq!(r, Ok(Attempt::Unsupported));
     }
 }

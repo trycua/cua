@@ -16,7 +16,10 @@
 //!   keeps the local network out). Only then is it dialed.
 //! - **Fail closed.** When the exit goes away (this computer offline, the exit
 //!   Space stopped, the proxy unreachable) connections fail: the Space has
-//!   no internet, never an open path.
+//!   no internet, never an open path. Rules that can't be compiled refuse
+//!   everything ([`ExitPolicy::deny_all`]).
+//! - **Live.** A change to the Space's rules holds for the exit's next
+//!   connection ([`LiveExitPolicy`]); the ones already open stay.
 //! - **Inherited.** A child keeps its parent's exit and can't leave it
 //!   ([`NetworkSettings::intersect`]).
 //!
@@ -26,7 +29,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use cua_vmm::egress::{Domains, Proto, Rules};
 use cua_vmm::network::{EgressVia, Mode, NetworkContext, NetworkSettings};
@@ -45,14 +48,34 @@ pub const TOPOLOGY_PATHS: [&str; 2] = ["/etc/cua/network.json", "/run/cua/networ
 
 /// What the exit checks before it dials: the Space's rules, as if it had
 /// no exit, compiled for the computer that makes the connection (its own
-/// addresses and the daemon closed), and its rules by name.
-#[derive(Clone, Debug, Default)]
+/// addresses and the daemon closed), and its rules by name. The default
+/// refuses everything.
+#[derive(Clone, Debug)]
 pub struct ExitPolicy {
+    /// Refuse every connection, whatever `rules` and `domains` say (an
+    /// empty [`Rules`] accepts everything).
+    pub deny_all: bool,
     pub rules: Rules,
     pub domains: Domains,
 }
 
+impl Default for ExitPolicy {
+    fn default() -> Self {
+        ExitPolicy::deny_all()
+    }
+}
+
 impl ExitPolicy {
+    /// Refuses every connection: what an exit falls back to when it has no
+    /// rules it can trust.
+    pub fn deny_all() -> ExitPolicy {
+        ExitPolicy {
+            deny_all: true,
+            rules: Rules::default(),
+            domains: Domains::default(),
+        }
+    }
+
     /// The policy of a Space with `settings`.
     pub fn of(settings: &NetworkSettings) -> Result<ExitPolicy> {
         let (rules, domains) = cua_vmm::network::compile_named(
@@ -61,12 +84,19 @@ impl ExitPolicy {
             Mode::Secure,
         )
         .map_err(|e| Error::invalid(e.0))?;
-        Ok(ExitPolicy { rules, domains })
+        Ok(ExitPolicy {
+            deny_all: false,
+            rules,
+            domains,
+        })
     }
 
     /// Internet only (the hotspot's default).
     pub fn default_internet() -> ExitPolicy {
-        ExitPolicy::of(&NetworkSettings::internet()).unwrap_or_default()
+        ExitPolicy::of(&NetworkSettings::internet()).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "the default exit rules did not compile; refusing everything");
+            ExitPolicy::deny_all()
+        })
     }
 
     /// Why a connection to `host:port` is refused, or `None`: a name rule
@@ -75,6 +105,10 @@ impl ExitPolicy {
     /// addresses to dial.
     pub async fn admit(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
         let refused = |why: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why);
+        // Before anything else: not even a lookup leaves this computer.
+        if self.deny_all {
+            return Err(refused(format!("{host}: this exit refuses everything")));
+        }
         let named = host.parse::<IpAddr>().is_err();
         let mut name_allowed = false;
         if named {
@@ -108,6 +142,42 @@ impl ExitPolicy {
     }
 }
 
+/// The [`ExitPolicy`] a running exit enforces, shared with its dialer:
+/// [`Self::store`] replaces it for every connection dialed from then on,
+/// without restarting the exit.
+#[derive(Clone, Debug)]
+pub struct LiveExitPolicy(Arc<RwLock<Arc<ExitPolicy>>>);
+
+impl From<Arc<ExitPolicy>> for LiveExitPolicy {
+    fn from(policy: Arc<ExitPolicy>) -> Self {
+        LiveExitPolicy(Arc::new(RwLock::new(policy)))
+    }
+}
+
+impl LiveExitPolicy {
+    /// The policy now.
+    pub fn load(&self) -> Arc<ExitPolicy> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Enforces `policy` from now on.
+    pub fn store(&self, policy: ExitPolicy) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(policy);
+    }
+
+    /// [`ExitPolicy::admit`] under the policy in force when it answers: one
+    /// replaced while a name was looked up is not the one that decides.
+    pub async fn admit(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        loop {
+            let policy = self.load();
+            let addrs = policy.admit(host, port).await?;
+            if Arc::ptr_eq(&policy, &self.load()) {
+                return Ok(addrs);
+            }
+        }
+    }
+}
+
 /// What the computer making the exit's connections knows: its own addresses
 /// and the daemon's ports, closed.
 pub fn exit_context() -> NetworkContext {
@@ -129,7 +199,8 @@ fn name_matches(pattern: &str, name: &str) -> bool {
 }
 
 /// Dials from this computer, rules first.
-pub fn this_machine(policy: Arc<ExitPolicy>) -> Dialer {
+pub fn this_machine(policy: impl Into<LiveExitPolicy>) -> Dialer {
+    let policy = policy.into();
     Arc::new(move |host: String, port: u16| {
         let policy = policy.clone();
         Box::pin(async move {
@@ -144,7 +215,8 @@ pub fn this_machine(policy: Arc<ExitPolicy>) -> Dialer {
 
 /// Dials through the SOCKS5 proxy at `url`, rules first (checked by the
 /// addresses the name resolves to here; the proxy resolves it again).
-pub fn socks5(policy: Arc<ExitPolicy>, url: String) -> Result<Dialer> {
+pub fn socks5(policy: impl Into<LiveExitPolicy>, url: String) -> Result<Dialer> {
+    let policy = policy.into();
     let target = cua_vmm::network::socks5_target(&url).map_err(|e| Error::invalid(e.0))?;
     let target = Arc::new(target);
     Ok(Arc::new(move |host: String, port: u16| {
@@ -168,7 +240,12 @@ pub fn socks5(policy: Arc<ExitPolicy>, url: String) -> Result<Dialer> {
 /// Dials through the exit of Space `exit` (its `StartExit` listener,
 /// reached over its tunnel), rules first. The exit Space's own rules apply
 /// there too: its host enforces them on what it dials.
-pub fn through_space(spaces: crate::Spaces, exit: String, policy: Arc<ExitPolicy>) -> Dialer {
+pub fn through_space(
+    spaces: crate::Spaces,
+    exit: String,
+    policy: impl Into<LiveExitPolicy>,
+) -> Dialer {
+    let policy = policy.into();
     let port: Arc<tokio::sync::Mutex<Option<u16>>> = Arc::default();
     Arc::new(move |host: String, dport: u16| {
         let (spaces, exit, policy, port) =
@@ -467,11 +544,82 @@ pub fn hosts_script(entries: &[(String, String)]) -> String {
 #[derive(Clone, Debug)]
 pub(crate) struct ExitRun {
     via: EgressVia,
+    /// The destinations its guest keeps off the exit, as started.
+    bypass: Vec<String>,
+    /// The settings `policy` was compiled from.
+    exit_settings: NetworkSettings,
+    /// What its dialer enforces.
+    policy: LiveExitPolicy,
     note: Option<String>,
 }
 
+impl ExitRun {
+    /// What brings this exit in line with the saved settings.
+    fn step(
+        &self,
+        via: &EgressVia,
+        bypass: &[String],
+        exit_settings: &NetworkSettings,
+        alive: bool,
+    ) -> ExitStep {
+        if !alive || self.via != *via || self.bypass != bypass {
+            ExitStep::Restart
+        } else if self.exit_settings != *exit_settings || self.policy.load().deny_all {
+            // Rules that did not compile are tried again.
+            ExitStep::Swap
+        } else {
+            ExitStep::Keep
+        }
+    }
+}
+
+/// See [`ExitRun::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitStep {
+    /// Nothing changed.
+    Keep,
+    /// Only the rules changed: replace them under the running exit.
+    Swap,
+    /// The guest's half or the way out changed, or the exit is down.
+    Restart,
+}
+
 /// The exits this process keeps (`Spaces::exits`).
-pub(crate) type ExitTable = tokio::sync::Mutex<BTreeMap<String, ExitRun>>;
+#[derive(Debug, Default)]
+pub(crate) struct ExitTable {
+    runs: tokio::sync::Mutex<BTreeMap<String, ExitRun>>,
+    /// One reconcile at a time per Space. Taken before (never while
+    /// holding) `runs` or the hotspot table.
+    turns: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl ExitTable {
+    /// Waits for `key`'s turn, held until the guard drops.
+    async fn turn(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            // Nobody holds or waits for these.
+            turns.retain(|_, t| Arc::strong_count(t) > 1);
+            turns.entry(key.to_string()).or_default().clone()
+        };
+        turn.lock_owned().await
+    }
+}
+
+/// The policy of an exit with `settings`, and what to tell the user when
+/// they don't compile: it then refuses everything.
+fn policy_or_deny(settings: &NetworkSettings) -> (ExitPolicy, Option<String>) {
+    match ExitPolicy::of(settings) {
+        Ok(p) => (p, None),
+        Err(e) => (
+            ExitPolicy::deny_all(),
+            Some(format!(
+                "This Space's network rules can't be applied ({e}); it has no internet until \
+                 they are fixed."
+            )),
+        ),
+    }
+}
 
 /// The destinations that keep the Space's own network next to an exit: its
 /// tree, its loopback and this computer's name for the host.
@@ -583,7 +731,7 @@ impl crate::Spaces {
             })
             .map(|(k, _)| k)
             .collect();
-        keys.extend(self.inner.exits.lock().await.keys().cloned());
+        keys.extend(self.inner.exits.runs.lock().await.keys().cloned());
         keys.sort();
         keys.dedup();
         for key in keys {
@@ -593,8 +741,11 @@ impl crate::Spaces {
         }
     }
 
-    /// [`Self::reconcile_exits`] for one Space.
+    /// [`Self::reconcile_exits`] for one Space. Calls for the same Space
+    /// take turns, each reading the saved settings afresh, so the last
+    /// change always wins.
     pub async fn reconcile_exit(&self, key: &str) -> Result<()> {
+        let turn = self.inner.exits.turn(key).await;
         let settings = self
             .inner
             .registry
@@ -602,71 +753,119 @@ impl crate::Spaces {
             .and_then(|m| m.network.clone());
         let via = settings.as_ref().and_then(|s| s.via.clone());
         let running = self.is_running(key);
-        let current = self.inner.exits.lock().await.get(key).cloned();
+        let current = self.inner.exits.runs.lock().await.get(key).cloned();
         let (Some(via), true) = (via, running) else {
-            if current.is_some() {
-                self.inner.exits.lock().await.remove(key);
+            if let Some(run) = current {
+                // Closed first, whatever becomes of stopping it.
+                run.policy.store(ExitPolicy::deny_all());
+                self.inner.exits.runs.lock().await.remove(key);
                 let _ = self.hotspot_stop(Some(key)).await;
                 tracing::info!(space = %key, "exit stopped");
             }
             return Ok(());
         };
-        let settings = settings.unwrap_or_default();
-        // A hotspot someone started by hand wins until it stops.
-        let manual = self.inner.hotspots.lock().await.contains_key(key) && current.is_none();
-        if manual {
-            return Ok(());
-        }
-        let alive = self
-            .inner
-            .hotspots
-            .lock()
-            .await
-            .get(key)
-            .is_some_and(|h| h.is_running());
-        let same = current.as_ref().is_some_and(|c| c.via == via);
-        if !(same && alive) {
-            let policy = Arc::new(ExitPolicy::of(&settings)?);
-            let dialer = match &via {
-                EgressVia::ThisMachine => this_machine(policy),
-                EgressVia::Socks5(url) => socks5(policy, url.clone())?,
-                EgressVia::Space(id) => through_space(self.clone(), id.clone(), policy),
-            };
-            let space = self.space(key).await?;
-            let opts = HotspotOptions {
-                socks_port: 0,
-                set_system_proxy: true,
-                bypass: exit_bypass(self.tree_suffix(key).as_deref()),
-                dialer,
-            };
-            let note = if !space.supports("hotspot") {
-                // Fail closed: its direct internet stays shut, and nothing
-                // carries it out. Say so.
-                Some(format!(
-                    "This Space can't use {}: its image has no Cua exit support, so it has no \
-                     internet. Use an image with cua-spacesd, or remove the exit.",
-                    via.label()
-                ))
-            } else {
-                match self.hotspot_start(key, opts).await {
-                    Ok(_) => None,
-                    Err(e) => Some(format!(
-                        "{} can't carry this Space's traffic right now ({e}); it has no internet \
-                         until it can.",
-                        via.label()
-                    )),
+        let alive = {
+            let hotspots = self.inner.hotspots.lock().await;
+            let hotspot = hotspots.get(key);
+            // A hotspot someone started by hand wins until it stops.
+            if hotspot.is_some() && current.is_none() {
+                return Ok(());
+            }
+            hotspot.is_some_and(|h| h.is_running())
+        };
+        let exit_settings = settings.unwrap_or_default().exit_settings();
+        let bypass = exit_bypass(self.tree_suffix(key).as_deref());
+        let step = current.as_ref().map_or(ExitStep::Restart, |c| {
+            c.step(&via, &bypass, &exit_settings, alive)
+        });
+        match (step, current) {
+            (ExitStep::Keep, _) => {}
+            (ExitStep::Swap, Some(run)) => {
+                let (policy, note) = policy_or_deny(&exit_settings);
+                run.policy.store(policy);
+                if note != run.note {
+                    tracing::warn!(space = %key, note = ?note, "exit rules");
                 }
-            };
-            self.inner.exits.lock().await.insert(
-                key.to_string(),
-                ExitRun {
-                    via: via.clone(),
-                    note,
-                },
-            );
-            tracing::info!(space = %key, via = %via_word_public(&via), "exit started");
+                self.inner.exits.runs.lock().await.insert(
+                    key.to_string(),
+                    ExitRun {
+                        exit_settings,
+                        note,
+                        ..run
+                    },
+                );
+                tracing::debug!(space = %key, "exit rules updated");
+            }
+            (_, current) => {
+                self.restart_exit(key, via, bypass, exit_settings, current)
+                    .await?;
+            }
         }
+        // The hint may take a while to write; a rule change must not wait.
+        drop(turn);
         self.write_topology(key).await;
+        Ok(())
+    }
+
+    /// Starts Space `key`'s exit, ending `old` first. Call it in `key`'s
+    /// turn.
+    async fn restart_exit(
+        &self,
+        key: &str,
+        via: EgressVia,
+        bypass: Vec<String>,
+        exit_settings: NetworkSettings,
+        old: Option<ExitRun>,
+    ) -> Result<()> {
+        if let Some(old) = old {
+            // Ended before anything below can fail, so an exit that can't
+            // be replaced is closed rather than left on its old rules.
+            old.policy.store(ExitPolicy::deny_all());
+            let _ = self.hotspot_stop(Some(key)).await;
+        }
+        let (policy, rules_note) = policy_or_deny(&exit_settings);
+        let policy = LiveExitPolicy::from(Arc::new(policy));
+        let dialer = match &via {
+            EgressVia::ThisMachine => this_machine(policy.clone()),
+            EgressVia::Socks5(url) => socks5(policy.clone(), url.clone())?,
+            EgressVia::Space(id) => through_space(self.clone(), id.clone(), policy.clone()),
+        };
+        let space = self.space(key).await?;
+        let opts = HotspotOptions {
+            socks_port: 0,
+            set_system_proxy: true,
+            bypass: bypass.clone(),
+            dialer,
+        };
+        let note = if !space.supports("hotspot") {
+            // Fail closed: its direct internet stays shut, and nothing
+            // carries it out. Say so.
+            Some(format!(
+                "This Space can't use {}: its image has no Cua exit support, so it has no \
+                 internet. Use an image with cua-spacesd, or remove the exit.",
+                via.label()
+            ))
+        } else {
+            match self.hotspot_start(key, opts).await {
+                Ok(_) => rules_note,
+                Err(e) => Some(format!(
+                    "{} can't carry this Space's traffic right now ({e}); it has no internet \
+                     until it can.",
+                    via.label()
+                )),
+            }
+        };
+        tracing::info!(space = %key, via = %via_word_public(&via), "exit started");
+        self.inner.exits.runs.lock().await.insert(
+            key.to_string(),
+            ExitRun {
+                via,
+                bypass,
+                exit_settings,
+                policy,
+                note,
+            },
+        );
         Ok(())
     }
 
@@ -675,6 +874,7 @@ impl crate::Spaces {
         let runs: Vec<(String, ExitRun)> = self
             .inner
             .exits
+            .runs
             .lock()
             .await
             .iter()
@@ -808,6 +1008,328 @@ mod tests {
             lan.admit("169.254.169.254", 80).await.is_err(),
             "metadata never"
         );
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_denies_all_refuses_before_any_lookup() {
+        for p in [ExitPolicy::default(), ExitPolicy::deny_all()] {
+            assert!(p.deny_all);
+            // `.invalid` never resolves: a lookup would fail with another
+            // kind of error.
+            for host in ["nowhere.invalid", "1.1.1.1", "127.0.0.1", "::1"] {
+                let e = p.admit(host, 443).await.unwrap_err();
+                assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{host}");
+                assert!(e.to_string().contains("refuses everything"), "{e}");
+            }
+        }
+        assert!(!ExitPolicy::default_internet().deny_all);
+    }
+
+    #[tokio::test]
+    async fn swapped_rules_hold_for_the_next_connection_and_keep_open_ones() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = c.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        // No rules: this test's own loopback server is reachable.
+        let policy = LiveExitPolicy::from(Arc::new(ExitPolicy {
+            deny_all: false,
+            ..ExitPolicy::deny_all()
+        }));
+        let dial = this_machine(policy.clone());
+        let mut open = dial("127.0.0.1".into(), port).await.unwrap();
+        policy.store(ExitPolicy::default_internet());
+        let e = dial("127.0.0.1".into(), port).await.err().unwrap();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        open.write_all(b"ping").await.unwrap();
+        let mut back = [0u8; 4];
+        open.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"ping", "the open connection stays");
+    }
+
+    /// A local runtime whose one "instance" is a mock cua-spacesd.
+    struct FakeRuntime(u16);
+
+    #[async_trait::async_trait]
+    impl cua_sandbox_core::LocalRuntime for FakeRuntime {
+        fn backend(&self) -> String {
+            "fake".into()
+        }
+        fn power_control(&self, _: &str) -> Option<cua_sandbox_core::PowerControl> {
+            Some(cua_sandbox_core::PowerControl::Suspend)
+        }
+        async fn start(
+            &self,
+            spec: &cua_sandbox_core::LocalStartSpec,
+        ) -> std::result::Result<cua_sandbox_core::LocalInstance, cua_sandbox_core::RuntimeError>
+        {
+            self.resume(&spec.name).await
+        }
+        async fn stop(&self, _: &str) -> std::result::Result<(), cua_sandbox_core::RuntimeError> {
+            Ok(())
+        }
+        async fn resume(
+            &self,
+            name: &str,
+        ) -> std::result::Result<cua_sandbox_core::LocalInstance, cua_sandbox_core::RuntimeError>
+        {
+            Ok(cua_sandbox_core::LocalInstance {
+                name: name.into(),
+                backend: "fake".into(),
+                status: cua_sandbox_core::InstanceStatus::Running,
+                endpoints: self.endpoints(name).await?,
+            })
+        }
+        async fn list(
+            &self,
+        ) -> std::result::Result<Vec<cua_sandbox_core::LocalSummary>, cua_sandbox_core::RuntimeError>
+        {
+            Ok(vec![])
+        }
+        async fn status(
+            &self,
+            _: &str,
+        ) -> std::result::Result<cua_sandbox_core::InstanceStatus, cua_sandbox_core::RuntimeError>
+        {
+            Ok(cua_sandbox_core::InstanceStatus::Running)
+        }
+        async fn delete(&self, _: &str) -> std::result::Result<(), cua_sandbox_core::RuntimeError> {
+            Ok(())
+        }
+        async fn endpoints(
+            &self,
+            _: &str,
+        ) -> std::result::Result<cua_sandbox_core::LocalEndpoints, cua_sandbox_core::RuntimeError>
+        {
+            Ok(cua_sandbox_core::LocalEndpoints {
+                host: "127.0.0.1".into(),
+                ports: [(3211u16, self.0)].into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    const KEY: &str = "local:exit-test";
+
+    /// A running local Space with an exit through this computer, as if
+    /// [`crate::Spaces::reconcile_exit`] had started it (the mock guest has
+    /// no hotspot, so a restart ends the exit and says why).
+    struct Running {
+        spaces: crate::Spaces,
+        _guest: cua_spacesd_client::testing::MockServer,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    impl Running {
+        async fn start() -> Running {
+            let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+            guest.state.advertise(&["hotspot"]);
+            let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let spaces = crate::Spaces::builder()
+                .home(dirs.0.path())
+                .sandboxes(
+                    cua_sandbox_core::Sandboxes::builder()
+                        .local(Arc::new(FakeRuntime(guest.addr.port())))
+                        .state_dir(dirs.1.path())
+                        .build(),
+                )
+                .build();
+            spaces
+                .create(crate::SpaceCreate {
+                    on: Some(cua_sandbox_core::placement::On::Local),
+                    image: Some("cua-e2e-local/linux:docker-local-arm64".into()),
+                    spacesd: Some(true),
+                    name: Some("exit-test".into()),
+                    timeout: Some(std::time::Duration::from_secs(20)),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .ready()
+                .unwrap();
+            assert!(spaces.is_running(KEY));
+            let t = Running {
+                spaces,
+                _guest: guest,
+                _dirs: dirs,
+            };
+            t.save(through_here());
+            t.serve("hs-1").await;
+            t
+        }
+
+        fn save(&self, settings: NetworkSettings) {
+            self.spaces
+                .inner
+                .registry
+                .update_meta(KEY, |m| m.network = Some(settings))
+                .unwrap();
+        }
+
+        /// Puts a served hotspot `id` and its exit in the tables; returns
+        /// the policy its dialer would enforce.
+        async fn serve(&self, id: &str) -> LiveExitPolicy {
+            let space = self.spaces.space(KEY).await.unwrap();
+            let hotspot = crate::hotspot::Hotspot::fake(space, id);
+            self.spaces
+                .inner
+                .hotspots
+                .lock()
+                .await
+                .insert(KEY.into(), hotspot);
+            let settings = through_here();
+            let policy = LiveExitPolicy::from(Arc::new(ExitPolicy::of(&settings).unwrap()));
+            self.spaces.inner.exits.runs.lock().await.insert(
+                KEY.into(),
+                ExitRun {
+                    via: EgressVia::ThisMachine,
+                    bypass: exit_bypass(self.spaces.tree_suffix(KEY).as_deref()),
+                    exit_settings: settings.exit_settings(),
+                    policy: policy.clone(),
+                    note: None,
+                },
+            );
+            policy
+        }
+
+        async fn hotspot(&self) -> Option<String> {
+            let map = self.spaces.inner.hotspots.lock().await;
+            map.get(KEY).map(|h| h.id().to_string())
+        }
+
+        async fn run(&self) -> Option<ExitRun> {
+            self.spaces.inner.exits.runs.lock().await.get(KEY).cloned()
+        }
+    }
+
+    fn through_here() -> NetworkSettings {
+        NetworkSettings {
+            via: Some(EgressVia::ThisMachine),
+            ..NetworkSettings::internet()
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_rules_reach_a_running_exit_without_a_restart() {
+        let t = Running::start().await;
+        let policy = t.serve("hs-1").await;
+        assert!(policy.admit("1.1.1.1", 443).await.is_ok());
+        let mut s = through_here();
+        s.custom.deny = vec!["1.1.1.1".into()];
+        t.save(s);
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert!(policy.admit("1.1.1.1", 443).await.is_err(), "now denied");
+        assert!(policy.admit("8.8.8.8", 443).await.is_ok());
+        assert_eq!(t.hotspot().await.as_deref(), Some("hs-1"), "not restarted");
+
+        // Rules that don't compile (localhost without ports) close it...
+        t.save(NetworkSettings {
+            preset: cua_vmm::network::NetworkPreset::Localhost,
+            ..through_here()
+        });
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert!(policy.load().deny_all);
+        assert!(t.run().await.unwrap().note.is_some(), "and say so");
+        // ... until they are fixed.
+        t.save(through_here());
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert!(policy.admit("1.1.1.1", 443).await.is_ok());
+        assert_eq!(t.run().await.unwrap().note, None);
+        assert_eq!(t.hotspot().await.as_deref(), Some("hs-1"));
+    }
+
+    #[tokio::test]
+    async fn a_new_exit_or_bypass_restarts_and_closes_the_old_one() {
+        let t = Running::start().await;
+        // Another way out.
+        let old = t.serve("hs-1").await;
+        let proxy = EgressVia::Socks5("socks5://127.0.0.1:9".into());
+        t.save(NetworkSettings {
+            via: Some(proxy.clone()),
+            ..through_here()
+        });
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert!(old.load().deny_all, "the old dialer is closed");
+        assert_eq!(t.hotspot().await, None, "the old hotspot is gone");
+        let run = t.run().await.unwrap();
+        assert_eq!(run.via, proxy);
+        assert!(run.note.is_some(), "the mock guest can't start one");
+
+        // Another bypass list.
+        t.save(through_here());
+        let old = t.serve("hs-2").await;
+        let bypass = exit_bypass(t.spaces.tree_suffix(KEY).as_deref());
+        if let Some(run) = t.spaces.inner.exits.runs.lock().await.get_mut(KEY) {
+            run.bypass.pop();
+        }
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert!(old.load().deny_all);
+        assert_eq!(t.hotspot().await, None);
+        assert_eq!(t.run().await.unwrap().bypass, bypass);
+
+        // No exit any more.
+        let old = t.serve("hs-3").await;
+        t.save(NetworkSettings::none());
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert!(old.load().deny_all);
+        assert_eq!(t.hotspot().await, None);
+        assert!(t.run().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_exit_restarts_only_when_the_guest_or_the_way_out_changed() {
+        let settings = through_here().exit_settings();
+        let bypass = exit_bypass(Some("tree"));
+        let here = EgressVia::ThisMachine;
+        let run = ExitRun {
+            via: here.clone(),
+            bypass: bypass.clone(),
+            exit_settings: settings.clone(),
+            policy: Arc::new(ExitPolicy::default_internet()).into(),
+            note: None,
+        };
+        let none = NetworkSettings::none();
+        let other = exit_bypass(Some("other"));
+        let there = EgressVia::Space("local:b".into());
+        assert_eq!(run.step(&here, &bypass, &settings, true), ExitStep::Keep);
+        assert_eq!(run.step(&here, &bypass, &none, true), ExitStep::Swap);
+        for (via, bypass, alive) in [
+            (&there, &bypass, true),
+            (&here, &other, true),
+            (&here, &bypass, false),
+        ] {
+            assert_eq!(run.step(via, bypass, &none, alive), ExitStep::Restart);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciles_of_one_space_take_turns() {
+        let t = Running::start().await;
+        let policy = t.serve("hs-1").await;
+        let mut s = through_here();
+        s.custom.deny = vec!["1.1.1.1".into()];
+        t.save(s);
+        let turn = t.spaces.inner.exits.turn(KEY).await;
+        let (spaces, wait) = (t.spaces.clone(), std::time::Duration::from_millis(100));
+        let mut waiting = tokio::spawn(async move { spaces.reconcile_exit(KEY).await });
+        assert!(tokio::time::timeout(wait, &mut waiting).await.is_err());
+        assert!(policy.admit("1.1.1.1", 443).await.is_ok(), "still waiting");
+        // Another Space does not wait.
+        t.spaces.reconcile_exit("local:other").await.unwrap();
+        // It reads the settings in its turn: the last change wins.
+        let mut s = through_here();
+        s.custom.deny = vec!["8.8.8.8".into()];
+        t.save(s);
+        drop(turn);
+        waiting.await.unwrap().unwrap();
+        assert!(policy.admit("1.1.1.1", 443).await.is_ok());
+        assert!(policy.admit("8.8.8.8", 443).await.is_err());
     }
 
     #[test]

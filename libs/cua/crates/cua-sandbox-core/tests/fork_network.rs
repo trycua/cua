@@ -12,6 +12,7 @@ use cua_sandbox_core::{
 use cua_vmm::egress::{EgressPolicy, Enforcement};
 use cua_vmm::network::{Applied, NetworkPreset, NetworkSettings};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 /// An engine that, like Lume, gives a fork no network settings of its own:
@@ -23,6 +24,10 @@ struct Engine {
     policy: Mutex<EgressPolicy>,
     /// What `kept_network` answers, by instance; `Err` when unreadable.
     kept: Mutex<BTreeMap<String, Result<NetworkSettings, String>>>,
+    /// Refuses to fork without settings (Lume), instead of copying them.
+    needs_settings: AtomicBool,
+    /// How often `set_egress` reached it.
+    egress_set: AtomicUsize,
 }
 
 impl Engine {
@@ -94,6 +99,7 @@ impl LocalRuntime for Engine {
         Ok(self.policy.lock().unwrap().clone())
     }
     async fn set_egress(&self, _: &str, _: &EgressPolicy) -> RuntimeResult<Enforcement> {
+        self.egress_set.fetch_add(1, SeqCst);
         Ok(Enforcement::Host)
     }
     async fn set_network(&self, _: &str, _: &NetworkSettings) -> RuntimeResult<Applied> {
@@ -107,6 +113,9 @@ impl LocalRuntime for Engine {
             .cloned()
             .transpose()
             .map_err(RuntimeError::Other)
+    }
+    fn copies_network_to_forks(&self, _: &str) -> bool {
+        !self.needs_settings.load(SeqCst)
     }
 }
 
@@ -132,10 +141,12 @@ fn world() -> World {
 
 impl World {
     async fn create(&self, settings: Option<NetworkSettings>) {
+        let egress = settings.as_ref().map(|s| s.custom.split_domains().0);
         let mut o = CreateOptions::new(ProviderKind::Local, "vm:img").name("src");
         o.services.clear();
         o.spacesd = Some(false);
         o.network_settings = settings;
+        o.egress = egress.unwrap_or_default();
         self.sbx.create(o).await.unwrap();
     }
 
@@ -144,6 +155,14 @@ impl World {
             Some(SandboxState::Local(l)) => l.network_settings().unwrap(),
             other => panic!("no state for {name}: {other:?}"),
         }
+    }
+
+    fn raw_record(&self, name: &str) -> Option<serde_json::Value> {
+        self.sbx.state().load_raw(name).unwrap().remove(NETWORK_KEY)
+    }
+
+    fn keeps(&self, name: &str, kept: Result<NetworkSettings, String>) {
+        self.engine.kept.lock().unwrap().insert(name.into(), kept);
     }
 
     /// Rewrites the recorded settings of `src` (`None`: a state file from
@@ -169,7 +188,7 @@ impl World {
             want.preset == NetworkPreset::None,
             "{fork}"
         );
-        assert_eq!(spec.egress, want.custom, "{fork}");
+        assert_eq!(spec.egress, want.custom.split_domains().0, "{fork}");
         assert_eq!(self.recorded(fork).as_ref(), Some(want), "{fork}");
     }
 }
@@ -316,4 +335,154 @@ async fn a_sandbox_without_a_record_uses_what_its_engine_keeps() {
     // Nothing recorded anywhere: the engine decides.
     w.sbx.fork("src", "f4").await.unwrap();
     assert_eq!(w.engine.started("f4").network, None);
+}
+
+/// Rules by name are in the settings only: the address lists of a start do
+/// not take them.
+#[tokio::test]
+async fn a_fork_keeps_rules_by_name() {
+    let want = custom(EgressPolicy {
+        allow: vec!["*.example.com".into(), "192.0.2.0/24".into()],
+        deny: vec!["10.0.0.0/8".into(), "example.org".into()],
+    });
+    let w = world();
+    w.create(Some(want.clone())).await;
+    w.sbx.checkpoint("src", "ck").await.unwrap();
+    for (source, fork) in [("src", "f1"), ("ck", "f2")] {
+        w.sbx.fork(source, fork).await.unwrap();
+        w.assert_forked(fork, &want);
+        let spec = w.engine.started(fork);
+        assert_eq!(spec.network.unwrap().custom, want.custom);
+        assert_eq!(
+            spec.egress,
+            EgressPolicy {
+                allow: vec!["192.0.2.0/24".into()],
+                deny: vec!["10.0.0.0/8".into()],
+            }
+        );
+    }
+}
+
+/// An engine that does not copy settings is never asked to fork a checkpoint
+/// that does not say which it was taken with, whatever its source has now.
+#[tokio::test]
+async fn a_checkpoint_without_a_record_is_not_forked_on_an_engine_that_needs_one() {
+    let w = world();
+    w.create(None).await;
+    w.rewrite(None);
+    // As an earlier Cua left it: no settings in the checkpoint.
+    w.sbx.checkpoint("src", "ck").await.unwrap();
+    assert!(
+        w.sbx
+            .checkpoint_record("ck")
+            .unwrap()
+            .template
+            .network_settings()
+            .unwrap()
+            .is_none()
+    );
+    w.engine.needs_settings.store(true, SeqCst);
+    w.keeps("src", Ok(NetworkSettings::internet()));
+    let e = w.sbx.fork("ck", "f1").await.map(drop).unwrap_err();
+    assert!(
+        matches!(&e, Error::InvalidArgument(m) if m.contains("checkpoint ck")),
+        "{e}"
+    );
+    // The sandbox itself: its engine has no answer either.
+    w.engine.kept.lock().unwrap().clear();
+    assert!(w.sbx.fork("src", "f1").await.is_err());
+    assert!(w.sbx.checkpoint("src", "ck2").await.is_err());
+    assert!(w.engine.forks.lock().unwrap().is_empty());
+    assert!(!w.engine.instances.lock().unwrap().contains("f1"));
+    assert!(w.sbx.state().load("f1").is_none());
+    assert!(w.sbx.checkpoint_record("ck2").is_none());
+}
+
+/// A create over a sandbox that exists does not change what its forks get.
+#[tokio::test]
+async fn a_create_retry_keeps_the_recorded_settings() {
+    let w = world();
+    w.create(Some(NetworkSettings::none())).await;
+    w.create(None).await;
+    assert_eq!(w.recorded("src"), Some(NetworkSettings::none()));
+    w.sbx.fork("src", "f1").await.unwrap();
+    w.assert_forked("f1", &NetworkSettings::none());
+
+    // A record that cannot be read stays one: forks keep refusing it.
+    let bad = serde_json::json!({"preset": "sealed"});
+    w.rewrite(Some(bad.clone()));
+    w.create(None).await;
+    assert_eq!(w.raw_record("src"), Some(bad));
+    assert!(w.sbx.fork("src", "f2").await.is_err());
+
+    // From before the record: still left to the engine.
+    w.rewrite(None);
+    w.create(None).await;
+    assert_eq!(w.raw_record("src"), None);
+}
+
+/// A record whose instance is gone: the create makes a new one, and its
+/// forks get the new one's settings.
+#[tokio::test]
+async fn a_create_over_a_stale_record_records_its_own_settings() {
+    let w = world();
+    w.create(Some(NetworkSettings::internet())).await;
+    w.engine.instances.lock().unwrap().remove("src");
+    w.create(Some(NetworkSettings::none())).await;
+    w.sbx.fork("src", "f1").await.unwrap();
+    w.assert_forked("f1", &NetworkSettings::none());
+}
+
+#[tokio::test]
+async fn an_egress_change_is_refused_before_it_is_applied() {
+    let w = world();
+    w.create(Some(NetworkSettings::none())).await;
+    let policy = deny("10.0.0.0/8");
+    let bad = serde_json::json!({"preset": "sealed"});
+    w.rewrite(Some(bad.clone()));
+    assert!(w.sbx.set_egress("src", &policy).await.is_err());
+    assert_eq!(w.raw_record("src"), Some(bad));
+    // Lists nothing would enforce.
+    let open = serde_json::to_value(NetworkSettings::preset(NetworkPreset::Unprotected)).unwrap();
+    w.rewrite(Some(open.clone()));
+    assert!(w.sbx.set_egress("src", &policy).await.is_err());
+    assert_eq!(w.raw_record("src"), Some(open));
+    // No record, and the engine's own cannot be read.
+    w.rewrite(None);
+    w.keeps("src", Err("truncated".into()));
+    assert!(w.sbx.set_egress("src", &policy).await.is_err());
+    assert_eq!(w.raw_record("src"), None);
+    assert_eq!(w.engine.egress_set.load(SeqCst), 0);
+}
+
+/// A sandbox from before the record: the new lists go on top of what its
+/// engine keeps, and are recorded for its forks.
+#[tokio::test]
+async fn an_egress_change_is_recorded_for_a_sandbox_without_a_record() {
+    let w = world();
+    w.create(None).await;
+    w.rewrite(None);
+    w.keeps("src", Ok(NetworkSettings::none()));
+    let allow = EgressPolicy {
+        allow: vec!["192.0.2.0/24".into()],
+        ..Default::default()
+    };
+    w.sbx.set_egress("src", &allow).await.unwrap();
+    assert_eq!(w.engine.egress_set.load(SeqCst), 1);
+    w.sbx.fork("src", "f1").await.unwrap();
+    w.assert_forked(
+        "f1",
+        &NetworkSettings {
+            custom_base: NetworkPreset::None,
+            ..custom(allow.clone())
+        },
+    );
+
+    // An engine that copies its settings to forks keeps the lists itself.
+    // Recording `internet` with them could open a fork of a `none` sandbox.
+    w.engine.kept.lock().unwrap().clear();
+    w.rewrite(None);
+    w.sbx.set_egress("src", &allow).await.unwrap();
+    assert_eq!(w.engine.egress_set.load(SeqCst), 2);
+    assert_eq!(w.raw_record("src"), None);
 }

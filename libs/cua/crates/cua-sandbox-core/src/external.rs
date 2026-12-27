@@ -1496,6 +1496,13 @@ impl LocalRuntime for WithExternal {
         }
     }
 
+    fn copies_network_to_forks(&self, runtime_type: &str) -> bool {
+        match self.by_type(runtime_type) {
+            Some(rt) => rt.copies_network_to_forks(runtime_type),
+            None => self.inner.copies_network_to_forks(runtime_type),
+        }
+    }
+
     async fn suspend(&self, name: &str) -> RuntimeResult<()> {
         match self.owner(name).await {
             Some(rt) => rt.suspend(name).await,

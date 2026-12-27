@@ -2603,26 +2603,89 @@ fn fork_start_spec(spec: &LocalStartSpec) -> StartSpec {
     s
 }
 
-/// The settings Lume VM `name` runs with (`<root>/<name>/network.json`);
-/// `None` when it has none, an error when they cannot be read.
+/// Refuses to start a fork on Lume without network settings: Lume does not
+/// copy its source's, so it would start with the default ones.
+fn check_fork_network(kind: BackendKind, spec: &LocalStartSpec) -> RuntimeResult<()> {
+    if kind == BackendKind::Lume && spec.network.is_none() {
+        return Err(RuntimeError::Other(format!(
+            "the network settings of {}'s source are not known, so the fork is not started: it \
+             could be less protected than its source",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
+/// Where Lume keeps the gateway sockets of the VM in `vm_dir` (cua-vmm's
+/// `lume::gateway_run_dir`).
+fn lume_gateway_run_dir(vm_dir: &std::path::Path) -> std::path::PathBuf {
+    use sha2::Digest as _;
+    let h = sha2::Sha256::digest(vm_dir.display().to_string().as_bytes());
+    let hex: String = h.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    std::env::temp_dir().join(format!("cua-lgw-{hex}"))
+}
+
+/// Whether the Lume VM in `dir` was started unprotected by a Cua that
+/// recorded only protected networks: it published ports (`ports.json`) and
+/// nothing a gateway leaves behind is there. A path that cannot be looked at
+/// counts as there.
+fn lume_unprotected_before_records(dir: &std::path::Path) -> bool {
+    let absent = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    std::fs::read(dir.join("ports.json"))
+        .is_ok_and(|b| serde_json::from_slice::<Vec<u16>>(&b).is_ok())
+        && absent(&lume_gateway_run_dir(dir))
+        && LUME_GATEWAY_FILES.iter().all(|f| absent(&dir.join(f)))
+}
+
+/// What a Lume VM's gateway leaves in the VM's folder.
+const LUME_GATEWAY_FILES: [&str; 10] = [
+    "gateway.json",
+    "gateway.pid",
+    "gateway.sock",
+    "gateway.log",
+    cua_vmm::netgw::CONFIG_FILE,
+    cua_vmm::netgw::RULES_FILE,
+    cua_vmm::netgw::EVENTS_FILE,
+    cua_vmm::netgw::PID_FILE,
+    cua_vmm::netgw::LOG_FILE,
+    cua_vmm::tree::PEERS_FILE,
+];
+
+/// The settings Lume VM `name` runs with (`<root>/<name>/network.json`). A
+/// VM without them ran unprotected only when its files say so
+/// ([`lume_unprotected_before_records`]); otherwise, and when they cannot be
+/// read, an error.
 fn lume_kept_network(
     root: &std::path::Path,
     name: &str,
-) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+) -> RuntimeResult<cua_vmm::network::NetworkSettings> {
+    use cua_vmm::network::{NetworkPreset, NetworkSettings};
+    // It names a folder under `root`, never one elsewhere.
+    cua_vmm::validate_name(name).map_err(rt_err)?;
+    let dir = root.join(name);
     let unreadable = |e: String| {
         RuntimeError::Other(format!(
             "the network settings of {name} cannot be read ({e})"
         ))
     };
-    let bytes = match std::fs::read(root.join(name).join("network.json")) {
+    let bytes = match std::fs::read(dir.join("network.json")) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if lume_unprotected_before_records(&dir) {
+                return Ok(NetworkSettings::preset(NetworkPreset::Unprotected));
+            }
+            return Err(RuntimeError::Other(format!(
+                "the network settings of {name} are missing, so it is not copied: the copy could \
+                 be less protected. Set them again with `cua network set {name} --network \
+                 internet` (or the network it should have)"
+            )));
+        }
         Err(e) => return Err(unreadable(e.to_string())),
     };
     let v = serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
-    cua_sandbox_core::state::parse_network_settings(&v)
-        .map(Some)
-        .map_err(unreadable)
+    cua_sandbox_core::state::parse_network_settings(&v).map_err(unreadable)
 }
 
 #[async_trait]
@@ -2963,7 +3026,11 @@ impl LocalRuntime for VmmLocal {
         if Self::backend_of(runtime_type) != Some(BackendKind::Lume) {
             return Ok(None);
         }
-        lume_kept_network(&cua_vmm::lume::LumeConfig::default().root, name)
+        lume_kept_network(&cua_vmm::lume::LumeConfig::default().root, name).map(Some)
+    }
+
+    fn copies_network_to_forks(&self, runtime_type: &str) -> bool {
+        Self::backend_of(runtime_type) != Some(BackendKind::Lume)
     }
 
     async fn suspend(&self, name: &str) -> RuntimeResult<()> {
@@ -3123,14 +3190,8 @@ impl LocalRuntime for VmmLocal {
             Some(kind) => self.runtime(kind).await.map_err(rt_err)?,
             None => self.owner(&spec.name).await?.1,
         };
-        let s = fork_start_spec(spec);
-        if s.network.is_none() && rt.kind() == BackendKind::Lume {
-            tracing::warn!(
-                fork = %spec.name,
-                "its source has no recorded network settings; it starts with the default ones"
-            );
-        }
-        let inst = rt.start(&s).await.map_err(rt_err)?;
+        check_fork_network(rt.kind(), spec)?;
+        let inst = rt.start(&fork_start_spec(spec)).await.map_err(rt_err)?;
         Ok(LocalInstance {
             backend: runtime_label(&inst),
             name: inst.name,
@@ -4938,19 +4999,100 @@ mod tests {
     fn a_lume_vms_kept_network_settings_are_read_or_refused() {
         use cua_vmm::network::NetworkSettings;
         let root = tempfile::tempdir().unwrap();
-        assert!(lume_kept_network(root.path(), "vm").unwrap().is_none());
         let dir = root.path().join("vm");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("network.json");
         std::fs::write(&file, serde_json::to_vec(&NetworkSettings::none()).unwrap()).unwrap();
         assert_eq!(
             lume_kept_network(root.path(), "vm").unwrap(),
-            Some(NetworkSettings::none())
+            NetworkSettings::none()
         );
         // Never the default (`internet`) for a file that does not say.
         for bad in ["{}", "", "{\"preset\":\"no\"}"] {
             std::fs::write(&file, bad).unwrap();
             assert!(lume_kept_network(root.path(), "vm").is_err(), "{bad:?}");
+        }
+    }
+
+    /// A stopped Lume VM from before every network was recorded: unprotected
+    /// only when its files prove it.
+    #[test]
+    fn a_lume_vm_without_network_settings_is_unprotected_only_when_its_files_say_so() {
+        use cua_vmm::network::{NetworkPreset, NetworkSettings};
+        let root = tempfile::tempdir().unwrap();
+        let refused = |why: &str| {
+            let e = lume_kept_network(root.path(), "vm").unwrap_err();
+            assert!(e.to_string().contains("are missing"), "{why}: {e}");
+        };
+        refused("no folder");
+        let dir = root.path().join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        refused("no ports");
+        let ports = dir.join("ports.json");
+        for bad in ["", "[3211", "{}"] {
+            std::fs::write(&ports, bad).unwrap();
+            refused(bad);
+        }
+        std::fs::write(&ports, "[3211]").unwrap();
+        let open = NetworkSettings::preset(NetworkPreset::Unprotected);
+        assert_eq!(lume_kept_network(root.path(), "vm").unwrap(), open);
+        for trace in LUME_GATEWAY_FILES {
+            std::fs::write(dir.join(trace), "").unwrap();
+            refused(trace);
+            std::fs::remove_file(dir.join(trace)).unwrap();
+        }
+        let run = lume_gateway_run_dir(&dir);
+        std::fs::create_dir(&run).unwrap();
+        let e = lume_kept_network(root.path(), "vm");
+        std::fs::remove_dir(&run).unwrap();
+        assert!(e.is_err(), "gateway socket folder");
+        assert_eq!(lume_kept_network(root.path(), "vm").unwrap(), open);
+    }
+
+    #[test]
+    fn a_lume_vm_name_never_leaves_its_folder() {
+        use cua_vmm::network::NetworkSettings;
+        let top = tempfile::tempdir().unwrap();
+        let root = top.path().join("root");
+        std::fs::create_dir_all(root.join("vm")).unwrap();
+        let kept = serde_json::to_vec(&NetworkSettings::internet()).unwrap();
+        for dir in [top.path(), &root, &root.join("vm")] {
+            std::fs::write(dir.join("network.json"), &kept).unwrap();
+        }
+        assert!(lume_kept_network(&root, "vm").is_ok());
+        let absolute = root.join("vm").display().to_string();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../root/vm",
+            "vm/",
+            "vm/.",
+            "vm\\x",
+            "vm\0",
+            "v m",
+            &absolute,
+        ] {
+            let e = lume_kept_network(&root, bad).unwrap_err();
+            assert!(e.to_string().contains("sandbox name"), "{bad:?}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lume_fork_without_network_settings_is_not_started() {
+        let o =
+            cua_sandbox_core::CreateOptions::new(cua_sandbox_core::ProviderKind::Local, "macos");
+        let mut spec = cua_sandbox_core::Sandboxes::local_start_spec(&o, "f", None);
+        assert!(check_fork_network(BackendKind::Lume, &spec).is_ok());
+        spec.network = None;
+        assert!(check_fork_network(BackendKind::Qemu, &spec).is_ok());
+        assert!(check_fork_network(BackendKind::Lume, &spec).is_err());
+        let local = VmmLocal::default();
+        assert!(local.copies_network_to_forks("qemu"));
+        if cfg!(target_os = "macos") {
+            assert!(!local.copies_network_to_forks("lume"));
+            let e = local.start_fork("lume", &spec).await.unwrap_err();
+            assert!(e.to_string().contains("not known"), "{e}");
         }
     }
 

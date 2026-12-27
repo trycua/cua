@@ -1410,6 +1410,13 @@ impl Sandboxes {
             }
         };
         let env_token = local_env_token_keeping(o, recorded);
+        // An instance that is there keeps its network settings, whatever this
+        // create asks for. A record whose instance is gone gets a new one.
+        let keeps_network = preexisting
+            && !matches!(
+                rt.status(&name).await,
+                Err(crate::RuntimeError::NotFound(_))
+            );
         let owner = o.create_id.as_deref().unwrap_or("");
         if ephemeral {
             // Before anything exists: a crash from here on leaves a lease
@@ -1484,6 +1491,7 @@ impl Sandboxes {
                 env_token.as_deref(),
                 image_info.as_ref(),
                 !preexisting,
+                keeps_network,
             )?;
             if !saved {
                 let owned = self
@@ -1525,6 +1533,7 @@ impl Sandboxes {
         env_token: Option<&str>,
         image_info: Option<&ImageInfo>,
         only_if_absent: bool,
+        keeps_network: bool,
     ) -> Result<bool> {
         let (backend, ep) = (inst.backend.as_str(), &inst.endpoints);
         let api_port = ep
@@ -1535,10 +1544,20 @@ impl Sandboxes {
             .unwrap_or(ENV_PORT);
         let mut extra = Map::new();
         extra.insert("services".into(), serde_json::to_value(services)?);
-        extra.insert(
-            crate::state::NETWORK_KEY.into(),
-            serde_json::to_value(o.effective_network())?,
-        );
+        // As recorded, even when it cannot be read: a fork must refuse that,
+        // not start with what a retry asked for. Without a record the engine
+        // is asked when it is forked.
+        let network = if keeps_network {
+            match self.inner.state.load(name) {
+                Some(SandboxState::Local(mut l)) => l.extra.remove(crate::state::NETWORK_KEY),
+                None => None,
+            }
+        } else {
+            Some(serde_json::to_value(o.effective_network())?)
+        };
+        if let Some(n) = network {
+            extra.insert(crate::state::NETWORK_KEY.into(), n);
+        }
         let preserved_create_id = if only_if_absent {
             None
         } else {
@@ -2467,14 +2486,24 @@ impl Sandboxes {
     ) -> Result<cua_vmm::egress::Enforcement> {
         policy.parse().map_err(|e| Error::InvalidArgument(e.0))?;
         match self.kind_of(name)? {
-            (ProviderKind::Local, _) => {
-                let how = self.local()?.set_egress(name, policy).await?;
-                // The lists are its network settings' own lists too.
-                if let Some(SandboxState::Local(l)) = self.inner.state.load(name)
-                    && let Ok(Some(s)) = l.network_settings()
-                {
-                    let s = cua_vmm::network::NetworkSettings::with_lists(Some(s), policy);
-                    self.record_network(name, &s)?;
+            (ProviderKind::Local, SandboxState::Local(l)) => {
+                let rt = self.local()?;
+                // The lists are its network settings' own lists too. Settings
+                // that cannot be read refuse the change before it is applied.
+                let kept = match l.network_settings()? {
+                    Some(s) => Some(s),
+                    None => rt.kept_network(&l.runtime_type, name).await?,
+                };
+                // `None`: the engine keeps them and copies them to forks. Its
+                // preset is not known here, so none is recorded for it.
+                let next =
+                    kept.map(|s| cua_vmm::network::NetworkSettings::with_lists(Some(s), policy));
+                if let Some(s) = &next {
+                    crate::state::check_network_settings(s).map_err(Error::InvalidArgument)?;
+                }
+                let how = rt.set_egress(name, policy).await?;
+                if let Some(s) = &next {
+                    self.record_network(name, s)?;
                 }
                 Ok(how)
             }

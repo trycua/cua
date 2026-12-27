@@ -157,7 +157,7 @@ impl Sandboxes {
         }
         let rt = self.local()?;
         // Its forks start with these settings, even once the source is gone.
-        if let Some(n) = self.network_to_fork(&template, name).await? {
+        if let Some(n) = self.network_to_fork(&template, name, false).await? {
             template
                 .extra
                 .insert(crate::state::NETWORK_KEY.into(), serde_json::to_value(n)?);
@@ -414,28 +414,46 @@ impl Sandboxes {
         Ok(deleted)
     }
 
-    /// The network settings a fork of `template` starts with: those recorded
-    /// in it, else those the engine keeps beside `sandbox`. `None` when
-    /// neither has any (an engine that copies them to its forks does so).
+    /// The network settings a fork of `source` starts with: those recorded in
+    /// its `template`, else, for a sandbox, those the engine keeps beside it.
+    /// Not for a checkpoint: its source may have changed since, or be gone.
+    /// `None` when the engine copies them to its forks; an error when it does
+    /// not and they are not known.
     async fn network_to_fork(
         &self,
         template: &LocalState,
-        sandbox: &str,
+        source: &str,
+        from_checkpoint: bool,
     ) -> Result<Option<cua_vmm::network::NetworkSettings>> {
         if let Some(n) = template.network_settings()? {
             return Ok(Some(n));
         }
-        Ok(self
-            .local()?
-            .kept_network(&template.runtime_type, sandbox)
-            .await?)
+        let rt = self.local()?;
+        let kept = if from_checkpoint {
+            None
+        } else {
+            rt.kept_network(&template.runtime_type, source).await?
+        };
+        if kept.is_none() && !rt.copies_network_to_forks(&template.runtime_type) {
+            return Err(Error::InvalidArgument(if from_checkpoint {
+                format!(
+                    "checkpoint {source} does not say which network settings it was taken with \
+                     (an earlier Cua made it), so it is not forked: the fork could be less \
+                     protected. Take a new checkpoint of {} and fork that",
+                    template.name
+                )
+            } else {
+                format!("the network settings of {source} are not known, so it is not forked")
+            }));
+        }
+        Ok(kept)
     }
 
     /// Starts `new_name`, a copy of sandbox `source` (running or stopped)
     /// or of checkpoint `source`, and waits for it as its source's create
     /// did. A sandbox of that name wins over a checkpoint of that name. The
-    /// fork has its source's network settings; when they are recorded but
-    /// cannot be read, nothing is forked.
+    /// fork has its source's network settings; when they cannot be read, or
+    /// are not known and the engine does not copy them, nothing is forked.
     pub async fn fork(&self, source: &str, new_name: &str) -> Result<Sandbox> {
         valid_name(new_name)?;
         if self.inner.state.load(new_name).is_some() || self.local_name_in_use(new_name).await {
@@ -443,10 +461,10 @@ impl Sandboxes {
                 "a sandbox named {new_name:?} already exists"
             )));
         }
-        let (template, from_checkpoint, sandbox) = match self.forkable(source)? {
-            Some(l) => (l, false, source.to_string()),
+        let (template, from_checkpoint) = match self.forkable(source)? {
+            Some(l) => (l, false),
             None => match self.checkpoint_record(source) {
-                Some(rec) => (rec.template, true, rec.source),
+                Some(rec) => (rec.template, true),
                 None => {
                     return Err(Error::NotFound(format!(
                         "{source} (neither a sandbox nor a checkpoint)"
@@ -454,7 +472,9 @@ impl Sandboxes {
                 }
             },
         };
-        let network = self.network_to_fork(&template, &sandbox).await?;
+        let network = self
+            .network_to_fork(&template, source, from_checkpoint)
+            .await?;
         let rt = self.local()?;
         let started = Instant::now();
         let runtime_type = template.runtime_type.clone();

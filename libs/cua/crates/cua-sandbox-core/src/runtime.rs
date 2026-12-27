@@ -775,8 +775,8 @@ pub trait LocalRuntime: Send + Sync {
 
     /// The network settings an engine that does not give them to its forks
     /// keeps beside instance `name`: what a sandbox recorded before its
-    /// state file held them is forked with. `None`: none kept, or the engine
-    /// copies them itself. Settings that cannot be read are an error.
+    /// state file held them is forked with. `None`: the engine copies them
+    /// itself. Settings that are missing or cannot be read are an error.
     async fn kept_network(
         &self,
         runtime_type: &str,
@@ -784,6 +784,13 @@ pub trait LocalRuntime: Send + Sync {
     ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
         let _ = (runtime_type, name);
         Ok(None)
+    }
+
+    /// Whether the engine gives a fork its source's network settings itself.
+    /// One that does not is never asked to fork without them.
+    fn copies_network_to_forks(&self, runtime_type: &str) -> bool {
+        let _ = runtime_type;
+        true
     }
 
     /// Builds `spec` (image layers on the container image `spec.from`)

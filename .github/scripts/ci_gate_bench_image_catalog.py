@@ -4,15 +4,15 @@ Every pull request from a branch of this repository needs a `local-ci` commit st
 on our Mac runner or with `bin/ci --quick --signoff`. One automated pull request is opened by
 cd-bench-images.yml after promoting a benchmark image (`osworld` or `web`): it updates the
 benchmark's `lock.json`, and may also update `libs/images/sandbox-images.json` and the
-generated `libs/cua-bench/cua_bench/images.py`, on a branch named
-`chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7>`. Nobody signs it off on a Mac, so
+generated `libs/cua-bench/cua_bench/images.py`, on the rolling branch
+`images/bench-(osworld|web)-catalog`. Nobody signs it off on a Mac, so
 ci-gate accepts a successful CI: Quick run (`bin/ci --quick` in GitHub Actions, the same
 sign-off a fork gets) for it instead.
 
 That exception holds only when every check below passes. ci-gate runs this file from the
 base commit (never from the pull request), so a pull request cannot change these rules.
 
-- the head branch matches `chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7>` in this
+- the head branch matches `images/bench-(osworld|web)-catalog` in this
   repository, the base is `main`
 - the pull request was opened by the release App (`cua-release-bot[bot]`, a Bot account)
 - it is open and not a draft
@@ -44,7 +44,7 @@ import time
 from typing import Callable
 
 BENCHES = frozenset({"osworld", "web"})
-BRANCH_RE = re.compile(r"^chore/bench-(?P<bench>osworld|web)-catalog-\d{8}-[0-9a-f]{7}$", re.ASCII)
+BRANCH_RE = re.compile(r"^images/bench-(?P<bench>osworld|web)-catalog$", re.ASCII)
 BASE = "main"
 OPENER = "cua-release-bot[bot]"
 SANDBOX_IMAGES = "libs/images/sandbox-images.json"

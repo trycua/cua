@@ -200,7 +200,7 @@ jobs:
       #    means the `local-ci` status.
       #  - The benchmark image catalog pull request (cd-bench-images.yml) is likewise signed off by
       #    `CI: Quick` only when ci_gate_bench_image_catalog.py, read from the base commit, confirms the
-      #    release App opened it from chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7> in this
+      #    release App opened it from images/bench-(osworld|web)-catalog in this
       #    repository into main, it is open and not a draft, its head is the gated commit (or the queue
       #    ref names it), and it modifies only libs/images/bench/<bench>/lock.json for that matching
       #    benchmark (plus optionally libs/images/sandbox-images.json and libs/cua-bench/cua_bench/images.py).
@@ -272,7 +272,7 @@ jobs:
                 kind=spaces-bundle-cua
                 what="a successful CI: Quick run (automated Cua Spaces bundled cua pull request)"
               fi
-            elif [[ "$head_ref" == chore/bench-*-catalog-* ]]; then
+            elif [[ "$head_ref" == images/bench-*-catalog ]]; then
               verdict=$(python3 -I base/.github/scripts/ci_gate_bench_image_catalog.py \
                 --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
                 --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local

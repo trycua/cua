@@ -10,6 +10,7 @@
 //!
 //! The same layers give the same bytes.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -239,7 +240,7 @@ fn device(major: u32, minor: u32) -> [u32; 2] {
 /// Directory entry type and `st_mode` type bits.
 fn types(k: &Kind) -> (u8, u32) {
     match k {
-        Kind::File { .. } => (1, 0o100000),
+        Kind::File { .. } | Kind::Made(_) => (1, 0o100000),
         Kind::Dir(_) => (2, 0o040000),
         Kind::Char(..) => (3, 0o020000),
         Kind::Block(..) => (4, 0o060000),
@@ -254,8 +255,37 @@ struct Inode {
     links: u32,
     size: u64,
     run: Run,
-    /// Contents that do not come from a layer: a directory, a long symlink.
-    data: Vec<u8>,
+}
+
+/// Every inode of a tree, and what a directory needs to name them.
+struct Plan {
+    /// In inode-number order: the root, then [`FIRST_INO`] and up.
+    inodes: Vec<Inode>,
+    /// Blocks their contents take.
+    blocks: u64,
+    /// Inode numbers of a node and of the directory it is in.
+    ino: Vec<u32>,
+    parent: Vec<u32>,
+}
+
+impl Plan {
+    /// The blocks of `id` that do not come from a layer: a directory, a long
+    /// symlink, a file cua adds. Made when asked for, as every directory
+    /// takes a block or more.
+    fn contents<'a>(&self, tree: &'a Tree, id: NodeId) -> Cow<'a, [u8]> {
+        match &tree.node(id).kind {
+            Kind::Dir(children) => {
+                let own = [(&b"."[..], self.ino[id], 2), (b"..", self.parent[id], 2)];
+                let children = children
+                    .iter()
+                    .map(|(name, c)| (&name[..], self.ino[*c], types(&tree.node(*c).kind).0));
+                Cow::Owned(dir_blocks(own.into_iter().chain(children)))
+            }
+            Kind::Symlink(to) if to.len() >= INLINE_LINK => Cow::Borrowed(to),
+            Kind::Made(data) => Cow::Borrowed(data),
+            _ => Cow::Borrowed(&[]),
+        }
+    }
 }
 
 impl Inode {
@@ -290,7 +320,7 @@ impl Inode {
             Kind::Symlink(to) if to.len() < INLINE_LINK => {
                 b[40..40 + to.len()].copy_from_slice(to);
             }
-            Kind::File { .. } | Kind::Dir(_) | Kind::Symlink(_) => {
+            Kind::File { .. } | Kind::Made(_) | Kind::Dir(_) | Kind::Symlink(_) => {
                 put32(&mut b, 32, EXTENTS_FL);
                 self.run.root(&mut b[40..100], meta);
             }
@@ -358,9 +388,7 @@ fn in_group(count: u64, g: u64, per: u64) -> u64 {
     count.saturating_sub(g * per).min(per)
 }
 
-/// Every inode of `tree` in inode-number order: the root, then
-/// [`FIRST_INO`] and up. Also the number of data blocks they take.
-fn plan(tree: &Tree) -> Result<(Vec<Inode>, u64)> {
+fn plan(tree: &Tree) -> Result<Plan> {
     let items = tree.walk();
     let mut order = vec![ROOT];
     let mut ino = vec![0u32; tree.capacity()];
@@ -387,57 +415,48 @@ fn plan(tree: &Tree) -> Result<(Vec<Inode>, u64)> {
             }
         }
     }
-    let mut next = 0;
-    let mut out = Vec::with_capacity(order.len());
+    let mut p = Plan {
+        inodes: Vec::with_capacity(order.len()),
+        blocks: 0,
+        ino,
+        parent,
+    };
     for id in order {
+        // Bytes that take blocks; a short symlink's are in its inode.
+        let made = p.contents(tree, id).len() as u64;
         let mut n = Inode {
             id,
             links: links[id],
-            size: 0,
+            size: made,
             run: Run::default(),
-            data: Vec::new(),
         };
+        let mut stored = made;
         match &tree.node(id).kind {
-            Kind::Dir(children) => {
-                if n.links > LINK_MAX {
-                    n.links = 1;
-                }
-                let own = [(&b"."[..], ino[id], 2), (&b".."[..], parent[id], 2)];
-                n.data =
-                    dir_blocks(own.into_iter().chain(children.iter().map(|(name, c)| {
-                        (name.as_slice(), ino[*c], types(&tree.node(*c).kind).0)
-                    })));
-                n.size = n.data.len() as u64;
+            // Too many subdirectories to count.
+            Kind::Dir(_) if n.links > LINK_MAX => n.links = 1,
+            Kind::File { size, .. } => {
+                n.size = *size;
+                stored = *size;
             }
-            Kind::File { size, .. } => n.size = *size,
-            Kind::Symlink(to) => {
-                n.size = to.len() as u64;
-                if to.len() >= INLINE_LINK {
-                    n.data = to.clone();
-                }
-            }
-            Kind::Char(..) | Kind::Block(..) | Kind::Fifo => {}
+            Kind::Symlink(to) => n.size = to.len() as u64,
+            _ => {}
         }
         if n.links > LINK_MAX {
             return Err(too_big("more hard links to one file"));
         }
-        let blocks = match &tree.node(id).kind {
-            Kind::Symlink(_) => n.data.len() as u64,
-            _ => n.size,
-        }
-        .div_ceil(BLOCK64);
-        n.run = Run::take(&mut next, blocks)?;
-        out.push(n);
+        n.run = Run::take(&mut p.blocks, stored.div_ceil(BLOCK64))?;
+        p.inodes.push(n);
     }
-    Ok((out, next))
+    Ok(p)
 }
 
 /// Writes `tree` to `out` (a new file).
 pub fn write(tree: &Tree, out: &Path) -> Result<()> {
-    let (inodes, data) = plan(tree)?;
+    let plan = plan(tree)?;
+    let inodes = &plan.inodes;
     // Ten reserved inodes, of which the root is one.
     let used_inodes = u64::from(FIRST_INO) - 2 + inodes.len() as u64;
-    let g = Geometry::new(used_inodes, data);
+    let g = Geometry::new(used_inodes, plan.blocks);
     let sb = superblock(&g, used_inodes)?;
 
     let f = File::options().write(true).create_new(true).open(out)?;
@@ -492,9 +511,9 @@ pub fn write(tree: &Tree, out: &Path) -> Result<()> {
         w.write_all(&n.encode(tree, g.meta))?;
     }
 
-    // Directories, long symlinks and extent blocks.
+    // Extent blocks, and contents that do not come from a layer.
     let mut starts = vec![0u64; tree.capacity()];
-    for n in &inodes {
+    for n in inodes {
         let start = g.meta + n.run.start;
         starts[n.id] = start;
         if n.run.leaves > 0 {
@@ -508,9 +527,10 @@ pub fn write(tree: &Tree, out: &Path) -> Result<()> {
                 w.write_all(&b)?;
             }
         }
-        if !n.data.is_empty() {
+        let data = plan.contents(tree, n.id);
+        if !data.is_empty() {
             seek(&mut w, start)?;
-            w.write_all(&n.data)?;
+            w.write_all(&data)?;
         }
     }
     w.flush()?;
@@ -646,9 +666,17 @@ mod tests {
         out
     }
 
-    /// The image must need nothing from `e2fsck`, where there is one.
+    /// The image must need nothing from `e2fsck`. Linux always has it; a Mac
+    /// may have Homebrew's, which is not on the `PATH`.
     fn check(image: &Path) {
-        let Some(e2fsck) = crate::host::which("e2fsck") else {
+        let homebrew =
+            ["/opt/homebrew", "/usr/local"].map(|d| Path::new(d).join("opt/e2fsprogs/sbin/e2fsck"));
+        let found =
+            crate::host::which("e2fsck").or_else(|| homebrew.into_iter().find(|p| p.is_file()));
+        let Some(e2fsck) = found else {
+            if cfg!(target_os = "linux") {
+                panic!("e2fsck is not installed (sudo apt-get install e2fsprogs)");
+            }
             eprintln!("e2fsck is not installed: not checked");
             return;
         };
@@ -658,8 +686,13 @@ mod tests {
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&o.stdout);
+        let test = std::thread::current().name().unwrap_or("?").to_string();
+        println!("{test}: e2fsck -fn: {}\n{text}", o.status);
         assert!(
-            o.status.success() && !text.contains("? no"),
+            o.status.success()
+                && text.contains("Pass 5: ")
+                && text.contains(" files (")
+                && !text.contains("? no"),
             "{text}{}",
             String::from_utf8_lossy(&o.stderr)
         );
@@ -757,6 +790,39 @@ mod tests {
         assert_eq!(at("run/pipe").mode, 0o010620);
     }
 
+    /// Extended attributes are listed for the guest init, for every name of
+    /// their file and over a file of the image with the list's name.
+    #[test]
+    fn extended_attributes_are_listed_for_the_guest_init() {
+        const LIST: &str = cua_microvm_init::XATTRS_FILE;
+        let d = tempfile::tempdir().unwrap();
+        let ping = Layer::default()
+            .file(LIST, b"the image's own")
+            .pax(&[("SCHILY.xattr.security.capability", b"\x01\x00\x00\x02")])
+            .raw(T::Regular, b"usr/bin/ping", b"", 0o755, b"ping")
+            .hardlink("usr/bin/pong", "usr/bin/ping");
+        let t = build(d.path(), vec![ping]);
+        let list = &t[LIST.as_bytes()];
+        assert_eq!((list.mode, list.owner, list.links), (0o100600, (0, 0), 1));
+        let listed: Vec<cua_microvm_init::Xattr> = serde_json::from_slice(&list.data).unwrap();
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|x| (&x.path[..], &x.name[..], &x.value[..]))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("usr/bin/ping", "security.capability", "AQAAAg=="),
+                ("usr/bin/pong", "security.capability", "AQAAAg=="),
+            ]
+        );
+        assert_eq!(t[&b"usr/bin/ping"[..]].data, b"ping");
+
+        let d = tempfile::tempdir().unwrap();
+        let t = build(d.path(), vec![Layer::default().file("f", b"")]);
+        assert!(!t.contains_key(LIST.as_bytes()), "nothing to list");
+    }
+
     #[test]
     fn owners_are_32_bits_and_the_image_is_reproducible() {
         let d = tempfile::tempdir().unwrap();
@@ -795,27 +861,9 @@ mod tests {
     #[test]
     fn a_large_file_gets_an_extent_tree() {
         const SIZE: u64 = 700 << 20;
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(T::GNUSparse);
-        h.set_path("big").unwrap();
-        h.set_mode(0o644);
-        h.set_uid(0);
-        h.set_gid(0);
-        h.set_size(512);
-        let g = h.as_gnu_mut().unwrap();
-        g.set_real_size(SIZE);
-        g.sparse[0].set_offset(SIZE - 512);
-        g.sparse[0].set_length(512);
-        h.set_cksum();
-        let mut b = h.as_bytes().to_vec();
-        b.resize(1024, 7);
-        b.resize(2048, 0);
         let d = tempfile::tempdir().unwrap();
-        let (layer, out) = (d.path().join("l.tar"), d.path().join("o.ext4"));
-        std::fs::write(&layer, b).unwrap();
-        build_ext4(&[layer], &out).unwrap();
-        check(&out);
-        let t = read_back(&out);
+        let t = build(d.path(), vec![Layer::default().sparse("big", SIZE)]);
+        let out = d.path().join("rootfs.ext4");
         let big = &t[&b"big"[..]].data;
         assert_eq!(big.len() as u64, SIZE);
         let (zeros, tail) = big.split_at(big.len() - 512);

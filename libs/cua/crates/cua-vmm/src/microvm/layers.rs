@@ -10,10 +10,16 @@
 //! remove what the layers below it hold, then its entries are added. An entry
 //! that cannot be placed exactly where it says is an error, never a guess: a
 //! parent that is a symlink or a file, a `..`, a NUL, a hard link to nothing.
+//!
+//! What an image may cost is bounded too ([`LIMITS`]): the tree is in memory
+//! and a small blob can stand for a very large one, so an image past a limit
+//! is an error before the memory or the disk is taken.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::error::{Result, VmmError};
 
@@ -21,11 +27,71 @@ use crate::error::{Result, VmmError};
 const NAME_MAX: usize = 255;
 /// Longest path or symlink target, without its NUL (Linux `PATH_MAX`).
 const PATH_MAX: usize = 4095;
+/// Most tar entries (whiteouts included) and directories no layer lists, over
+/// all the layers of an image.
+const MAX_ENTRIES: u64 = 1_000_000;
+/// Most paths, link targets and extended attributes of one image, all of them
+/// held in memory.
+pub const MAX_META_BYTES: u64 = 256 << 20;
+/// Most extended attributes of one file, names and values (Linux
+/// `XATTR_LIST_MAX` and `XATTR_SIZE_MAX`).
+const MAX_XATTR_BYTES_PER_NODE: u64 = 64 << 10;
+/// What an extended attribute counts for besides its name and value, so that
+/// many empty ones are not free.
+const XATTR_COST: u64 = 64;
 /// Most file data one image may hold: a sparse tar entry can claim any size
 /// without carrying it.
-const MAX_BYTES: u64 = 1 << 40;
+const MAX_BYTES: u64 = 32 << 30;
+/// Most bytes of tar between the contents of two entries: headers and the
+/// long-name, PAX and sparse records, which the `tar` crate reads whole.
+const MAX_HEADER_BYTES: u64 = 1 << 20;
 /// PAX records that carry extended attributes.
 const XATTR_PREFIX: &str = "SCHILY.xattr.";
+
+/// What one image may take, over all its layers.
+#[derive(Clone, Copy)]
+struct Limits {
+    entries: u64,
+    meta: u64,
+    bytes: u64,
+    /// Decompressed tar, headers and skipped entries included.
+    stream: u64,
+}
+
+const LIMITS: Limits = Limits {
+    entries: MAX_ENTRIES,
+    meta: MAX_META_BYTES,
+    bytes: MAX_BYTES,
+    stream: MAX_BYTES + MAX_ENTRIES * 1024,
+};
+
+/// What is left of an image's [`Limits`]. The errors complete [`bad`]'s
+/// sentence.
+struct Budget {
+    left: Limits,
+}
+
+impl Budget {
+    fn take(left: &mut u64, n: u64, what: &str) -> std::result::Result<(), String> {
+        *left = left
+            .checked_sub(n)
+            .ok_or_else(|| format!("takes the image past the limit on {what}"))?;
+        Ok(())
+    }
+
+    /// One more entry or node.
+    fn entry(&mut self) -> std::result::Result<(), String> {
+        Self::take(&mut self.left.entries, 1, "the number of files")
+    }
+
+    fn meta(&mut self, n: u64) -> std::result::Result<(), String> {
+        Self::take(&mut self.left.meta, n, "paths and extended attributes")
+    }
+
+    fn bytes(&mut self, n: u64) -> std::result::Result<(), String> {
+        Self::take(&mut self.left.bytes, n, "file data")
+    }
+}
 
 /// Index of a node in a [`Tree`].
 pub type NodeId = usize;
@@ -42,6 +108,8 @@ pub enum Kind {
         entry: usize,
         size: u64,
     },
+    /// A file cua adds, with these contents.
+    Made(Vec<u8>),
     Symlink(Vec<u8>),
     Char(u32, u32),
     Block(u32, u32),
@@ -97,6 +165,26 @@ enum What {
     Link(Vec<u8>),
 }
 
+impl What {
+    /// Bytes held in memory besides the entry's own path.
+    fn meta(&self) -> u64 {
+        match self {
+            What::Link(to) => to.len() as u64,
+            What::Node(n) => {
+                let target = match &n.kind {
+                    Kind::Symlink(to) => to.len() as u64,
+                    _ => 0,
+                };
+                target + n.xattrs.iter().map(|(k, v)| xattr_cost(k, v)).sum::<u64>()
+            }
+        }
+    }
+}
+
+fn xattr_cost(name: &str, value: &[u8]) -> u64 {
+    XATTR_COST + name.len() as u64 + value.len() as u64
+}
+
 /// Where a path leads in the tree.
 enum Found {
     Node(NodeId),
@@ -106,9 +194,12 @@ enum Found {
 }
 
 /// Bytes of an image as text for an error message (control characters
-/// escaped: they may hold terminal sequences).
+/// escaped: they may hold terminal sequences), cut where no path goes on.
 fn show(b: &[u8]) -> String {
-    b.escape_ascii().to_string()
+    match b.get(..PATH_MAX) {
+        Some(start) if b.len() > PATH_MAX => format!("{}...", start.escape_ascii()),
+        _ => b.escape_ascii().to_string(),
+    }
 }
 
 fn bad(layer: &Path, path: &[u8], why: &str) -> VmmError {
@@ -119,14 +210,91 @@ fn bad(layer: &Path, path: &[u8], why: &str) -> VmmError {
     ))
 }
 
-/// Opens a layer blob, gunzipping it when it is gzip.
-fn open_layer(path: &Path) -> Result<Box<dyn Read>> {
+/// How far a layer's tar has been read, and how far it may be.
+struct Gauge {
+    pos: Cell<u64>,
+    /// Where the next entry's contents must have begun.
+    next: Cell<u64>,
+    /// Where the image is past its limit.
+    end: u64,
+}
+
+impl Gauge {
+    /// `e` was just listed: its contents may be read, then the next headers.
+    fn listed(&self, e: &mut Entry<'_>) -> Result<()> {
+        // What the archive holds of it; `Entry::size` counts holes as well.
+        let mut size = e.header().entry_size()?;
+        if !e.header().entry_type().is_pax_global_extensions()
+            && let Some(px) = e.pax_extensions()?
+            && let Some(s) = px
+                .flatten()
+                .find(|x| x.key() == Ok("size"))
+                .and_then(|x| x.value().ok()?.parse().ok())
+        {
+            size = s;
+        }
+        self.next.set(
+            self.pos
+                .get()
+                .saturating_add(size)
+                .saturating_add(MAX_HEADER_BYTES),
+        );
+        Ok(())
+    }
+}
+
+/// A layer's tar. Reading past its [`Gauge`] is an error, never an early end.
+struct Metered {
+    inner: Box<dyn Read>,
+    gauge: Rc<Gauge>,
+}
+
+type Entry<'a> = tar::Entry<'a, Metered>;
+
+impl Read for Metered {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let g = &self.gauge;
+        // One byte more than allowed tells a longer tar from one that ends.
+        let most = (g.next.get().min(g.end) - g.pos.get()).saturating_add(1);
+        let want = usize::try_from(most).unwrap_or(usize::MAX).min(buf.len());
+        let n = self.inner.read(&mut buf[..want])?;
+        let pos = g.pos.get() + n as u64;
+        let past = if pos > g.end {
+            "the image's layers unpack to more than an image may hold"
+        } else if pos > g.next.get() {
+            "an entry of an image layer has headers longer than 1 MiB"
+        } else {
+            g.pos.set(pos);
+            return Ok(n);
+        };
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, past))
+    }
+}
+
+/// Opens a layer blob, gunzipping it when it is gzip. At most `most` bytes of
+/// tar can be read from it.
+fn open_layer(path: &Path, most: u64) -> Result<(tar::Archive<Metered>, Rc<Gauge>)> {
+    let gauge = Rc::new(Gauge {
+        pos: Cell::new(0),
+        next: Cell::new(MAX_HEADER_BYTES),
+        end: most,
+    });
+    let tar = Metered {
+        inner: decompressed(path)?,
+        gauge: gauge.clone(),
+    };
+    Ok((tar::Archive::new(tar), gauge))
+}
+
+fn decompressed(path: &Path) -> Result<Box<dyn Read>> {
     let mut f = std::fs::File::open(path)?;
     let mut magic = [0u8; 4];
     let n = f.read(&mut magic)?;
-    let f = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    f.rewind()?;
+    let f = BufReader::with_capacity(1 << 20, f);
     if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-        return Ok(Box::new(flate2::read::GzDecoder::new(f)));
+        // A blob may be several gzip members, one after the other.
+        return Ok(Box::new(flate2::read::MultiGzDecoder::new(f)));
     }
     if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
         return Err(VmmError::invalid(format!(
@@ -140,6 +308,9 @@ fn open_layer(path: &Path) -> Result<Box<dyn Read>> {
 /// `raw` without `./`, doubled or outer slashes (empty for the root), or why
 /// it names no file inside the image.
 fn normalize(raw: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
+    if raw.len() > PATH_MAX {
+        return Err("has a path longer than 4095 bytes");
+    }
     if raw.contains(&0) {
         return Err("has a NUL in its path");
     }
@@ -156,9 +327,6 @@ fn normalize(raw: &[u8]) -> std::result::Result<Vec<u8>, &'static str> {
                 out.extend_from_slice(c);
             }
         }
-    }
-    if out.len() > PATH_MAX {
-        return Err("has a path longer than 4095 bytes");
     }
     Ok(out)
 }
@@ -178,13 +346,17 @@ fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 impl Tree {
     /// Merges `layers` (bottom first).
     pub fn read(layers: &[PathBuf]) -> Result<Self> {
+        Self::read_within(layers, LIMITS)
+    }
+
+    fn read_within(layers: &[PathBuf], limits: Limits) -> Result<Self> {
         let mut t = Tree {
             layers: layers.to_vec(),
             nodes: vec![Node::implicit_dir()],
         };
-        let mut bytes = 0u64;
+        let mut budget = Budget { left: limits };
         for li in 0..layers.len() {
-            t.apply(li, &mut bytes)?;
+            t.apply(li, &mut budget)?;
         }
         Ok(t)
     }
@@ -208,6 +380,17 @@ impl Tree {
             });
             self.link(ROOT, name, id);
         }
+    }
+
+    /// Puts a root-owned file only root can read in the root, over whatever
+    /// the image has there.
+    pub fn set_root_file(&mut self, name: &[u8], data: Vec<u8>) {
+        let id = self.add(Node {
+            kind: Kind::Made(data),
+            mode: 0o600,
+            ..Node::implicit_dir()
+        });
+        self.link(ROOT, name, id);
     }
 
     /// Every name but the root's, each directory before what it holds, in
@@ -239,7 +422,7 @@ impl Tree {
         }
     }
 
-    /// Calls `f` with the contents of every file in the tree, once per node,
+    /// Calls `f` with the contents of every file of the layers, once per node,
     /// in the order the layers hold them. The reader ends at the file's size.
     pub fn for_each_file(
         &self,
@@ -256,9 +439,10 @@ impl Tree {
             if wanted.is_empty() {
                 continue;
             }
-            let mut a = tar::Archive::new(open_layer(layer)?);
+            let (mut a, gauge) = open_layer(layer, LIMITS.stream)?;
             for (ei, e) in a.entries()?.enumerate() {
                 let mut e = e?;
+                gauge.listed(&mut e)?;
                 let Some((id, size)) = wanted.remove(&ei) else {
                     continue;
                 };
@@ -323,38 +507,49 @@ impl Tree {
     }
 
     /// The directory at `path`, made (with its parents) where the layers
-    /// left it out; `None` when something on the way is not a directory.
-    fn dir_at(&mut self, path: &[u8]) -> Option<NodeId> {
+    /// left it out, or why there can be none.
+    fn dir_at(&mut self, path: &[u8], budget: &mut Budget) -> std::result::Result<NodeId, String> {
         let mut at = ROOT;
+        let mut len = 0;
         for c in components(path) {
+            len += c.len() as u64 + 1;
             at = match self.child(at, c) {
                 Some(id) if self.is_dir(id) => id,
-                Some(_) => return None,
+                Some(_) => return Err("is below something that is not a directory".into()),
                 None => {
+                    // [`Self::walk`] spells every path out.
+                    budget.entry()?;
+                    budget.meta(len)?;
                     let id = self.add(Node::implicit_dir());
                     self.link(at, c, id);
                     id
                 }
             };
         }
-        Some(at)
+        Ok(at)
     }
 
-    /// Applies layer `li`; `bytes` counts the file data of every layer.
-    fn apply(&mut self, li: usize, bytes: &mut u64) -> Result<()> {
+    /// Applies layer `li`, within what `budget` has left.
+    fn apply(&mut self, li: usize, budget: &mut Budget) -> Result<()> {
         let layer = self.layers[li].clone();
         let mut entries: Vec<(Vec<u8>, What)> = Vec::new();
         // The directory each whiteout acts in, and the name it removes
         // (`None`: everything).
         let mut whiteouts: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        let mut a = tar::Archive::new(open_layer(&layer)?);
+        let (mut a, gauge) = open_layer(&layer, budget.left.stream)?;
         for (ei, e) in a.entries()?.enumerate() {
             let mut e = e?;
+            gauge.listed(&mut e)?;
+            budget
+                .entry()
+                .map_err(|why| bad(&layer, &e.path_bytes(), &why))?;
             if e.header().entry_type().is_pax_global_extensions() {
                 continue;
             }
             let raw = e.path_bytes().into_owned();
             let path = normalize(&raw).map_err(|why| bad(&layer, &raw, why))?;
+            let over = |why: String| bad(&layer, &path, &why);
+            budget.meta(path.len() as u64).map_err(over)?;
             let (parent, name) = split(&path);
             if name == b".wh..wh..opq" {
                 whiteouts.push((parent.to_vec(), None));
@@ -372,15 +567,13 @@ impl Tree {
                 continue;
             }
             let what = read_entry(&layer, li, ei, &raw, &path, &mut e)?;
+            budget.meta(what.meta()).map_err(over)?;
             if let What::Node(Node {
                 kind: Kind::File { size, .. },
                 ..
             }) = &what
             {
-                *bytes = bytes
-                    .checked_add(*size)
-                    .filter(|b| *b <= MAX_BYTES)
-                    .ok_or_else(|| bad(&layer, &path, "takes the image past 1 TiB"))?;
+                budget.bytes(*size).map_err(over)?;
             }
             if path.is_empty() {
                 // The root itself: every image gets the same one.
@@ -391,6 +584,7 @@ impl Tree {
             }
             entries.push((path, what));
         }
+        budget.left.stream -= gauge.pos.get();
 
         // Whiteouts act on the layers below, wherever this layer lists them.
         for (dir, name) in &whiteouts {
@@ -406,7 +600,7 @@ impl Tree {
             }
         }
         for (path, what) in entries {
-            self.place(&layer, path, what)?;
+            self.place(&layer, path, what, budget)?;
         }
         // One in something that is not a directory removed nothing. That is
         // right when this layer put a directory there (over a symlink, say).
@@ -427,7 +621,13 @@ impl Tree {
         Ok(())
     }
 
-    fn place(&mut self, layer: &Path, path: Vec<u8>, what: What) -> Result<()> {
+    fn place(
+        &mut self,
+        layer: &Path,
+        path: Vec<u8>,
+        what: What,
+        budget: &mut Budget,
+    ) -> Result<()> {
         let (parent, name) = split(&path);
         // Found before the parents are made: a refused link adds nothing.
         let target = match &what {
@@ -447,8 +647,8 @@ impl Tree {
             What::Node(_) => None,
         };
         let dir = self
-            .dir_at(parent)
-            .ok_or_else(|| bad(layer, &path, "is below something that is not a directory"))?;
+            .dir_at(parent, budget)
+            .map_err(|why| bad(layer, &path, &why))?;
         match (what, target) {
             (_, Some(id)) => self.link(dir, name, id),
             (What::Node(mut n), None) => {
@@ -484,13 +684,22 @@ fn read_entry(
     ei: usize,
     raw: &[u8],
     path: &[u8],
-    e: &mut tar::Entry<'_, Box<dyn Read>>,
+    e: &mut Entry<'_>,
 ) -> Result<What> {
     use tar::EntryType as T;
     let mut xattrs = Vec::new();
     if let Ok(Some(px)) = e.pax_extensions() {
+        let mut cost = 0;
         for x in px.flatten() {
             if let Some(name) = x.key().ok().and_then(|k| k.strip_prefix(XATTR_PREFIX)) {
+                cost += xattr_cost(name, x.value_bytes());
+                if cost > MAX_XATTR_BYTES_PER_NODE {
+                    return Err(bad(
+                        layer,
+                        path,
+                        "has more than 64 KiB of extended attributes",
+                    ));
+                }
                 xattrs.push((name.to_string(), x.value_bytes().to_vec()));
             }
         }
@@ -641,9 +850,39 @@ pub(super) mod testing {
             self.raw(T::Link, path.as_bytes(), to.as_bytes(), 0o644, b"")
         }
 
-        pub fn save(mut self, path: PathBuf) -> PathBuf {
+        /// PAX records of the entry that comes next.
+        pub fn pax(mut self, records: &[(&str, &[u8])]) -> Self {
+            let mut b = tar::Builder::new(&mut self.0);
+            b.append_pax_extensions(records.iter().copied()).unwrap();
+            // Without the end of archive that dropping the builder writes.
+            std::mem::forget(b);
+            self
+        }
+
+        /// A file of `size` bytes, of which the layer holds the last 512
+        /// (sevens): the rest is a hole.
+        pub fn sparse(mut self, path: &str, size: u64) -> Self {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(T::GNUSparse);
+            h.set_mode(0o644);
+            h.set_uid(0);
+            h.set_gid(0);
+            let g = h.as_gnu_mut().unwrap();
+            g.set_real_size(size);
+            g.sparse[0].set_offset(size - 512);
+            g.sparse[0].set_length(512);
+            self.push(h, path.as_bytes(), b"", &[7; 512]);
+            self
+        }
+
+        /// The tar, with its end.
+        pub fn tar(mut self) -> Vec<u8> {
             self.0.resize(self.0.len() + 1024, 0);
-            std::fs::write(&path, self.0).unwrap();
+            self.0
+        }
+
+        pub fn save(self, path: PathBuf) -> PathBuf {
+            std::fs::write(&path, self.tar()).unwrap();
             path
         }
     }
@@ -883,25 +1122,182 @@ mod tests {
         assert!(e.contains(r"a\nb/c") && !e.contains('\n'), "{e}");
     }
 
-    /// A sparse entry can claim a size it does not carry.
+    fn refused_within(layers: Vec<Layer>, limits: Limits, why: &str) {
+        let d = tempfile::tempdir().unwrap();
+        let e = Tree::read_within(&save(d.path(), layers), limits);
+        let e = e.err().expect("accepted").to_string();
+        assert!(e.contains(why), "{e}");
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        z.write_all(data).unwrap();
+        z.finish().unwrap()
+    }
+
+    /// Sparse entries can claim sizes they do not carry, one or many.
     #[test]
     fn an_image_of_impossible_size_is_refused() {
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(T::GNUSparse);
-        h.set_path("big").unwrap();
-        h.set_mode(0o644);
-        h.set_size(0);
-        let g = h.as_gnu_mut().unwrap();
-        g.set_real_size(MAX_BYTES + 1);
-        g.sparse[0].set_offset(MAX_BYTES + 1);
-        g.sparse[0].set_length(0);
-        h.set_cksum();
+        let one = Layer::default().sparse("big", MAX_BYTES + 1);
+        refused(vec![one], "limit on file data");
+        // Each one fits, in layers that each fit; together they do not.
+        let half = || Layer::default().sparse("big", MAX_BYTES / 2);
+        assert!(read(vec![half(), half()]).is_ok());
+        refused(vec![half(), half(), half()], "limit on file data");
+        let one = Layer::default()
+            .sparse("a", 1 << 40)
+            .sparse("b", u64::MAX / 4);
+        refused(vec![one], "limit on file data");
+    }
+
+    /// Everything a tar lists counts, over all layers, and so does every
+    /// directory a path implies.
+    #[test]
+    fn too_many_entries_are_refused() {
+        let limits = Limits {
+            entries: 10,
+            ..LIMITS
+        };
+        let files = |layer: usize, n: usize| {
+            (0..n).fold(Layer::default(), |l, i| {
+                l.file(&format!("f{layer}-{i}"), b"")
+            })
+        };
+        let whiteouts = (0..11).fold(Layer::default(), |l, i| l.file(&format!(".wh.{i}"), b""));
+        let same = (0..11).fold(Layer::default(), |l, _| l.file("f", b""));
         let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("l.tar");
-        let mut b = h.as_bytes().to_vec();
-        b.resize(512 * 3, 0);
-        std::fs::write(&p, b).unwrap();
-        let e = Tree::read(&[p]).err().unwrap().to_string();
-        assert!(e.contains("1 TiB"), "{e}");
+        let fits = save(d.path(), vec![files(0, 5), files(1, 5)]);
+        assert!(Tree::read_within(&fits, limits).is_ok());
+        for layers in [
+            vec![files(0, 11)],
+            vec![files(0, 5), files(1, 6)],
+            vec![whiteouts],
+            vec![same],
+            vec![Layer::default().file("1/2/3/4/5/6/7/8/9/10/f", b"")],
+        ] {
+            refused_within(layers, limits, "limit on the number of files");
+        }
+    }
+
+    #[test]
+    fn too_much_metadata_is_refused() {
+        let limits = Limits {
+            meta: 1000,
+            ..LIMITS
+        };
+        let name = "n".repeat(200);
+        let paths = (0..6).fold(Layer::default(), |l, i| l.file(&format!("{i}{name}"), b""));
+        let targets = (0..6).fold(Layer::default(), |l, i| {
+            l.symlink(&i.to_string(), Path::new(&name))
+        });
+        let xattrs = Layer::default()
+            .pax(&[("SCHILY.xattr.user.x", &[b'v'; 1000])])
+            .file("f", b"");
+        // 199 bytes of path, but thousands once every parent is spelled out.
+        let deep = Layer::default().file(&"d/".repeat(99), b"");
+        for l in [paths, targets, xattrs, deep] {
+            refused_within(vec![l], limits, "limit on paths and extended attributes");
+        }
+    }
+
+    #[test]
+    fn too_many_extended_attributes_are_refused() {
+        let file = |records: &[(&str, &[u8])]| vec![Layer::default().pax(records).file("f", b"")];
+        let most = vec![b'v'; MAX_XATTR_BYTES_PER_NODE as usize - 64 - "user.x".len()];
+        let t = read(file(&[("SCHILY.xattr.user.x", &most)])).unwrap();
+        assert_eq!(
+            t.node(t.walk()[0].id).xattrs,
+            [("user.x".into(), most.clone())]
+        );
+        let why = "more than 64 KiB of extended attributes";
+        let one = [("SCHILY.xattr.user.x", &most[..]), ("SCHILY.xattr.y", b"")];
+        refused(file(&one), why);
+        // Many empty ones cost memory too.
+        refused(file(&[("SCHILY.xattr.y", &b""[..]); 1100]), why);
+    }
+
+    /// A small gzip blob can stand for a tar of any length.
+    #[test]
+    fn a_layer_that_unpacks_to_too_much_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("l.tar.gz");
+        let limits = Limits {
+            stream: 4 << 20,
+            ..LIMITS
+        };
+        let zeros = vec![0; 3 << 20];
+        // Contents that end up in no file count as well.
+        for name in ["f", ".wh.f", ".wh..wh.plnk/f"] {
+            let one = gzip(&Layer::default().file(name, &zeros).file("g", b"").tar());
+            assert!(one.len() < 16 << 10);
+            std::fs::write(&p, one).unwrap();
+            assert!(Tree::read_within(std::slice::from_ref(&p), limits).is_ok());
+            let e = Tree::read_within(&[p.clone(), p.clone()], limits);
+            let e = e.err().expect("accepted").to_string();
+            assert!(e.contains("more than an image may hold"), "{e}");
+        }
+    }
+
+    /// Long-name and PAX records are read into memory whole, so their length
+    /// is bounded before that.
+    #[test]
+    fn long_header_records_are_refused() {
+        let long = vec![b'v'; 2 << 20];
+        let why = "headers longer than 1 MiB";
+        refused(
+            vec![Layer::default().raw(T::Regular, &long, b"", 0o644, b"")],
+            why,
+        );
+        refused(
+            vec![Layer::default().raw(T::Symlink, b"l", &long, 0o777, b"")],
+            why,
+        );
+        let pax = Layer::default().file("a", b"a").pax(&[("comment", &long)]);
+        refused(vec![pax.file("f", b"")], why);
+        // File contents of that length are fine, before and after.
+        let files = Layer::default().file("a", &long).file("b", &long);
+        assert_eq!(paths(&read(vec![files]).unwrap()), ["a", "b"]);
+    }
+
+    /// A cap is an error; a reader that just ended would drop files.
+    #[test]
+    fn the_metered_reader_errs_past_its_end() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("blob");
+        std::fs::write(&p, [1; 10]).unwrap();
+        let mut out = Vec::new();
+        let (a, _) = open_layer(&p, 10).unwrap();
+        assert_eq!(a.into_inner().read_to_end(&mut out).unwrap(), 10);
+        let (a, _) = open_layer(&p, 9).unwrap();
+        assert!(a.into_inner().read_to_end(&mut out).is_err());
+    }
+
+    /// Concatenated gzip members are one stream (RFC 1952), wherever they are
+    /// cut.
+    #[test]
+    fn every_member_of_a_gzip_layer_is_read() {
+        let tar = Layer::default()
+            .file("a", b"one")
+            .file("b", &[b'x'; 2000])
+            .file("c", b"three")
+            .tar();
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("l.tar.gz");
+        for cuts in [[1024, 1536], [100, 1700]] {
+            let (first, rest) = tar.split_at(cuts[0]);
+            let (second, third) = rest.split_at(cuts[1] - cuts[0]);
+            std::fs::write(&p, [first, second, third].map(gzip).concat()).unwrap();
+            let t = Tree::read(std::slice::from_ref(&p)).unwrap();
+            assert_eq!(paths(&t), ["a", "b", "c"]);
+            let mut sizes = Vec::new();
+            t.for_each_file(|_, size, r| {
+                sizes.push(size);
+                std::io::copy(r, &mut std::io::sink())?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(sizes, [3, 2000, 5]);
+        }
     }
 }

@@ -11,7 +11,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::layers::{Item, Kind, Node, Tree};
+use super::layers::{Item, Kind, MAX_META_BYTES, Node, Tree};
 use crate::error::{Result, VmmError};
 
 /// Bytes of an image as a path to hand to an archive writer (never to open).
@@ -40,25 +40,54 @@ fn tar_header(n: &Node, kind: tar::EntryType) -> tar::Header {
 /// contents, then the files, then hard links.
 fn write_tar(tree: &Tree, out: impl Write) -> Result<()> {
     use tar::EntryType as T;
-    fn xattrs<W: Write>(b: &mut tar::Builder<W>, n: &Node) -> Result<()> {
-        let px: Vec<(String, &[u8])> = n
-            .xattrs
-            .iter()
-            .map(|(k, v)| (format!("SCHILY.xattr.{k}"), v.as_slice()))
-            .collect();
+    /// Appends `n` as `path`, `link` being a symlink's target.
+    fn append<W: Write>(
+        b: &mut tar::Builder<W>,
+        mut h: tar::Header,
+        n: &Node,
+        path: &[u8],
+        link: &[u8],
+        data: impl Read,
+    ) -> Result<()> {
+        if n.xattrs.is_empty() {
+            if link.is_empty() {
+                b.append_data(&mut h, os_path(path), data)?;
+            } else {
+                b.append_link(&mut h, os_path(path), os_path(link))?;
+            }
+            return Ok(());
+        }
+        // An entry has PAX records or GNU long names, not both: readers
+        // differ on which of the two they then believe.
+        let mut px: Vec<(String, &[u8])> = Vec::new();
+        let old = h.as_old_mut();
+        for (key, field, value) in [
+            ("path", &mut old.name, path),
+            ("linkpath", &mut old.linkname, link),
+        ] {
+            if value.len() > field.len() {
+                px.push((key.into(), value));
+            }
+            let len = value.len().min(field.len());
+            field[..len].copy_from_slice(&value[..len]);
+        }
+        for (k, v) in &n.xattrs {
+            px.push((format!("SCHILY.xattr.{k}"), v));
+        }
         b.append_pax_extensions(px.iter().map(|(k, v)| (k.as_str(), *v)))?;
+        h.set_cksum();
+        b.append(&h, data)?;
         Ok(())
     }
     let mut b = tar::Builder::new(out);
     let items = tree.walk();
-    let mut names = vec![PathBuf::new(); tree.capacity()];
+    let mut names: Vec<&[u8]> = vec![&[]; tree.capacity()];
     for Item { path, id, .. } in items.iter().filter(|i| i.first) {
-        let (n, path) = (tree.node(*id), os_path(path));
+        names[*id] = path;
+        let n = tree.node(*id);
         let ty = match &n.kind {
-            Kind::File { .. } => {
-                names[*id] = path;
-                continue;
-            }
+            Kind::File { .. } => continue,
+            Kind::Made(_) => T::Regular,
             Kind::Dir(_) => T::Directory,
             Kind::Symlink(_) => T::Symlink,
             Kind::Char(..) => T::Char,
@@ -66,29 +95,30 @@ fn write_tar(tree: &Tree, out: impl Write) -> Result<()> {
             Kind::Fifo => T::Fifo,
         };
         let mut h = tar_header(n, ty);
-        xattrs(&mut b, n)?;
+        let (mut link, mut data): (&[u8], &[u8]) = (&[], &[]);
         match &n.kind {
-            Kind::Symlink(to) => b.append_link(&mut h, &path, os_path(to))?,
+            Kind::Symlink(to) => link = to,
+            Kind::Made(d) => {
+                h.set_size(d.len() as u64);
+                data = d;
+            }
             Kind::Char(major, minor) | Kind::Block(major, minor) => {
                 h.set_device_major(*major)?;
                 h.set_device_minor(*minor)?;
-                b.append_data(&mut h, &path, std::io::empty())?;
             }
-            _ => b.append_data(&mut h, &path, std::io::empty())?,
+            _ => {}
         }
-        names[*id] = path;
+        append(&mut b, h, n, path, link, data)?;
     }
     tree.for_each_file(|id, size, r| {
         let n = tree.node(id);
         let mut h = tar_header(n, T::Regular);
         h.set_size(size);
-        xattrs(&mut b, n)?;
-        b.append_data(&mut h, &names[id], r)?;
-        Ok(())
+        append(&mut b, h, n, names[id], &[], r)
     })?;
     for Item { path, id, .. } in items.iter().filter(|i| !i.first) {
         let mut h = tar_header(tree.node(*id), T::Link);
-        b.append_link(&mut h, os_path(path), &names[*id])?;
+        b.append_link(&mut h, os_path(path), os_path(names[*id]))?;
     }
     b.finish()?;
     Ok(())
@@ -177,14 +207,43 @@ impl Read for SpoolSlice {
     }
 }
 
-/// An extended attribute of one file in a rootfs built without `sqfstar`
-/// (squashfs written in-process carries none): the guest init sets them at
-/// boot from [`cua_microvm_init::XATTRS_FILE`] at the image's root.
+/// An extended attribute of one file in a rootfs written in process (which
+/// carries none): the guest init sets them at boot from
+/// [`cua_microvm_init::XATTRS_FILE`] at the image's root.
 #[derive(serde::Serialize)]
 struct Xattr<'a> {
     path: std::borrow::Cow<'a, str>,
     name: &'a str,
     value: String,
+}
+
+/// Adds [`cua_microvm_init::XATTRS_FILE`] to a tree with extended attributes.
+/// Every name of a file is listed: setting one copies the file up from the
+/// read-only base, away from its other names.
+fn list_xattrs(tree: &mut Tree) -> Result<()> {
+    let mut list = Vec::new();
+    for Item { path, id, .. } in tree.walk() {
+        for (name, value) in &tree.node(id).xattrs {
+            list.push(if list.is_empty() { b'[' } else { b',' });
+            let x = Xattr {
+                path: String::from_utf8_lossy(&path),
+                name,
+                value: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, value),
+            };
+            serde_json::to_writer(&mut list, &x)?;
+            // Many hard links to one file repeat its attributes.
+            if list.len() as u64 > MAX_META_BYTES {
+                return Err(VmmError::invalid(
+                    "the image has more extended attributes than a rootfs can list",
+                ));
+            }
+        }
+    }
+    if !list.is_empty() {
+        list.push(b']');
+        tree.set_root_file(cua_microvm_init::XATTRS_FILE.as_bytes(), list);
+    }
+    Ok(())
 }
 
 /// Squashfs's device number of `major:minor` (the kernel's old_encode_dev
@@ -208,7 +267,8 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
     let partial = out.with_extension("partial");
     let _ = std::fs::remove_file(&partial);
     let result = (|| -> Result<()> {
-        let tree = Tree::read(layers)?;
+        let mut tree = Tree::read(layers)?;
+        list_xattrs(&mut tree)?;
         let mut offsets = vec![0u64; tree.capacity()];
         let mut end = 0;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&spool)?);
@@ -235,20 +295,9 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
             VmmError::other(format!("squashfs: {}: {e}", p.display()))
         };
         let items = tree.walk();
-        let mut listed = Vec::new();
         // Parents first and in backhand's own order: every node is appended.
         for Item { path, id, .. } in &items {
             let n = tree.node(*id);
-            for (name, value) in &n.xattrs {
-                listed.push(Xattr {
-                    path: String::from_utf8_lossy(path),
-                    name,
-                    value: base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        value,
-                    ),
-                });
-            }
             let header = NodeHeader::new(
                 n.mode as u16,
                 n.uid,
@@ -267,20 +316,13 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
                     };
                     fs.push_file(slice, &path, header)
                 }
+                Kind::Made(data) => fs.push_file(data.as_slice(), &path, header),
                 Kind::Symlink(to) => fs.push_symlink(os_path(to), &path, header),
                 Kind::Char(a, b) => fs.push_char_device(squashfs_dev(*a, *b), &path, header),
                 Kind::Block(a, b) => fs.push_block_device(squashfs_dev(*a, *b), &path, header),
                 Kind::Fifo => fs.push_fifo(&path, header),
             }
             .map_err(|e| bad(&path, e))?;
-        }
-        if !listed.is_empty() {
-            fs.push_file(
-                std::io::Cursor::new(serde_json::to_vec(&listed)?),
-                format!("/{}", cua_microvm_init::XATTRS_FILE),
-                NodeHeader::new(0o600, 0, 0, 0),
-            )
-            .map_err(|e| bad(Path::new(cua_microvm_init::XATTRS_FILE), e))?;
         }
         let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&partial)?);
         fs.write(&mut w)
@@ -413,9 +455,11 @@ pub fn expand_template(template: &[u8], dest: &Path, size: u64) -> Result<()> {
 /// Builds `out`, an ext4 image of the image's layers packed for read-only
 /// use, in process ([`super::ext4`]). An ext4 base can be mapped into guests
 /// with DAX (virtio-pmem): every VM reads the host's page cache, so a
-/// browser's binary is in memory once per host, not once per VM.
+/// browser's binary is in memory once per host, not once per VM. Extended
+/// attributes go to [`cua_microvm_init::XATTRS_FILE`] for the guest init.
 pub fn build_ext4(layers: &[PathBuf], out: &Path) -> Result<()> {
     let mut tree = Tree::read(layers)?;
+    list_xattrs(&mut tree)?;
     // Every ext4 has one; `e2fsck` asks for it.
     tree.ensure_root_dir(b"lost+found", 0o700);
     let partial = out.with_extension("partial");
@@ -720,6 +764,72 @@ mod tests {
             seen.push(p);
         }
         assert_eq!(seen.len(), 6, "{seen:?}");
+    }
+
+    /// An entry with extended attributes and a long path or target has all of
+    /// it in one PAX header, right before it, and no GNU long-name records.
+    #[test]
+    fn long_names_and_extended_attributes_share_one_pax_header() {
+        use super::super::layers::testing::{Layer, save};
+        use tar::EntryType as T;
+        let cap = [("SCHILY.xattr.security.capability", &b"\x01\x00\x00\x02"[..])];
+        let long = |c: &str| format!("{}/{}", c.repeat(90), c.repeat(90));
+        let (file, link, to) = (long("f"), long("l"), long("t"));
+        let d = tempfile::tempdir().unwrap();
+        let layers = save(
+            d.path(),
+            vec![
+                Layer::default()
+                    .pax(&cap)
+                    .file(&file, b"ping")
+                    .pax(&cap)
+                    .symlink(&link, Path::new(&to))
+                    .pax(&cap)
+                    .file("short", b"s"),
+            ],
+        );
+        let mut out = Vec::new();
+        write_tar(&Tree::read(&layers).unwrap(), &mut out).unwrap();
+
+        let mut raw = tar::Archive::new(&out[..]);
+        let types: Vec<T> = raw
+            .entries()
+            .unwrap()
+            .raw(true)
+            .map(|e| e.unwrap().header().entry_type())
+            .collect();
+        assert!(!types.contains(&T::GNULongName) && !types.contains(&T::GNULongLink));
+        assert_eq!(types.iter().filter(|t| **t == T::XHeader).count(), 3);
+
+        let mut seen = 0;
+        for e in tar::Archive::new(&out[..]).entries().unwrap() {
+            let mut e = e.unwrap();
+            let path = String::from_utf8(e.path_bytes().into_owned()).unwrap();
+            if e.header().entry_type().is_dir() {
+                continue;
+            }
+            let target = e.link_name_bytes().map(|t| t.into_owned());
+            let mut px: Vec<(String, Vec<u8>)> = Vec::new();
+            for x in e.pax_extensions().unwrap().unwrap() {
+                let x = x.unwrap();
+                px.push((x.key().unwrap().into(), x.value_bytes().to_vec()));
+            }
+            assert!(px.contains(&(cap[0].0.into(), cap[0].1.to_vec())));
+            let mut data = Vec::new();
+            e.read_to_end(&mut data).unwrap();
+            if path == file {
+                assert_eq!(data, b"ping");
+            } else if path == link {
+                assert_eq!(target.unwrap(), to.as_bytes());
+            } else {
+                assert_eq!(
+                    (path.as_str(), px.len(), &data[..]),
+                    ("short", 1, &b"s"[..])
+                );
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
     }
 
     /// The in-process squashfs (macOS) holds the merged tree as `sqfstar`

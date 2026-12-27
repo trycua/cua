@@ -13,7 +13,11 @@ from cua_sandbox.builder import overlay
 from cua_sandbox.disk_image import DiskImageRefused, admit, admit_iso
 from cua_sandbox.image import Image
 from cua_sandbox.runtime import qemu
-from cua_sandbox.runtime.qemu import NativeQEMURuntime, QEMUBaremetalRuntime, QEMUWSL2Runtime
+from cua_sandbox.runtime.qemu import (
+    NativeQEMURuntime,
+    QEMUBaremetalRuntime,
+    QEMUWSL2Runtime,
+)
 
 from ._disks import (
     BACKING_FORMAT,

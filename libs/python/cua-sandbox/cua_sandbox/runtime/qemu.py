@@ -41,7 +41,13 @@ from cua_sandbox._qemu_args import (
     vnc_args,
 )
 from cua_sandbox._qemu_args import win_to_wsl as _win_to_wsl
-from cua_sandbox.disk_image import QCOW2, AdmittedDisk, DiskImageRefused, admit, admit_iso
+from cua_sandbox.disk_image import (
+    QCOW2,
+    AdmittedDisk,
+    DiskImageRefused,
+    admit,
+    admit_iso,
+)
 from cua_sandbox.disk_image import read_header as _read_disk_header
 
 if TYPE_CHECKING:

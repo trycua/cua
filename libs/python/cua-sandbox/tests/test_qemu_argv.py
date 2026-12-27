@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 from cua_sandbox import sandbox_state
-from cua_sandbox._qemu_args import opt_value, validate_sandbox_name, win_to_wsl, wsl_to_win
+from cua_sandbox._qemu_args import (
+    opt_value,
+    validate_sandbox_name,
+    win_to_wsl,
+    wsl_to_win,
+)
 from cua_sandbox.builder import overlay
 from cua_sandbox.image import Image
 from cua_sandbox.registry import qemu_builder
@@ -294,10 +299,10 @@ def test_a_pulled_disk_is_checked_before_it_is_kept(monkeypatch, tmp_path, good)
 
     dest = tmp_path / "dest"
     if good:
-        assert qemu_builder.pull_qemu_image("ghcr.io/o/n:t", dest)[1].read_bytes() == data
+        assert qemu_builder.pull_qemu_image("ghcr.io/example/n:t", dest)[1].read_bytes() == data
     else:
         with pytest.raises(ValueError, match="backing file"):
-            qemu_builder.pull_qemu_image("ghcr.io/o/n:t", dest)
+            qemu_builder.pull_qemu_image("ghcr.io/example/n:t", dest)
         assert list(dest.iterdir()) == []
 
 

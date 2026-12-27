@@ -2608,7 +2608,8 @@ pub fn cli_pull_args(reference: &str, name: &str) -> Vec<String> {
 }
 
 /// Pulls a private image with the `lume` CLI, which reads registry
-/// credentials from `GITHUB_USERNAME` / `GITHUB_TOKEN` in its environment.
+/// credentials from `GITHUB_USERNAME` / `GITHUB_TOKEN` in its environment
+/// (neither is there for [`RegistryCredentials::anonymous`]).
 /// The credentials never go on argv or into a log line or error.
 pub async fn cli_pull(
     lume: &LumeCmd,
@@ -2619,9 +2620,14 @@ pub async fn cli_pull(
 ) -> Result<()> {
     let args = cli_pull_args(reference, name);
     let mut cmd = lume.tokio_command();
+    if creds.is_anonymous() {
+        // Lume falls back to what its environment carries.
+        cmd.env_remove("GITHUB_USERNAME").env_remove("GITHUB_TOKEN");
+    } else {
+        cmd.env("GITHUB_USERNAME", &creds.username)
+            .env("GITHUB_TOKEN", &creds.password);
+    }
     cmd.args(&args)
-        .env("GITHUB_USERNAME", &creds.username)
-        .env("GITHUB_TOKEN", &creds.password)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -2629,7 +2635,8 @@ pub async fn cli_pull(
     tracing::info!(
         reference,
         name,
-        "pulling private lume image with credentials"
+        anonymous = creds.is_anonymous(),
+        "pulling lume image with the credentials given"
     );
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
@@ -2646,7 +2653,10 @@ pub async fn cli_pull(
         stderr = String::from_utf8_lossy(&out.stdout).into_owned();
     }
     // Belt and braces: never echo the secret back.
-    let stderr = stderr.replace(&creds.password, "***");
+    let stderr = match creds.password.as_str() {
+        "" => stderr,
+        secret => stderr.replace(secret, "***"),
+    };
     Err(VmmError::Command {
         cmd: format!("lume pull {reference}"),
         code: out.status.code(),
@@ -6240,6 +6250,21 @@ mod tests {
         .to_string();
         assert!(err.contains("denied for ***"), "{err}");
         assert!(!err.contains("s3cret"));
+
+        // An anonymous pull carries no login, and its error stays readable.
+        let err = cli_pull(
+            &LumeCmd::plain(&bin),
+            "ghcr.io/me/fail:1",
+            "base",
+            &RegistryCredentials::anonymous(),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("denied for") && !err.contains("***"), "{err}");
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(seen.lines().skip(1).collect::<Vec<_>>(), vec!["", ""]);
     }
 
     #[test]

@@ -584,6 +584,19 @@ impl RegistryCredentials {
         }
     }
 
+    /// Nobody's credentials: the pull is anonymous, and what this host is
+    /// signed in to (its docker config, credential helpers, `GITHUB_TOKEN`,
+    /// ECR, `CUA_REGISTRY_*`) is never asked. For an image named by someone
+    /// who may not read what the host's owner can.
+    pub fn anonymous() -> Self {
+        Self::new("", "")
+    }
+
+    /// Whether these are [`Self::anonymous`].
+    pub fn is_anonymous(&self) -> bool {
+        self.registry.is_none() && self.username.is_empty() && self.password.is_empty()
+    }
+
     /// Scopes the credentials to one registry host.
     pub fn for_registry(mut self, registry: impl Into<String>) -> Self {
         self.registry = Some(registry.into());

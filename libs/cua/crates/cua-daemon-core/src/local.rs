@@ -305,7 +305,8 @@ pub struct Resolved {
 /// resolver ([`cua_image::resolve`], see the module docs): the variant the
 /// backend runs, pinned by digest. A registry that does not know the ref
 /// (an image that only exists in the local engine) keeps the syntactic
-/// placement; a private registry that refuses our credentials is an error.
+/// placement; a private registry that refuses our credentials is an error,
+/// as is every such image with [`cua_image::RegistryCredentials::anonymous`].
 pub async fn resolve_placement(image: &str, os: &str) -> Result<Resolved> {
     resolve_placement_with(image, os, None).await
 }
@@ -433,10 +434,24 @@ async fn resolve_placement_inner(
     use cua_image::resolve::{Backend, Variant};
     let placement = place(image, os)?;
     let prefix = backend_prefix(image).map(|(p, _)| p);
-    let syntactic = |placement: Placement| Resolved {
-        placement,
-        arch: None,
-        image: None,
+    let anonymous = creds.is_some_and(cua_image::RegistryCredentials::is_anonymous);
+    // Read as the public reads it, an image is what its public registry
+    // says: never what this computer has under that name (its engine's own
+    // images, disks and local builds), and never read with its logins.
+    let not_public = |why: &str| {
+        Error::ProviderNotConfigured(format!(
+            "cannot use {image}: {why}. Only an image anyone can pull works here"
+        ))
+    };
+    let as_given = |placement: Placement, why: &str| {
+        if anonymous {
+            return Err(not_public(why));
+        }
+        Ok(Resolved {
+            placement,
+            arch: None,
+            image: None,
+        })
     };
     // A Windows image built on this computer (`windows:11`) has no registry
     // entry to read: it is a VM disk that carries cua-spacesd, so readiness
@@ -445,6 +460,9 @@ async fn resolve_placement_inner(
         && matches!(prefix, None | Some("vm"))
         && let Some(version) = cua_image::windows::build::local_build_target(reference)
     {
+        if anonymous {
+            return Err(not_public("it is built on this computer, not published"));
+        }
         // Always a VM, whatever the kind said by default: a Windows image is
         // never a container.
         let mut placement = placement.clone();
@@ -496,7 +514,7 @@ async fn resolve_placement_inner(
         (BackendKind::Container, ImageSource::Oci { reference }, None) => {
             (reference.clone(), Backend::Local)
         }
-        _ => return Ok(syntactic(placement)),
+        _ => return as_given(placement, "it is not a registry image"),
     };
     let host = cua_vmm::Arch::host();
     let found = match cua_image::resolve::resolve_with_credentials(
@@ -545,7 +563,7 @@ async fn resolve_placement_inner(
                 // Not a variant we know (a cua QEMU disk artifact, ...), or
                 // the caller named the backend: keep it as given.
                 tracing::debug!(reference, %reason, "image variant unknown; using the image as given");
-                return Ok(syntactic(placement));
+                return as_given(placement, &reason);
             }
             return Err(Error::Unsupported(format!("{reference}: {reason}")));
         }
@@ -558,6 +576,9 @@ async fn resolve_placement_inner(
             let host = cua_image::registry::parse_ref(&reference)
                 .map(|r| r.resolve_registry().to_string())
                 .unwrap_or_default();
+            if anonymous {
+                return Err(not_public(&e.to_string()));
+            }
             let hub = host.is_empty()
                 || host.contains("docker.io")
                 || host.starts_with("localhost")
@@ -569,7 +590,7 @@ async fn resolve_placement_inner(
                 )));
             }
             tracing::debug!(reference, error = %e, "registry resolution failed; using the image string as given");
-            return Ok(syntactic(placement));
+            return as_given(placement, &e.to_string());
         }
     };
     let arch = found
@@ -3132,6 +3153,24 @@ impl LocalRuntime for VmmLocal {
         rt.fork(source, new_name).await.map_err(rt_err)
     }
 
+    async fn fork_apart(
+        &self,
+        runtime_type: Option<&str>,
+        source: &str,
+        new_name: &str,
+    ) -> RuntimeResult<()> {
+        let rt = match runtime_type {
+            Some(t) => {
+                let kind = Self::backend_of(t).ok_or_else(|| {
+                    RuntimeError::Other(format!("no local engine runs {t:?} sandboxes"))
+                })?;
+                self.runtime(kind).await.map_err(rt_err)?
+            }
+            None => self.owner(source).await?.1,
+        };
+        rt.fork_apart(source, new_name).await.map_err(rt_err)
+    }
+
     async fn delete_checkpoint(&self, runtime_type: &str, checkpoint: &str) -> RuntimeResult<()> {
         let kind = Self::backend_of(runtime_type).ok_or_else(|| {
             RuntimeError::Other(format!("no local engine runs {runtime_type:?} sandboxes"))
@@ -5440,6 +5479,53 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(lume_only_vm.unwrap().placement.backend, BackendKind::Lume);
+    }
+
+    /// An anonymous placement is what a public registry says, or nothing:
+    /// where the owner's create would use the name as given (an image only
+    /// the engine has, a disk, a local build), it is refused.
+    #[tokio::test]
+    async fn an_anonymous_placement_never_falls_back_to_this_computer() {
+        use cua_sandbox_core::placement::{Kind, Runtime};
+        let _turn = FAKE_REGISTRY.lock().await;
+        let host = cua_vmm::Arch::host().oci();
+        let mut reg = cua_image::testing::FakeRegistry::default();
+        let digest = reg.index("ghcr.io/acme/app:1", &[host], false, None);
+        reg.refuse
+            .insert("ghcr.io/acme/private:1".into(), "unauthorized");
+        reg.refuse
+            .insert("docker.io/library/myapp:latest".into(), "unauthorized");
+        cua_image::resolve::set_source(Some(std::sync::Arc::new(reg)));
+        let anonymous = cua_image::RegistryCredentials::anonymous();
+        let place = |image: &'static str, anonymously: bool| {
+            let creds = anonymously.then(|| anonymous.clone());
+            async move {
+                resolve_placement_for(image, "linux", Kind::Auto, &Runtime::Auto, creds.as_ref())
+                    .await
+            }
+        };
+        let public = place("ghcr.io/acme/app:1", true).await;
+        let owners = place("myapp:latest", false).await;
+        let mut refused = Vec::new();
+        for image in [
+            "myapp:latest",
+            "ghcr.io/acme/none:1",
+            "ghcr.io/acme/private:1",
+            "ghcr.io/trycua/windows:11",
+            "/disks/owner.qcow2",
+        ] {
+            refused.push((image, place(image, true).await));
+        }
+        cua_image::resolve::set_source(None);
+
+        assert_eq!(
+            public.unwrap().placement.image,
+            ImageSource::oci(format!("ghcr.io/acme/app@{digest}"))
+        );
+        assert!(owners.unwrap().image.is_none(), "the owner's own image");
+        for (image, got) in refused {
+            assert!(got.is_err(), "{image}: {got:?}");
+        }
     }
 
     /// A digest-only Lume reference is refused at placement, and a create

@@ -189,22 +189,37 @@ fn denied(message: impl Into<String>) -> Error {
     Error::Relay(cua_host::Error::PermissionDenied(message.into()))
 }
 
-/// The image `caller` may create a Space from, or why not. The owner names
-/// anything this host runs. Anyone else names an alias or a registry
-/// reference: never what is only on this host (a checkpoint or another image
-/// Cua made here, a disk or any other file, a local registry, an image id).
-/// A short reference is answered in full, so nothing here can be meant by it.
-fn authorize_image(caller: &HostCaller, image: &str) -> Result<String> {
+/// The image `caller` may create a Space from, with its guest OS when known
+/// ([`resolve_image`]), or why not. The owner names anything this host runs.
+/// Anyone else names an alias of a published image (as Cua publishes it: the
+/// owner's `CUA_IMAGE_*` overrides are theirs) or a reference into a public
+/// registry: never what is only on this host (a checkpoint or another image
+/// Cua made or builds here, a disk or any other file, a private registry, an
+/// image id). What it names is then read and pinned as the public would read
+/// it ([`HostSpacesServer::pin_public`]).
+fn authorize_image(caller: &HostCaller, image: &str) -> Result<(String, String)> {
     let word = image.trim();
-    if caller.is_owner() || word.is_empty() {
-        return Ok(word.to_string());
+    if caller.is_owner() {
+        return Ok(resolve_image(word));
     }
     let refused = || {
         denied(format!(
-            "{word:?} is not an image an editor of this computer can use: name a registry image \
-             (ghcr.io/owner/image:tag), linux, macos or windows"
+            "{word:?} is not an image an editor of this computer can use: name an image in a \
+             public registry (ghcr.io/owner/image:tag), linux, macos or windows"
         ))
     };
+    // Built on this computer, from its own media.
+    let built_here = |reference: &str| {
+        cua_image::catalog::derived_from(reference).is_some()
+            || cua_image::windows::build::local_build_target(reference).is_some()
+    };
+    let alias = if word.is_empty() { "linux" } else { word };
+    if let Some((reference, os)) = cua_image::canonical::alias_with(alias, &|_| None) {
+        if built_here(&reference) {
+            return Err(refused());
+        }
+        return Ok((reference, os.as_str().to_string()));
+    }
     // Words that name a backend or something local, not a registry image.
     const LOCAL_WORDS: [&str; 13] = [
         "container",
@@ -237,28 +252,38 @@ fn authorize_image(caller: &HostCaller, image: &str) -> Result<String> {
     {
         return Err(refused());
     }
-    if cua_image::canonical::alias_with(word, &|n| std::env::var(n).ok()).is_some() {
-        return Ok(word.to_string());
-    }
     let parsed = cua_image::resolve::NormalizedRef::parse(word).map_err(|_| refused())?;
-    let host = authority_host(&parsed.registry).to_ascii_lowercase();
-    let this_machine = host == "localhost"
-        || host.ends_with(".localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
-    if this_machine || parsed.repository.split('/').next() == Some("cua-vmm") {
+    let reference = parsed.full();
+    if !cua_image::public::is_public_registry(&parsed.registry)
+        || parsed.repository.split('/').next() == Some("cua-vmm")
+        || built_here(&reference)
+        || std::path::Path::new(&reference).exists()
+    {
         return Err(refused());
     }
-    let reference = if word.starts_with(&format!("{}/", parsed.registry)) {
-        word.to_string()
-    } else {
-        parsed.full()
-    };
-    if std::path::Path::new(&reference).exists() {
-        return Err(refused());
+    Ok(resolve_image(&reference))
+}
+
+/// The backend whose variant of an image a create on `kind` and `runtime`
+/// runs.
+fn image_backend(kind: Kind, runtime: &Runtime, macos: bool) -> cua_image::Backend {
+    use cua_image::Backend;
+    match (kind, runtime) {
+        (_, Runtime::Lume) => Backend::Lume,
+        (_, Runtime::Qemu) => Backend::Vm,
+        (
+            _,
+            Runtime::Gvisor
+            | Runtime::Runc
+            | Runtime::Firecracker
+            | Runtime::Vz
+            | Runtime::Containerization,
+        )
+        | (Kind::Container | Kind::MicroVm, _) => Backend::Container,
+        _ if macos => Backend::Lume,
+        (Kind::Vm, _) => Backend::Vm,
+        _ => Backend::Local,
     }
-    Ok(reference)
 }
 
 /// What a create may start from ([`HostSpacesServer::authorize_source`]).
@@ -269,17 +294,39 @@ struct AuthorizedSource {
     fork: String,
     /// The fork is for another account than its source's.
     crosses_accounts: bool,
+    /// The image is named by someone who may use only what is public.
+    public_image: bool,
     /// The tree a fork stays in: its source's (empty: its own).
     fork_tree: String,
 }
 
 /// A name (and tree) a create in flight holds.
+#[derive(Clone)]
 struct Reservation {
     name: String,
     key: String,
+    /// The relay machine its caller registered for it.
+    relay_machine: Option<String>,
+    /// What [`Spaces::cancel_create`] knows it by. A key, a machine id and
+    /// a name are the caller's own words, which someone else's create may go
+    /// by too: for anyone but the owner this is an id made here.
+    cancel_id: String,
+    /// Fires when it is cancelled, wherever the create is.
+    cancel: cua_sandbox_core::CancellationToken,
     account: String,
     role: String,
     tree: String,
+}
+
+impl Reservation {
+    /// Whether `what` is its create key or relay machine.
+    fn is_keyed(&self, what: &str) -> bool {
+        self.key == what || self.relay_machine.as_deref() == Some(what)
+    }
+
+    fn of(&self, caller: &HostCaller) -> bool {
+        !caller.is_foreign(&self.account, &self.role)
+    }
 }
 
 /// Holds a [`Reservation`] until the Space is recorded (or its create
@@ -287,6 +334,22 @@ struct Reservation {
 struct NameGuard<'a> {
     names: &'a Mutex<Vec<Reservation>>,
     name: String,
+    cancel_id: String,
+    cancel: cua_sandbox_core::CancellationToken,
+}
+
+impl NameGuard<'_> {
+    /// An error once the create is cancelled.
+    fn check(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(self.cancelled());
+        }
+        Ok(())
+    }
+
+    fn cancelled(&self) -> Error {
+        Error::Cancelled(format!("the create of {} was cancelled", self.name))
+    }
 }
 
 impl Drop for NameGuard<'_> {
@@ -298,8 +361,46 @@ impl Drop for NameGuard<'_> {
     }
 }
 
-/// Which take of a sandbox a create made: a clean-up removes only that one.
+/// Which take of a sandbox a create made (its ownership id and when it was
+/// created): a clean-up removes only that one, and a record is of only that
+/// one.
 type Made = Option<(Option<String>, String)>;
+
+impl Spaces {
+    /// Which take of local Space `id` is there now.
+    fn local_take(&self, id: &str) -> Made {
+        let Ok(SpaceId::Local { name }) = SpaceId::parse(id) else {
+            return None;
+        };
+        let state = self.sandboxes().state().load(&name)?;
+        let create_id = state.create_id().map(str::to_string);
+        match state {
+            cua_sandbox_core::SandboxState::Local(l) => Some((create_id, l.created_at)),
+            _ => None,
+        }
+    }
+
+    /// Whether the sandbox `record` names is not the one it was written for:
+    /// that one was deleted without the record going, and something else has
+    /// its name now. A record that does not say which it was is believed.
+    fn is_replaced(&self, record: &ProvidedSpace) -> bool {
+        !record.sandbox_created_at.is_empty()
+            && self
+                .local_take(&record.local_space)
+                .is_some_and(|(create_id, created_at)| {
+                    create_id != record.sandbox_create_id || created_at != record.sandbox_created_at
+                })
+    }
+
+    /// The Spaces this machine provides, without the records whose Space is
+    /// gone and whose name something else has now ([`Self::is_replaced`]).
+    /// Everything that acts on a provided Space reads them here.
+    pub(crate) fn provided_now(&self) -> Result<Vec<ProvidedSpace>> {
+        let mut all = provided::load_provided(&Host::new(self.home_dir()).paths().dir)?;
+        all.retain(|s| !self.is_replaced(s));
+        Ok(all)
+    }
+}
 
 /// The relay URL a Space on this host dials: the relay the client named,
 /// except that a relay on this machine's loopback (a self-hosted or test
@@ -577,11 +678,6 @@ impl Creating {
         out
     }
 
-    /// Whether the create `key` is still running on this host.
-    fn running(&self, key: &str) -> bool {
-        self.lock().contains_key(key)
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, pb::HostSpaceCreating)>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -767,6 +863,8 @@ pub struct HostSpacesServer {
     creating: Creating,
     /// The names the creates in flight hold.
     names: Mutex<Vec<Reservation>>,
+    /// Where an editor's images are read (`None`: the public registries).
+    registry: Option<Arc<dyn cua_image::ManifestSource>>,
     /// The ports this host forwards to the Spaces it provides directly,
     /// by the Space's `local:` id.
     forwards: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -786,8 +884,22 @@ impl HostSpacesServer {
     /// Serves Spaces from `spaces` (the daemon's runtime; its home is the
     /// cua home whose `host/` holds the settings).
     pub fn new(spaces: Spaces) -> Arc<Self> {
+        Self::build(spaces, None)
+    }
+
+    /// [`Self::new`], reading the images editors name from `registry`
+    /// instead of the public registries (tests).
+    pub fn with_registry(
+        spaces: Spaces,
+        registry: Arc<dyn cua_image::ManifestSource>,
+    ) -> Arc<Self> {
+        Self::build(spaces, Some(registry))
+    }
+
+    fn build(spaces: Spaces, registry: Option<Arc<dyn cua_image::ManifestSource>>) -> Arc<Self> {
         Arc::new(Self {
             spaces,
+            registry,
             jobs: tokio::sync::OnceCell::new(),
             boot_id: format!("{:016x}", rand::random::<u64>()),
             reserved: Mutex::default(),
@@ -922,7 +1034,7 @@ impl HostSpacesServer {
     /// host's back, or lost with a machine that went down): their records
     /// would keep reserving CPU and memory for nothing.
     async fn forget_lost_spaces(&self) {
-        let Ok(all) = provided::load_provided(&self.host_dir()) else {
+        let Ok(all) = self.provided().await else {
             return;
         };
         for s in all {
@@ -1080,25 +1192,7 @@ impl HostSpacesServer {
         if checkpoint.is_empty() {
             return Err(Error::invalid("a checkpoint needs a name"));
         }
-        let Some(record) = provided::load_provided(&self.host_dir())?
-            .into_iter()
-            .find(|s| !space.is_empty() && (s.relay_machine == space || s.local_space == space))
-        else {
-            return Err(self.refuse(
-                caller,
-                &space,
-                Error::NotFound(format!("{space} is not a Space this host provides")),
-            ));
-        };
-        if !caller.is_owner() && record.created_by_account != caller.account {
-            return Err(self.refuse(
-                caller,
-                &space,
-                Error::Relay(cua_host::Error::PermissionDenied(format!(
-                    "{space} was created by someone else; only they or the host's owner can checkpoint it"
-                ))),
-            ));
-        }
+        let record = self.provided_for(caller, &space, "checkpoint it").await?;
         let SpaceId::Local { name } = SpaceId::parse(&record.local_space)? else {
             return Err(Error::invalid(format!(
                 "{} is not a local Space",
@@ -1217,7 +1311,7 @@ impl HostSpacesServer {
         if !policy.provide_spaces {
             return;
         }
-        let Ok(all) = provided::load_provided(&self.host_dir()) else {
+        let Ok(all) = self.provided().await else {
             return;
         };
         let loopback = routed_hosting();
@@ -1533,13 +1627,71 @@ impl HostSpacesServer {
             .unwrap_or_else(cua_host::device_name)
     }
 
+    /// The Spaces this host provides ([`Spaces::provided_now`]). A record
+    /// whose Space is gone and whose name something else has is forgotten
+    /// first, with its forward and its relay machine.
+    async fn provided(&self) -> Result<Vec<ProvidedSpace>> {
+        let (gone, now): (Vec<_>, Vec<_>) = provided::load_provided(&self.host_dir())?
+            .into_iter()
+            .partition(|s| self.spaces.is_replaced(s));
+        for s in gone {
+            tracing::warn!(space = %s.local_space, "a provided Space is gone and something else has its name: no longer listing it");
+            if !now.iter().any(|n| n.local_space == s.local_space) {
+                self.close_forward(&s.local_space);
+            }
+            forget_record(&self.spaces, |r| *r == s).await;
+        }
+        Ok(now)
+    }
+
+    /// Whether `caller` may act on `record`: the owner on every Space here,
+    /// anyone else on the ones it created.
+    fn may_act_on(&self, caller: &HostCaller, record: &ProvidedSpace) -> bool {
+        caller.is_owner() || !caller.is_foreign(&record.created_by_account, &record.created_by_role)
+    }
+
+    /// The provided Space `space` names (its relay machine or its `local:`
+    /// id) for `caller` to `act` on ("delete it"), or the refusal.
+    async fn provided_for(
+        &self,
+        caller: &HostCaller,
+        space: &str,
+        act: &str,
+    ) -> Result<ProvidedSpace> {
+        let all = self.provided().await?;
+        let found = all
+            .iter()
+            .find(|s| !space.is_empty() && s.local_space == space)
+            .or_else(|| {
+                all.iter()
+                    .find(|s| !space.is_empty() && s.relay_machine == space)
+            });
+        let Some(record) = found else {
+            return Err(self.refuse(
+                caller,
+                space,
+                Error::NotFound(format!("{space} is not a Space this host provides")),
+            ));
+        };
+        if !self.may_act_on(caller, record) {
+            return Err(self.refuse(
+                caller,
+                space,
+                denied(format!(
+                    "{space} was created by someone else; only they or the host's owner can {act}"
+                )),
+            ));
+        }
+        Ok(record.clone())
+    }
+
     /// Stops providing the Spaces whose sandbox is definitely gone (a
     /// container removed with `docker rm`, a VM deleted outside Cua): the
     /// record would otherwise list a Space that no longer exists for ever,
     /// and whoever placed a durable Space here would never learn it is lost.
     /// A Space that is merely stopped or whose engine does not answer stays.
     async fn forget_missing(&self) {
-        let Ok(all) = provided::load_provided(&self.host_dir()) else {
+        let Ok(all) = self.provided().await else {
             return;
         };
         for record in all {
@@ -1569,7 +1721,7 @@ impl HostSpacesServer {
         // open again.
         self.restore_direct_forwards().await;
         self.forget_missing().await;
-        let all = provided::load_provided(&self.host_dir())?;
+        let all = self.provided().await?;
         let settings = policy.spaces_settings();
         let mut images = vec!["linux".to_string()];
         if cfg!(target_os = "macos") {
@@ -1602,7 +1754,7 @@ impl HostSpacesServer {
             capacity: self.capacity(&policy, &all),
             spaces: all
                 .iter()
-                .filter(|s| caller.is_owner() || s.created_by_account == caller.account)
+                .filter(|s| self.may_act_on(caller, s))
                 .map(|s| self.with_egress(to_pb(s)))
                 .collect(),
             audit: if caller.is_owner() {
@@ -1687,12 +1839,13 @@ impl HostSpacesServer {
         caller: &HostCaller,
         req: &pb::CreateHostSpaceRequest,
     ) -> Result<AuthorizedSource> {
-        let (image, os) = resolve_image(&authorize_image(caller, &req.image)?);
+        let (image, os) = authorize_image(caller, &req.image)?;
         let mut out = AuthorizedSource {
             image,
             os,
             fork: req.fork_source.trim().to_string(),
             crosses_accounts: false,
+            public_image: !caller.is_owner(),
             fork_tree: String::new(),
         };
         if out.fork.is_empty() {
@@ -1704,7 +1857,7 @@ impl HostSpacesServer {
             Ok(SpaceId::Local { name }) => name,
             _ => out.fork.clone(),
         };
-        let provided = provided::load_provided(&self.host_dir())?;
+        let provided = self.spaces.provided_now()?;
         let space_foreign = |name: &str| {
             let id = SpaceId::Local { name: name.into() }.to_string();
             provided
@@ -1723,10 +1876,14 @@ impl HostSpacesServer {
                 .map(|s| s.tree.clone())
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| self.spaces.book_tree_of(&id));
-            if tree != id {
+            // Another account's fork is a tree of its own: its owner never
+            // finds it on the source's network.
+            if tree != id && !out.crosses_accounts {
                 out.fork_tree = tree;
             }
-            foreign == Some(false)
+            // Nor does an editor's join a tree that spans computers
+            // ([`HostSpacesServer::authorize_tree`]).
+            foreign == Some(false) && (caller.is_owner() || !out.fork_tree.contains('/'))
         } else if let Some(rec) = sandboxes.checkpoint_record(&name) {
             let taker = snapshot_takers::taker(&self.host_dir(), &rec);
             let took = taker
@@ -1747,11 +1904,49 @@ impl HostSpacesServer {
         Ok(out)
     }
 
+    /// `image` by content, as the public reads it: its registry answers
+    /// with nobody's login and names the digest, or it is not used. The
+    /// create then pulls that digest, also with nobody's login
+    /// ([`SpaceCreate::public_image`]), so an editor never gets an image only
+    /// the owner's logins can read, nor one that only this computer has.
+    async fn pin_public(&self, image: &str, backend: cua_image::Backend) -> Result<String> {
+        use cua_image::{Backend, ImageError};
+        let arch = std::env::consts::ARCH;
+        let anonymous = cua_image::RegistryCredentials::anonymous();
+        let read = async |backend: Backend| match &self.registry {
+            Some(src) => cua_image::resolve::resolve_with(src.as_ref(), image, backend, arch).await,
+            None => {
+                cua_image::resolve::resolve_with_credentials(image, backend, arch, Some(&anonymous))
+                    .await
+            }
+        };
+        let found = match read(backend).await {
+            // Pinned as what it is: the placement says what it offers.
+            Err(ImageError::UnsupportedVariant { .. }) if backend != Backend::Local => {
+                read(Backend::Local).await
+            }
+            r => r,
+        };
+        found
+            .and_then(|found| cua_image::public::pinned_with_tag(&found))
+            .map_err(|e| {
+                Error::host(
+                    "host spaces",
+                    format!(
+                        "cannot use {image}: {e}. An editor of this computer creates Spaces from \
+                         images anyone can pull"
+                    ),
+                )
+            })
+    }
+
     /// The network tree a create joins (empty: its own), from the one it
-    /// asks for. The owner names any. Anyone else names the tree of a Space
-    /// it created here, or one that started on another computer
-    /// (`<computer>/<Space>`); [`HostSpacesServer::reserve_name`] refuses one
-    /// another account has members in.
+    /// asks for. The owner names any, one that started on another computer
+    /// (`<computer>/<Space>`) included. Anyone else names the tree of a Space
+    /// it created here, and only while that tree is this computer's: one that
+    /// spans computers is bridged to the owner's others over the owner's own
+    /// mesh. [`HostSpacesServer::reserve_name`] refuses one another account
+    /// has members in.
     fn authorize_tree(&self, caller: &HostCaller, asked: &str) -> Result<String> {
         let asked = asked.trim();
         if asked.is_empty() {
@@ -1774,19 +1969,12 @@ impl HostSpacesServer {
                 "{asked:?} is not the network of a Space you created, so a new Space cannot join it"
             ))
         };
-        if let Some((machine, root)) = tree.split_once('/') {
-            let known = machine.len() == 16
-                && machine
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                && SpaceId::parse(root).is_ok_and(|id| id.to_string() == root);
-            return if known { Ok(tree) } else { Err(refused()) };
-        }
         let id = match SpaceId::parse(&tree) {
             Ok(id @ SpaceId::Local { .. }) => id.to_string(),
             _ => return Err(refused()),
         };
-        provided::load_provided(&self.host_dir())?
+        self.spaces
+            .provided_now()?
             .into_iter()
             .find(|s| {
                 s.local_space == id && !caller.is_foreign(&s.created_by_account, &s.created_by_role)
@@ -1798,6 +1986,7 @@ impl HostSpacesServer {
                     s.tree
                 }
             })
+            .filter(|t| !t.contains('/'))
             .ok_or_else(refused)
     }
 
@@ -1815,7 +2004,7 @@ impl HostSpacesServer {
         {
             return Ok(true);
         }
-        let provided = provided::load_provided(&self.host_dir())?;
+        let provided = self.spaces.provided_now()?;
         let mut own_trees: HashMap<String, String> = self
             .spaces
             .registry()
@@ -1844,13 +2033,15 @@ impl HostSpacesServer {
     /// Holds `name` for one create, which makes a new Space or none: a name
     /// anything here has (a Space, a sandbox or container, a checkpoint, a
     /// create in flight) is refused as already existing, as is a create key
-    /// in use. Also refuses to put the Space in a tree another account has
-    /// members in. `tree` is the one it joins (empty: its own).
+    /// or relay machine in use. Also refuses to put the Space in a tree
+    /// another account has members in. `tree` is the one it joins (empty: its
+    /// own).
     async fn reserve_name(
         &self,
         caller: &HostCaller,
         name: &str,
         key: &str,
+        relay_machine: &str,
         tree: &str,
     ) -> Result<NameGuard<'_>> {
         let taken = || crate::spaces::already_exists(name);
@@ -1860,9 +2051,21 @@ impl HostSpacesServer {
                 "a Space needs a name with letters or digits",
             ));
         }
+        let relay_machine = Some(relay_machine.to_string()).filter(|m| !m.is_empty());
+        // The owner's creates keep the key they are known by after a crash.
+        let cancel_id = if caller.is_owner() {
+            relay_machine.clone().unwrap_or_else(|| key.to_string())
+        } else {
+            format!("host-create-{:032x}", rand::random::<u128>())
+        };
+        let cancel = cua_sandbox_core::CancellationToken::new();
         let guard = {
             let mut all = self.names.lock().unwrap_or_else(|e| e.into_inner());
-            if all.iter().any(|r| r.name == name || r.key == key) {
+            if all.iter().any(|r| {
+                r.name == name
+                    || r.key == key
+                    || relay_machine.is_some() && r.relay_machine == relay_machine
+            }) {
                 return Err(taken());
             }
             if tree.is_empty() {
@@ -1882,6 +2085,9 @@ impl HostSpacesServer {
             all.push(Reservation {
                 name: name.to_string(),
                 key: key.to_string(),
+                relay_machine: relay_machine.clone(),
+                cancel_id: cancel_id.clone(),
+                cancel: cancel.clone(),
                 account: caller.account.clone(),
                 role: caller.role.clone(),
                 tree: if tree.is_empty() {
@@ -1893,13 +2099,17 @@ impl HostSpacesServer {
             NameGuard {
                 names: &self.names,
                 name: name.to_string(),
+                cancel_id,
+                cancel,
             }
         };
         let sandboxes = self.spaces.sandboxes();
-        if provided::load_provided(&self.host_dir())?
-            .iter()
-            .any(|s| s.local_space == id)
-            || self.spaces.registry().get(&id)?.is_some()
+        if self.provided().await?.iter().any(|s| {
+            s.local_space == id
+                || relay_machine
+                    .as_ref()
+                    .is_some_and(|m| s.relay_machine == *m)
+        }) || self.spaces.registry().get(&id)?.is_some()
             || sandboxes.checkpoint_record(name).is_some()
             || sandboxes.local_name_taken(name).await
         {
@@ -1917,14 +2127,11 @@ impl HostSpacesServer {
         req: &pb::CreateHostSpaceRequest,
         key: &str,
     ) -> Result<Option<pb::HostSpace>> {
-        let Some(record) = provided::load_provided(&self.host_dir())?
-            .into_iter()
-            .find(|s| {
-                s.create_key == key
-                    && !caller.account.is_empty()
-                    && s.created_by_account == caller.account
-            })
-        else {
+        let Some(record) = self.provided().await?.into_iter().find(|s| {
+            s.create_key == key
+                && !caller.account.is_empty()
+                && !caller.is_foreign(&s.created_by_account, &s.created_by_role)
+        }) else {
             return Ok(None);
         };
         let name = record.local_space.trim_start_matches("local:").to_string();
@@ -1947,7 +2154,12 @@ impl HostSpacesServer {
         let mut out = self.with_egress(to_pb(&record));
         if record.is_direct() {
             self.ensure_forward(&record).await?;
-            out.direct_token = self.space_token(&record.local_space).await?;
+            let token = self.space_token(&record.local_space).await?;
+            // The token of that Space, not of one that took its name since.
+            if self.spaces.is_replaced(&record) {
+                return Err(crate::spaces::already_exists(&name));
+            }
+            out.direct_token = token;
         }
         let none = self
             .spaces
@@ -1961,23 +2173,10 @@ impl HostSpacesServer {
         Ok(Some(out))
     }
 
-    /// Which take of local Space `id` is there now.
-    fn made(&self, id: &str) -> Made {
-        let Ok(SpaceId::Local { name }) = SpaceId::parse(id) else {
-            return None;
-        };
-        let state = self.spaces.sandboxes().state().load(&name)?;
-        let create_id = state.create_id().map(str::to_string);
-        match state {
-            cua_sandbox_core::SandboxState::Local(l) => Some((create_id, l.created_at)),
-            _ => None,
-        }
-    }
-
     /// Removes what a create that failed later made, and only that: a Space
     /// that has its name by now is left alone.
     async fn discard(&self, id: &str, made: &Made) {
-        if made.is_none() || self.made(id) != *made {
+        if made.is_none() || self.spaces.local_take(id) != *made {
             tracing::warn!(space = %id, "a failed create's Space is no longer the one it made; left alone");
             return;
         }
@@ -1992,7 +2191,7 @@ impl HostSpacesServer {
         &self,
         source: &AuthorizedSource,
         name: &str,
-        key: &str,
+        cancel_id: &str,
         egress: &crate::egress::EgressPolicy,
     ) -> Result<crate::SpaceCreated> {
         use crate::creating::{CancelOutcome, CancelState};
@@ -2002,7 +2201,7 @@ impl HostSpacesServer {
             &crate::creating::CreateKey {
                 id: id.clone(),
                 name: name.to_string(),
-                create_id: Some(key.to_string()),
+                create_id: Some(cancel_id.to_string()),
                 stem: name.to_string(),
                 generated: false,
             },
@@ -2014,10 +2213,12 @@ impl HostSpacesServer {
                     &source.fork,
                     Some(name.to_string()),
                     source.crosses_accounts,
+                    // What this host books as a tree of its own is one.
+                    source.fork_tree.is_empty(),
                 )
                 .await?;
             if !egress.is_empty() {
-                let made = self.made(&info.id);
+                let made = self.spaces.local_take(&info.id);
                 if let Err(e) = self.spaces.set_egress(&info.id, egress).await {
                     self.discard(&info.id, &made).await;
                     return Err(e);
@@ -2151,8 +2352,8 @@ impl HostSpacesServer {
         };
         let name = crate::spaces::sanitize_label(&name);
         // Held until the Space is recorded.
-        let _name = self
-            .reserve_name(caller, &name, &key, &tree)
+        let held = self
+            .reserve_name(caller, &name, &key, attach.machine_id.trim(), &tree)
             .await
             .map_err(|e| self.refuse(caller, &label, e))?;
         let (image, os) = (source.image.clone(), source.os.clone());
@@ -2198,7 +2399,7 @@ impl HostSpacesServer {
             kind = fork_kind(kind, &rec.name, &rec.runtime_type)
                 .map_err(|e| self.refuse(caller, &label, e))?;
         }
-        let provided_now = provided::load_provided(&self.host_dir())?;
+        let provided_now = self.provided().await?;
         let slot = self
             .reserve(
                 &policy,
@@ -2276,15 +2477,32 @@ impl HostSpacesServer {
             Err(e) => return Err(self.refuse(caller, &label, e)),
         };
         let following = self.creating.follow(&key, &caller.account);
+        // An editor's image is what the public can pull, by its digest.
+        let runs = if source.public_image && source.fork.is_empty() {
+            let pinned = tokio::select! {
+                r = self.pin_public(&image, image_backend(kind, &runtime, macos)) => r,
+                () = held.cancel.cancelled() => Err(held.cancelled()),
+            };
+            pinned.map_err(|e| self.refuse(caller, &label, e))?
+        } else {
+            image.clone()
+        };
+        held.check().map_err(|e| self.refuse(caller, &label, e))?;
         let created = if !source.fork.is_empty() {
             // A fork restores its source's guest: the policy is applied
             // to the new Space before it is handed out.
-            self.fork_for(&source, &name, &key, &egress_from_pb(req.egress.clone()))
-                .await
+            self.fork_for(
+                &source,
+                &name,
+                &held.cancel_id,
+                &egress_from_pb(req.egress.clone()),
+            )
+            .await
         } else {
             let create = SpaceCreate {
                 progress: following.as_ref().map(Following::sink),
-                image: Some(image.clone()),
+                image: Some(runs),
+                public_image: source.public_image,
                 on: Some(On::Local),
                 kind,
                 runtime: runtime.clone(),
@@ -2296,12 +2514,7 @@ impl HostSpacesServer {
                 // A provided Space joins the relay through its own driver
                 // (a direct one is reached through the host's forward).
                 spacesd: Some(true),
-                // The caller cancels it by the machine it registered, or its key.
-                create_id: Some(if direct {
-                    key.clone()
-                } else {
-                    attach.machine_id.clone()
-                }),
+                create_id: Some(held.cancel_id.clone()),
                 // Never what already has the name.
                 create_new: true,
                 network,
@@ -2380,7 +2593,8 @@ impl HostSpacesServer {
                 return Err(e);
             }
         };
-        let made = self.made(&info.id);
+        let made = self.spaces.local_take(&info.id);
+        let (sandbox_create_id, sandbox_created_at) = made.clone().unwrap_or_default();
         // Without the relay: a port on the host's direct address forwarded
         // to the new Space's cua-spacesd, and its token for the caller.
         if let Some(d) = direct_hosting {
@@ -2429,7 +2643,11 @@ impl HostSpacesServer {
                 created_by_role: caller.role.clone(),
                 create_key: key.clone(),
                 tree: tree.clone(),
+                sandbox_create_id,
+                sandbox_created_at,
             };
+            self.keep_unless_cancelled(caller, &label, &held, &info.id, &made)
+                .await?;
             provided::update_provided(&self.host_dir(), |all| all.push(record.clone()))?;
             drop(slot);
             self.limit_run_time(&policy, &record.local_space);
@@ -2502,7 +2720,11 @@ impl HostSpacesServer {
             created_by_role: caller.role.clone(),
             create_key: key.clone(),
             tree: tree.clone(),
+            sandbox_create_id,
+            sandbox_created_at,
         };
+        self.keep_unless_cancelled(caller, &label, &held, &info.id, &made)
+            .await?;
         provided::update_provided(&self.host_dir(), |all| all.push(record.clone()))?;
         drop(slot);
         self.limit_run_time(&policy, &record.local_space);
@@ -2516,6 +2738,25 @@ impl HostSpacesServer {
             network: network_word(network).into(),
             ..to_pb(&record)
         }))
+    }
+
+    /// Before the Space `id` a create made is recorded: a cancel that came
+    /// once it was made removes it.
+    async fn keep_unless_cancelled(
+        &self,
+        caller: &HostCaller,
+        label: &str,
+        held: &NameGuard<'_>,
+        id: &str,
+        made: &Made,
+    ) -> Result<()> {
+        let Err(e) = held.check() else {
+            return Ok(());
+        };
+        self.close_forward(id);
+        self.discard(id, made).await;
+        self.audit("failed", caller, label, &format!("create {id}: {e}"));
+        Err(e)
     }
 
     /// `h` with where its egress policy is enforced here.
@@ -2538,26 +2779,9 @@ impl HostSpacesServer {
             .strip_prefix("relay:")
             .unwrap_or(space.trim())
             .to_string();
-        let Some(record) = provided::load_provided(&self.host_dir())?
-            .into_iter()
-            .find(|s| !space.is_empty() && (s.relay_machine == space || s.local_space == space))
-        else {
-            return Err(self.refuse(
-                caller,
-                &space,
-                Error::NotFound(format!("{space} is not a Space this host provides")),
-            ));
-        };
-        if !caller.is_owner() && record.created_by_account != caller.account {
-            return Err(self.refuse(
-                caller,
-                &space,
-                Error::Relay(cua_host::Error::PermissionDenied(format!(
-                    "{space} was created by someone else; only they or the host's owner can \
-                     change its egress policy"
-                ))),
-            ));
-        }
+        let record = self
+            .provided_for(caller, &space, "change its egress policy")
+            .await?;
         let policy = egress_from_pb(policy);
         let subject = if record.is_direct() {
             record.local_space.clone()
@@ -2582,32 +2806,54 @@ impl HostSpacesServer {
         })
     }
 
-    /// Whether `caller` started the create, or made the Space, that `what` (a
-    /// create key, a relay machine, a name or a `local:` id) names.
-    fn started(&self, caller: &HostCaller, what: &str) -> Result<bool> {
+    /// The create in flight `what` (a create key, a relay machine, a name or
+    /// a `local:` id) names, among those `of` accepts. A key or machine wins
+    /// over a name.
+    fn in_flight(&self, what: &str, of: impl Fn(&Reservation) -> bool) -> Option<Reservation> {
         let name = what.strip_prefix("local:").unwrap_or(what);
-        let running = self
-            .names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|r| r.name == name || r.key == what)
-            .map(|r| !caller.is_foreign(&r.account, &r.role));
-        if let Some(own) = running {
-            return Ok(own);
-        }
-        Ok(provided::load_provided(&self.host_dir())?.iter().any(|s| {
-            (s.relay_machine == what
-                || s.create_key == what
-                || s.local_space.strip_prefix("local:") == Some(name))
-                && !what.is_empty()
-                && !caller.is_foreign(&s.created_by_account, &s.created_by_role)
-        }))
+        let all = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter()
+            .find(|r| of(r) && r.is_keyed(what))
+            .or_else(|| all.iter().find(|r| of(r) && r.name == name))
+            .cloned()
     }
 
-    /// `CancelHostSpace`: stops a create a caller started here (by the
-    /// relay machine it registered), removing what it made; a Space that
-    /// already finished is deleted as `DeleteHostSpace` would. Idempotent.
+    /// Stops the create `flight` and waits until it has ended, wherever it
+    /// was: reading its image, making its Space or recording it. The message
+    /// when it was cut off making the Space, `None` when it ended otherwise.
+    async fn stop_create(&self, flight: &Reservation) -> Result<Option<String>> {
+        flight.cancel.cancel();
+        let deadline = tokio::time::Instant::now() + CANCEL_RECORD_WAIT;
+        loop {
+            let outcome = self.spaces.cancel_create(&flight.cancel_id).await?;
+            if outcome.state == crate::CancelState::Cancelled {
+                return Ok(Some(outcome.message));
+            }
+            let held = self
+                .names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r.name == flight.name && r.cancel_id == flight.cancel_id);
+            if !held {
+                return Ok(None);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Timeout(format!(
+                    "asked the create of {} to stop, and it has not ended yet",
+                    flight.name
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// `CancelHostSpace`: stops a create a caller started here (by its key,
+    /// the relay machine it registered, or its name), removing what it made;
+    /// a Space that already finished is deleted as `DeleteHostSpace` would.
+    /// Anyone but the owner reaches only its own creates and Spaces: what it
+    /// names is looked up among those alone, never among every create of this
+    /// computer. Idempotent.
     pub async fn cancel(&self, caller: &HostCaller, space: &str) -> Result<String> {
         let machine = space
             .trim()
@@ -2624,45 +2870,69 @@ impl HostSpacesServer {
                 )),
             ));
         }
-        // A create is found by its key, name or id, so anyone but the owner
-        // stops only what it started itself.
-        if !caller.is_owner() && !self.started(caller, &machine)? {
-            let message = format!("No create of {machine} is running.");
-            self.audit("cancel", caller, &machine, &message);
-            return Ok(message);
-        }
-        let outcome = self.spaces.cancel_create(&machine).await?;
-        if outcome.state == crate::CancelState::AlreadyCreated {
-            // The Space was made before the cancel reached it, but this
-            // host may still be recording it (a port forward, its record):
-            // wait for that, so the Space is found and deleted below.
-            let deadline = tokio::time::Instant::now() + CANCEL_RECORD_WAIT;
-            while self.creating.running(&machine) && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut message = format!("No create of {machine} is running.");
+        // The Space here the owner's word turned out to name.
+        let mut made: Option<String> = None;
+        let mut flight = self.in_flight(&machine, |r| r.of(caller));
+        if flight.is_none() && caller.is_owner() {
+            // One made on this computer itself, one a crash cut off, or an
+            // editor's.
+            let outcome = self.spaces.cancel_create(&machine).await?;
+            if outcome.state == crate::CancelState::Cancelled {
+                self.audit("cancel", caller, &machine, &outcome.message);
+                return Ok(outcome.message);
             }
-        }
-        // A finished create is found by the relay machine the caller
-        // registered, or, for a direct Space (no relay machine), by the
-        // Space the create key or name resolved to.
-        let finished = provided::load_provided(&self.host_dir())?
-            .into_iter()
-            .find(|s| {
-                (!s.relay_machine.is_empty() && s.relay_machine == machine)
-                    || (!s.create_key.is_empty() && s.create_key == machine)
-                    || s.local_space == machine
-                    || (!outcome.id.is_empty() && s.local_space == outcome.id)
+            message = outcome.message;
+            made = Some(outcome.id).filter(|id| {
+                outcome.state == crate::CancelState::AlreadyCreated && id.starts_with("local:")
             });
-        if let Some(record) = finished {
-            // It finished before the cancel reached it.
-            let space = if record.relay_machine.is_empty() {
-                record.local_space
-            } else {
-                record.relay_machine
-            };
-            return self.delete(caller, &space).await;
+            // Never someone else's create that only has that word as its key.
+            flight = self.in_flight(&machine, |r| {
+                made.as_ref()
+                    .is_none_or(|id| id.strip_prefix("local:") == Some(&r.name))
+            });
         }
-        self.audit("cancel", caller, &machine, &outcome.message);
-        Ok(outcome.message)
+        if let Some(flight) = &flight {
+            message = match self.stop_create(flight).await? {
+                Some(message) => {
+                    self.audit("cancel", caller, &machine, &message);
+                    return Ok(message);
+                }
+                None => format!("Cancelled local:{}.", flight.name),
+            };
+        }
+        // It may have finished before the cancel reached it.
+        let all = self.provided().await?;
+        let find = |of: &dyn Fn(&ProvidedSpace) -> bool| {
+            if let Some(flight) = &flight {
+                let id = format!("local:{}", flight.name);
+                return all
+                    .iter()
+                    .find(|s| of(s) && s.local_space == id && s.create_key == flight.key);
+            }
+            if let Some(made) = &made {
+                return all.iter().find(|s| of(s) && s.local_space == *made);
+            }
+            if machine.is_empty() {
+                return None;
+            }
+            all.iter()
+                .find(|s| of(s) && (s.relay_machine == machine || s.create_key == machine))
+                .or_else(|| {
+                    all.iter().find(|s| {
+                        of(s)
+                            && (s.local_space == machine
+                                || s.local_space.strip_prefix("local:") == Some(&machine))
+                    })
+                })
+        };
+        let own = |s: &ProvidedSpace| !caller.is_foreign(&s.created_by_account, &s.created_by_role);
+        let finished = find(&own).or_else(|| find(&|s| self.may_act_on(caller, s)));
+        if let Some(record) = finished {
+            return self.delete(caller, &record.local_space).await;
+        }
+        self.audit("cancel", caller, &machine, &message);
+        Ok(message)
     }
 
     /// `DeleteCloudSpace`: deletes a Space in the owner's own cloud that
@@ -2716,26 +2986,7 @@ impl HostSpacesServer {
             .strip_prefix("relay:")
             .unwrap_or(space.trim())
             .to_string();
-        let all = provided::load_provided(&self.host_dir())?;
-        let Some(i) = all.iter().position(|s| {
-            !space.is_empty() && (s.relay_machine == space || s.local_space == space)
-        }) else {
-            return Err(self.refuse(
-                caller,
-                &space,
-                Error::NotFound(format!("{space} is not a Space this host provides")),
-            ));
-        };
-        let record = all[i].clone();
-        if !caller.is_owner() && record.created_by_account != caller.account {
-            return Err(self.refuse(
-                caller,
-                &space,
-                Error::Relay(cua_host::Error::PermissionDenied(format!(
-                    "{space} was created by someone else; only they or the host's owner can delete it"
-                ))),
-            ));
-        }
+        let record = self.provided_for(caller, &space, "delete it").await?;
         // Recorded as this caller's delete first, so the local delete below
         // (which forgets any provided Space it removes) finds nothing left.
         provided::update_provided(&self.host_dir(), |all| {
@@ -2800,25 +3051,9 @@ impl HostSpacesServer {
             .strip_prefix("relay:")
             .unwrap_or(space.trim())
             .to_string();
-        let Some(record) = provided::load_provided(&self.host_dir())?
-            .into_iter()
-            .find(|s| !space.is_empty() && (s.relay_machine == space || s.local_space == space))
-        else {
-            return Err(self.refuse(
-                caller,
-                &space,
-                Error::NotFound(format!("{space} is not a Space this host provides")),
-            ));
-        };
-        if !caller.is_owner() && record.created_by_account != caller.account {
-            return Err(self.refuse(
-                caller,
-                &space,
-                Error::Relay(cua_host::Error::PermissionDenied(format!(
-                    "{space} was created by someone else; only they or the host's owner can turn it off or on"
-                ))),
-            ));
-        }
+        let record = self
+            .provided_for(caller, &space, "turn it off or on")
+            .await?;
         let id = SpaceId::parse(&record.local_space)?;
         let SpaceId::Local { name } = &id else {
             return Err(Error::invalid(format!(
@@ -3044,9 +3279,14 @@ pub(crate) async fn cancel_on_host(spaces: &Spaces, host: &str, machine: &str) -
 }
 
 pub(crate) async fn forget_provided(spaces: &Spaces, space: &str) {
+    forget_record(spaces, |s| s.local_space == space).await;
+}
+
+/// [`forget_provided`] for the first record `is` accepts.
+async fn forget_record(spaces: &Spaces, is: impl Fn(&ProvidedSpace) -> bool) {
     let dir = Host::new(spaces.home_dir()).paths().dir.clone();
     let removed = provided::update_provided(&dir, |all| {
-        let i = all.iter().position(|s| s.local_space == space)?;
+        let i = all.iter().position(&is)?;
         Some(all.remove(i))
     });
     let record = match removed {
@@ -3065,6 +3305,7 @@ pub(crate) async fn forget_provided(spaces: &Spaces, space: &str) {
             .await;
     }
     // A direct Space has no relay machine: the audit names it by its id on this host.
+    let space = &record.local_space;
     let subject = if record.relay_machine.is_empty() {
         space
     } else {
@@ -4011,14 +4252,6 @@ impl Spaces {
     }
 }
 
-/// The host part of a `host:port` authority, without IPv6 brackets.
-fn authority_host(authority: &str) -> &str {
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host);
-    host.trim_start_matches('[').trim_end_matches(']')
-}
-
 impl Spaces {
     /// Resolves `query` (a machine id or name, "spare mac mini") to one of
     /// the account's machines on the relay, else (the relay does not know
@@ -4867,7 +5100,7 @@ impl Spaces {
             }
             SpaceId::Direct { authority } => format!(
                 "direct:{}",
-                crate::id::authority(authority_host(&authority), port)
+                crate::id::authority(cua_image::public::authority_host(&authority), port)
             ),
             _ => {
                 let _ = self.delete_on_direct_host(&host, &made.local_space).await;
@@ -5946,19 +6179,6 @@ mod tests {
         assert!(e.to_string().contains("this machine has no room"), "{e}");
         assert!(e.to_string().contains("fix:"), "{e}");
         assert!(!spaces.cloud_connected("modal"));
-    }
-
-    #[test]
-    fn host_addresses_lose_their_port_and_brackets() {
-        assert_eq!(authority_host("100.64.0.9:3211"), "100.64.0.9");
-        assert_eq!(
-            authority_host("[fd7a:115c:a1e0::9]:3211"),
-            "fd7a:115c:a1e0::9"
-        );
-        assert_eq!(
-            authority_host("mini.tailnet.ts.net:3211"),
-            "mini.tailnet.ts.net"
-        );
     }
 
     #[test]

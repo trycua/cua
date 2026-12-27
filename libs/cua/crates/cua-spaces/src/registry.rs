@@ -650,6 +650,27 @@ impl Registry {
         Ok(true)
     }
 
+    /// [`Self::inherit_meta`] for a fork that belongs to another account
+    /// than its source: only what limits its network. Its source's labels,
+    /// tree, volume and clipboard settings are that account's.
+    pub fn inherit_limits(&self, from: &str, to: &str) -> Result<bool> {
+        let (from, to) = (crate::id::canonical_id(from), crate::id::canonical_id(to));
+        let _g = self.lock.lock().expect("registry lock");
+        let _file = self.exclusive()?;
+        let mut all = self.read_meta()?;
+        let Some(source) = all.get(&from).cloned() else {
+            return Ok(false);
+        };
+        let kept = all.entry(to).or_default();
+        kept.egress = source.egress;
+        if source.network.is_some() {
+            kept.network = source.network;
+            kept.network_generation = kept.network_generation.max(1);
+        }
+        self.write_meta(&all)?;
+        Ok(true)
+    }
+
     /// Fails on a file that can't be read, so a change never replaces every
     /// Space's record (its network rules too) with an empty one.
     fn read_meta(&self) -> Result<BTreeMap<String, SpaceMeta>> {

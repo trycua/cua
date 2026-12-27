@@ -302,7 +302,7 @@ impl Spaces {
     /// The Spaces another of the owner's computers asked this one to make:
     /// each is on the relay already, under this computer.
     fn provided_here(&self) -> BTreeSet<String> {
-        cua_host::provided::load_provided(&cua_host::Host::new(self.home_dir()).paths().dir)
+        self.provided_now()
             .unwrap_or_default()
             .into_iter()
             .map(|p| p.local_space)

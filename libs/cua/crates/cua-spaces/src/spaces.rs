@@ -79,6 +79,11 @@ pub struct SpaceCreate {
     /// is refused with "already exists", and nothing under it is touched.
     /// Every Space made for another account is created this way.
     pub create_new: bool,
+    /// Pull the image with nobody's login and only as its registry has it
+    /// (`on` local only): what this computer is signed in to, and what it
+    /// only has itself under that name, are never used. For an image named by
+    /// someone who may not read what this computer's owner can.
+    pub public_image: bool,
     /// A GPU option of the runtime the Space runs on (see
     /// [`Spaces::gpu_support`]): `paravirtual` for a macOS VM on Lume
     /// ("GPU acceleration"), `virgl` for QEMU, `nvidia` for a container;
@@ -179,6 +184,7 @@ impl std::fmt::Debug for SpaceCreate {
             .field("progress", &self.progress)
             .field("create_id", &self.create_id)
             .field("create_new", &self.create_new)
+            .field("public_image", &self.public_image)
             .field("gpu", &self.gpu)
             .field("durable", &self.durable)
             .field("mounts", &self.mounts)
@@ -269,6 +275,8 @@ struct FailedConnect {
 pub(crate) struct LocalProvision {
     /// Refuse a taken name ([`SpaceCreate::create_new`]).
     pub create_new: bool,
+    /// Pull anonymously ([`SpaceCreate::public_image`]).
+    pub public_image: bool,
     /// Image. Default: the canonical Linux image.
     pub image: Option<String>,
     /// What kind of machine.
@@ -1139,12 +1147,12 @@ impl Spaces {
         // A Space this machine provides is in the registry as a local Space,
         // and its relay machine lists it again under the host: once, as the
         // local one (CUA-1527).
-        let provided: Vec<cua_host::provided::ProvidedSpace> =
-            cua_host::provided::load_provided(&cua_host::Host::new(self.home_dir()).paths().dir)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|p| out.iter().any(|i| i.id == p.local_space))
-                .collect();
+        let provided: Vec<cua_host::provided::ProvidedSpace> = self
+            .provided_now()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| out.iter().any(|i| i.id == p.local_space))
+            .collect();
         let facts = self.team_facts();
         let provided_here: std::collections::HashSet<String> =
             provided.iter().map(|p| p.relay_machine.clone()).collect();
@@ -3800,6 +3808,7 @@ impl Spaces {
         let name = sanitize_label(&opts.name.unwrap_or_else(|| self.fresh_name()));
         let local = LocalProvision {
             create_new: opts.create_new,
+            public_image: opts.public_image,
             image: opts.image,
             kind: opts.kind,
             runtime: opts.runtime,
@@ -3883,6 +3892,9 @@ impl Spaces {
         let mut create = CreateOptions::new(ProviderKind::Local, &image).name(&name);
         create.create_id = create_token.clone();
         create.create_new = opts.create_new;
+        create.registry_credentials = opts
+            .public_image
+            .then(cua_sandbox_core::RegistryCredentials::anonymous);
         create.kind = opts.kind;
         create.runtime = opts.runtime.clone();
         // The catalog knows the guest OS of its images. A Windows disk built
@@ -4052,18 +4064,21 @@ impl Spaces {
     /// forks a host makes for other machines
     /// (`CreateHostSpaceRequest.fork_source`) all end here.
     pub async fn fork_local(&self, source: &str, name: Option<String>) -> Result<SpaceInfo> {
-        self.fork_local_for(source, name, false).await
+        self.fork_local_for(source, name, false, false).await
     }
 
     /// [`Spaces::fork_local`]; with `crosses_accounts` the fork is for
     /// another account than the source's: it gets none of the source's
     /// volume mounts, and an engine whose forks keep the source's
     /// cua-spacesd token is refused (the source's owner could open the fork).
+    /// `apart` puts the fork in a tree of its own whatever tree its source is
+    /// in; a fork for another account always is.
     pub(crate) async fn fork_local_for(
         &self,
         source: &str,
         name: Option<String>,
         crosses_accounts: bool,
+        apart: bool,
     ) -> Result<SpaceInfo> {
         // A local Space's id (`local:<name>`) names its sandbox.
         let source = match SpaceId::parse(source) {
@@ -4088,11 +4103,22 @@ impl Spaces {
         // A sandbox or checkpoint of that name wins; failing that, the name
         // may be a build's tag (or its key).
         let mut built_from: Option<String> = None;
-        let sandbox = match self.inner.sandboxes.fork(source, &name).await {
+        let apart = apart || crosses_accounts;
+        let fork = |from: String| {
+            let (sandboxes, name) = (&self.inner.sandboxes, &name);
+            async move {
+                if apart {
+                    sandboxes.fork_apart(&from, name).await
+                } else {
+                    sandboxes.fork(&from, name).await
+                }
+            }
+        };
+        let sandbox = match fork(source.to_string()).await {
             Err(cua_sandbox_core::Error::NotFound(m)) => match self.build_checkpoint(source) {
                 Some(checkpoint) => {
                     built_from = Some(source.to_string());
-                    self.inner.sandboxes.fork(&checkpoint, &name).await?
+                    fork(checkpoint).await?
                 }
                 None => return Err(cua_sandbox_core::Error::NotFound(m).into()),
             },
@@ -4150,14 +4176,17 @@ impl Spaces {
         })();
         teardown_on_error(registered, "fork", &name, sandbox.delete()).await?;
         // A fork starts with its source Space's labels and egress policy (a
-        // checkpoint source has none).
-        let _ = self.inherit_meta(
-            &SpaceId::Local {
-                name: source.to_string(),
-            }
-            .to_string(),
-            &id.to_string(),
-        );
+        // checkpoint source has none); another account's only with what
+        // limits its network.
+        let from = SpaceId::Local {
+            name: source.to_string(),
+        }
+        .to_string();
+        let _ = if crosses_accounts {
+            self.inner.registry.inherit_limits(&from, &id.to_string())
+        } else {
+            self.inherit_meta(&from, &id.to_string())
+        };
         self.cache_connection(id.to_string(), space, None).await;
         #[cfg(feature = "mcp")]
         self.notify_connected(&id);

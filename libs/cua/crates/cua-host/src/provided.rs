@@ -177,6 +177,16 @@ pub struct ProvidedSpace {
     /// The network tree it is in (empty: its own).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tree: String,
+    /// Which sandbox of its name it is, with `sandbox_created_at`: the
+    /// ownership id of the create that made the sandbox (`None`: it has none,
+    /// as a fork).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_create_id: Option<String>,
+    /// When its sandbox was created, as the sandbox's own state says (empty:
+    /// a record from before it was kept). A sandbox of the same name with
+    /// another identity is not this Space.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox_created_at: String,
 }
 
 impl std::fmt::Debug for ProvidedSpace {
@@ -202,6 +212,8 @@ impl std::fmt::Debug for ProvidedSpace {
             .field("created_by_role", &self.created_by_role)
             .field("create_key", &self.create_key)
             .field("tree", &self.tree)
+            .field("sandbox_create_id", &self.sandbox_create_id)
+            .field("sandbox_created_at", &self.sandbox_created_at)
             .finish()
     }
 }

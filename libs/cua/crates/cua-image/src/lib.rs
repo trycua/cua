@@ -9,6 +9,8 @@
 //!   `/disk/disk.img`) extract/pack, and a [`cua_vmm::DiskResolver`] so the
 //!   QEMU backend boots `ImageSource::Oci` refs.
 //! * [`detect`] — classify a reference (containerDisk, rootfs, Lume, other macOS).
+//! * [`public`] - which registries are on the public internet, and reading
+//!   them with nobody's login.
 //! * [`resolve`] — the one resolver: reference + backend + arch to a pinned
 //!   variant (`ResolvedImage`), used by every SDK and the daemon.
 //! * [`canonical`] — `ghcr.io/trycua/{linux,windows,macos}`, their tiers
@@ -38,6 +40,7 @@ pub mod error;
 pub mod layout;
 pub mod manifest;
 pub mod media_types;
+pub mod public;
 pub mod publish;
 pub mod registry;
 pub mod resolve;

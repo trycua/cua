@@ -465,6 +465,7 @@ impl CreateOptions {
     fn scoped_credentials(&self) -> Option<RegistryCredentials> {
         self.registry_credentials.clone().map(|c| match c.registry {
             Some(_) => c,
+            None if c.is_anonymous() => c,
             None => {
                 // `container:` / `vm:` / `docker:` / `lume:` pick a local
                 // backend; the registry is the reference's.

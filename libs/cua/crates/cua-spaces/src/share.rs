@@ -501,13 +501,11 @@ impl Spaces {
                 .get(&info.id)
                 .map(|a| a.machine.clone())
                 .or_else(|| {
-                    cua_host::provided::load_provided(
-                        &cua_host::Host::new(self.home_dir()).paths().dir,
-                    )
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|p| p.local_space == info.id)
-                    .map(|p| p.relay_machine)
+                    self.provided_now()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|p| p.local_space == info.id)
+                        .map(|p| p.relay_machine)
                 }),
         };
         let Some(machine) = machine else {

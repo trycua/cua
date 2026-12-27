@@ -10,6 +10,7 @@
 //! comes first. `screencapture` ([`tool`]) is a separate process, and helps
 //! only where ScreenCaptureKit answered with an error.
 
+mod coalesce;
 mod displays;
 mod frame_status;
 pub mod live;
@@ -49,6 +50,7 @@ use std::{
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(CAPTURE_TIMEOUT_MS_DEFAULT);
 const DISPLAY_TIMEOUT: Duration = Duration::from_secs(5);
+const SKYLIGHT_NEEDS: Duration = Duration::from_secs(1);
 
 type Gate = LazyLock<Arc<SingleFlight>>;
 const fn gate() -> Gate {
@@ -56,7 +58,9 @@ const fn gate() -> Gate {
 }
 
 /// Neither framework can cancel a call, and one that hangs holds its thread.
-/// So each has one thread at a time, and the next capture waits for its turn.
+/// So each has one thread at a time; same-window ScreenCaptureKit captures
+/// coalesce onto compatible in-flight work via [`coalesce`], and other callers
+/// wait boundedly before falling back.
 static SCREENCAPTUREKIT: Gate = gate();
 static SKYLIGHT: Gate = gate();
 
@@ -154,7 +158,6 @@ fn route<T>(
     use ShotBackend::{Screencapture, Screencapturekit, Skylight};
     /// A subprocess needs this much, unless nothing comes after it.
     const TOOL_NEEDS: Duration = Duration::from_millis(1_500);
-    const SKYLIGHT_NEEDS: Duration = Duration::from_secs(1);
 
     let order = if off_space {
         [Skylight, Screencapturekit, Screencapture]
@@ -163,6 +166,7 @@ fn route<T>(
     };
     let mut attempts = Vec::with_capacity(order.len());
     let mut hung = false;
+    let mut sck_busy = false;
     for (index, backend) in order.into_iter().enumerate() {
         let started = now();
         let left = deadline.saturating_duration_since(started);
@@ -176,6 +180,8 @@ fn route<T>(
             Err(tool::off())
         } else if hung {
             skip("skipped after ScreenCaptureKit timeout or stall")
+        } else if backend == Screencapture && sck_busy {
+            skip("skipped screencapture while ScreenCaptureKit capture is busy")
         } else if backend == Screencapture && !last && left < TOOL_NEEDS {
             skip("insufficient remaining budget for screencapture subprocess")
         } else {
@@ -194,6 +200,7 @@ fn route<T>(
         };
         hung |= backend == Screencapturekit
             && matches!(outcome, AttemptOutcome::Timeout | AttemptOutcome::Stalled);
+        sck_busy |= backend == Screencapturekit && outcome == AttemptOutcome::Busy;
         let ms = now().saturating_duration_since(started).as_millis();
         attempts.push(ShotAttempt {
             backend: backend.name(),
@@ -272,16 +279,21 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
             .and_then(unplaced)
         }
         ShotBackend::Screencapturekit => {
-            let seen = seen.clone();
             let asked = Instant::now();
-            let (shot, now) = bounded(
-                &SCREENCAPTUREKIT,
-                "ScreenCaptureKit",
-                deadline,
-                move |gave_up| sck::window(seen, cap, gave_up),
-            )?;
+            let reserve = if off_space {
+                Duration::ZERO
+            } else {
+                SKYLIGHT_NEEDS
+            };
+            let captured = coalesce::capture_window(seen, cap, deadline, reserve)?;
             WARMUP.mark_ready(asked.elapsed().as_millis() as u64);
-            Ok((shot.into(), Some(now)))
+            Ok((
+                RawCapture {
+                    image: captured.image,
+                    native: captured.native_size,
+                },
+                Some(captured.verified_window),
+            ))
         }
     };
     let (taken, attempts) = route(off_space, tool::disabled(), deadline, Instant::now, ask);

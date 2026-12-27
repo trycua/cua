@@ -82,6 +82,16 @@ struct HostPorts {
     id: String,
     hub: Hub,
     stop: CancellationToken,
+    listeners: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl HostPorts {
+    async fn wait_stopped(&self) {
+        let handles = std::mem::take(&mut *self.listeners.lock().expect("host port listeners"));
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
 }
 
 /// This Space as its tree's exit: a SOCKS5 listener on guest loopback that
@@ -100,6 +110,9 @@ pub struct TunnelState {
     spawn: Arc<Mutex<Option<Arc<Spawn>>>>,
     exit: Arc<Mutex<Option<Arc<Exit>>>>,
     host_ports: Arc<Mutex<Option<Arc<HostPorts>>>>,
+    /// Serializes async stop/start transitions for host ports so sockets are
+    /// closed before a replacement session binds.
+    host_ports_op: Arc<tokio::sync::Mutex<()>>,
     /// Public TCP shares served from this Space's share slots.
     slots: super::share_slots::ShareSlots,
 }
@@ -114,6 +127,7 @@ impl TunnelState {
             spawn: Arc::default(),
             exit: Arc::default(),
             host_ports: Arc::default(),
+            host_ports_op: Arc::default(),
             slots: super::share_slots::ShareSlots::default(),
         };
         // Revoked sessions (token file rotated or emptied): stop every
@@ -151,6 +165,7 @@ impl TunnelState {
                         spawn,
                         exit,
                         host_ports,
+                        host_ports_op: Arc::default(),
                         slots: Default::default(),
                     };
                     state.revoke_all();
@@ -165,7 +180,7 @@ impl TunnelState {
     pub fn revoke_all(&self) {
         self.stop_spawn(None);
         self.stop_exit();
-        self.stop_host_ports();
+        let _ = self.stop_host_ports();
         let forwards: Vec<_> = self
             .forwards
             .lock()
@@ -189,14 +204,16 @@ impl TunnelState {
             .retain(|_, f| f.expires_at > now || f.active.load(Ordering::SeqCst) > 0);
     }
 
-    fn stop_host_ports(&self) -> bool {
-        match self.host_ports.lock().expect("host ports").take() {
-            Some(h) => {
-                h.stop.cancel();
-                tracing::info!(session = %h.id, "host ports stopped");
-                true
-            }
-            None => false,
+    fn stop_host_ports(&self) -> Option<Arc<HostPorts>> {
+        let session = self.host_ports.lock().expect("host ports").take()?;
+        session.stop.cancel();
+        tracing::info!(session = %session.id, "host ports stopped");
+        Some(session)
+    }
+
+    async fn stop_host_ports_and_wait(&self) {
+        if let Some(session) = self.stop_host_ports() {
+            session.wait_stopped().await;
         }
     }
 
@@ -679,12 +696,14 @@ impl TunnelService for TunnelServiceImpl {
         if body.ports.len() > 64 {
             return Err(crate::error::invalid("at most 64 host ports"));
         }
-        self.state.stop_host_ports();
+        let _op = self.state.host_ports_op.lock().await;
+        self.state.stop_host_ports_and_wait().await;
         let id = format!("hp-{}", crate::util::random_id(9));
         let hub = Hub::new();
         let stop = CancellationToken::new();
         let mut listening = Vec::new();
         let mut skipped = Vec::new();
+        let mut listeners = Vec::new();
         for port in body.ports {
             let Ok(p) = u16::try_from(port) else {
                 skipped.push(HostPortSkipped {
@@ -699,7 +718,7 @@ impl TunnelService for TunnelServiceImpl {
             match tokio::net::TcpListener::bind(("127.0.0.1", p)).await {
                 Ok(listener) => {
                     let (hub, stop) = (hub.clone(), stop.clone());
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         tokio::select! {
                             r = cua_spacesd_socks::serve_forward(listener, hub, "127.0.0.1".into(), p) => {
                                 if let Err(error) = r {
@@ -709,6 +728,7 @@ impl TunnelService for TunnelServiceImpl {
                             _ = stop.cancelled() => {}
                         }
                     });
+                    listeners.push(handle);
                     listening.push(port);
                 }
                 Err(e) => skipped.push(HostPortSkipped {
@@ -735,6 +755,7 @@ impl TunnelService for TunnelServiceImpl {
             id: id.clone(),
             hub,
             stop,
+            listeners: Mutex::new(listeners),
         }));
         tracing::info!(session = %id, ?listening, "host ports published");
         Ok(GrpcResponse::new(StartHostPortsResponse {
@@ -750,7 +771,8 @@ impl TunnelService for TunnelServiceImpl {
         &self,
         _request: Request<StopHostPortsRequest>,
     ) -> Result<GrpcResponse<StopHostPortsResponse>, Status> {
-        self.state.stop_host_ports();
+        let _op = self.state.host_ports_op.lock().await;
+        self.state.stop_host_ports_and_wait().await;
         Ok(GrpcResponse::new(StopHostPortsResponse {}))
     }
 
@@ -1258,5 +1280,73 @@ mod tests {
         assert!(bypass_matches(&rules, "git.corp.example"));
         assert!(bypass_matches(&rules, "corp.example"));
         assert!(!bypass_matches(&rules, "notcorp.example"));
+    }
+
+    fn host_ports_request(ports: &[u16]) -> Request<StartHostPortsRequest> {
+        let mut req = Request::new(StartHostPortsRequest {
+            ports: ports.iter().map(|p| u32::from(*p)).collect(),
+            ticket_ttl: None,
+        });
+        req.extensions_mut().insert(crate::auth::CallerIdentity {
+            token_verified: true,
+            ..Default::default()
+        });
+        req
+    }
+
+    async fn reserve_free_port_pair() -> (u16, u16) {
+        let l1 = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind first ephemeral port");
+        let l2 = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind second ephemeral port");
+        (
+            l1.local_addr().expect("first local addr").port(),
+            l2.local_addr().expect("second local addr").port(),
+        )
+    }
+
+    #[tokio::test]
+    async fn start_host_ports_waits_for_previous_listeners_before_rebinding() {
+        let ctx = ServerContext::new(crate::config::ServerConfig::default(), Some("tok".into()));
+        let svc = TunnelServiceImpl::new(TunnelState::new(ctx));
+        let (p1, p2) = reserve_free_port_pair().await;
+
+        for iter in 0..20 {
+            let first = svc
+                .start_host_ports(host_ports_request(&[p1]))
+                .await
+                .expect("start first host port")
+                .into_inner();
+            assert_eq!(first.listening, vec![u32::from(p1)], "iter {iter}");
+            assert!(first.skipped.is_empty(), "iter {iter}: {:?}", first.skipped);
+
+            let second = svc
+                .start_host_ports(host_ports_request(&[p1, p2]))
+                .await
+                .expect("rebind host ports with second port")
+                .into_inner();
+            assert_eq!(
+                second.listening,
+                vec![u32::from(p1), u32::from(p2)],
+                "iter {iter}"
+            );
+            assert!(
+                second.skipped.is_empty(),
+                "iter {iter}: {:?}",
+                second.skipped
+            );
+        }
+
+        svc.stop_host_ports(Request::new(StopHostPortsRequest {}))
+            .await
+            .expect("stop host ports");
+        tokio::net::TcpListener::bind(("127.0.0.1", p1))
+            .await
+            .expect("port p1 released immediately after stop_host_ports");
+        tokio::net::TcpListener::bind(("127.0.0.1", p2))
+            .await
+            .expect("port p2 released immediately after stop_host_ports");
     }
 }

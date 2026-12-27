@@ -410,15 +410,41 @@ struct StrictLists {
     deny: Vec<String>,
 }
 
-/// Reads a [`NETWORK_FILE`]'s contents ([`StrictSettings`]).
-fn parse_network(data: &[u8]) -> serde_json::Result<KeptNetwork> {
+/// Whether a VM can be given `settings`: they are valid, and `unprotected`
+/// carries no rules and no exit. Nothing enforces those without a gateway, so
+/// they would be dropped without a word.
+fn check_settings(
+    settings: &crate::network::NetworkSettings,
+) -> std::result::Result<(), crate::egress::PolicyError> {
+    settings.validate()?;
+    if settings.preset == crate::network::NetworkPreset::Unprotected
+        && (!settings.custom.is_empty() || settings.via.is_some())
+    {
+        return Err(crate::egress::PolicyError(
+            "no protection takes no allow or deny list and no exit: nothing would enforce them; \
+             pick another preset"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads a [`NETWORK_FILE`]'s contents ([`StrictSettings`]), which must also
+/// make sense ([`check_settings`]). The error says why not.
+fn parse_network(data: &[u8]) -> std::result::Result<KeptNetwork, String> {
     let mut de = serde_json::Deserializer::from_slice(data);
-    let settings = StrictSettings::deserialize(&mut de)?;
-    de.end()?;
+    let settings = StrictSettings::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    check_settings(&settings).map_err(|e| e.0)?;
     Ok(match settings.preset {
         crate::network::NetworkPreset::Unprotected => KeptNetwork::Unprotected,
         _ => KeptNetwork::Protected(Box::new(settings)),
     })
+}
+
+/// Whether nothing is at `path`. One that cannot be looked at may be there.
+fn absent(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Why VM `name` does not start: its network record at `path` cannot be
@@ -1522,6 +1548,39 @@ impl LumeRuntime {
         Ok(())
     }
 
+    /// Before a stopped VM that Lume already has boots for `spec`: the
+    /// network recorded for it stays (what [`Runtime::set_network`] set wins
+    /// over a later spec), and a record that is damaged or was lost refuses
+    /// the start. Only a VM never started before (a fresh fork) takes the
+    /// spec's `settings` (`network`: see [`Self::save_start_metadata`]).
+    fn prepare_existing(
+        &self,
+        spec: &StartSpec,
+        settings: &crate::network::NetworkSettings,
+        network: Option<&crate::network::NetworkSettings>,
+    ) -> Result<()> {
+        let name = &spec.name;
+        match self.kept_network(name)? {
+            Some(kept) => {
+                if kept == KeptNetwork::Unprotected && network.is_some() {
+                    tracing::warn!(
+                        name,
+                        "the VM keeps its recorded network (no protection), not the one this \
+                         start asks for; `cua network set` changes it"
+                    );
+                }
+                self.save_ports(name, &spec.ports);
+                Ok(())
+            }
+            None if self.never_started(name) => {
+                check_settings(settings)?;
+                self.save_start_metadata(spec, network)
+            }
+            // Refused, or recorded as unprotected by its boot.
+            None => self.boot_network(name).map(|_| ()),
+        }
+    }
+
     /// [`Self::instance`], reached through the VM's network gateway when it
     /// has one.
     fn instance_gw(&self, vm: &VmDetails, ssh: Option<&SshAccess>, ports: &[u16]) -> Instance {
@@ -1611,10 +1670,23 @@ impl LumeRuntime {
     /// gateway; a protected one also left its gateway's files, which stay
     /// when the gateway stops. Any trace of a gateway means no.
     fn unprotected_before_records(&self, name: &str) -> bool {
+        std::fs::read(self.ports_file(name))
+            .is_ok_and(|b| serde_json::from_slice::<Vec<u16>>(&b).is_ok())
+            && self.no_gateway_trace(name)
+    }
+
+    /// Whether no start of `name` ever got as far as recording anything:
+    /// no network, no ports and no trace of a gateway.
+    fn never_started(&self, name: &str) -> bool {
+        absent(&self.network_file(name))
+            && absent(&self.ports_file(name))
+            && self.no_gateway_trace(name)
+    }
+
+    /// Whether nothing a gateway of `name` leaves behind is there.
+    fn no_gateway_trace(&self, name: &str) -> bool {
         let dir = self.cfg.root.join(name);
-        let started = std::fs::read(dir.join(PORTS_FILE))
-            .is_ok_and(|b| serde_json::from_slice::<Vec<u16>>(&b).is_ok());
-        started
+        absent(&gateway_run_dir(&dir))
             && [
                 GATEWAY_FILE,
                 crate::netgw::CONFIG_FILE,
@@ -1622,12 +1694,10 @@ impl LumeRuntime {
                 crate::netgw::EVENTS_FILE,
                 crate::netgw::PID_FILE,
                 crate::netgw::LOG_FILE,
+                crate::tree::PEERS_FILE,
             ]
             .iter()
-            .all(|f| {
-                std::fs::symlink_metadata(dir.join(f))
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            })
+            .all(|f| absent(&dir.join(f)))
     }
 
     fn load_gateway(&self, name: &str) -> Option<LumeGateway> {
@@ -1742,8 +1812,16 @@ impl LumeRuntime {
         let settings = match kept {
             KeptNetwork::Protected(settings) => settings.as_ref(),
             KeptNetwork::Unprotected => {
-                if self.kept_network(name)?.is_none() {
-                    self.keep_unprotected(name)?;
+                // Read again: another process may have recorded one since.
+                match self.kept_network(name)? {
+                    None => self.keep_unprotected(name)?,
+                    Some(KeptNetwork::Unprotected) => {}
+                    Some(KeptNetwork::Protected(_)) => {
+                        return Err(VmmError::other(format!(
+                            "the network settings of VM {name} changed while it was starting; \
+                             start it again"
+                        )));
+                    }
                 }
                 self.stop_gateway(name).await;
                 return Ok(None);
@@ -2850,8 +2928,12 @@ impl LumeRuntime {
         {
             return Err(VmmError::AlreadyExists(spec.name.clone()));
         }
-        if existing.is_some() {
-            self.save_start_metadata(spec, network)?;
+        match &existing {
+            // Recorded once Lume has the VM; checked before one is made.
+            None => check_settings(&settings)?,
+            // Its network was attached at boot: the records say which.
+            Some(vm) if vm.status == "running" => {}
+            Some(_) => self.prepare_existing(spec, &settings, network)?,
         }
         // Linux disk VMs always get SSH access: the caller's or a managed
         // per-instance key (seeded through cloud-init). Run only after the
@@ -3165,8 +3247,20 @@ impl LumeRuntime {
                 .await?;
         }
         // Remember the published guest ports: a later process reattaching
-        // by name (`endpoints`) must still see e.g. cua-spacesd's 3211.
-        self.save_ports(&spec.name, &spec.ports);
+        // by name (`endpoints`) must still see e.g. cua-spacesd's 3211. Not
+        // for a running VM whose network is unknown: ports without a network
+        // record would make it look like one an earlier Cua left unprotected
+        // ([`Self::unprotected_before_records`]).
+        if self.kept_network(&spec.name).is_ok_and(|k| k.is_none())
+            && !self.unprotected_before_records(&spec.name)
+        {
+            tracing::warn!(
+                name = %spec.name,
+                "the running VM has no network record, so its ports are not recorded either"
+            );
+        } else {
+            self.save_ports(&spec.name, &spec.ports);
+        }
         let inst = self.instance_gw(&vm, spec.ssh.as_ref(), &spec.ports);
         if !spec.probes.is_empty() {
             crate::progress::report(crate::progress::Progress::phase(
@@ -4072,7 +4166,13 @@ impl Runtime for LumeRuntime {
         name: &str,
         settings: &crate::network::NetworkSettings,
     ) -> Result<crate::network::Applied> {
-        settings.validate()?;
+        validate_name(name)?;
+        if self.instance_dir(name).is_none() {
+            return Err(VmmError::invalid(format!(
+                "reserved Lume instance name '{name}'"
+            )));
+        }
+        check_settings(settings)?;
         if crate::network::Mode::from_env() == crate::network::Mode::Legacy {
             return Err(VmmError::invalid(
                 crate::network::secure_default_off_message(),
@@ -4094,6 +4194,8 @@ impl Runtime for LumeRuntime {
             self.keep_network(name, settings)?;
         } else {
             self.keep_unprotected(name)?;
+            // None should be left on a stopped VM; one that is ends here.
+            self.stop_gateway(name).await;
         }
         Ok(crate::network::Applied::NextStart)
     }
@@ -5215,6 +5317,34 @@ mod tests {
                 "two records",
                 r#"{"preset":"none","custom_base":"internet"}{"preset":"unprotected","custom_base":"internet"}"#,
             ),
+            (
+                "localhost without ports",
+                r#"{"preset":"localhost","custom_base":"internet"}"#,
+            ),
+            (
+                "a bad CIDR",
+                r#"{"preset":"custom","custom_base":"internet","custom":{"deny":["10.0.0.0/99"]}}"#,
+            ),
+            (
+                "a bad base",
+                r#"{"preset":"custom","custom_base":"unprotected"}"#,
+            ),
+            (
+                "unprotected with a deny list",
+                r#"{"preset":"unprotected","custom_base":"internet","custom":{"deny":["10.0.0.0/8"]}}"#,
+            ),
+            (
+                "unprotected with an allow list",
+                r#"{"preset":"unprotected","custom_base":"internet","custom":{"allow":["1.1.1.1"]}}"#,
+            ),
+            (
+                "unprotected with localhost ports",
+                r#"{"preset":"unprotected","custom_base":"internet","localhost_ports":[5432]}"#,
+            ),
+            (
+                "unprotected with a bad base",
+                r#"{"preset":"unprotected","custom_base":"lan"}"#,
+            ),
         ] {
             std::fs::write(rt.network_file("m"), data).unwrap();
             let e = rt.boot_network("m").unwrap_err().to_string();
@@ -5224,6 +5354,13 @@ mod tests {
             // Guest commands do not fall back to the open network either.
             assert!(rt.gateway_ssh("m").is_some(), "{what}");
         }
+        // Unprotected with an exit.
+        let exit = crate::network::NetworkSettings {
+            via: Some(crate::network::EgressVia::ThisMachine),
+            ..crate::network::NetworkSettings::preset(crate::network::NetworkPreset::Unprotected)
+        };
+        rt.keep_network("m", &exit).unwrap();
+        assert!(rt.boot_network("m").is_err());
         // Not readable at all (a directory in its place).
         std::fs::remove_file(rt.network_file("m")).unwrap();
         std::fs::create_dir(rt.network_file("m")).unwrap();
@@ -5237,7 +5374,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rt = rt_at("http://127.0.0.1:9".into(), dir.path());
         let full = NetworkSettings {
-            preset: NetworkPreset::Custom,
+            preset: NetworkPreset::Localhost,
             localhost_ports: vec![5432, 3000],
             all_localhost_ports: true,
             custom: crate::egress::EgressPolicy {
@@ -5251,7 +5388,10 @@ mod tests {
         let presets = NetworkPreset::ALL
             .into_iter()
             .filter(|p| *p != NetworkPreset::Unprotected)
-            .map(NetworkSettings::preset);
+            .map(|p| NetworkSettings {
+                all_localhost_ports: p.opens_localhost(),
+                ..NetworkSettings::preset(p)
+            });
         for settings in presets.chain([full]) {
             rt.keep_network("m", &settings).unwrap();
             assert_eq!(
@@ -5299,14 +5439,39 @@ mod tests {
             crate::netgw::EVENTS_FILE,
             crate::netgw::PID_FILE,
             crate::netgw::LOG_FILE,
+            crate::tree::PEERS_FILE,
         ] {
             let trace = dir.path().join("m").join(trace);
             std::fs::write(&trace, "").unwrap();
             assert!(rt.boot_network("m").is_err(), "{}", trace.display());
             std::fs::remove_file(&trace).unwrap();
         }
+        let run = gateway_run_dir(&dir.path().join("m"));
+        std::fs::create_dir(&run).unwrap();
+        assert!(rt.boot_network("m").is_err(), "{}", run.display());
+        std::fs::remove_dir(&run).unwrap();
+        assert_eq!(rt.boot_network("m").unwrap(), KeptNetwork::Unprotected);
         std::fs::write(rt.ports_file("m"), "[32").unwrap();
         assert!(rt.boot_network("m").is_err());
+    }
+
+    /// A protected network recorded after the boot decided on Apple's NAT
+    /// stops the boot, and stays.
+    #[tokio::test]
+    async fn a_network_protected_while_the_vm_starts_is_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = rt_at("http://127.0.0.1:9".into(), dir.path());
+        rt.save_ports("m", &[]);
+        let kept = rt.boot_network("m").unwrap();
+        assert_eq!(kept, KeptNetwork::Unprotected);
+        let none = crate::network::NetworkSettings::none();
+        rt.keep_network("m", &none).unwrap();
+        let e = rt.gateway_network("m", &kept).await.unwrap_err();
+        assert!(e.to_string().contains("changed while"), "{e}");
+        assert_eq!(
+            rt.boot_network("m").unwrap(),
+            KeptNetwork::Protected(Box::new(none))
+        );
     }
 
     #[test]

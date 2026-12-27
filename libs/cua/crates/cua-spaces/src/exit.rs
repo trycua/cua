@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use cua_vmm::egress::{Domains, Proto, Rules};
 use cua_vmm::network::{EgressVia, Mode, NetworkContext, NetworkSettings};
@@ -42,6 +42,7 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
 use crate::error::{Error, Result};
 use crate::hotspot::{Dialer, ExitStream, HotspotOptions, boxed};
+use crate::registry::SavedSeen;
 use crate::space::Space;
 use cua_spacesd_client::pb;
 
@@ -88,7 +89,9 @@ impl ExitPolicy {
         )
         .map_err(|e| Error::invalid(e.0))?;
         Ok(ExitPolicy {
-            deny_all: false,
+            // Nothing can pass: a name is not even looked up, which would
+            // carry it out of a Space without network.
+            deny_all: settings.default_drops() && settings.custom.allow.is_empty(),
             rules,
             domains,
         })
@@ -218,12 +221,17 @@ pub fn this_machine(policy: impl Into<LiveExitPolicy>) -> Dialer {
 
 /// Dials from this computer under the network rules saved for Space `key`,
 /// read for each connection: a change holds for the next one, whichever
-/// process made it. Rules that can't be read or compiled refuse it.
-pub fn this_machine_saved(spaces: crate::Spaces, key: String) -> Dialer {
+/// process made it. Rules that can't be read or compiled refuse it, and so
+/// do rules, or a Space, that `seen` had and are gone.
+pub(crate) fn this_machine_saved(
+    spaces: crate::Spaces,
+    key: String,
+    seen: Arc<Mutex<SavedSeen>>,
+) -> Dialer {
     Arc::new(move |host: String, port: u16| {
-        let (spaces, key) = (spaces.clone(), key.clone());
+        let (spaces, key, seen) = (spaces.clone(), key.clone(), seen.clone());
         Box::pin(async move {
-            let addrs = spaces.admit_saved(&key, &host, port).await?;
+            let addrs = spaces.admit_saved(&key, &seen, &host, port).await?;
             let s = tokio::net::TcpStream::connect(&addrs[..]).await?;
             Ok(boxed(s))
         })
@@ -673,12 +681,16 @@ fn via_word_public(v: &EgressVia) -> String {
 }
 
 impl crate::Spaces {
-    /// The network settings saved for Space `key`, or why they can't be
-    /// read. Off the async threads: the registry may be waiting for another
-    /// process.
-    pub(crate) async fn saved_network(&self, key: &str) -> Result<NetworkSettings> {
-        let (spaces, key) = (self.clone(), key.to_string());
-        tokio::task::spawn_blocking(move || spaces.inner.registry.saved_network(&key))
+    /// The network settings saved for Space `key`, or why there are none to
+    /// trust ([`crate::registry::Registry::saved_network`]). Off the async
+    /// threads: the registry may be waiting for another process.
+    pub(crate) async fn saved_network(
+        &self,
+        key: &str,
+        seen: &Arc<Mutex<SavedSeen>>,
+    ) -> Result<NetworkSettings> {
+        let (spaces, key, seen) = (self.clone(), key.to_string(), seen.clone());
+        tokio::task::spawn_blocking(move || spaces.inner.registry.saved_network(&key, &seen))
             .await
             .map_err(|e| Error::Io(std::io::Error::other(e)))?
     }
@@ -688,6 +700,7 @@ impl crate::Spaces {
     async fn admit_saved(
         &self,
         key: &str,
+        seen: &Arc<Mutex<SavedSeen>>,
         host: &str,
         port: u16,
     ) -> std::io::Result<Vec<SocketAddr>> {
@@ -697,11 +710,11 @@ impl crate::Spaces {
                 format!("{host}: this Space's network rules can't be applied ({e})"),
             )
         };
-        let mut settings = self.saved_network(key).await.map_err(refused)?;
+        let mut settings = self.saved_network(key, seen).await.map_err(refused)?;
         loop {
             let policy = ExitPolicy::of(&settings).map_err(refused)?;
             let addrs = policy.admit(host, port).await?;
-            let now = self.saved_network(key).await.map_err(refused)?;
+            let now = self.saved_network(key, seen).await.map_err(refused)?;
             if now == settings {
                 return Ok(addrs);
             }
@@ -1511,6 +1524,7 @@ mod tests {
         let port = server.local_addr().unwrap().port();
         save_elsewhere(&guest, with_loopback());
         let (spaces, key) = (guest.spaces.clone(), guest.key.clone());
+        let seen = Arc::default();
         spaces
             .hotspot_start(&key, Default::default())
             .await
@@ -1524,7 +1538,10 @@ mod tests {
         let why = refused(open(&mut ws, 2, port).await);
         assert!(why.contains("can't be applied"), "{why}");
         // Not even what Internet only would let through.
-        let e = spaces.admit_saved(&key, "1.1.1.1", 443).await.unwrap_err();
+        let e = spaces
+            .admit_saved(&key, &seen, "1.1.1.1", 443)
+            .await
+            .unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
 
         // A damaged record, and one that can't be read at all.
@@ -1533,7 +1550,10 @@ mod tests {
         for bytes in [&b"{ damaged"[..], b""] {
             std::fs::write(&path, bytes).unwrap();
             refused(open(&mut ws, 3, port).await);
-            let e = spaces.admit_saved(&key, "1.1.1.1", 443).await.unwrap_err();
+            let e = spaces
+                .admit_saved(&key, &seen, "1.1.1.1", 443)
+                .await
+                .unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
             // Nothing written meanwhile turns it into a record without rules.
             assert!(
@@ -1577,6 +1597,158 @@ mod tests {
         assert_eq!(t.owner().await, owner);
         assert!(!policy.load().deny_all);
         assert!(t.run().await.is_some());
+    }
+
+    /// Asks the hotspot behind `ws` for an address Internet only lets
+    /// through; returns why it was refused.
+    async fn internet_refused(ws: &mut crate::host_ports::tests::GuestSocket) -> String {
+        let (stream, host, port) = (9, "1.1.1.1".to_string(), 443);
+        send(ws, Frame::Open { stream, host, port }).await;
+        refused(crate::host_ports::tests::next(ws).await)
+    }
+
+    #[tokio::test]
+    async fn a_hotspot_started_by_hand_refuses_when_its_rules_are_gone() {
+        let mut guest = Guest::start().await;
+        save_elsewhere(&guest, with_loopback());
+        let (spaces, key) = (guest.spaces.clone(), guest.key.clone());
+        spaces
+            .hotspot_start(&key, Default::default())
+            .await
+            .unwrap();
+        let mut ws = guest.socket().await;
+        let path = spaces.registry().meta_path();
+        let good = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let why = internet_refused(&mut ws).await;
+        assert!(why.contains("space-meta.json is missing"), "{why}");
+
+        // A record made again for something else has no rules to trust.
+        spaces.registry().ensure_uid(&key).unwrap();
+        let why = internet_refused(&mut ws).await;
+        assert!(why.contains("no longer has the rules"), "{why}");
+        let e = spaces.hotspot_start(&key, Default::default()).await;
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("has no network rules"), "{e}");
+
+        // Restored.
+        std::fs::write(&path, &good).unwrap();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        assert_eq!(open(&mut ws, 1, port).await, Frame::OpenOk { stream: 1 });
+    }
+
+    #[tokio::test]
+    async fn a_hotspot_is_not_started_without_the_rules_file() {
+        let t = Running::start().await;
+        let policy = t.serve("hs-1").await;
+        let owner = t.owner().await;
+        std::fs::remove_file(t.spaces.registry().meta_path()).unwrap();
+        let e = t.spaces.hotspot_start(KEY, Default::default()).await;
+        assert!(e.unwrap_err().to_string().contains("space-meta.json"));
+        // The exit it would have replaced is as it was.
+        assert_eq!(t.owner().await, owner);
+        assert!(!policy.load().deny_all);
+        assert!(t.run().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_space_removed_elsewhere_closes_the_hotspot_started_by_hand() {
+        let mut guest = Guest::start().await;
+        save_elsewhere(&guest, NetworkSettings::internet());
+        let (spaces, key) = (guest.spaces.clone(), guest.key.clone());
+        spaces
+            .hotspot_start(&key, Default::default())
+            .await
+            .unwrap();
+        let mut ws = guest.socket().await;
+        let home = spaces.registry().dir();
+        crate::registry::Registry::new(home).remove(&key).unwrap();
+        let why = internet_refused(&mut ws).await;
+        assert!(why.contains("can't be applied"), "{why}");
+        assert!(
+            spaces
+                .hotspot_start(&key, Default::default())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_space_with_the_default_rules_has_them_until_it_is_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::Spaces::builder().home(home.path()).build();
+        let elsewhere = crate::registry::Registry::new(home.path());
+        let add = |id: &str| {
+            let space = cua_proto::daemon::v1::Space {
+                id: id.into(),
+                ..Default::default()
+            };
+            elsewhere.upsert(space, Default::default()).unwrap();
+        };
+        let denied = async |key: &str, seen: &Arc<Mutex<SavedSeen>>| {
+            let e = spaces.admit_saved(key, seen, "1.1.1.1", 443).await;
+            let e = e.unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        };
+
+        // Never recorded anywhere, and no file at all.
+        let (key, seen) = ("relay:m1", Arc::default());
+        let ok = spaces.admit_saved(key, &seen, "1.1.1.1", 443).await;
+        assert!(ok.is_ok());
+        let lan = spaces.admit_saved(key, &seen, "192.168.1.20", 80).await;
+        assert!(lan.is_err(), "the default rules apply");
+
+        // Registered meanwhile, then removed: `seen` follows.
+        add(key);
+        let ok = spaces.admit_saved(key, &seen, "1.1.1.1", 443).await;
+        assert!(ok.is_ok());
+        elsewhere.remove(key).unwrap();
+        denied(key, &seen).await;
+        // Another Space of that name is not the one the hotspot is for.
+        add(key);
+        denied(key, &seen).await;
+
+        // Registered without a record: the entry alone counts.
+        for key in ["relay:m2", "direct:127.0.0.1:9"] {
+            add(key);
+            elsewhere
+                .update_meta(key, |m| *m = Default::default())
+                .unwrap();
+            assert!(elsewhere.meta(key).is_none());
+            let seen = Arc::default();
+            let ok = spaces.admit_saved(key, &seen, "1.1.1.1", 443).await;
+            assert!(ok.is_ok(), "{key}");
+            elsewhere.remove(key).unwrap();
+            denied(key, &seen).await;
+        }
+        // Removed before the start: a cached connection is not enough.
+        denied("direct:127.0.0.1:9", &Arc::default()).await;
+    }
+
+    #[tokio::test]
+    async fn a_space_without_network_looks_up_no_name() {
+        let guest = Guest::start().await;
+        let mut nothing_allowed = NetworkSettings::none();
+        nothing_allowed.preset = cua_vmm::network::NetworkPreset::Custom;
+        nothing_allowed.custom_base = cua_vmm::network::NetworkPreset::None;
+        for settings in [NetworkSettings::none(), nothing_allowed.clone()] {
+            save_elsewhere(&guest, settings);
+            // `.invalid` never resolves: a lookup would fail with another
+            // kind of error.
+            let e = guest
+                .spaces
+                .admit_saved(&guest.key, &Arc::default(), "nowhere.invalid", 443)
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(e.to_string().contains("refuses everything"), "{e}");
+        }
+        // One allowed destination still passes.
+        nothing_allowed.custom.allow = vec!["1.1.1.1".into()];
+        let p = ExitPolicy::of(&nothing_allowed).unwrap();
+        assert!(p.admit("1.1.1.1", 443).await.is_ok());
+        assert!(p.admit("8.8.8.8", 443).await.is_err());
     }
 
     #[tokio::test]

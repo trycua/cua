@@ -351,8 +351,9 @@ impl crate::Spaces {
     /// takes the place of the exit this process keeps for the Space.
     ///
     /// Without a dialer of its own, every connection passes the Space's
-    /// saved network rules ([`crate::exit::this_machine_saved`]). When they
-    /// can't be read or applied it is not started, and an exit stays.
+    /// saved network rules as they are then. When they can't be read or
+    /// applied, or are missing for a Space that had them, the connection is
+    /// refused; at the start, it is not started and an exit stays.
     pub async fn hotspot_start(
         &self,
         space: &str,
@@ -364,8 +365,13 @@ impl crate::Spaces {
         if options.dialer.is_none()
             && cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure
         {
-            crate::exit::ExitPolicy::of(&self.saved_network(&key).await?)?;
-            options.dialer = Some(crate::exit::this_machine_saved(self.clone(), key.clone()));
+            let seen = Arc::default();
+            crate::exit::ExitPolicy::of(&self.saved_network(&key, &seen).await?)?;
+            options.dialer = Some(crate::exit::this_machine_saved(
+                self.clone(),
+                key.clone(),
+                seen,
+            ));
         }
         self.retire_exit(&key).await;
         Ok(self.hotspot_start_owned(&key, options).await?.0)

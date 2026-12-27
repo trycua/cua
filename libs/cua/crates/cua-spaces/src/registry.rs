@@ -357,6 +357,51 @@ impl std::fmt::Debug for Credential {
     }
 }
 
+/// What [`Registry::saved_network`] found about a Space, kept by the hotspot
+/// that asks: a Space may have no rules of its own (the default applies),
+/// but rules that were there and are gone are not the default.
+#[cfg(feature = "spaces-hotspot")]
+#[derive(Debug, Default)]
+pub(crate) struct SavedSeen {
+    /// `space-meta.json` exists.
+    file: bool,
+    /// The Space has a [`SpaceMeta`].
+    record: bool,
+    /// The record has network rules. A change replaces them, never drops
+    /// them; a record made again after its loss has none.
+    rules: bool,
+    /// [`SpaceMeta::uid`]: another one is another Space of that name.
+    uid: String,
+    /// The Space is in `spaces.json`.
+    listed: bool,
+}
+
+/// What [`SavedSeen`] had and a later read has not.
+#[cfg(feature = "spaces-hotspot")]
+enum Lost {
+    File,
+    Record,
+    Space,
+}
+
+#[cfg(feature = "spaces-hotspot")]
+impl SavedSeen {
+    fn lost(&self, now: &SavedSeen) -> Option<Lost> {
+        if self.file && !now.file {
+            Some(Lost::File)
+        } else if self.listed && !now.listed {
+            Some(Lost::Space)
+        } else if (self.record && !now.record)
+            || (self.rules && !now.rules)
+            || (!self.uid.is_empty() && self.uid != now.uid)
+        {
+            Some(Lost::Record)
+        } else {
+            None
+        }
+    }
+}
+
 /// The registry on disk.
 #[derive(Debug)]
 pub struct Registry {
@@ -424,21 +469,59 @@ impl Registry {
 
     /// What is kept about every Space ([`SpaceMeta`]), by canonical id.
     pub fn all_meta(&self) -> BTreeMap<String, SpaceMeta> {
-        self.saved_meta().unwrap_or_default()
-    }
-
-    /// [`Self::all_meta`], or why it can't be read: for a caller that must
-    /// not take a damaged file for Spaces with nothing set.
-    fn saved_meta(&self) -> Result<BTreeMap<String, SpaceMeta>> {
         let _g = self.lock.lock().expect("registry lock");
-        self.read_meta()
+        self.read_meta().unwrap_or_default()
     }
 
     /// The network settings saved for one Space (any accepted spelling of
-    /// its id), or why they can't be read.
+    /// its id), or why there are none to trust: they can't be read, `seen`
+    /// had more of them ([`SavedSeen`]), or a Space of this computer, whose
+    /// create and start both save them, has none. `seen` then holds this
+    /// read too.
     #[cfg(feature = "spaces-hotspot")]
-    pub(crate) fn saved_network(&self, id: &str) -> Result<crate::network::NetworkSettings> {
-        let meta = self.saved_meta()?.remove(&crate::id::canonical_id(id));
+    pub(crate) fn saved_network(
+        &self,
+        id: &str,
+        seen: &Mutex<SavedSeen>,
+    ) -> Result<crate::network::NetworkSettings> {
+        let id = crate::id::canonical_id(id);
+        // Held across the read, so an older read never follows a newer one.
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let (all, spaces) = {
+            let _g = self.lock.lock().expect("registry lock");
+            // In this order: `remove` drops the record before the entry.
+            (self.read_meta_file()?, self.read_spaces()?)
+        };
+        let file = all.is_some();
+        let meta = all.and_then(|mut all| all.remove(&id));
+        let now = SavedSeen {
+            file,
+            record: meta.is_some(),
+            rules: meta
+                .as_ref()
+                .is_some_and(|m| m.network.is_some() || !m.egress.is_empty()),
+            uid: meta.as_ref().map(|m| m.uid.clone()).unwrap_or_default(),
+            listed: spaces.iter().any(|s| s.id == id),
+        };
+        let path = self.meta_path();
+        let path = path.display();
+        if let Some(lost) = seen.lost(&now) {
+            return Err(Error::invalid(match lost {
+                Lost::File => format!("{path} is missing"),
+                Lost::Record => format!("{path} no longer has the rules of {id}"),
+                Lost::Space => format!("{id} was removed"),
+            }));
+        }
+        if id.starts_with("local:") && meta.as_ref().is_none_or(|m| m.network.is_none()) {
+            return Err(Error::invalid(format!(
+                "{path} has no network rules for {id}; stop and start it to save them"
+            )));
+        }
+        // Only a registered Space of this kind can be connected to.
+        if id.starts_with("direct:") && !now.listed {
+            return Err(Error::invalid(format!("{id} was removed")));
+        }
+        *seen = now;
         Ok(crate::network::settings_of(meta.as_ref()))
     }
 
@@ -533,14 +616,19 @@ impl Registry {
     /// Fails on a file that can't be read, so a change never replaces every
     /// Space's record (its network rules too) with an empty one.
     fn read_meta(&self) -> Result<BTreeMap<String, SpaceMeta>> {
+        Ok(self.read_meta_file()?.unwrap_or_default())
+    }
+
+    /// [`Self::read_meta`]; `None` when there is no file.
+    fn read_meta_file(&self) -> Result<Option<BTreeMap<String, SpaceMeta>>> {
         match std::fs::read(self.meta_path()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
                 Error::invalid(format!(
                     "{} is not a list of Space records ({e}); fix or remove it",
                     self.meta_path().display()
                 ))
             }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }

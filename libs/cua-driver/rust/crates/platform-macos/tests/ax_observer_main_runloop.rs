@@ -30,7 +30,10 @@ mod native {
     use objc2_foundation::MainThreadMarker;
     use std::ffi::c_void;
     use std::process::{Child, Command};
-    use std::sync::mpsc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -175,9 +178,10 @@ mod native {
                 }
             }
 
-            // Exercise the full `AXObserver` create/add/attach/detach/remove/
-            // invalidate lifecycle through `desktop().feed` even when the test
-            // binary has no Accessibility TCC grant.
+            // Exercise early-abort / retry handling through `subscribe_for_test`
+            // (which stops before attaching when required notifications cannot
+            // register, e.g. without an Accessibility TCC grant or against a
+            // non-AX `/bin/sleep` target).
             let feed_subscribe = |pid: u32| {
                 let _ =
                     desktop().feed("cua-ax-events", pid, Duration::from_secs(2), move |ready| {
@@ -211,6 +215,107 @@ mod native {
             t1.join().unwrap();
             t2.join().unwrap();
 
+            // Drain any pending/finalizing observer from the subscribe rounds.
+            let _ = desktop().feed("cua-ax-events-drain", 0, Duration::from_secs(2), |_| {});
+            dispatch_main_sync(Duration::from_secs(2), || {});
+
+            // Exercise the real `CFRunLoopAddSource` / `CFRunLoopRemoveSource` /
+            // `CFRunLoopSourceInvalidate` / `ACTIVE_OBSERVER` lifecycle across
+            // 100 alternating and 40 concurrent `attach_observer_for_test` calls
+            // (which attaches even without an Accessibility TCC grant).
+            let alt_finalized_before = platform_macos::events::finalized_count_for_test();
+            let alt_attached = Arc::new(AtomicUsize::new(0));
+            for i in 0..SUBSCRIBE_ROUNDS {
+                for pid in [pid_a, pid_b] {
+                    let count = Arc::clone(&alt_attached);
+                    let connected = desktop().feed(
+                        "cua-ax-attach",
+                        pid,
+                        Duration::from_secs(2),
+                        move |ready| {
+                            assert!(
+                                platform_macos::events::attach_observer_for_test(pid, ready),
+                                "alternating attach round {i} returned false"
+                            );
+                            count.fetch_add(1, Ordering::AcqRel);
+                        },
+                    );
+                    assert!(connected, "alternating attach round {i} failed to connect");
+                }
+                if i % 10 == 0 {
+                    let ping = dispatch_main_sync(Duration::from_secs(2), move || i);
+                    assert_eq!(ping, i);
+                }
+            }
+            let _ = desktop().feed("cua-ax-attach-drain", 0, Duration::from_secs(2), |_| {});
+            dispatch_main_sync(Duration::from_secs(2), || {});
+            assert_eq!(
+                alt_attached.load(Ordering::Acquire),
+                SUBSCRIBE_ROUNDS * 2,
+                "every alternating attach call must install an observer"
+            );
+            assert_eq!(
+                platform_macos::events::finalized_count_for_test(),
+                alt_finalized_before + (SUBSCRIBE_ROUNDS * 2) as u64,
+                "every alternating attached observer must finalize exactly once on thread 0"
+            );
+            assert_eq!(platform_macos::events::pending_finalizers_for_test(), 0);
+
+            let conc_finalized_before = platform_macos::events::finalized_count_for_test();
+            let conc_attached = Arc::new(AtomicUsize::new(0));
+            let c1 = Arc::clone(&conc_attached);
+            let at1 = thread::spawn(move || {
+                for _ in 0..CONCURRENT_PER_THREAD {
+                    let count = Arc::clone(&c1);
+                    let _ = desktop().feed(
+                        "cua-ax-attach-a",
+                        pid_a,
+                        Duration::from_secs(2),
+                        move |ready| {
+                            assert!(
+                                platform_macos::events::attach_observer_for_test(pid_a, ready),
+                                "concurrent attach (pid_a) returned false"
+                            );
+                            count.fetch_add(1, Ordering::AcqRel);
+                        },
+                    );
+                }
+            });
+            let c2 = Arc::clone(&conc_attached);
+            let at2 = thread::spawn(move || {
+                for _ in 0..CONCURRENT_PER_THREAD {
+                    let count = Arc::clone(&c2);
+                    let _ = desktop().feed(
+                        "cua-ax-attach-b",
+                        pid_b,
+                        Duration::from_secs(2),
+                        move |ready| {
+                            assert!(
+                                platform_macos::events::attach_observer_for_test(pid_b, ready),
+                                "concurrent attach (pid_b) returned false"
+                            );
+                            count.fetch_add(1, Ordering::AcqRel);
+                        },
+                    );
+                }
+            });
+            at1.join().unwrap();
+            at2.join().unwrap();
+            let _ = desktop().feed("cua-ax-attach-drain", 0, Duration::from_secs(2), |_| {});
+            dispatch_main_sync(Duration::from_secs(2), || {});
+            let conc_count = conc_attached.load(Ordering::Acquire);
+            assert!(
+                conc_count > 0 && conc_count <= CONCURRENT_PER_THREAD * 2,
+                "unexpected concurrent attach count: {conc_count}"
+            );
+            assert_eq!(
+                platform_macos::events::finalized_count_for_test(),
+                conc_finalized_before + conc_count as u64,
+                "every concurrent attached observer must finalize exactly once on thread 0"
+            );
+            assert_eq!(platform_macos::events::pending_finalizers_for_test(), 0);
+            assert!(!desktop().snapshot().connected);
+
             // Self-deadlock guard while the main run loop is actively pumping.
             dispatch_main_sync(Duration::from_secs(2), move || {
                 platform_macos::events::watch(Window { pid: pid_a, id: 0 });
@@ -220,11 +325,28 @@ mod native {
             let _ = desktop().feed("cua-ax-events-drain", 0, Duration::from_secs(2), |_| {});
             dispatch_main_sync(Duration::from_secs(2), || {});
 
+            // Without an Accessibility grant, `subscribe_for_test` must not
+            // report connected or stall teardown.
+            if !trusted {
+                let connected = desktop().feed(
+                    "cua-ax-events-untrusted",
+                    pid_a,
+                    Duration::from_secs(2),
+                    move |ready| platform_macos::events::subscribe_for_test(pid_a, ready),
+                );
+                assert!(!connected);
+                assert!(!desktop().snapshot().connected);
+                let _ = desktop().feed("cua-ax-events-drain", 0, Duration::from_secs(2), |_| {});
+                dispatch_main_sync(Duration::from_secs(2), || {});
+            }
+
             // Stalled-main-queue teardown regression: block `_dispatch_main_q`
             // longer than `MAIN_QUEUE_DETACH_TIMEOUT` while tearing down an
             // active observer, verify teardown returns cleanly without
             // finalizing off-thread, completes on thread 0 once unblocked, and
-            // allows subsequent attach/detach cycles to succeed.
+            // allows subsequent attach/detach cycles to succeed. Uses
+            // `attach_observer_for_test` because `subscribe` no longer parks an
+            // unsubscribed observer when required notifications cannot register.
             let detach_timeout = platform_macos::events::MAIN_QUEUE_DETACH_TIMEOUT_FOR_TEST;
             let finalized_before = platform_macos::events::finalized_count_for_test();
             let (stalled_exited_tx, stalled_exited_rx) = mpsc::sync_channel::<()>(1);
@@ -233,7 +355,10 @@ mod native {
                 pid_a,
                 Duration::from_secs(2),
                 move |ready| {
-                    platform_macos::events::subscribe_for_test(pid_a, ready);
+                    assert!(
+                        platform_macos::events::attach_observer_for_test(pid_a, ready),
+                        "stalled teardown test observer failed to attach"
+                    );
                     let _ = stalled_exited_tx.try_send(());
                 },
             );
@@ -282,6 +407,11 @@ mod native {
                 finalized_before,
                 "observer must not be finalized while _dispatch_main_q is blocked"
             );
+            assert_eq!(
+                platform_macos::events::pending_finalizers_for_test(),
+                1,
+                "deferred observer finalizer must be counted while queued on thread 0"
+            );
 
             // Keep `_dispatch_main_q` stalled past 700ms total before unblocking.
             let hold_remaining = Duration::from_millis(750).saturating_sub(stall_started.elapsed());
@@ -303,6 +433,11 @@ mod native {
                 finalized_before + 1,
                 "deferred observer finalizer must complete on thread 0 once unblocked"
             );
+            assert_eq!(
+                platform_macos::events::pending_finalizers_for_test(),
+                0,
+                "pending finalizer count must return to zero once drained"
+            );
 
             // Subsequent attach/detach must succeed and finalize on thread 0.
             let post_before = platform_macos::events::finalized_count_for_test();
@@ -312,7 +447,10 @@ mod native {
                 pid_b,
                 Duration::from_secs(2),
                 move |ready| {
-                    platform_macos::events::subscribe_for_test(pid_b, ready);
+                    assert!(
+                        platform_macos::events::attach_observer_for_test(pid_b, ready),
+                        "post-stall observer failed to attach"
+                    );
                     let _ = post_exited_tx.try_send(());
                 },
             );
@@ -371,7 +509,7 @@ mod native {
         );
 
         println!(
-            "ax_observer_main_runloop: passed (trusted={trusted}, alternating=100, concurrent=40, elapsed={elapsed:?})"
+            "ax_observer_main_runloop: passed (trusted={trusted}, alternating=100, concurrent=40, attach_alternating=100, attach_concurrent=40, elapsed={elapsed:?})"
         );
     }
 }

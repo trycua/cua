@@ -18,7 +18,7 @@ pub use loan::{
 };
 pub use machine::{
     desktop, Bounds, DesktopSnapshot, DesktopState, Event, OpenWindowsForPid, Ready, Repaint,
-    Window,
+    Retry, Window,
 };
 use std::future::Future;
 use std::sync::{Arc, OnceLock};

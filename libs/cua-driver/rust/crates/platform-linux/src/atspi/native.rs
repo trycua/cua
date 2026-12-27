@@ -12824,6 +12824,93 @@ async fn web_content_scale_for_visited(
     Some(scale)
 }
 
+/// How many times too large a direct child of a native Wayland frame reports
+/// its extents. LibreOffice's Qt plugin answers for the frame and Qt's own menu
+/// bar in logical pixels, but for everything it draws itself in device pixels.
+/// A child can't be wider than its frame, so one that spans a whole multiple of
+/// the frame's width, and fits its height at that multiple, proves the scale.
+fn device_pixel_child_scale(
+    (frame_width, frame_height): (i32, i32),
+    child: (i32, i32, i32, i32),
+) -> Option<f64> {
+    const ROUNDING: i32 = 2;
+    let (x, y, width, height) = child;
+    if frame_width <= 0
+        || frame_height <= 0
+        || !crate::snapshot_queries::plausible_raw_extents(child)
+    {
+        return None;
+    }
+    (2..=MAX_DEVICE_PIXEL_SCALE)
+        .find(|scale| {
+            let slack = ROUNDING * scale;
+            let spans = (i64::from(width) - i64::from(frame_width) * i64::from(*scale)).abs()
+                <= i64::from(slack);
+            let bottom = i64::from(y) + i64::from(height);
+            (0..=slack).contains(&x)
+                && y >= 0
+                && spans
+                && bottom <= i64::from(frame_height) * i64::from(*scale) + i64::from(slack)
+        })
+        .map(f64::from)
+}
+
+/// Largest whole display scale [`device_pixel_child_scale`] looks for.
+const MAX_DEVICE_PIXEL_SCALE: i32 = 3;
+
+/// The parts of the scoped window whose extents are in device pixels: ranges of
+/// `visited`, which is in pre-order, and the scale of each. See
+/// [`device_pixel_child_scale`].
+async fn device_pixel_subtrees(
+    visited: &[Visited<'_>],
+    scoped_frame: Option<usize>,
+    coord: CoordType,
+) -> Vec<(std::ops::Range<usize>, f64)> {
+    let mut subtrees = Vec::new();
+    let Some(root) = scoped_toplevel(visited, scoped_frame) else {
+        return subtrees;
+    };
+    let Some(frame) = window_extents(&root.acc).await else {
+        return subtrees;
+    };
+    // Screen extents can only be divided when they start at the window, as they
+    // do for a native Wayland client, which doesn't know where it is.
+    if coord == CoordType::Screen && extents_in(&root.acc, coord).await != Some(frame) {
+        return subtrees;
+    }
+    let (_, _, width, height) = frame;
+    for (start, node) in visited.iter().enumerate().filter(|(_, node)| {
+        node.depth == 1
+            && node.frame_ordinal == root.frame_ordinal
+            && node.has_component
+            && !node.in_web_doc
+            && !is_web_document_role(&node.role)
+    }) {
+        let Some(scale) = window_extents(&node.acc)
+            .await
+            .and_then(|child| device_pixel_child_scale((width, height), child))
+        else {
+            continue;
+        };
+        let end = subtree_end(visited.iter().map(|node| node.depth), start);
+        dlog!("element bounds: a child of the frame is reported at {scale} times its size");
+        subtrees.push((start..end, scale));
+    }
+    subtrees
+}
+
+/// Where the subtree that starts at `start` ends in a pre-order list of depths.
+fn subtree_end(depths: impl ExactSizeIterator<Item = usize> + Clone, start: usize) -> usize {
+    let count = depths.len();
+    let Some(depth) = depths.clone().nth(start) else {
+        return count;
+    };
+    depths
+        .skip(start + 1)
+        .position(|other| other <= depth)
+        .map_or(count, |offset| start + 1 + offset)
+}
+
 async fn window_extents(acc: &AccessibleProxy<'_>) -> Option<(i32, i32, i32, i32)> {
     extents_in(acc, CoordType::Window).await
 }
@@ -13570,6 +13657,15 @@ async fn element_and_display_bounds(
     } else {
         None
     };
+    let device_pixels = if crate::wayland::is_wayland() && client_scale.is_none() && !screen_client
+    {
+        within_half_budget(device_pixel_subtrees(visited, scoped_frame, coord))
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let device_pixels = &device_pixels;
     let shifts = if coord == CoordType::Screen || screen_client {
         web_view_shifts(visited, scoped_frame).await
     } else {
@@ -13581,7 +13677,15 @@ async fn element_and_display_bounds(
     })
     .map(|(idx, node)| async move {
         let in_web_content = node.in_web_doc || is_web_document_role(&node.role);
-        let scale = client_scale.or(web_scale.filter(|_| in_web_content));
+        let scale = client_scale
+            .or(web_scale.filter(|_| in_web_content))
+            .or_else(|| {
+                let position = visited.element_offset(node)?;
+                device_pixels
+                    .iter()
+                    .find(|(subtree, _)| subtree.contains(&position))
+                    .map(|(_, scale)| *scale)
+            });
         let on_screen = screen_client && (in_web_content || client_scale.is_some());
         let comp = interface_of::<ComponentProxy<'_>>(&node.acc).await?;
         let comp = &comp;
@@ -13647,9 +13751,9 @@ async fn element_and_display_bounds(
 #[cfg(test)]
 mod web_content_scale_tests {
     use super::{
-        project_scaled_screen_extents, screen_web_content_scale, unscale_extents,
-        web_content_scale, web_content_scale_allowed, web_content_scale_for_visited,
-        MAX_WEB_CONTENT_SCALE, MIN_WEB_CONTENT_VIEW_PX,
+        device_pixel_child_scale, project_scaled_screen_extents, screen_web_content_scale,
+        subtree_end, unscale_extents, web_content_scale, web_content_scale_allowed,
+        web_content_scale_for_visited, MAX_WEB_CONTENT_SCALE, MIN_WEB_CONTENT_VIEW_PX,
     };
 
     #[test]
@@ -13807,6 +13911,47 @@ mod web_content_scale_tests {
             unscale_extents((i32::MAX, i32::MAX, 100, 100), 2.0),
             Some((1_073_741_824, 1_073_741_824, 50, 50))
         );
+    }
+
+    #[test]
+    fn libreoffice_panels_prove_their_device_scale() {
+        // LibreOffice Draw 26 (Qt 6.12) on a Plasma display at 200%.
+        let frame = (1646, 957);
+        let panel = (0, 60, 3292, 1854);
+        let menu_bar = (0, 0, 1646, 30);
+        assert_eq!(device_pixel_child_scale(frame, panel), Some(2.0));
+        assert_eq!(device_pixel_child_scale(frame, menu_bar), None);
+        // Its toolbar button lands under the 30 pixel menu bar.
+        assert_eq!(
+            project_scaled_screen_extents((0, 60, 79, 41), Some(2.0), (100, 200), None),
+            Some((100, 230, 40, 21))
+        );
+    }
+
+    #[test]
+    fn other_oversized_children_prove_no_device_scale() {
+        let frame = (1000, 600);
+        for child in [
+            (0, 0, 1000, 600),    // the same pixels as the frame
+            (0, 0, 1500, 900),    // not a whole scale
+            (0, 0, 2000, 1400),   // too tall for the scale its width suggests
+            (40, 0, 2000, 1000),  // doesn't start at the frame's edge
+            (0, -50, 2000, 1000), // scrolled
+            (0, 0, 4000, 2400),   // beyond any scale looked for
+            (0, 0, 0, 0),
+            (-32768, -32768, 2000, 1000),
+        ] {
+            assert_eq!(device_pixel_child_scale(frame, child), None, "{child:?}");
+        }
+        assert_eq!(device_pixel_child_scale((0, 0), (0, 0, 2, 2)), None);
+    }
+
+    #[test]
+    fn a_subtree_ends_at_the_next_node_as_shallow() {
+        // frame, panel, tool bar, button, menu bar, frame
+        let depths = [0, 1, 2, 3, 1, 0];
+        let end = |start| subtree_end(depths.iter().copied(), start);
+        assert_eq!([end(1), end(2), end(4), end(5)], [4, 4, 5, 6]);
     }
 
     #[test]

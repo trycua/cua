@@ -519,10 +519,7 @@ async fn register(
     // An id currently connected with a static relay token belongs to that
     // (self-hosted) machine: an account cannot take it over. Checked here to
     // refuse early; `Relay::register_machine` settles it.
-    if relay
-        .machine(&body.id)
-        .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
-    {
+    if relay.static_connected(&body.id) {
         return error(
             StatusCode::CONFLICT,
             "computer id is connected with a relay token",
@@ -556,7 +553,8 @@ async fn register(
                 matches!(&m.registrant, Registrant::Account(owner) if owner == &record.owner.id)
             });
             let heartbeat_age = live.as_ref().map(|m| m.heartbeat_age().as_secs());
-            let online = heartbeat_age.is_some_and(|age| age <= LIVE_HEARTBEAT_SECS);
+            let on_mesh = relay.mesh.account_connected(&record.id, &record.owner.id);
+            let online = on_mesh || heartbeat_age.is_some_and(|age| age <= LIVE_HEARTBEAT_SECS);
             let path = if by_machine {
                 "machine_token"
             } else if device.is_ok() {
@@ -569,7 +567,7 @@ async fn register(
             tracing::info!(
                 target: REGISTER_LOG_TARGET,
                 path,
-                connected = live.is_some(),
+                connected = live.is_some() || on_mesh,
                 heartbeat_age_secs = heartbeat_age,
                 "machine re-register"
             );
@@ -700,10 +698,6 @@ async fn register(
                 },
                 None => record,
             };
-            // A rotated token invalidates the running session's credential.
-            if existed {
-                relay.drop_machine(&record.id);
-            }
             tracing::info!(machine = %record.id, account = %crate::ident::tag(&who.account), confirmed = %record.confirmed, "machine registered");
             relay.devices.audit(
                 &who.account,

@@ -414,7 +414,7 @@
       "phase": "push",
       "per_arch": true,
       "requires": [
-        "docker"
+        "crane|docker"
       ],
       "run": [
         "{root}/scripts/images/release-push.sh",

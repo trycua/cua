@@ -91,6 +91,7 @@ impl Seen {
             email: self.email.clone(),
             name: self.name.clone(),
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -279,8 +280,9 @@ struct State {
     #[serde(default)]
     revoked: BTreeMap<String, BTreeMap<String, Revoked>>,
     /// Accounts erased (account deletion): SHA-256 of the user id -> when
-    /// (ms). A ticket minted for them before that stays refused until it
-    /// cannot be valid any more, without keeping the id itself.
+    /// (ms). A ticket or an account token issued for them before that stays
+    /// refused until it cannot be valid any more, without keeping the id
+    /// itself.
     #[serde(default)]
     erased: BTreeMap<String, u64>,
 }
@@ -383,8 +385,9 @@ impl Grants {
     /// Account deletion: forgets every row about `account` (its user id,
     /// or any of `emails`): who it reached on any machine (rows on other
     /// people's machines carrying its email or name included) and its
-    /// revoke marks. Leaves a PII-free mark (a hash, for the ticket
-    /// horizon) so tickets minted for it before now stay refused. Returns
+    /// revoke marks. Always leaves a PII-free mark (a hash, for the ticket
+    /// horizon), so tickets minted for it and account tokens issued to it
+    /// before now stay refused. Returns
     /// the rows removed. The file is rewritten every call, so a retry after
     /// a failed write finishes the job.
     pub async fn erase_account(&self, account: &str, emails: &[String]) -> std::io::Result<usize> {
@@ -415,13 +418,11 @@ impl Grants {
             }
             state.seen.retain(|_, u| !u.is_empty());
             state.revoked.retain(|_, u| !u.is_empty());
-            if rows > 0 {
-                let at = now_ms();
-                for user in &users {
-                    state.erased.insert(digest_hex(user), at);
-                }
+            let at = now_ms();
+            for user in &users {
+                state.erased.insert(digest_hex(user), at);
             }
-            state.prune(now_ms());
+            state.prune(at);
             (self.persist(&state), rows)
         };
         written.await?;
@@ -429,7 +430,8 @@ impl Grants {
     }
 
     /// Whether `user` was erased (account deletion) after `issued` (the
-    /// seconds a ticket was minted at; unknown: assume before).
+    /// seconds a ticket was minted or an account token issued at; unknown:
+    /// assume before).
     pub fn erased_since(&self, user: &str, issued: Option<u64>) -> bool {
         let state = self.state.lock().expect("grants");
         if state.erased.is_empty() {
@@ -608,6 +610,7 @@ mod tests {
             email: Some(format!("{user}@example.com")),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),

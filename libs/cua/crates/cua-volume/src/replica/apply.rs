@@ -445,6 +445,7 @@ impl Inner {
             p.acked = Pos::ZERO;
             p.answered = Pos::ZERO;
             p.missed_acks = 0;
+            p.ack_rtt_ms = None;
         }
     }
 

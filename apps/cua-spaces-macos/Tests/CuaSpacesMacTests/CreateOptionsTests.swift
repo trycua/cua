@@ -22,6 +22,7 @@ struct CreateOptionsTests {
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              telemetry: FixtureTelemetry())
+            .withTestDeadline()
         return (WebUIBridge(model: model, allowedOrigins: []), model)
     }
 

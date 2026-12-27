@@ -1516,6 +1516,12 @@ impl DeviceStore {
         }
     }
 
+    /// Holds the devices file's writer as a hung disk would (tests).
+    #[cfg(all(test, feature = "hosted"))]
+    pub(crate) fn stall_devices(&self) -> crate::persist::StallGuard<'_> {
+        self.file.stall()
+    }
+
     /// Holds the session journal's writer as a hung disk would (tests).
     #[cfg(test)]
     pub(crate) fn stall_sessions(&self) -> crate::persist::StallGuard<'_> {

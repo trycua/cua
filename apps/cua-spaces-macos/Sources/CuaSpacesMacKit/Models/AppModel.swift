@@ -455,6 +455,7 @@ public final class AppModel {
         let wanted = Set(targets.map(\.id))
         machineHealth = machineHealth.filter { wanted.contains($0.key) }
         let backend = self.backend
+        let deadline = self.healthDeadline
         var pending = targets[...]
         while !pending.isEmpty {
             let batch = pending.prefix(Self.healthConcurrency)
@@ -463,7 +464,7 @@ public final class AppModel {
                 for t in batch {
                     group.addTask {
                         let machine = t.target.isEmpty ? nil : t.target
-                        let r = await withTimeout(seconds: Self.healthTimeout) {
+                        let r = await withTimeout(seconds: Self.healthTimeout, deadline: deadline) {
                             try await backend.machineHealth(machine: machine)
                         }
                         switch r {
@@ -489,7 +490,7 @@ public final class AppModel {
         if let this = targets.first(where: { $0.target.isEmpty }),
            let h = machineHealth[this.id], Self.localNetworkFails(h),
            await restartDaemonIfLocalNetworkStale() {
-            let r = await withTimeout(seconds: Self.healthTimeout) { [backend = self.backend] in
+            let r = await withTimeout(seconds: Self.healthTimeout, deadline: healthDeadline) { [backend = self.backend] in
                 try await backend.machineHealth(machine: nil)
             }
             if case .success(var fresh) = r {
@@ -782,6 +783,10 @@ public final class AppModel {
     /// Timer for `listTimeout` and `hostTimeout` (tests replace it so a pause
     /// on the main actor from another suite does not expire an in-memory read).
     @ObservationIgnored var listDeadline: DeadlineScheduler = dispatchDeadline
+    /// Timer for `createAcceptTimeout` and best-effort create cancellation.
+    @ObservationIgnored var createDeadline: DeadlineScheduler = dispatchDeadline
+    /// Timer for `healthTimeout` and daemon local-network checks.
+    @ObservationIgnored var healthDeadline: DeadlineScheduler = dispatchDeadline
     /// Since when the list has been watched (the live services came in, or
     /// the last reconnect).
     private var listWatchedSince = Date()
@@ -1430,9 +1435,9 @@ public final class AppModel {
             daemonLocalNetworkBusy = false
             daemonLocalNetworkAt = Date()
         }
-        var answer = await withTimeout(seconds: 20) { [backend] in try await backend.machineHealth(machine: nil) }
+        var answer = await withTimeout(seconds: 20, deadline: healthDeadline) { [backend] in try await backend.machineHealth(machine: nil) }
         if case .success(let health) = answer, Self.localNetworkFails(health), await restartDaemonIfLocalNetworkStale() {
-            answer = await withTimeout(seconds: 20) { [backend] in try await backend.machineHealth(machine: nil) }
+            answer = await withTimeout(seconds: 20, deadline: healthDeadline) { [backend] in try await backend.machineHealth(machine: nil) }
         }
         guard case .success(let health) = answer,
               let check = health.checks.first(where: { $0.id == "machine.local_network" }) else { return }
@@ -1586,7 +1591,8 @@ public final class AppModel {
     private func awaitAccepted(_ create: Task<String, Error>, accepted: CreateAcceptance,
                                pendingId: String) async throws -> String {
         let limit = createAcceptTimeout
-        let first = await withTimeout(seconds: limit) { try await create.value }
+        let deadline = createDeadline
+        let first = await withTimeout(seconds: limit, deadline: deadline) { try await create.value }
         switch first {
         case .success(let id): return id
         case .failure(TimeoutError.timedOut) where !accepted.done:
@@ -1596,7 +1602,7 @@ public final class AppModel {
             // retry goes over the new one under the same create id.
             if let connection = accepted.connection {
                 Task.detached {
-                    _ = await withTimeout(seconds: 30) { try await connection.cancelCreate(createId: pendingId) }
+                    _ = await withTimeout(seconds: 30, deadline: deadline) { try await connection.cancelCreate(createId: pendingId) }
                 }
             }
             Task { @MainActor [weak self] in await self?.reconnectNow(reason: "a create was not taken") }

@@ -96,9 +96,11 @@ It erases:
 - the account's machines (record, live tunnel, team entries, mesh nodes), and
   its id and `email`s from other people's allowlists and viewers;
 - live streams and outstanding tickets (cut; the tickets stay refused for their
-  lifetime by a hash of the id, never the id);
+  lifetime by a hash of the id, never the id). The mesh refuses the account
+  while the erasure runs, and account tokens issued before it afterwards;
 - its devices (deleted, not revoked), device sessions, and its whole audit
-  chain (other accounts' chains are separate and still verify), pairing codes;
+  chain (other accounts' chains are separate and still verify), its phones' push
+  registrations and alert preferences, pairing codes;
 - teams: it leaves every team, a team it solely owns is deleted, a team it owns
   with other members passes to the longest-standing admin (else member),
   invites addressed to its emails or created by it are revoked, and its name
@@ -116,12 +118,12 @@ delete that person in PostHog. The relay logs the account by a short hash only.
 
 ```json
 {"machines":1,"shares_removed":1,"devices":1,"pairing_codes":1,"sessions_cut":2,
- "mesh_nodes":2,"usage":true,"plan_cache":false,"pool":true,"teams":4,"grants":3,
+ "mesh_nodes":2,"push":true,"usage":true,"plan_cache":false,"pool":true,"teams":4,"grants":3,
  "posthog_distinct_id":"relay_0123456789abcdef","complete":true}
 ```
 
 `sessions_cut` is live client connections cut plus device sessions ended;
-`usage`, `plan_cache` and `pool` say whether that store knew the account.
+`push`, `usage`, `plan_cache` and `pool` say whether that store knew the account.
 
 Other accounts' audit logs that name the erased account (its id or any of its
 emails, for example an owner's "shared access" line) are rewritten to say

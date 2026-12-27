@@ -17,15 +17,21 @@ permissions:
 
 jobs:
   guard:
+    # Release Please needs a few minutes after a push; skip the job on push so
+    # GitHub does not allocate a runner, and let the nightly (and manual) runs
+    # check commits since the latest cua-spaces release tag (falling back to the
+    # last 3 days when no tag is reachable).
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          fetch-depth: 300
-      # Release Please needs a few minutes after a push; only the nightly run
-      # (and manual runs) judge the last 3 days.
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
       - name: Check
-        if: github.event_name != 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/check_spaces_release_counts.py --repo "$GITHUB_REPOSITORY" --since "3 days ago"

@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.25.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.0...cua-spacesd-v0.25.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** settle mesh joins and revocations under one lock order ([#10675](https://github.com/trycua/cua/issues/10675)) ([05f2442](https://github.com/trycua/cua/commit/05f24421a12a26740a33c149d9f28dfd07eb7e9d))
+
+## [0.25.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.8...cua-spacesd-v0.25.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628))
+
+### Features
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628)) ([116adc6](https://github.com/trycua/cua/commit/116adc68e7d2311299e45740f2650f03cc4b0697))
+
+
+### Bug Fixes
+
+* **cua-vmm:** trust the host's proxy CA in the built-in Linux runtime ([#10643](https://github.com/trycua/cua/issues/10643)) ([d948d03](https://github.com/trycua/cua/commit/d948d03a665329ce911ead95da6e54da49d037de)), closes [#7964](https://github.com/trycua/cua/issues/7964)
+
 ## [0.24.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.7...cua-spacesd-v0.24.8) (2026-12-27)
 
 

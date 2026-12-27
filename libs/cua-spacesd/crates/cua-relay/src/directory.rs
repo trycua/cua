@@ -584,18 +584,23 @@ impl Directory {
             .insert(record.id.clone(), record);
     }
 
-    /// Looks up every distinct id in `ids` under a single directory lock.
-    pub(crate) fn get_many<'a>(
+    /// The records of the distinct `ids`, without the detached ones
+    /// ([`Self::is_detached`]), under a single directory lock.
+    pub(crate) fn get_attached<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> HashMap<String, MachineRecord> {
         let records = self.records.lock().expect("directory");
         let mut out = HashMap::new();
         for id in ids {
-            if !out.contains_key(id) {
-                if let Some(r) = records.get(id) {
-                    out.insert(id.to_owned(), r.clone());
-                }
+            if out.contains_key(id) {
+                continue;
+            }
+            let attached = records
+                .get(id)
+                .filter(|r| r.host.as_ref().is_none_or(|h| records.contains_key(h)));
+            if let Some(r) = attached {
+                out.insert(id.to_owned(), r.clone());
             }
         }
         out
@@ -813,6 +818,7 @@ mod tests {
             email: email.map(str::to_owned),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),

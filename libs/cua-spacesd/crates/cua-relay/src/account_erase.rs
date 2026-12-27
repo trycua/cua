@@ -12,7 +12,8 @@
 //! - **access**: live streams and outstanding tickets are cut; the tickets
 //!   stay refused for their lifetime by a hash, not by the id;
 //! - **devices**, their sessions and the account's audit chain (other
-//!   accounts' chains are separate and still verify), pairing codes;
+//!   accounts' chains are separate and still verify), its phones' push
+//!   registrations and alert preferences, pairing codes;
 //! - **teams** (leave, delete the ones solely owned, scrub invites and the
 //!   audit log), who-reached-what rows (`grants`), usage and queued
 //!   analytics events, the account's default Space settings and its removed
@@ -44,6 +45,21 @@ const MAX_SUB: usize = 256;
 const MAX_EMAILS: usize = 32;
 
 use crate::ident::tag;
+
+/// Runs `work`, which waits on the disk, off the async workers.
+async fn blocking<T, E>(
+    step: &'static str,
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| failed(step, e))?
+        .map_err(|e| failed(step, e))
+}
 
 fn failed(step: &str, error: impl std::fmt::Display) -> String {
     format!("{step}: {error}")
@@ -94,6 +110,9 @@ pub(crate) async fn erase(
 }
 
 async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::Value, String> {
+    // Until this returns, the mesh lets nobody of the account in. By then
+    // `grants` refuses the account tokens issued before (6. below).
+    let _erasing = relay.mesh.begin_erase(sub);
     // The addresses the caller named plus every one the relay itself holds
     // for the account, found before anything is erased.
     let mut emails: Vec<String> = given.to_vec();
@@ -147,6 +166,7 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
 
     // 2. Machines the account owns.
     let mut machine_ids: Vec<String> = Vec::new();
+    let mut mesh_nodes = 0;
     for record in relay.directory.all() {
         if record.owner.id != sub {
             continue;
@@ -155,7 +175,11 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
             Ok(_) | Err(crate::directory::DirectoryError::NotFound) => {}
             Err(e) => return Err(failed("machines", format!("{e:?}"))),
         }
-        relay.drop_machine(&record.id);
+        mesh_nodes += relay.drop_machine(&record.id);
+        // Spaces other accounts kept on it lose their computer.
+        for child in relay.directory.children_of(&record.id) {
+            relay.drop_machine(&child.id);
+        }
         relay.teams.forget_machine(&record.id);
         machine_ids.push(record.id);
     }
@@ -201,12 +225,27 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         relay.reauthorize(Some(&touched));
     }
 
-    // 6. The stores.
+    // 6. The stores. The mesh goes before the devices: it also refuses the
+    //    account's connects still in progress, so none is recorded in the
+    //    audit log after that is dropped.
+    mesh_nodes += blocking("mesh", {
+        let (mesh, sub, ids) = (relay.mesh.clone(), sub.to_owned(), machine_ids.clone());
+        move || mesh.erase_account(&sub, &ids)
+    })
+    .await?;
+    relay.mesh.changed();
     let devices = relay
         .devices
         .erase_account(sub, emails)
         .await
         .map_err(|e| failed("devices", e))?;
+    let push = match &relay.config.push {
+        Some(push) => {
+            let (hub, sub) = (push.hub.clone(), sub.to_owned());
+            blocking("push", move || hub.registry.erase(&sub)).await?
+        }
+        None => false,
+    };
     let pairing_codes = relay
         .pairing
         .erase_account(sub)
@@ -227,11 +266,6 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         None => false,
     };
     relay.org.erase_account(sub, emails, &machine_ids);
-    let mesh_nodes = relay
-        .mesh
-        .erase_account(sub, &machine_ids)
-        .map_err(|e| failed("mesh", e))?;
-    relay.mesh.changed();
     let spaces_settings = relay
         .spaces
         .erase_account(sub)
@@ -255,6 +289,7 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         "pairing_codes": pairing_codes,
         "sessions_cut": sessions_cut + devices.sessions,
         "mesh_nodes": mesh_nodes,
+        "push": push,
         "usage": usage,
         "plan_cache": plan_cache,
         "pool": pool,

@@ -24,6 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -47,11 +48,40 @@ pub struct HostPortsStatus {
     pub tree_proxy: bool,
 }
 
+/// Bounded retries for ports reported as skipped by the guest daemon so
+/// transient `AddrInUse` races (including older `cua-spacesd` images) recover
+/// without churning healthy ports forever.
+const MAX_SKIPPED_RETRIES: u8 = 3;
+const SKIPPED_RETRY_BACKOFF: [Duration; MAX_SKIPPED_RETRIES as usize] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(45),
+];
+
 /// One Space's session.
 pub(crate) struct HostPortsRun {
     ports: Vec<u16>,
     status: HostPortsStatus,
     task: tokio::task::JoinHandle<()>,
+    skipped_retries: u8,
+    retry_after: Option<Instant>,
+}
+
+fn should_keep_run(
+    same_ports: bool,
+    task_alive: bool,
+    has_skipped: bool,
+    skipped_retries: u8,
+    retry_after: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !same_ports || !task_alive {
+        return false;
+    }
+    if !has_skipped || skipped_retries >= MAX_SKIPPED_RETRIES {
+        return true;
+    }
+    retry_after.is_some_and(|at| now < at)
 }
 
 impl Drop for HostPortsRun {
@@ -196,15 +226,41 @@ impl crate::Spaces {
         }
         let mut table = self.inner.host_ports.lock().await;
         if ports.is_empty() || !running {
-            table.remove(key);
+            let removed = table.remove(key).is_some();
+            // Hold `table` across the stop RPC so a concurrent reconcile for new
+            // ports cannot start and then be torn down by this late stop.
+            if removed
+                && running
+                && let Ok(space) = self.space(key).await
+                && space.supports(FEATURE)
+                && let Ok(client) = space.spacesd()
+                && let Err(e) = client
+                    .tunnel()
+                    .stop_host_ports(pb::StopHostPortsRequest {})
+                    .await
+            {
+                tracing::debug!(space = %key, error = %e, "stop host ports");
+            }
             return Ok(());
         }
-        if table
-            .get(key)
-            .is_some_and(|r| r.ports == ports && !r.task.is_finished())
-        {
-            return Ok(());
-        }
+        let now = Instant::now();
+        let prev_retries = if let Some(r) = table.get(key) {
+            if should_keep_run(
+                r.ports == ports,
+                !r.task.is_finished(),
+                !r.status.at_host_only.is_empty(),
+                r.skipped_retries,
+                r.retry_after,
+                now,
+            ) {
+                return Ok(());
+            }
+            (r.ports == ports && !r.task.is_finished() && !r.status.at_host_only.is_empty())
+                .then(|| r.skipped_retries.saturating_add(1))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         table.remove(key);
         let space = self.space(key).await?;
         if !space.supports(FEATURE) {
@@ -215,12 +271,22 @@ impl crate::Spaces {
         let (status, task) = space
             .publish_host_ports(&ports, proxy.then(|| self.clone()))
             .await?;
+        let (skipped_retries, retry_after) = if status.at_host_only.is_empty() {
+            (0, None)
+        } else {
+            let retry_after = SKIPPED_RETRY_BACKOFF
+                .get(prev_retries as usize)
+                .map(|delay| Instant::now() + *delay);
+            (prev_retries, retry_after)
+        };
         table.insert(
             key.to_string(),
             HostPortsRun {
                 ports,
                 status,
                 task,
+                skipped_retries,
+                retry_after,
             },
         );
         Ok(())
@@ -279,5 +345,27 @@ mod tests {
             "all ports: none at localhost"
         );
         assert!(published_ports(&NetworkSettings::internet()).is_empty());
+    }
+
+    #[test]
+    fn skipped_host_ports_retry_with_bounded_backoff() {
+        let now = Instant::now();
+        let future = Some(now + Duration::from_secs(5));
+        let past = Some(now);
+
+        assert!(should_keep_run(true, true, false, 0, None, now));
+        assert!(!should_keep_run(false, true, false, 0, None, now));
+        assert!(!should_keep_run(true, false, false, 0, None, now));
+
+        assert!(should_keep_run(true, true, true, 0, future, now));
+        assert!(!should_keep_run(true, true, true, 0, past, now));
+        assert!(should_keep_run(
+            true,
+            true,
+            true,
+            MAX_SKIPPED_RETRIES,
+            past,
+            now
+        ));
     }
 }

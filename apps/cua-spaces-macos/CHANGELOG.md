@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.7](https://github.com/trycua/cua/compare/cua-spaces-v0.46.6...cua-spaces-v0.46.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** prevent Move overwrite data loss with atomic swap and safe cross-device relocation ([#10711](https://github.com/trycua/cua/issues/10711)) ([6da94fa](https://github.com/trycua/cua/commit/6da94fa0398e814132a2eadbdb5943f855389fba))
+
 ## [0.46.6](https://github.com/trycua/cua/compare/cua-spaces-v0.46.5...cua-spaces-v0.46.6) (2026-12-27)
 
 

@@ -184,14 +184,7 @@ impl super::backend::Native {
                     )?;
                     crate::input::settle_client(win, CLICK_SETTLE);
                     background_virtual_key(req, &cursor_id, pid, win, "a", &["ctrl"])?;
-                    background_virtual_text(
-                        req,
-                        &cursor_id,
-                        pid,
-                        win,
-                        &value_for_keys,
-                        crate::input::TypePacing::default(),
-                    )?;
+                    background_virtual_text(req, &cursor_id, pid, win, &value_for_keys, 0)?;
                     background_virtual_key(req, &cursor_id, pid, win, "Tab", &[])?;
                     Ok(())
                 })?;

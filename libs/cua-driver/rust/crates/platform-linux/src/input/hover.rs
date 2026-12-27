@@ -26,9 +26,9 @@ use super::*;
 
 /// How long one hover waits for the app to react when the caller gives no
 /// `dwell_ms`: GTK shows a tooltip after about 500 ms, Qt after about 700 ms.
-pub const DEFAULT_HOVER_DWELL_MS: u64 = 900;
+pub(crate) const DEFAULT_HOVER_DWELL_MS: u64 = 900;
 /// The longest dwell a caller may ask for.
-pub const MAX_HOVER_DWELL_MS: u64 = 5_000;
+pub(crate) const MAX_HOVER_DWELL_MS: u64 = 5_000;
 /// After the first new popup is seen, the longest wait for it to paint before
 /// reading it.
 const POPUP_PAINT_SETTLE: Duration = Duration::from_millis(150);
@@ -39,13 +39,8 @@ const MAX_CROP_SIDE: u32 = 640;
 /// without the uinput slave it needs.
 const HOVER_KEY_SUFFIX: &str = ":hover";
 
-/// Result `path` for hovers delivered by the session's XI2 hover master.
-pub const MPX_HOVER_PATH: &str = "mpx_hover_pointer";
-/// Result `path` for a foreground hover that warped the user's real pointer.
-pub const REAL_HOVER_PATH: &str = "real_pointer_hover";
-
 #[derive(Clone, Debug)]
-pub struct VirtualPointerHover {
+pub(crate) struct VirtualPointerHover {
     pub target_window: u64,
     /// Screen coordinates.
     pub x: i32,
@@ -55,28 +50,23 @@ pub struct VirtualPointerHover {
 
 /// A popup the hover opened, with a crop of its pixels.
 #[derive(Clone, Debug)]
-pub struct HoverPopup {
+pub(crate) struct HoverPopup {
     pub popup: PopupWindow,
     pub png: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct HoverObservation {
+pub(crate) struct HoverObservation {
     pub effect: PointerEffect,
     pub popups: Vec<HoverPopup>,
     /// Milliseconds spent between the move and the read.
     pub dwelled_ms: u64,
-    /// The user's core pointer, read before the move and after the read.
-    /// Informational: the driver sent the core pointer no input.
-    pub core_pointer_before: Option<(i32, i32)>,
-    pub core_pointer_after: Option<(i32, i32)>,
     /// Which pointer carried the hover: its XI2 device id, or None when the
     /// real pointer did.
     pub hover_device_id: Option<i32>,
-    pub path: &'static str,
 }
 
-pub fn hover_key(cursor_id: &str) -> String {
+pub(crate) fn hover_key(cursor_id: &str) -> String {
     format!("{cursor_id}{HOVER_KEY_SUFFIX}")
 }
 
@@ -84,27 +74,6 @@ pub fn clamp_dwell(dwell_ms: Option<u64>) -> u64 {
     dwell_ms
         .unwrap_or(DEFAULT_HOVER_DWELL_MS)
         .clamp(50, MAX_HOVER_DWELL_MS)
-}
-
-fn core_pointer_position(display: *mut x11::xlib::Display) -> Option<(i32, i32)> {
-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-    let (mut root_ret, mut child_ret) = (0, 0);
-    let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
-    let mut mask = 0u32;
-    let ok = unsafe {
-        x11::xlib::XQueryPointer(
-            display,
-            root,
-            &mut root_ret,
-            &mut child_ret,
-            &mut rx,
-            &mut ry,
-            &mut wx,
-            &mut wy,
-            &mut mask,
-        )
-    };
-    (ok != 0).then_some((rx, ry))
 }
 
 /// Take (or reuse) the session's hover master pair. No uinput slave.
@@ -238,7 +207,7 @@ fn dwell_and_observe(
 /// master pointer. The user's pointer, focus and stacking are not touched.
 /// Refuses (typed [`TargetOccluded`] / [`PointOutsideWindow`]) when another
 /// toplevel covers the point or the point is outside the window.
-pub fn send_virtual_pointer_hover(
+pub(crate) fn send_virtual_pointer_hover(
     req: Request<'_>,
     cursor_id: &str,
     hover: &VirtualPointerHover,
@@ -291,7 +260,7 @@ fn warp_real_pointer(
 /// Foreground hover: warp the user's REAL pointer (XTEST) to the point, then
 /// dwell and observe. This moves the pointer the user is using; it is the
 /// explicit `delivery_mode:"foreground"` escalation, never a fallback.
-pub fn send_real_pointer_hover(
+pub(crate) fn send_real_pointer_hover(
     req: Request<'_>,
     hover: &VirtualPointerHover,
 ) -> Result<HoverObservation> {
@@ -319,7 +288,6 @@ fn observe_hover(
     warp: impl Fn(i32, i32) -> Result<()>,
 ) -> Result<HoverObservation> {
     // The approach can already reveal a hover-only control.
-    let core_before = core_pointer_position(display);
     let before = PointerObservation::read(
         display,
         probe,
@@ -347,14 +315,7 @@ fn observe_hover(
         effect,
         popups,
         dwelled_ms,
-        core_pointer_before: core_before,
-        core_pointer_after: core_pointer_position(display),
         hover_device_id,
-        path: if hover_device_id.is_some() {
-            MPX_HOVER_PATH
-        } else {
-            REAL_HOVER_PATH
-        },
     })
 }
 

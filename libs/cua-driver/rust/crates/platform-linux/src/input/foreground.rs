@@ -49,12 +49,12 @@ use x11rb::COPY_DEPTH_FROM_PARENT;
 
 /// Error-code prefixes carried in the `anyhow` message (`<code>: <detail>`)
 /// so tool handlers can attach a structured `code` without a bespoke error type.
-pub const CODE_UNAVAILABLE: &str = "foreground_unavailable";
-pub const CODE_TIMEOUT: &str = "foreground_timeout";
+pub(crate) const CODE_UNAVAILABLE: &str = "foreground_unavailable";
+pub(crate) const CODE_TIMEOUT: &str = "foreground_timeout";
 
 /// Where the input focus was after the body ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusAfter {
+pub(crate) enum FocusAfter {
     /// Inside the target toplevel.
     Target,
     /// Inside another toplevel owned by the same process (a dialog opened or
@@ -98,7 +98,7 @@ impl FocusAfter {
 
 /// Tunables for one foreground transaction.
 #[derive(Clone, Copy, Debug)]
-pub struct ForegroundOptions {
+pub(crate) struct ForegroundOptions {
     /// How long to wait for the WM to confirm activation + input focus.
     pub settle: Duration,
     /// Whether the body injects keyboard input. Keyboard delivery is routed by
@@ -134,13 +134,7 @@ impl ForegroundOptions {
 
 /// What the transaction observed; surfaced in tool structured content.
 #[derive(Clone, Debug)]
-pub struct ForegroundReport {
-    /// The target was already active and focused; no activation was sent.
-    pub already_active: bool,
-    /// Activation had to be re-sent once before the WM confirmed it.
-    pub retried_activation: bool,
-    /// Milliseconds from start until activation + focus were confirmed.
-    pub confirm_ms: u64,
+pub(crate) struct ForegroundReport {
     /// Focus location after the body.
     pub focus_after: FocusAfter,
     /// Toplevels of the target's process (managed windows and popup menus)
@@ -167,34 +161,14 @@ pub struct ForegroundReport {
 }
 
 impl ForegroundReport {
-    pub fn to_json(&self) -> serde_json::Value {
-        let mut v = serde_json::json!({
-            "activated": !self.already_active,
-            "retried_activation": self.retried_activation,
-            "confirm_ms": self.confirm_ms,
-            "focus_after": self.focus_after.as_str(),
-        });
-        if let Some(change) = &self.window_change {
-            v["window_change"] = serde_json::json!(change);
-        }
-        if let Some(pid) = self.menu_open {
-            v["focus_outcome"] = serde_json::json!("menu_open");
-            v["grab_held_by"] = serde_json::json!(pid);
-        }
-        if self.keyboard_grabbed {
-            v["keyboard_grab"] = serde_json::json!("unattributed");
-        }
-        v
-    }
-
     /// [`menu_open_note`] for this report.
-    pub fn focus_note(&self) -> String {
+    pub(crate) fn focus_note(&self) -> String {
         menu_open_note(self.menu_open)
     }
 
     /// Focus is proven to have stayed inside the target process after the
     /// body ran (the target toplevel itself, or a dialog/popup it owns).
-    pub fn focus_kept(&self) -> bool {
+    pub(crate) fn focus_kept(&self) -> bool {
         matches!(self.focus_after, FocusAfter::Target | FocusAfter::SamePid)
     }
 
@@ -205,7 +179,7 @@ impl ForegroundReport {
     /// target process. No change confirms keys sent while a keyboard grab
     /// of unknown owner routed them: the target's windows may change on
     /// their own while the keys went to the grab's owner.
-    pub fn window_change_confirms(&self) -> bool {
+    pub(crate) fn window_change_confirms(&self) -> bool {
         !self.keyboard_grabbed
             && self.window_change.is_some()
             && (self.window_change_owned || self.focus_kept())
@@ -215,7 +189,7 @@ impl ForegroundReport {
 /// A sentence for the tool's text when a foreground action left the target
 /// focused because pid `menu_open` mapped a popup during it; empty
 /// otherwise. A new popup is read as a menu: its grab is not probed.
-pub fn menu_open_note(menu_open: Option<u32>) -> String {
+pub(crate) fn menu_open_note(menu_open: Option<u32>) -> String {
     menu_open
         .map(|pid| {
             format!(
@@ -961,8 +935,6 @@ fn await_keyboard_readiness(
 
 struct ConfirmOutcome {
     confirmed: bool,
-    already_active: bool,
-    retried: bool,
     elapsed: Duration,
     active_after: Window,
     focus_within: bool,
@@ -991,7 +963,6 @@ fn confirm_phase(
 ) -> Result<ConfirmOutcome> {
     let start = Instant::now();
     let prior = x.active_window().unwrap_or(0);
-    let mut retried = false;
     let ready = |already_active: bool| -> Option<String> {
         if !keyboard {
             return None;
@@ -1021,8 +992,6 @@ fn confirm_phase(
         };
         return Ok(ConfirmOutcome {
             confirmed: true,
-            already_active: true,
-            retried: false,
             elapsed: start.elapsed(),
             active_after: target,
             focus_within: true,
@@ -1042,7 +1011,6 @@ fn confirm_phase(
         .wait_focus(target, retry_at, || held().then_some(()))
         .is_some();
     if !got_focus && Instant::now() < deadline {
-        retried = true;
         x.request_activation(req, target, x.active_window().unwrap_or(0), deadline)?;
         got_focus = x
             .wait_focus(target, deadline, || held().then_some(()))
@@ -1056,8 +1024,6 @@ fn confirm_phase(
     };
     Ok(ConfirmOutcome {
         confirmed: got_focus,
-        already_active: false,
-        retried,
         elapsed: start.elapsed(),
         active_after: x.active_window().unwrap_or(0),
         focus_within: x.focus_is_within(target),
@@ -1111,12 +1077,11 @@ fn post_check(
 
 /// The target window confirmed active and focused, with the target
 /// process's window set read before the body for [`Activated::report`].
-pub struct Activated {
+pub(crate) struct Activated {
     x: X11,
     keyboard_grabbed: bool,
     target: Window,
     target_pid: Option<u32>,
-    outcome: ConfirmOutcome,
     windows_before: Vec<WindowEntry>,
 }
 
@@ -1124,7 +1089,7 @@ pub struct Activated {
 /// focus within `opts.settle`, capped by the action's deadline. Returns `foreground_unavailable` (no input
 /// sent) when the WM never confirms, and `foreground_timeout` when the X
 /// server stops answering.
-pub fn activate(
+pub(crate) fn activate(
     req: Request<'_>,
     xid: u64,
     opts: ForegroundOptions,
@@ -1191,7 +1156,6 @@ pub fn activate(
         keyboard_grabbed,
         target,
         target_pid,
-        outcome,
         windows_before,
     })
 }
@@ -1199,7 +1163,7 @@ pub fn activate(
 /// Whether `xid` currently holds core input focus (and `_NET_ACTIVE_WINDOW`
 /// when an EWMH window manager is present). Returns `false` if the display
 /// cannot be reached or `xid` is out of range.
-pub fn is_active_and_focused(xid: u64) -> bool {
+pub(crate) fn is_active_and_focused(xid: u64) -> bool {
     let Ok(target) = Window::try_from(xid) else {
         return false;
     };
@@ -1214,7 +1178,7 @@ pub fn is_active_and_focused(xid: u64) -> bool {
 /// for the target client to finish processing the focus change before
 /// returning. When no EWMH window manager is present, confirms only core input
 /// focus and client readiness so headless displays without a WM still succeed.
-pub fn confirm_persistent_activation(
+pub(crate) fn confirm_persistent_activation(
     xid: u64,
     prior: Option<u64>,
     was_focused: bool,
@@ -1302,13 +1266,9 @@ impl Activated {
             keyboard_grabbed,
             target,
             target_pid,
-            outcome,
             windows_before,
         } = self;
         let mut report = ForegroundReport {
-            already_active: outcome.already_active,
-            retried_activation: outcome.retried,
-            confirm_ms: outcome.elapsed.as_millis() as u64,
             focus_after: FocusAfter::Unknown,
             window_change_owned: false,
             window_change: None,
@@ -1532,35 +1492,20 @@ mod tests {
     }
 
     #[test]
-    fn report_json_shape() {
+    fn only_an_open_menu_leaves_a_note_about_focus() {
         let report = ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 3,
             focus_after: FocusAfter::SamePid,
             window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
             window_change_owned: false,
             menu_open: None,
             keyboard_grabbed: false,
         };
-        let json = report.to_json();
-        assert_eq!(json["activated"], false);
-        assert_eq!(json["focus_after"], "same_pid");
-        assert_eq!(json["confirm_ms"], 3);
-        assert_eq!(
-            json["window_change"],
-            "appeared: popup window 7 (200x300 at 1,2)"
-        );
         assert!(report.focus_kept());
-        assert!(json.get("focus_outcome").is_none());
         assert!(report.focus_note().is_empty());
         let menu = ForegroundReport {
             menu_open: Some(42),
             ..report
         };
-        let json = menu.to_json();
-        assert_eq!(json["focus_outcome"], "menu_open");
-        assert_eq!(json["grab_held_by"], 42);
         assert!(menu
             .focus_note()
             .contains("left focused because a menu is open"));
@@ -1681,26 +1626,6 @@ mod tests {
     }
 
     #[test]
-    fn report_names_the_keyboard_grab() {
-        let report = ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 0,
-            focus_after: FocusAfter::Target,
-            window_change: None,
-            window_change_owned: false,
-            menu_open: None,
-            keyboard_grabbed: true,
-        };
-        assert_eq!(report.to_json()["keyboard_grab"], "unattributed");
-        let free = ForegroundReport {
-            keyboard_grabbed: false,
-            ..report
-        };
-        assert!(free.to_json().get("keyboard_grab").is_none());
-    }
-
-    #[test]
     fn unavailable_display_is_structured() {
         let display = crate::test_env::unreachable_x11_display();
         let result = activate(
@@ -1723,31 +1648,20 @@ mod tests {
 #[cfg(test)]
 mod grab_probe_tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use crate::test_env::{self, Xvfb};
     use x11rb::wrapper::ConnectionExt as _;
 
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    fn start_xvfb() -> (Server, String) {
-        let mut server = Server(
-            Command::new("Xvfb")
-                .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("install xvfb to run the keyboard grab probe tests"),
-        );
-        let mut number = String::new();
-        BufReader::new(server.0.stdout.take().unwrap())
-            .read_line(&mut number)
+    /// Focus `target` and publish it as active, as a window manager would.
+    fn make_active(conn: &RustConnection, root: Window, target: Window) {
+        let active = intern(conn, b"_NET_ACTIVE_WINDOW");
+        conn.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[target])
+            .unwrap()
+            .check()
             .unwrap();
-        (server, format!(":{}", number.trim()))
+        conn.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
     }
 
     fn window(conn: &RustConnection, root: Window, override_redirect: bool) -> Window {
@@ -1812,27 +1726,13 @@ mod grab_probe_tests {
     #[test]
     #[ignore = "starts its own Xvfb"]
     fn a_foreign_keyboard_grab_refuses_keys_to_the_focused_target() {
-        let (_server, display) = start_xvfb();
-        let _env = crate::test_env::x11_display(&display);
-        let (app, screen) = RustConnection::connect(Some(&display)).unwrap();
-        let root = app.setup().roots[screen].root;
+        let server = Xvfb::start();
+        let _env = test_env::x11_display(&server.display);
+        let (app, root) = server.connect();
         let target = window(&app, root, false);
         // No window manager: publish the target as active and focus it, so
         // the transaction takes its already-active path, as in the issue.
-        let active = app
-            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
-            .unwrap()
-            .reply()
-            .unwrap()
-            .atom;
-        app.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[target])
-            .unwrap()
-            .check()
-            .unwrap();
-        app.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
-            .unwrap()
-            .check()
-            .unwrap();
+        make_active(&app, root, target);
         while app.poll_for_event().unwrap().is_some() {}
 
         // A free keyboard: keys go through, and the probe took no grab, so
@@ -1845,7 +1745,7 @@ mod grab_probe_tests {
         assert!(focus_events.is_empty(), "{focus_events:?}");
 
         // Another client's popup holds the grab: refused, no input sent.
-        let (other, _) = RustConnection::connect(Some(&display)).unwrap();
+        let (other, _) = server.connect();
         let popup = grab_from_popup(&other, root);
         let refusal = keyboard_outcome(target).unwrap_err();
         assert_eq!(error_code(&refusal), Some(CODE_UNAVAILABLE), "{refusal}");
@@ -1892,10 +1792,9 @@ mod grab_probe_tests {
             Arc, Mutex,
         };
 
-        let (_server, display) = start_xvfb();
-        let _env = crate::test_env::x11_display(&display);
-        let (app, screen) = RustConnection::connect(Some(&display)).unwrap();
-        let root = app.setup().roots[screen].root;
+        let server = Xvfb::start();
+        let _env = test_env::x11_display(&server.display);
+        let (app, root) = server.connect();
         let prior = window(&app, root, false);
         let target = window(&app, root, false);
         let active = intern(&app, b"_NET_ACTIVE_WINDOW");
@@ -1921,7 +1820,7 @@ mod grab_probe_tests {
             .unwrap();
         while app.poll_for_event().unwrap().is_some() {}
 
-        let (wm, _) = RustConnection::connect(Some(&display)).unwrap();
+        let (wm, _) = server.connect();
         wm.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
@@ -1940,20 +1839,7 @@ mod grab_probe_tests {
             while !wm_stop.load(Ordering::SeqCst) && Instant::now() < limit {
                 if let Some(Event::ClientMessage(msg)) = wm.poll_for_event().unwrap() {
                     if msg.type_ == active && msg.window == target {
-                        wm.change_property32(
-                            PropMode::REPLACE,
-                            root,
-                            active,
-                            AtomEnum::WINDOW,
-                            &[target],
-                        )
-                        .unwrap()
-                        .check()
-                        .unwrap();
-                        wm.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
-                            .unwrap()
-                            .check()
-                            .unwrap();
+                        make_active(&wm, root, target);
                         desktop().publish(cua_driver_core::desktop_state::Event::Focus(
                             cua_driver_core::desktop_state::Window {
                                 id: u64::from(target),
@@ -2031,12 +1917,10 @@ mod grab_probe_tests {
     #[test]
     #[ignore = "starts its own Xvfb"]
     fn keyboard_activation_refuses_unresponsive_ping_and_pointer_skips_it() {
-        let (_server, display) = start_xvfb();
-        let _env = crate::test_env::x11_display(&display);
-        let (app, screen) = RustConnection::connect(Some(&display)).unwrap();
-        let root = app.setup().roots[screen].root;
+        let server = Xvfb::start();
+        let _env = test_env::x11_display(&server.display);
+        let (app, root) = server.connect();
         let target = window(&app, root, false);
-        let active = intern(&app, b"_NET_ACTIVE_WINDOW");
         let protocols = intern(&app, b"WM_PROTOCOLS");
         let ping = intern(&app, b"_NET_WM_PING");
         app.change_property32(
@@ -2049,14 +1933,7 @@ mod grab_probe_tests {
         .unwrap()
         .check()
         .unwrap();
-        app.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[target])
-            .unwrap()
-            .check()
-            .unwrap();
-        app.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
-            .unwrap()
-            .check()
-            .unwrap();
+        make_active(&app, root, target);
 
         let pointer_started = Instant::now();
         let pointer = activate(
@@ -2084,13 +1961,11 @@ mod grab_probe_tests {
     #[test]
     #[ignore = "starts its own Xvfb"]
     fn keyboard_activation_waits_for_net_wm_state_focused_when_advertised() {
-        let (_server, display) = start_xvfb();
-        let _env = crate::test_env::x11_display(&display);
-        let (app, screen) = RustConnection::connect(Some(&display)).unwrap();
-        let root = app.setup().roots[screen].root;
+        let server = Xvfb::start();
+        let _env = test_env::x11_display(&server.display);
+        let (app, root) = server.connect();
         let target = window(&app, root, false);
         let supported = intern(&app, b"_NET_SUPPORTED");
-        let active = intern(&app, b"_NET_ACTIVE_WINDOW");
         let wm_state = intern(&app, b"_NET_WM_STATE");
         let focused = intern(&app, b"_NET_WM_STATE_FOCUSED");
         app.change_property32(
@@ -2103,16 +1978,9 @@ mod grab_probe_tests {
         .unwrap()
         .check()
         .unwrap();
-        app.change_property32(PropMode::REPLACE, root, active, AtomEnum::WINDOW, &[target])
-            .unwrap()
-            .check()
-            .unwrap();
-        app.set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
-            .unwrap()
-            .check()
-            .unwrap();
+        make_active(&app, root, target);
 
-        let (wm, _) = RustConnection::connect(Some(&display)).unwrap();
+        let (wm, _) = server.connect();
         let publisher = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
             wm.change_property32(

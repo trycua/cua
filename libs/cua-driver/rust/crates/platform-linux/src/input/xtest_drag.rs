@@ -241,12 +241,13 @@ pub(crate) fn send_gtk3_drag(
     // Reject invalid endpoints before any arithmetic on untrusted coordinates.
     check_point(&x, target, start.0, start.1)?;
     check_point(&x, target, end.0, end.1)?;
-    let path = DragPath::new(&drag.path)?;
     let steps = drag.steps.max(1);
-    let points = (0..=steps).map(|i| path.pixel(i as f64 / steps as f64));
+    let points = (0..=steps)
+        .map(|step| path_pixel(&drag.path, step, steps))
+        .collect::<Result<Vec<_>>>()?;
     // Refuse a covered drop before generating even a press. Recheck while
     // moving in case the user brings a window across the path.
-    for (px, py) in points.clone().skip(1).take(steps - 1) {
+    for (px, py) in points.iter().copied().skip(1).take(steps - 1) {
         check_point(&x, target, px, py)?;
     }
     let event_base = button_base(&x.conn)?;
@@ -284,7 +285,7 @@ pub(crate) fn send_gtk3_drag(
     pointer.check(start)?;
     req.pause(Duration::from_millis(40));
     let delay = Duration::from_millis(drag.duration_ms / steps as u64);
-    for point in points.skip(1) {
+    for point in points.into_iter().skip(1) {
         // TargetOccluded promises no input was sent. That is only true
         // before the press. Once held, report interruption without retry.
         check_point(&x, target, point.0, point.1).map_err(|_| {

@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// One indexed element as the last `get_window_state` snapshot saw it.
 #[derive(Debug, Clone)]
-pub struct CachedElement {
+pub(crate) struct CachedElement {
     /// Opaque AT-SPI path hash (legacy `element_key`).
     pub key: u64,
     /// Proven identity (unique bus owner + owning frame): what an indexed
@@ -38,9 +38,6 @@ pub struct CachedElement {
     /// D-Bus address for the cached fast paths (same object as `identity`).
     pub object_ref: Option<ObjectRef>,
     pub role: String,
-    /// The snapshot read the node as disabled. A disabled control is indexed
-    /// so its state can be read, but a point hit never picks it.
-    pub disabled: bool,
     /// The node lives inside an embedded web document (bounds need the
     /// document origin, which only a walk resolves).
     pub in_web_content: bool,
@@ -122,23 +119,18 @@ impl Elements {
             },
             object_ref: bus.zip(object).map(|(bus, path)| ObjectRef { bus, path }),
             role: role?,
-            disabled: row.disabled,
             in_web_content: row.in_web_content,
             bounds: row.bounds,
         })
     }
 }
 
-pub struct AtspiSnapshot(Elements);
+pub(crate) struct AtspiSnapshot(Elements);
 
 impl AtspiSnapshot {
-    pub fn from_nodes(nodes: &[AtspiNode]) -> Self {
-        Self::from_nodes_with_bounds(nodes, &[])
-    }
-
     /// `bounds` are the screen frames the same walk produced, keyed by
     /// element_index.
-    pub fn from_nodes_with_bounds(
+    pub(crate) fn from_nodes_with_bounds(
         nodes: &[AtspiNode],
         bounds: &[(usize, i32, i32, u32, u32)],
     ) -> Self {
@@ -156,15 +148,7 @@ impl SnapshotPayload for AtspiSnapshot {
     }
 }
 
-pub type Snapshots = Observations<AtspiSnapshot>;
-
-/// The element at `idx` in the newest snapshot of (pid, xid); with
-/// `xid == None`, in the newest snapshot of any window of `pid`.
-pub(crate) fn cached_element(pid: u32, xid: Option<u64>, idx: usize) -> Option<CachedElement> {
-    with_newest_rows(pid as i32, xid, |snapshot: &AtspiSnapshot| {
-        snapshot.0.find(idx)
-    })
-}
+pub(crate) type Snapshots = Observations<AtspiSnapshot>;
 
 /// Hit-test a *screen* point against the cached frames of (pid, xid): the
 /// smallest covering real actuator wins, then a passive label. Returns the
@@ -210,7 +194,6 @@ pub(crate) fn registered_store(runtime: &str) -> std::sync::Arc<Observations<Ats
 mod tests {
     use super::*;
     use cua_driver_core::element_token::{token_for, ResolvedElement};
-    use cua_driver_core::observations::{FrameUpdate, Rows};
 
     fn node(index: usize) -> AtspiNode {
         node_with_role(index, "button")
@@ -226,9 +209,7 @@ mod tests {
             expanded: None,
             enabled: None,
             selected: None,
-            focused: None,
             description: None,
-            document_uri: None,
             actions: Vec::new(),
             element_key: 999,
             identity: Some(AtspiIdentity {
@@ -250,7 +231,11 @@ mod tests {
     #[test]
     fn sparse_application_indices_are_members_not_dense_offsets_or_native_keys() {
         let cache = Snapshots::new();
-        let id = cache.publish(42, 7, AtspiSnapshot::from_nodes(&[node(11), node(7)]));
+        let id = cache.publish(
+            42,
+            7,
+            AtspiSnapshot::from_nodes_with_bounds(&[node(11), node(7)], &[]),
+        );
         for index in [7, 11] {
             let resolved = cache
                 .resolve(
@@ -276,7 +261,8 @@ mod tests {
     fn duplicate_and_unindexed_nodes_do_not_create_members() {
         let mut unindexed = node(8);
         unindexed.element_index = None;
-        let payload = AtspiSnapshot::from_nodes(&[node(11), unindexed, node(7), node(11)]);
+        let payload =
+            AtspiSnapshot::from_nodes_with_bounds(&[node(11), unindexed, node(7), node(11)], &[]);
         assert_eq!(payload.len(), 2);
         assert_eq!(payload.retain(7).unwrap().identity.path, "/node/7");
         assert_eq!(payload.retain(11).unwrap().identity.path, "/node/11");
@@ -288,7 +274,7 @@ mod tests {
     fn unproven_identity_is_discovery_only() {
         let mut unproven = node(3);
         unproven.identity = None;
-        let payload = AtspiSnapshot::from_nodes(&[unproven, node(4)]);
+        let payload = AtspiSnapshot::from_nodes_with_bounds(&[unproven, node(4)], &[]);
         assert_eq!(payload.len(), 1);
         assert!(payload.retain(3).is_none());
     }
@@ -296,10 +282,18 @@ mod tests {
     #[test]
     fn reordered_live_index_cannot_retarget_an_observed_control() {
         let cache = Snapshots::new();
-        let observed = cache.publish(42, 7, AtspiSnapshot::from_nodes(&[node(5)]));
+        let observed = cache.publish(
+            42,
+            7,
+            AtspiSnapshot::from_nodes_with_bounds(&[node(5)], &[]),
+        );
         let mut replacement = node(5);
         replacement.identity.as_mut().unwrap().path = "/node/replacement".into();
-        let current = cache.publish(42, 7, AtspiSnapshot::from_nodes(&[replacement]));
+        let current = cache.publish(
+            42,
+            7,
+            AtspiSnapshot::from_nodes_with_bounds(&[replacement], &[]),
+        );
 
         // The former observation is invalidated rather than resolving index 5
         // to the replacement. The current token retains the replacement's own
@@ -324,8 +318,16 @@ mod tests {
     #[test]
     fn replacement_retires_old_linux_membership() {
         let cache = Snapshots::new();
-        let old = cache.publish(42, 7, AtspiSnapshot::from_nodes(&[node(7), node(11)]));
-        let fresh = cache.publish(42, 7, AtspiSnapshot::from_nodes(&[node(3)]));
+        let old = cache.publish(
+            42,
+            7,
+            AtspiSnapshot::from_nodes_with_bounds(&[node(7), node(11)], &[]),
+        );
+        let fresh = cache.publish(
+            42,
+            7,
+            AtspiSnapshot::from_nodes_with_bounds(&[node(3)], &[]),
+        );
         for index in [7, 11] {
             let refusal = cache
                 .resolve(
@@ -363,7 +365,7 @@ mod tests {
     #[test]
     fn empty_linux_snapshot_has_no_element_zero() {
         let cache = Snapshots::new();
-        let id = cache.publish(42, 7, AtspiSnapshot::from_nodes(&[]));
+        let id = cache.publish(42, 7, AtspiSnapshot::from_nodes_with_bounds(&[], &[]));
         assert!(cache
             .resolve(
                 42,
@@ -382,7 +384,6 @@ mod tests {
             &nodes,
             &[(0, 0, 0, 500, 500), (1, 100, 100, 50, 20)],
         );
-        assert!(snapshot.retain(1).unwrap().disabled);
         let store = registered_store("disabled-hit-test");
         store.publish(pid as i32, 77, snapshot);
         let (idx, _) = hit_test(pid, 77, 110, 110).expect("hit");
@@ -415,12 +416,5 @@ mod tests {
             Some("/node/1")
         );
         assert!(hit_test(pid, 77, 900, 900).is_none());
-        // Index lookup without an xid falls back to any snapshot for the pid.
-        assert_eq!(cached_element(pid, None, 2).unwrap().role, "label");
-        assert!(cached_element(pid, Some(78), 2).is_none());
-        // A walk that could not be tied to the window leaves nothing to act on.
-        let frame = FrameUpdate::Omitted { geometry: None };
-        store.record_read(pid as i32, 77, None, Rows::Retire, frame);
-        assert!(cached_element(pid, None, 0).is_none());
     }
 }

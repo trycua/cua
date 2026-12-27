@@ -34,9 +34,9 @@ use std::time::{Duration, Instant};
 /// guard is independent of the host's evidence/observation budget.
 const MENU_GUARD: Duration = Duration::from_millis(220);
 /// How long a window the action created may take to be mapped.
-pub const MAPPING_GUARD: Duration = Duration::from_millis(900);
+pub(crate) const MAPPING_GUARD: Duration = Duration::from_millis(900);
 /// How long a focus or stacking request may take to read back.
-pub const RESTORE_LIMIT: Duration = Duration::from_millis(100);
+pub(crate) const RESTORE_LIMIT: Duration = Duration::from_millis(100);
 /// Fallback poll interval while waiting for an async launcher to map its
 /// window or move focus. The desktop event stream wakes the wait earlier.
 const ASYNC_WAIT_POLL: Duration = Duration::from_millis(25);
@@ -92,7 +92,7 @@ pub trait SavedFocus {
 
 /// What a finished action owes the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owed {
+pub(crate) enum Owed {
     /// A background action: undo an intrusion, but leave a window the target
     /// application opened over its own focus.
     Intrusion,
@@ -274,7 +274,7 @@ fn user_activity_after_input(background: bool, elapsed: Duration, idle: Option<D
 /// focus drift, a new window, or closure of the prior window. Used after an
 /// asynchronous launcher returns before its handler's window opens. Callers
 /// crossing a blocking worker resolve `wait_until` on the originating task.
-pub fn restore_if_changed<S: SavedFocus>(
+pub(crate) fn restore_if_changed<S: SavedFocus>(
     saved: &S,
     target_pid: Option<u32>,
     wait_until: Option<Instant>,
@@ -301,7 +301,7 @@ pub fn restore_if_changed<S: SavedFocus>(
 
 /// The process whose popup opened after a foreground action on `target`, or
 /// `None` once the focus left `target` or no popup appeared in time.
-pub fn popup_after<S: SavedFocus>(saved: &S, target: Window) -> Option<u32> {
+pub(crate) fn popup_after<S: SavedFocus>(saved: &S, target: Window) -> Option<u32> {
     let native = S::Native::open().ok()?;
     let pid = known(target.pid);
     let mut popup = None;
@@ -348,7 +348,7 @@ fn restore_late_dialog<S: SavedFocus>(saved: &S, target: Window, dialog: Window)
 }
 
 /// Focus an action holds on loan from the user.
-pub struct Borrowed<S> {
+pub(crate) struct Borrowed<S> {
     pub worker: Worker,
     /// Only a single borrowed call needs the saved focus, for an immediate
     /// menu report.
@@ -361,7 +361,7 @@ pub struct Borrowed<S> {
 /// failed activation, cancelled batches and dialogs arriving after handback.
 /// `capture` reads the focus to give back, when `restore_prior` asks for it
 /// and this request does not already hold `target`.
-pub fn borrow<S: SavedFocus + Send + Sync + 'static>(
+pub(crate) fn borrow<S: SavedFocus + Send + Sync + 'static>(
     target: Window,
     restore_prior: bool,
     capture: impl FnOnce() -> Result<S>,
@@ -410,7 +410,7 @@ pub fn borrow<S: SavedFocus + Send + Sync + 'static>(
 /// after it opened a popup or let the app take the focus must still give the
 /// focus back. The body's error still propagates; the guard only adds its
 /// report on success. `until` caps the wait for a window still being mapped.
-pub fn guard_background<S: SavedFocus + Send + Sync + 'static, T>(
+pub(crate) fn guard_background<S: SavedFocus + Send + Sync + 'static, T>(
     saved: S,
     native: &S::Native,
     target: Window,
@@ -493,7 +493,7 @@ fn handback_wait(release: Release, prior_closed: bool, input_moved: bool) -> Dur
 
 /// A window of the target application that appeared or took the focus.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SameAppWindow {
+pub(crate) struct SameAppWindow {
     pub window: u64,
     pub title: String,
     /// It received the desktop focus (else it was merely mapped).
@@ -517,7 +517,7 @@ pub struct FocusGuardReport {
     pub grab_held_by: Option<u32>,
     /// The target application opened (and possibly focused) one of its own
     /// windows; the guard left it alone.
-    pub same_app_window: Option<SameAppWindow>,
+    pub(crate) same_app_window: Option<SameAppWindow>,
     /// The window that held the focus before the action no longer exists
     /// (the action closed a dialog); there is nothing to restore to, the
     /// focus went to `same_app_window` / wherever the WM put it.
@@ -577,7 +577,7 @@ impl FocusGuardReport {
     }
 
     /// Publish the report beside the facts of a call or refusal.
-    pub fn add_to(&self, fields: &mut serde_json::Value) {
+    pub(crate) fn add_to(&self, fields: &mut serde_json::Value) {
         for (key, value) in self.to_json().as_object().into_iter().flatten() {
             fields[key] = value.clone();
         }

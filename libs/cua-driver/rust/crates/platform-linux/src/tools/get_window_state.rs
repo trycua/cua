@@ -1459,9 +1459,7 @@ mod get_window_state_actions_tests {
             expanded: None,
             enabled: Some(true),
             selected: None,
-            focused: None,
             description: None,
-            document_uri: None,
             actions,
             element_key: 1,
             identity: None,
@@ -1536,8 +1534,11 @@ mod get_window_state_actions_tests {
         assert_eq!(entry["element_index"], 1);
         assert!(entry.get("element_token").is_none());
         assert!(
-            crate::atspi::snapshot::AtspiSnapshot::from_nodes(std::slice::from_ref(&unproven))
-                .is_empty()
+            crate::atspi::snapshot::AtspiSnapshot::from_nodes_with_bounds(
+                std::slice::from_ref(&unproven),
+                &[]
+            )
+            .is_empty()
         );
 
         let mut proven = unproven;
@@ -1549,9 +1550,11 @@ mod get_window_state_actions_tests {
         });
         let entry = proven.row(None).element(Some(7)).unwrap();
         assert_eq!(entry["element_token"], "s00000007:1");
-        assert!(crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[proven])
-            .retain(1)
-            .is_some());
+        assert!(
+            crate::atspi::snapshot::AtspiSnapshot::from_nodes_with_bounds(&[proven], &[])
+                .retain(1)
+                .is_some()
+        );
     }
 
     #[test]

@@ -27,7 +27,7 @@ use cua_driver_core::action_record::ActionTransport;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply};
 
 /// Structured `path` reported for a delivery through the virtual master keyboard.
-pub const MPX_UINPUT_PATH: &str = "mpx_uinput";
+pub(crate) const MPX_UINPUT_PATH: &str = "mpx_uinput";
 /// evdev keycodes are X keycodes minus this offset (X reserves 0..=7).
 const X_KEYCODE_OFFSET: u16 = 8;
 /// Highest evdev key code the uinput keyboard advertises (KEY_* range below
@@ -44,7 +44,7 @@ fn slave_keyboard_name(master_name: &str) -> String {
 
 /// The keyboard route needs exactly what the MPX pointer route needs: a real
 /// Xorg with udev/libinput hotplug and a writable `/dev/uinput`.
-pub fn real_keyboard_input_available() -> bool {
+pub(crate) fn real_keyboard_input_available() -> bool {
     real_pointer_input_available()
 }
 
@@ -250,7 +250,7 @@ impl KeyboardDeliveryReport {
 
     /// How the keys travelled, for the tool text: the virtual master
     /// keyboard, or the core keyboard under the target's own popup grab.
-    pub fn route_phrase(&self) -> String {
+    pub(crate) fn route_phrase(&self) -> String {
         match &self.grab_popup {
             Some(popup) => format!(
                 "on the core keyboard, which the target's own {} holds grabbed (path={}; \
@@ -272,7 +272,7 @@ impl KeyboardDeliveryReport {
 
     /// Sentences for the tool text: any focus change the guard saw, and any
     /// stuck input released before delivery (empty when nothing to say).
-    pub fn delivery_notes(&self) -> String {
+    pub(crate) fn delivery_notes(&self) -> String {
         let mut notes = self
             .focus_guard
             .as_ref()
@@ -349,7 +349,7 @@ fn plugged_keyboard(
     ids: MasterPointerIds,
     pool: &mut Mpx,
 ) -> Result<Slave> {
-    let devices = xi2_query_devices_info(display)?;
+    let devices = xi2_devices(display)?;
     if !devices.iter().any(|device| {
         device.device_id == ids.keyboard_id && device.use_ == x11::xinput2::XIMasterKeyboard
     }) {
@@ -378,9 +378,9 @@ fn plugged_keyboard(
     // A keyboard unplugged by an earlier call can still be listed under
     // this name; never attach it in place of the new one.
     let deadline = req.deadline(Duration::from_secs(5));
-    while xi2_query_devices(display)?
+    while xi2_devices(display)?
         .iter()
-        .any(|(_, _, name)| *name == device_name)
+        .any(|device| device.name == device_name)
     {
         if std::time::Instant::now() >= deadline {
             bail!("the unplugged '{device_name}' is still listed");
@@ -417,8 +417,7 @@ fn disable_key_repeat(display: *mut x11::xlib::Display, slave_keyboard_id: i32) 
     let device = slave_keyboard_id as std::os::raw::c_uint;
     // SAFETY: display is open. desc is null-checked, owned here and freed
     // with its controls before the block ends.
-    let repeats = unsafe {
-        let previous = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
+    let repeats = ignoring_x_errors(display, || unsafe {
         x11::xlib::XkbChangeEnabledControls(display, device, REPEAT_KEYS, 0);
         let desc = x11::xlib::XkbAllocKeyboard();
         let mut repeats = true;
@@ -431,10 +430,8 @@ fn disable_key_repeat(display: *mut x11::xlib::Display, slave_keyboard_id: i32) 
             }
             x11::xlib::XkbFreeKeyboard(desc, 0, 1);
         }
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous);
         repeats
-    };
+    });
     if repeats {
         bail!("could not turn off key repeat on the virtual keyboard {slave_keyboard_id}");
     }
@@ -491,7 +488,9 @@ fn shift_keycode(conn: &RustConnection) -> Option<u8> {
 
 fn xi_get_focus(display: *mut x11::xlib::Display, device_id: i32) -> Option<x11::xlib::Window> {
     let mut focus: x11::xlib::Window = 0;
-    let rc = unsafe { x11::xinput2::XIGetFocus(display, device_id, &mut focus) };
+    let rc = ignoring_x_errors(display, || unsafe {
+        x11::xinput2::XIGetFocus(display, device_id, &mut focus)
+    });
     (rc == 0).then_some(focus)
 }
 
@@ -710,10 +709,10 @@ impl StepPacing {
     /// Text under the `delay_ms` contract: batched delivery has no pauses
     /// (the raw-key confirmation after the last step proves the server read
     /// the batch), paced delivery holds each key and waits `delay_ms`.
-    fn for_text(pacing: super::TypePacing) -> Self {
+    fn for_text(delay_ms: u64) -> Self {
         Self {
-            step: pacing.hold(),
-            after_release: pacing.gap(),
+            step: super::key_hold(delay_ms),
+            after_release: Duration::from_millis(delay_ms),
         }
     }
 }
@@ -754,16 +753,14 @@ fn deliver(
         // A BadWindow/BadMatch from XISetFocus (target unmapped meanwhile) must
         // surface as an error, not take the daemon down through Xlib's default
         // handler.
-        let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
         // XISetFocus reports async BadWindow/BadMatch (window not viewable)
         // through the error handler, so a stale GetFocus is the real signal.
         // Retry once — a freshly mapped/raised toplevel can miss the first set.
         let mut focus_taken = false;
         for attempt in 0..2 {
-            let rc = unsafe {
+            let rc = ignoring_x_errors(display, || unsafe {
                 x11::xinput2::XISetFocus(display, ids.keyboard_id, window, x11::xlib::CurrentTime)
-            };
-            unsafe { x11::xlib::XSync(display, 0) };
+            });
             if rc == 0 && xi_get_focus(display, ids.keyboard_id) == Some(window) {
                 focus_taken = true;
                 break;
@@ -772,7 +769,6 @@ fn deliver(
                 sleep(Duration::from_millis(30));
             }
         }
-        unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
         if !focus_taken {
             bail!(
                 "virtual master keyboard could not take focus on window 0x{target_window:x} \
@@ -906,49 +902,24 @@ fn confirm_points(steps: &[KeyStep]) -> Vec<usize> {
     points
 }
 
-/// Type `text` into `target_window` without touching the core focus or the
-/// user's pointer. See the module docs for the mechanism.
-pub fn send_virtual_keyboard_text(
-    req: Request<'_>,
-    cursor_id: &str,
-    target_window: u64,
-    text: &str,
-) -> Result<KeyboardDeliveryReport> {
-    send_virtual_keyboard_text_paced(
-        req,
-        cursor_id,
-        target_window,
-        text,
-        super::TypePacing::default(),
-    )
-}
-
 /// [`send_virtual_keyboard_text`] with the `delay_ms` contract in `pacing`.
 pub fn send_virtual_keyboard_text_paced(
     req: Request<'_>,
     cursor_id: &str,
     target_window: u64,
     text: &str,
-    pacing: super::TypePacing,
+    delay_ms: u64,
 ) -> Result<KeyboardDeliveryReport> {
-    keyboard_text(req, Some(cursor_id), target_window, text, pacing)
+    keyboard_text(req, Some(cursor_id), target_window, text, delay_ms)
 }
 
-pub fn send_popup_keyboard_text(
+pub(crate) fn send_popup_keyboard_text_paced(
     req: Request<'_>,
     popup: u64,
     text: &str,
+    delay_ms: u64,
 ) -> Result<KeyboardDeliveryReport> {
-    send_popup_keyboard_text_paced(req, popup, text, super::TypePacing::default())
-}
-
-pub fn send_popup_keyboard_text_paced(
-    req: Request<'_>,
-    popup: u64,
-    text: &str,
-    pacing: super::TypePacing,
-) -> Result<KeyboardDeliveryReport> {
-    keyboard_text(req, None, popup, text, pacing)
+    keyboard_text(req, None, popup, text, delay_ms)
 }
 
 fn keyboard_text(
@@ -956,7 +927,7 @@ fn keyboard_text(
     session: Option<&str>,
     target_window: u64,
     text: &str,
-    pacing: super::TypePacing,
+    delay_ms: u64,
 ) -> Result<KeyboardDeliveryReport> {
     let session = Session::open(session, target_window)?;
     let keymap = Keymap::load(req)?;
@@ -982,14 +953,14 @@ fn keyboard_text(
         &steps,
         &boundaries,
         client,
-        StepPacing::for_text(pacing),
+        StepPacing::for_text(delay_ms),
         batch.has_extended,
     )
 }
 
 /// Press `key` with `modifiers` held, into `target_window`, without touching
 /// the core focus or the user's pointer.
-pub fn send_virtual_keyboard_key(
+pub(crate) fn send_virtual_keyboard_key(
     req: Request<'_>,
     cursor_id: &str,
     target_window: u64,
@@ -999,7 +970,7 @@ pub fn send_virtual_keyboard_key(
     keyboard_key(req, Some(cursor_id), target_window, key, modifiers)
 }
 
-pub fn send_popup_keyboard_key(
+pub(crate) fn send_popup_keyboard_key(
     req: Request<'_>,
     popup: u64,
     key: &str,
@@ -1059,7 +1030,8 @@ mod tests {
 
     #[test]
     fn keys_for_an_unowned_popup_report_the_owner_gone_before_any_keymap_work() {
-        let text = send_popup_keyboard_text(Request::default(), 90_777, "\u{1F600}x").unwrap_err();
+        let text = send_popup_keyboard_text_paced(Request::default(), 90_777, "\u{1F600}x", 0)
+            .unwrap_err();
         assert!(text.is::<PopupOwnerGone>());
         let key =
             send_popup_keyboard_key(Request::default(), 90_777, "NoSuchKey", &["NoSuchModifier"])

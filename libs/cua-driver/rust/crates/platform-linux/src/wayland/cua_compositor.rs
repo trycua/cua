@@ -681,10 +681,9 @@ fn run_drags(
     socket: InjectSocket<'_>,
     drags: &[InjectDrag],
 ) -> anyhow::Result<()> {
-    let paths = drags
-        .iter()
-        .map(|d| crate::input::DragPath::new(&d.path))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    for d in drags {
+        crate::input::along_path(&d.path, 0.0)?;
+    }
     let schedule = drag_schedule(drags);
     let longest = schedule.last().map(|&(due, ..)| due).unwrap_or_default();
     socket.gesture(|socket| {
@@ -704,7 +703,7 @@ fn run_drags(
         for (due, step, i) in schedule {
             req.pause(due.saturating_sub(pressed.elapsed()));
             let d = &drags[i];
-            let (x, y) = paths[i].at(step as f64 / d.steps.max(1) as f64);
+            let (x, y) = crate::input::along_path(&d.path, step as f64 / d.steps.max(1) as f64)?;
             socket.send(&format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx))?;
         }
         Ok(())

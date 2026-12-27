@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use platform_linux::input::{
     send_click, send_key, send_key_at, send_key_xtest, send_type_text, send_type_text_with_delay,
-    send_type_text_xtest, send_type_text_xtest_paced, TypePacing,
+    send_type_text_xtest, send_type_text_xtest_paced,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
@@ -334,11 +334,7 @@ fn text_delivers_distinct_unmapped_keysyms_on_both_paths() -> Result<()> {
                 // keymap while the keycode is still borrowed, so it needs the
                 // time between keys that batched delivery no longer takes.
                 if xtest {
-                    send_type_text_xtest_paced(
-                        Default::default(),
-                        "你好",
-                        TypePacing { delay_ms: 30 },
-                    )
+                    send_type_text_xtest_paced(Default::default(), "你好", 30)
                 } else {
                     send_type_text_with_delay(Default::default(), u64::from(window), "你好", 30)
                 }
@@ -997,7 +993,7 @@ fn xtest_text_with_a_delay_paces_each_key() -> Result<()> {
     focused_input_window(&conn, screen)?;
     let text = "pace me";
     let started = Instant::now();
-    send_type_text_xtest_paced(Default::default(), text, TypePacing { delay_ms: 25 })?;
+    send_type_text_xtest_paced(Default::default(), text, 25)?;
     let elapsed = started.elapsed();
     let events = keyboard_events(&conn, text.chars().count() * 2)?;
     assert_typed(&conn, &events, text)?;

@@ -65,7 +65,7 @@ fn reveal_element_click_placement(
 mod token_window_scope_tests {
     use super::{element_click_placement, stale_observed_element, token_element_for};
     use crate::atspi::native::{window_element_membership, ObjectRef};
-    use crate::atspi::snapshot::{cached_element, registered_store, AtspiSnapshot, CachedElement};
+    use crate::atspi::snapshot::{registered_store, AtspiSnapshot, CachedElement};
     use crate::atspi::{AtspiIdentity, AtspiNode, TokenElement};
     use cua_driver_core::element_token::{token_for, ResolvedElement};
     use cua_driver_core::os_backend::Refusal;
@@ -98,7 +98,6 @@ mod token_window_scope_tests {
             identity: identity(path),
             object_ref: object_ref(path),
             role: "text".into(),
-            disabled: false,
             in_web_content: false,
             bounds: None,
         }
@@ -114,9 +113,7 @@ mod token_window_scope_tests {
             expanded: None,
             enabled: Some(true),
             selected: None,
-            focused: None,
             description: None,
-            document_uri: None,
             actions: Vec::new(),
             element_key: 0,
             identity: Some(identity(path)),
@@ -176,7 +173,6 @@ mod token_window_scope_tests {
                 let payload = AtspiSnapshot::from_nodes_with_bounds(&[text_field(path)], &[]);
                 (snapshots.publish(PID as i32, window, payload), window, path)
             });
-        let mut pid_only = Vec::new();
         for (snapshot, window, path) in tokens {
             let args = serde_json::json!({ "element_token": token_for(snapshot, INDEX) });
             let Ok(ResolvedElement::Element {
@@ -196,11 +192,7 @@ mod token_window_scope_tests {
             // Text, focus, value and scroll dispatch address this object.
             assert_eq!(token.object().expect("addressable").path, path);
             assert!(!token.may_reresolve, "a proven token never re-resolves");
-            pid_only.push(cached_element(PID, None, INDEX).and_then(|element| element.object_ref));
         }
-        // The PID-only lookup the earlier dispatch used gives both tokens the same
-        // window's element, so it acted on the wrong window for one of them.
-        assert_eq!(pid_only[0], pid_only[1]);
     }
 
     #[test]
@@ -244,7 +236,6 @@ mod element_click_cursor_tests {
                 },
                 object_ref: None,
                 role: "button".into(),
-                disabled: false,
                 in_web_content: false,
                 bounds,
             },

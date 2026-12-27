@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use platform_linux::input::{forget_master_pointer, send_virtual_keyboard_text_paced, TypePacing};
+use platform_linux::input::{forget_master_pointer, send_virtual_keyboard_text_paced};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
@@ -79,14 +79,8 @@ fn a_key_the_server_reads_down_but_not_up_is_not_repeated() {
     let input_thread = input_thread();
     let (conn, window) = key_window(EventMask::KEY_PRESS | EventMask::KEY_RELEASE);
     let cursor = "virtual-keyboard-xorg-repeat";
-    send_virtual_keyboard_text_paced(
-        Default::default(),
-        cursor,
-        u64::from(window),
-        "a",
-        TypePacing::default(),
-    )
-    .unwrap();
+    send_virtual_keyboard_text_paced(Default::default(), cursor, u64::from(window), "a", 0)
+        .unwrap();
     while conn.poll_for_event().unwrap().is_some() {}
 
     // Stop the input thread as soon as the fifth key is down. Its release
@@ -132,7 +126,7 @@ fn a_key_the_server_reads_down_but_not_up_is_not_repeated() {
         cursor,
         u64::from(window),
         "abcdefghijklmnopqrstuvwxyz",
-        TypePacing { delay_ms: 30 },
+        30,
     );
     let keys = watch.join().unwrap();
     forget_master_pointer(cursor);
@@ -186,21 +180,11 @@ fn a_keyboard_whose_warm_up_key_the_server_never_reads_is_not_kept() {
         let mut status = 0;
         libc::waitpid(input_thread, &mut status, libc::__WALL);
     }
-    let typed = send_virtual_keyboard_text_paced(
-        Default::default(),
-        cursor,
-        u64::from(window),
-        "a",
-        TypePacing::default(),
-    );
+    let typed =
+        send_virtual_keyboard_text_paced(Default::default(), cursor, u64::from(window), "a", 0);
     unsafe { libc::ptrace(libc::PTRACE_DETACH, input_thread, null, null) };
-    let retried = send_virtual_keyboard_text_paced(
-        Default::default(),
-        cursor,
-        u64::from(window),
-        "a",
-        TypePacing::default(),
-    );
+    let retried =
+        send_virtual_keyboard_text_paced(Default::default(), cursor, u64::from(window), "a", 0);
     forget_master_pointer(cursor);
 
     let error = typed.expect_err("the server never read the warm-up key");
@@ -225,14 +209,8 @@ fn a_stalled_server_never_reads_borrowed_keys_after_their_keycodes_are_restored(
     let (conn, window) = key_window(EventMask::KEY_PRESS);
     let cursor = "virtual-keyboard-xorg-stall";
     // Create the master pair and its keyboard before the timed call.
-    send_virtual_keyboard_text_paced(
-        Default::default(),
-        cursor,
-        u64::from(window),
-        "a",
-        TypePacing::default(),
-    )
-    .unwrap();
+    send_virtual_keyboard_text_paced(Default::default(), cursor, u64::from(window), "a", 0)
+        .unwrap();
     while conn.poll_for_event().unwrap().is_some() {}
 
     // Paced: 40 ms a character, a confirm every 4 characters. Only the
@@ -254,23 +232,12 @@ fn a_stalled_server_never_reads_borrowed_keys_after_their_keycodes_are_restored(
         std::thread::sleep(Duration::from_millis(2500));
         libc::ptrace(libc::PTRACE_DETACH, input_thread, null, null);
     });
-    let typed = send_virtual_keyboard_text_paced(
-        Default::default(),
-        cursor,
-        u64::from(window),
-        TEXT,
-        TypePacing { delay_ms: 30 },
-    );
+    let typed =
+        send_virtual_keyboard_text_paced(Default::default(), cursor, u64::from(window), TEXT, 30);
     let error = typed.expect_err("the stalled server cannot confirm the text");
     // Retry at once, while the server may still list the unplugged keyboard.
     let retry = std::thread::spawn(move || {
-        send_virtual_keyboard_text_paced(
-            Default::default(),
-            cursor,
-            u64::from(window),
-            "a",
-            TypePacing::default(),
-        )
+        send_virtual_keyboard_text_paced(Default::default(), cursor, u64::from(window), "a", 0)
     });
     stall.join().unwrap();
     let retried = retry.join().unwrap();

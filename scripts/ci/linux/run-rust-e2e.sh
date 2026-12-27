@@ -134,7 +134,7 @@ if [[ ",${CUA_E2E_INPUT_BACKENDS}," == *,libei-portal,* ]]; then
   CARGO_DRIVER_FEATURE_ARGS=(--features portal-input,portal-capture)
 fi
 if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
-  export CUA_ATSPI_DEBUG=1
+  export CUA_LOG="${CUA_LOG:-platform_linux::atspi=debug}"
 fi
 
 if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" \

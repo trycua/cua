@@ -1403,9 +1403,6 @@ mod foreground_evidence_tests {
                 "sent",
             ),
             &ForegroundReport {
-                already_active: true,
-                retried_activation: false,
-                confirm_ms: 0,
                 focus_after,
                 window_change: window_change.map(str::to_owned),
                 window_change_owned,
@@ -2051,18 +2048,18 @@ pub(crate) fn background_virtual_text(
     pid: u32,
     xid: u64,
     text: &str,
-    pacing: crate::input::TypePacing,
+    delay_ms: u64,
 ) -> anyhow::Result<crate::input::KeyboardDeliveryReport> {
     if let Some(popup) = crate::input::popup_of_pid(pid) {
-        match crate::input::send_popup_keyboard_text_paced(req, popup.window, text, pacing) {
+        match crate::input::send_popup_keyboard_text_paced(req, popup.window, text, delay_ms) {
             Err(error) if error.is::<crate::input::PopupOwnerGone>() => {}
             delivered => return delivered,
         }
         return crate::input::send_keys_under_popup_grab(pid, popup, || {
-            crate::input::send_type_text_xtest_paced(req, text, pacing)
+            crate::input::send_type_text_xtest_paced(req, text, delay_ms)
         });
     }
-    crate::input::send_virtual_keyboard_text_paced(req, cursor_id, xid, text, pacing)
+    crate::input::send_virtual_keyboard_text_paced(req, cursor_id, xid, text, delay_ms)
 }
 
 pub(crate) fn is_popup_keyboard_grab(error: &anyhow::Error) -> bool {
@@ -3120,7 +3117,7 @@ fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
     state.snapshots.publish_for_session(
         41,
         9,
-        crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[]),
+        crate::atspi::snapshot::AtspiSnapshot::from_nodes_with_bounds(&[], &[]),
         None,
         Some(2.0),
     );

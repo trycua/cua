@@ -17,8 +17,8 @@ use atspi::{CoordType, State};
 use atspi_connection::AccessibilityConnection;
 
 use super::{
-    accessible_for, accessible_role_name, app_for_pid, call, runtime, shared_connection,
-    RawObjectRef,
+    accessible_for, accessible_role_name, app_for_pid, call, extents_in, runtime,
+    shared_connection, RawObjectRef,
 };
 use cua_driver_core::pointer_shape_map::RoleSample;
 
@@ -32,7 +32,7 @@ const MAX_DEPTH: usize = 40;
 
 /// Which coordinate space the point is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HitCoords {
+pub(crate) enum HitCoords {
     /// Global screen pixels (X11 toolkits report these correctly).
     Screen,
     /// Relative to the top-level window (Wayland, where screen extents are
@@ -42,7 +42,7 @@ pub enum HitCoords {
 
 /// One node of a hit chain.
 #[derive(Debug, Clone)]
-pub struct HitNode {
+pub(crate) struct HitNode {
     pub sample: RoleSample,
     /// Extents in the requested coordinate space, when the node has them.
     pub extents: Option<(i32, i32, i32, i32)>,
@@ -69,13 +69,7 @@ async fn sample(acc: &AccessibleProxy<'_>, coords: CoordType) -> Option<HitNode>
     let states = call(acc.get_state()).await.and_then(|r| r.ok());
     let editable = states.is_some_and(|s| s.contains(State::Editable));
     let busy = states.is_some_and(|s| s.contains(State::Busy));
-    let extents = match call(acc.proxies()).await {
-        Some(Ok(p)) => match call(p.component()).await {
-            Some(Ok(c)) => call(c.get_extents(coords)).await.and_then(|r| r.ok()),
-            _ => None,
-        },
-        _ => None,
-    };
+    let extents = extents_in(acc, coords).await;
     Some(HitNode {
         sample: RoleSample {
             role,
@@ -141,7 +135,7 @@ async fn child_under(
 /// `title` narrows the frame when several of the app's frames could contain
 /// the point (always the case in window coordinates). `Ok(None)` when the
 /// app has no accessible, no frame contains the point, or `budget` ran out.
-pub fn chain_at_point(
+pub(crate) fn chain_at_point(
     pid: u32,
     x: i32,
     y: i32,
@@ -205,21 +199,14 @@ pub fn chain_at_point(
                     continue;
                 };
                 if coords == HitCoords::Screen && !inside(node.extents, x, y) {
-                    if std::env::var_os("CUA_ATSPI_DEBUG").is_some() {
-                        eprintln!("[cua-atspi] frame {:?} misses ({x},{y})", node.extents);
-                    }
+                    tracing::debug!("frame {:?} misses ({x},{y})", node.extents);
                     continue;
                 }
                 let name = call(acc.name())
                     .await
                     .and_then(|r| r.ok())
                     .unwrap_or_default();
-                if std::env::var_os("CUA_ATSPI_DEBUG").is_some() {
-                    eprintln!(
-                        "[cua-atspi] hit frame {name:?} {:?} at ({x},{y})",
-                        node.extents
-                    );
-                }
+                tracing::debug!("hit frame {name:?} {:?} at ({x},{y})", node.extents);
                 let score = if title.is_some_and(|t| !t.is_empty() && t == name) {
                     3
                 } else if states.contains(State::Active) {

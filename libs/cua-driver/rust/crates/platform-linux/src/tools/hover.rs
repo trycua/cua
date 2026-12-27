@@ -338,7 +338,8 @@ const NO_HOVER_NOTE: &str = " The app saw no hover: only the drawn agent cursor 
 #[cfg(test)]
 mod hover_outcome_tests {
     use super::*;
-    use crate::input::{HoverObservation, HoverPopup, PopupWindow};
+    use crate::input::hover::HoverPopup;
+    use crate::input::{HoverObservation, PopupWindow};
 
     fn observation(foreground: bool) -> HoverObservation {
         HoverObservation {

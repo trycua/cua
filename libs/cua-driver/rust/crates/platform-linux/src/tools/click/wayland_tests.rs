@@ -183,7 +183,6 @@ fn element(bounds: (i32, i32, u32, u32)) -> TokenElement {
             },
             object_ref: None,
             role: "button".into(),
-            disabled: false,
             in_web_content: false,
             bounds: Some(bounds),
         },

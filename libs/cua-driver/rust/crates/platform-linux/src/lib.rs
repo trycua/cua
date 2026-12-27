@@ -191,6 +191,9 @@ pub mod session_bus;
 pub(crate) mod test_env {
     use std::ffi::OsString;
     use std::sync::{Mutex, MutexGuard};
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, Window, WindowClass};
+    use x11rb::rust_connection::RustConnection;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
     static X11_FOCUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -243,6 +246,53 @@ pub(crate) mod test_env {
             }
             crate::desktop::reclassify();
         }
+    }
+
+    /// A private X server, killed when dropped.
+    pub(crate) struct Xvfb {
+        server: std::process::Child,
+        pub(crate) display: String,
+    }
+
+    impl Xvfb {
+        pub(crate) fn start() -> Self {
+            use std::io::BufRead;
+            let mut server = std::process::Command::new("Xvfb")
+                .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("install xvfb to run the X11 tests");
+            let mut number = String::new();
+            std::io::BufReader::new(server.stdout.take().unwrap())
+                .read_line(&mut number)
+                .unwrap();
+            let display = format!(":{}", number.trim());
+            Self { server, display }
+        }
+
+        /// A new client of this server, and the root window.
+        pub(crate) fn connect(&self) -> (RustConnection, Window) {
+            let (conn, screen) = RustConnection::connect(Some(&self.display)).unwrap();
+            let root = conn.setup().roots[screen].root;
+            (conn, root)
+        }
+    }
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            let _ = self.server.kill();
+            let _ = self.server.wait();
+        }
+    }
+
+    /// An unmapped 50x50 window at the root's origin.
+    pub(crate) fn window(conn: &RustConnection, root: Window, aux: &CreateWindowAux) -> Window {
+        let window = conn.generate_id().unwrap();
+        let class = WindowClass::INPUT_OUTPUT;
+        conn.create_window(0, window, root, 0, 0, 50, 50, 0, class, 0, aux)
+            .unwrap();
+        window
     }
 }
 

@@ -123,7 +123,7 @@ impl BackgroundUnavailable {
 }
 
 /// The refusal of a `delivery_mode:"background"` call that no route can carry.
-pub fn background_unavailable_error(reason: BackgroundUnavailable) -> Refusal {
+pub(crate) fn background_unavailable_error(reason: BackgroundUnavailable) -> Refusal {
     background_unavailable_error_for(
         reason,
         !reason.retry_needs_agent_seat() || agent_seat::foreground_input_available(),

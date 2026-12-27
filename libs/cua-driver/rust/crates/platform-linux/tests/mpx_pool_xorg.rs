@@ -16,7 +16,7 @@
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use platform_linux::input::{forget_master_pointer, send_virtual_keyboard_text_paced, TypePacing};
+use platform_linux::input::{forget_master_pointer, send_virtual_keyboard_text_paced};
 use x11rb::connection::Connection;
 use x11rb::protocol::xinput::{self, ConnectionExt as _, DeviceType, HierarchyMask};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
@@ -123,14 +123,8 @@ fn ending_sessions_frees_and_reuses_master_pairs_without_removing_any() {
         .into_iter()
         .enumerate()
     {
-        send_virtual_keyboard_text_paced(
-            Default::default(),
-            session,
-            u64::from(window),
-            "a",
-            TypePacing::default(),
-        )
-        .unwrap();
+        send_virtual_keyboard_text_paced(Default::default(), session, u64::from(window), "a", 0)
+            .unwrap();
         if index == 0 {
             // The first session may add the initial master pair and uinput
             // slaves, but must never remove a master. Drain its events so the

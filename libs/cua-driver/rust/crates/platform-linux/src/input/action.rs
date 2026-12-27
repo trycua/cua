@@ -65,7 +65,7 @@ impl Action {
     /// a `send` under way, so nothing goes out once it has returned. `send`
     /// must not block: queue the events and flush them, then wait for the
     /// compositor outside.
-    pub fn admit<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
+    pub(crate) fn admit<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
         self.queue(|| {
             self.watch.admit()?;
             Ok(send())
@@ -85,7 +85,7 @@ impl Action {
     }
 
     /// The caller stopped waiting: refuse every later [`Action::admit`].
-    pub fn abandon(&self) {
+    pub(crate) fn abandon(&self) {
         let mut phase = lock(&self.phase);
         if let ActionPhase::Active(fenced) = &*phase {
             fenced.iter().for_each(shut_down);
@@ -96,13 +96,13 @@ impl Action {
     }
 
     /// Whether the caller stopped waiting, so fenced sockets are shut.
-    pub fn is_abandoned(&self) -> bool {
+    pub(crate) fn is_abandoned(&self) -> bool {
         matches!(*lock(&self.phase), ActionPhase::Abandoned)
     }
 
     /// Shut `socket` down once this action is abandoned, before waiting for a
     /// send under way, so nothing queued on it is written later.
-    pub fn fence(&self, socket: impl AsFd) -> std::io::Result<()> {
+    pub(crate) fn fence(&self, socket: impl AsFd) -> std::io::Result<()> {
         let socket = socket.as_fd().try_clone_to_owned()?;
         match &mut *lock(&self.phase) {
             ActionPhase::Active(fenced) => fenced.push(socket),
@@ -114,7 +114,7 @@ impl Action {
     /// Abandon this action when the returned guard drops. Hold it where the
     /// caller waits, so a caller that is itself dropped (a cancelled future)
     /// abandons the action as one that timed out does.
-    pub fn abandon_on_drop(self: &Arc<Self>) -> AbandonOnDrop {
+    pub(crate) fn abandon_on_drop(self: &Arc<Self>) -> AbandonOnDrop {
         AbandonOnDrop(self.clone())
     }
 }
@@ -124,7 +124,7 @@ fn shut_down(socket: &OwnedFd) {
 }
 
 /// Abandons its [`Action`] when dropped; see [`Action::abandon_on_drop`].
-pub struct AbandonOnDrop(Arc<Action>);
+pub(crate) struct AbandonOnDrop(Arc<Action>);
 
 impl Drop for AbandonOnDrop {
     fn drop(&mut self) {
@@ -198,7 +198,7 @@ impl<'a> Request<'a> {
 
 /// Abandon outstanding sends when the caller times out or drops the future.
 /// A nested worker borrows its parent's remaining time and desktop lease.
-pub async fn spawn_blocking_bounded<T: Send + 'static>(
+pub(crate) async fn spawn_blocking_bounded<T: Send + 'static>(
     label: &'static str,
     budget: Duration,
     f: impl FnOnce(Request<'_>) -> Result<T> + Send + 'static,

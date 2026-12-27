@@ -656,13 +656,7 @@ pub(crate) fn tap(
 /// pace across ASCII/non-ASCII boundaries, and restore after the idle window
 /// (including on error or abandon).
 pub(crate) fn type_xtest(conn: &RustConnection, text: &str) -> Result<(), TargetedInputError> {
-    super::type_text_xtest(
-        super::Request::default(),
-        conn,
-        text,
-        super::TypePacing::default(),
-    )
-    .map_err(failed)
+    super::type_text_xtest(super::Request::default(), conn, text, 0).map_err(failed)
 }
 
 pub(crate) fn background_key_event(

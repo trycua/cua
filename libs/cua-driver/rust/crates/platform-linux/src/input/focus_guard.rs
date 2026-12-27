@@ -520,7 +520,7 @@ fn transient_chain_reaches(
 
 /// What a background action must not change.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FocusSnapshot {
+pub(crate) struct FocusSnapshot {
     captured: Instant,
     core_focus: Window,
     revert_to: InputFocus,
@@ -821,7 +821,7 @@ pub(crate) fn borrow(
 }
 
 /// Run `body` (a background delivery) under [`handback::guard_background`].
-pub fn guarded<T>(
+pub(crate) fn guarded<T>(
     req: Request<'_>,
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
@@ -881,18 +881,10 @@ fn resolve_managed_clients(
 mod own_dialog_tests {
     use super::*;
     use crate::input::handback::Owed;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
+    use crate::test_env::{self, Xvfb};
     use x11rb::protocol::xproto::ChangeWindowAttributesAux;
     use x11rb::wrapper::ConnectionExt as _;
 
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     fn set32(conn: &RustConnection, win: u32, name: &str, ty: AtomEnum, values: &[u32]) {
         let atom = crate::x11::get_atom(conn, name).unwrap();
         conn.change_property32(PropMode::REPLACE, win, atom, ty, values)
@@ -900,36 +892,11 @@ mod own_dialog_tests {
     }
     #[test]
     fn focus_restore_leaves_focus_on_a_dialog_the_app_opened() {
-        let mut server = Server(
-            Command::new("Xvfb")
-                .args(["-displayfd", "1", "-nolisten", "tcp"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("install xvfb to run focus tests"),
-        );
-        let mut number = String::new();
-        BufReader::new(server.0.stdout.take().unwrap())
-            .read_line(&mut number)
-            .unwrap();
-        let name = format!(":{}", number.trim());
-        let (conn, screen) = RustConnection::connect(Some(&name)).unwrap();
-        let root = conn.setup().roots[screen].root;
+        let server = Xvfb::start();
+        let name = server.display.clone();
+        let (conn, root) = server.connect();
         let window = |pid, transient| {
-            let win = conn.generate_id().unwrap();
-            conn.create_window(
-                0,
-                win,
-                root,
-                0,
-                0,
-                50,
-                50,
-                0,
-                WindowClass::INPUT_OUTPUT,
-                0,
-                &CreateWindowAux::new(),
-            )
-            .unwrap();
+            let win = test_env::window(&conn, root, &CreateWindowAux::new());
             if pid != 0 {
                 set32(&conn, win, "_NET_WM_PID", AtomEnum::CARDINAL, &[pid]);
             }

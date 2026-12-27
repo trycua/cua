@@ -23,7 +23,7 @@ use super::*;
 
 /// The accessible that owns a screen point, as the toolkit answers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PointOwner {
+pub(crate) struct PointOwner {
     pub object_ref: ObjectRef,
     pub role: String,
     pub name: String,
@@ -42,7 +42,7 @@ impl PointOwner {
 
 /// What a hit-test of an element's press point found.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PointOwnership {
+pub(crate) enum PointOwnership {
     /// The element itself, or one of its descendants, owns the point.
     Owned,
     /// Another object owns the point, but a same-named selectable item of a
@@ -209,7 +209,7 @@ async fn gtk_screen_extents_collapsed(
 /// relative to the snapshot object `observed` a click is about to press.
 /// Blocking; bounded by [`INPUT_QUERY_BUDGET`]. Never errors: an unanswered
 /// question is [`PointOwnership::Unknown`].
-pub fn point_ownership(
+pub(crate) fn point_ownership(
     pid: u32,
     xid: u64,
     observed: &ObjectRef,

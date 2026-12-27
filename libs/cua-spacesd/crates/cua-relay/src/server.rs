@@ -338,6 +338,17 @@ pub(crate) enum Registrant {
     Account(String),
 }
 
+/// The registrant name of `account` in the mesh registry
+/// ([`Relay::registrant_name`]).
+pub(crate) fn account_registrant(account: &str) -> String {
+    format!("account:{account}")
+}
+
+/// The registrant name of a static relay token.
+fn static_registrant(token: &str) -> String {
+    format!("static:{}", crate::ident::static_token_tag(token))
+}
+
 /// The credential a machine joins with.
 struct JoinCredential {
     registrant: Registrant,
@@ -393,6 +404,8 @@ const PHONE_CUT_PREFIX: &str = "phone:";
 pub(crate) struct Machine {
     pub(crate) id: String,
     pub(crate) registrant: Registrant,
+    /// Hash of the machine token it joined with, for [`Registrant::Account`].
+    token_sha256: Option<String>,
     pub(crate) version: String,
     /// The machine said it serves phones (`PHONE_SUPPORT_HEADER`).
     pub(crate) phone_support: bool,
@@ -516,6 +529,7 @@ impl Machine {
                 email: c.email.clone(),
                 name: c.name.clone(),
                 auth_time: None,
+                issued_at: None,
                 mfa: false,
                 azp: None,
                 orgs: Vec::new(),
@@ -539,8 +553,9 @@ impl Machine {
 #[derive(Clone)]
 pub struct Relay {
     pub(crate) config: Arc<RelayConfig>,
-    /// The connected machines. Lock order: `machines`, then the directory's
-    /// records. The directory never calls out while it holds its lock.
+    /// The connected machines. Lock order: `machines`, then the mesh's tables,
+    /// then the directory's records (see [`crate::mesh`] for the whole
+    /// order). The directory never calls out while it holds its lock.
     pub(crate) machines: Arc<Mutex<HashMap<String, Arc<Machine>>>>,
     generation: Arc<AtomicU64>,
     pub(crate) directory: Arc<Directory>,
@@ -673,7 +688,11 @@ impl Relay {
         }
         // The analytics id / log tag key, before anything can log a tag.
         let ident_path = config.analytics_key_file.clone().or_else(|| {
-            crate::ident::default_path(config.state_file.as_deref(), devices_file.as_deref())
+            crate::ident::default_path(
+                config.state_file.as_deref(),
+                devices_file.as_deref(),
+                config.mesh_file.as_deref(),
+            )
         });
         crate::ident::install(ident_path.as_deref())?;
         let storage = Arc::new(crate::storage::Storage::new(
@@ -869,7 +888,7 @@ impl Relay {
     }
 
     /// The mesh coordinator (registry, connections, counters).
-    pub fn mesh(&self) -> &crate::mesh::MeshState {
+    pub fn mesh(&self) -> &Arc<crate::mesh::MeshState> {
         &self.mesh
     }
 
@@ -987,6 +1006,7 @@ impl Relay {
                     email: c.email,
                     name: c.name,
                     auth_time: None,
+                    issued_at: None,
                     mfa: false,
                     azp: None,
                     orgs: Vec::new(),
@@ -1183,36 +1203,76 @@ impl Relay {
                 ));
             }
         }
+        // The mesh matters to a static token only: an id with a record is
+        // never a static machine's there.
+        let static_name = matches!(credential.registrant, Registrant::Static(_))
+            .then(|| self.registrant_name(&credential.registrant));
         if machines
             .get(id)
             .is_some_and(|m| m.registrant != credential.registrant)
+            || static_name
+                .as_deref()
+                .is_some_and(|name| self.mesh.claimed_by_other(self, id, name))
         {
             return Err(JoinRefusal::new(
                 StatusCode::CONFLICT,
                 "computer id registered with another token",
             ));
         }
-        // A session under `id` is this registrant's own (checked above) and
-        // the join replaces it, so it does not count.
-        if matches!(credential.registrant, Registrant::Static(_))
-            && machines
-                .values()
-                .filter(|m| m.registrant == credential.registrant && m.id != id)
-                .count()
-                >= self.config.max_machines_per_token
-        {
-            return Err(JoinRefusal::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "computer limit for this token reached",
-            ));
+        if let Some(name) = static_name {
+            // Every computer the token has connected, by tunnel or mesh,
+            // counts once. A session under `id` is this registrant's own
+            // (checked above) and the join replaces it, so it does not count.
+            let mut ids = self.mesh.connected_ids(&name);
+            ids.extend(
+                machines
+                    .values()
+                    .filter(|m| m.registrant == credential.registrant)
+                    .map(|m| m.id.clone()),
+            );
+            ids.remove(id);
+            if ids.len() >= self.config.max_machines_per_token {
+                return Err(JoinRefusal::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "computer limit for this token reached",
+                ));
+            }
         }
         Ok(())
+    }
+
+    /// How the mesh registry names `registrant`. A static token goes by a
+    /// keyed tag, not its place in the configuration: the registry outlives
+    /// the process, and the next one may be given other tokens.
+    pub(crate) fn registrant_name(&self, registrant: &Registrant) -> String {
+        match registrant {
+            Registrant::Static(index) => static_registrant(&self.config.tokens[*index]),
+            Registrant::Account(owner) => account_registrant(owner),
+        }
+    }
+
+    /// Whether `name` is the registrant name of a static token this relay
+    /// accepts.
+    pub(crate) fn is_static_registrant(&self, name: &str) -> bool {
+        self.config
+            .tokens
+            .iter()
+            .any(|token| static_registrant(token) == name)
+    }
+
+    /// Whether machine `id` is connected with a static relay token, by tunnel
+    /// or mesh.
+    pub(crate) fn static_connected(&self, id: &str) -> bool {
+        self.machine(id)
+            .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
+            || self.mesh.static_connected(id)
     }
 
     /// Registers `id` in the directory ([`Directory::register`]) unless it is
     /// connected with a static relay token. Both are decided under the
     /// `machines` lock, as a join is, so an id never ends up registered to an
-    /// account and held by a static session.
+    /// account and held by a static session. A new token ends the sessions of
+    /// the one it replaces.
     pub(crate) async fn register_machine(
         &self,
         who: &Identity,
@@ -1226,6 +1286,7 @@ impl Relay {
             if machines
                 .get(id)
                 .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
+                || self.mesh.static_connected(id)
             {
                 return Err(DirectoryError::Conflict(
                     "computer id is connected with a relay token".into(),
@@ -1234,15 +1295,62 @@ impl Relay {
             self.directory
                 .begin_register(who, id, name, allow, confirmed)?
         };
-        self.directory.finish_register(pending).await
+        let registered = self.directory.finish_register(pending).await?;
+        self.drop_machine(id);
+        self.mesh.forget_static(self, id);
+        Ok(registered)
     }
 
-    /// Drops machine `id` and cuts its clients.
-    pub(crate) fn drop_machine(&self, id: &str) {
-        if let Some(m) = self.machines.lock().expect("machines").remove(id) {
+    /// Whether `account` may run machine `id` with the machine token hashed
+    /// `token_sha256`: it owns the record, the token is the current one, and
+    /// the machine is not a detached Space.
+    pub(crate) fn machine_token_stands(
+        &self,
+        id: &str,
+        account: &str,
+        token_sha256: Option<&str>,
+    ) -> bool {
+        self.directory.get(id).is_some_and(|r| {
+            r.owner.id == account
+                && token_sha256 == Some(r.token_sha256.as_str())
+                && !self.directory.is_detached(&r)
+        })
+    }
+
+    /// Ends the sessions of machine `id`, by tunnel or mesh, whose machine
+    /// token no longer stands ([`Self::machine_token_stands`]), and cuts
+    /// their clients. Call it after the directory changed: a join in progress
+    /// then either sees the change or is dropped here. Whoever took the id
+    /// since (a static token, another account, or the same one with a new
+    /// token) keeps its session. Returns the mesh nodes forgotten.
+    pub(crate) fn drop_machine(&self, id: &str) -> usize {
+        let tunnel = {
+            let mut machines = self.machines.lock().expect("machines");
+            let revoked = machines.get(id).is_some_and(|m| match &m.registrant {
+                Registrant::Static(_) => false,
+                Registrant::Account(owner) => {
+                    !self.machine_token_stands(id, owner, m.token_sha256.as_deref())
+                }
+            });
+            if revoked {
+                machines.remove(id)
+            } else {
+                None
+            }
+        };
+        if let Some(m) = tunnel {
             m.cut_clients();
             m.abort.abort();
         }
+        self.mesh.drop_machine(self, id)
+    }
+
+    /// Ends the mesh connections of `account`'s revoked (or replaced)
+    /// devices. Call it after the device store changed.
+    pub(crate) fn drop_revoked_devices(&self, account: &str) {
+        self.mesh.drop_devices(account, |id| {
+            self.devices.get(id).is_none_or(|d| d.revoked_at.is_some())
+        });
     }
 
     /// Connected machine ids.
@@ -1986,6 +2094,7 @@ async fn machine_connect_inner(
                         let machine = Arc::new(Machine {
                             id: id.clone(),
                             registrant: credential.registrant,
+                            token_sha256: credential.token_sha256,
                             version,
                             phone_support,
                             connected_at: SystemTime::now(),
@@ -4795,6 +4904,7 @@ mod tests {
         let machine = Machine {
             id: "m1".into(),
             registrant: Registrant::Static(0),
+            token_sha256: None,
             version: "0.0.0".into(),
             phone_support: true,
             connected_at: SystemTime::now(),
@@ -4855,6 +4965,7 @@ mod tests {
             Arc::new(Machine {
                 id: id.into(),
                 registrant: Registrant::Static(0),
+                token_sha256: None,
                 version: "0.0.0".into(),
                 phone_support: false,
                 connected_at: SystemTime::now(),
@@ -4875,6 +4986,7 @@ mod tests {
             email: None,
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -4885,9 +4997,10 @@ mod tests {
             "{refused:?}"
         );
         assert!(relay.directory.get(id).is_none());
-        assert_eq!(relay.machine_ids(), [id]);
-
         relay.drop_machine(id);
+        assert_eq!(relay.machine_ids(), [id], "not an account's to drop");
+
+        relay.machines.lock().unwrap().remove(id);
         relay
             .register_machine(&ada, id, None, None, true)
             .await

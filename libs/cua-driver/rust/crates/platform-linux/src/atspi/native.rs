@@ -1267,6 +1267,13 @@ fn batches_properties(toolkit: &str) -> bool {
     toolkit.eq_ignore_ascii_case("gtk")
 }
 
+/// Whether an application built on `toolkit` answers `GetText` past the end of
+/// a text with the text up to its end, so its length need not be asked first.
+/// Others refuse such a range or answer it with nothing.
+fn clamps_text_range(toolkit: &str) -> bool {
+    toolkit.eq_ignore_ascii_case("chromium")
+}
+
 /// The properties of one accessible a walk needs, as far as they are known.
 #[derive(Default)]
 struct NodeProperties {
@@ -3814,6 +3821,8 @@ fn web_view_of(bus: &str, parent: Option<(u64, Option<&str>)>, key: u64) -> Opti
 struct ReadPlan {
     /// See [`node_properties`].
     batch_properties: bool,
+    /// See [`clamps_text_range`].
+    clamps_text: bool,
     /// WebKitGTK's web process answers for this node.
     web_process: bool,
     child_cap: usize,
@@ -3822,17 +3831,19 @@ struct ReadPlan {
 }
 
 impl ReadPlan {
-    /// `batched_bus` is the bus of an application that [`batches_properties`].
-    /// What another process plugged into it may come from any toolkit.
+    /// `app` is the bus and toolkit of the application. What another process
+    /// plugged into it may come from any toolkit.
     fn new(
         bus: &str,
         web_process: bool,
-        batched_bus: Option<&str>,
+        app: Option<(&str, &str)>,
         child_cap: usize,
         urls: bool,
     ) -> Self {
+        let toolkit = app.filter(|app| app.0 == bus).map(|app| app.1);
         Self {
-            batch_properties: web_process || batched_bus == Some(bus),
+            batch_properties: web_process || toolkit.is_some_and(batches_properties),
+            clamps_text: toolkit.is_some_and(clamps_text_range),
             web_process,
             child_cap,
             urls,
@@ -4047,11 +4058,16 @@ async fn read_node<'a>(
             return None;
         }
         let text = interface_of::<TextProxy<'_>>(&acc).await?;
-        let count = call(text.character_count()).await?.ok()?;
+        let terminal = is_terminal_role(&role_lower);
+        let count = if plan.clamps_text && !terminal {
+            TEXT_READ_CAP
+        } else {
+            call(text.character_count()).await?.ok()?
+        };
         if count <= 0 {
             return None;
         }
-        let (start, end) = text_read_range(count, is_terminal_role(&role_lower));
+        let (start, end) = text_read_range(count, terminal);
         call(text.get_text(start, end)).await?.ok()
     };
     let link_url = async {
@@ -4193,6 +4209,9 @@ mod node_read_tests {
                 if is("document") {
                     interfaces.push("Document");
                 }
+                if is("/text") {
+                    interfaces.push("Text");
+                }
                 let interfaces: Vec<_> = interfaces
                     .iter()
                     .map(|interface| format!("org.a11y.atspi.{interface}"))
@@ -4209,6 +4228,10 @@ mod node_read_tests {
                     "link"
                 } else if is("/page") {
                     "document web"
+                } else if is("/terminal") {
+                    "terminal"
+                } else if is("/text") {
+                    "paragraph"
                 } else {
                     "push button"
                 };
@@ -4254,7 +4277,18 @@ mod node_read_tests {
                 ]);
                 conn.reply(&header, &all).await
             }
+            "Get:Name" if is("unnamed") => conn.reply(&header, &value("".into())).await,
             "Get:Name" => conn.reply(&header, &value("Save".into())).await,
+            "Get:CharacterCount" => {
+                let count = if is("empty") { 0i32 } else { 5 };
+                conn.reply(&header, &value(count.into())).await
+            }
+            "GetText" => {
+                let (start, end) = body.deserialize::<(i32, i32)>().unwrap();
+                let text = if is("empty") { "" } else { "Hello" };
+                let text = &text[start as usize..text.len().min(end as usize)];
+                conn.reply(&header, &text).await
+            }
             "Get:Description" => {
                 conn.reply(&header, &value(" Writes the file ".into()))
                     .await
@@ -4311,6 +4345,7 @@ mod node_read_tests {
 
     const ONE_BY_ONE: ReadPlan = ReadPlan {
         batch_properties: false,
+        clamps_text: false,
         web_process: false,
         child_cap: CHILD_ENUMERATION_CAP,
         urls: true,
@@ -4366,8 +4401,9 @@ mod node_read_tests {
             assert!(!batches_properties(toolkit), "{toolkit}");
         }
         let batches = |bus, web, app| ReadPlan::new(bus, web, app, 1, false).batch_properties;
-        assert!(batches(":1.4", false, Some(":1.4")));
-        assert!(!batches(":1.5", false, Some(":1.4")));
+        assert!(batches(":1.4", false, Some((":1.4", "gtk"))));
+        assert!(!batches(":1.4", false, Some((":1.4", "Chromium"))));
+        assert!(!batches(":1.5", false, Some((":1.4", "gtk"))));
         assert!(!batches(":1.4", false, None));
         assert!(batches(WEB_PROCESS, true, None));
     }
@@ -4451,6 +4487,38 @@ mod node_read_tests {
         let (facts, asked) = app.read(WEB_PROCESS, "/web/static", WEBKIT);
         assert_eq!(facts.role, "text");
         assert!(asked.contains(&"GetRoleName".to_owned()));
+    }
+
+    #[test]
+    fn only_chromium_is_asked_for_text_without_its_length() {
+        let clamps =
+            |bus, toolkit| ReadPlan::new(bus, false, Some((":1.4", toolkit)), 1, false).clamps_text;
+        assert!(clamps(":1.4", "Chromium"));
+        assert!(!clamps(":1.5", "Chromium"));
+        for toolkit in ["gtk", "GTK", "Qt", "GAIL", "Gecko", "AccessKit", "VCL", ""] {
+            assert!(!clamps(":1.4", toolkit), "{toolkit}");
+        }
+
+        let Some(app) = app() else { return };
+        let chromium = ReadPlan {
+            clamps_text: true,
+            ..ONE_BY_ONE
+        };
+        for (path, text) in [("/unnamed/text", "Hello"), ("/unnamed/text/empty", "")] {
+            let (slow, mut asked) = app.read(&app.name, path, ONE_BY_ONE);
+            let (fast, fewer) = app.read(&app.name, path, chromium);
+            assert_eq!(slow.name, text, "{path}");
+            assert_eq!(shown(&fast), shown(&slow), "{path}");
+            assert!(fewer.iter().any(|call| call == "GetText"), "{fewer:?}");
+            asked.retain(|call| call != "Get:CharacterCount" && call != "GetText");
+            assert_eq!(fewer.len(), asked.len() + 1, "{path}");
+        }
+        // A terminal shows its tail, which only its length can find.
+        let (_, asked) = app.read(&app.name, "/unnamed/text/terminal", chromium);
+        assert!(
+            asked.contains(&"Get:CharacterCount".to_owned()),
+            "{asked:?}"
+        );
     }
 
     fn asks_url(call: &str) -> bool {
@@ -4774,11 +4842,10 @@ async fn collect_visited_bounded_opts<'a>(
     // time, which is right for every toolkit.
     let (web_content_pending, toolkit) =
         tokio::join!(settle, tokio::time::timeout(TOOLKIT_WAIT, toolkit_of(&app)));
-    let batched_bus = toolkit
-        .ok()
-        .flatten()
-        .filter(|toolkit| batches_properties(toolkit))
-        .map(|_| app_ref.name.as_str());
+    let toolkit = toolkit.ok().flatten();
+    let app_toolkit = toolkit
+        .as_deref()
+        .map(|toolkit| (app_ref.name.as_str(), toolkit));
 
     // Walk the caller's window FIRST when it was resolved: under a short
     // budget an application-wide pre-order (main window, then dialogs) could
@@ -4852,7 +4919,7 @@ async fn collect_visited_bounded_opts<'a>(
         ReadPlan::new(
             &node.oref.name,
             node.web_view.is_some(),
-            batched_bus,
+            app_toolkit,
             child_cap,
             purpose == WalkPurpose::Snapshot,
         )

@@ -88,7 +88,7 @@ end, or five minutes of inactivity. Use a named session when application code
 needs to configure or inspect that run explicitly.
 
 The agent cursor is session-owned and initializes on the first cursor-bearing
-action, including `click` with `ClickButton.NONE`. Its default theme and custom dotLottie
+action, including `hover`. Its default theme and custom dotLottie
 authoring workflow are documented in
 [`docs/cursor-themes.md`](../docs/cursor-themes.md). Custom source is compiled
 and installed with the local CLI; SDK and MCP tools select only an installed

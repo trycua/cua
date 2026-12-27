@@ -2029,7 +2029,7 @@ fn kwin_surface_origin(
 /// Maximum allowed client-side shadow margin on any edge (in logical pixels),
 /// keeping normal toolkit drop shadows while rejecting oversized `wl_buffer`
 /// surfaces.
-const MAX_KWIN_SHADOW_MARGIN: i32 = 256;
+const MAX_SHADOW_MARGIN: i32 = 256;
 
 /// [`kwin_surface_origin`] for a client that draws its own shadow around the
 /// window, from where KWin's helper places its surface. The toolkit's frame is
@@ -2069,10 +2069,87 @@ fn kwin_shadowed_surface_origin(
         && window.h > 0
         && [left, top, right, bottom]
             .into_iter()
-            .all(|margin| (0..=MAX_KWIN_SHADOW_MARGIN).contains(&margin));
+            .all(|margin| (0..=MAX_SHADOW_MARGIN).contains(&margin));
     let whole = (frame.0, frame.1) == (0, 0) && near(frame, (0, 0, surface.w, surface.h));
     (around && (whole || near(frame, (left, top, window.w, window.h))))
         .then_some((surface.x, surface.y))
+}
+
+/// Where a client's Window extents start on a GNOME desktop, from its toplevel's
+/// own Screen extents and where Mutter puts that window. A native Wayland client
+/// doesn't know its place on screen, so its toplevel starts at (0,0): with the
+/// size of its whole surface, shadow included (GTK 3, Chromium), or of the
+/// window Mutter manages (GTK 4). `None` for anything else, such as an XWayland
+/// client, whose own Screen extents are right.
+fn mutter_surface_origin(
+    toplevel: (i32, i32, i32, i32),
+    placement: crate::wayland::shell_helper::Placement,
+) -> Option<(i32, i32)> {
+    let (0, 0, width, height) = toplevel else {
+        return None;
+    };
+    let (x, y, window_width, window_height) = placement.frame;
+    let sides = width.checked_sub(i32::try_from(window_width).ok()?)?;
+    let ends = height.checked_sub(i32::try_from(window_height).ok()?)?;
+    // Mutter's geometry is rounded under a display scale.
+    if sides.abs() <= 1 && ends.abs() <= 1 {
+        return Some((x, y));
+    }
+    let left = x.checked_sub(placement.surface.0)?;
+    let top = y.checked_sub(placement.surface.1)?;
+    [left, top, sides.checked_sub(left)?, ends.checked_sub(top)?]
+        .into_iter()
+        .all(|margin| (0..=MAX_SHADOW_MARGIN).contains(&margin))
+        .then_some(placement.surface)
+}
+
+/// [`mutter_surface_origin`] of the window `xid`. `None` off GNOME, or without
+/// a Shell helper that places the window.
+async fn mutter_origin(
+    pid: u32,
+    xid: u64,
+    toplevel: Option<&AccessibleProxy<'_>>,
+) -> Option<(i32, i32)> {
+    let toplevel = toplevel?;
+    let placement = bounded_blocking(move || {
+        exact_wayland_origin_required(xid)
+            .then(|| crate::wayland::shell_helper::window_placement(pid, xid))
+            .flatten()
+    })
+    .await
+    .flatten()?;
+    mutter_surface_origin(extents_in(toplevel, CoordType::Screen).await?, placement)
+}
+
+/// The toplevel `acc` is in: its ancestor right below the application.
+async fn toplevel_of<'a>(
+    conn: &'a AccessibilityConnection,
+    acc: &AccessibleProxy<'a>,
+) -> Option<AccessibleProxy<'a>> {
+    let mut node = acc.clone();
+    for _ in 0..MAX_TOPLEVEL_DISTANCE {
+        let parent = RawObjectRef::from_atspi(&call(node.parent()).await?.ok()?)?;
+        let parent = call(accessible_for(conn, &parent)).await?.ok()?;
+        if call(parent.get_role()).await?.ok()? == atspi::Role::Application {
+            return Some(node);
+        }
+        node = parent;
+    }
+    None
+}
+
+/// Ancestors [`toplevel_of`] visits before it gives up on a broken tree.
+const MAX_TOPLEVEL_DISTANCE: usize = 64;
+
+/// The toplevel of the scoped window in a walk.
+fn scoped_toplevel<'a, 'b>(
+    visited: &'a [Visited<'b>],
+    scoped_frame: Option<usize>,
+) -> Option<&'a Visited<'b>> {
+    let scope = scoped_frame?;
+    visited
+        .iter()
+        .find(|node| node.frame_ordinal == scope && node.depth == 0 && node.has_component)
 }
 
 #[derive(Clone, Copy)]
@@ -2240,6 +2317,66 @@ fn xwayland_surface_origin(
         window.0.checked_add(border)?,
         window.1.checked_add(title_bar.max(0))?,
     ))
+}
+
+#[cfg(test)]
+mod mutter_surface_origin_tests {
+    use super::{mutter_surface_origin, MAX_SHADOW_MARGIN};
+    use crate::wayland::shell_helper::Placement;
+
+    // Toplevels of the harness apps on GNOME Shell 46, as measured.
+    const GTK3: Placement = Placement {
+        frame: (118, 128, 560, 757),
+        surface: (92, 105),
+    };
+    const CHROMIUM: Placement = Placement {
+        frame: (678, 128, 896, 736),
+        surface: (656, 109),
+    };
+    const GTK4: Placement = Placement {
+        frame: (118, 885, 420, 187),
+        surface: (104, 873),
+    };
+
+    #[test]
+    fn extents_start_where_the_rectangle_the_toolkit_means_does() {
+        assert_eq!(
+            mutter_surface_origin((0, 0, 612, 809), GTK3),
+            Some((92, 105))
+        );
+        assert_eq!(
+            mutter_surface_origin((0, 0, 940, 780), CHROMIUM),
+            Some((656, 109))
+        );
+        assert_eq!(
+            mutter_surface_origin((0, 0, 420, 187), GTK4),
+            Some((118, 885))
+        );
+        // A maximized or tiled window has no shadow.
+        let flush = Placement {
+            frame: (0, 32, 1920, 1048),
+            surface: (0, 32),
+        };
+        assert_eq!(
+            mutter_surface_origin((0, 0, 1920, 1048), flush),
+            Some((0, 32))
+        );
+    }
+
+    #[test]
+    fn a_client_that_knows_its_place_or_does_not_fit_has_no_origin_here() {
+        let (x, y) = GTK3.surface;
+        for toplevel in [
+            (x, y, 612, 809),
+            (0, 0, 0, 0),
+            (0, 0, 585, 809),
+            (0, 0, 612, 779),
+            (0, 0, 560 + 26 + MAX_SHADOW_MARGIN + 1, 809),
+            (0, 0, i32::MIN, i32::MAX),
+        ] {
+            assert_eq!(mutter_surface_origin(toplevel, GTK3), None, "{toplevel:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4471,9 +4608,10 @@ async fn collect_visited_bounded_opts<'a>(
             .await
             .is_some()
         {
-            match within_half_budget(
-                settled.get_or_try_init(|| settle_woken_chromium_tree(conn, &app, root)),
-            )
+            match within_half_budget(settled.done.get_or_try_init(|| {
+                let started = *settled.started.get_or_init(tokio::time::Instant::now);
+                settle_woken_chromium_tree(conn, &app, root, started)
+            }))
             .await
             {
                 Some(Ok(_)) => false,
@@ -4877,12 +5015,12 @@ async fn collect_visited_bounded_opts<'a>(
     // budget polling again on every call. Seeing a child of the document
     // is direct evidence of publication. A different frame cannot settle
     // this one, and a cut-short probe alone still leaves the cell empty.
-    if !settled.initialized()
+    if !settled.done.initialized()
         && visited
             .iter()
             .any(|v| v.in_web_doc && scoped_frame.is_none_or(|frame| v.frame_ordinal == frame))
     {
-        let _ = settled.set(());
+        let _ = settled.done.set(());
     }
     if truncation.is_none() && !huge_containers.is_empty() {
         for (count, at) in &huge_containers {
@@ -5447,8 +5585,9 @@ fn is_indexable_capabilities(
 
 // ── Public (sync) entry points ───────────────────────────────────────────────
 
-/// Longest wait for a woken Chromium tree to publish its page. A tab without
-/// content (about:blank) never does, and costs this once per process.
+/// How long a woken Chromium tree gets to publish its page, counted from the
+/// first walk that waited for it. A tab without content (about:blank) never
+/// does, and costs this once per window.
 const CHROMIUM_TREE_SETTLE: Duration = Duration::from_millis(500);
 const CHROMIUM_TREE_POLL: Duration = Duration::from_millis(25);
 
@@ -5473,13 +5612,14 @@ enum SettlePending {
 /// the window chrome. Every probe shares the settle deadline, so a slow
 /// accessibility service costs at most that, never the walk's budget.
 ///
-/// `Err` when the wait proved nothing because it got less than its full
-/// window or no answer; the caller retries it on its next walk. A page that
-/// stays empty for the full window (about:blank) is final.
+/// `Err` when the page has had less than [`CHROMIUM_TREE_SETTLE`] since
+/// `started` or gave no answer; the caller retries it on its next walk. A page
+/// still empty after that (about:blank) is final.
 async fn settle_woken_chromium_tree(
     conn: &AccessibilityConnection,
     app: &AccessibleProxy<'_>,
     root: &RawObjectRef,
+    started: tokio::time::Instant,
 ) -> std::result::Result<(), SettlePending> {
     let window = CHROMIUM_TREE_SETTLE.min(remaining_budget() / 2);
     let until = tokio::time::Instant::now() + window;
@@ -5490,24 +5630,39 @@ async fn settle_woken_chromium_tree(
                 Some(_) => return Ok(()),
                 None => return Err(SettlePending::ToolkitUnknown),
             }
-            loop {
-                match web_document_populated(conn, root).await {
-                    Some(true) => return Ok(()),
-                    Some(false) => {}
-                    None => return Err(SettlePending::Chromium),
-                }
-                if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= until {
-                    dlog!("woken Chromium tree published no web content in time; walking it as is");
-                    return if window < CHROMIUM_TREE_SETTLE {
-                        Err(SettlePending::Chromium)
-                    } else {
-                        Ok(())
-                    };
-                }
-                tokio::time::sleep(CHROMIUM_TREE_POLL).await;
-            }
+            poll_web_document(started, until, || web_document_populated(conn, root)).await
         })
         .await
+}
+
+/// Poll `populated` until it holds, `until` passes, or the page has had
+/// [`CHROMIUM_TREE_SETTLE`] since `started`. A default 1 s walk cannot wait
+/// that long itself, so its next walk ends the settle with one probe.
+async fn poll_web_document<F>(
+    started: tokio::time::Instant,
+    until: tokio::time::Instant,
+    mut populated: impl FnMut() -> F,
+) -> std::result::Result<(), SettlePending>
+where
+    F: std::future::Future<Output = Option<bool>>,
+{
+    let settled_at = started + CHROMIUM_TREE_SETTLE;
+    loop {
+        match populated().await {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => return Err(SettlePending::Chromium),
+        }
+        if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= settled_at.min(until) {
+            dlog!("woken Chromium tree published no web content in time; walking it as is");
+            return if until < settled_at {
+                Err(SettlePending::Chromium)
+            } else {
+                Ok(())
+            };
+        }
+        tokio::time::sleep(CHROMIUM_TREE_POLL).await;
+    }
 }
 
 /// Whether any web document under `root` has children, found with one
@@ -5612,9 +5767,15 @@ where
 /// The settle of one window or application root of a process, run once.
 type OnceKey = (u32, String, String);
 
-fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<tokio::sync::OnceCell<()>> {
-    static ONCE: OnceLock<Mutex<HashMap<OnceKey, std::sync::Arc<tokio::sync::OnceCell<()>>>>> =
-        OnceLock::new();
+#[derive(Default)]
+struct Settle {
+    /// When a walk first waited for the page.
+    started: OnceLock<tokio::time::Instant>,
+    done: tokio::sync::OnceCell<()>,
+}
+
+fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<Settle> {
+    static ONCE: OnceLock<Mutex<HashMap<OnceKey, std::sync::Arc<Settle>>>> = OnceLock::new();
     let key = (pid, root.name.clone(), root.path.clone());
     ONCE.get_or_init(Default::default)
         .lock()
@@ -6168,7 +6329,8 @@ async fn write_into_editable_acc(
         .proxies()
         .await
         .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-    let Some(len) = editable_insert_length_for(text, toolkit_of(acc)).await else {
+    let toolkit = editable_write_toolkit(acc).await?;
+    let Some(len) = editable_insert_length(toolkit.as_deref(), text) else {
         dlog!("toolkit unknown, no safe InsertText length for non-ASCII text");
         return Ok(false);
     };
@@ -6201,6 +6363,17 @@ async fn write_into_editable_acc(
     }
 
     write_through_editable_proxies(req, &proxies, text, len).await
+}
+
+/// The toolkit behind `acc`, read within [`before_write_reserve`], once an
+/// `EditableText` write to it is known to be safe: never to a single-line
+/// field of a Qt application ([`QtLineEditSetsText`]).
+async fn editable_write_toolkit(acc: &AccessibleProxy<'_>) -> Result<Option<String>> {
+    let toolkit = before_write_reserve(toolkit_of(acc)).await.flatten();
+    if toolkit.as_deref().is_some_and(is_qt) && !is_multi_line(acc).await {
+        return Err(QtLineEditSetsText.into());
+    }
+    Ok(toolkit)
 }
 
 async fn write_through_editable_proxies(
@@ -6250,20 +6423,6 @@ async fn write_editable_text(
     .await
 }
 
-/// `length` for writing `text`, from the toolkit `lookup` names (polled only
-/// for non-ASCII text). `None` when no length is safe: send nothing rather than
-/// a guess.
-async fn editable_insert_length_for(
-    text: &str,
-    lookup: impl std::future::Future<Output = Option<String>>,
-) -> Option<i32> {
-    if text.is_ascii() {
-        return editable_insert_length(None, text);
-    }
-    let toolkit = before_write_reserve(lookup).await.flatten();
-    editable_insert_length(toolkit.as_deref(), text)
-}
-
 /// Run `lookup` only while it leaves [`EDITABLE_WRITE_RESERVE`] of the budget
 /// for the write; `None` once it would eat into it. A write that went out but
 /// answered after the deadline would be retried as synthetic input and typed
@@ -6301,11 +6460,25 @@ async fn walk_before_write<T>(walk: impl std::future::Future<Output = T>) -> T {
 fn editable_insert_length(toolkit: Option<&str>, text: &str) -> Option<i32> {
     let length = match toolkit {
         _ if text.is_ascii() => text.len(),
-        Some(name) if name.trim().eq_ignore_ascii_case("qt") => text.encode_utf16().count(),
+        Some(name) if is_qt(name) => text.encode_utf16().count(),
         Some(_) => text.len(),
         None => return None,
     };
     i32::try_from(length).ok()
+}
+
+fn is_qt(toolkit: &str) -> bool {
+    toolkit.trim().eq_ignore_ascii_case("qt")
+}
+
+/// Whether `acc` reports `MULTI_LINE`, read within [`before_write_reserve`] so
+/// a slow answer never leaves the write without time to answer. No answer
+/// counts as single-line, which sends nothing to a Qt field.
+async fn is_multi_line(acc: &AccessibleProxy<'_>) -> bool {
+    matches!(
+        before_write_reserve(call(acc.get_state())).await.flatten(),
+        Some(Ok(states)) if states.contains(State::MultiLine)
+    )
 }
 
 /// The toolkit behind an element, from its application's root object.
@@ -6518,8 +6691,8 @@ pub(crate) fn insert_text_target(
                                 return Ok(None);
                             };
 
-                            // Small delay for the click to register and the widget to update focus.
-                            tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+                            // Let the click move the widget focus.
+                            crate::input::settle_client(xid, Duration::from_millis(150));
 
                             // Now type via X11 XSendEvent — the entry widget has internal focus
                             // so it should accept the keystrokes even though the window is unfocused.
@@ -7399,6 +7572,21 @@ impl std::fmt::Display for InputMayHaveLanded {
     }
 }
 impl std::error::Error for InputMayHaveLanded {}
+
+/// Qt applies an `EditableText` write to a single-line field (a line edit,
+/// spin box or date edit) as `QLineEdit::setText`, which skips the field's
+/// validator and input mask and is not a user edit. Nothing was sent.
+#[derive(Debug)]
+pub struct QtLineEditSetsText;
+impl std::fmt::Display for QtLineEditSetsText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Qt applies an accessibility write to a single-line field as setText, which skips \
+             the field's validator and input mask",
+        )
+    }
+}
+impl std::error::Error for QtLineEditSetsText {}
 
 /// Toolkits can queue work after accepting an accessibility action.
 /// Observe a paint of this window or an owned structural change. Neither
@@ -8720,7 +8908,8 @@ pub fn element_bounds_ref(
         ));
     }
     let offset = window_to_screen_offset(pid, xid, None);
-    require_exact_origin(offset, xid, exact_wayland_origin_required(xid))?;
+    let on_gnome = exact_wayland_origin_required(xid);
+    require_exact_origin(offset, xid, on_gnome)?;
     let coord = if offset.is_some() {
         CoordType::Window
     } else {
@@ -8745,6 +8934,14 @@ pub fn element_bounds_ref(
                 Some(Err(e)) => return Err(anyhow!("Component unavailable: {e}")),
                 None => return Err(anyhow!("cached element did not answer in time")),
             };
+            let mutter_surface = if on_gnome {
+                let toplevel = toplevel_of(conn, &acc).await;
+                mutter_origin(pid, xid, toplevel.as_ref()).await
+            } else {
+                None
+            };
+            let offset = mutter_surface.or(offset);
+            let origin_attested = origin_attested || mutter_surface.is_some();
             if coord == CoordType::Window {
                 if let Some(Ok(raw)) = call(component.get_extents(CoordType::Screen)).await {
                     if screen_answer_overrides_window(raw, display, origin_attested) {
@@ -8910,7 +9107,8 @@ pub(crate) fn type_into_editable_ref_target(
 /// Write `text` into the focused widget known from the focus-event log, if it
 /// is editable. `Ok(Some(written))` = accepted by the toolkit, `Ok(None)` = no
 /// usable focus record, not editable, or write rejected. A write that may have
-/// landed is an error, so the caller does not write another field.
+/// landed, or that Qt would apply past the field's validator, is an error, so
+/// the caller does not write another field.
 async fn write_into_focused_editable(
     req: crate::input::Request<'_>,
     conn: &AccessibilityConnection,
@@ -8962,7 +9160,9 @@ async fn write_into_focused_editable(
             before,
         })),
         Ok(false) => Ok(None),
-        Err(error) if error.is::<InputMayHaveLanded>() => Err(error),
+        Err(error) if error.is::<InputMayHaveLanded>() || error.is::<QtLineEditSetsText>() => {
+            Err(error)
+        }
         Err(error) => {
             dlog!("focused editable write failed: {error:#}");
             Ok(None)
@@ -10554,6 +10754,7 @@ async fn set_value_on(
         .await
         .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
     if let Ok(et) = proxies.editable_text().await {
+        let toolkit = editable_write_toolkit(acc).await?;
         // Replace whole contents (parity with the Windows/macOS set_value,
         // which overwrite rather than insert at the caret).
         if et.set_text_contents(value).await.unwrap_or(false) {
@@ -10566,7 +10767,7 @@ async fn set_value_on(
             Ok(tp) => tp.caret_offset().await.unwrap_or(0),
             Err(_) => 0,
         };
-        match editable_insert_length_for(value, toolkit_of(acc)).await {
+        match editable_insert_length(toolkit.as_deref(), value) {
             Some(len) if et.insert_text(off, value, len).await.unwrap_or(false) => {
                 commit_spin_edit(role, &proxies).await;
                 return Ok(());
@@ -11684,6 +11885,8 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
             } = collect_visited_bounded(conn, pid, xid, None, None)
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+            let toplevel = scoped_toplevel(&visited, scoped_frame).map(|node| &node.acc);
+            let offset = mutter_origin(pid, xid, toplevel).await.or(offset);
             let web_document_origin = web_document_origin_for_visited(&visited, pid, xid, None)
                 .await
                 .unwrap_or((0, 0));
@@ -12165,9 +12368,19 @@ async fn web_document_origin_for_visited(
         Surface::Sway { content } => Some(content),
         _ => None,
     });
-    let document_is_separate = visited.iter().any(|node| {
-        scoped_frame.is_none_or(|scope| node.frame_ordinal == scope) && node.web_view.is_some()
-    });
+    let web_view = visited
+        .iter()
+        .filter(|node| scoped_frame.is_none_or(|scope| node.frame_ordinal == scope))
+        .find_map(|node| node.web_view);
+    let document_is_separate = web_view.is_some();
+    if let Some(view) = web_view {
+        if bounded_blocking(move || exact_wayland_origin_required(xid)).await? {
+            let toplevel = top_level_component_node(visited, scoped_frame)?;
+            let toplevel = extents_in(&toplevel.acc, CoordType::Screen).await?;
+            let shifts = web_view_shifts(visited, scoped_frame).await;
+            return web_view_origin(*shifts.get(&view)?, toplevel);
+        }
+    }
     // Only a correlated AX frame proves these document dimensions belong to
     // the named client; an application-wide walk could select a sibling.
     let hyprland_window = if document_is_separate
@@ -12617,7 +12830,7 @@ fn lone_top_level_proves_window(pid: u32, xid: u64) -> bool {
         pid,
         xid,
         crate::wayland::shell_helper::gnome_shell_session,
-        || crate::wayland::shell_helper::trusted_window_ids_for_pid(pid),
+        || crate::wayland::shell_helper::trusted_top_level_ids_for_pid(pid),
     )
 }
 
@@ -12648,7 +12861,7 @@ fn window_scope_proven(pid: u32, xid: u64, scoped_frame: Option<usize>) -> bool 
         scoped_frame,
         false,
         crate::wayland::shell_helper::gnome_shell_session,
-        || crate::wayland::shell_helper::trusted_window_ids_for_pid(pid),
+        || crate::wayland::shell_helper::trusted_top_level_ids_for_pid(pid),
     )
 }
 
@@ -12679,7 +12892,7 @@ fn gnome_window_bound_element(
     if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
         return Ok(());
     }
-    let shell_windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
+    let shell_windows = crate::wayland::shell_helper::trusted_top_level_ids_for_pid(pid);
     if shell_windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
         return Ok(());
     }
@@ -12791,7 +13004,7 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
         if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
             return Ok(false);
         }
-        let windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
+        let windows = crate::wayland::shell_helper::trusted_top_level_ids_for_pid(pid);
         if windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
             return Ok(false);
         }
@@ -12884,7 +13097,7 @@ async fn kwin_origin(
     if pid == 0 || xid == 0 || !crate::wayland::is_wayland() {
         return None;
     }
-    let scope = scoped_frame?;
+    let root = scoped_toplevel(visited, scoped_frame)?;
     if !kwin_capture::listed(xid) || kwin_capture::popup_owner(xid).is_some() {
         return None;
     }
@@ -12896,9 +13109,6 @@ async fn kwin_origin(
     {
         return None;
     }
-    let root = visited
-        .iter()
-        .find(|node| node.frame_ordinal == scope && node.depth == 0 && node.has_component)?;
     let frame = extents_in(&root.acc, CoordType::Screen).await?;
     bounded_blocking(move || {
         if !kwin_capture::knows_window(xid) || kwin_capture::popup_owner(xid).is_some() {
@@ -12970,6 +13180,18 @@ fn translation(from: (i32, i32, i32, i32), to: (i32, i32, i32, i32)) -> Option<(
     Some((to.0.checked_sub(from.0)?, to.1.checked_sub(from.1)?))
 }
 
+/// Where a web view is in its toplevel, from its entry in [`web_view_shifts`] and
+/// the toplevel's Screen extents. A page's Window extents start at the view, not
+/// at the toplevel like those of the widgets around it, so a GNOME window's
+/// origin (see [`mutter_origin`]) leaves out the shadow and header bar the client
+/// draws around the page.
+fn web_view_origin(shift: (i32, i32), toplevel: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+    Some((
+        shift.0.checked_sub(toplevel.0)?,
+        shift.1.checked_sub(toplevel.1)?,
+    ))
+}
+
 /// What to add to a node's Window extents for its `wanted` ones, or `None` to
 /// ask for `wanted` itself. A view's own scroll bars are outside its page and
 /// answer Window like Screen, so the page's offset is not theirs.
@@ -13026,7 +13248,13 @@ async fn element_and_display_bounds(
             Some(KwinOrigin::Screen { scale }) => (None, true, scale),
             None => (None, false, None),
         };
-    let offset = kwin_surface.or(offset);
+    let mutter_surface = mutter_origin(
+        pid,
+        xid,
+        scoped_toplevel(visited, scoped_frame).map(|node| &node.acc),
+    )
+    .await;
+    let offset = kwin_surface.or(mutter_surface).or(offset);
     if crate::wayland::is_wayland()
         && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
         && (offset.is_none() || scoped_frame.is_none())
@@ -13211,6 +13439,7 @@ async fn element_and_display_bounds(
     // calls instead of serializing thousands of unrealized menu components.
     // Preserve original indices, all extents checks, and per-call timeouts.
     let origin_attested = kwin_surface.is_some()
+        || mutter_surface.is_some()
         || bounded_blocking(move || native_wayland_origin_attested(pid, xid))
             .await
             .unwrap_or(false);
@@ -13626,7 +13855,9 @@ mod screen_extents_tests {
 
 #[cfg(test)]
 mod screen_override_tests {
-    use super::{project_screen_extents, screen_answer_overrides_window};
+    use super::{
+        project_screen_extents, screen_answer_overrides_window, translation, web_view_origin,
+    };
 
     #[test]
     fn attested_origin_rejects_window_local_screen_answer() {
@@ -13683,6 +13914,23 @@ mod screen_override_tests {
             project_screen_extents((i32::MIN, i32::MIN, 1, 1), (955, 349), None),
             None
         );
+    }
+
+    #[test]
+    fn a_page_on_gnome_is_below_its_windows_shadow_and_header_bar() {
+        // A Tauri window on GNOME Shell 46: Mutter puts its surface at (33,92)
+        // and the visible window, 26 px in and 23 px down, at (59,115).
+        let toplevel = (0, 0, 952, 849);
+        let shift = translation((0, 0, 900, 760), (26, 60, 900, 760)).unwrap();
+        let view = web_view_origin(shift, toplevel);
+        assert_eq!(
+            project_screen_extents((0, 0, 900, 760), (33, 92), view),
+            Some((59, 152, 900, 760))
+        );
+        // A client that knows its place says it for the toplevel too.
+        let placed = web_view_origin((shift.0 + 300, shift.1 + 200), (300, 200, 952, 849));
+        assert_eq!(placed, view);
+        assert_eq!(web_view_origin((i32::MIN, 0), (1, 0, 1, 1)), None);
     }
 
     #[test]
@@ -15067,7 +15315,7 @@ mod budget_tests {
         };
         let pid = u32::MAX - 4;
         let owner = once_per(pid, &root);
-        let settling = owner.get_or_try_init(|| async {
+        let settling = owner.done.get_or_try_init(|| async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok::<(), ()>(())
         });
@@ -15076,7 +15324,8 @@ mod budget_tests {
             tokio::time::Instant::now() + Duration::from_millis(400),
             async {
                 let joined =
-                    within_half_budget(joiner.get_or_try_init(|| async { Ok::<(), ()>(()) })).await;
+                    within_half_budget(joiner.done.get_or_try_init(|| async { Ok::<(), ()>(()) }))
+                        .await;
                 (joined.is_none(), remaining_budget())
             },
         );
@@ -15098,11 +15347,12 @@ mod budget_tests {
         };
         let pid = u32::MAX - 2;
         once_per(pid, &window("/frame/1"))
+            .done
             .get_or_init(|| async {})
             .await;
-        assert!(once_per(pid, &window("/frame/1")).initialized());
+        assert!(once_per(pid, &window("/frame/1")).done.initialized());
         assert!(
-            !once_per(pid, &window("/frame/2")).initialized(),
+            !once_per(pid, &window("/frame/2")).done.initialized(),
             "a second window of a woken pid must still get its own settle"
         );
     }
@@ -15115,13 +15365,55 @@ mod budget_tests {
         };
         let pid = u32::MAX - 3;
         let _ = once_per(pid, &root)
+            .done
             .get_or_try_init(|| async { Err::<(), ()>(()) })
             .await;
-        assert!(!once_per(pid, &root).initialized());
+        assert!(!once_per(pid, &root).done.initialized());
         let _ = once_per(pid, &root)
+            .done
             .get_or_try_init(|| async { Ok::<(), ()>(()) })
             .await;
-        assert!(once_per(pid, &root).initialized());
+        assert!(once_per(pid, &root).done.initialized());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_gets_the_full_settle_across_walks_and_is_then_final() {
+        use tokio::time::Instant;
+        let started = Instant::now();
+        // A default 1 s walk waits just under half its budget and stays
+        // pending, even when its last probe is within one poll of the settle.
+        let cut_short = started + Duration::from_millis(490);
+        assert!(matches!(
+            poll_web_document(started, cut_short, || async { Some(false) }).await,
+            Err(SettlePending::Chromium)
+        ));
+        tokio::time::sleep_until(started + CHROMIUM_TREE_SETTLE).await;
+        let second = Instant::now();
+        let until = second + Duration::from_millis(450);
+        assert!(poll_web_document(started, until, || async { Some(false) })
+            .await
+            .is_ok());
+        assert_eq!(
+            second.elapsed(),
+            Duration::ZERO,
+            "the next walk waited again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_published_late_in_the_settle_is_still_waited_for() {
+        let started = tokio::time::Instant::now();
+        let published = Duration::from_millis(425);
+        let until = started + CHROMIUM_TREE_SETTLE;
+        assert!(poll_web_document(started, until, || async {
+            Some(started.elapsed() >= published)
+        })
+        .await
+        .is_ok());
+        assert!(
+            started.elapsed() >= published,
+            "the walk started before the page"
+        );
     }
 
     #[test]
@@ -15781,7 +16073,7 @@ mod pick_editable_tests {
 #[cfg(test)]
 mod editable_insert_length_tests {
     use super::{
-        deadline_passed, editable_insert_length, editable_insert_length_for, walk_before_write,
+        before_write_reserve, deadline_passed, editable_insert_length, walk_before_write,
         EDITABLE_WRITE_RESERVE, INPUT_QUERY_BUDGET, OP_DEADLINE,
     };
     use std::time::Duration;
@@ -15792,13 +16084,23 @@ mod editable_insert_length_tests {
         Some(toolkit.to_owned())
     }
 
+    /// The `length` an `EditableText` write sends for `text`: the toolkit read
+    /// within the reserve, then its unit.
+    async fn length_for(
+        text: &str,
+        lookup: impl std::future::Future<Output = Option<String>>,
+    ) -> Option<i32> {
+        let toolkit = before_write_reserve(lookup).await.flatten();
+        editable_insert_length(toolkit.as_deref(), text)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_delayed_lookup_sends_no_length_and_leaves_the_write_its_reserve() {
         let deadline = Instant::now() + Duration::from_millis(400);
         OP_DEADLINE
             .scope(deadline, async {
                 let lookup = answers_after(Duration::from_secs(1), "GTK");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", lookup).await, None);
+                assert_eq!(length_for("ñ🙂ab", lookup).await, None);
                 assert_eq!(deadline - Instant::now(), EDITABLE_WRITE_RESERVE);
             })
             .await;
@@ -15817,7 +16119,7 @@ mod editable_insert_length_tests {
                 .await;
                 assert!(!deadline_passed());
                 let lookup = answers_after(Duration::from_millis(100), "Qt");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", lookup).await, Some(5));
+                assert_eq!(length_for("ñ🙂ab", lookup).await, Some(5));
                 assert!(deadline - Instant::now() >= EDITABLE_WRITE_RESERVE);
             })
             .await;
@@ -15829,7 +16131,7 @@ mod editable_insert_length_tests {
         OP_DEADLINE
             .scope(deadline, async {
                 let lookup = answers_after(Duration::ZERO, "GTK");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", lookup).await, None);
+                assert_eq!(length_for("ñ🙂ab", lookup).await, None);
                 assert_eq!(Instant::now() + EDITABLE_WRITE_RESERVE, deadline);
             })
             .await;
@@ -15840,21 +16142,21 @@ mod editable_insert_length_tests {
         OP_DEADLINE
             .scope(Instant::now() + Duration::from_secs(1), async {
                 let failed = async { None };
-                assert_eq!(editable_insert_length_for("ñ🙂ab", failed).await, None);
+                assert_eq!(length_for("ñ🙂ab", failed).await, None);
             })
             .await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_prompt_lookup_names_the_unit_and_ascii_needs_none() {
+    async fn a_prompt_lookup_names_the_unit_and_ascii_needs_no_toolkit() {
         OP_DEADLINE
             .scope(Instant::now() + Duration::from_secs(1), async {
                 let gtk = answers_after(Duration::from_millis(10), "GTK");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", gtk).await, Some(8));
+                assert_eq!(length_for("ñ🙂ab", gtk).await, Some(8));
                 let qt = answers_after(Duration::from_millis(10), "Qt");
-                assert_eq!(editable_insert_length_for("ñ🙂ab", qt).await, Some(5));
-                let never = std::future::pending();
-                assert_eq!(editable_insert_length_for("abc", never).await, Some(3));
+                assert_eq!(length_for("ñ🙂ab", qt).await, Some(5));
+                let failed = async { None };
+                assert_eq!(length_for("abc", failed).await, Some(3));
             })
             .await;
     }

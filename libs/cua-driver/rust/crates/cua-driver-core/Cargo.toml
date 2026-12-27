@@ -43,7 +43,6 @@ url = "2.5"
 # file names decomposed; already in the graph through `url`'s IDNA support.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 time = { workspace = true }
-fs2 = { workspace = true }
 # Validate the raw wire payload; serde permits some shapes the schema rejects.
 jsonschema = { version = "0.46", default-features = false }
 # Private per-request working directory for the optional perception worker.

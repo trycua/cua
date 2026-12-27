@@ -3156,17 +3156,13 @@ async fn close_window_background(pid: u32, xid: u64, display: &str) -> ToolResul
         }
         Err(error) => return ToolResult::error(format!("Task error: {error}")),
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
-    let mut closed = false;
-    while std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let ms = std::time::Duration::from_millis;
+    let closed = cua_driver_core::pacing::poll_after(ms(2000), ms(20), || async move {
         let viewable =
             tokio::task::spawn_blocking(move || crate::x11::window_is_viewable(xid)).await;
-        if matches!(viewable, Ok(false)) {
-            closed = true;
-            break;
-        }
-    }
+        matches!(viewable, Ok(false))
+    })
+    .await;
     let after: Vec<crate::x11::WindowInfo> =
         tokio::task::spawn_blocking(move || crate::x11::list_windows(Some(pid)))
             .await
@@ -4194,7 +4190,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         |tool| match tool.operation {
             Activate => pid_window_guarded(tool, &pid_window_candidates),
             Menu => screen_lock_guarded(crate::security_prompt::SecurityPromptGuardTool::new(tool)),
-            Click | Drag | TypeText | PressKey | SetValue | Scroll => {
+            Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll => {
                 screen_lock_guarded(pid_window_guarded_tool(
                     crate::security_prompt::SecurityPromptGuardTool::new(tool),
                     &pid_window_candidates,

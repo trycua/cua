@@ -17,6 +17,8 @@ on:
           - sway-xwayland
           - cua-compositor
           - niri
+          - gnome
+          - kde
       lane:
         description: "Diagnostic lane; canonical dispatches use all"
         required: false
@@ -81,7 +83,9 @@ jobs:
   wayland:
     name: "Linux / ${{ inputs.environment }} / ${{ matrix.lane }}"
     needs: source
-    runs-on: ubuntu-latest
+    # The Shell helper supports GNOME 45 to 49. Ubuntu 24.04 has GNOME 46;
+    # 26.04 has GNOME 50, but also KWin 6.6, which the KWin helper needs.
+    runs-on: ${{ inputs.environment == 'gnome' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -103,6 +107,34 @@ jobs:
         with:
           packages: >-
             sway xwayland x11-utils wf-recorder grim wtype dbus dbus-x11 at-spi2-core libglib2.0-bin python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0 libgtk-3-dev clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libdrm-dev libgbm-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev ffmpeg jq
+      # GNOME Shell and KWin come from Ubuntu rather than from this flake: they
+      # need the matching portals, dconf, PipeWire and D-Bus service files that a
+      # distribution installs together, and nixpkgs has only GNOME 50.
+      - name: Install GNOME and Rust build dependencies
+        if: inputs.environment == 'gnome'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            gnome-shell gnome-session-bin gnome-settings-daemon-common gsettings-desktop-schemas dconf-gsettings-backend dconf-cli xdg-desktop-portal xdg-desktop-portal-gnome pipewire wireplumber fuse3 adwaita-icon-theme dbus dbus-x11 at-spi2-core libglib2.0-bin python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libgtk-3-dev clang pkg-config libdbus-1-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libdrm-dev libgbm-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev ffmpeg jq
+      # The portal's screen cast dialog imports the kitemmodels and pipewire QML
+      # modules, which its package only recommends: without them it never opens.
+      - name: Install KWin and Rust build dependencies
+        if: inputs.environment == 'kde'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            kwin-wayland plasma-workspace plasma-integration kwin-dev kwin-style-breeze cmake make g++ extra-cmake-modules qt6-base-dev qt6-declarative-dev libkf6config-dev libkf6config-bin libkf6service-bin libkf6windowsystem-dev libkf6globalaccel-dev libkf6coreaddons-dev libepoxy-dev libegl-dev xdg-desktop-portal xdg-desktop-portal-kde qml6-module-org-kde-kitemmodels qml6-module-org-kde-pipewire pipewire wireplumber fuse3 libgl1-mesa-dri dbus dbus-x11 at-spi2-core libglib2.0-bin python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libgtk-3-dev clang pkg-config libdbus-1-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libdrm-dev libgbm-dev libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev ffmpeg jq
+      # KWin serves captures only while it composites with OpenGL, which its
+      # virtual backend does only on a render node. Hosted runners have no GPU;
+      # vgem gives Mesa one to render to in software.
+      - name: Provide a software render node for KWin
+        if: inputs.environment == 'kde'
+        shell: bash
+        run: |
+          sudo modprobe vgem
+          sudo udevadm settle
+          ls -l /dev/dri
+          sudo chmod a+rw /dev/dri/renderD* /dev/dri/card*
       - name: Install Nix for the nested compositor environments
         if: inputs.environment == 'cua-compositor' || inputs.environment == 'niri'
         uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30

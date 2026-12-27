@@ -233,6 +233,33 @@ pub struct Drag {
     pub steps: usize,
 }
 
+/// The button a window-target press uses. Backends treat an unknown name as
+/// left, so it is refused here.
+fn mouse_button(tool: &str, args: &Value) -> Result<String, ToolResult> {
+    let button = args.str_or("button", "left").to_lowercase();
+    match button.as_str() {
+        "" => Ok("left".into()),
+        "left" | "middle" | "right" => Ok(button),
+        _ => Err(ToolResult::error(format!(
+            "{tool}: unknown button \"{button}\" — expected one of left, right, middle."
+        ))),
+    }
+}
+
+#[test]
+fn a_press_refuses_an_unknown_button() {
+    for (args, expected) in [
+        (json!({}), "left"),
+        (json!({"button": ""}), "left"),
+        (json!({"button": "Right"}), "right"),
+    ] {
+        assert_eq!(mouse_button("drag", &args).unwrap(), expected);
+    }
+    for button in ["none", "side"] {
+        assert!(mouse_button("drag", &json!({ "button": button })).is_err());
+    }
+}
+
 fn drag_steps(args: &Value) -> usize {
     args.u64_or("steps", 20).clamp(1, 200) as usize
 }
@@ -271,7 +298,7 @@ impl Drag {
             (
                 Some(pid),
                 points,
-                args.str_or("button", "left"),
+                mouse_button("drag", args)?,
                 args.str_array("modifier"),
             )
         };
@@ -431,6 +458,9 @@ fn amount_is_clamped_to_the_advertised_range() {
     assert_eq!(clamp_amount(3), 3);
 }
 
+/// The longest wait for a focus click to take effect before keys follow it.
+pub const FOCUS_CLICK_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
 /// A keyboard tool's preliminary click uses the same snapshot, session,
 /// coordinate transform and structured refusals as a standalone click.
 pub struct FocusClick<'a> {
@@ -487,16 +517,14 @@ impl FocusClick<'_> {
         if result.is_error == Some(true) {
             return Err(result);
         }
-        // The protected Win32 and Linux routes queue focus asynchronously.
-        // macOS confirms the focused element before continuing.
-        if B::PLATFORM != Platform::Macos && !crate::desktop_state::DesktopMode::foreground() {
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if !crate::desktop_state::DesktopMode::foreground() {
+            os.settle_focus_click(self.window_id, foreground).await;
         }
         Ok(())
     }
 }
 
-/// Hover has its own validation and never reaches button dispatch.
+/// A pointer move without a button press.
 pub struct Hover {
     pub call: Call,
     pub point: (f64, f64),
@@ -506,7 +534,7 @@ pub struct Hover {
 }
 
 impl Hover {
-    fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
+    pub(super) fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
         let point = crate::tool_args::hover_point(args)?;
         let call = Call::parse(args);
         let desktop = call.desktop_scope;
@@ -594,33 +622,8 @@ pub struct Click {
     pub recorded: Option<Arc<crate::recording::DispatchClick>>,
 }
 
-pub(super) enum Pointer<B: OsBackend> {
-    Hover(Hover),
-    Click(Input<B, Click>),
-}
-
-impl<B: OsBackend> Pointer<B> {
-    pub(super) async fn deliver(
-        self,
-        os: &B,
-        recorded: Option<Arc<crate::recording::DispatchClick>>,
-    ) -> ToolResult {
-        match self {
-            Self::Click(mut input) => {
-                input.action.recorded = recorded;
-                os.click(input).await
-            }
-            Self::Hover(hover) => os.hover(hover).await,
-        }
-    }
-
-    pub(super) fn parse(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        if args["button"] == "none" {
-            return Hover::parse(args, B::PLATFORM).map(Self::Hover);
-        }
-        if args.get("dwell_ms").is_some() {
-            return Err(ToolResult::error("dwell_ms requires button=none"));
-        }
+impl<B: OsBackend> Input<B, Click> {
+    pub(super) fn click(os: &B, args: &Value) -> Result<Self, ToolResult> {
         let call = Call::parse(args);
         let invalid = |msg: &str| {
             ToolResult::error(msg.to_owned()).with_structured(json!({"code":"invalid_arguments"}))
@@ -656,16 +659,7 @@ impl<B: OsBackend> Pointer<B> {
             )
         } else {
             let pid = target_pid(os, args, &call)?;
-            let mut button = args.str_or("button", "left").to_lowercase();
-            if button.is_empty() {
-                button = "left".into();
-            }
-            if !matches!(button.as_str(), "left" | "middle" | "right") {
-                return Err(ToolResult::error(format!(
-                    "click: unknown button \"{button}\" — expected one of left, right, middle."
-                )));
-            }
-            (pid, button, args.u64_or("count", 1))
+            (pid, mouse_button("click", args)?, args.u64_or("count", 1))
         };
         let action = args.str_or("action", "press");
         if B::PLATFORM == Platform::Macos
@@ -691,7 +685,7 @@ impl<B: OsBackend> Pointer<B> {
                 "click.capture_id is valid only for the pixel x,y path, not element actions.",
             ));
         }
-        Ok(Self::Click(input))
+        Ok(input)
     }
 }
 

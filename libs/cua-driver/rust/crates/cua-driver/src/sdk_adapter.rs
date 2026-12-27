@@ -779,7 +779,7 @@ mod tests {
     async fn tools_list_reflects_live_perception_availability_without_recreating_adapter() {
         use cua_driver_core::perception_client::{
             PerceptionClient, PerceptionClientHandle, PerceptionClientResolver,
-            PerceptionWorkerConfig, ResolutionDeferred,
+            PerceptionWorkerConfig,
         };
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -793,15 +793,15 @@ mod tests {
                 INSTALLED.load(Ordering::SeqCst).to_string()
             }
 
-            fn resolve(&self) -> Result<PerceptionClient, ResolutionDeferred> {
+            fn resolve(&self) -> PerceptionClient {
                 RESOLUTIONS.fetch_add(1, Ordering::SeqCst);
                 if INSTALLED.load(Ordering::SeqCst) {
-                    Ok(PerceptionClient::new(PerceptionWorkerConfig::new(
+                    PerceptionClient::new(PerceptionWorkerConfig::new(
                         "/definitely/not/a/perception-worker",
                     ))
-                    .unwrap())
+                    .unwrap()
                 } else {
-                    Ok(PerceptionClient::unavailable())
+                    PerceptionClient::unavailable()
                 }
             }
         }

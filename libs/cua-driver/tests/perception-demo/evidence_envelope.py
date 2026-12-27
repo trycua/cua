@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
 MEMBER_NAMES = ("manifest.json", "recording.mp4")
-MANIFEST_SCHEMA = "cua-visual-perception-demo-evidence/v3"
+MANIFEST_SCHEMA = "cua-visual-perception-demo-evidence/v4"
 MAX_MANIFEST_SIZE = 1024 * 1024
 MAX_RECORDING_SIZE = 100 * 1024 * 1024
 MAX_ARCHIVE_SIZE = MAX_MANIFEST_SIZE + MAX_RECORDING_SIZE + 4096

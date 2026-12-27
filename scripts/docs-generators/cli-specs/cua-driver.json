@@ -195,8 +195,8 @@
      "description": "Save the screenshot from a tool response"
     },
     {
-     "command": "cua-driver call --text get_guide '{\"topic\":\"overview\"}'",
-     "description": "Print a tool's text output (guides, summaries) instead of its structured JSON"
+     "command": "cua-driver call --text list_windows",
+     "description": "Print a tool's text output instead of its structured JSON"
     },
     {
      "command": "cua-driver call get_window_state '{\"pid\":844,\"window_id\":10725,\"since\":\"s0000002a\"}'",
@@ -210,7 +210,7 @@
    "flags": [
     {
      "default_value": false,
-     "help": "Print the result's text content instead of its structured JSON, for tools whose output is text (for example get_guide).",
+     "help": "Print the result's text content instead of its structured JSON.",
      "name": "text",
      "short_name": null
     }
@@ -1894,147 +1894,65 @@
    ]
   },
   {
-   "abstract": "Inspect and manage signed, target-specific optional extensions.",
+   "abstract": "Manage the optional cua-perception worker and parse a local PNG with it.",
    "arguments": [],
-   "default_subcommand": "list",
-   "discussion": "Verified installs bind a pinned publisher identity and Ed25519 key validity/rotation state to exact catalog, archive, manifest, file, original-model, and converted-model hashes plus component licenses/notices and corresponding-source revisions. Inspect previews license, source, and provenance before mutation. Explicit developer-only unsigned installs remain visibly unverified. Install, update, and remove use platform-specific ownership and link/reparse-point checks on macOS, Linux, and Windows.",
+   "discussion": "parse_visual_regions and perception parse need the worker. The Driver never downloads it by itself.",
    "examples": [
     {
-     "command": "cua-driver extension list",
-     "description": "List known extensions"
+     "command": "cua-driver perception install",
+     "description": "Install the optional visual parser"
     }
    ],
    "flags": [],
-   "name": "extension",
+   "name": "perception",
    "options": [],
    "subcommands": [
     {
-     "abstract": "List registry-known extensions and local state.",
+     "abstract": "Download, verify and install the worker bundle.",
+     "arguments": [
+      {
+       "help": "cua-perception release to install. Default: the release this Driver was built for.",
+       "is_optional": true,
+       "name": "version",
+       "type": "String"
+      }
+     ],
+     "discussion": "Verifies the publisher signature over the release catalog and the archive's exact size and SHA-256 before unpacking, then swaps the bundle into place. A running Driver uses it from the next parse. The bundle includes AGPL-3.0-only model files; its licenses are in the notices directory.",
+     "examples": [
+      {
+       "command": "cua-driver perception install",
+       "description": "Install the release this Driver was built for"
+      },
+      {
+       "command": "cua-driver perception install --local cua-perception.tar.gz",
+       "description": "Install a bundle you built"
+      }
+     ],
+     "flags": [],
+     "name": "install",
+     "options": [
+      {
+       "default_value": null,
+       "help": "Bundle archive or directory you built, installed without a signature check.",
+       "is_optional": true,
+       "name": "local",
+       "short_name": null,
+       "type": "Path"
+      }
+     ],
+     "subcommands": []
+    },
+    {
+     "abstract": "Show the installed version, source and path.",
      "arguments": [],
      "discussion": "",
      "examples": [
       {
-       "command": "cua-driver extension list --json",
-       "description": "List extensions as JSON"
+       "command": "cua-driver perception status --json",
+       "description": "Report the installed bundle as JSON"
       }
      ],
      "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "list",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Compatibility alias for installed extension status.",
-     "arguments": [
-      {
-       "help": "Registry extension name.",
-       "is_optional": false,
-       "name": "name",
-       "type": "String"
-      }
-     ],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver extension info cua-perception",
-       "description": "Show an installed extension"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "info",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Verify and preview license, source, provenance, and hashes without mutation.",
-     "arguments": [
-      {
-       "help": "Registry extension name.",
-       "is_optional": false,
-       "name": "name",
-       "type": "String"
-      }
-     ],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver extension inspect cua-perception --catalog catalog.json",
-       "description": "Preview license, source and provenance"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Explicitly select developer-only unverified mode.",
-       "name": "allow-unsigned-local",
-       "short_name": null
-      },
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "inspect",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Signed local catalog.",
-       "is_optional": true,
-       "name": "catalog",
-       "short_name": null,
-       "type": "Path"
-      },
-      {
-       "default_value": null,
-       "help": "Developer-only unsigned local archive.",
-       "is_optional": true,
-       "name": "archive",
-       "short_name": null,
-       "type": "Path"
-      }
-     ],
-     "subcommands": []
-    },
-    {
-     "abstract": "Verify installed integrity and optionally run the self-test hook.",
-     "arguments": [
-      {
-       "help": "Optional registry extension name.",
-       "is_optional": true,
-       "name": "name",
-       "type": "String"
-      }
-     ],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver extension status cua-perception --self-test",
-       "description": "Verify an extension and run its self-test"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Run the extension self-test hook.",
-       "name": "self-test",
-       "short_name": null
-      },
       {
        "default_value": false,
        "help": "Emit machine-readable output.",
@@ -2047,112 +1965,13 @@
      "subcommands": []
     },
     {
-     "abstract": "Verify, stage, and durably activate an extension.",
-     "arguments": [
-      {
-       "help": "Registry extension name.",
-       "is_optional": false,
-       "name": "name",
-       "type": "String"
-      }
-     ],
-     "discussion": "Supported on macOS, Linux, and Windows with platform ownership and link/reparse-point checks.",
+     "abstract": "Delete the installed bundle.",
+     "arguments": [],
+     "discussion": "",
      "examples": [
       {
-       "command": "cua-driver extension install cua-perception --catalog catalog.json",
-       "description": "Install from a signed catalog"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Explicitly select developer-only unverified mode.",
-       "name": "allow-unsigned-local",
-       "short_name": null
-      }
-     ],
-     "name": "install",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Signed local catalog.",
-       "is_optional": true,
-       "name": "catalog",
-       "short_name": null,
-       "type": "Path"
-      },
-      {
-       "default_value": null,
-       "help": "Developer-only unsigned local archive.",
-       "is_optional": true,
-       "name": "archive",
-       "short_name": null,
-       "type": "Path"
-      }
-     ],
-     "subcommands": []
-    },
-    {
-     "abstract": "Verify and atomically activate a newer extension version.",
-     "arguments": [
-      {
-       "help": "Registry extension name.",
-       "is_optional": false,
-       "name": "name",
-       "type": "String"
-      }
-     ],
-     "discussion": "Supported on macOS, Linux, and Windows with platform ownership and link/reparse-point checks.",
-     "examples": [
-      {
-       "command": "cua-driver extension update cua-perception --catalog catalog.json",
-       "description": "Activate a newer version"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Explicitly select developer-only unverified mode.",
-       "name": "allow-unsigned-local",
-       "short_name": null
-      }
-     ],
-     "name": "update",
-     "options": [
-      {
-       "default_value": null,
-       "help": "Signed local catalog.",
-       "is_optional": true,
-       "name": "catalog",
-       "short_name": null,
-       "type": "Path"
-      },
-      {
-       "default_value": null,
-       "help": "Developer-only unsigned local archive.",
-       "is_optional": true,
-       "name": "archive",
-       "short_name": null,
-       "type": "Path"
-      }
-     ],
-     "subcommands": []
-    },
-    {
-     "abstract": "Remove only a fully validated, manager-owned extension tree.",
-     "arguments": [
-      {
-       "help": "Registry extension name.",
-       "is_optional": false,
-       "name": "name",
-       "type": "String"
-      }
-     ],
-     "discussion": "Supported on macOS, Linux, and Windows with platform ownership and link/reparse-point checks.",
-     "examples": [
-      {
-       "command": "cua-driver extension remove cua-perception",
-       "description": "Remove an extension"
+       "command": "cua-driver perception remove",
+       "description": "Delete the installed bundle"
       }
      ],
      "flags": [],
@@ -2161,47 +1980,9 @@
      "subcommands": []
     },
     {
-     "abstract": "Compatibility command that prints the exact active version directory.",
-     "arguments": [
-      {
-       "help": "Registry extension name.",
-       "is_optional": false,
-       "name": "name",
-       "type": "String"
-      }
-     ],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver extension path cua-perception",
-       "description": "Print the active version directory"
-      }
-     ],
-     "flags": [],
-     "name": "path",
-     "options": [],
-     "subcommands": []
-    }
-   ]
-  },
-  {
-   "abstract": "Parse a local PNG with the installed optional perception extension.",
-   "arguments": [],
-   "discussion": "This read-only local-input mode does not create a Driver capture. Its visual-regions JSON marks the result ineligible for Driver action authority.",
-   "examples": [
-    {
-     "command": "cua-driver perception parse --image screen.png --capture capture.json --json",
-     "description": "Parse a PNG into visual regions"
-    }
-   ],
-   "flags": [],
-   "name": "perception",
-   "options": [],
-   "subcommands": [
-    {
      "abstract": "Parse one local PNG into canonical visual regions.",
      "arguments": [],
-     "discussion": "Requires --json. The capture file supplies source metadata only.",
+     "discussion": "Requires --json. The capture file supplies source metadata only. The image does not become a Driver capture, and the result is marked ineligible for Driver action authority.",
      "examples": [
       {
        "command": "cua-driver perception parse --image screen.png --capture capture.json --json",

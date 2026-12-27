@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.35.12](https://github.com/trycua/cua/compare/cua-sdk-v0.35.11...cua-sdk-v0.35.12) (2026-12-27)
+
+
+### Bug Fixes
+
+* **agents:** stop overwriting saved Hermes configuration ([#10566](https://github.com/trycua/cua/issues/10566)) ([2ba6c31](https://github.com/trycua/cua/commit/2ba6c31596599a2939dbc3c17992d4786b900ad3))
+* **sdk:** keep Keyvault payloads consistent when a batch commit fails ([#10562](https://github.com/trycua/cua/issues/10562)) ([e87b8ff](https://github.com/trycua/cua/commit/e87b8ffd0c6345de0ee178cda8aea5aadf5c443e))
+
+## [0.35.11](https://github.com/trycua/cua/compare/cua-sdk-v0.35.10...cua-sdk-v0.35.11) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-cli:** run cua do shell in cmd.exe on Windows and say why it failed ([#10529](https://github.com/trycua/cua/issues/10529)) ([2254557](https://github.com/trycua/cua/commit/225455703074e7fd7addc10f8a494401756d1e38))
+* **cua-daemon:** stop background writers from recreating deleted homes ([#10534](https://github.com/trycua/cua/issues/10534)) ([53b7e12](https://github.com/trycua/cua/commit/53b7e12267795a20765ab8bf33c6507fb0e740d7))
+
+## [0.35.10](https://github.com/trycua/cua/compare/cua-sdk-v0.35.9...cua-sdk-v0.35.10) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-cli:** encode member credential names for storage ([#10503](https://github.com/trycua/cua/issues/10503)) ([61f8d5a](https://github.com/trycua/cua/commit/61f8d5ad8154cd34dbcca5379f38ae0ae2e632a5))
+* **cua-sdk:** accept unset runtime paths in doctor ([#10502](https://github.com/trycua/cua/issues/10502)) ([ffeb7c8](https://github.com/trycua/cua/commit/ffeb7c8939055bf7c5e13ab1ef885d9af9770057))
+* **cua-volume:** read current content on a bucket without versioning ([#10506](https://github.com/trycua/cua/issues/10506)) ([ab9484b](https://github.com/trycua/cua/commit/ab9484b71e478f5b15c3f5ab88e12ae77f77620a))
+* **cua:** unblock agent home save and restore in macOS Spaces ([#10505](https://github.com/trycua/cua/issues/10505)) ([5ad88b9](https://github.com/trycua/cua/commit/5ad88b9257f6fe0433bfec6671421b9836fc3bf7))
+* **runtime:** setup lume starts the pinned built-in Lume its plan names ([#10504](https://github.com/trycua/cua/issues/10504)) ([02985d0](https://github.com/trycua/cua/commit/02985d05642c1c7f482ad7c7ffbf46362040ece4))
+
+## [0.35.9](https://github.com/trycua/cua/compare/cua-sdk-v0.35.8...cua-sdk-v0.35.9) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** suppress replayed history when resuming ACP sessions ([#10491](https://github.com/trycua/cua/issues/10491)) ([25f3ccf](https://github.com/trycua/cua/commit/25f3ccf3a662397e530745a4e422c6eda9149597))
+
 ## [0.35.8](https://github.com/trycua/cua/compare/cua-sdk-v0.35.7...cua-sdk-v0.35.8) (2026-12-26)
 
 

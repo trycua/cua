@@ -2263,7 +2263,7 @@ fn fixed_cli_command(command: &str) -> &'static str {
         "autostart" => "autostart",
         "kwin_capture" => "kwin_capture",
         "skills" => "skills",
-        "extension" => "extension",
+        "perception" => "perception",
         "config" => "config",
         _ => "other",
     }

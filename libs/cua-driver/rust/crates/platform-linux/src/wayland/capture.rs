@@ -228,7 +228,7 @@ impl Backend {
         match self.compositor() {
             Some(compositor) => compositor
                 .capture_display()
-                .map(|image| (image, crate::capture::DisplayCoverage::Screen)),
+                .map(|image| (image, compositor.display_coverage())),
             None => crate::capture::screenshot_display_x11().into(),
         }
     }

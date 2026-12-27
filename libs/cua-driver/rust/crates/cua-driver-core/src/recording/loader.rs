@@ -215,7 +215,7 @@ pub fn is_recorded_click(action: &Value) -> bool {
     matches!(
         action["tool"].as_str(),
         Some("click" | "double_click" | "right_click")
-    ) && action["arguments"]["button"] != "none"
+    )
 }
 
 // ── turn-*/action.json → turn spans ──────────────────────────────────────────
@@ -266,7 +266,7 @@ mod tests {
         let path = dir.path().join("action.json");
         write(
             &path,
-            r#"{"tool":"click","arguments":{"x":2,"y":3,"button":"none"},"t_ms_from_session_start":7}"#,
+            r#"{"tool":"hover","arguments":{"x":2,"y":3},"t_ms_from_session_start":7}"#,
         );
         assert!(parse_click_turn(&path).is_none());
         for tool in ["click", "double_click", "right_click"] {

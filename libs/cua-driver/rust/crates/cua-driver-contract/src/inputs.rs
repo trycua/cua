@@ -197,7 +197,6 @@ pub enum ClickButton {
     Left,
     Right,
     Middle,
-    None,
 }
 
 impl ClickButton {
@@ -206,7 +205,6 @@ impl ClickButton {
             Self::Left => "left",
             Self::Right => "right",
             Self::Middle => "middle",
-            Self::None => "none",
         }
     }
 }
@@ -553,6 +551,7 @@ pub struct InvokeMenuInput {
     /// macOS and Windows accept it and keep their existing menu behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "input_delivery_mode_schema")]
+    #[uniffi(default = None)]
     pub delivery_mode: Option<InputDeliveryMode>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
@@ -729,18 +728,48 @@ impl ToolInput for ClickInput {
                 return Err("element clicks require an exact window target".into());
             }
         }
-        if self.button == Some(ClickButton::None)
-            && (self.count.is_some() || !matches!(self.position, ClickPosition::Coordinates { .. }))
-        {
-            return Err(
-                "hover requires x and y without a count, capture_id or element_token".into(),
-            );
-        }
         if self.count.is_some_and(|count| !(1..=3).contains(&count)) {
             return Err("click count must be between 1 and 3".into());
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct HoverInput {
+    /// Destination X in screenshot pixels: the target window's own screenshot for a window
+    /// target, the get_desktop_state screenshot for a desktop target.
+    #[schemars(schema_with = "number_schema")]
+    pub x: f64,
+    /// Destination Y, in the same screenshot as `x`.
+    #[schemars(schema_with = "number_schema")]
+    pub y: f64,
+    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ActionTarget>,
+    /// `background` (default for a window) never moves the user's pointer. `foreground` may
+    /// move the real pointer to the point and leave it there. A desktop target always moves the
+    /// real pointer, so it refuses `background`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "input_delivery_mode_schema")]
+    #[uniffi(default = None)]
+    pub delivery_mode: Option<InputDeliveryMode>,
+    /// For multi-call work, prefer a short public session label and repeat it on every call that
+    /// accepts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "string_schema")]
+    pub session: Option<String>,
+}
+
+impl HoverInput {
+    pub const DESKTOP_BACKGROUND_MESSAGE: &'static str =
+        "desktop hovers require delivery_mode:\"foreground\"; background delivery is unavailable for desktop targets";
+}
+
+impl ToolInput for HoverInput {
+    const TOOL_NAME: &'static str = "hover";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -770,26 +799,15 @@ pub struct DragInput {
     #[schemars(schema_with = "drag_steps_schema")]
     pub steps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "drag_button_schema")]
+    #[schemars(schema_with = "click_button_schema")]
     pub button: Option<ClickButton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_list_schema")]
     pub modifier: Option<Vec<String>>,
 }
 
-fn drag_button_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type":"string","enum":["left","right","middle"]})
-}
-
 impl ToolInput for DragInput {
     const TOOL_NAME: &'static str = "drag";
-
-    fn validate(&self) -> Result<(), String> {
-        if self.button == Some(ClickButton::None) {
-            return Err("drag requires a mouse button".into());
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -1013,12 +1031,51 @@ mod tests {
         assert!(schema["properties"]["target"].get("anyOf").is_none());
         assert_eq!(
             schema["properties"]["button"],
-            json!({ "type": "string", "enum": ["left", "right", "middle", "none"] })
+            json!({ "type": "string", "enum": ["left", "right", "middle"] })
         );
         assert_eq!(
             schema["properties"]["count"],
             json!({ "type": "integer", "minimum": 1, "maximum": 3 })
         );
+    }
+
+    #[test]
+    fn click_has_no_buttonless_form() {
+        for tool in ["click", "drag"] {
+            let schema = &crate::tool_contract(tool).unwrap().input_schema;
+            assert_eq!(
+                schema["properties"]["button"]["enum"],
+                json!(["left", "right", "middle"]),
+                "{tool}"
+            );
+        }
+        serde_json::from_value::<ClickInput>(json!({
+            "target": {"kind": "window", "pid": 1, "window_id": 2},
+            "x": 1, "y": 2, "delivery_mode": "background", "button": "none"
+        }))
+        .expect_err("hover is its own tool");
+    }
+
+    #[test]
+    fn hover_input_takes_a_point_and_no_button() {
+        let schema = HoverInput::input_schema();
+        assert_eq!(schema["required"], json!(["x", "y"]));
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["properties"]["delivery_mode"]["enum"],
+            json!(["background", "foreground"])
+        );
+        let point = json!({"x": 1.0, "y": 2.0});
+        let input: HoverInput = serde_json::from_value(point.clone()).unwrap();
+        assert_eq!(serde_json::to_value(input).unwrap(), point);
+        for extra in ["button", "count", "element_token", "capture_id"] {
+            let mut args = point.clone();
+            args[extra] = json!(1);
+            assert!(
+                serde_json::from_value::<HoverInput>(args).is_err(),
+                "{extra}"
+            );
+        }
     }
 
     #[test]

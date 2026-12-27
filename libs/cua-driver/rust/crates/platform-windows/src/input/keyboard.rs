@@ -1106,6 +1106,27 @@ fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
     })
 }
 
+/// Wait until `target` has handled an activation that already made it the
+/// foreground window, for at most `cap`. An answered message alone proves
+/// nothing, since it can overtake the activation. One answered after the
+/// frame turned active comes from a thread that is done with it. The queue's
+/// own active window may predate the activation (see
+/// `busy_target_activation_tests`).
+pub(crate) fn settle_activation(target: HWND, cap: Duration) {
+    let until = Instant::now() + cap;
+    let left = || until.saturating_duration_since(Instant::now());
+    let frame_active = || {
+        let poll = Duration::from_millis(5);
+        pacing::poll_until(left(), poll, || caption_active(target).then_some(())).is_some()
+    };
+    let handled = wait_for_exact_foreground(target, left())
+        && frame_active()
+        && super::inject::answers_within(target, left().as_millis() as u32);
+    if !handled {
+        sleep(left());
+    }
+}
+
 fn activation_not_processed_error(
     target: HWND,
     foreground: HWND,
@@ -2900,6 +2921,41 @@ mod busy_target_activation_tests {
         drop(target);
         result.expect("foreground text delivery");
         assert_eq!(typed, "abc");
+    }
+
+    /// The target's queue already names it active, so only its frame tells
+    /// that the thread has handled this activation.
+    #[test]
+    #[ignore = "activates windows on the interactive desktop; ci-rust-windows.yml selects it"]
+    fn an_activation_settles_only_once_a_busy_target_has_handled_it() {
+        let target = UiThread::spawn(100);
+        let other = UiThread::spawn(500);
+        bring_forward(target.hwnd);
+        assert!(wait_caption(target.hwnd, true), "target never activated");
+        bring_forward(other.hwnd);
+        assert!(wait_caption(target.hwnd, false), "target never deactivated");
+        target.activate_itself();
+        target.block();
+        bring_forward(target.hwnd);
+
+        let started = Instant::now();
+        settle_activation(target.hwnd, Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(!caption_active(target.hwnd), "the target is still busy");
+
+        let release = target.release.clone();
+        let releasing = std::thread::spawn(move || {
+            sleep(Duration::from_millis(100));
+            let released_at = Instant::now();
+            let _ = release.send(());
+            released_at
+        });
+        let started = Instant::now();
+        settle_activation(target.hwnd, Duration::from_secs(5));
+        let settled_at = Instant::now();
+        assert!(caption_active(target.hwnd));
+        assert!(settled_at >= releasing.join().expect("releasing thread"));
+        assert!(settled_at - started < Duration::from_secs(5));
     }
 
     /// The window the driver takes the foreground from belongs to a thread

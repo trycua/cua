@@ -1299,8 +1299,9 @@ fn shows(native: &str, page: &str) -> bool {
 }
 
 /// The browser windows that may be `native`, by place, then title, then by the
-/// tab they show. Only a window whose matching tabs all say they are hidden is
-/// ruled out by its tabs.
+/// tab they show. A window is ruled out only when its matching tabs all say
+/// they are hidden and a non-matching tab says it is visible, so a covered
+/// window showing the matching title stays a candidate.
 fn candidates(native: &NativeWindow, alone: bool, pages: &[Listed]) -> Vec<Vec<Listed>> {
     let mut windows: Vec<Vec<Listed>> = Vec::new();
     for page in pages.iter().cloned() {
@@ -1324,22 +1325,16 @@ fn candidates(native: &NativeWindow, alone: bool, pages: &[Listed]) -> Vec<Vec<L
         windows.retain(|window| window.iter().any(|page| titled(&page)));
     }
     if windows.len() > 1 {
-        let matched = shows_match(native, windows.iter().flatten());
         let possible = |window: &Vec<Listed>| {
             let hidden = |page: &Listed| page.visible == Some(false);
             let other = |page: &Listed| page.visible == Some(true) && !titled(&page);
-            !window.iter().filter(titled).all(hidden) || !(matched || window.iter().any(other))
+            !window.iter().filter(titled).all(hidden) || !window.iter().any(other)
         };
         if windows.iter().any(possible) {
             windows.retain(possible);
         }
     }
     windows
-}
-
-/// Whether a visible page has the native window's title.
-fn shows_match<'a>(native: &NativeWindow, mut pages: impl Iterator<Item = &'a Listed>) -> bool {
-    pages.any(|page| page.visible == Some(true) && shows(&native.title, &page.title))
 }
 
 fn only(mut windows: Vec<Vec<Listed>>) -> Refused<Vec<Listed>> {
@@ -1432,16 +1427,32 @@ async fn resolve_pages(
     let mut pages = list_pages(cdp).await?;
     let titled = |page: &Listed| shows(&native.title, &page.title);
     let mut windows = candidates(native, alone, &pages);
-    // The matching tabs first. When none is visible, a covered window may say
-    // so of every tab while another window shows some other tab.
-    for every in [false, true] {
-        if !may_ask || windows.len() < 2 || every && shows_match(native, windows.iter().flatten()) {
-            break;
-        }
-        let among: Vec<_> = windows.iter().flatten().map(|p| p.target.clone()).collect();
-        let wanted = |page: &Listed| among.contains(&page.target) && (every || titled(page));
-        ask_visibility(cdp, &mut pages, wanted).await;
+    if may_ask && windows.len() >= 2 {
+        // Probe title-matching tabs first. Then probe non-matching tabs only
+        // in candidate windows whose matching tabs all report hidden, because
+        // only those windows can be ruled out by a visible non-matching tab.
+        let matching: Vec<_> = windows
+            .iter()
+            .flatten()
+            .filter(|page| titled(page))
+            .map(|page| page.target.clone())
+            .collect();
+        ask_visibility(cdp, &mut pages, |page| matching.contains(&page.target)).await;
         windows = candidates(native, alone, &pages);
+        if windows.len() >= 2 {
+            let hidden = |page: &Listed| page.visible == Some(false);
+            let others: Vec<_> = windows
+                .iter()
+                .filter(|window| window.iter().filter(|page| titled(page)).all(hidden))
+                .flatten()
+                .filter(|page| !titled(page))
+                .map(|page| page.target.clone())
+                .collect();
+            if !others.is_empty() {
+                ask_visibility(cdp, &mut pages, |page| others.contains(&page.target)).await;
+                windows = candidates(native, alone, &pages);
+            }
+        }
     }
     let mut window = only(windows)?;
     let mut active = active_page(&native.title, &window);
@@ -1942,10 +1953,16 @@ mod tests {
         for (what, [inbox_a, notes_a, inbox_b, docs_b], bound) in [
             ("B has Inbox behind", [yes, no, no, yes], true),
             (
-                "only the matching tabs were asked",
-                [yes, None, no, None],
+                "A's other tab was not asked while B shows Docs",
+                [yes, None, no, yes],
                 true,
             ),
+            (
+                "only the matching tabs were asked",
+                [yes, None, no, None],
+                false,
+            ),
+            ("A shows Inbox and B is covered", [yes, no, no, no], false),
             ("A is covered and B shows Docs", [no, no, no, yes], true),
             ("both show Inbox", [yes, no, yes, no], false),
             ("B did not answer", [yes, no, None, None], false),
@@ -2033,6 +2050,127 @@ mod tests {
         assert_eq!(calls.now, 0);
         assert_eq!(few[0].visible, Some(true));
         assert!(few[1..].iter().all(|page| page.visible == Some(false)));
+    }
+
+    /// A browser whose pages are `(target, window)` pairs with one title and
+    /// one place. The pages in `shown` say they are visible. Counts the
+    /// commands that attach to a page or run script in it.
+    async fn browser_with_same_looking_pages(
+        pages: &[(&'static str, i64)],
+        shown: &'static [&'static str],
+    ) -> (crate::browser::mock_cdp::MockCdpServer, Arc<Mutex<usize>>) {
+        use crate::browser::mock_cdp::{MockCdpServer, MockReply};
+        let reads = Arc::new(Mutex::new(0));
+        let counted = reads.clone();
+        let pages = pages.to_vec();
+        let server = MockCdpServer::start(Arc::new(move |call| match call.method.as_str() {
+            "Target.getTargets" => {
+                let info = |(target, _): &(&str, i64)| {
+                    json!({"targetId":target, "type":"page", "title":"News", "url":"https://a.test/"})
+                };
+                let infos: Vec<_> = pages.iter().map(info).collect();
+                MockReply::ok(json!({"targetInfos":infos}))
+            }
+            "Browser.getWindowForTarget" => {
+                let target = call.params["targetId"].as_str().unwrap();
+                let window = pages.iter().find(|(id, _)| *id == target).unwrap().1;
+                let bounds = json!({"left":0, "top":0, "width":800, "height":600});
+                MockReply::ok(json!({"windowId":window, "bounds":bounds}))
+            }
+            "Target.attachToTarget" => {
+                *counted.lock().unwrap() += 1;
+                let target = call.params["targetId"].as_str().unwrap();
+                MockReply::ok(json!({"sessionId":format!("s-{target}")}))
+            }
+            "Runtime.evaluate" => {
+                *counted.lock().unwrap() += 1;
+                let session = call.session_id.as_deref().unwrap();
+                let visible = shown.iter().any(|target| session == format!("s-{target}"));
+                MockReply::ok(json!({"result":{"value":visible}}))
+            }
+            "Target.detachFromTarget" => MockReply::ok(json!({})),
+            other => MockReply::method_not_found(other),
+        }))
+        .await;
+        (server, reads)
+    }
+
+    #[tokio::test]
+    async fn tabs_with_one_title_are_told_apart_by_the_one_that_says_it_is_visible() {
+        let pages = [("front", 1), ("back", 1)];
+        let (server, reads) = browser_with_same_looking_pages(&pages, &["back"]).await;
+        let cdp = CdpConnection::connect(&server.ws_url()).await.unwrap();
+        let native = native("News - Chrome");
+
+        let (window, active) = resolve_pages(&cdp, &native, true, true).await.unwrap();
+        let targets: Vec<_> = window.iter().map(|page| page.target.as_str()).collect();
+        assert_eq!(targets, ["front", "back"]);
+        assert_eq!(active, Some(1));
+
+        // A manifest may not allow reading pages: the pages are not asked and
+        // the tab stays unknown instead of guessed.
+        *reads.lock().unwrap() = 0;
+        let (window, active) = resolve_pages(&cdp, &native, true, false).await.unwrap();
+        assert_eq!(window.len(), 2);
+        assert_eq!(active, None);
+        assert_eq!(*reads.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn tabs_with_one_title_stay_unknown_when_none_or_several_say_they_are_visible() {
+        let pages = [("front", 1), ("back", 1)];
+        for shown in [&[][..], &["front", "back"][..]] {
+            let (server, reads) = browser_with_same_looking_pages(&pages, shown).await;
+            let cdp = CdpConnection::connect(&server.ws_url()).await.unwrap();
+            let (window, active) = resolve_pages(&cdp, &native("News"), true, true)
+                .await
+                .unwrap();
+            assert_eq!(window.len(), 2, "{shown:?}");
+            assert_eq!(active, None, "{shown:?}");
+            assert!(*reads.lock().unwrap() > 0, "{shown:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_in_one_place_with_one_title_stay_ambiguous_when_one_is_covered() {
+        let pages = [("covered", 1), ("shown", 2)];
+        let (server, reads) = browser_with_same_looking_pages(&pages, &["shown"]).await;
+        let cdp = CdpConnection::connect(&server.ws_url()).await.unwrap();
+        let native = native("News - Chrome");
+
+        // A hidden matching tab with no visible non-matching tab only shows
+        // the window may be covered, not that another tab is active. Without
+        // window z-order, targeting either window must refuse instead of
+        // binding the covered window to the visible one.
+        let refused = resolve_pages(&cdp, &native, false, true).await;
+        assert_eq!(
+            refused.err().map(|r| r.code),
+            Some(Code::BrowserBindingAmbiguous)
+        );
+        assert!(*reads.lock().unwrap() > 0);
+
+        // Without leave to read the pages nothing tells the windows apart, so
+        // the window is refused without probing.
+        *reads.lock().unwrap() = 0;
+        let refused = resolve_pages(&cdp, &native, false, false).await;
+        assert_eq!(
+            refused.err().map(|r| r.code),
+            Some(Code::BrowserBindingAmbiguous)
+        );
+        assert_eq!(*reads.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn windows_in_one_place_with_one_title_are_refused_when_pages_do_not_tell_them_apart() {
+        let pages = [("left", 1), ("right", 2)];
+        for shown in [&[][..], &["left", "right"][..]] {
+            let (server, reads) = browser_with_same_looking_pages(&pages, shown).await;
+            let cdp = CdpConnection::connect(&server.ws_url()).await.unwrap();
+            let refused = resolve_pages(&cdp, &native("News"), false, true).await;
+            let code = refused.err().map(|refusal| refusal.code);
+            assert_eq!(code, Some(Code::BrowserBindingAmbiguous), "{shown:?}");
+            assert!(*reads.lock().unwrap() > 0, "{shown:?}");
+        }
     }
 
     #[test]

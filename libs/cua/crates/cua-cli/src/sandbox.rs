@@ -2882,6 +2882,9 @@ pub async fn run(
                 let secs = flags.timeout.unwrap_or(120);
                 eprintln!("cua: the command ran out of time after {secs}s (--timeout 0: no limit)");
                 code = 124;
+            } else if let Some((c, why)) = shell::failure(&o.exit) {
+                eprintln!("cua: {why}");
+                code = c;
             }
             if json_global {
                 line(
@@ -3264,35 +3267,13 @@ fn exec_line(args: &[String]) -> String {
         .join(" ")
 }
 
-fn sh_argv(line: &str) -> Vec<String> {
-    vec!["/bin/sh".into(), "-c".into(), line.into()]
-}
-
-/// Whether the guest of `env` is Windows (no `/bin/sh`: its shell is `cmd.exe`).
-async fn is_windows(env: &cua_sdk::SpacesdClient) -> bool {
-    env.capabilities()
-        .await
-        .is_ok_and(|c| c.os_family.eq_ignore_ascii_case("windows"))
-}
-
 /// The argv that runs `line` in `env`'s guest.
 async fn guest_argv(env: &cua_sdk::SpacesdClient, name: &str, line: String) -> Vec<String> {
-    if is_windows(env).await {
-        windows_argv(&line)
+    if shell::is_windows(env).await {
+        shell::windows_argv(&line)
     } else {
-        sh_argv(&image_defaults(name, line))
+        shell::sh_argv(&image_defaults(name, line))
     }
-}
-
-/// `cmd.exe /d /s /c "line"`: `/s` keeps the quotes of the line as typed.
-fn windows_argv(line: &str) -> Vec<String> {
-    vec![
-        "cmd.exe".into(),
-        "/d".into(),
-        "/s".into(),
-        "/c".into(),
-        line.into(),
-    ]
 }
 
 /// suspend / resume / restart by sandbox name.
@@ -4197,10 +4178,10 @@ mod tests {
     #[test]
     fn a_windows_guest_runs_the_line_in_cmd_not_sh() {
         assert_eq!(
-            windows_argv("echo hi & ver"),
+            shell::windows_argv("echo hi & ver"),
             ["cmd.exe", "/d", "/s", "/c", "echo hi & ver"]
         );
-        assert_eq!(sh_argv("ls"), ["/bin/sh", "-c", "ls"]);
+        assert_eq!(shell::sh_argv("ls"), ["/bin/sh", "-c", "ls"]);
     }
 
     #[test]

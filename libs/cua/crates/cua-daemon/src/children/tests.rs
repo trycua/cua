@@ -863,3 +863,46 @@ async fn a_grant_given_while_the_home_runs_takes_effect_at_once() {
     std::fs::write(&file, r#"{"local:other":{"list_all":true}}"#).unwrap();
     assert_eq!(count(c, cap).await, 3);
 }
+
+#[tokio::test]
+async fn bridge_reap_and_reconcile_skip_unchanged_and_deleted_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join("env");
+    let home = env.join("home");
+    let spaces_home = home.join("spaces");
+    std::fs::create_dir_all(&spaces_home).unwrap();
+    let runtime = Runtime::new(RuntimeConfig {
+        state_dir: Some(home.join("sandboxes")),
+        spaces_home: Some(spaces_home.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let shared = Shared::for_tests(runtime);
+    let mut bridges = std::collections::BTreeMap::new();
+
+    // Unchanged empty state does not touch spawn/leases.json.
+    super::bridge::reconcile(&shared, &mut bridges);
+    super::bridge::reap_runs(&shared);
+    super::bridge::write_job_rows(&shared).await;
+    super::bridge::reap(&shared);
+    assert!(!spaces_home.join("spawn").join("leases.json").exists());
+
+    // Record an in-memory child cost, delete the home, and verify a bridge
+    // pass recreates nothing.
+    shared.children.as_ref().unwrap().budget.record(
+        "local:root",
+        "local:child",
+        &super::budget::Ask {
+            vcpus: 1,
+            memory_mb: 512,
+            usd_per_hour: 0.1,
+        },
+        100,
+    );
+    std::fs::remove_dir_all(&env).unwrap();
+    super::bridge::reconcile(&shared, &mut bridges);
+    super::bridge::reap_runs(&shared);
+    super::bridge::write_job_rows(&shared).await;
+    super::bridge::reap(&shared);
+    assert!(!env.exists());
+}

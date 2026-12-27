@@ -73,18 +73,13 @@ fn run_parse(home: &std::path::Path, image: &str, capture: &str) -> Output {
 }
 
 fn current_target() -> String {
-    let suffix = if cfg!(target_os = "macos") {
-        "apple-darwin"
-    } else if cfg!(all(target_os = "windows", target_env = "msvc")) {
-        "pc-windows-msvc"
-    } else if cfg!(all(target_os = "linux", target_env = "musl")) {
-        "unknown-linux-musl"
-    } else if cfg!(all(target_os = "linux", target_env = "gnu")) {
-        "unknown-linux-gnu"
-    } else {
-        panic!("unsupported perception CLI test target")
+    let system = match std::env::consts::OS {
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        "linux" => "unknown-linux-gnu",
+        other => panic!("unsupported perception CLI test target {other}"),
     };
-    format!("{}-{suffix}", std::env::consts::ARCH)
+    format!("{}-{system}", std::env::consts::ARCH)
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -192,7 +187,7 @@ fn main() {
     worker
 }
 
-fn fixture_extension_archive(directory: &Path) -> PathBuf {
+fn fixture_bundle_archive(directory: &Path) -> PathBuf {
     let version = "1.0.0";
     let worker_path = compile_fixture_worker(directory);
     let worker = fs::read(&worker_path).unwrap();
@@ -313,22 +308,31 @@ fn fixture_extension_archive(directory: &Path) -> PathBuf {
 #[test]
 fn installed_fixture_parses_local_input_without_action_authority() {
     let temp = TempDir::new().unwrap();
-    let archive = fixture_extension_archive(temp.path());
+    let archive = fixture_bundle_archive(temp.path());
     let install = run(
         temp.path(),
         &[
-            "extension",
+            "perception",
             "install",
-            "cua-perception",
-            "--archive",
+            "--local",
             archive.to_str().unwrap(),
-            "--allow-unsigned-local",
         ],
     );
     assert!(
         install.status.success(),
-        "extension install failed: {}",
+        "perception install failed: {}",
         String::from_utf8_lossy(&install.stderr)
+    );
+
+    let status = run(temp.path(), &["perception", "status", "--json"]);
+    assert!(status.status.success(), "{status:?}");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["installed"], true);
+    assert_eq!(status["version"], "1.0.0");
+    assert_eq!(status["source"], "local");
+    assert_eq!(
+        status["archive_sha256"],
+        sha256(&fs::read(&archive).unwrap())
     );
 
     let (image, capture) = write_fixture(&temp);
@@ -379,15 +383,20 @@ fn installed_fixture_parses_local_input_without_action_authority() {
         value["regions"][0]["bounds"],
         json!({"x": 0, "y": 0, "width": 2, "height": 1})
     );
+
+    let remove = run(temp.path(), &["perception", "remove"]);
+    assert!(remove.status.success(), "{remove:?}");
+    let removed = run_parse(temp.path(), &image, &capture);
+    assert_eq!(parse_error(&removed)["error"]["code"], "not_installed");
 }
 
 #[test]
-fn valid_local_input_without_extension_returns_not_installed() {
+fn valid_local_input_without_a_bundle_returns_not_installed() {
     let temp = TempDir::new().unwrap();
     let (image, capture) = write_fixture(&temp);
     let output = run_parse(temp.path(), &image, &capture);
     assert_eq!(parse_error(&output)["error"]["code"], "not_installed");
-    assert!(!temp.path().join("extensions").exists());
+    assert!(!temp.path().join("perception").exists());
 }
 
 #[test]
@@ -412,12 +421,12 @@ fn invalid_metadata_and_png_fail_before_worker_launch() {
 }
 
 #[test]
-fn invalid_installed_extension_fails_as_artifact_invalid() {
+fn an_invalid_bundle_fails_as_artifact_invalid() {
     let temp = TempDir::new().unwrap();
     let (image, capture) = write_fixture(&temp);
-    let extension = temp.path().join("extensions/cua-perception");
-    fs::create_dir_all(&extension).unwrap();
-    fs::write(extension.join("active.json"), b"not json").unwrap();
+    let bundle = temp.path().join("perception");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(bundle.join("extension.json"), b"not json").unwrap();
     let output = run_parse(temp.path(), &image, &capture);
     assert_eq!(parse_error(&output)["error"]["code"], "artifact_invalid");
 }

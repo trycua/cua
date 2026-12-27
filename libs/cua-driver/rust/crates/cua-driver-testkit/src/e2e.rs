@@ -157,7 +157,7 @@ pub fn shared_web_route(
         action,
         targeting,
         delivery,
-        nested_inject_from_env(),
+        wayland_input_route(),
     )
 }
 
@@ -167,7 +167,7 @@ fn shared_web_route_for_environment(
     action: &str,
     targeting: Targeting,
     delivery: Delivery,
-    nested_inject: bool,
+    wayland_input: DriverRoute,
 ) -> Result<DriverRoute, String> {
     use DriverRoute as Route;
 
@@ -230,20 +230,14 @@ fn shared_web_route_for_environment(
             Ok(Route::Composite)
         }
 
-        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) if nested_inject =>
-        {
-            Ok(Route::LinuxCuaCompositorInject)
-        }
-        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) => {
-            Ok(Route::LinuxWaylandVirtualPointer)
-        }
+        (Platform::Linux, DisplayServer::Wayland, Targeting::Px, _) => Ok(wayland_input),
         (Platform::Linux, DisplayServer::X11, Targeting::Px, _) => {
             pointer_or_key_route(Route::LinuxXSendEvent, Route::LinuxXTest)
         }
         (Platform::Linux, DisplayServer::Wayland, Targeting::Ax, "type_text")
-            if nested_inject =>
+            if wayland_input == Route::LinuxCuaCompositorInject =>
         {
-            Ok(Route::LinuxCuaCompositorInject)
+            Ok(wayland_input)
         }
         (
             Platform::Linux,
@@ -268,13 +262,7 @@ fn shared_web_route_for_environment(
             DisplayServer::Wayland,
             Targeting::Ax,
             "right_click" | "double_click" | "press_key" | "hotkey",
-        ) if nested_inject => Ok(Route::LinuxCuaCompositorInject),
-        (
-            Platform::Linux,
-            DisplayServer::Wayland,
-            Targeting::Ax,
-            "right_click" | "double_click" | "press_key" | "hotkey",
-        ) => Ok(Route::LinuxWaylandVirtualPointer),
+        ) => Ok(wayland_input),
         (
             Platform::Linux,
             DisplayServer::X11 | DisplayServer::Wayland,
@@ -428,6 +416,32 @@ pub fn environment_schema_supported(schema: &str) -> bool {
 
 fn nested_inject_from_env() -> bool {
     std::env::var_os("CUA_INJECT_SOCKET").is_some()
+}
+
+/// The route of pointer and key events in this Wayland session: the nested
+/// compositor's socket, the desktop portal's libei session on GNOME and KDE, or
+/// the virtual devices of a wlroots compositor.
+pub fn wayland_input_route() -> DriverRoute {
+    wayland_input_route_for(nested_inject_from_env(), &input_backends_from_env())
+}
+
+fn wayland_input_route_for(nested_inject: bool, input_backends: &[String]) -> DriverRoute {
+    if nested_inject {
+        DriverRoute::LinuxCuaCompositorInject
+    } else if input_backends
+        .iter()
+        .any(|backend| backend == "libei-portal")
+    {
+        DriverRoute::LinuxLibei
+    } else {
+        DriverRoute::LinuxWaylandVirtualPointer
+    }
+}
+
+/// Whether the tests run in a Plasma Wayland session.
+pub fn kwin_session() -> bool {
+    DisplayServer::current() == DisplayServer::Wayland
+        && compositor_from_env().as_deref() == Some("kwin")
 }
 
 fn compositor_from_env() -> Option<String> {
@@ -602,13 +616,22 @@ impl CaseSpec {
                 && self.scope == Scope::Window
                 && self.driver_route == DriverRoute::WindowsSendInput
                 && allowed_codes == &[RefusalCode::ForegroundUnavailable];
+            // KWin's input gate takes only points the caller verified, so a
+            // foreground pointer gesture addressed by element must refuse
+            // before the focus or the pointer moves.
+            let gated_element_refusal = self.delivery == Delivery::Foreground
+                && self.scope == Scope::Window
+                && self.targeting == Targeting::Ax
+                && self.driver_route == DriverRoute::LinuxLibei
+                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
             if self.delivery != Delivery::Background
                 && !exact_activation_refusal
                 && !desktop_modifier_refusal
                 && !covered_target_refusal
+                && !gated_element_refusal
             {
                 return Err(format!(
-                    "{}: only background delivery, exact-window activation, a covered foreground target, or a desktop modified-pointer limitation may declare refusal",
+                    "{}: only background delivery, exact-window activation, a covered foreground target, an element behind an input gate, or a desktop modified-pointer limitation may declare refusal",
                     self.cell_id
                 ));
             }
@@ -617,7 +640,8 @@ impl CaseSpec {
             }
             let required_oracles: &[OracleKind] = if covered_target_refusal {
                 &[OracleKind::FixtureState, OracleKind::NoLeakedInput]
-            } else if exact_activation_refusal || desktop_modifier_refusal {
+            } else if exact_activation_refusal || desktop_modifier_refusal || gated_element_refusal
+            {
                 &[OracleKind::FixtureState]
             } else {
                 &[
@@ -2718,6 +2742,43 @@ mod tests {
     }
 
     #[test]
+    fn a_foreground_element_refusal_is_limited_to_a_gated_pointer() {
+        let gesture = |targeting, route, code| {
+            CaseSpec::delivered(
+                "gated-element-gesture",
+                "electron",
+                "chromium",
+                "right_click",
+                targeting,
+                Delivery::Foreground,
+                Scope::Window,
+                route,
+                vec![OracleKind::FixtureState],
+            )
+            .expecting_refusal(vec![code])
+            .validate()
+        };
+        let refused = RefusalCode::ForegroundUnavailable;
+        gesture(Targeting::Ax, DriverRoute::LinuxLibei, refused)
+            .expect("an element behind KWin's input gate may be declared refused");
+        for (targeting, route, code) in [
+            (Targeting::Px, DriverRoute::LinuxLibei, refused),
+            (
+                Targeting::Ax,
+                DriverRoute::LinuxWaylandVirtualPointer,
+                refused,
+            ),
+            (
+                Targeting::Ax,
+                DriverRoute::LinuxLibei,
+                RefusalCode::BackgroundUnavailable,
+            ),
+        ] {
+            assert!(gesture(targeting, route, code).is_err());
+        }
+    }
+
+    #[test]
     fn desktop_refusal_is_limited_to_the_modified_pointer_limitation() {
         assert_eq!(
             RefusalCode::from_driver_code("modified_pointer_unavailable"),
@@ -3784,35 +3845,34 @@ mod tests {
     }
 
     #[test]
-    fn nested_wayland_pixel_route_is_distinct_from_stock_wayland() {
-        let stock = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "left_click",
-            Targeting::Px,
-            Delivery::Background,
-            false,
-        );
-        let nested = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "left_click",
-            Targeting::Px,
-            Delivery::Background,
-            true,
-        );
-        assert_eq!(stock, Ok(DriverRoute::LinuxWaylandVirtualPointer));
-        assert_eq!(nested, Ok(DriverRoute::LinuxCuaCompositorInject));
+    fn wayland_input_routes_follow_the_session() {
+        let backends = |list: &[&str]| list.iter().map(|b| (*b).to_owned()).collect::<Vec<_>>();
+        let stock = wayland_input_route_for(false, &backends(&["atspi", "wlr-virtual-pointer"]));
+        let portal = wayland_input_route_for(false, &backends(&["atspi", "libei-portal"]));
+        let nested = wayland_input_route_for(true, &backends(&["atspi"]));
+        assert_eq!(stock, DriverRoute::LinuxWaylandVirtualPointer);
+        assert_eq!(portal, DriverRoute::LinuxLibei);
+        assert_eq!(nested, DriverRoute::LinuxCuaCompositorInject);
 
-        let nested_text = shared_web_route_for_environment(
-            Platform::Linux,
-            DisplayServer::Wayland,
-            "type_text",
-            Targeting::Ax,
-            Delivery::Background,
-            true,
+        let route = |action, targeting, input| {
+            shared_web_route_for_environment(
+                Platform::Linux,
+                DisplayServer::Wayland,
+                action,
+                targeting,
+                Delivery::Background,
+                input,
+            )
+        };
+        for input in [stock, portal, nested] {
+            assert_eq!(route("left_click", Targeting::Px, input), Ok(input));
+            assert_eq!(route("hotkey", Targeting::Ax, input), Ok(input));
+        }
+        assert_eq!(route("type_text", Targeting::Ax, nested), Ok(nested));
+        assert_eq!(
+            route("type_text", Targeting::Ax, portal),
+            Ok(DriverRoute::LinuxAtSpiValue)
         );
-        assert_eq!(nested_text, Ok(DriverRoute::LinuxCuaCompositorInject));
     }
 
     #[test]

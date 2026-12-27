@@ -11,7 +11,7 @@ pub use cursor::CursorCommand;
 mod input;
 pub use input::{
     desktop_input_result, invalid_pointer_arguments, scale_points, Click, Drag, FocusClick, Hover,
-    Input, Key, Scroll, Text,
+    Input, Key, Scroll, Text, FOCUS_CLICK_SETTLE,
 };
 mod observation;
 mod schema;
@@ -46,6 +46,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     Click,
+    Hover,
     PressKey,
     TypeText,
     Scroll,
@@ -106,6 +107,12 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     async fn cursor(&self, command: CursorCommand) -> ToolResult;
 
     async fn click(&self, input: Input<Self, Click>) -> ToolResult;
+    /// Wait until keys sent next reach the widget a focus click named. An
+    /// adapter returns early only on proof that the click was handled or that
+    /// the keys queue behind it; without one it waits [`FOCUS_CLICK_SETTLE`].
+    async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {
+        tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
+    }
     async fn hover(&self, hover: Hover) -> ToolResult;
     async fn drag(&self, input: Drag) -> ToolResult;
     async fn scroll(&self, input: Input<Self, Scroll>) -> ToolResult;
@@ -158,10 +165,16 @@ impl<B: OsBackend> DesktopTool<B> {
         let os = &self.backend;
         Ok(match self.operation {
             Click => {
-                admit(input::Pointer::parse(os, &args)?, check)
-                    .await?
-                    .deliver(os, recorded)
-                    .await
+                let mut input = admit(Input::click(os, &args)?, check).await?;
+                input.action.recorded = recorded;
+                os.click(input).await
+            }
+            Hover => {
+                let hover = input::Hover::parse(&args, B::PLATFORM)?;
+                if let Some(window) = &hover.window {
+                    os.admit_pid(window.pid, hover.call.prompt)?;
+                }
+                os.hover(admit(hover, check).await?).await
             }
             Drag => {
                 os.drag(admit(input::Drag::parse(os, &args)?, check).await?)
@@ -294,6 +307,7 @@ pub fn register<B: OsBackend>(
             SetFrame,
             Menu,
             Click,
+            Hover,
             Drag,
             TypeText,
             PressKey,

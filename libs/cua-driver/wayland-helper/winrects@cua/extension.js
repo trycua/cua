@@ -8,6 +8,7 @@ import Meta from 'gi://Meta';
 import Cairo from 'cairo';
 import * as Config from 'resource:///org/gnome/shell/misc/config.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import { getKeyboardManager } from 'resource:///org/gnome/shell/misc/keyboardManager.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
@@ -16,6 +17,7 @@ Gio._promisify(Shell.Screenshot, 'composite_to_stream');
 const IFACE = `<node><interface name="org.cua.WinRects">
 <method name="GetVersion"><arg type="u" direction="out" name="version"/></method>
 <method name="GetRects"><arg type="s" direction="out" name="json"/></method>
+<method name="GetKeyboard"><arg type="s" direction="out" name="json"/></method>
 <method name="Capture"><arg type="s" direction="out" name="png_base64"/></method>
 <method name="CaptureWindow"><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="s" direction="out" name="png_base64"/></method>
 <method name="CaptureWindowPreview"><arg type="u" direction="in" name="id"/><arg type="u" direction="in" name="pid"/><arg type="u" direction="in" name="max_dimension"/><arg type="s" direction="out" name="png_base64"/><arg type="u" direction="out" name="width"/><arg type="u" direction="out" name="height"/></method>
@@ -30,6 +32,21 @@ const IFACE = `<node><interface name="org.cua.WinRects">
 <method name="SetSessionLabel"><arg type="s" direction="in" name="label"/></method>
 <method name="HideCursor"></method>
 </interface></node>`;
+
+// Windows an app shows on top of one of its own: open menus, combo lists and
+// tooltips. Mutter lists them next to the app's real windows.
+const POPUP_TYPES = new Set([
+  Meta.WindowType.DROPDOWN_MENU,
+  Meta.WindowType.POPUP_MENU,
+  Meta.WindowType.TOOLTIP,
+  Meta.WindowType.COMBO,
+]);
+
+// Modifiers that change what a key press types while held or latched. The
+// Caps Lock and Num Lock masks are reported on their own.
+const HELD_MODIFIERS = Clutter.ModifierType.SHIFT_MASK | Clutter.ModifierType.CONTROL_MASK |
+  Clutter.ModifierType.MOD1_MASK | Clutter.ModifierType.MOD3_MASK |
+  Clutter.ModifierType.MOD4_MASK | Clutter.ModifierType.MOD5_MASK;
 
 // GNOME cannot host the Rust renderer directly, so this Shell actor mirrors
 // the embedded cua.default vector theme and semantic state vocabulary.
@@ -826,7 +843,7 @@ export default class WinRectsExtension extends Extension {
     }
   }
   GetVersion() {
-    return 13;
+    return 14;
   }
   GetRects() {
     const actors = global.get_window_actors();
@@ -862,9 +879,24 @@ export default class WinRectsExtension extends Extension {
         minimized,
         visible: Boolean(actor?.visible) && !minimized,
         stacking,
+        popup: POPUP_TYPES.has(w.get_window_type()),
       });
     }
     return JSON.stringify(out);
+  }
+  // The state a key press goes through. Mutter tells an EIS client none of it.
+  GetKeyboard() {
+    const manager = getKeyboardManager();
+    // An XKB group switch key changes the layout without the Shell knowing.
+    const switched = (manager._xkbOptions ?? []).some(option => option.startsWith('grp'));
+    const keymap = Clutter.get_default_backend().get_default_seat().get_keymap();
+    const [, , modifiers] = global.get_pointer();
+    return JSON.stringify({
+      layout: switched ? null : manager._current?.groupIndex ?? null,
+      caps: keymap.get_caps_lock_state(),
+      num: keymap.get_num_lock_state(),
+      modifier_held: (modifiers & HELD_MODIFIERS) !== 0,
+    });
   }
   CaptureWindowAsync([id, pid], invocation) {
     return this._captureWindow(id, pid, 0, invocation);

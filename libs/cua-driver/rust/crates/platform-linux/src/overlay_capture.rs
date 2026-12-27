@@ -25,7 +25,8 @@
 //! Wayland overlays (layer-shell surface, GNOME Shell helper) are drawn by the
 //! compositor into the same output the screencopy / portal capture reads, and
 //! the Driver has no way to leave them out. That limitation is reported as
-//! `not_excluded` instead of being papered over.
+//! `not_excluded` instead of being papered over. KWin 6.6.1 and later leaves them
+//! out by itself, for the process that asks ([`KWIN_METHOD`]).
 
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -41,6 +42,7 @@ pub const X11_METHOD: &str = "x11_unshaped_overlay";
 pub const X11_COMPOSITED_METHOD: &str = "x11_unshaped_overlay_under_compositor";
 pub const X11_COMPOSITE_PIXMAP_METHOD: &str = "x11_composite_name_window_pixmap";
 pub const X11_SAVE_UNDER_REPAIR: &str = "x11_save_under";
+pub const KWIN_METHOD: &str = "kwin_hide_caller_windows";
 
 /// How long the capture thread waits for the overlay owner to hide.
 const HOLD_ACK_TIMEOUT: Duration = Duration::from_millis(500);

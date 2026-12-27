@@ -3,6 +3,7 @@
 
 use cua_driver_core::os_backend::DesktopImage;
 use cua_driver_core::protocol::ToolResult;
+use cursor_overlay::capture_exclusion::AgentOverlayCapture;
 use serde_json::{json, Value};
 
 use super::impl_::{
@@ -28,6 +29,7 @@ fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopIm
                 Ok::<_, anyhow::Error>(((image, coverage), residual))
             },
         )?;
+    let overlay_capture = overlay_report(coverage, overlay_capture);
 
     // A generic Wayland output without a logical layout uses native pixels.
     let (screen_w, screen_h) = match &layout {
@@ -90,13 +92,26 @@ impl super::backend::Native {
     }
 }
 
+/// What happened to the agent cursor in a capture whose route may have left the
+/// overlay out by itself, where the driver could not.
+fn overlay_report(
+    coverage: crate::capture::DisplayCoverage,
+    report: AgentOverlayCapture,
+) -> AgentOverlayCapture {
+    if coverage == crate::capture::DisplayCoverage::ScreenWithoutOwnWindows && !report.is_clean() {
+        AgentOverlayCapture::excluded(crate::overlay_capture::KWIN_METHOD)
+    } else {
+        report
+    }
+}
+
 /// Name a partial desktop capture in the summary and the structured result.
 fn report_coverage(
     coverage: crate::capture::DisplayCoverage,
     frame_note: &mut String,
     structured: &mut Value,
 ) {
-    if coverage == crate::capture::DisplayCoverage::Screen {
+    if coverage != crate::capture::DisplayCoverage::X11WindowsOnly {
         return;
     }
     frame_note.push_str("; this frame has ");
@@ -272,7 +287,12 @@ mod tests {
     fn only_a_frame_of_x11_windows_is_reported_as_partial() {
         let mut note = String::new();
         let mut structured = json!({});
-        report_coverage(DisplayCoverage::Screen, &mut note, &mut structured);
+        for whole in [
+            DisplayCoverage::Screen,
+            DisplayCoverage::ScreenWithoutOwnWindows,
+        ] {
+            report_coverage(whole, &mut note, &mut structured);
+        }
         assert_eq!(note, "");
         assert_eq!(structured, json!({}));
 
@@ -283,5 +303,19 @@ mod tests {
             "{note}"
         );
         assert_eq!(structured["capture_coverage"], "x11_windows_only");
+    }
+
+    #[test]
+    fn a_capture_without_the_drivers_windows_is_reported_as_free_of_the_overlay() {
+        let shown = || AgentOverlayCapture::not_excluded("drawn by the compositor");
+        let clean = DisplayCoverage::ScreenWithoutOwnWindows;
+        assert_eq!(
+            overlay_report(clean, shown()),
+            AgentOverlayCapture::excluded("kwin_hide_caller_windows")
+        );
+        assert_eq!(overlay_report(DisplayCoverage::Screen, shown()), shown());
+        // No overlay ran, so nothing was left out.
+        let absent = AgentOverlayCapture::not_present;
+        assert_eq!(overlay_report(clean, absent()), absent());
     }
 }

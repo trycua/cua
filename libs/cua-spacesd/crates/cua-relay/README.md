@@ -664,6 +664,16 @@ load-balancer error page carries no marker at all. The values are fixed:
 `tests/probe_contract.rs` fails if one changes or disappears. Changing them
 means changing the probes in trycua/cloud in the same release.
 
+**Offline computer answer.** A request for a computer that is not connected
+is refused with HTTP 502, the `offline` marker and the `offline` connection
+outcome, whatever the caller. The body depends on the caller: a gRPC or
+gRPC-Web caller gets `grpc-status: 14` (HTTP 200, trailers only); a caller
+that sends or accepts JSON gets `{"code": "computer_offline", "machineId",
+"error", "message"}`; any other caller gets the plain-text message. Each
+refusal is logged at `warn` (`request refused: computer not connected`, with
+the machine id, the status and the protocol, never a credential).
+`tests/offline_refusal.rs` covers all three.
+
 **Boot identity.** `/healthz` also carries `x-cua-relay-boot` (a random
 id, new on every process start), `x-cua-relay-started` (Unix seconds) and
 `x-cua-relay-version`. Two answers with the same boot id come from the same

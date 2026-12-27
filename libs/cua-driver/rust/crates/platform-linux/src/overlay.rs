@@ -613,7 +613,7 @@ impl ShellCursor {
         mut self,
         rx: Receiver<Command>,
         render: &Mutex<Option<RenderMap>>,
-        verbose: bool,
+        verbose: impl Fn() -> bool,
         mut paint: impl FnMut(Option<&KeyedOverlayCommand>, ShellUpdate) -> bool,
     ) {
         loop {
@@ -666,7 +666,7 @@ impl ShellCursor {
                     }
                     _ => None,
                 };
-                let (action, update) = self.apply(map, &msg, Instant::now(), verbose);
+                let (action, update) = self.apply(map, &msg, Instant::now(), verbose());
                 (action, update, prior)
             };
             let accepted = match (action, &msg) {
@@ -695,8 +695,9 @@ impl ShellCursor {
 #[cfg(target_os = "linux")]
 fn run_shell(backend: WaylandOverlayBackend, rx: Receiver<Command>) {
     let semantic = backend == WaylandOverlayBackend::SemanticShellHelper;
+    // Read for every command: `set_config` changes the mode while this runs.
     let verbose =
-        semantic && cursor_overlay::badge_mode::active() == cursor_overlay::BadgeMode::Verbose;
+        || semantic && cursor_overlay::badge_mode::active() == cursor_overlay::BadgeMode::Verbose;
     let poses =
         (semantic && crate::wayland::shell_helper::pose_cursor_available()).then(Default::default);
     let cursor = ShellCursor {
@@ -6546,6 +6547,33 @@ mod shell_helper_surface_tests {
         assert_eq!(step(visible("a", true)), Some("Agent A".into()));
     }
 
+    /// `set_config cursor.badges` applies to a Shell cursor that already runs.
+    #[test]
+    fn the_shell_label_follows_a_badge_mode_set_while_it_runs() {
+        let (tx, rx) = sync_channel(2);
+        let render = Mutex::new(Some(RenderMap::new(
+            CursorConfig::default(),
+            X11Screen::default(),
+        )));
+        for _ in 0..2 {
+            let label = OverlayCommand::SetSessionLabel("Agent A".into());
+            tx.send(Command::Message(keyed("a", label))).unwrap();
+        }
+        drop(tx);
+        let verbose = std::cell::Cell::new(false);
+        let mut labels = Vec::new();
+        ShellCursor::default().run(
+            rx,
+            &render,
+            || verbose.replace(true),
+            |_, update| {
+                labels.push(update.label);
+                true
+            },
+        );
+        assert_eq!(labels, [Some(String::new()), Some("Agent A".into())]);
+    }
+
     #[test]
     fn shell_owner_orders_hides_skips_abandoned_changes_and_reports_rejection() {
         let (tx, rx) = sync_channel(8);
@@ -6574,14 +6602,19 @@ mod shell_helper_surface_tests {
             .unwrap();
         tx.send(Command::Message(cmd("b"))).unwrap();
         drop(tx);
-        ShellCursor::default().run(rx, &render, false, |command, _| {
-            assert!(
-                render.try_lock().is_ok(),
-                "compositor call under render lock"
-            );
-            changes.push(command.map(|c| c.key.clone()));
-            !command.is_some_and(|c| matches!(c.cmd, OverlayCommand::SetEnabled(false)))
-        });
+        ShellCursor::default().run(
+            rx,
+            &render,
+            || false,
+            |command, _| {
+                assert!(
+                    render.try_lock().is_ok(),
+                    "compositor call under render lock"
+                );
+                changes.push(command.map(|c| c.key.clone()));
+                !command.is_some_and(|c| matches!(c.cmd, OverlayCommand::SetEnabled(false)))
+            },
+        );
         assert!(!response.blocking_recv().unwrap());
         assert_eq!(
             changes,

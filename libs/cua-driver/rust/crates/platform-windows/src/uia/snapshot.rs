@@ -54,18 +54,24 @@ impl RetainedElement {
             .map(|handle| handle.0 as u64)
     }
 
-    /// Whether this is a tab of the browser itself, not of a page it shows.
-    /// Reads the snapshot's cached control type, so it cannot stall.
-    pub(crate) fn is_browser_tab(&self) -> bool {
-        if !self.is_uia() || self.in_web_content || self.ptr == 0 {
-            return false;
+    pub(crate) fn cached_control_type(
+        &self,
+    ) -> Option<windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
         }
         // SAFETY: this retained reference owns the interface for the call.
         let element = std::mem::ManuallyDrop::new(unsafe {
             IUIAutomationElement::from_raw(self.ptr as *mut _)
         });
-        unsafe { element.CachedControlType() }
-            .is_ok_and(|kind| kind == windows::Win32::UI::Accessibility::UIA_TabItemControlTypeId)
+        unsafe { element.CachedControlType() }.ok()
+    }
+
+    /// Whether this is a tab of the browser itself, not of a page it shows.
+    pub(crate) fn is_browser_tab(&self) -> bool {
+        !self.in_web_content
+            && self.cached_control_type()
+                == Some(windows::Win32::UI::Accessibility::UIA_TabItemControlTypeId)
     }
 
     /// Read the admitted element's own HWND without asking its provider to focus.

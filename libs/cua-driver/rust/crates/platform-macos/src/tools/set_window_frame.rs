@@ -264,7 +264,9 @@ fn apply_frame(
             }
             Operation::Restore(..) => {
                 if minimized == Some(true) {
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                     set_bool_attr(target, "AXMinimized", false);
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                 }
                 None
             }
@@ -332,13 +334,17 @@ fn apply_frame(
             }
             Operation::Restore(entry, _) => {
                 if entry.minimized.or(minimized) == Some(true) {
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                     set_bool_attr(target, "AXMinimized", true);
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                 } else if !entry.thumbnail
                     && observed.is_some_and(|f| f.is_thumbnail_of(requested))
                     && settled().is_some_and(|f| f.approximately_eq(requested, 2.0))
                 {
                     // Stage Manager is showing a scaled down copy of a formerly full window.
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                     perform_action(target, "AXRaise");
+                    crate::input::skylight::invalidate_primed_key_windows_for_pid(pid);
                 }
             }
         }

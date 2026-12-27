@@ -352,6 +352,19 @@ async fn do_drives_a_sandbox_with_zoom_windows_a11y_and_trajectories() {
     let o = h.run(&d(&["shell", "fail", "3"])).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("❌ exit 3"), "{o:?}");
+    // A command the guest cannot start says why.
+    let o = h.run(&d(&["shell", "nope"])).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("❌ exit 127: executable not found: nope"),
+        "{o:?}"
+    );
+    let o = h.run(&["--embedded", "sb", "exec", "dev", "nope"]).await;
+    assert_eq!(o.code, 127, "{o:?}");
+    assert!(
+        o.stderr.contains("cua: executable not found: nope"),
+        "{o:?}"
+    );
     let o = h.run(&d(&["shell"])).await;
     assert!(o.stderr.contains("No command provided"), "{o:?}");
 

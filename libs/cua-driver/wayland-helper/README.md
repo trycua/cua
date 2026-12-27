@@ -15,7 +15,15 @@ It exposes `org.cua.WinRects` on the session bus:
   `CoordType::Window` per-widget coords: `screen = origin + window_xy`. This is
   the GNOME analogue of the X11 `_GTK_FRAME_EXTENTS` reconstruction (AT-SPI's
   `CoordType::Screen` is `(0,0)` for every widget on Mutter). Keeping the frame
-  and buffer origins separate accounts for GTK client-side shadows.
+  and buffer origins separate accounts for GTK client-side shadows. `popup`
+  (API 14) marks the menus, combo lists and tooltips Mutter lists next to an
+  app's real windows, so an open menu does not look like a second window.
+- `GetKeyboard() -> json` (API 14): the active layout's index in the keymap,
+  Caps Lock, Num Lock, and whether another modifier is held. Mutter 46 does not
+  tell a libei client any of it, and GNOME Shell always adds the locale's layout
+  to the keymap, so without this foreground `type_text` cannot know what a key
+  would type and refuses. `layout` is null when an XKB option lets a key switch
+  layouts behind the Shell's back.
 - `Activate(id) -> bool`: activate one Shell stable-sequence window and report
   whether the request was accepted. cua-driver verifies focus through a second
   `GetRects` snapshot before sending focus-bound portal/libei input, preventing
@@ -84,8 +92,8 @@ Existing v8/v10 users on GNOME 50 must run
 `gnome-extensions disable winrects@cua` before further diagnostics and keep
 it disabled. Replacing files does not unload an already-active extension.
 
-API 11 adds `PlayCursorPath` and `SetCursorLook`, API 13 adds `Move`, and both
-keep this guard. T3 Code's v10 does
+API 11 adds `PlayCursorPath` and `SetCursorLook`, API 13 adds `Move`, API 14
+adds `GetKeyboard` and the `popup` flag, and all keep this guard. T3 Code's v10 does
 not have this safety guard. Both installers overwrite an installed helper
 of the same version, so whichever app installed last determines whether the
 guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.

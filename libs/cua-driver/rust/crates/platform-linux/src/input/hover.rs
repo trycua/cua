@@ -29,8 +29,8 @@ use super::*;
 pub const DEFAULT_HOVER_DWELL_MS: u64 = 900;
 /// The longest dwell a caller may ask for.
 pub const MAX_HOVER_DWELL_MS: u64 = 5_000;
-/// After the first new popup is seen, wait this long for it to finish
-/// painting before reading it.
+/// After the first new popup is seen, the longest wait for it to paint before
+/// reading it.
 const POPUP_PAINT_SETTLE: Duration = Duration::from_millis(150);
 /// Largest tooltip crop returned, in pixels per side.
 const MAX_CROP_SIDE: u32 = 640;
@@ -150,6 +150,37 @@ fn hover_popups(before: &[PopupWindow], after: Vec<PopupWindow>) -> Vec<PopupWin
         .collect()
 }
 
+/// Wait until `popup` paints, or `until` when it does not or the server has
+/// no XDamage. The direct route has no desktop watcher to report paints.
+pub(super) fn await_paint(conn: &RustConnection, popup: Window, until: Instant) {
+    use x11rb::protocol::{
+        damage::{ConnectionExt as _, ReportLevel},
+        Event,
+    };
+    let subscribe = || -> Result<u32> {
+        conn.damage_query_version(1, 1)?.reply()?;
+        let damage = conn.generate_id()?;
+        conn.damage_create(damage, popup, ReportLevel::NON_EMPTY)?
+            .check()?;
+        // The first report covers the pixels already there. The next one
+        // comes only after the region has been emptied.
+        while conn.poll_for_event()?.is_some() {}
+        conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE)?
+            .check()?;
+        Ok(damage)
+    };
+    let Ok(damage) = subscribe() else {
+        sleep(until.saturating_duration_since(Instant::now()));
+        return;
+    };
+    while let Some(event) = event_before(conn, until) {
+        if matches!(event, Event::DamageNotify(paint) if paint.damage == damage) {
+            break;
+        }
+    }
+    let _ = conn.damage_destroy(damage);
+}
+
 /// Wait up to `dwell` for the app to react to the hover, then read the effect.
 /// Ends early once a popup has appeared and finished painting.
 fn dwell_and_observe(
@@ -166,9 +197,14 @@ fn dwell_and_observe(
     };
     if DesktopMode::foreground() {
         let probe = before.probe;
-        if foreground::read_on_change(&probe.conn, probe.root, probe.root, end, popup).is_some() {
-            // The direct route has no damage subscription.
-            sleep(POPUP_PAINT_SETTLE.min(end.saturating_duration_since(Instant::now())));
+        if let Some(id) =
+            foreground::read_on_change(&probe.conn, probe.root, probe.root, end, popup)
+        {
+            await_paint(
+                &probe.conn,
+                id as Window,
+                end.min(Instant::now() + POPUP_PAINT_SETTLE),
+            );
         }
     } else {
         let mut found = None;

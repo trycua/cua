@@ -8,8 +8,8 @@
 //! - GNOME: stage captures from the attested Shell helper, without a consent
 //!   dialog.
 //! - Desktops without wlr-screencopy (KDE/KWin): one xdg-desktop-portal
-//!   ScreenCast the user grants once. This needs the `portal-capture` feature;
-//!   builds without it report the limitation.
+//!   ScreenCast the user grants once. This needs the `portal-capture` feature,
+//!   which release builds enable; builds without it report the limitation.
 //!
 //! wlroots compositors are the exception and record with `wf-recorder`. Our
 //! screencopy route leaves the pointer out, and those compositors do not say
@@ -162,7 +162,7 @@ fn record_portal(_output_path: &Path) -> Video {
     anyhow::bail!(
         "this compositor does not expose wlr-screencopy, and this cua-driver build was compiled \
          without the `portal-capture` feature, so xdg-desktop-portal ScreenCast video is \
-         unavailable. Use a build with `--features portal-capture` (the Nix package enables it) \
+         unavailable. Use a release build, or one with `--features portal-capture`, \
          to record on KDE/KWin and other portal-only compositors."
     )
 }
@@ -402,15 +402,15 @@ mod tests {
     #[test]
     fn portal_frames_become_rgba_until_the_cast_ends() {
         use crate::wayland::portal_screencast::{Frame, FrameSink as _};
-        use libspa::param::video::VideoFormat;
+        use crate::wayland::spa_pod::VideoFormat;
 
         let shared = std::sync::Arc::new(portal::Shared::default());
         let mut sink = portal::Sink(shared.clone());
         // One pixel and its row padding.
         for (format, pixels) in [
-            (VideoFormat::BGRx, [3, 2, 1, 0, 9, 9, 9, 9]),
+            (VideoFormat::BGRX, [3, 2, 1, 0, 9, 9, 9, 9]),
             (VideoFormat::BGRA, [3, 2, 1, 0, 9, 9, 9, 9]),
-            (VideoFormat::RGBx, [1, 2, 3, 0, 9, 9, 9, 9]),
+            (VideoFormat::RGBX, [1, 2, 3, 0, 9, 9, 9, 9]),
             (VideoFormat::RGBA, [1, 2, 3, 0, 9, 9, 9, 9]),
         ] {
             sink.frame(Frame::new(1, 1, 8, format, &pixels).unwrap())

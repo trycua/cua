@@ -238,8 +238,10 @@ impl Ledger {
 
     fn save_costs(&self, costs: &Costs) {
         let p = self.path.with_file_name("costs.json");
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+        if let Some(d) = p.parent()
+            && super::ensure_spawn_dir(d).is_err()
+        {
+            return;
         }
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, serde_json::to_vec_pretty(costs).unwrap_or_default()).is_ok() {
@@ -539,5 +541,18 @@ mod tests {
         let back = Ledger::open(dir.path());
         assert!((back.spend("r", 1000 + 7200).1 - 2.0).abs() < 1e-9);
         assert_eq!(back.cost("c1").unwrap().vcpus, 2);
+    }
+
+    #[test]
+    fn close_gone_does_not_recreate_a_deleted_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        let home = env.join("home").join("spaces");
+        std::fs::create_dir_all(&home).unwrap();
+        let l = Ledger::open(&home);
+        l.record("r", "c1", &ask(1, 512, 0.25), 100);
+        std::fs::remove_dir_all(&env).unwrap();
+        l.close_gone(&std::collections::BTreeSet::new(), 200);
+        assert!(!env.exists());
     }
 }

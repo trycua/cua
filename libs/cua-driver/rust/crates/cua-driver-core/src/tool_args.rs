@@ -106,8 +106,7 @@ pub fn parse_legacy_click_input(
     parse_typed_input("click", Value::Object(projected))
 }
 
-/// A hover must never fall through to button dispatch or silently ignore a
-/// capture binding. Only an explicit desktop target can move the real pointer.
+/// A hover must never silently ignore a click argument or a capture binding. Only an explicit desktop target can move the real pointer.
 pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
     let x = args.require_f64("x")?;
     let y = args.require_f64("y")?;

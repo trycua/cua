@@ -5,13 +5,17 @@
 //! case runs in a child process whose session names only that fake. Its
 //! `DISPLAY` has no server, so a click that turned to X11 would fail.
 
-use super::{wayland_element_click, wayland_element_refusal};
+use super::{
+    no_wayland_pointer, wayland_element_click, wayland_element_click_error, wayland_element_refusal,
+};
 use crate::atspi::snapshot::CachedElement;
 use crate::atspi::{AtspiIdentity, TokenElement};
 use crate::input::delivery::DeliveryMode;
 use crate::input::Request;
 use crate::wayland::fake_pointer::{serve, OutputSpec, VptrReq};
 use crate::wayland::niri::test_support as niri;
+use cua_driver_contract::ActionEffect;
+use cua_driver_core::action_record::ActionExecutionRecord;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -231,6 +235,30 @@ fn pointer_use(display: &mpsc::Receiver<Vec<VptrReq>>) -> Option<Vec<VptrReq>> {
 }
 
 #[test]
+fn an_element_without_a_point_is_recorded_as_refused_and_a_failed_click_is_not() {
+    let effect = |error| {
+        let result = wayland_element_click_error(error)
+            .structured_content
+            .unwrap();
+        let args = json!({"pid": 1, "element_token": "s1:2", "button": "right", "delivery_mode": "foreground"});
+        let record = ActionExecutionRecord::from_legacy("click", &args, &result).unwrap();
+        (result, record.effect)
+    };
+    let (refused, recorded) = effect(no_wayland_pointer("its window is unknown"));
+    assert_eq!(recorded, ActionEffect::Refused);
+    assert_eq!(refused["code"], "foreground_unavailable");
+    let suggestion = refused["suggestion"].as_str().unwrap();
+    assert!(
+        suggestion.contains("click a verified pixel"),
+        "{suggestion}"
+    );
+
+    let moved = "foreground_unavailable: focus left the window while the click went out";
+    let (_, recorded) = effect(anyhow::anyhow!(moved));
+    assert_eq!(recorded, ActionEffect::Unverifiable);
+}
+
+#[test]
 fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
     let Ok(case) = std::env::var(CASE) else {
         let test = "a_foreground_element_click_uses_the_sessions_virtual_pointer";
@@ -249,14 +277,6 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
     }
 
     assert_eq!(
-        click(Some(TARGET), ELEMENT, 1, 3).unwrap(),
-        "wayland_activate"
-    );
-    assert_eq!(
-        landed(&pointer_use(&display).expect("right click")),
-        ((350, 220), vec![(RIGHT, 1), (RIGHT, 0)])
-    );
-    assert_eq!(
         click(Some(TARGET), ELEMENT, 2, 1).unwrap(),
         "wayland_activate"
     );
@@ -264,11 +284,19 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
         landed(&pointer_use(&display).expect("double click")),
         ((350, 220), vec![(LEFT, 1), (LEFT, 0), (LEFT, 1), (LEFT, 0)])
     );
+    assert_eq!(
+        click(Some(TARGET), ELEMENT, 1, 3).unwrap(),
+        "wayland_activate"
+    );
+    assert_eq!(
+        landed(&pointer_use(&display).expect("right click")),
+        ((350, 220), vec![(RIGHT, 1), (RIGHT, 0)])
+    );
     if let Some(focused) = &focused {
         assert_eq!(
             *focused.lock().unwrap(),
-            [PRIOR, TARGET, PRIOR, TARGET, PRIOR],
-            "each click borrows the focus and gives it back"
+            [PRIOR, TARGET, PRIOR, TARGET],
+            "a left click gives the focus back; a right click keeps it for its menu"
         );
     }
 
@@ -287,7 +315,7 @@ fn a_foreground_element_click_uses_the_sessions_virtual_pointer() {
     }
     assert!(pointer_use(&display).is_none());
     if let Some(focused) = focused {
-        assert_eq!(focused.lock().unwrap().len(), 5);
+        assert_eq!(focused.lock().unwrap().len(), 4);
     }
 
     let refused = |delivery, modified| {

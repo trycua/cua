@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The buttonless branch of `click`. An overlay move never presses a button.
+//! `hover`: a pointer move without a button press. An overlay move never presses a button.
 
 use super::backend::Native;
 use cua_driver_core::{
@@ -299,7 +299,7 @@ fn window_hover_result(
             "ok": true,
             "hover_delivered": false,
             "code": "hover_unavailable",
-            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, click button=none scope=desktop with dwell_ms (moves the user's pointer)."
+            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, hover with scope=desktop and dwell_ms (moves the user's pointer)."
         }),
         None => json!({"ok": true, "hover_delivered": null}),
     };
@@ -358,7 +358,7 @@ fn x11_hover_result(
                 " [code hover_tooltip_not_shown] Enter, leave and motion reached the app (hover \
                  styles and hover-only controls react), but GTK3 shows a tooltip only for the \
                  user's own pointer, so a hover tooltip cannot appear for this background \
-                 pointer. To read a tooltip, repeat as click {button:\"none\",scope:\"desktop\", x, y, dwell_ms} \
+                 pointer. To read a tooltip, repeat as hover {scope:\"desktop\", x, y, dwell_ms} \
                  (desktop screenshot pixels): it moves the user's real pointer for dwell_ms \
                  and returns the tooltip's pixels.",
             );

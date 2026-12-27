@@ -31,7 +31,7 @@ pub(crate) struct Pending {
 
 /// `<home>/share/usage.json`: the day's data and what each share had moved
 /// when last seen.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Usage {
     #[serde(default)]
     pub today: DailyUse,
@@ -186,6 +186,9 @@ impl ShareHub {
     }
 
     fn save_usage(&self, u: &Usage) {
+        if !self.home.is_dir() {
+            return;
+        }
         let path = self.usage_path();
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, serde_json::to_vec(u).unwrap_or_default()).is_ok() {
@@ -692,6 +695,9 @@ impl ShareHub {
     /// day's data, and ends shares that are gone on their route or over the
     /// day's cap. Then sweeps the owner's cloud.
     pub async fn keepalive_tcp(&self, rt: &Runtime) {
+        if !self.home.is_dir() {
+            return;
+        }
         let tcp: Vec<Share> = self
             .store
             .list()
@@ -784,9 +790,13 @@ impl ShareHub {
             }
         }
         // The day's data.
+        if !self.home.is_dir() {
+            return;
+        }
         let settings = self.settings();
         let day = utc_day(now_secs());
-        let mut usage = self.usage();
+        let before = self.usage();
+        let mut usage = before.clone();
         let mut over = usage.today.over(&day, settings.daily_cap_mib);
         for (h, b) in &moved {
             let last = usage.seen.get(h).copied().unwrap_or(0);
@@ -797,7 +807,9 @@ impl ShareHub {
         let live: std::collections::HashSet<String> =
             tcp.iter().map(|s| s.handle.clone()).collect();
         usage.seen.retain(|h, _| live.contains(h));
-        self.save_usage(&usage);
+        if usage != before {
+            self.save_usage(&usage);
+        }
         let ended = |hub: &Self, handles: &[String], why: &str| {
             let removed = hub
                 .store

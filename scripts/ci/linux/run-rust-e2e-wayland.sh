@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Start one native, headless Wayland session and run the complete Rust E2E
 # matrix. CUA_E2E_WAYLAND_SESSION selects sway (default), sway-xwayland,
-# cua-compositor, or niri. niri has no headless backend, so the niri session
-# runs niri's winit backend inside a headless cage.
+# cua-compositor, niri, gnome, or kde. niri has no headless backend, so the niri
+# session runs niri's winit backend inside a headless cage. gnome runs GNOME
+# Shell with Mutter's headless backend and the bundled Shell helper; kde runs
+# KWin's virtual backend and builds the Cua KWin helper against that KWin.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,8 +26,12 @@ ATSPI_LOG="${CUA_E2E_ARTIFACT_DIR:-${REPO_ROOT}/artifacts/cua-driver/linux}/at-s
 # Wayland socket out of the directory the tests search and inherit.
 CAGE_RUNTIME_DIR="${RUNTIME_DIR}/cage"
 CAGE_LOG="${CUA_E2E_ARTIFACT_DIR:-${REPO_ROOT}/artifacts/cua-driver/linux}/cage.log"
+# gnome and kde run their desktop's settings, portal and PipeWire services too.
+DESKTOP_SERVICES_LOG="${CUA_E2E_ARTIFACT_DIR:-${REPO_ROOT}/artifacts/cua-driver/linux}/desktop-services.log"
 CAGE_PID=""
 COMPOSITOR_PID=""
+PIPEWIRE_PID=""
+WIREPLUMBER_PID=""
 DBUS_PID=""
 ATSPI_PID=""
 
@@ -60,8 +66,19 @@ cleanup() {
   if [[ -n "${ATSPI_PID}" ]]; then
     stop_process "${ATSPI_PID}"
   fi
+  if [[ -n "${WIREPLUMBER_PID}" ]]; then
+    stop_process "${WIREPLUMBER_PID}"
+  fi
+  if [[ -n "${PIPEWIRE_PID}" ]]; then
+    stop_process "${PIPEWIRE_PID}"
+  fi
+  # The desktop portal mounts its document store here. A mount left behind by
+  # the stopped bus would make the removal below fail.
+  if mountpoint -q "${RUNTIME_DIR}/doc" 2>/dev/null; then
+    fusermount3 -u -z "${RUNTIME_DIR}/doc" 2>/dev/null || true
+  fi
   rm -f "${SWAY_CONFIG}" "${NIRI_CONFIG}"
-  rm -rf "${RUNTIME_DIR}"
+  rm -rf "${RUNTIME_DIR}" || true
 }
 trap cleanup EXIT
 
@@ -146,9 +163,36 @@ export XDG_SESSION_TYPE=wayland
 if [[ "${SESSION_KIND}" == niri ]]; then
   export XDG_CURRENT_DESKTOP=niri
   export XDG_SESSION_DESKTOP=niri
+elif [[ "${SESSION_KIND}" == gnome ]]; then
+  export XDG_CURRENT_DESKTOP=GNOME
+  export XDG_SESSION_DESKTOP=gnome
+elif [[ "${SESSION_KIND}" == kde ]]; then
+  export XDG_CURRENT_DESKTOP=KDE
+  export XDG_SESSION_DESKTOP=KDE
+  # What Plasma's own session start exports. The menu prefix matters: KWin
+  # grants its restricted interfaces from KDE's application cache, which lists
+  # only the applications that Plasma's menu includes.
+  export KDE_FULL_SESSION=true
+  export KDE_SESSION_VERSION=6
+  export XDG_MENU_PREFIX=plasma-
 else
   export XDG_CURRENT_DESKTOP=sway
   export XDG_SESSION_DESKTOP=sway
+fi
+if [[ "${SESSION_KIND}" == gnome || "${SESSION_KIND}" == kde ]]; then
+  # These desktops read and write per-user settings: the Shell extension and
+  # dconf, or kwinrc and the driver's desktop entry. Give them private
+  # directories, before the bus starts, because the services it activates
+  # inherit its environment. The testkit keeps XDG_DATA_HOME for its drivers.
+  export XDG_CONFIG_HOME="${RUNTIME_DIR}/home/config"
+  export XDG_DATA_HOME="${RUNTIME_DIR}/home/data"
+  export XDG_STATE_HOME="${RUNTIME_DIR}/home/state"
+  mkdir -p "${XDG_CONFIG_HOME}" "${XDG_DATA_HOME}" "${XDG_STATE_HOME}"
+  export GIO_USE_VFS=local
+  # What this session's user set up and consented to once. The runner fills it
+  # after it built the driver, and the testkit starts every daemon from it.
+  export CUA_E2E_OPERATOR_HOME="${RUNTIME_DIR}/operator"
+  export CUA_E2E_OPERATOR_SETUP="${SCRIPT_DIR}/setup-wayland-e2e-operator.sh"
 fi
 export WLR_BACKENDS=headless
 export WLR_RENDERER=pixman
@@ -166,6 +210,14 @@ if [[ "${SESSION_KIND}" == cua-compositor ]]; then
 elif [[ "${SESSION_KIND}" == niri ]]; then
   export CUA_E2E_COMPOSITOR=niri
   export CUA_E2E_INPUT_BACKENDS=atspi,wlr-virtual-pointer
+elif [[ "${SESSION_KIND}" == gnome ]]; then
+  export CUA_E2E_COMPOSITOR=gnome-mutter
+  export CUA_E2E_PORTAL_BACKEND=xdg-desktop-portal-gnome
+  export CUA_E2E_INPUT_BACKENDS=atspi,libei-portal
+elif [[ "${SESSION_KIND}" == kde ]]; then
+  export CUA_E2E_COMPOSITOR=kwin
+  export CUA_E2E_PORTAL_BACKEND=xdg-desktop-portal-kde
+  export CUA_E2E_INPUT_BACKENDS=atspi,libei-portal
 else
   export CUA_E2E_COMPOSITOR=sway
   export CUA_E2E_INPUT_BACKENDS=atspi,wlr-virtual-pointer
@@ -290,7 +342,102 @@ if ! gdbus call --session \
   exit 1
 fi
 
-if [[ "${SESSION_KIND}" == cua-compositor ]]; then
+require_tools() {
+  local tool
+  for tool in "$@"; do
+    command -v "${tool}" >/dev/null || {
+      echo "${tool} is required for the ${SESSION_KIND} lane" >&2
+      exit 1
+    }
+  done
+}
+
+# Call a method on this session's bus. A wedged compositor accepts the call
+# without replying, so every call has a deadline.
+session_call() {
+  local dest="$1" path="$2" method="$3"
+  shift 3
+  gdbus call --session --timeout 5 --dest "${dest}" --object-path "${path}" \
+    --method "${method}" "$@"
+}
+
+# Wait until a command succeeds, or fail with the compositor's log.
+wait_for() {
+  local what="$1" seconds="$2"
+  shift 2
+  local deadline=$((SECONDS + seconds))
+  until "$@" >/dev/null 2>&1; do
+    if ! kill -0 "${COMPOSITOR_PID}" 2>/dev/null || ((SECONDS >= deadline)); then
+      echo "${SESSION_KIND}: ${what} was not ready within ${seconds} seconds" >&2
+      cat "${COMPOSITOR_LOG}" >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+}
+
+if [[ "${SESSION_KIND}" == gnome || "${SESSION_KIND}" == kde ]]; then
+  require_tools gdbus pipewire wireplumber dbus-update-activation-environment
+  # As in a real login, PipeWire is up before the compositor: KWin connects to
+  # it for screen casts when it starts.
+  pipewire > "${DESKTOP_SERVICES_LOG}" 2>&1 &
+  PIPEWIRE_PID=$!
+  for _ in $(seq 100); do
+    [[ -S "${XDG_RUNTIME_DIR}/pipewire-0" ]] && break
+    sleep 0.1
+  done
+  if [[ ! -S "${XDG_RUNTIME_DIR}/pipewire-0" ]]; then
+    echo "PipeWire did not create its socket within 10 seconds" >&2
+    cat "${DESKTOP_SERVICES_LOG}" >&2
+    exit 1
+  fi
+  wireplumber >> "${DESKTOP_SERVICES_LOG}" 2>&1 &
+  WIREPLUMBER_PID=$!
+fi
+
+if [[ "${SESSION_KIND}" == gnome ]]; then
+  require_tools gnome-shell gsettings
+  # The user's own install step, against this session's settings.
+  bash "${REPO_ROOT}/libs/cua-driver/wayland-helper/install.sh"
+  gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
+  gsettings set org.gnome.desktop.interface enable-animations false
+  gsettings set org.gnome.desktop.interface toolkit-accessibility true
+  gsettings set org.gnome.desktop.session idle-delay 0
+  gsettings set org.gnome.desktop.screensaver lock-enabled false
+  gsettings set org.gnome.desktop.notifications show-banners false
+  gnome-shell --headless --wayland --no-x11 --virtual-monitor 1920x1080 \
+    > "${COMPOSITOR_LOG}" 2>&1 &
+elif [[ "${SESSION_KIND}" == kde ]]; then
+  require_tools kwin_wayland cmake kwriteconfig6 kbuildsycoca6
+  if [[ ! -f /etc/xdg/menus/plasma-applications.menu ]]; then
+    echo "The kde lane needs Plasma's application menu; install plasma-workspace" >&2
+    exit 1
+  fi
+  # KWin serves screenshots and screen casts only while it composites with
+  # OpenGL, and its virtual backend takes OpenGL only from a render node. The
+  # vgem kernel module provides one that Mesa renders to in software.
+  if ! compgen -G '/dev/dri/renderD*' >/dev/null; then
+    echo "KWin needs a render node; without a GPU, load one with: sudo modprobe vgem" >&2
+    exit 1
+  fi
+  # KWin loads only a helper built for its own version. Keep the build private
+  # to this session instead of installing it for the whole machine.
+  kwin_helper_build="${RUNTIME_DIR}/kwin-helper"
+  { cmake -S "${REPO_ROOT}/libs/cua-driver/kwin-target-helper" -B "${kwin_helper_build}" \
+      -DCMAKE_BUILD_TYPE=Release &&
+    cmake --build "${kwin_helper_build}" --parallel; } > "${COMPOSITOR_LOG}" 2>&1 || {
+    echo "The KWin helper did not build against this KWin" >&2
+    cat "${COMPOSITOR_LOG}" >&2
+    exit 1
+  }
+  kwriteconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor 0
+  kbuildsycoca6 >> "${COMPOSITOR_LOG}" 2>&1
+  # KWin's virtual backend takes CI=1 for KDE's own runners, where it opens a
+  # fixed device node instead of the first usable one.
+  env -u CI QT_PLUGIN_PATH="${kwin_helper_build}/bin${QT_PLUGIN_PATH:+:${QT_PLUGIN_PATH}}" \
+    kwin_wayland --virtual --width 1920 --height 1080 --socket wayland-0 \
+      --no-lockscreen --no-global-shortcuts >> "${COMPOSITOR_LOG}" 2>&1 &
+elif [[ "${SESSION_KIND}" == cua-compositor ]]; then
   command -v cua-compositor >/dev/null || {
     echo "cua-compositor is required for the nested injection lane" >&2
     exit 1
@@ -426,7 +573,7 @@ elif [[ "${SESSION_KIND}" == cua-compositor ]]; then
     cat "${COMPOSITOR_LOG}" >&2
     exit 1
   fi
-else
+elif [[ "${SESSION_KIND}" != gnome && "${SESSION_KIND}" != kde ]]; then
   export SWAYSOCK="$(find "${XDG_RUNTIME_DIR}" -maxdepth 1 -type s -name 'sway-ipc.*.sock' -print -quit)"
   if [[ -z "${SWAYSOCK}" ]]; then
     echo "Sway did not expose its IPC socket" >&2
@@ -460,6 +607,63 @@ else
   fi
 fi
 
+if [[ "${SESSION_KIND}" == gnome || "${SESSION_KIND}" == kde ]]; then
+  # The portal and its desktop backend start on demand from the bus, so hand
+  # the bus what this shell learned after it started. Both screen casts and the
+  # portal's own dialogs need the compositor's socket.
+  dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
+    XDG_SESSION_DESKTOP XDG_SESSION_TYPE AT_SPI_BUS_ADDRESS GDK_BACKEND QT_QPA_PLATFORM
+fi
+
+if [[ "${SESSION_KIND}" == gnome ]]; then
+  # The driver accepts the helper only from the process that owns
+  # org.gnome.Shell, so require the Shell this runner started.
+  wait_for "the Shell helper" 30 session_call org.cua.WinRects /org/cua/WinRects \
+    org.cua.WinRects.GetVersion
+  shell_pid="$(session_call org.freedesktop.DBus /org/freedesktop/DBus \
+    org.freedesktop.DBus.GetConnectionUnixProcessID org.gnome.Shell | tr -dc '0-9 ' \
+    | awk '{ print $NF }')"
+  if [[ "${shell_pid}" != "${COMPOSITOR_PID}" ]]; then
+    echo "org.gnome.Shell is served by pid ${shell_pid}, not gnome-shell pid ${COMPOSITOR_PID}" >&2
+    exit 1
+  fi
+  # The Shell covers the desktop with an invisible pane that takes every click
+  # until its startup animation ends, and logs this when it does. Closing the
+  # overview sooner would cut the animation short and leave the pane there.
+  wait_for "the end of the Shell's startup" 30 grep -q 'GNOME Shell started at' "${COMPOSITOR_LOG}"
+  # A new session opens in the overview, which keeps the keyboard focus from
+  # every window until it closes.
+  # shellcheck disable=SC2329
+  overview_closed() {
+    session_call org.gnome.Shell /org/gnome/Shell org.freedesktop.DBus.Properties.Set \
+      org.gnome.Shell OverviewActive '<false>' &&
+      [[ "$(session_call org.gnome.Shell /org/gnome/Shell org.freedesktop.DBus.Properties.Get \
+        org.gnome.Shell OverviewActive)" == *false* ]]
+  }
+  wait_for "the closed overview" 15 overview_closed
+  jq -n \
+    --arg source_sha "${CUA_E2E_SOURCE_SHA:-unknown}" \
+    --arg session_type "${XDG_SESSION_TYPE}" \
+    --arg compositor "${CUA_E2E_COMPOSITOR}" \
+    --arg wayland_display "${WAYLAND_DISPLAY}" \
+    --arg gnome_shell "$(gnome-shell --version)" \
+    --arg helper_api "$(session_call org.cua.WinRects /org/cua/WinRects org.cua.WinRects.GetVersion)" \
+    '{source_sha:$source_sha,session_type:$session_type,compositor:$compositor,wayland_display:$wayland_display,gnome_shell:$gnome_shell,helper_api:$helper_api}' \
+    > "$(dirname "${COMPOSITOR_LOG}")/gnome-preflight.json"
+fi
+
+if [[ "${SESSION_KIND}" == kde ]]; then
+  wait_for "KWin's D-Bus service" 15 session_call org.kde.KWin /KWin org.kde.KWin.supportInformation
+  session_call org.kde.KWin /KWin org.kde.KWin.supportInformation \
+    | sed -e 's/\\n/\n/g' > "$(dirname "${COMPOSITOR_LOG}")/kwin-support-information.txt"
+  # Software compositing would leave every capture refused; say so here.
+  if ! grep -q '^Compositing Type: OpenGL' "$(dirname "${COMPOSITOR_LOG}")/kwin-support-information.txt"; then
+    echo "KWin is not compositing with OpenGL, so it can not serve captures" >&2
+    cat "${COMPOSITOR_LOG}" "$(dirname "${COMPOSITOR_LOG}")/kwin-support-information.txt" >&2
+    exit 1
+  fi
+fi
+
 echo "Native Wayland E2E session: ${SESSION_KIND} on ${WAYLAND_DISPLAY}"
 SESSION_RUNNER="${CUA_E2E_WAYLAND_RUNNER:-${SCRIPT_DIR}/run-rust-e2e.sh}"
 if [[ ! -x "${SESSION_RUNNER}" ]]; then
@@ -470,6 +674,14 @@ set +e
 "${SESSION_RUNNER}" "$@"
 status=$?
 set -e
+if ! kill -0 "${COMPOSITOR_PID}" 2>/dev/null; then
+  # Every later cell fails with it, so name it first. The kernel log says in
+  # which library it crashed.
+  echo "${SESSION_KIND} compositor (pid ${COMPOSITOR_PID}) died during the run" >&2
+  sudo -n dmesg 2>/dev/null | grep -E "\\[${COMPOSITOR_PID}\\]: segfault|traps: .*\\[${COMPOSITOR_PID}\\]" \
+    | tee "$(dirname "${COMPOSITOR_LOG}")/compositor-crash.txt" >&2 || true
+  ((status != 0)) || status=1
+fi
 if [[ "${status}" != 0 && "${SESSION_KIND}" == sway* ]]; then
   swaymsg -t get_tree > "${REPO_ROOT}/artifacts/cua-driver/linux/sway-tree.json" 2>/dev/null || true
 fi
@@ -478,5 +690,13 @@ if [[ "${status}" != 0 && "${SESSION_KIND}" == niri ]]; then
     timeout 5 niri msg --json "${request}" \
       > "${REPO_ROOT}/artifacts/cua-driver/linux/niri-${request}.json" 2>/dev/null || true
   done
+fi
+if [[ "${status}" != 0 && "${SESSION_KIND}" == gnome ]]; then
+  session_call org.cua.WinRects /org/cua/WinRects org.cua.WinRects.GetRects \
+    > "${REPO_ROOT}/artifacts/cua-driver/linux/gnome-windows.txt" 2>/dev/null || true
+fi
+if [[ "${status}" != 0 && "${SESSION_KIND}" == kde ]]; then
+  session_call org.cua.KWinTarget /org/cua/KWinTarget org.cua.KWinTarget.GetWindows \
+    > "${REPO_ROOT}/artifacts/cua-driver/linux/kwin-windows.txt" 2>/dev/null || true
 fi
 exit "${status}"

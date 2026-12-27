@@ -16,7 +16,10 @@ pub use loan::{
     request, FocusCleanupError, Mode, OnDialog, PendingRelease, Release, Worker,
     MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
-pub use machine::{desktop, Bounds, DesktopSnapshot, DesktopState, Event, Ready, Repaint, Window};
+pub use machine::{
+    desktop, Bounds, DesktopSnapshot, DesktopState, Event, OpenWindowsForPid, Ready, Repaint,
+    Window,
+};
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 pub use undo::{UndoWatch, Undone};

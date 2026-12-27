@@ -164,7 +164,7 @@ is safe even for apps that normally foreground on media-load
 | Click / type / scroll / keys          | `click`, `type_text`, `scroll`, `press_key`                                  | `osascript`, `cliclick`, raw `CGEvent`, `open <url>`        |
 | Several known app actions             | `run_steps({steps, observe:{}})`, one call                                   | an AppleScript or shell loop around `osascript` or `cua-driver` calls |
 | Drag / drag-and-drop / marquee select | `drag({pid, window_id, from_x, from_y, to_x, to_y})` in the background (pixel-only: macOS AX has no semantic drag). Verify with a screenshot; `delivery_mode:"foreground"` only if nothing changed. A bound browser tab: [page drag](BROWSER.md) | `cliclick dd:`, `osascript drag`, refusing a drag-only step as "needs the window in front" |
-| Hover (reveal a hover-only control)   | Window-targeted `click` with `button:"none"`; its result says whether it hovered (AX alternate UI or an Electron page). A web page in Chrome, Edge or Brave: [page hover](BROWSER.md) on the bound tab. If not, look for the same command elsewhere (menu item, context menu, shortcut, help text in `get_window_state`); only `click({button:"none",scope:"desktop", delivery_mode:"foreground"})` (moves the user's pointer) or `bring_to_front` reveals it, and only if the user allows it | assuming a window-targeted `click` with `button:"none"` hovered when its result says the app sees no hover; a desktop `click` with `button:"none"` over a background browser page |
+| Hover (reveal a hover-only control)   | Window-targeted `hover`; its result says whether it hovered (AX alternate UI or an Electron page). A web page in Chrome, Edge or Brave: [page hover](BROWSER.md) on the bound tab. If not, look for the same command elsewhere (menu item, context menu, shortcut, help text in `get_window_state`); only `hover({scope:"desktop", delivery_mode:"foreground"})` (moves the user's pointer) or `bring_to_front` reveals it, and only if the user allows it | assuming a window-targeted `hover` reached the app when its result says the app sees no hover; a desktop `hover` over a background browser page |
 | Screenshot                            | `get_window_state` (window) or authorized `get_desktop_state` (desktop)                | `screencapture`                                             |
 | Quit an app                           | ask the user first, then `press_key({pid,key:"q",modifiers:["cmd"]})`                             | `kill`, `killall`, `pkill`                                  |
 | Hand a file/URL to an app             | `launch_app({bundle_id, urls:[<path>]})`                                               | `open -a <App> <path>`, `open <url>`                        |
@@ -724,7 +724,7 @@ macOS apps track hover and show tooltips (help tags) from the real
 pointer. Pointer-move and enter events posted to a background app reach
 the app but never its tracking areas, so most hover-only controls and all
 native tooltips cannot be revealed in the background. A window-targeted
-`click` with `button:"none"` on a background app tries the two routes that leave the
+`hover` on a background app tries the two routes that leave the
 real pointer, focus and z-order alone. Its result says whether it hovered
 and how:
 
@@ -739,17 +739,17 @@ and how:
   not show.
 
 For a web page in Chrome, Edge or Brave use [page hover](BROWSER.md). A
-window-target `click` with `button:"none"` can report that the page saw no hover. Otherwise `click` with `button:"none"` moves only the
+window-target `hover` can report that the page saw no hover. Otherwise `hover` moves only the
 agent cursor and says so. Look for the same command elsewhere first: a menu
 item, a context menu, a keyboard shortcut, or the control's help text in
 `get_window_state` (toolbar tooltips are usually there as `help=`).
-Otherwise the step needs the user's pointer (`click` with `button:"none"` with
+Otherwise the step needs the user's pointer (`hover` with
 `scope:"desktop"` and `delivery_mode:"foreground"`) or the app in front
 (`bring_to_front`); use either only if the user allows it, and say which.
 
 ### Desktop-target pointer input over a background app
 
-`click`, `drag` and `scroll` with a desktop target move the
+`click`, `hover`, `drag` and `scroll` with a desktop target move the
 user's real pointer. When the point lands on a window of an app that is not
 in front, they refuse with `background_unavailable` before sending anything,
 unless the call passes `delivery_mode:"foreground"`. Over a web browser the

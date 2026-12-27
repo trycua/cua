@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.24.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.2...cua-spacesd-v0.24.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** stop overwriting saved Hermes configuration ([#10566](https://github.com/trycua/cua/issues/10566)) ([2ba6c31](https://github.com/trycua/cua/commit/2ba6c31596599a2939dbc3c17992d4786b900ad3))
+
+## [0.24.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.1...cua-spacesd-v0.24.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** verify upload durability and rewind failed writes ([#10538](https://github.com/trycua/cua/issues/10538)) ([84684de](https://github.com/trycua/cua/commit/84684de59b68d8257313d1728a6ddb15a7b089d6))
+
+## [0.24.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.0...cua-spacesd-v0.24.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-relay:** return structured computer_offline JSON on HTTP 502 and log rejections ([#10518](https://github.com/trycua/cua/issues/10518)) ([897e9be](https://github.com/trycua/cua/commit/897e9bedae1a77be69298498ee94fdb77825a27a))
+
 ## [0.24.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.4...cua-spacesd-v0.24.0) (2026-12-25)
 
 

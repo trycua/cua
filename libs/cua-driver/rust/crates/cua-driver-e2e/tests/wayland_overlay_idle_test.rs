@@ -10,7 +10,8 @@ use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cua_driver_testkit::RawDriver;
+use base64::Engine as _;
+use cua_driver_testkit::{Driver, McpDriver, RawDriver};
 
 const OVERLAY_THREAD: &str = "cua-overlay-wl";
 // Hosted Sway can account one extra scheduler tick while the overlay is
@@ -98,9 +99,23 @@ fn assert_idle_tick_bound(pid: u32, tid: u32, window: Duration, bound: u64) {
     );
 }
 
-fn capture_display() -> image::RgbaImage {
-    let png = platform_linux::capture::screenshot_display_bytes()
-        .expect("capture the native Wayland display");
+/// What the screen shows, read by another driver than the one under test: KWin
+/// leaves the windows of the process that asks out of its captures, and grants
+/// them to no other program.
+fn capture_display(screen: &mut McpDriver) -> image::RgbaImage {
+    let response = screen.call("get_desktop_state", serde_json::json!({}));
+    assert!(
+        !response.is_error(),
+        "capture the native Wayland display: {}",
+        response.text()
+    );
+    let png = response.raw["result"]["content"]
+        .as_array()
+        .and_then(|content| content.iter().find_map(|item| item["data"].as_str()))
+        .expect("the desktop state has an image");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .expect("decode the display capture's base64");
     image::load_from_memory(&png)
         .expect("decode the display capture")
         .to_rgba8()
@@ -142,8 +157,8 @@ fn no_overlay_flag_never_starts_wayland_overlay_thread() {
     call(
         &mut driver,
         2,
-        "click",
-        serde_json::json!({"button":"none", "x": 300.0, "y": 240.0}),
+        "hover",
+        serde_json::json!({"x": 300.0, "y": 240.0}),
     );
     thread::sleep(Duration::from_millis(300));
     assert_eq!(
@@ -164,11 +179,11 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
     };
     let pid = driver.daemon_pid().expect("daemon-backed driver pid");
     initialize(&mut driver);
+    let mut screen = McpDriver::spawn_unrecorded().expect("start the driver that reads the screen");
 
     // Exercise the reported trigger class: native compositor capture followed
-    // by daemon-owned cursor motion. Call the Linux capture backend directly:
-    // the driver registers no standalone `screenshot` tool.
-    capture_display();
+    // by daemon-owned cursor motion.
+    capture_display(&mut screen);
     call(
         &mut driver,
         3,
@@ -178,13 +193,13 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
     call(
         &mut driver,
         4,
-        "click",
-        serde_json::json!({"button":"none", "x": 500.0, "y": 360.0}),
+        "hover",
+        serde_json::json!({"x": 500.0, "y": 360.0}),
     );
     let tid = wait_for_overlay_tid(pid);
     thread::sleep(Duration::from_secs(2));
     assert_idle_tick_bound(pid, tid, Duration::from_secs(2), IDLE_TICK_BOUND);
-    let shown = capture_display();
+    let shown = capture_display(&mut screen);
 
     call(
         &mut driver,
@@ -194,7 +209,7 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
     );
     thread::sleep(Duration::from_millis(250));
     assert_idle_tick_bound(pid, tid, Duration::from_secs(1), IDLE_TICK_BOUND);
-    let hidden = capture_display();
+    let hidden = capture_display(&mut screen);
     assert!(
         differs_at(&shown, &hidden, (500, 360)),
         "the disabled overlay still shows its cursor, or never showed it"
@@ -210,8 +225,8 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
     call(
         &mut driver,
         7,
-        "click",
-        serde_json::json!({"button":"none", "x": 900.0, "y": 600.0}),
+        "hover",
+        serde_json::json!({"x": 900.0, "y": 600.0}),
     );
     thread::sleep(Duration::from_millis(500));
     eprintln!(
@@ -222,7 +237,7 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
     // CPU time cannot tell a stalled overlay from a cheap one: half a second
     // of small frames can cost less than one tick. The display can.
     let arrival = Instant::now();
-    while !differs_at(&hidden, &capture_display(), (900, 600)) {
+    while !differs_at(&hidden, &capture_display(&mut screen), (900, 600)) {
         assert!(
             arrival.elapsed() < Duration::from_secs(5),
             "re-enabled overlay did not resume rendering"

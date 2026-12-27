@@ -65,8 +65,8 @@ const FILES: &[(&str, &str)] = &[
 ];
 
 /// The compiled-in skill files as `(file name, text)`. The same bytes back
-/// the MCP resources, the `get_guide` tool and the offline skill installer, so
-/// all three always match this binary.
+/// the MCP resources and the offline skill installer, so both always match this
+/// binary.
 pub fn embedded_files() -> &'static [(&'static str, &'static str)] {
     FILES
 }

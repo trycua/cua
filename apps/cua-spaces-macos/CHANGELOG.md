@@ -1,5 +1,74 @@
 # Changelog
 
+## [0.45.24](https://github.com/trycua/cua/compare/cua-spaces-v0.45.23...cua-spaces-v0.45.24) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** stop overwriting saved Hermes configuration ([#10566](https://github.com/trycua/cua/issues/10566)) ([2ba6c31](https://github.com/trycua/cua/commit/2ba6c31596599a2939dbc3c17992d4786b900ad3))
+
+## [0.45.23](https://github.com/trycua/cua/compare/cua-spaces-v0.45.22...cua-spaces-v0.45.23) (2026-12-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.11 in Cua Spaces ([#10557](https://github.com/trycua/cua/issues/10557)) ([5bce56c](https://github.com/trycua/cua/commit/5bce56c022a4f12bd46ea218a57e1358a05b824f))
+
+## [0.45.22](https://github.com/trycua/cua/compare/cua-spaces-v0.45.21...cua-spaces-v0.45.22) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-cli:** run cua do shell in cmd.exe on Windows and say why it failed ([#10529](https://github.com/trycua/cua/issues/10529)) ([2254557](https://github.com/trycua/cua/commit/225455703074e7fd7addc10f8a494401756d1e38))
+* **cua-daemon:** stop background writers from recreating deleted homes ([#10534](https://github.com/trycua/cua/issues/10534)) ([53b7e12](https://github.com/trycua/cua/commit/53b7e12267795a20765ab8bf33c6507fb0e740d7))
+
+## [0.45.21](https://github.com/trycua/cua/compare/cua-spaces-v0.45.20...cua-spaces-v0.45.21) (2026-12-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.10 in Cua Spaces ([#10523](https://github.com/trycua/cua/issues/10523)) ([adfb5df](https://github.com/trycua/cua/commit/adfb5df53d740082be76fc1779f723cfe658b9ec))
+
+## [0.45.20](https://github.com/trycua/cua/compare/cua-spaces-v0.45.19...cua-spaces-v0.45.20) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua:** skip answered bridge calls after supervisor restart ([#10514](https://github.com/trycua/cua/issues/10514)) ([9ea7298](https://github.com/trycua/cua/commit/9ea7298bd0ff2228fd0034935ead55bb312c0a54))
+
+## [0.45.19](https://github.com/trycua/cua/compare/cua-spaces-v0.45.18...cua-spaces-v0.45.19) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-cli:** encode member credential names for storage ([#10503](https://github.com/trycua/cua/issues/10503)) ([61f8d5a](https://github.com/trycua/cua/commit/61f8d5ad8154cd34dbcca5379f38ae0ae2e632a5))
+* **cua-sdk:** accept unset runtime paths in doctor ([#10502](https://github.com/trycua/cua/issues/10502)) ([ffeb7c8](https://github.com/trycua/cua/commit/ffeb7c8939055bf7c5e13ab1ef885d9af9770057))
+* **cua-volume:** read current content on a bucket without versioning ([#10506](https://github.com/trycua/cua/issues/10506)) ([ab9484b](https://github.com/trycua/cua/commit/ab9484b71e478f5b15c3f5ab88e12ae77f77620a))
+* **cua:** unblock agent home save and restore in macOS Spaces ([#10505](https://github.com/trycua/cua/issues/10505)) ([5ad88b9](https://github.com/trycua/cua/commit/5ad88b9257f6fe0433bfec6671421b9836fc3bf7))
+* **runtime:** setup lume starts the pinned built-in Lume its plan names ([#10504](https://github.com/trycua/cua/issues/10504)) ([02985d0](https://github.com/trycua/cua/commit/02985d05642c1c7f482ad7c7ffbf46362040ece4))
+
+## [0.45.18](https://github.com/trycua/cua/compare/cua-spaces-v0.45.17...cua-spaces-v0.45.18) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** suppress replayed history when resuming ACP sessions ([#10491](https://github.com/trycua/cua/issues/10491)) ([25f3ccf](https://github.com/trycua/cua/commit/25f3ccf3a662397e530745a4e422c6eda9149597))
+
+## [0.45.17](https://github.com/trycua/cua/compare/cua-spaces-v0.45.16...cua-spaces-v0.45.17) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-spaces:** clarify sign-in sharing in local and remote Spaces ([#10493](https://github.com/trycua/cua/issues/10493)) ([00af768](https://github.com/trycua/cua/commit/00af768bab17f7fa4df0850d68dfa97b9371e32a))
+* **cua-spaces:** restore file selection in teleport dialog ([#10492](https://github.com/trycua/cua/issues/10492)) ([c775201](https://github.com/trycua/cua/commit/c7752015eb05206c2c870f112e60fb3a83ca6ed7))
+
+## [0.45.16](https://github.com/trycua/cua/compare/cua-spaces-v0.45.15...cua-spaces-v0.45.16) (2026-12-26)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.8 in Cua Spaces ([#10479](https://github.com/trycua/cua/issues/10479)) ([6c31810](https://github.com/trycua/cua/commit/6c31810b209e2a3a1b36448bba198262534c8665))
+
 ## [0.45.15](https://github.com/trycua/cua/compare/cua-spaces-v0.45.14...cua-spaces-v0.45.15) (2026-12-26)
 
 

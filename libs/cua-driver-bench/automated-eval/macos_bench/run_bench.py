@@ -1804,10 +1804,10 @@ def park_pointer(ctx: "Ctx") -> dict[str, Any]:
     try:
         if platform_name == "macos":
             rec_home = ca.RECORDER_STATE / "home"
-            args = {"button": "none", "x": PARK_POINT[0], "y": PARK_POINT[1], "scope": "desktop"}
+            args = {"x": PARK_POINT[0], "y": PARK_POINT[1], "scope": "desktop"}
             ca.cua_cli(
                 "call",
-                "click",
+                "hover",
                 json.dumps(args),
                 socket=ca.RECORDER_SOCKET,
                 home=rec_home,

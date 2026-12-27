@@ -1353,42 +1353,71 @@ impl DesktopState {
     }
 
     /// Replace what the subscription knows with the windows open right now.
-    pub fn seed(&self, windows: impl IntoIterator<Item = (u64, Option<Bounds>)>) {
+    pub fn seed(&self, windows: impl IntoIterator<Item = (Window, Option<Bounds>)>) {
         let mut filter = Filter::default();
-        for (id, bounds) in windows {
-            filter.adopt(id, bounds);
+        for (window, bounds) in windows {
+            filter.adopt(window, bounds);
         }
         self.lock().filter = filter;
     }
 
     /// A window the caller already works with opens no more.
-    pub fn adopt(&self, id: u64, bounds: Option<Bounds>) {
-        self.lock().filter.adopt(id, bounds);
+    pub fn adopt(&self, window: Window, bounds: Option<Bounds>) {
+        self.lock().filter.adopt(window, bounds);
     }
 
     /// Like [`Self::adopt`], computing `bounds` outside the lock only when no
     /// bounds are recorded for `id` yet (since `Filter::adopt` preserves any
     /// existing `seen.bounds`).
-    pub fn adopt_with(&self, id: u64, fetch_bounds: impl FnOnce() -> Option<Bounds>) {
-        if id == 0 {
+    pub fn adopt_with(&self, window: Window, fetch_bounds: impl FnOnce() -> Option<Bounds>) {
+        if window.id == 0 {
             return;
         }
         {
             let mut state = self.lock();
-            if let Some(seen) = state.filter.windows.get_mut(&id) {
+            if let Some(seen) = state.filter.windows.get_mut(&window.id) {
                 if seen.bounds.is_some() {
-                    (seen.open, seen.passive) = (true, false);
+                    (seen.open, seen.passive, seen.pid) = (true, false, window.pid);
                     return;
                 }
             }
         }
         let bounds = fetch_bounds();
-        self.adopt(id, bounds);
+        self.adopt(window, bounds);
     }
 
     pub fn is_open(&self, id: u64) -> bool {
         let state = self.lock();
         state.filter.windows.get(&id).is_some_and(|w| w.open)
+    }
+
+    /// The windows of `pid` a close notice that names no window may refer
+    /// to: those the subscription knows to be open, the window an active loan
+    /// guards and the focused window, even when no notice announced them.
+    /// Windows of other processes are never listed.
+    pub fn open_windows_for_pid(&self, pid: u32) -> OpenWindowsForPid {
+        let mut known = OpenWindowsForPid::default();
+        if pid == 0 {
+            return known;
+        }
+        let state = self.lock();
+        let filtered = state.filter.windows.iter();
+        let open = filtered.filter(|(&id, w)| id != 0 && w.open && w.pid == pid);
+        known.ids.extend(open.map(|(&id, _)| id));
+        let target = state.loan.as_ref().map(Loan::target);
+        if let Some(target) = target.filter(|t| t.pid == pid) {
+            if target.id == 0 {
+                known.unscoped_loan = true;
+            } else {
+                known.ids.push(target.id);
+            }
+        }
+        if let Some(focus) = state.view.focus.filter(|f| f.pid == pid && f.id != 0) {
+            known.ids.push(focus.id);
+        }
+        known.ids.sort_unstable();
+        known.ids.dedup();
+        known
     }
 
     /// A popup that leaves focus alone opens and closes without a word,
@@ -1421,8 +1450,20 @@ impl DesktopState {
     }
 }
 
+/// What [`DesktopState::open_windows_for_pid`] knows about one process.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OpenWindowsForPid {
+    /// Distinct non-zero window ids, ascending.
+    pub ids: Vec<u64>,
+    /// An active loan guards a window of this process whose id is unknown,
+    /// so a close that names no window cannot be ruled out.
+    pub unscoped_loan: bool,
+}
+
 #[derive(Default)]
 struct Seen {
+    /// Owner of the window. Zero until a notice or adopter names it.
+    pid: u32,
     open: bool,
     /// Opened without taking focus. Its close is not news either.
     passive: bool,
@@ -1440,10 +1481,10 @@ struct Filter {
 }
 
 impl Filter {
-    fn adopt(&mut self, id: u64, bounds: Option<Bounds>) {
-        if id != 0 {
-            let seen = self.windows.entry(id).or_default();
-            (seen.open, seen.passive) = (true, false);
+    fn adopt(&mut self, window: Window, bounds: Option<Bounds>) {
+        if window.id != 0 {
+            let seen = self.windows.entry(window.id).or_default();
+            (seen.open, seen.passive, seen.pid) = (true, false, window.pid);
             seen.bounds = seen.bounds.or(bounds);
         }
     }
@@ -1456,7 +1497,7 @@ impl Filter {
                     return false;
                 };
                 let seen = self.windows.entry(w.id).or_default();
-                seen.passive = false;
+                (seen.passive, seen.pid) = (false, w.pid);
                 let news = !std::mem::replace(&mut seen.open, true);
                 if news {
                     seen.bounds = Some(bounds);
@@ -1468,6 +1509,14 @@ impl Filter {
                 seen.bounds.replace(now) != Some(now)
             }),
             Event::Close(w) => !self.forget(w.id).is_some_and(|seen| seen.passive),
+            // A modal window is created with this notice alone. Focus does
+            // not prove an open: it can precede the window's own creation
+            // notice, which must then still be news.
+            Event::Modal(w) if w.id != 0 => {
+                let seen = self.windows.entry(w.id).or_default();
+                (seen.open, seen.passive, seen.pid) = (true, false, w.pid);
+                true
+            }
             Event::Focus(w) | Event::Modal(w) | Event::Menu(w, _) => {
                 if let Some(seen) = self.windows.get_mut(&w.id) {
                     seen.passive = false;
@@ -1734,8 +1783,8 @@ mod tests {
     #[test]
     fn only_new_visible_windows_and_real_moves_are_news() {
         let mut filter = Filter::default();
-        filter.adopt(100, RECT);
-        filter.adopt(0, RECT);
+        filter.adopt(window(100), RECT);
+        filter.adopt(window(0), RECT);
         let moved = Some((120, 31, 940, 680));
         for (event, bounds, news) in [
             // A text reflow resends the geometry of a window that stayed put.
@@ -1796,13 +1845,13 @@ mod tests {
     #[test]
     fn adopt_with_skips_fetch_when_bounds_already_known_and_clears_passive() {
         let machine = DesktopState::default();
-        machine.seed([(10, RECT)]);
+        machine.seed([(window(10), RECT)]);
         // Mark the already-bounded entry passive as can happen before adoption.
         machine.lock().filter.windows.get_mut(&10).unwrap().passive = true;
         machine.lock().filter.windows.get_mut(&10).unwrap().open = false;
 
         let calls = AtomicUsize::new(0);
-        machine.adopt_with(10, || {
+        machine.adopt_with(window(10), || {
             calls.fetch_add(1, Ordering::Relaxed);
             Some((99, 99, 99, 99))
         });
@@ -1825,7 +1874,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
 
         // Absent id fetches bounds once.
-        machine.adopt_with(20, || {
+        machine.adopt_with(window(20), || {
             calls.fetch_add(1, Ordering::Relaxed);
             None
         });
@@ -1833,7 +1882,7 @@ mod tests {
         assert!(machine.is_open(20));
 
         // Previously adopted with `None` bounds still fetches until populated.
-        machine.adopt_with(20, || {
+        machine.adopt_with(window(20), || {
             calls.fetch_add(1, Ordering::Relaxed);
             RECT
         });
@@ -1841,12 +1890,12 @@ mod tests {
         assert_eq!(machine.lock().filter.windows[&20].bounds, RECT);
 
         // Once bounds are present, subsequent adopt_with skips the fetch.
-        machine.adopt_with(20, || panic!("bounds already populated"));
+        machine.adopt_with(window(20), || panic!("bounds already populated"));
 
         // After forget, adopt_with fetches again.
         machine.forget(20);
         let moved = Some((1, 2, 300, 400));
-        machine.adopt_with(20, || {
+        machine.adopt_with(window(20), || {
             calls.fetch_add(1, Ordering::Relaxed);
             moved
         });
@@ -1857,7 +1906,9 @@ mod tests {
     #[test]
     fn adopt_with_ignores_zero_id_without_fetching() {
         let machine = DesktopState::default();
-        machine.adopt_with(0, || panic!("zero window id must not invoke fetch_bounds"));
+        machine.adopt_with(window(0), || {
+            panic!("zero window id must not invoke fetch_bounds")
+        });
         assert!(!machine.is_open(0));
     }
 
@@ -2654,5 +2705,64 @@ mod tests {
                 machine.publish(Event::Connected);
             }
         }
+    }
+
+    #[test]
+    fn open_windows_for_pid_lists_known_open_ids_and_forgets_closed_ones() {
+        let machine = DesktopState::default();
+        machine.seed([(window(11), Some((0, 0, 10, 10))), (window(0), None)]);
+        machine.adopt(window(12), None);
+        machine.ignore_popup(13);
+        assert_eq!(machine.open_windows_for_pid(1).ids, [11, 12]);
+        machine.notice(Event::Close(window(11)), None);
+        assert_eq!(machine.open_windows_for_pid(1).ids, [12]);
+        assert_eq!(
+            machine.open_windows_for_pid(0),
+            OpenWindowsForPid::default()
+        );
+    }
+
+    /// A close notice that names no window may refer to a window no open
+    /// notice or adopter announced: the window an active loan guards, the
+    /// focused window, or a modal. Each one must still be checked, and a loan
+    /// on an unknown window of the process leaves nothing to check.
+    #[test]
+    fn open_windows_for_pid_unions_loan_target_focus_and_modal() {
+        let (pid, other) = (4242, 77);
+        let machine = DesktopState::default();
+        machine.seed([]);
+        machine.notice(Event::Modal(Window { pid, id: 303 }), None);
+        assert!(machine.is_open(303), "a modal opens with its own notice");
+        machine.notice(Event::Focus(Window { pid, id: 304 }), None);
+        assert!(
+            !machine.is_open(304),
+            "focus may precede the open notice, which must stay news"
+        );
+        machine.lock().loan = Some(Loan::holding_for_test(Window { pid, id: 301 }));
+        let known = machine.open_windows_for_pid(pid);
+        assert_eq!(known.ids, [301, 303, 304]);
+        assert!(!known.unscoped_loan);
+        assert!(machine.open_windows_for_pid(other).ids.is_empty());
+
+        let unscoped = DesktopState::default();
+        unscoped.lock().loan = Some(Loan::holding_for_test(Window { pid, id: 0 }));
+        let known = unscoped.open_windows_for_pid(pid);
+        assert!(known.ids.is_empty());
+        assert!(known.unscoped_loan);
+        assert!(!unscoped.open_windows_for_pid(other).unscoped_loan);
+    }
+
+    /// An adopted window keeps its owner, so another process's id-less close
+    /// never lists it.
+    #[test]
+    fn open_windows_for_pid_never_lists_another_process_window() {
+        let (a, b) = (100, 200);
+        let machine = DesktopState::default();
+        machine.seed([(Window { pid: a, id: 1 }, None)]);
+        machine.adopt(Window { pid: b, id: 2 }, None);
+        machine.notice(Event::Open(Window { pid: b, id: 3 }), RECT);
+        machine.adopt_with(Window { pid: b, id: 4 }, || None);
+        assert_eq!(machine.open_windows_for_pid(a).ids, [1]);
+        assert_eq!(machine.open_windows_for_pid(b).ids, [2, 3, 4]);
     }
 }

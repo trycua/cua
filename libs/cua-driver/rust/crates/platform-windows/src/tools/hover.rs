@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The buttonless branch of `click`. An overlay move never presses a button.
+//! `hover`: a pointer move without a button press. An overlay move never presses a button.
 
 use super::backend::Native;
 use super::impl_::resolve_cursor_key;

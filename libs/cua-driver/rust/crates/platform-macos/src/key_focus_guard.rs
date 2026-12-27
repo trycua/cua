@@ -54,6 +54,17 @@ pub(crate) fn menu_would_raise(
     })
 }
 
+/// [`KeyFocus::protect_with_front_lazy`] backed by a request-scoped
+/// [`OnScreenWindows`] cache so downstream focus checks reuse the same capture
+/// only when `protect` actually needs to inspect stacking order.
+pub(crate) fn protect_with_front_windows(
+    pid: i32,
+    known_front: Option<Option<i32>>,
+    windows: &mut OnScreenWindows,
+) -> Option<crate::focus::undo::OrderWatch> {
+    KEY_FOCUS.protect_with_front_lazy(pid, known_front, || stacked(windows.get_or_capture()))
+}
+
 struct WindowServer;
 
 impl KeyFocusNative for WindowServer {
@@ -99,7 +110,7 @@ impl KeyFocusNative for WindowServer {
         /// CGWindowLevel of popup menus (`kCGPopUpMenuWindowLevel`).
         const POPUP_MENU_LAYER: i32 = 101;
         // A menu is above the layer-zero windows in the regular list.
-        crate::windows::all_windows_any_layer()
+        crate::windows::on_screen_descriptions_shared()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
     }
@@ -122,9 +133,11 @@ impl KeyFocusNative for WindowServer {
         } else {
             NSApplicationActivationOptions(0)
         };
+        skylight::invalidate_primed_key_windows();
         let activated =
             unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
                 .is_some_and(|app| unsafe { app.activateWithOptions(options) });
+        skylight::invalidate_primed_key_windows();
         crate::apps::invalidate_frontmost_pid_cache();
         activated
     }

@@ -287,6 +287,21 @@ instead of `null`, and the always-empty `windows: []` is gone. The typed SDKs
 already treat them as optional. For an app's windows, call
 `list_windows({app: "Name"})`.
 
+### Before updating to a release without `get_guide`
+
+Hovering is its own tool again and the read-only guide tool is gone. The SDK
+contract moves to 0.12.0, so update the SDK and the daemon together: a
+mismatched pair refuses to connect.
+
+1. **`click` no longer hovers.** `button: "none"` and `dwell_ms` are refused.
+   Call `hover` with the same `x`, `y` and target. In the SDK, replace
+   `ClickButton.NONE` / `ClickButton.None` with the `hover` method and
+   `HoverInput`. Add `hover` to client allowlists and session manifests that
+   list `click`.
+2. **`get_guide` was removed.** Remove the name from client allowlists, session
+   manifests and tool-count checks. Tool descriptions carry what a call needs.
+   The full guide is the `skill://cua-driver/SKILL.md` MCP resource.
+
 ### Before updating to a release without `verify_state`
 
 Two features that searched and polled on the client's behalf were removed, and

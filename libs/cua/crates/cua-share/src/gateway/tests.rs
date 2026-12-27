@@ -427,3 +427,33 @@ async fn a_space_that_is_not_reachable_is_a_502() {
     assert_eq!(c, 502);
     assert!(b.contains("not reachable"));
 }
+
+#[tokio::test]
+async fn dropping_handle_does_not_unlink_replaced_socket() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let r = rig(GatewayConfig::default()).await;
+    let sock = r.sock.clone();
+    let meta1 = std::fs::symlink_metadata(&sock).unwrap();
+    let id1 = (meta1.dev(), meta1.ino());
+
+    std::fs::remove_file(&sock).unwrap();
+    let gw2 = Arc::new(Gateway::new(
+        r.store.clone(),
+        Arc::new(NoSpaces),
+        r.log.clone(),
+        GatewayConfig::default(),
+    ));
+    let h2 = gw2.serve_unix(&sock).await.unwrap();
+    let meta2 = std::fs::symlink_metadata(&sock).unwrap();
+    let id2 = (meta2.dev(), meta2.ino());
+    assert_ne!(id1, id2);
+
+    drop(r._h);
+    let after = std::fs::symlink_metadata(&sock).unwrap();
+    assert_eq!((after.dev(), after.ino()), id2);
+    assert!(tokio::net::UnixStream::connect(&sock).await.is_ok());
+
+    h2.stop().await;
+    assert!(std::fs::symlink_metadata(&sock).is_err());
+}

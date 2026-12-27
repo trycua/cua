@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 mod electron;
+mod listeners;
 pub mod platform;
 
 pub(crate) use electron::execute_main;

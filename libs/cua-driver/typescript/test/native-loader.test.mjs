@@ -53,7 +53,7 @@ const server = net.createServer(socket => {
     const request = JSON.parse(buffer.split("\\n", 1)[0]);
     const result = request.method === "metadata" ? {
       driver_version: "0.10.0",
-      contract_version: "0.11.0",
+      contract_version: "0.12.0",
       tools_list_schema_version: "1",
       capability_version: "1",
       mcp_protocol_version: "2025-06-18",
@@ -158,6 +158,7 @@ test(
         "setAgentCursor",
         "getAgentCursorState",
         "click",
+        "hover",
         "drag",
         "scroll",
         "typeText",

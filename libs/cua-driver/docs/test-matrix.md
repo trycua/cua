@@ -109,26 +109,26 @@ the capture lane of the macOS, Windows, and Linux X11 runners:
 | --- | --- |
 | `<os>-electron-parse-visual-regions-not-installed-not-applicable-not-applicable` | A retained window capture parses to the typed `not_installed` refusal when no extension is installed |
 | `<os>-electron-perception-capture-click-px-foreground` | `get_window_state` capture, `parse_visual_regions` on that capture, one foreground `click` with the same `capture_id` at the parsed region center, fixture-journal delivery oracle, `capture_not_found` refusal for the consumed capture, then a fresh capture and reparse |
-| `<os>-tk-perception-published-capture-click-px-foreground` | The published `cua-perception` extension, installed from its signed release catalog as `publisher-verified`, parses a capture of the visual-only Tk canvas. One foreground capture-bound `click` on the OCR region that reads "Cancel" selects that card in the fixture journal. The consumed capture is refused with `capture_not_found`, a fresh capture reparses, and an unused capture older than 60 seconds is refused with `capture_expired`. Neither refusal changes the fixture |
+| `<os>-tk-perception-published-capture-click-px-foreground` | The published `cua-perception` extension, installed with `cua-driver perception install`, parses a capture of the visual-only Tk canvas. One foreground capture-bound `click` on the OCR region that reads "Cancel" selects that card in the fixture journal. The consumed capture is refused with `capture_not_found`, a fresh capture reparses, and an unused capture older than 60 seconds is refused with `capture_expired`. Neither refusal changes the fixture |
 
-The Electron rows use a developer-only unsigned worker compiled from
+The Electron rows use a deterministic worker, installed with
+`perception install --local` and compiled from
 `tests/support/perception_swatch_worker.rs`. It speaks the real worker
 protocol inside Driver's containment, echoes the retained PNG digest, and finds
 the harness's solid `#drag-source` and `#drop-target` swatches in the captured
 pixels, so those rows need no published artifact or model.
 
-The published-catalog row pins the `cua-perception-v0.2.1` catalog and archive
-SHA-256 for each target and downloads them (about 425 MB) unless
-`CUA_E2E_PERCEPTION_CACHE_DIR` already holds verified copies. The Driver also
-checks the catalog signature. The canvas fixture needs a Python with Tk:
+The published row names the `cua-perception` version it installs, and the Driver
+downloads it (about 425 MB) and checks it as it would for a user. The canvas
+fixture needs a Python with Tk:
 `python3` on macOS and Linux, and `py -3` or `python` on Windows.
 `CUA_E2E_TK_PYTHON` overrides the search. The hosted macOS capture lane adds
 the matching Homebrew `python-tk` formula, and the Linux capture lane installs
 `python3-tk` and `x11-utils`. The row fails rather than skips when Tk is
 missing.
 
-macOS runs a second instance of the installed app with an isolated extension
-home and socket, so the shared daemon never gains either extension. Wayland
+macOS runs a second instance of the installed app with an isolated Driver
+home and socket, so the shared daemon never gains either bundle. Wayland
 lanes record a coverage limitation instead of running these rows. Broader
 model quality belongs to the `cua-perception` crate and its artifact-gated
 lanes.
@@ -144,7 +144,7 @@ row), because it needs the pinned Cua-S1-4B weights:
 
 | Cell | Coverage |
 | --- | --- |
-| `linux-electron-perception-s1-capture-click-px-foreground` | The published `cua-perception` release, installed from its signed catalog as `publisher-verified`, parses a retained Electron window capture with OmniParser; a resident Cua-S1-4B (text adapter, CPU) chooses one of the parsed text regions for the goal "Increment the counter once."; Driver clicks the region center once with the same `capture_id` within the 60-second capture lifetime; the fixture journal must reach `counter=1`; the consumed capture is refused with `capture_not_found`, an unused capture past its lifetime is refused with `capture_expired`, and the counter stays at 1 |
+| `linux-electron-perception-s1-capture-click-px-foreground` | The published `cua-perception` release, installed with `cua-driver perception install`, parses a retained Electron window capture with OmniParser; a resident Cua-S1-4B (text adapter, CPU) chooses one of the parsed text regions for the goal "Increment the counter once."; Driver clicks the region center once with the same `capture_id` within the 60-second capture lifetime; the fixture journal must reach `counter=1`; the consumed capture is refused with `capture_not_found`, an unused capture past its lifetime is refused with `capture_expired`, and the counter stays at 1 |
 
 The model runs on CPU in `bfloat16`, which fits the capture lifetime only on
 hosted runners that expose AVX512-BF16. With 16 offered regions, decisions
@@ -278,6 +278,8 @@ allowed, and the desktop-side-effect oracles pass.
 | Linux X11 Harness E2E | Nix X11 session | `scripts/ci/linux/run-rust-e2e.sh` |
 | Linux Sway Harness E2E | Controlled wlroots session | `scripts/ci/linux/run-rust-e2e-wayland.sh` |
 | Linux niri Harness E2E | Nested niri in a headless cage | `CUA_E2E_WAYLAND_SESSION=niri scripts/ci/linux/run-rust-e2e-wayland.sh` |
+| Linux GNOME Harness E2E | Headless GNOME Shell 46 on Ubuntu 24.04 | `CUA_E2E_WAYLAND_SESSION=gnome scripts/ci/linux/run-rust-e2e-wayland.sh` |
+| Linux KDE Harness E2E | Headless KWin 6 on the current Ubuntu runner | `CUA_E2E_WAYLAND_SESSION=kde scripts/ci/linux/run-rust-e2e-wayland.sh` |
 | Linux nested-compositor E2E | Controlled experimental session | `scripts/ci/linux/run-rust-e2e-inject.sh` |
 | Linux representative desktop E2E | Existing GNOME, KDE, or Xorg login | `scripts/ci/linux/run-rust-e2e-desktop.sh <desktop>` |
 | macOS Harness E2E | Maintainer Lume SIP-off worker with a logged-in session and inherited grants, or a disposable worker prepared with the checked-in macOS consent seed helper | `libs/cua-driver/tests/runners/macos-lume/run-all.sh` |

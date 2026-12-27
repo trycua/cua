@@ -118,6 +118,11 @@ thread_local! {
     // These requests are prefixes, so each reply uses the same typed slots.
     static ATTRIBUTE_NAMES_WITHOUT_CHILDREN: CFArray<CFString> = names_through(NodeAttr::Url);
     static CLICK_ATTRIBUTES: CFArray<CFString> = names_through(NodeAttr::Size);
+    static WINDOW_MINIMIZED_AND_FRAME_ATTRIBUTES: CFArray<CFString> = CFArray::from_CFTypes(&[
+        CFString::from_static_string("AXMinimized"),
+        CFString::from_static_string("AXPosition"),
+        CFString::from_static_string("AXSize"),
+    ]);
 }
 
 fn names_through(last: NodeAttr) -> CFArray<CFString> {
@@ -496,6 +501,86 @@ pub(crate) unsafe fn copy_string_attrs_within<const N: usize>(
             std::array::from_fn(|_| None),
             classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now()),
         ),
+    }
+}
+
+/// Read `AXMinimized`, `AXPosition`, and `AXSize` for a window element in one
+/// `AXUIElementCopyMultipleAttributeValues` IPC clamped to `deadline`, falling
+/// back to deadline-clamped single-attribute reads when the app refuses the
+/// batch and recording any [`AxIpcStop`] in `stop`.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn read_window_minimized_and_frame(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    stop: &mut Option<AxIpcStop>,
+) -> (Option<bool>, Option<[f64; 4]>) {
+    if stop.is_some() {
+        return (None, None);
+    }
+    let Some(applied) = apply_messaging_timeout(window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        *stop = Some(AxIpcStop::Timeout);
+        return (None, None);
+    };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(window));
+    let started = Instant::now();
+    let finite_pos = |[x, y, w, h]: [f64; 4]| {
+        (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+            .then_some([x, y, w, h])
+    };
+    match WINDOW_MINIMIZED_AND_FRAME_ATTRIBUTES.with(|names| copy_multiple(window, names)) {
+        Reply::Values(values) => {
+            let slot = |index: isize| {
+                let raw = *values.get(index)?;
+                (!raw.is_null()).then(|| CFType::wrap_under_get_rule(raw))
+            };
+            let minimized = slot(0).as_ref().and_then(bool_of);
+            let frame = slot(1)
+                .and_then(|pos| frame_of(&pos, || slot(2)))
+                .and_then(finite_pos);
+            (minimized, frame)
+        }
+        Reply::Refused => {
+            let mut read_single = |name: &str| -> Option<CFType> {
+                if stop.is_some() {
+                    return None;
+                }
+                let Some(applied) =
+                    apply_messaging_timeout(window, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+                else {
+                    *stop = Some(AxIpcStop::Timeout);
+                    return None;
+                };
+                let started = Instant::now();
+                match read_attr(window, name) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if let Some(ipc_stop) = classify_ipc_error(
+                            error,
+                            started.elapsed(),
+                            applied,
+                            deadline,
+                            Instant::now(),
+                        ) {
+                            *stop = Some(ipc_stop);
+                        }
+                        None
+                    }
+                }
+            };
+            let minimized = read_single("AXMinimized").as_ref().and_then(bool_of);
+            let frame = read_single("AXPosition")
+                .and_then(|pos| frame_of(&pos, || read_single("AXSize")))
+                .and_then(finite_pos);
+            (minimized, frame)
+        }
+        Reply::Unanswered(error) => {
+            *stop = classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now());
+            (None, None)
+        }
     }
 }
 

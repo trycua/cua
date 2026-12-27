@@ -79,6 +79,11 @@ impl SnapshotPayload for () {
 pub struct SnapshotUpdate {
     pub id: Option<u32>,
     pub refreshed: bool,
+    /// True when the read was stored (false when skipped for an
+    /// observation-only read or a session that has already ended).
+    pub recorded: bool,
+    /// True when this recorded read stored a newly captured screenshot frame.
+    pub frame_captured: bool,
     pub invalidated: Vec<u32>,
 }
 
@@ -610,6 +615,8 @@ impl<S: SnapshotPayload> Observations<S> {
                 return SnapshotUpdate {
                     id,
                     refreshed: id.is_some(),
+                    recorded: true,
+                    frame_captured: captured,
                     invalidated: Vec::new(),
                 };
             }
@@ -626,6 +633,8 @@ impl<S: SnapshotPayload> Observations<S> {
         SnapshotUpdate {
             id,
             refreshed: false,
+            recorded: true,
+            frame_captured: captured,
             invalidated: retired.iter().map(|(id, _)| *id).collect(),
         }
     }

@@ -1002,7 +1002,14 @@ async fn run_serve(
     pid_file: Option<&PidFile>,
 ) -> anyhow::Result<()> {
     let socket_lock = claim_socket(socket_path)?;
-    serve_claimed_socket(sdk, socket_path, pid_file, socket_lock).await
+    serve_claimed_socket(
+        sdk,
+        socket_path,
+        pid_file,
+        socket_lock,
+        std::future::pending(),
+    )
+    .await
 }
 
 /// Resolve once an update has replaced the executable this daemon runs.
@@ -1133,6 +1140,160 @@ async fn wait_for_parent_stdin_eof() {
         match stdin.read(&mut buffer).await {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
+        }
+    }
+}
+
+/// True when an `accept` error reflects a permanently broken listener rather
+/// than a transient condition such as descriptor exhaustion or an aborted
+/// handshake.
+pub(crate) fn is_fatal_accept_error(error: &std::io::Error) -> bool {
+    let Some(code) = error.raw_os_error() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        matches!(
+            code,
+            libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const WSAEINVAL: i32 = 10022;
+        const WSAENOTSOCK: i32 = 10038;
+        const WSAEOPNOTSUPP: i32 = 10045;
+        const WSANOTINITIALISED: i32 = 10093;
+        matches!(
+            code,
+            WSAENOTSOCK | WSAEINVAL | WSANOTINITIALISED | WSAEOPNOTSUPP
+        )
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+/// Log a transient failed accept, then pause before retrying.
+pub(crate) async fn back_off_after_accept_error(
+    listener: impl std::fmt::Display,
+    error: std::io::Error,
+) {
+    tracing::warn!("accept on {listener} failed: {error}; retrying");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+}
+
+/// Resolve on SIGTERM, SIGINT or SIGHUP. A signal the launcher left ignored
+/// (`nohup`, a background job) stays ignored.
+#[cfg(unix)]
+fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut signals = Vec::new();
+    // Embedded hosts keep control of their own signal handlers.
+    let kinds = if cua_driver_core::embedded_mode() {
+        Vec::new()
+    } else {
+        vec![
+            SignalKind::terminate(),
+            SignalKind::interrupt(),
+            SignalKind::hangup(),
+        ]
+    };
+    for kind in kinds {
+        if !signal_is_ignored(kind.as_raw_value()) {
+            signals.push(signal(kind)?);
+        }
+    }
+    Ok(std::future::poll_fn(move |cx| {
+        if signals
+            .iter_mut()
+            .any(|signal| signal.poll_recv(cx).is_ready())
+        {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }))
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_is_ignored(signal: libc::c_int) -> bool {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    unsafe {
+        libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) == 0
+            && action.assume_init().sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Resolve on Ctrl+C or Ctrl+Break from the daemon's console.
+#[cfg(target_os = "windows")]
+fn termination_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    // Embedded hosts keep control of their own console handlers.
+    let watched = if cua_driver_core::embedded_mode() {
+        None
+    } else {
+        Some((
+            tokio::signal::windows::ctrl_c()?,
+            tokio::signal::windows::ctrl_break()?,
+        ))
+    };
+    Ok(async move {
+        let Some((mut interrupt, mut ctrl_break)) = watched else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = ctrl_break.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+fn termination_signal() -> std::io::Result<std::future::Pending<()>> {
+    Ok(std::future::pending())
+}
+
+#[cfg(test)]
+mod accept_error_tests {
+    use super::is_fatal_accept_error;
+
+    #[test]
+    fn non_os_errors_are_not_fatal() {
+        let error = std::io::Error::other("transient");
+        assert!(!is_fatal_accept_error(&error));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_unix_fatal_and_transient_accept_errors() {
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EOPNOTSUPP] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(is_fatal_accept_error(&error), "expected fatal: {code}");
+        }
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ECONNABORTED,
+            libc::EAGAIN,
+            libc::EINTR,
+        ] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(!is_fatal_accept_error(&error), "expected transient: {code}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn classifies_windows_fatal_and_transient_accept_errors() {
+        for code in [10022, 10038, 10045, 10093] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(is_fatal_accept_error(&error), "expected fatal: {code}");
+        }
+        for code in [10024, 10035, 10053, 10054] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(!is_fatal_accept_error(&error), "expected transient: {code}");
         }
     }
 }
@@ -1598,7 +1759,7 @@ async fn authenticated_connection(
 
 /// Serve on a socket path [`claim_socket`] reserved. Binds `socket_path`,
 /// writes `pid_file`, accepts connections, and serves requests until
-/// `{"method":"shutdown"}`.
+/// `{"method":"shutdown"}` or `termination` resolves.
 ///
 /// This is `async` and must be called from a tokio runtime.
 #[cfg(unix)]
@@ -1608,6 +1769,7 @@ async fn serve_claimed_socket(
     pid_file: Option<&PidFile>,
     // Held until return so a racing launch cannot unlink this daemon's socket.
     socket_lock: Option<std::fs::File>,
+    termination: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
     use tokio::net::UnixListener;
 
@@ -1688,26 +1850,22 @@ async fn serve_claimed_socket(
         std::future::pending::<()>().await;
     };
     tokio::pin!(executable_replaced);
-    // A standalone daemon can restore its windows on an orderly signal.
-    // Embedded hosts retain control of their own signal handlers.
-    let termination = async {
-        #[cfg(target_os = "macos")]
-        if !cua_driver_core::embedded_mode() {
-            use tokio::signal::unix::{signal, SignalKind};
-            if let (Ok(mut term), Ok(mut interrupt)) = (
-                signal(SignalKind::terminate()),
-                signal(SignalKind::interrupt()),
-            ) {
-                tokio::select! {
-                    _ = term.recv() => {},
-                    _ = interrupt.recv() => {},
-                }
-                return;
+    tokio::pin!(termination);
+    let shutdown_reason = async {
+        tokio::select! {
+            _ = &mut shutdown_rx => "Cua Driver daemon shutting down.",
+            _ = &mut parent_liveness => {
+                "Cua Driver embedded host closed its lifetime pipe; shutting down."
+            }
+            _ = &mut executable_replaced => {
+                "Cua Driver was updated on disk; shutting down so the next launch runs the new install."
+            }
+            _ = &mut termination => {
+                "Cua Driver daemon received a termination signal; shutting down."
             }
         }
-        std::future::pending::<()>().await;
     };
-    tokio::pin!(termination);
+    tokio::pin!(shutdown_reason);
 
     // Idle-session and recording maintenance is owned by the SDK runtime so
     // direct embedded applications and daemon-backed clients behave alike.
@@ -1720,10 +1878,30 @@ async fn serve_claimed_socket(
         None => None,
     };
 
+    let mut fatal_error: Option<anyhow::Error> = None;
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (stream, _) = result?;
+                let stream = match result {
+                    Ok((stream, _)) => stream,
+                    Err(error) if is_fatal_accept_error(&error) => {
+                        tracing::error!(
+                            "accept on {socket_path} failed fatally: {error}; shutting down"
+                        );
+                        fatal_error = Some(anyhow::anyhow!("accept on {socket_path}: {error}"));
+                        break;
+                    }
+                    Err(error) => {
+                        tokio::select! {
+                            biased;
+                            reason = &mut shutdown_reason => {
+                                eprintln!("{reason}");
+                                break;
+                            }
+                            () = back_off_after_accept_error(socket_path, error) => continue,
+                        }
+                    }
+                };
                 reap_finished_connections(&mut connection_tasks);
                 if let Err(error) = authenticate_unix_peer(&stream) {
                     tracing::warn!("service connection rejected before request parsing: {error}");
@@ -1738,19 +1916,8 @@ async fn serve_claimed_socket(
                     grant_coordinator.clone(),
                 ));
             }
-            _ = &mut shutdown_rx => {
-                eprintln!("Cua Driver daemon shutting down.");
-                break;
-            }
-            _ = &mut parent_liveness => {
-                eprintln!("Cua Driver embedded host closed its lifetime pipe; shutting down.");
-                break;
-            }
-            _ = &mut termination => break,
-            _ = &mut executable_replaced => {
-                eprintln!(
-                    "Cua Driver was updated on disk; shutting down so the next launch runs the new install."
-                );
+            reason = &mut shutdown_reason => {
+                eprintln!("{reason}");
                 break;
             }
         }
@@ -1769,7 +1936,10 @@ async fn serve_claimed_socket(
         .await
         .map_err(|error| anyhow::anyhow!("shut down SDK runtime: {error}"))?;
 
-    Ok(())
+    match fatal_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1857,6 +2027,7 @@ async fn serve_claimed_socket(
     socket_path: &str,
     pid_file: Option<&PidFile>,
     socket_lock: Option<std::fs::File>,
+    termination: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -1899,6 +2070,7 @@ async fn serve_claimed_socket(
         }
     };
     tokio::pin!(parent_liveness);
+    tokio::pin!(termination);
 
     // Idle-session and recording maintenance is owned by the SDK runtime.
     if let Some(port) = crate::mcp_http::configured_port()? {
@@ -1936,6 +2108,10 @@ async fn serve_claimed_socket(
                 }
                 _ = &mut parent_liveness => {
                     eprintln!("Cua Driver embedded host closed its lifetime pipe; shutting down.");
+                    break;
+                }
+                _ = &mut termination => {
+                    eprintln!("Cua Driver daemon received a termination signal; shutting down.");
                     break;
                 }
             }
@@ -2036,6 +2212,10 @@ async fn serve_claimed_socket(
             }
             _ = &mut parent_liveness => {
                 eprintln!("Cua Driver embedded host closed its lifetime pipe; shutting down.");
+                break;
+            }
+            _ = &mut termination => {
+                eprintln!("Cua Driver daemon received a termination signal; shutting down.");
                 break;
             }
         }
@@ -2213,6 +2393,7 @@ mod pipe_release_tests {
                 &pipe,
                 Some(&PidFile::At(pid_file.to_str().unwrap().to_owned())),
                 Some(lock),
+                std::future::pending(),
             ),
         )
         .await
@@ -2270,7 +2451,13 @@ mod pipe_shutdown_tests {
         // The Windows serve future is not `Send`, so drive it beside the
         // clients on this task instead of spawning it.
         let pid_file_arg = PidFile::At(pid_file.to_str().unwrap().to_owned());
-        let serve = serve_claimed_socket(sdk, &pipe, Some(&pid_file_arg), None);
+        let serve = serve_claimed_socket(
+            sdk,
+            &pipe,
+            Some(&pid_file_arg),
+            None,
+            std::future::pending(),
+        );
         let clients = async {
             let mut control = connect(&pipe).await;
             request(
@@ -2310,6 +2497,7 @@ async fn serve_claimed_socket(
     _socket_path: &str,
     _pid_file: Option<&PidFile>,
     _socket_lock: Option<std::fs::File>,
+    _termination: impl std::future::Future<Output = ()>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("cua-driver serve is not supported on this platform");
 }
@@ -2433,12 +2621,11 @@ pub fn run_serve_cmd(
             std::process::exit(1);
         }
     };
-    let result = rt.block_on(serve_claimed_socket(
-        sdk,
-        &socket_path,
-        Some(&pid_file),
-        socket_lock,
-    ));
+    let result = rt.block_on(async {
+        let termination = termination_signal()
+            .map_err(|error| anyhow::anyhow!("watch termination signals: {error}"))?;
+        serve_claimed_socket(sdk, &socket_path, Some(&pid_file), socket_lock, termination).await
+    });
     rt.shutdown_timeout(std::time::Duration::from_secs(30));
     cua_driver_core::session::release_process_state_for_shutdown();
     if let Err(e) = result {
@@ -3289,7 +3476,7 @@ mod presence_tests {
         assert!(!stop.is_finished(), "stop gave up on a starting daemon");
         let server = tokio::spawn({
             let socket = socket.clone();
-            async move { serve_claimed_socket(sdk, &socket, None, lock).await }
+            async move { serve_claimed_socket(sdk, &socket, None, lock, std::future::pending()).await }
         });
 
         assert_eq!(stop.await.unwrap().unwrap(), StopOutcome::Stopped);

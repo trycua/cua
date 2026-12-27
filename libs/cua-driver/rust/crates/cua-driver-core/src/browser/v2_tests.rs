@@ -1268,9 +1268,11 @@ async fn same_bounds_windows_bind_by_visible_tab_instead_of_background_tab() {
     assert_eq!(titles, ["Inbox", "Notes"]);
     assert_eq!(state["tabs"][0]["active"], true);
     assert_eq!(state["tabs"][1]["active"], false);
-    // Only the two title-matching tabs needed probing, and both detached cleanly.
-    assert_eq!(f.calls("Target.attachToTarget"), 2);
-    assert_eq!(f.calls("Target.detachFromTarget"), 2);
+    // Both title-matching tabs are probed first, then Window B's non-matching
+    // tab (because B's matching tab reported hidden); Window A's other tab is
+    // skipped, and all three detach cleanly.
+    assert_eq!(f.calls("Target.attachToTarget"), 3);
+    assert_eq!(f.calls("Target.detachFromTarget"), 3);
 }
 
 #[tokio::test]

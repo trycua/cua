@@ -89,7 +89,7 @@ Serve MCP and call tools from the shell; run the daemon; grant permissions and d
 
 ### Skills and recording
 
-The agent skill pack, signed extensions, perception and trajectory recording. [Reference](/cua-driver/reference/cli/skills-and-recording).
+The agent skill pack, perception and trajectory recording. [Reference](/cua-driver/reference/cli/skills-and-recording).
 
 | Command | Description |
 | --- | --- |
@@ -99,16 +99,10 @@ The agent skill pack, signed extensions, perception and trajectory recording. [R
 | <span id="cua-driver-skills-uninstall"></span>[`cua-driver skills uninstall`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills-uninstall) | Remove agent skill links. |
 | <span id="cua-driver-skills-status"></span>[`cua-driver skills status`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills-status) | Report local skill-pack and per-agent link state. |
 | <span id="cua-driver-skills-path"></span>[`cua-driver skills path`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills-path) | Print the local skill-pack path. |
-| <span id="cua-driver-extension"></span>[`cua-driver extension`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension) | Inspect and manage signed, target-specific optional extensions. |
-| <span id="cua-driver-extension-list"></span>[`cua-driver extension list`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-list) | List registry-known extensions and local state. |
-| <span id="cua-driver-extension-info"></span>[`cua-driver extension info`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-info) | Compatibility alias for installed extension status. |
-| <span id="cua-driver-extension-inspect"></span>[`cua-driver extension inspect`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-inspect) | Verify and preview license, source, provenance, and hashes without mutation. |
-| <span id="cua-driver-extension-status"></span>[`cua-driver extension status`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-status) | Verify installed integrity and optionally run the self-test hook. |
-| <span id="cua-driver-extension-install"></span>[`cua-driver extension install`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-install) | Verify, stage, and durably activate an extension. |
-| <span id="cua-driver-extension-update"></span>[`cua-driver extension update`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-update) | Verify and atomically activate a newer extension version. |
-| <span id="cua-driver-extension-remove"></span>[`cua-driver extension remove`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-remove) | Remove only a fully validated, manager-owned extension tree. |
-| <span id="cua-driver-extension-path"></span>[`cua-driver extension path`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-path) | Compatibility command that prints the exact active version directory. |
-| <span id="cua-driver-perception"></span>[`cua-driver perception`](/cua-driver/reference/cli/skills-and-recording#cua-driver-perception) | Parse a local PNG with the installed optional perception extension. |
+| <span id="cua-driver-perception"></span>[`cua-driver perception`](/cua-driver/reference/cli/skills-and-recording#cua-driver-perception) | Manage the optional cua-perception worker and parse a local PNG with it. |
+| <span id="cua-driver-perception-install"></span>[`cua-driver perception install`](/cua-driver/reference/cli/skills-and-recording#cua-driver-perception-install) | Download, verify and install the worker bundle. |
+| <span id="cua-driver-perception-status"></span>[`cua-driver perception status`](/cua-driver/reference/cli/skills-and-recording#cua-driver-perception-status) | Show the installed version, source and path. |
+| <span id="cua-driver-perception-remove"></span>[`cua-driver perception remove`](/cua-driver/reference/cli/skills-and-recording#cua-driver-perception-remove) | Delete the installed bundle. |
 | <span id="cua-driver-perception-parse"></span>[`cua-driver perception parse`](/cua-driver/reference/cli/skills-and-recording#cua-driver-perception-parse) | Parse one local PNG into canonical visual regions. |
 | <span id="cua-driver-recording"></span>[`cua-driver recording`](/cua-driver/reference/cli/skills-and-recording#cua-driver-recording) | Control trajectory recording on a running daemon. |
 | <span id="cua-driver-recording-start"></span>[`cua-driver recording start`](/cua-driver/reference/cli/skills-and-recording#cua-driver-recording-start) | Start trajectory recording to a directory. |

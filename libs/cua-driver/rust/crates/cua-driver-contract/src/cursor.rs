@@ -460,8 +460,8 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
     let action = match name {
         "get_desktop_state" | "get_window_state" | "get_ax_tree" | "screenshot"
         | "get_browser_state" => CursorAction::Observe,
-        "click" if args["button"] == "none" => CursorAction::Navigate,
         "click" => CursorAction::Click,
+        "hover" => CursorAction::Navigate,
         "drag" => CursorAction::Drag,
         "scroll" => CursorAction::Scroll,
         "type_text" | "set_value" => CursorAction::Text,
@@ -490,9 +490,7 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
         "start_recording" | "stop_recording" | "get_recording_state" => CursorAction::Record,
 
         "start_session" | "end_session" | "check_permissions" | "get_config" | "set_config"
-        | "health_report" | "browser_prepare" | "install_extension" | "check_update" | "update" => {
-            CursorAction::System
-        }
+        | "health_report" | "browser_prepare" | "check_update" | "update" => CursorAction::System,
 
         "set_agent_cursor" | "get_agent_cursor_state" => return None,
         _ => return None,

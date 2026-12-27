@@ -302,7 +302,9 @@ pub fn map_action(action: &str) -> anyhow::Result<&'static str> {
 
 /// Set AXFocused=true on an element (for pre-focusing before key press).
 pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
+    crate::events::invalidate_focused_ui_element_epoch();
     let err = unsafe { set_bool_attr_true(element_ptr as AXUIElementRef, "AXFocused") };
+    crate::events::invalidate_focused_ui_element_epoch();
     if err == kAXErrorSuccess {
         Ok(())
     } else {

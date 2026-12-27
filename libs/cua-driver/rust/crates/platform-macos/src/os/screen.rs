@@ -7,7 +7,7 @@ use core_graphics::display::{
     CGMainDisplayID,
 };
 use cua_driver_core::os_backend::{
-    DesktopDetail, Display, Pointer, PointerSource, RawDesktop, Refusal,
+    DesktopDetail, Display, Pointer, PointerSource, RawDesktop, Refusal, Withheld,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -46,6 +46,17 @@ pub(crate) fn watch_displays() -> bool {
             }
             status == 0
         })
+}
+
+/// Convert uncapped native pixels from `get_desktop_state` into logical points.
+/// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
+pub(crate) fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
+    let scale = main_screen_size().map_or(1.0, |(_, _, scale)| scale);
+    desktop_screenshot_point_for_scale(x, y, scale)
+}
+
+pub(crate) fn desktop_screenshot_point_for_scale(x: f64, y: f64, scale: f64) -> (f64, f64) {
+    (x / scale, y / scale)
 }
 
 #[cfg(test)]
@@ -96,7 +107,7 @@ pub(crate) fn display() -> Result<Display, Refusal> {
 }
 
 pub(crate) fn pointer() -> Result<Option<Pointer>, Refusal> {
-    let (x, y) = crate::tools::cursor_tools::pointer_location()
+    let (x, y) = super::cursor::pointer_location()
         .ok_or_else(|| Refusal::failed("Failed to get cursor position"))?;
     Ok(Some(Pointer {
         x: x as i64,
@@ -111,7 +122,7 @@ pub(crate) fn capture_display(cap: u32) -> Result<RawDesktop, Refusal> {
     let (capture, overlay) = crate::capture::display_without_overlay(cap).map_err(|error| {
         let said = error.to_string();
         if error.is::<DisplayAsleep>() {
-            Refusal::DisplayAsleep(said)
+            Withheld::DisplayAsleep(said).into()
         } else {
             Refusal::failed(said)
         }

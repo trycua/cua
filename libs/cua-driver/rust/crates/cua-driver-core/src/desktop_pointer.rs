@@ -17,8 +17,10 @@
 //! page without the user's pointer, instead of recommending foreground.
 //! Points over no window, or over the frontmost app, are unchanged.
 
-use crate::{delivery::DeliveryMode, os_backend::Refusal};
-use serde_json::json;
+use crate::{
+    delivery::DeliveryMode,
+    os_backend::{Event, Refusal, Withheld},
+};
 
 /// The window under a desktop point, as the guard needs it.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,75 +77,21 @@ fn refusal(
     if frontmost == Some(under.pid) {
         return None;
     }
-    let event_kind = match tool {
-        "hover" => "pointer_move",
-        "drag" => "drag",
-        "scroll" => "scroll",
-        _ => "click",
+    let event = match tool {
+        "hover" => Event::Move,
+        "drag" => Event::Drag,
+        "scroll" => Event::Scroll,
+        _ => Event::Click,
     };
-    let lead = format!(
-        "{tool} with a desktop target moves the user's real pointer, and ({x:.0}, {y:.0}) is over \
-         {app} (pid {pid}, window {wid}), which is not the app in front, so this would do \
-         background work with the user's pointer. Nothing was sent.",
-        app = under.app_name,
-        pid = under.pid,
-        wid = under.window_id,
-    );
-    let window = json!({
-        "pid": under.pid,
-        "window_id": under.window_id,
-        "app_name": under.app_name,
-    });
-    if under.chromium {
-        let message = format!(
-            "{lead} {app} is a web browser: act on the page with the browser tools, which leave \
-             the user's pointer alone. Call get_browser_state with pid {pid} and window_id {wid}, \
-             then browser_cdp (Input.dispatchMouseEvent or Input.insertText) with its target_id and tab_id. If get_browser_state refuses, make the \
-             browser_prepare call in its detail.next_call. If browser_prepare refuses too, this \
-             page cannot be driven in the background right now: say so rather than taking the \
-             user's pointer.",
-            app = under.app_name,
-            pid = under.pid,
-            wid = under.window_id,
-        );
-        return Some(Refusal::other(
-            "background_unavailable",
-            message,
-            json!({
-                "event_kind": event_kind,
-                "window": window,
-                "suggestion": "Use the browser tools: get_browser_state, then browser_cdp.",
-                "escalation": {
-                    "recommended": "page",
-                    "reason": "the point is on a background web browser page; the browser tools act on it without the user's pointer",
-                },
-                "next_call": {
-                    "tool": "get_browser_state",
-                    "arguments": { "pid": under.pid, "window_id": under.window_id },
-                },
-            }),
-        ));
-    }
-    let message = format!(
-        "{lead} Use a window target instead: target {{kind:\"window\", pid:{pid}, \
-         window_id:{wid}}} with x,y in that window's screenshot pixels{move_note}. Retry with \
-         delivery_mode:\"foreground\" only when nobody is using this screen or the user agreed \
-         to hand over the pointer.",
-        pid = under.pid,
-        wid = under.window_id,
-        move_note = if tool == "hover" {
-            " (it moves only the agent cursor and hovers through a background route where one \
-             exists)"
-        } else {
-            ""
-        },
-    );
-    Some(Refusal::background(
-        "background_unavailable",
-        message,
-        "the desktop point is over a background app; a desktop-target pointer action would move the user's pointer",
-        json!({ "event_kind": event_kind, "window": window }),
-    ))
+    let withheld = Withheld::UserPointer {
+        event,
+        at: (x, y),
+        pid: under.pid as u32,
+        window: under.window_id,
+        app: under.app_name.clone(),
+        browser: under.chromium,
+    };
+    Some(withheld.into())
 }
 
 #[cfg(test)]
@@ -280,7 +228,7 @@ mod tests {
         )
         .await
         .expect_err("background app must be refused");
-        assert_eq!(err.code(), Some("background_unavailable"));
+        assert_eq!(err.code().as_deref(), Some("background_unavailable"));
 
         // Foreground delivery and empty points return Ok(None) without reading.
         for (points, delivery) in [

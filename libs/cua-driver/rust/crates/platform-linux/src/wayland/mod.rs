@@ -64,6 +64,7 @@ pub mod portal_screenshot;
 mod primary_seat;
 #[cfg(any(feature = "portal-input", test))]
 mod region_route;
+pub(crate) mod seat_input;
 pub(crate) mod shell_cursor;
 pub mod shell_helper;
 mod shm;

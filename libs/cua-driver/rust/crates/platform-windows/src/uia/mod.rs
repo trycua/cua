@@ -44,13 +44,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTORADIOBUTTON, BS_CHECKBOX, BS_GROUPBOX, BS_RADIOBUTTON, BS_TYPEMASK, GWL_STYLE,
 };
 
+pub(crate) mod click;
 pub mod fg_bypass;
 pub(crate) mod focused_document;
+pub(crate) mod focused_element;
 pub(crate) mod nav;
 #[cfg(test)]
 mod row_tests;
 pub mod scroll;
 pub mod snapshot;
+pub(crate) mod text;
 mod tooltip;
 pub mod windows_enum;
 pub use snapshot::Snapshots;
@@ -702,7 +705,7 @@ fn emit_cached_node(
     let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId);
     // A disabled control is indexed and published with `enabled: false`, as on
     // macOS: enablement is state the caller needs to read, not a reason to hide
-    // the row. The token writers refuse it (`tools::impl_::refuse_if_disabled`).
+    // the row. The token writers refuse it (`os::target::refuse_if_disabled`).
     let (mut actions, selected, has_value) = cached_actions(element, &control_type);
     if actions.is_empty() {
         if let Some((role, raw)) = projected_role.zip(projected_hwnd) {

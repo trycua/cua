@@ -5,10 +5,24 @@
 //! asks the desktop one thing and returns what it said; the order of the
 //! steps, their state and the answer a client reads belong to core.
 
-pub(crate) mod frame;
-pub(crate) mod front;
-pub(crate) mod launch;
+mod apps;
+pub(crate) mod backend;
+mod click;
+mod dialog;
+mod drag;
+mod frame;
+mod front;
+mod hover;
+mod key;
+mod launch;
+mod menu;
 pub(crate) mod observe;
-pub(crate) mod process;
-pub(crate) mod screen;
-pub(crate) mod windows;
+pub(crate) mod permissions;
+mod process;
+mod report;
+mod screen;
+mod scroll;
+pub(crate) mod target;
+mod text;
+mod value;
+mod windows;

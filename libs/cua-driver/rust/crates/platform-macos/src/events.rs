@@ -1707,7 +1707,7 @@ mod tests {
         // Content notices are handled here: no cache, no dispatch, and no
         // desktop change, but the wait armed for them ends.
         for (note, signals) in [
-            ("AXValueChanged", &[AxSignal::Value]),
+            ("AXValueChanged", &[AxSignal::ValueChanged]),
             ("AXSelectedChildrenChanged", &[AxSignal::Selection]),
             ("AXSelectedRowsChanged", &[AxSignal::Selection]),
         ] {

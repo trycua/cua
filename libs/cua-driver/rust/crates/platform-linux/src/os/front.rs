@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{
-    tools::seat_input,
-    wayland::agent_seat::{self, Action, DeliveryRoute::Foreground},
+use crate::wayland::{
+    agent_seat::{self, Action, DeliveryRoute::Foreground},
+    seat_input,
 };
 use cua_driver_core::{
     desktop_state::spawn_blocking,

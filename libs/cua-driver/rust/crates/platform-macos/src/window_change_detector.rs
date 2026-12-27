@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use cua_driver_core::{
     desktop_state::{desktop, DesktopState, Dispatch, Window},
-    os_backend::DeliveryOutcome,
+    os_backend::{Changes as Seen, DeliveryOutcome, Note},
     window_observation::{window_change_timeout, MacReport},
 };
 
@@ -225,9 +225,23 @@ impl Changes {
     }
 
     /// Say what changed after what was sent.
-    pub(crate) fn after(&self, mut sent: DeliveryOutcome) -> DeliveryOutcome {
-        sent.summary.push_str(&self.result_suffix());
-        sent
+    pub(crate) fn after(&self, sent: DeliveryOutcome) -> DeliveryOutcome {
+        let seen = self.seen();
+        sent.noted((!seen.is_empty()).then_some(Note::Changes(seen)))
+    }
+
+    fn seen(&self) -> Seen {
+        let named = |windows: &[WindowEvent]| {
+            let name = |w: &WindowEvent| (w.app_name.clone(), w.title.clone());
+            windows.iter().map(name).collect()
+        };
+        Seen {
+            opened: named(&self.new_windows),
+            other_app: self.foreground_changed,
+            earlier_opened: named(&self.earlier_new_windows),
+            earlier_other_app: self.earlier_foreground_changed,
+            deferred: self.deferred,
+        }
     }
 
     /// True when we found evidence that the action triggered a cross-app
@@ -236,78 +250,6 @@ impl Changes {
     pub fn needs_restore(&self) -> bool {
         self.foreground_changed || !self.new_windows.is_empty()
     }
-
-    /// One-liner summary to append to a tool result, or empty string
-    /// when nothing interesting happened.
-    ///
-    /// Current changes keep the Swift receipt format. A late notice
-    /// names its time relative to the previous action, without claiming
-    /// that either action opened the window.
-    pub fn result_suffix(&self) -> String {
-        let mut suffix = String::new();
-        if !self.earlier_new_windows.is_empty() {
-            suffix.push_str(&format!(
-                "\n\n🪟 New window(s) observed since the previous action: {}.",
-                window_summaries(&self.earlier_new_windows)
-            ));
-        } else if self.earlier_foreground_changed {
-            suffix.push_str(
-                "\n\n🔀 After the previous action returned, a different app became frontmost.",
-            );
-        }
-        // run_steps keeps only the first line of a receipt. Keep the
-        // previous watch's note on that line, including for a live step.
-        if !suffix.is_empty() && cua_driver_core::pacing::in_batch() {
-            suffix = format!(" {}", suffix.trim_start());
-        }
-        if self.deferred {
-            suffix.push_str(DEFERRED_NOTE);
-            return suffix;
-        }
-        if !self.needs_restore() {
-            return suffix;
-        }
-
-        if !self.new_windows.is_empty() {
-            suffix.push_str(&format!(
-                "\n\n🪟 Action opened new window(s): {}.",
-                window_summaries(&self.new_windows)
-            ));
-        } else {
-            suffix.push_str("\n\n🔀 Action caused a different app to become frontmost.");
-        }
-        suffix
-    }
-}
-
-/// Result suffix for an action whose caller skipped the window-change wait.
-pub(crate) const DEFERRED_NOTE: &str =
-    "\n\n⏭️ Window changes not observed: post_action_wait \"none\" \
-     returned without waiting. A later window change may be reported on the same caller's \
-     next action for that process.";
-
-/// `App ("Title", …); Other` for a result suffix, grouped by app name.
-fn window_summaries(windows: &[WindowEvent]) -> String {
-    let mut by_app: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
-    for w in windows {
-        by_app.entry(&w.app_name).or_default().push(&w.title);
-    }
-    by_app
-        .into_iter()
-        .map(|(app, titles)| {
-            let titles: Vec<String> = titles
-                .into_iter()
-                .filter(|t| !t.is_empty())
-                .map(|t| format!("\"{t}\""))
-                .collect();
-            if titles.is_empty() {
-                app.to_string()
-            } else {
-                format!("{app} ({})", titles.join(", "))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 /// Returns true when `pid` belongs to this cua-driver process, including
@@ -1047,96 +989,40 @@ mod tests {
     }
 
     #[test]
-    fn changes_result_suffix_no_change_is_empty() {
-        let c = Changes::no_change();
-        assert_eq!(c.result_suffix(), "");
-        assert!(!c.needs_restore());
-    }
+    fn an_action_is_told_what_changed_and_nothing_when_nothing_did() {
+        let sent = || {
+            let transport = cua_driver_core::action_record::ActionTransport::MacosAxAction;
+            DeliveryOutcome::untargeted(transport)
+        };
+        assert!(!Changes::no_change().needs_restore());
+        assert!(Changes::no_change().after(sent()).notes.is_empty());
 
-    #[test]
-    fn changes_result_suffix_single_new_window_with_title() {
-        let c = Changes {
+        let opened = Changes {
             new_windows: vec![WindowEvent {
                 window_id: 99,
                 pid: 100,
                 app_name: "Chrome".into(),
                 title: "New Tab".into(),
             }],
-            foreground_changed: false,
             ..Changes::no_change()
         };
-        assert!(c.needs_restore());
-        assert_eq!(
-            c.result_suffix(),
-            "\n\n🪟 Action opened new window(s): Chrome (\"New Tab\")."
-        );
-    }
+        assert!(opened.needs_restore());
+        let seen = Seen {
+            opened: vec![("Chrome".into(), "New Tab".into())],
+            ..Seen::default()
+        };
+        assert_eq!(opened.after(sent()).notes, [Note::Changes(seen)]);
 
-    #[test]
-    fn changes_result_suffix_groups_windows_by_app() {
-        let c = Changes {
-            new_windows: vec![
-                WindowEvent {
-                    window_id: 1,
-                    pid: 100,
-                    app_name: "Chrome".into(),
-                    title: "Tab A".into(),
-                },
-                WindowEvent {
-                    window_id: 2,
-                    pid: 100,
-                    app_name: "Chrome".into(),
-                    title: "Tab B".into(),
-                },
-                WindowEvent {
-                    window_id: 3,
-                    pid: 101,
-                    app_name: "Mail".into(),
-                    title: "".into(),
-                },
-            ],
+        let fronted = Changes {
             foreground_changed: true,
             ..Changes::no_change()
         };
-        let suffix = c.result_suffix();
-        // BTreeMap sort order is alphabetical by app name → Chrome before Mail.
-        assert_eq!(
-            suffix,
-            "\n\n🪟 Action opened new window(s): Chrome (\"Tab A\", \"Tab B\"); Mail."
-        );
-    }
-
-    #[test]
-    fn changes_result_suffix_foreground_change_only() {
-        let c = Changes {
-            new_windows: vec![],
-            foreground_changed: true,
-            ..Changes::no_change()
+        assert!(fronted.needs_restore());
+        let seen = Seen {
+            other_app: true,
+            ..Seen::default()
         };
-        assert!(c.needs_restore());
-        assert_eq!(
-            c.result_suffix(),
-            "\n\n🔀 Action caused a different app to become frontmost."
-        );
-    }
-
-    #[test]
-    fn changes_result_suffix_empty_title_is_dropped() {
-        let c = Changes {
-            new_windows: vec![WindowEvent {
-                window_id: 1,
-                pid: 100,
-                app_name: "Finder".into(),
-                title: "".into(),
-            }],
-            foreground_changed: false,
-            ..Changes::no_change()
-        };
-        // No title → just the app name, no parentheses.
-        assert_eq!(
-            c.result_suffix(),
-            "\n\n🪟 Action opened new window(s): Finder."
-        );
+        assert_eq!(fronted.after(sent()).notes, [Note::Changes(seen)]);
     }
 
     #[test]
@@ -1184,7 +1070,7 @@ mod tests {
         });
         assert!(started.elapsed() < Duration::from_millis(25));
         assert!(!changes.needs_restore());
-        assert_eq!(changes.result_suffix(), "");
+        assert!(changes.seen().is_empty());
     }
 
     #[test]
@@ -1331,7 +1217,11 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "returned after {elapsed:?}"
         );
-        assert_eq!(changes.result_suffix(), DEFERRED_NOTE);
+        let seen = Seen {
+            deferred: true,
+            ..Seen::default()
+        };
+        assert_eq!(changes.seen(), seen);
         assert!(KEY_FOCUS.has_detached());
         desktop().publish(opened);
         assert_eq!(
@@ -1432,10 +1322,11 @@ mod tests {
         let second = next.detect_bounded_with(timeout_from(Some("0")), || {
             panic!("a zero timeout must not observe the host")
         });
-        assert_eq!(
-            second.result_suffix(),
-            "\n\n🪟 New window(s) observed since the previous action: App (\"Save\")."
-        );
+        let earlier = Seen {
+            earlier_opened: vec![("App".into(), "Save".into())],
+            ..Seen::default()
+        };
+        assert_eq!(second.seen(), earlier);
         assert!(!second.needs_restore());
         assert!(desktop()
             .change_since(desktop().snapshot().epoch, Instant::now(), 7)

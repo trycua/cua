@@ -499,7 +499,7 @@ pub(crate) fn try_invoke_in_window_at_point(hwnd: isize, sx: i32, sy: i32) -> Po
     }
     // Skip before taking the UIA gate or starting COM: walking a higher-integrity
     // window's tree can crash uiautomationcore.dll (#3656). Return `Miss` (not
-    // `Unavailable`) so `tools::click` does not claim the effect is unknown and
+    // `Unavailable`) so `os::click` does not claim the effect is unknown and
     // falls through to PostMessage, which refuses a confirmed higher level.
     if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd as u64) {
         tracing::debug!(target: "click", "skipping UIA hit-test invoke: {refusal}");

@@ -496,7 +496,7 @@ mod tests {
         if let Ok(expected) = std::env::var("CUA_TEST_NIRI_EXPECTED") {
             assert_eq!(is_session(), expected == "niri");
             if expected == "niri" {
-                let tools = crate::tools::build_registry();
+                let tools = crate::registry::build_registry();
                 let empty = tools.invoke("list_windows", json!({})).await;
                 assert_ne!(empty.is_error, Some(true), "{empty:?}");
                 assert_eq!(

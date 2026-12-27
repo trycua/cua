@@ -22,7 +22,7 @@ use cua_driver_core::tool::ToolRegistry;
 pub mod health_report;
 pub mod overlay;
 pub mod overlay_capture;
-pub mod tools;
+pub mod registry;
 
 #[cfg(target_os = "linux")]
 pub mod x11;
@@ -50,7 +50,11 @@ pub mod input;
 mod os;
 
 #[cfg(target_os = "linux")]
+mod toolkit;
+#[cfg(target_os = "linux")]
 pub mod tty;
+#[cfg(target_os = "linux")]
+mod window_target;
 
 #[cfg(target_os = "linux")]
 pub mod proc_fs;
@@ -305,7 +309,7 @@ pub fn no_display_hint() -> String {
 pub fn register_tools() -> ToolRegistry {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
-    tools::build_registry()
+    registry::build_registry()
 }
 
 pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
@@ -322,7 +326,7 @@ pub fn register_tools_with_cursor_and_provider(
     if cursor_overlay_enabled {
         overlay::init(cfg);
     }
-    tools::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
+    registry::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled)
 }
 
 /// Standalone daemon startup recovery. Keep this out of registry construction:

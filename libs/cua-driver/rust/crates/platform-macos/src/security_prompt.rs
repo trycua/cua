@@ -542,6 +542,7 @@ mod tests {
 
     #[test]
     fn a_refused_primitive_error_maps_back_to_the_refusal() {
+        use crate::os::testing::Published;
         let error = anyhow::Error::new(PromptProtected {
             owner: "SecurityAgent".to_owned(),
         })

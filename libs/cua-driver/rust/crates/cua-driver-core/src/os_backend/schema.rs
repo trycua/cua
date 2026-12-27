@@ -30,10 +30,17 @@ impl Operation {
             Menu => "invoke_menu",
             SetCursor => "set_agent_cursor",
             CursorState => "get_agent_cursor_state",
+            Permissions => "check_permissions",
+            AgentDisplay => "agent_display",
+            ParallelDrag => "parallel_mouse_drag",
+            WindowReport => "debug_window_info",
         }
     }
 
     pub fn definition(self, platform: Platform) -> ToolDef {
+        if let Some(definition) = crate::engine::extra::definition(self) {
+            return definition;
+        }
         let name = self.name();
         if matches!(self, SetFrame | Menu | SetCursor | CursorState) {
             let contract = cua_driver_contract::tool_contract(name).expect("desktop contract");
@@ -51,10 +58,13 @@ impl Operation {
             name: name.into(),
             description: self.description(platform).into(),
             input_schema: self.input_schema(platform),
-            read_only: matches!(self, ListApps | ListWindows | Desktop | Window),
+            read_only: matches!(self, ListApps | ListWindows | Desktop | Window)
+                || (self == Permissions && platform != Macos),
             destructive: matches!(self, Click | PressKey | TypeText | Drag | SetValue | Kill),
-            idempotent: matches!(self, Hover | ListApps | ListWindows | Activate | Kill)
-                || (platform != Linux && matches!(self, Launch | SetValue)),
+            idempotent: matches!(
+                self,
+                Hover | ListApps | ListWindows | Activate | Kill | Permissions
+            ) || (platform != Linux && matches!(self, Launch | SetValue)),
             open_world: matches!(
                 self,
                 Click | PressKey | TypeText | Scroll | Drag | SetValue | Launch
@@ -447,7 +457,38 @@ impl Operation {
                     click-the-X on Windows) failed to make the process exit. Unsaved state is lost — prefer the \
                     cooperative path first.",
             },
-            Menu | SetFrame | SetCursor | CursorState => unreachable!("defined by contract"),
+            Permissions => match platform {
+                Linux => "Check required permissions for cua-driver-rs on Linux.",
+                Windows => "Report the answering process's Windows integrity level, UIA/PostMessage \
+            availability, and `source` attribution (standalone `driver-daemon` vs direct or \
+            embedded `host`, with `pid`, `parent_pid`, `session_id`, and `executable`). Bare \
+            `cua-driver mcp` in an interactive session owns a direct runtime that inherits its \
+            launcher's token, while `cua-driver call` and `cua-driver mcp --socket` execute in \
+            the `cua-driver serve` daemon.",
+                Macos => "Report TCC permission status and Secure Event Input state. Read-only by default. \
+            Only a trusted setup route can request Accessibility and Screen Recording.\n\n\
+            Returns: `accessibility`, `accessibility_scope` (`all_apps`, `per_app`, or `none`; \
+            distinguishes macOS 27.3+ per-app \"Choose Apps\" access from all-applications trust), \
+            `screen_recording` and optional `input_monitoring` \
+            (TCC preflights; Input Monitoring is not used for sending input and is never requested), \
+            `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides \
+            key presses from event listeners, and the driver still sends keys), \
+            `screen_recording_capturable` (a live ScreenCaptureKit \
+            probe when `prompt` is true; null on read-only calls), \
+            `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, \
+            `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured \
+            timeout/probe failure when applicable), `direct_capture_verification` (validated \
+            source, UTC time, and bundle identity from an explicit grant probe), and `source` \
+            (which TCC identity the \
+            booleans reflect: the CuaDriver daemon vs the launching terminal/IDE). \
+            macOS attributes grants to the responsible process, so a standalone call \
+            from a terminal reports the terminal's grants, not the driver's. The \
+            prompt-capable ScreenCaptureKit probe never runs when `prompt` is false. \
+            Pass `probe_direct_capture:false` with `prompt:true` to register/request only \
+            the two required TCC grants before separately explaining Tahoe's direct-capture \
+            consent.",
+            },
+            _ => unreachable!("defined elsewhere"),
         }
     }
 
@@ -977,8 +1018,24 @@ impl Operation {
             Kill => json!({
                 "pid": {"type": "integer", "description": "PID of the process to terminate."},
             }),
-
-            Menu | SetFrame | SetCursor | CursorState => unreachable!("defined by contract"),
+            Permissions => match platform {
+                Macos => json!({
+                    "prompt": {
+                        "type": "boolean",
+                        "description": "Raise the system permission prompts for missing grants. Default false; only a trusted host setup route may set true.",
+                        "default": false,
+                    },
+                    "probe_direct_capture": {
+                        "type": "boolean",
+                        "description": "When prompting and Screen Recording is granted, also run the live ScreenCaptureKit probe that may raise Tahoe's direct-capture consent. Default true. Set false for a staged Accessibility/Screen Recording request.",
+                    },
+                }),
+                _ => json!({"prompt": {"type": "boolean", "description": format!(
+                    "Accepted and ignored: {} has no permission prompts, so the call only reports state.",
+                    if platform == Linux { "Linux" } else { "Windows" }
+                )}}),
+            },
+            _ => unreachable!("defined elsewhere"),
         };
         match platform {
             Linux => {

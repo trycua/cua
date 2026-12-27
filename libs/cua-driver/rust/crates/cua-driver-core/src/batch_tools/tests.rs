@@ -60,11 +60,11 @@ impl Tool for Probe {
             }))
         } else if self.def.name == "hover" {
             // Its producers attach their own record; nothing guesses one.
-            crate::os_backend::DeliveryOutcome::untargeted(
+            let record = crate::os_backend::DeliveryOutcome::untargeted(
                 crate::action_record::ActionTransport::AgentCursorOverlay,
-                "hover done",
             )
-            .into()
+            .record;
+            ToolResult::text("hover done").with_action_record(record)
         } else {
             ToolResult::text(format!("{} done", self.def.name))
         }

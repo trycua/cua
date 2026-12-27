@@ -4,7 +4,12 @@
 //! What a `get_window_state` answer says beside its rows and its image: why a
 //! tree or an image is missing, what else is open, and how long it all took.
 
-use super::frame;
+mod desktop;
+mod window;
+pub(crate) use desktop::{desktop_failed, desktop_image};
+pub(crate) use window::{closing, silent_tree, ResponseParts};
+
+use super::{append_overlay_note, frame};
 use crate::{
     accessibility::Node,
     action_record::EscalationKind,
@@ -494,7 +499,7 @@ pub(crate) fn preamble(
 }
 
 /// The tree text of a walk that never returned.
-pub(crate) fn no_tree(platform: Platform, window: u64) -> String {
+fn no_tree(platform: Platform, window: u64) -> String {
     let api = match platform {
         Platform::Windows => "UIA provider",
         Platform::Macos => "accessibility server",

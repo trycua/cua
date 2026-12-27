@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::{
-    accessibility::Node,
+    accessibility::{Frame, Node},
+    action_record::ActionTransport,
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     image_utils::{CapturedImage, RgbaFrame},
@@ -16,9 +17,10 @@ use crate::{
     screen_lock::{admit, LockScope, LockState},
     snapshot_test_support::Payload,
     tool::Tool,
+    walk_budget::WalkOutcome,
 };
 use async_trait::async_trait;
-use cua_driver_contract::AgentOverlayCapture;
+use cua_driver_contract::{AgentOverlayCapture, Platform};
 use std::sync::{Barrier, Mutex};
 
 const LINUX: char = 'l';
@@ -107,6 +109,10 @@ impl<const OS: char> EvidenceSource for Fake<OS> {
 
 #[async_trait]
 impl<const OS: char> OsBackend for Fake<OS> {
+    const FRAME_ROUTE: ActionTransport = ActionTransport::MacosAxWindowFrame;
+    fn capabilities(&self) -> OsCapabilities {
+        OsCapabilities::of(Self::PLATFORM)
+    }
     const PLATFORM: Platform = match OS {
         LINUX => Platform::Linux,
         MACOS => Platform::Macos,
@@ -232,28 +238,27 @@ impl<const OS: char> OsBackend for Fake<OS> {
     fn pointer(&self) -> Result<Option<Pointer>, Refusal> {
         unimplemented!()
     }
-    async fn cursor(&self, _: CursorCommand) -> Result<Answer, Refusal> {
+    async fn cursor(&self, _: CursorCommand) -> Result<CursorAnswer, Refusal> {
         unimplemented!()
     }
-    async fn click(&self, _: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+    async fn permissions(&self, _: PermissionRequest) -> PermissionReport {
         unimplemented!()
     }
-    async fn hover(&self, _: Hover) -> Result<DeliveryOutcome, Refusal> {
+    async fn write_value(&self, _: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
         unimplemented!()
     }
-    async fn drag(&self, _: Drag) -> Result<DeliveryOutcome, Refusal> {
+}
+
+#[async_trait]
+impl<const OS: char, T: Send + Sync + 'static> Perform<T> for Fake<OS> {
+    type Aim = ();
+    async fn aim(&self, _: &Input<Self, T>) -> Result<(), Refusal> {
         unimplemented!()
     }
-    async fn scroll(&self, _: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+    async fn behind(&self, _: Input<Self, T>, _: ()) -> Result<DeliveryOutcome, Refusal> {
         unimplemented!()
     }
-    async fn press_key(&self, _: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
-        unimplemented!()
-    }
-    async fn type_text(&self, _: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
-        unimplemented!()
-    }
-    async fn set_value(&self, _: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
+    async fn in_front(&self, _: Input<Self, T>, _: ()) -> Result<DeliveryOutcome, Refusal> {
         unimplemented!()
     }
 }
@@ -377,7 +382,7 @@ impl<const OS: char> Fake<OS> {
             .store
             .screenshot_context(4, Some(9), Some(SESSION))
             .map(|context| context.scale)
-            .map_err(|refusal| refusal.structured_content.unwrap())
+            .map_err(|refusal| ToolResult::from(refusal).structured_content.unwrap())
     }
 }
 
@@ -712,9 +717,10 @@ fn an_unanswered_walk_ends_the_call_only_without_an_image() {
     let os = Fake::<MACOS>::default();
     let answer = |shot: Shot| {
         let args = json!({"pid": 4, "window_id": 9, "_session_id": SESSION});
-        let read = WindowRead::parse(&args, Platform::Macos, Fake::<MACOS>::WALK_LIMITS).unwrap();
+        let read =
+            WindowRead::parse(&args, &OsCapabilities::MACOS, Fake::<MACOS>::WALK_LIMITS).unwrap();
         let waited = Duration::from_secs(11);
-        let tree = no_tree(Platform::Macos, 9, 1_000, waited);
+        let tree = wire::silent_tree(Platform::Macos, 9, 1_000, waited);
         let walked = Some(Walked {
             tree,
             bound: false,
@@ -933,7 +939,7 @@ fn a_click_after_a_tree_only_read_uses_the_earlier_screenshot() {
             let args = json!({
                 "pid": 1, "window_id": 2, "include_screenshot": screenshot, "_session_id": "a",
             });
-            let read = WindowRead::parse(&args, platform, limits).unwrap();
+            let read = WindowRead::parse(&args, &OsCapabilities::of(platform), limits).unwrap();
             let scale = read.should_capture.then_some(2.);
             let geometry = Some(WindowGeometry::new(size, display_scale));
             let frame = FrameUpdate::of_read(scale, None, geometry);
@@ -946,7 +952,9 @@ fn a_click_after_a_tree_only_read_uses_the_earlier_screenshot() {
             read(false, SIZE);
             assert_eq!(resolve().unwrap(), 2., "{platform:?}");
             read(false, changed);
-            let refused = resolve().unwrap_err().structured_content.unwrap();
+            let refused = ToolResult::from(resolve().unwrap_err())
+                .structured_content
+                .unwrap();
             assert_eq!(refused["code"], "screenshot_context_missing");
             assert_eq!(refused["reason"], "window_resized");
             assert_eq!(refused["effect"], "refused");
@@ -965,13 +973,13 @@ fn a_window_read_refuses_options_that_do_not_go_together() {
             "pid": 1, "window_id": 2,
             "include_accessibility_tree": false, "include_screenshot": false,
         });
-        assert!(WindowRead::parse(&args, platform, limits).is_err());
+        assert!(WindowRead::parse(&args, &OsCapabilities::of(platform), limits).is_err());
         args["screenshot_out_file"] = json!("shot.png");
-        let read = WindowRead::parse(&args, platform, limits).unwrap();
+        let read = WindowRead::parse(&args, &OsCapabilities::of(platform), limits).unwrap();
         assert!(read.should_capture);
         // Only the macOS capture has a deadline to get wrong.
         args["capture_timeout_ms"] = json!(499);
-        let parsed = WindowRead::parse(&args, platform, limits);
+        let parsed = WindowRead::parse(&args, &OsCapabilities::of(platform), limits);
         let refused = parsed
             .err()
             .map(|r| r.structured_content.unwrap()["code"].clone());
@@ -980,6 +988,6 @@ fn a_window_read_refuses_options_that_do_not_go_together() {
         args["display_only"] = json!(true);
         args["include_accessibility_tree"] = json!(true);
         args["capture_timeout_ms"] = json!(500);
-        assert!(WindowRead::parse(&args, platform, limits).is_err());
+        assert!(WindowRead::parse(&args, &OsCapabilities::of(platform), limits).is_err());
     }
 }

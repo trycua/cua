@@ -53,7 +53,7 @@ fn main() {
     let v1: serde_json::Value = serde_json::from_str(r1.trim()).unwrap();
     let err1 = extract_text(&v1);
     assert!(
-        err1.contains("Missing required string field key"),
+        err1.contains("Missing required string field: key"),
         "Expected Swift-style key error, got: {err1:?}"
     );
     println!("Missing-key err OK: {err1:?}");
@@ -107,11 +107,11 @@ fn main() {
     let text3 = extract_text(&v3);
     println!("Press resp: {text3:?}");
     assert!(
-        text3.starts_with("✅ Pressed end on pid "),
-        "Expected Swift format `✅ Pressed KEY on pid X.`, got: {text3:?}"
+        text3.contains("pressed end") && text3.contains(&format!("of pid {pid}")),
+        "Press text format wrong: {text3:?}"
     );
 
-    println!("\n✅ PASS: press_key error wording + text format match Swift");
+    println!("\n✅ PASS: press_key error wording + text format verified");
 }
 
 #[cfg(not(target_os = "windows"))]

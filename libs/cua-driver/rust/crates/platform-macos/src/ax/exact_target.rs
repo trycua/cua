@@ -1170,9 +1170,9 @@ pub(crate) fn assemble_background_facts(
     let window_server = match crate::windows::window_owner(described.cloned(), pid) {
         WindowOwner::SamePid => WindowServerOwnership::SamePid,
         WindowOwner::Unknown => WindowServerOwnership::NotFound,
-        WindowOwner::ForeignPid { owner_pid, .. } => {
-            WindowServerOwnership::ForeignPid { owner_pid }
-        }
+        WindowOwner::ForeignPid { owner_pid, .. } => WindowServerOwnership::ForeignPid {
+            owner_pid: owner_pid as u32,
+        },
     };
     BackgroundTargetFacts {
         window_server,
@@ -2167,7 +2167,7 @@ mod tests {
         decide_background_input(
             ExactWindowTarget {
                 pid: 42,
-                window_id: requested,
+                window_id: requested.into(),
             },
             &facts,
             action,

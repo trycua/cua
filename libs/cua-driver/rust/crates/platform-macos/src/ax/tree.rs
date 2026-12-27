@@ -1825,7 +1825,7 @@ unsafe fn read_row(
     // toolbar item in a window that is not key), not a reason to hide the row.
     // click, set_value and type_text re-read
     // AXEnabled before dispatch and refuse a disabled token target with
-    // `element_disabled` (`tools::refuse_if_disabled`). Native (non-web)
+    // `element_disabled` (`os::refuse::refuse_if_disabled`). Native (non-web)
     // actionless `AXLink` nodes skip this read so SwiftUI's `AXEnabled=false`
     // on clickable inline links is not published as disabled (#9254).
     let enabled =

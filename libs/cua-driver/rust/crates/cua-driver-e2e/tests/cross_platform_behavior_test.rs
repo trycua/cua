@@ -2539,7 +2539,7 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
                     response.raw
                 );
                 assert!(
-                    response.text().contains("key equivalent of Edit > Paste"),
+                    response.text().contains("the menu command Edit > Paste"),
                     "{}: background Cmd+V ({addressing}) did not run Edit > Paste: {}",
                     fixture.name,
                     response.raw

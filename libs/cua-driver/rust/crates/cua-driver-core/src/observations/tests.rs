@@ -460,8 +460,8 @@ fn retire<S: SnapshotPayload>(
         .invalidated
 }
 
-fn refusal_code(result: ToolResult) -> String {
-    result.structured_content.unwrap()["code"]
+fn refusal_code(refusal: impl Into<ToolResult>) -> String {
+    refusal.into().structured_content.unwrap()["code"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -602,7 +602,7 @@ fn a_tree_read_keeps_the_image_while_the_window_geometry_holds() {
         let refused = cache
             .screenshot_context(10, Some(20), Some("a"))
             .unwrap_err();
-        refused.structured_content.unwrap()["reason"].clone()
+        ToolResult::from(refused).structured_content.unwrap()["reason"].clone()
     };
     let first = image(2.0);
     for unchanged in [SIZE, geometry(900.4, 679.6, 1.0), SIZE] {
@@ -729,7 +729,10 @@ fn a_failed_capture_retires_the_image_and_says_why() {
         cache.record_read(10, window, Some("a"), rows, failed)
     };
     let refusal = |window| {
-        let refused = cache.screenshot_context(10, window, Some("a")).unwrap_err();
+        let refused: ToolResult = cache
+            .screenshot_context(10, window, Some("a"))
+            .unwrap_err()
+            .into();
         let text = crate::snapshot_test_support::text(&refused);
         assert!(!text.contains("changed size"), "{text}");
         (refused.structured_content.unwrap(), text)
@@ -776,9 +779,10 @@ fn a_failed_capture_retires_the_image_and_says_why() {
 fn missing_frame_refusals_say_why() {
     let cache = Observations::new();
     let reason = |cache: &Observations<Payload>, window: u64| {
-        let refused = cache
+        let refused: ToolResult = cache
             .screenshot_context(10, Some(window), Some("a"))
-            .unwrap_err();
+            .unwrap_err()
+            .into();
         let structured = refused.structured_content.clone().unwrap();
         assert_eq!(structured["code"], "screenshot_context_missing");
         let reason = structured["reason"].as_str().unwrap().to_owned();

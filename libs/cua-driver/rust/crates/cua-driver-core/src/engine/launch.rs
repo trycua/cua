@@ -12,7 +12,7 @@ pub use owner::{owner_of_launch, LaunchOwner, LaunchSearch};
 use crate::{
     app_names::NameMiss,
     launch_guard::{contains_remote_debugging_flag, REMOTE_DEBUGGING_LAUNCH_REFUSAL},
-    os_backend::{FocusGuardReport, OsBackend, Refusal, WindowRecord},
+    os_backend::{FocusGuardReport, LaunchBy, OsBackend, Refusal, WindowRecord},
     protocol::ToolResult,
     tool_args::ArgsExt,
     wire,
@@ -82,17 +82,16 @@ impl Launch {
         named.into_iter().any(Option::is_some)
     }
 
-    /// Refuse what `platform` cannot or must not start.
-    fn admit(mut self, platform: Platform) -> Result<Self, LaunchFault> {
-        let named = match platform {
-            Platform::Macos => self.bundle_id.is_some() || self.name.is_some(),
-            // A bundle id is only a file name there.
-            Platform::Linux => {
+    /// Refuse what this OS cannot or must not start.
+    fn admit(mut self, by: LaunchBy, platform: Platform) -> Result<Self, LaunchFault> {
+        let named = match by {
+            LaunchBy::Bundle => self.bundle_id.is_some() || self.name.is_some(),
+            LaunchBy::Command => {
                 self.launch_path.is_some() || self.name.is_some() || !self.urls.is_empty()
             }
-            Platform::Windows => self.names_app() || !self.urls.is_empty(),
+            LaunchBy::Any => self.names_app() || !self.urls.is_empty(),
         };
-        if platform == Platform::Macos {
+        if by == LaunchBy::Bundle {
             let mut arguments = self.additional_arguments.iter();
             if arguments.any(|argument| argument == PERMISSIONS_HOST_REQUEST_ARG)
                 || self.bundle_id.as_deref().is_some_and(is_protected_host)
@@ -103,7 +102,7 @@ impl Launch {
         if !named {
             return Err(LaunchFault::NoTarget(platform));
         }
-        if platform == Platform::Macos {
+        if by == LaunchBy::Bundle {
             for url in &mut self.urls {
                 let Some(path) = local_file(url) else {
                     continue;
@@ -122,7 +121,9 @@ impl Launch {
 pub(crate) async fn launch<B: OsBackend>(os: &B, args: &Value) -> Result<ToolResult, ToolResult> {
     let launch = Launch::parse(args)?;
     crate::desktop_state::desktop().note_activation();
-    let launch = launch.admit(B::PLATFORM).map_err(Refusal::from)?;
+    let launch = launch
+        .admit(os.capabilities().launch_by, B::PLATFORM)
+        .map_err(Refusal::from)?;
     Ok(wire::launched(os.launch(launch).await?))
 }
 
@@ -302,7 +303,8 @@ mod tests {
     use super::*;
 
     fn admitted(platform: Platform, args: Value) -> Result<Launch, LaunchFault> {
-        Launch::parse(&args).unwrap().admit(platform)
+        let by = crate::os_backend::OsCapabilities::of(platform).launch_by;
+        Launch::parse(&args).unwrap().admit(by, platform)
     }
 
     #[test]

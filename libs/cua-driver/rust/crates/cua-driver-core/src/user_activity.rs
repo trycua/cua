@@ -20,9 +20,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-
-use crate::os_backend::Refusal;
+use crate::os_backend::{InputFault, Refusal};
 
 /// The code of the result returned when the user stayed busy for the whole
 /// wait. It is retryable: nothing was sent and nothing changed.
@@ -166,23 +164,12 @@ pub fn wait_until_idle(policy: &Policy, mut probe: impl FnMut() -> Activity) -> 
 /// The retryable refusal for a user who stayed busy. `doing` names the action
 /// ("pressing [2] AXMenuButton \"Create\"").
 pub fn busy_refusal(doing: &str, waited: Duration, policy: &Policy) -> Refusal {
-    let suggestion = "Retry the same action; if the user is still busy, do other work first.";
-    Refusal::other(
-        USER_BUSY_CODE,
-        format!(
-            "Not done: the user was still using the mouse or keyboard after {:.1} s, and {doing} \
-             would flash a window over theirs, so nothing was sent. This is temporary. {suggestion}",
-            waited.as_secs_f64()
-        ),
-        json!({
-            "effect": "refused",
-            "retryable": true,
-            "waited_ms": waited.as_millis() as u64,
-            "idle_threshold_ms": policy.idle_threshold.as_millis() as u64,
-            "pointer_threshold_ms": policy.pointer_threshold.as_millis() as u64,
-            "suggestion": suggestion,
-        }),
-    )
+    InputFault::UserBusy {
+        doing: doing.to_owned(),
+        waited,
+        policy: *policy,
+    }
+    .into()
 }
 
 #[cfg(test)]

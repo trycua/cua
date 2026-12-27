@@ -281,7 +281,7 @@ fn desktop_scope_windowless_click_lands_on_control() {
         };
 
         assert!(
-            first_text.to_lowercase().contains("desktop scope"),
+            first_text.contains("on the desktop"),
             "click not reported as desktop-scope: {first_text}"
         );
         assert!(

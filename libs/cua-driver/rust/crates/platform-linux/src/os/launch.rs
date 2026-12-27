@@ -4,7 +4,6 @@
 use crate::{
     input::{FocusGuardReport, FocusSnapshot},
     installed_apps::{list_installed_apps, InstalledApp},
-    tools::impl_::{chromium_family_program, exec_basename},
     wayland,
 };
 use cua_driver_core::{
@@ -377,6 +376,41 @@ fn descends_from(pid: u32, ancestor: u32) -> bool {
         .any(|parent| parent == ancestor)
 }
 
+/// Return the lowercase basename of an executable token, stripping any
+/// leading shell-wrapper words and quoting. `env FOO=1 /usr/bin/firefox %U`
+/// → `firefox`. `firefox %u` → `firefox`.
+pub(crate) fn exec_basename(s: &str) -> String {
+    // Take the first whitespace-separated token that looks like a binary,
+    // skipping `env`-style prefixes and `K=V` assignments.
+    for tok in s.split_whitespace() {
+        if tok == "env" {
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('-') {
+            // `FOO=bar` env-var assignment — skip.
+            continue;
+        }
+        let cleaned = tok.trim_matches(|c| c == '"' || c == '\'');
+        let basename = std::path::Path::new(cleaned)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(cleaned);
+        return basename.to_ascii_lowercase();
+    }
+    String::new()
+}
+
+fn chromium_family_program(program: &str) -> bool {
+    let basename = std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    ["chrome", "chromium", "electron", "brave", "edge"]
+        .iter()
+        .any(|needle| basename.contains(needle))
+}
+
 #[cfg(test)]
 mod x11_tests;
 
@@ -452,7 +486,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_does_not_exist_leaves_the_error_plain() {
         use cua_driver_core::{os_backend::Operation, tool::Tool};
-        let result = crate::tools::impl_::ToolState::new()
+        let result = crate::registry::ToolState::new()
             .tool(Operation::Launch)
             .invoke(serde_json::json!({ "name": "cua-driver-nonexistent-binary-9950" }))
             .await;

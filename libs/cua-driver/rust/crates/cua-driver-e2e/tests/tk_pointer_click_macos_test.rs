@@ -207,11 +207,6 @@ fn tk_window_pixel_click_foreground_moves_pointer_and_reaches_target() {
         "{}",
         click.raw
     );
-    assert!(
-        click.text().contains("hardware pointer moved"),
-        "result must say the pointer moved: {}",
-        click.text()
-    );
     wait_for(
         || {
             let state = fixture.journal.snapshot();

@@ -6,9 +6,7 @@
 //! the states the shape table needs. Read-only: no action, focus or pointer
 //! change.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use atspi::proxy::accessible::AccessibleProxy;
@@ -22,11 +20,8 @@ use super::{
 };
 use cua_driver_core::pointer_shape_map::RoleSample;
 
-/// Budget for resolving a pid's application accessible (cached afterwards).
+/// Budget for resolving a pid's application accessible.
 const APP_BUDGET: Duration = Duration::from_millis(400);
-/// How long an app's cached frame list is trusted (new windows appear
-/// within this).
-const APP_TTL: Duration = Duration::from_secs(3);
 /// Deepest descent; real trees are far shallower.
 const MAX_DEPTH: usize = 40;
 
@@ -46,14 +41,6 @@ pub struct HitNode {
     pub sample: RoleSample,
     /// Extents in the requested coordinate space, when the node has them.
     pub extents: Option<(i32, i32, i32, i32)>,
-}
-
-/// pid -> the app's top-level frame references and when they were read.
-type FrameCache = Mutex<HashMap<u32, (Vec<RawObjectRef>, Instant)>>;
-
-fn app_cache() -> &'static FrameCache {
-    static CACHE: std::sync::OnceLock<FrameCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn raw_of(acc: &AccessibleProxy<'_>) -> RawObjectRef {
@@ -155,38 +142,19 @@ pub fn chain_at_point(
     };
     runtime().block_on(async move {
         let conn = shared_connection().await?;
-        // Cache the app's top-level frame references (their bus names are
-        // real peer names; the application proxy's own destination may be a
-        // peer-to-peer placeholder that cannot be re-addressed).
-        let cached = app_cache()
-            .lock()
-            .unwrap()
-            .get(&pid)
-            .filter(|(_, at)| at.elapsed() < APP_TTL)
-            .map(|(frames, _)| frames.clone());
-        let frames = match cached {
-            Some(frames) => frames,
-            None => {
-                let app = match tokio::time::timeout(APP_BUDGET, app_for_pid(conn, pid)).await {
-                    Ok(Ok(Some(app))) => app,
-                    Ok(Err(e)) => return Err(e),
-                    _ => return Ok(None),
-                };
-                let Some(Ok(children)) = call(app.get_children()).await else {
-                    return Ok(None);
-                };
-                let frames: Vec<RawObjectRef> = children
-                    .iter()
-                    .filter_map(RawObjectRef::from_atspi)
-                    .take(32)
-                    .collect();
-                app_cache()
-                    .lock()
-                    .unwrap()
-                    .insert(pid, (frames.clone(), Instant::now()));
-                frames
-            }
+        let app = match tokio::time::timeout(APP_BUDGET, app_for_pid(conn, pid)).await {
+            Ok(Ok(Some(app))) => app,
+            Ok(Err(e)) => return Err(e),
+            _ => return Ok(None),
         };
+        let Some(Ok(children)) = call(app.get_children()).await else {
+            return Ok(None);
+        };
+        let frames: Vec<RawObjectRef> = children
+            .iter()
+            .filter_map(RawObjectRef::from_atspi)
+            .take(32)
+            .collect();
         let walk = async {
             // Pick the frame: showing, containing the point, the title match
             // or the active one first.

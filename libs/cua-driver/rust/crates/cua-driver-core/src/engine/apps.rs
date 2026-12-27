@@ -8,7 +8,7 @@ use crate::{
     tool_args::ArgsExt,
     wire,
 };
-use cua_driver_contract::{AppInfo, Platform};
+use cua_driver_contract::AppInfo;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -76,14 +76,9 @@ async fn kill_target<B: OsBackend>(os: &B, args: &Value) -> Result<u32, ToolResu
         ToolResult::error("kill_app: missing required integer field `pid`")
             .with_structured(json!({ "code": "invalid_arguments" }))
     })?;
-    let limit = if B::PLATFORM == Platform::Windows {
-        u32::MAX
-    } else {
-        i32::MAX as u32
-    };
     u32::try_from(pid)
         .ok()
-        .filter(|pid| (1..=limit).contains(pid))
+        .filter(|pid| *pid > 0 && os.capabilities().addresses(*pid, 0))
         .ok_or_else(|| ToolResult::error("kill_app: `pid` must be a positive integer"))
 }
 
@@ -183,6 +178,7 @@ pub(crate) async fn list<B: OsBackend>(os: &B) -> Result<ToolResult, ToolResult>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_contract::Platform;
 
     fn mac_record(app: AppInfo) -> Value {
         wire::app_list(Platform::Macos, vec![(app, vec![])])

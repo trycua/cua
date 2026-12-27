@@ -4,7 +4,7 @@
 //! What trajectory recording photographs and walks on macOS.
 
 use crate::ax::bindings::{element_screen_center, AXUIElementRef};
-use crate::tools::backend::Native;
+use crate::os::native::Native;
 use cua_driver_core::image_utils::CapturedImage;
 use cua_driver_core::recording::{
     app_state_json, recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED,
@@ -87,7 +87,7 @@ impl EvidenceSource for Native {
                 let (sx, sy) =
                     unsafe { element_screen_center(element.as_ptr() as AXUIElementRef) }?;
                 let frame =
-                    crate::tools::px_frame::resolve_window_px_frame(u32::try_from(window_id).ok()?)
+                    crate::os::px_frame::resolve_window_px_frame(u32::try_from(window_id).ok()?)
                         .ok()?;
                 Some((
                     (sx - frame.bounds.x) * frame.scale,

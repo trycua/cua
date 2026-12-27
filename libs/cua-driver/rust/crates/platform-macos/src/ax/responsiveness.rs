@@ -260,7 +260,7 @@ pub(crate) unsafe fn app_unresponsive(app: AXUIElementRef) -> bool {
 }
 
 /// [`app_unresponsive`] for `pid`. Ensures the process-wide 2 s messaging
-/// timeout is installed so direct callers that bypass `tools::register_all`
+/// timeout is installed so direct callers that bypass `registry::register_all`
 /// do not inherit the system's 6 s default.
 pub fn pid_unresponsive(pid: i32) -> bool {
     install_default_messaging_timeout();

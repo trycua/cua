@@ -35,7 +35,7 @@ fn registry_keeps_process_mta_alive_across_worker_thread_exits() {
         CO_E_NOTINITIALIZED
     );
 
-    let _registry = platform_windows::tools::build_registry();
+    let _registry = platform_windows::register_tools();
 
     thread::spawn(|| unsafe {
         assert!(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
@@ -43,7 +43,8 @@ fn registry_keeps_process_mta_alive_across_worker_thread_exits() {
     .join()
     .expect("pinned MTA worker panicked");
 
-    let (kind, qualifier) = fresh_thread_apartment().expect("implicit MTA after build_registry");
+    let (kind, qualifier) =
+        fresh_thread_apartment().expect("implicit MTA after the registry is built");
     assert_eq!(kind, APTTYPE_MTA);
     assert_eq!(qualifier, APTTYPEQUALIFIER_IMPLICIT_MTA);
 }

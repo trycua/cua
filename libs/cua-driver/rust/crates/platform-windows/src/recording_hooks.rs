@@ -3,7 +3,7 @@
 
 //! What trajectory recording photographs and walks on Windows.
 
-use crate::tools::backend::Native;
+use crate::os::backend::Native;
 use crate::uia::snapshot::{SnapshotKind, UiaSnapshot};
 use cua_driver_core::image_utils::CapturedImage;
 use cua_driver_core::recording::{

@@ -3,7 +3,7 @@
 
 //! What trajectory recording photographs and walks on Linux.
 
-use crate::tools::backend::Native;
+use crate::os::backend::Native;
 use cua_driver_core::image_utils::CapturedImage;
 use cua_driver_core::recording::{
     recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED, TARGET_UNAVAILABLE,

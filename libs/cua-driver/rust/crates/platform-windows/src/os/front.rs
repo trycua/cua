@@ -16,7 +16,7 @@ use windows::Win32::{
 };
 
 pub(crate) async fn acquire(target: &ActivateWindow) -> Result<Activation, Refusal> {
-    let window = crate::tools::impl_::input_window(target.pid, target.window_id).await?;
+    let window = super::target::input_window(target.pid, target.window_id).await?;
     spawn_blocking(move || activate(window))
         .await
         .map_err(Refusal::task)?

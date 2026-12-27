@@ -116,10 +116,6 @@ impl X {
         (self.first(wm, atom, AtomEnum::WINDOW) == Some(wm)).then(|| self.window_title(wm))
     }
 
-    pub(super) fn focus_pair(&self) -> (Option<Window>, Window) {
-        (self.active_window(), self.core_focus().0)
-    }
-
     pub(super) fn active_window(&self) -> Option<Window> {
         self.first(self.root, self.atoms.net_active_window, AtomEnum::WINDOW)
     }

@@ -12,7 +12,7 @@ use crate::{
     os_backend::{OsBackend, Pid, Refusal, WindowFault, WindowId, WindowTarget},
     protocol::ToolResult,
 };
-use cua_driver_contract::{Platform, SetWindowFrameInput};
+use cua_driver_contract::SetWindowFrameInput;
 
 /// `[x, y, width, height]` in the units `list_windows` reports.
 pub type Rect = [f64; 4];
@@ -72,12 +72,7 @@ impl FrameReadback {
         }
     }
 
-    fn record(&self, platform: Platform) -> ActionExecutionRecord {
-        let transport = match platform {
-            Platform::Linux => ActionTransport::LinuxX11ConfigureWindow,
-            Platform::Macos => ActionTransport::MacosAxWindowFrame,
-            Platform::Windows => ActionTransport::WindowsSetWindowPos,
-        };
+    fn record(&self, transport: ActionTransport) -> ActionExecutionRecord {
         let effect = self.effect();
         let mut record =
             ActionExecutionRecord::builder(effect, transport, RequestedDelivery::NotApplicable)
@@ -151,7 +146,7 @@ pub(crate) async fn set_frame<B: OsBackend>(
         }
         _ => "The window frame did not settle at the requested geometry.",
     };
-    Ok(ToolResult::text(text).with_action_record(readback.record(B::PLATFORM)))
+    Ok(ToolResult::text(text).with_action_record(readback.record(B::FRAME_ROUTE)))
 }
 
 #[cfg(test)]
@@ -179,7 +174,7 @@ mod tests {
                 tolerance: 2.0,
                 errors: Vec::new(),
             };
-            let record = readback.record(Platform::Macos);
+            let record = readback.record(ActionTransport::MacosAxWindowFrame);
             assert_eq!(record.effect, effect, "{before:?} {after:?}");
             let shown = record.public_result().unwrap().evidence;
             assert_eq!(shown.is_some(), evidence, "{before:?} {after:?}");

@@ -7,14 +7,14 @@
 
 use crate::{
     background_input::refusal_codes,
-    os_backend::Refusal,
+    os_backend::{Refusal, Withheld},
     protocol::ToolResult,
     tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
 };
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::Value;
 
-const SCREEN_LOCKED_CODE: &str = refusal_codes::SCREEN_LOCKED;
+pub(crate) const SCREEN_LOCKED_CODE: &str = refusal_codes::SCREEN_LOCKED;
 const LOCK_UNKNOWN_PREFIX: &str = "foreground_unavailable: the lock state is unknown";
 pub(crate) const CAPTURE_SCREEN_LOCKED_SUGGESTION: &str =
     "Unlock the session and retry to capture a fresh \
@@ -117,11 +117,6 @@ pub fn scope_for_args(args: &Value) -> LockScope {
     }
 }
 
-fn lock_refusal(code: &'static str, effect: &str, message: &str, hint: &str) -> Refusal {
-    let evidence = json!({"effect": effect, "reason": message, "detail": message, "hint": hint});
-    Refusal::other(code, message.to_owned(), evidence)
-}
-
 fn is_screen_locked_message(text: &str) -> bool {
     text.strip_prefix(SCREEN_LOCKED_CODE)
         .is_some_and(|rest| rest.starts_with(':'))
@@ -165,24 +160,14 @@ pub fn capture_with_lock_preserving_fallback<T>(
 /// The refusal a lock-refusal error string stands for, or `None` if `text` is
 /// not one.
 pub fn refusal_from_message(text: &str) -> Option<Refusal> {
-    if is_screen_locked_message(text) {
-        return Some(lock_refusal(
-            SCREEN_LOCKED_CODE,
-            "refused",
-            text,
-            "The Linux session screen is locked, so nothing was sent. Unlock the session and \
-             retry; do not retry with foreground delivery while locked.",
-        ));
-    }
-    text.starts_with(LOCK_UNKNOWN_PREFIX).then(|| {
-        lock_refusal(
-            "foreground_unavailable",
-            "none",
-            text,
-            "The Linux session's lock state could not be confirmed unlocked, so nothing was \
-             sent. Confirm the session is unlocked and retry.",
-        )
-    })
+    let withheld = if is_screen_locked_message(text) {
+        Withheld::ScreenLocked
+    } else if text.starts_with(LOCK_UNKNOWN_PREFIX) {
+        Withheld::LockUnknown
+    } else {
+        return None;
+    };
+    Some(withheld(text.to_owned()).into())
 }
 
 /// The refusal a lock error stands for; any other error keeps its message.
@@ -270,6 +255,7 @@ impl<T: Tool> Tool for ScreenLockGuardTool<T> {
 mod tests {
     use super::*;
     use crate::security_prompt::PromptInput;
+    use serde_json::json;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, OnceLock,
@@ -355,7 +341,7 @@ mod tests {
         let unknown =
             refusal_from_message("foreground_unavailable: the lock state is unknown (timeout)")
                 .unwrap();
-        assert_eq!(unknown.code(), Some("foreground_unavailable"));
+        assert_eq!(unknown.code().as_deref(), Some("foreground_unavailable"));
 
         assert!(refusal_from_message("screen_locked_other: nope").is_none());
         assert!(refusal_from_message("foreground_unavailable: window lost focus").is_none());

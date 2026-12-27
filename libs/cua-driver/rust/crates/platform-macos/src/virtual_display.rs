@@ -3,6 +3,7 @@
 
 use crate::events::AxWait;
 use crate::os::frame::parking;
+use cua_driver_core::os_backend::DisplayInfo;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -35,15 +36,6 @@ extern "C" {
 struct Handle(Retained<AnyObject>);
 
 unsafe impl Send for Handle {}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DisplayInfo {
-    pub display_id: u32,
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
 
 #[derive(Default)]
 struct Displays {

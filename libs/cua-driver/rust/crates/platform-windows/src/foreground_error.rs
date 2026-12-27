@@ -5,7 +5,7 @@
 //! was never sent can be sent again, and input that was sent must not be
 //! (#10297). Also when a turn of input may give the front back at all.
 
-use cua_driver_core::os_backend::Refusal;
+use cua_driver_core::os_backend::{InputFault, NoForeground, Refusal};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ForegroundError {
@@ -24,19 +24,12 @@ pub(crate) enum ForegroundError {
 }
 
 impl ForegroundError {
-    fn code(&self) -> &'static str {
+    fn fault(&self) -> (NoForeground, &str) {
         match self {
-            Self::Refused(_) => "foreground_unavailable",
-            Self::Changed(_) => "foreground_changed",
-            Self::Stalled(_) => "input_delivery_stalled",
-            Self::TextStalled(_) => "text_delivery_stalled",
-        }
-    }
-
-    fn effect(&self) -> &'static str {
-        match self {
-            Self::Refused(_) => "refused",
-            Self::Changed(_) | Self::Stalled(_) | Self::TextStalled(_) => "unverifiable",
+            Self::Refused(detail) => (NoForeground::Refused, detail),
+            Self::Changed(detail) => (NoForeground::Changed, detail),
+            Self::Stalled(detail) => (NoForeground::Stalled, detail),
+            Self::TextStalled(detail) => (NoForeground::TextStalled, detail),
         }
     }
 }
@@ -51,27 +44,25 @@ macro_rules! refuse_foreground {
 #[cfg(windows)]
 pub(crate) use refuse_foreground;
 
-/// The tool result for a failed foreground input call on `window_id`.
-pub(crate) fn foreground_input_error(error: anyhow::Error, window_id: u64) -> Refusal {
-    let text = error.to_string();
+/// The refusal of a failed foreground input call on `window`.
+pub(crate) fn foreground_input_error(error: anyhow::Error, window: u64) -> Refusal {
     let kept = error.downcast_ref::<ForegroundNotRestored>();
-    let failure = kept
-        .map_or(&error, |kept| &kept.error)
-        .downcast_ref::<ForegroundError>();
-    let mut structured = serde_json::Map::new();
-    if let Some(failure) = failure {
-        structured.insert("code".into(), failure.code().into());
-        structured.insert("effect".into(), failure.effect().into());
-        structured.insert("window_id".into(), window_id.into());
+    let failure = kept.map_or(&error, |kept| &kept.error);
+    let Some(failure) = failure.downcast_ref::<ForegroundError>() else {
+        return error.into();
+    };
+    let (why, detail) = failure.fault();
+    let detail = match kept {
+        Some(kept) => format!("{detail} Focus was not restored: {}", reason(kept.turn)),
+        None => detail.to_owned(),
+    };
+    InputFault::Foreground {
+        why,
+        detail,
+        window: Some(window),
+        restored: kept.is_none(),
     }
-    if kept.is_some() {
-        structured.insert("foreground_restored".into(), false.into());
-    }
-    if structured.is_empty() {
-        Refusal::failed(text)
-    } else {
-        Refusal::reported(text, structured.into())
-    }
+    .into()
 }
 
 // ── When a turn of input gives the front back ────────────────────────────────
@@ -130,7 +121,6 @@ fn reason(turn: TypingTurn) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn the_front_goes_back_only_when_no_unread_input_can_follow_it() {
@@ -146,60 +136,64 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_says_in_its_code_whether_input_was_sent() {
+    fn a_failure_keeps_whether_input_was_sent() {
         let detail = || "detail".to_owned();
-        for (error, code, effect) in [
+        for (error, expected, code) in [
             (
                 ForegroundError::Refused(detail()),
+                NoForeground::Refused,
                 "foreground_unavailable",
-                "refused",
             ),
             (
                 ForegroundError::Changed(detail()),
+                NoForeground::Changed,
                 "foreground_changed",
-                "unverifiable",
             ),
             (
                 ForegroundError::Stalled(detail()),
+                NoForeground::Stalled,
                 "input_delivery_stalled",
-                "unverifiable",
             ),
             (
                 ForegroundError::TextStalled(detail()),
+                NoForeground::TextStalled,
                 "text_delivery_stalled",
-                "unverifiable",
             ),
         ] {
-            let result = foreground_input_error(error.into(), 7);
-            assert_eq!(
-                result.fields(),
-                &json!({"code": code, "effect": effect, "window_id": 7})
-            );
-            let text = result.to_string();
-            assert!(text.contains(&format!("{code}: detail")), "{text}");
+            let refusal = foreground_input_error(error.into(), 7);
+            assert_eq!(refusal.code().as_deref(), Some(code));
+            let Some(InputFault::Foreground {
+                why,
+                detail,
+                window,
+                restored,
+            }) = refusal.fault()
+            else {
+                panic!("{refusal:?}");
+            };
+            assert_eq!((*why, *window, *restored), (expected, Some(7), true));
+            assert_eq!(detail, "detail");
         }
         let other = foreground_input_error(anyhow::anyhow!("invalid target hwnd"), 7);
         assert!(matches!(other, Refusal::Failed(_)));
     }
 
     #[test]
-    fn an_unrestored_turn_keeps_its_code_and_says_so_in_text_and_structure() {
+    fn an_unrestored_turn_keeps_its_code_and_says_so() {
         let stalled = ForegroundNotRestored {
             error: ForegroundError::TextStalled("unit 3 of 5 was not read.".into()).into(),
             turn: TypingTurn::Undrained,
         };
-        let result = foreground_input_error(stalled.into(), 7);
-        let text = result.to_string();
-        assert!(
-            text.contains("text_delivery_stalled: unit 3 of 5"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Focus was not restored: the target window stays in front"),
-            "{text}"
-        );
-        let data = result.fields();
-        assert_eq!(data["code"], "text_delivery_stalled");
-        assert_eq!(data["foreground_restored"], false);
+        let refusal = foreground_input_error(stalled.into(), 7);
+        assert_eq!(refusal.code().as_deref(), Some("text_delivery_stalled"));
+        let Some(InputFault::Foreground {
+            detail, restored, ..
+        }) = refusal.fault()
+        else {
+            panic!("{refusal:?}");
+        };
+        assert!(!restored);
+        let kept = "unit 3 of 5 was not read. Focus was not restored: the target window stays";
+        assert!(detail.starts_with(kept), "{detail}");
     }
 }

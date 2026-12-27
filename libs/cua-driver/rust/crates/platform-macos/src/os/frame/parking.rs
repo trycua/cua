@@ -6,16 +6,16 @@
 
 use super::{Frame, Placement};
 use crate::ax::enablement::process_start_stamp;
-use crate::virtual_display::{self, DisplayInfo};
+use crate::virtual_display;
 use core_foundation::{
     base::TCFType,
     string::CFString,
     uuid::{CFUUIDCreateString, CFUUIDRef, CFUUID},
 };
 use core_graphics::display::CGDisplay;
+use cua_driver_core::os_backend::{DisplayInfo, ParkedWindow};
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt::Write,
     path::PathBuf,
     sync::{LazyLock, Mutex, MutexGuard},
 };
@@ -162,7 +162,7 @@ impl ReturnScreens {
                 .iter()
                 .find(|(d, _)| d.display_id == main)
                 .unwrap_or(first);
-            visible_main(screen.clone())
+            visible_main(*screen)
         });
         Some((visible.display_id, destination(e, visible, false)))
     }
@@ -195,30 +195,28 @@ impl Journal {
         }
     }
 
-    pub(crate) fn describe(&self, text: &mut String) {
-        if !self.entries.is_empty() {
-            self.describe_on(text, &ReturnScreens::current(&virtual_display::list()));
+    /// The parked windows, and where each returns to.
+    pub(crate) fn parked(&self) -> Vec<ParkedWindow> {
+        if self.entries.is_empty() {
+            return Vec::new();
         }
+        self.parked_on(&ReturnScreens::current(&virtual_display::list()))
     }
 
-    fn describe_on(&self, text: &mut String, screens: &ReturnScreens) {
-        for e in &self.entries {
-            let _ = write!(
-                text,
-                "\nDisplay {}: pid {}, window_id {}",
-                e.agent, e.pid, e.window_id
-            );
-            match screens.resolve(e) {
-                Some((id, f)) => {
-                    let _ = write!(
-                        text,
-                        " returns to display {id} at x={}, y={}, width={}, height={}.",
-                        f.x, f.y, f.width, f.height
-                    );
-                }
-                None => text.push_str(" has no available return display."),
-            }
-        }
+    fn parked_on(&self, screens: &ReturnScreens) -> Vec<ParkedWindow> {
+        let parked = |e: &Parked| ParkedWindow {
+            display_id: e.agent,
+            pid: e.pid as i32,
+            window_id: e.window_id,
+            returns_to: screens.resolve(e).map(|(display_id, f)| DisplayInfo {
+                display_id,
+                x: f.x,
+                y: f.y,
+                width: f.width,
+                height: f.height,
+            }),
+        };
+        self.entries.iter().map(parked).collect()
     }
 
     pub(super) fn prepare(
@@ -245,7 +243,7 @@ impl Journal {
                 started: process_start_stamp(pid as i32)
                     .ok_or("cannot identify process to restore parked window")?,
                 agent,
-                original: d.clone(),
+                original: *d,
                 uuid: uuid(d.display_id),
                 frame,
                 minimized,
@@ -434,7 +432,7 @@ mod tests {
             window_id: 11,
             started: (100, 200),
             agent,
-            original: d.clone(),
+            original: *d,
             uuid: Some("home".into()),
             frame: frame(1),
             minimized: Some(true),
@@ -466,7 +464,6 @@ mod tests {
             path: Some(path.clone()),
             entries: serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap(),
         };
-        let mut list = String::new();
         let mut screens = ReturnScreens {
             user: vec![(screen(4), Some("home".into())), (screen(5), None)],
             fallback: DisplayInfo {
@@ -478,12 +475,24 @@ mod tests {
             }
             .into(),
         };
-        recovered.describe_on(&mut list, &screens);
-        assert!(list.contains("Display 3: pid 42, window_id 11 returns to display 4 at x=2100"));
+        let [parked] = &recovered.parked_on(&screens)[..] else {
+            panic!("one window is parked");
+        };
+        assert_eq!(
+            (parked.display_id, parked.pid, parked.window_id),
+            (3, 42, 11)
+        );
+        let home = parked.returns_to.as_ref().unwrap();
+        assert_eq!((home.display_id, home.x), (4, 2100.));
         screens.user.remove(0);
-        list.clear();
-        recovered.describe_on(&mut list, &screens);
-        assert!(list.contains("returns to display 5 at x=50, y=60, width=600, height=480."));
+        let fallback = DisplayInfo {
+            display_id: 5,
+            x: 50.,
+            y: 60.,
+            width: 600.,
+            height: 480.,
+        };
+        assert_eq!(recovered.parked_on(&screens)[0].returns_to, Some(fallback));
         recovered.replay(Some(2), |_| panic!("wrong display"));
         let mut restored = vec![];
         recovered.replay(None, |entry| {
@@ -541,17 +550,22 @@ mod tests {
             user: vec![(screen(4), None)],
             fallback: DisplayInfo {
                 display_id: 4,
-                ..visible.clone()
+                ..visible
             }
             .into(),
         };
-        let mut list = String::new();
-        Journal {
+        let journal = Journal {
             entries: vec![fixed_entry],
             ..Journal::default()
-        }
-        .describe_on(&mut list, &screens);
-        assert!(list.contains("returns to display 4 at x=50, y=60, width=700, height=560."));
+        };
+        let returns_to = DisplayInfo {
+            display_id: 4,
+            x: 50.,
+            y: 60.,
+            width: 700.,
+            height: 560.,
+        };
+        assert_eq!(journal.parked_on(&screens)[0].returns_to, Some(returns_to));
         assert_eq!(
             fixed,
             Frame {
@@ -579,6 +593,6 @@ mod tests {
     fn visible_main_returns_input_when_appkit_unavailable() {
         assert!(!crate::ax::main_thread::can_run_appkit_on_main_thread());
         let input = screen(1);
-        assert!(visible_main(input.clone()) == input);
+        assert!(visible_main(input) == input);
     }
 }

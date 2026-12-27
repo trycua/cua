@@ -4,7 +4,7 @@
 //! Capture and observation have different lifetimes. A preview must never
 //! publish a screenshot transform or replace an actionable tree revision.
 
-mod place;
+pub(crate) mod place;
 pub(crate) mod window;
 pub(crate) use window::Walked;
 
@@ -13,23 +13,22 @@ use crate::{
     capture_runtime::CaptureTarget,
     desktop_state::spawn_blocking,
     image_utils::ScreenshotEncoding,
-    os_backend::{DesktopDetail, OsBackend, RawDesktop, Refusal},
+    os_backend::{DesktopDetail, OsBackend, RawDesktop, Refusal, Withheld},
     protocol::{Content, ToolResult},
     tool_args::desktop_state_input,
-    window_state_view,
-    wire::{self, append_overlay_note},
+    wire,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_contract::{AgentOverlayCapture, DesktopMetadata, Platform};
 use serde_json::{json, Value};
 
-fn output_path(platform: Platform, path: String) -> String {
-    if platform != Platform::Windows {
-        if let Some(relative) = path.strip_prefix("~/") {
-            return format!("{}/{relative}", std::env::var("HOME").unwrap_or_default());
-        }
+/// `~/` is the home directory in the environments that name one.
+fn output_path(path: String) -> String {
+    let relative = path.strip_prefix("~/");
+    match relative.zip(std::env::var("HOME").ok()) {
+        Some((relative, home)) => format!("{home}/{relative}"),
+        None => path,
     }
-    path
 }
 
 /// Read `screenshot_format` and `screenshot_quality`.
@@ -70,16 +69,11 @@ fn register<B: OsBackend>(
         return Ok(None);
     };
     let id = captures.register(session, target, png, encoded, native);
-    id.map(Some).map_err(|error| {
-        Refusal::other(
-            "capture_publication_failed",
-            format!("The screenshot could not be registered for capture_id actions: {error}"),
-            json!({"effect": "refused"}),
-        )
-    })
+    id.map(Some)
+        .map_err(|error| Withheld::Capture(error.to_string()).into())
 }
 
-fn response(content: Vec<Content>, structured: Value) -> ToolResult {
+pub(crate) fn response(content: Vec<Content>, structured: Value) -> ToolResult {
     ToolResult {
         content,
         is_error: None,
@@ -90,15 +84,15 @@ fn response(content: Vec<Content>, structured: Value) -> ToolResult {
 
 /// A desktop image as delivered. Encoded pixels, original capture pixels and
 /// desktop input units are independent on scaled displays.
-struct DesktopImage {
+pub(crate) struct DesktopImage {
     bytes: Vec<u8>,
-    encoding: ScreenshotEncoding,
-    size: (u32, u32),
-    original: (u32, u32),
-    screen: (u32, u32),
-    scale: f64,
-    overlay: AgentOverlayCapture,
-    detail: DesktopDetail,
+    pub encoding: ScreenshotEncoding,
+    pub size: (u32, u32),
+    pub original: (u32, u32),
+    pub screen: (u32, u32),
+    pub scale: f64,
+    pub overlay: AgentOverlayCapture,
+    pub detail: DesktopDetail,
 }
 
 impl DesktopImage {
@@ -139,14 +133,13 @@ fn capture_desktop<B: OsBackend>(
     cap: Option<u32>,
     encoding: ScreenshotEncoding,
 ) -> Result<DesktopImage, Refusal> {
-    let failed = |error: &dyn std::fmt::Display| match B::PLATFORM {
-        Platform::Linux => format!("Capture error: {error}"),
-        _ => format!("Desktop screenshot failed: {error}"),
-    };
+    let failed = |error: &dyn std::fmt::Display| wire::desktop_failed(B::PLATFORM, error);
     let cap = cap.unwrap_or_else(|| os.desktop_image_cap(session));
     let raw = os.capture_display(cap).map_err(|refusal| match refusal {
         Refusal::Failed(error) => Refusal::failed(failed(&error)),
-        Refusal::DisplayAsleep(why) => Refusal::DisplayAsleep(failed(&why)),
+        Refusal::Withheld(Withheld::DisplayAsleep(why)) => {
+            Withheld::DisplayAsleep(failed(&why)).into()
+        }
         refusal => refusal,
     })?;
     DesktopImage::encode(raw, cap, encoding).map_err(|error| Refusal::failed(failed(&error)))
@@ -176,15 +169,14 @@ pub(crate) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
         None => {}
     }
     let encoding = encoding?;
-    let file = input
-        .screenshot_out_file
-        .map(|path| output_path(B::PLATFORM, path));
+    let file = input.screenshot_out_file.map(output_path);
     let os = os.clone();
     spawn_blocking(move || {
         let image = capture_desktop(&os, call.session(), input.max_image_dimension, encoding)?;
         os.admit_capture().map_err(Refusal::from)?;
         let mut response = desktop_response(
             B::PLATFORM,
+            os.capabilities().desktop_pixels_of_capture,
             image,
             file,
             observation_only,
@@ -212,96 +204,39 @@ pub(crate) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
 /// observation-only read skips it.
 fn desktop_response(
     platform: Platform,
-    image: DesktopImage,
+    pixels_of_capture: bool,
+    mut image: DesktopImage,
     file: Option<String>,
     observation_only: bool,
     publish: impl FnOnce(Vec<u8>, (u32, u32), (u32, u32)) -> Result<Option<String>, Refusal>,
 ) -> Result<ToolResult, Refusal> {
-    let (w, h) = image.size;
-    let (sw, sh) = image.screen;
-    let mut content = Vec::with_capacity(2);
-    let mut data = json!({});
-    let mut caveats = String::new();
-    let mut listed = String::new();
-    if let DesktopDetail::Session {
-        windows,
-        distorted,
-        x11_windows_only,
-    } = &image.detail
-    {
-        data["windows"] = wire::window_records(windows);
-        listed = wire::desktop_windows(windows, f64::from(sw) / f64::from(w.max(1)));
-        if let Some(distorted) = distorted {
-            caveats.push_str(&wire::distorted(distorted));
-            data["distorted_outputs"] = json!(distorted.outputs);
+    let bytes = std::mem::take(&mut image.bytes);
+    let shown = match &file {
+        Some(path) => {
+            std::fs::write(path, &bytes)
+                .map_err(|e| Refusal::failed(format!("Desktop screenshot failed: {e}")))?;
+            None
         }
-        if *x11_windows_only {
-            caveats.push_str(&format!("; this frame has {}", wire::X11_WINDOWS_ONLY));
-            data["capture_coverage"] = json!("x11_windows_only");
-        }
-    }
-    if let Some(path) = &file {
-        std::fs::write(path, &image.bytes)
-            .map_err(|e| Refusal::failed(format!("Desktop screenshot failed: {e}")))?;
-        data["screenshot_file_path"] = json!(path);
-    } else {
-        content.push(image_content(&image.bytes, image.encoding));
-    }
-    let native = if platform == Platform::Windows {
+        None => Some(image_content(&bytes, image.encoding)),
+    };
+    let native = if pixels_of_capture {
         image.original
     } else {
         image.screen
     };
-    if image.encoding == ScreenshotEncoding::Png && !observation_only {
-        if let Some(id) = publish(image.bytes, image.size, native)? {
-            data["capture_id"] = json!(id);
-        }
-    }
-    data["platform"] = json!(platform);
-    data["display"] = json!("primary");
-    data["screenshot_width"] = json!(w);
-    data["screenshot_height"] = json!(h);
-    data["screen_width"] = json!(sw);
-    data["screen_height"] = json!(sh);
-    data["scale_factor"] = json!(image.scale);
-    data["screenshot_mime_type"] = json!(image.encoding.mime_type());
-    data["agent_overlay_capture"] = json!(image.overlay);
-    if image.original != image.size {
-        data["screenshot_original_width"] = json!(image.original.0);
-        data["screenshot_original_height"] = json!(image.original.1);
-    }
-    let mut note = String::new();
-    append_overlay_note(&mut note, &image.overlay);
-    note.push_str(&caveats);
-    let mut summary = match platform {
-        Platform::Linux => {
-            let frame_scale = f64::from(sw) / f64::from(w.max(1));
-            data["frame_scale"] = json!(frame_scale);
-            if !observation_only && (frame_scale - 1.0).abs() > 0.001 {
-                note.insert_str(
-                    0,
-                    &format!(
-                        "; x/y for scope:\"desktop\" actions are pixels of THIS screenshot \
-                     (mapped \u{d7}{frame_scale:.2} back to the screen automatically)"
-                    ),
-                );
-            }
-            let output = file.map(|p| format!(" written to {p}")).unwrap_or_default();
-            format!("\u{2705} Desktop screenshot {w}x{h}{output} (screen {sw}x{sh}{note}){listed}")
-        }
-        Platform::Macos => format!(
-            "desktop screenshot {w}x{h} px (screen {sw}x{sh} pts @ {}x){note}",
-            image.scale
-        ),
-        Platform::Windows => {
-            format!("desktop screenshot {w}x{h} px (screen {sw}x{sh} px){note}")
-        }
+    let capture_id = if image.encoding == ScreenshotEncoding::Png && !observation_only {
+        publish(bytes, image.size, native)?
+    } else {
+        None
     };
-    if let Some(capture_id) = data.get("capture_id").and_then(Value::as_str) {
-        window_state_view::append_capture_id(&mut summary, capture_id);
-    }
-    content.push(Content::text(summary));
-    Ok(response(content, data))
+    Ok(wire::desktop_image(
+        platform,
+        &image,
+        shown,
+        file,
+        capture_id,
+        observation_only,
+    ))
 }
 
 #[cfg(test)]
@@ -344,12 +279,18 @@ mod tests {
                 let image = desktop_image(encoding);
                 let expected = image.bytes.clone();
                 let mut published = None;
-                let result =
-                    desktop_response(platform, image, None, observation_only, |png, _, _| {
+                let result = desktop_response(
+                    platform,
+                    false,
+                    image,
+                    None,
+                    observation_only,
+                    |png, _, _| {
                         published = Some(png);
                         Ok(Some("capture".into()))
-                    })
-                    .unwrap();
+                    },
+                )
+                .unwrap();
                 let actionable = encoding == ScreenshotEncoding::Png && !observation_only;
                 assert_eq!(published, actionable.then(|| expected.clone()));
 
@@ -436,8 +377,10 @@ mod tests {
             }),
             x11_windows_only: true,
         };
-        let result =
-            desktop_response(Platform::Linux, image, None, true, |_, _, _| Ok(None)).unwrap();
+        let result = desktop_response(Platform::Linux, false, image, None, true, |_, _, _| {
+            Ok(None)
+        })
+        .unwrap();
         let data = result.structured_content.unwrap();
         assert_eq!(data["capture_coverage"], "x11_windows_only");
         assert_eq!(data["distorted_outputs"], json!(["DP-1"]));
@@ -458,6 +401,7 @@ mod tests {
         let file = path.to_string_lossy().into_owned();
         let result = desktop_response(
             Platform::Macos,
+            false,
             image,
             Some(file.clone()),
             false,

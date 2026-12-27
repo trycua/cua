@@ -4,8 +4,7 @@
 //! AT-SPI control-state derivation for `checked`, `expanded`, and `selected`.
 //!
 //! Kept free of Linux-only AT-SPI types so its unit tests compile and run on
-//! every host while [`crate::atspi::native`] and
-//! [`crate::tools::get_window_state`] feed it live state bits on Linux.
+//! every host while [`crate::atspi::native`] feeds it live state bits on Linux.
 
 use cua_driver_contract::CheckedState;
 

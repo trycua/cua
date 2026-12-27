@@ -55,7 +55,7 @@ mod tests {
     async fn reports_error_when_no_display_is_configured() {
         const CHILD: &str = "CUA_TEST_LIST_WINDOWS_NO_DISPLAY";
         if std::env::var_os(CHILD).is_some() {
-            let result = crate::tools::impl_::ToolState::new()
+            let result = crate::registry::ToolState::new()
                 .tool(cua_driver_core::os_backend::Operation::ListWindows)
                 .invoke(json!({}))
                 .await;
@@ -96,7 +96,7 @@ mod tests {
     async fn reports_wayland_display_error_when_hyprland_has_no_wayland_display() {
         const CHILD: &str = "CUA_TEST_LIST_WINDOWS_HYPRLAND_NO_WAYLAND";
         if std::env::var_os(CHILD).is_some() {
-            let result = crate::tools::impl_::ToolState::new()
+            let result = crate::registry::ToolState::new()
                 .tool(cua_driver_core::os_backend::Operation::ListWindows)
                 .invoke(json!({}))
                 .await;

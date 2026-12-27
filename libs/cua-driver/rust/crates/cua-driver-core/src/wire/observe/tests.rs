@@ -72,7 +72,7 @@ fn atspi() -> AtspiSource {
 
 /// What a read of `tree` publishes about it.
 fn published(tree: RawTree<()>, bound: bool, cold: bool) -> Value {
-    let shortfall = Shortfall::of(&tree, bound, cold, OsCapabilities::default());
+    let shortfall = Shortfall::of(&tree, bound, cold, OsCapabilities::MACOS);
     let walked = Walked {
         tree,
         bound,

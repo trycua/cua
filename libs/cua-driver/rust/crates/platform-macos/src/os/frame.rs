@@ -210,7 +210,7 @@ enum Operation<'a> {
     Move(&'a mut parking::Journal),
     Restore(
         &'a parking::Parked,
-        Option<&'a crate::virtual_display::DisplayInfo>,
+        Option<&'a cua_driver_core::os_backend::DisplayInfo>,
     ),
 }
 

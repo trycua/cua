@@ -1,49 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Routing and refusal contract for untargeted background `type_text` on a
-//! window that holds no keyboard focus.
-//!
-//! Characters posted to a top-level frame are silently dropped unless the
-//! frame itself handles text input. If the window does not host web content
-//! and contains exactly one visible, enabled, writable native text control,
-//! the text goes directly to that control. Otherwise the call is refused with
-//! `background_unavailable` instead of reporting dropped characters as sent.
-//! The adapter only reports what it saw ([`UnfocusedTextProbe`]).
-
-use crate::os_backend::Refusal;
-use serde_json::json;
-
-/// Observation of a target window's UI-thread focus state and usable native
-/// text controls for untargeted background `type_text`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnfocusedTextProbe {
-    /// Focus could not be queried reliably (an invalid window, a destroyed
-    /// child or a failed query). Keep the existing route so the normal path
-    /// handles or errors on it.
-    Unknown,
-    /// The target frame itself or one of its descendant windows holds keyboard
-    /// focus on its UI thread.
-    FocusedInWindow,
-    /// Neither the target frame nor any descendant holds focus, while another
-    /// window on one of the frame's UI threads (a sibling window, owned
-    /// dialog, or popup menu) currently holds keyboard focus.
-    FocusedElsewhereOnThread,
-    /// No UI thread of the frame or its descendants holds focus, and the frame
-    /// itself is a visible, enabled, writable text control belonging to the
-    /// target process.
-    FrameIsTextControl,
-    /// No UI thread holds focus, and exactly one descendant is a usable text
-    /// control belonging to the target process.
-    SoleControl(u64),
-    /// No UI thread holds focus, and two or more descendants are usable text
-    /// controls belonging to the target process.
-    MultipleControls(usize),
-    /// No UI thread holds focus, the frame is not a usable text control, and
-    /// zero descendants are usable text controls belonging to the target
-    /// process.
-    NoControl,
-}
+//! Why background `type_text` that names no field is refused in a window that
+//! holds no keyboard focus. Characters posted to a top-level frame are
+//! silently dropped unless the frame itself handles text input, so native code
+//! posts them only where exactly one field can take them.
 
 /// Reason untargeted background `type_text` cannot safely post to the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,78 +15,21 @@ pub enum UntargetedTextRefusal {
     ChromiumHostUnfocused,
 }
 
-/// Chosen dispatch path for background `type_text`'s posted characters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UntargetedTextRoute {
-    /// Keep the existing frame route and focused-element read-back.
-    UseFrame,
-    /// Post directly to this unfocused text control (the sole usable
-    /// descendant, or the frame itself when it is a usable text control) and
-    /// skip pid-scoped focused-element read-back so another window's focus is
-    /// never read as this control's value.
-    DirectUnfocusedControl(u64),
-    /// Refuse with `background_unavailable` before posting any message.
-    Refuse(UntargetedTextRefusal),
-}
-
-/// Decide where background `type_text` posts its characters.
-///
-/// Calls that already name an element (`element_token`) or point (`x,y`) keep
-/// the existing route without probing. Windows hosting Chromium/WebView
-/// content are never routed to a lone native edit beside the page (such as an
-/// address bar), and are refused when nothing in the window holds focus so
-/// text is not silently dropped on the outer host frame.
-pub fn decide_untargeted_background_text_route(
-    targeted: bool,
-    frame: u64,
-    hosts_chromium: impl FnOnce() -> bool,
-    probe: impl FnOnce() -> UnfocusedTextProbe,
-) -> UntargetedTextRoute {
-    if targeted {
-        return UntargetedTextRoute::UseFrame;
-    }
-    match probe() {
-        UnfocusedTextProbe::Unknown | UnfocusedTextProbe::FocusedInWindow => {
-            UntargetedTextRoute::UseFrame
-        }
-        UnfocusedTextProbe::FocusedElsewhereOnThread => {
-            UntargetedTextRoute::Refuse(UntargetedTextRefusal::FocusedElsewhereOnThread)
-        }
-        UnfocusedTextProbe::FrameIsTextControl => {
-            UntargetedTextRoute::DirectUnfocusedControl(frame)
-        }
-        other => {
-            if hosts_chromium() {
-                return UntargetedTextRoute::Refuse(UntargetedTextRefusal::ChromiumHostUnfocused);
-            }
-            match other {
-                UnfocusedTextProbe::SoleControl(control) => {
-                    UntargetedTextRoute::DirectUnfocusedControl(control)
-                }
-                UnfocusedTextProbe::MultipleControls(count) => {
-                    UntargetedTextRoute::Refuse(UntargetedTextRefusal::MultipleControls(count))
-                }
-                UnfocusedTextProbe::NoControl => {
-                    UntargetedTextRoute::Refuse(UntargetedTextRefusal::NoTextControl)
-                }
-                UnfocusedTextProbe::Unknown
-                | UnfocusedTextProbe::FocusedInWindow
-                | UnfocusedTextProbe::FocusedElsewhereOnThread
-                | UnfocusedTextProbe::FrameIsTextControl => unreachable!(),
-            }
-        }
-    }
-}
-
-/// Build the structured `background_unavailable` refusal returned when an
-/// unfocused window has no unambiguous native text target for untargeted
-/// background `type_text`.
-pub fn unfocused_text_refusal(
-    window_id: u64,
+/// The published words of a background `type_text` that names no field in an
+/// unfocused window without an unambiguous native text target: the reason, the
+/// message, what to do, why the foreground would work, and how many fields
+/// there are, if they were counted.
+pub(crate) fn unfocused_text_words(
     target_class: &str,
     refusal: UntargetedTextRefusal,
-) -> Refusal {
-    let (reason, message, suggestion, escalation_reason, usable_count) = match refusal {
+) -> (
+    &'static str,
+    String,
+    &'static str,
+    &'static str,
+    Option<usize>,
+) {
+    match refusal {
         UntargetedTextRefusal::NoTextControl => (
             "unfocused_no_text_control",
             format!(
@@ -187,124 +91,18 @@ pub fn unfocused_text_refusal(
              element_token or x,y, or retry with delivery_mode:\"foreground\".",
             None,
         ),
-    };
-    let mut fields = json!({
-        "window_id": window_id,
-        "target_class": target_class,
-        "event_kind": "text_input",
-        "reason": reason,
-    });
-    if let Some(count) = usable_count {
-        fields["usable_text_controls"] = json!(count);
     }
-    Refusal::background("background_unavailable", message, escalation_reason, fields)
-        .with("suggestion", suggestion)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::action_record::ActionExecutionRecord;
+    use crate::os_backend::{NoBackground, Refusal};
     use cua_driver_contract::ActionEffect;
+    use serde_json::json;
 
     const FRAME: u64 = 0x100;
-    const EDIT: u64 = 0x200;
-
-    #[test]
-    fn targeted_calls_keep_existing_route_without_probing() {
-        let route = decide_untargeted_background_text_route(
-            true,
-            FRAME,
-            || panic!("targeted call must not check chromium host"),
-            || panic!("targeted call must not probe focus"),
-        );
-        assert_eq!(route, UntargetedTextRoute::UseFrame);
-    }
-
-    #[test]
-    fn focused_or_unreadable_windows_keep_existing_route() {
-        for probe in [
-            UnfocusedTextProbe::FocusedInWindow,
-            UnfocusedTextProbe::Unknown,
-        ] {
-            let route = decide_untargeted_background_text_route(
-                false,
-                FRAME,
-                || panic!("must not inspect chromium host when probe is {probe:?}"),
-                || probe,
-            );
-            assert_eq!(route, UntargetedTextRoute::UseFrame, "{probe:?}");
-        }
-    }
-
-    #[test]
-    fn unfocused_sole_editor_and_frame_editor_route_directly() {
-        assert_eq!(
-            decide_untargeted_background_text_route(
-                false,
-                FRAME,
-                || false,
-                || UnfocusedTextProbe::SoleControl(EDIT),
-            ),
-            UntargetedTextRoute::DirectUnfocusedControl(EDIT)
-        );
-        assert_eq!(
-            decide_untargeted_background_text_route(
-                false,
-                FRAME,
-                || panic!("a usable text-control frame does not check chromium"),
-                || UnfocusedTextProbe::FrameIsTextControl,
-            ),
-            UntargetedTextRoute::DirectUnfocusedControl(FRAME)
-        );
-    }
-
-    #[test]
-    fn unfocused_window_without_sole_editor_refuses_with_specific_reason() {
-        assert_eq!(
-            decide_untargeted_background_text_route(
-                false,
-                FRAME,
-                || false,
-                || UnfocusedTextProbe::NoControl,
-            ),
-            UntargetedTextRoute::Refuse(UntargetedTextRefusal::NoTextControl)
-        );
-        assert_eq!(
-            decide_untargeted_background_text_route(
-                false,
-                FRAME,
-                || false,
-                || UnfocusedTextProbe::MultipleControls(2),
-            ),
-            UntargetedTextRoute::Refuse(UntargetedTextRefusal::MultipleControls(2))
-        );
-        assert_eq!(
-            decide_untargeted_background_text_route(
-                false,
-                FRAME,
-                || panic!("focus elsewhere refuses without checking chromium"),
-                || UnfocusedTextProbe::FocusedElsewhereOnThread,
-            ),
-            UntargetedTextRoute::Refuse(UntargetedTextRefusal::FocusedElsewhereOnThread)
-        );
-    }
-
-    #[test]
-    fn unfocused_chromium_host_refuses_instead_of_picking_native_edit_or_dropping() {
-        for probe in [
-            UnfocusedTextProbe::SoleControl(EDIT),
-            UnfocusedTextProbe::MultipleControls(2),
-            UnfocusedTextProbe::NoControl,
-        ] {
-            assert_eq!(
-                decide_untargeted_background_text_route(false, FRAME, || true, || probe),
-                UntargetedTextRoute::Refuse(UntargetedTextRefusal::ChromiumHostUnfocused),
-                "{probe:?}"
-            );
-        }
-    }
-
     #[test]
     fn refusal_results_carry_background_unavailable_contract_and_next_step() {
         let args = json!({"pid": 42, "window_id": FRAME, "text": "hello"});
@@ -331,7 +129,12 @@ mod tests {
             ),
         ];
         for (refusal, expected_reason, expected_count) in cases {
-            let result = unfocused_text_refusal(FRAME, "CuaEditTest", refusal);
+            let result = Refusal::from(NoBackground::UnfocusedText {
+                window: FRAME,
+                class: "CuaEditTest".into(),
+                why: refusal,
+            });
+            let text = result.to_string();
             let structured = result.fields();
             assert_eq!(structured["code"], "background_unavailable");
             assert_eq!(structured["effect"], "refused");
@@ -353,7 +156,7 @@ mod tests {
                 "{suggestion}"
             );
 
-            let record = ActionExecutionRecord::from_legacy("type_text", &args, structured)
+            let record = ActionExecutionRecord::from_legacy("type_text", &args, &structured)
                 .expect("refusal normalizes");
             let public = record.public_result().expect("public ActionResult");
             assert_eq!(public.effect, ActionEffect::Refused);
@@ -362,7 +165,6 @@ mod tests {
                 Some("background_unavailable".to_owned())
             );
 
-            let text = result.to_string();
             assert!(text.contains("No input was sent."), "{text}");
             assert!(text.contains("element_token"), "{text}");
             assert!(!text.contains("Sent "), "{text}");

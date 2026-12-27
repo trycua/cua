@@ -12,7 +12,7 @@
 
 use crate::{
     desktop_state::{desktop, DesktopSnapshot, Window},
-    os_backend::{with_foreground, ActivateWindow, Foreground, OsBackend, Refusal, WindowTarget},
+    os_backend::{ActivateWindow, Foreground, OsBackend, Refusal, WindowTarget},
     protocol::ToolResult,
     wire,
 };
@@ -23,10 +23,8 @@ pub(crate) async fn bring_to_front<B: OsBackend>(
     target: ActivateWindow,
 ) -> Result<ToolResult, Refusal> {
     desktop().note_activation();
-    with_foreground(os.acquire_foreground(&target), |held| {
-        Ok(wire::activation(&target, held.activation()))
-    })
-    .await
+    let held = os.acquire_foreground(&target).await?;
+    Ok(wire::activation(&target, held.activation()))
 }
 
 /// Why an activation was not even asked for.

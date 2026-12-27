@@ -131,33 +131,82 @@ fn platform_sources() -> Vec<(String, String)> {
         .collect()
 }
 
+fn offenders(breaks: impl Fn(&str, &str) -> bool) -> Vec<String> {
+    let files = platform_sources().into_iter();
+    files
+        .filter(|(file, code)| breaks(file, code))
+        .map(|(file, _)| file)
+        .collect()
+}
+
 #[test]
-fn no_platform_file_builds_a_tool_result() {
-    let mut users = platform_sources();
-    users.retain(|(_, code)| names(code, "ToolResult"));
-    let users: Vec<_> = users.into_iter().map(|(file, _)| file).collect();
+fn no_platform_file_writes_a_tool_result_or_its_content() {
+    let users = offenders(|_, code| {
+        names(code, "ToolResult") || names(code, "protocol") && names(code, "Content")
+    });
     assert!(
         users.is_empty(),
-        "these files build a ToolResult: {users:#?}\nReturn a typed value or an \
-         `os_backend::Refusal` and let core write the result."
+        "these files write a tool result: {users:#?}\nReturn a typed value or an \
+         `os_backend::Refusal` and let `wire` write the result."
     );
 }
 
 /// The adapters in `os/` say what the desktop said. Core words it.
 #[test]
-fn no_native_step_writes_an_answer() {
-    let mut writers = Vec::new();
-    for (file, code) in platform_sources() {
-        let step = file.contains("/src/os/");
-        let words = ["Answer", "Content", "Value", "json"];
-        if step && words.iter().any(|word| names(&code, word)) {
-            writers.push(file);
-        }
-    }
+fn no_native_step_speaks_json() {
+    let words = ["Content", "Value", "json"];
+    let writers = offenders(|file, code| {
+        file.contains("/src/os/") && words.iter().any(|word| names(code, word))
+    });
     assert!(
         writers.is_empty(),
         "these steps word an answer: {writers:#?}"
     );
+}
+
+/// Every tool is one workflow in `engine/`, so no OS has its own.
+#[test]
+fn no_platform_has_tools_of_its_own() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for platform in PLATFORM_CRATES {
+        for tools in ["src/tools", "src/tools.rs"] {
+            assert!(
+                !crates.join(platform).join(tools).exists(),
+                "{platform}/{tools}"
+            );
+        }
+    }
+}
+
+/// The body of `pub trait name` in `source`.
+fn trait_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let from = source.find(&format!("pub trait {name}")).unwrap();
+    let body = &source[from..];
+    &body[..body.find("\n}\n").unwrap()]
+}
+
+#[test]
+fn the_contract_with_native_code_has_no_json_in_it() {
+    let backend = production(include_str!("mod.rs"));
+    let perform = production(include_str!("perform.rs"));
+    for (source, name) in [(&backend, "OsBackend"), (&perform, "Perform")] {
+        let body = trait_body(source, name);
+        for word in ["Value", "json", "ToolResult", "Content"] {
+            assert!(!names(body, word), "{name} has a {word}");
+        }
+    }
+}
+
+/// What differs between desktops is declared in `OsCapabilities`.
+#[test]
+fn no_workflow_asks_which_os_it_runs_on() {
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
+    let mut files = Vec::new();
+    collect(&engine, &mut files);
+    for file in files.iter().filter(|file| !file.ends_with("tests.rs")) {
+        let code = production(&std::fs::read_to_string(file).unwrap());
+        assert!(!code.contains("Platform::"), "{}", file.display());
+    }
 }
 
 #[test]

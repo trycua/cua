@@ -15,7 +15,9 @@ use core_graphics::{
     geometry::CGPoint,
 };
 use cua_driver_core::interactive_input::PointerButton;
-use cua_driver_core::{desktop_state::Dispatch, pacing, security_prompt::PromptInput};
+use cua_driver_core::{
+    desktop_state::Dispatch, drag_path::DragPath, pacing, security_prompt::PromptInput,
+};
 use foreign_types::ForeignType;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -878,17 +880,12 @@ pub struct Drag<'a> {
     pub button: PointerButton,
 }
 
-/// The point `t` of the way from `from` to `to`.
-fn between(from: (f64, f64), to: (f64, f64), t: f64) -> (f64, f64) {
-    (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
-}
-
 /// Whether the background drag stamps the window-local point as its
 /// `CGEventSetWindowLocation` (macOS 27+) rather than the screen point. On
 /// macOS 27 a screen-point stamp arrives as `locationInWindow == (screen_x,
 /// height - screen_y)`, so the drag lands shifted by the window's origin.
 fn window_location_is_window_local() -> bool {
-    crate::tools::macos_product_version()
+    crate::health_report::sw_vers_product_version()
         .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
         .is_some_and(|major| major >= 27)
 }
@@ -929,8 +926,8 @@ fn background_drag_plan(
     duration_ms: u64,
     window_origin: Option<(f64, f64)>,
 ) -> Vec<PointerStep> {
-    let steps = steps.max(1);
-    let step_delay_ms = duration_ms / steps as u64;
+    let path = DragPath::new(from, to, steps);
+    let pause = path.pause(Duration::from_millis(duration_ms)).as_millis() as u64;
     let (origin, primer_local) = match window_origin {
         Some(origin) => (origin, PRIMER_WINDOW_LOCAL),
         None => ((0.0, 0.0), OFF_SCREEN),
@@ -950,12 +947,14 @@ fn background_drag_plan(
     // A short hold before the first drag lets drag sources (NSTableView,
     // Chromium pointer capture) arm their tracking.
     plan.push(step(PointerKind::Down, from, 30));
-    for i in 1..=steps {
-        // The last drag lands on the drop point; give the target one
-        // run-loop turn to process it before the release.
-        let delay = step_delay_ms.max(if i == steps { 50 } else { 0 });
-        let point = between(from, to, i as f64 / steps as f64);
-        plan.push(step(PointerKind::Dragged, point, delay));
+    plan.extend(
+        path.points()
+            .map(|point| step(PointerKind::Dragged, point, pause)),
+    );
+    // The last drag lands on the drop point; give the target one run-loop turn
+    // to process it before the release.
+    if let Some(last) = plan.last_mut() {
+        last.delay_after_ms = pause.max(50);
     }
     plan.push(step(PointerKind::Up, to, 100));
     plan
@@ -1049,7 +1048,7 @@ pub fn drag_background(
 /// Drag through the global HID queue without warping the hardware cursor.
 ///
 /// When targeting a window, the caller has already activated and focused it
-/// via `with_foreground_hid_activation`, so every event is posted unstamped in
+/// via [`super::skylight::ForegroundHold`], so every event is posted unstamped in
 /// screen space through `PostRoute::Hid` (`pid = 0`). Calling
 /// `CGDisplayWarpMouseCursorPosition` during a drag suppresses motion deltas on
 /// physical displays and misplaces the cursor on off-console/headless macOS
@@ -1060,7 +1059,6 @@ pub fn drag_background(
 /// same path and cadence.
 pub fn drag_foreground(
     prompt: PromptInput,
-    _pid: i32,
     drag: Drag<'_>,
     mut observe: impl FnMut(f64, f64),
 ) -> anyhow::Result<()> {
@@ -1068,13 +1066,14 @@ pub fn drag_foreground(
     // The drag presses at its start and releases at its end; either landing
     // on a prompt would answer it.
     crate::security_prompt::refuse_points(prompt, &[from, to])?;
-    let step_delay = Duration::from_millis(drag.duration_ms / drag.steps.max(1) as u64);
+    let path = DragPath::new(from, to, drag.steps);
+    let step_delay = path.pause(Duration::from_millis(drag.duration_ms));
 
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
     with_global_modifier_keys(drag.modifiers, |flags| {
         let dispatch = Dispatch::current();
         play_drag(
-            foreground_drag_events(from, to, drag.steps),
+            foreground_drag_events(from, path),
             || dispatch.admit(),
             |spec| {
                 let point = CGPoint::new(spec.point.0, spec.point.1);
@@ -1161,12 +1160,7 @@ fn play_drag(
     Ok(())
 }
 
-fn foreground_drag_events(
-    from: (f64, f64),
-    to: (f64, f64),
-    steps: usize,
-) -> Vec<ForegroundDragEvent> {
-    let steps = steps.max(1);
+fn foreground_drag_events(from: (f64, f64), path: DragPath) -> Vec<ForegroundDragEvent> {
     let mut events = vec![
         ForegroundDragEvent {
             kind: PointerKind::Move,
@@ -1180,8 +1174,7 @@ fn foreground_drag_events(
         },
     ];
     let mut prev = (from.0.round() as i64, from.1.round() as i64);
-    for i in 1..=steps {
-        let point = between(from, to, i as f64 / steps as f64);
+    for point in path.points() {
         let cur = (point.0.round() as i64, point.1.round() as i64);
         let delta = (cur.0.saturating_sub(prev.0), cur.1.saturating_sub(prev.1));
         prev = cur;
@@ -1193,7 +1186,7 @@ fn foreground_drag_events(
     }
     events.push(ForegroundDragEvent {
         kind: PointerKind::Up,
-        point: to,
+        point: path.at(1.0),
         delta: (0, 0),
     });
     events
@@ -1570,7 +1563,7 @@ mod tests {
         let mut sent = Vec::new();
         let mut calls = 0;
         let result = play_drag(
-            foreground_drag_events((1., 1.), (9., 9.), 4),
+            foreground_drag_events((1., 1.), DragPath::new((1., 1.), (9., 9.), 4)),
             || {
                 calls += 1;
                 anyhow::ensure!(calls < 4, "focus moved");
@@ -1670,7 +1663,7 @@ mod tests {
 
     #[test]
     fn background_route_stamps_the_window_local_point_a_real_click_carries() {
-        let frame = crate::tools::px_frame::WindowPxFrame {
+        let frame = crate::os::px_frame::WindowPxFrame {
             bounds: crate::windows::WindowBounds {
                 x: 170.0,
                 y: 194.0,
@@ -1712,7 +1705,8 @@ mod tests {
 
     #[test]
     fn foreground_drag_plan_is_one_coherent_gesture() {
-        let events = foreground_drag_events((10.0, 20.0), (40.0, 80.0), 3);
+        let events =
+            foreground_drag_events((10.0, 20.0), DragPath::new((10.0, 20.0), (40.0, 80.0), 3));
         let kinds: Vec<_> = events.iter().map(|event| event.kind).collect();
         assert_eq!(
             kinds,
@@ -1758,7 +1752,7 @@ mod tests {
 
     #[test]
     fn foreground_drag_plan_keeps_a_drag_sample_for_zero_steps() {
-        let events = foreground_drag_events((1.0, 2.0), (3.0, 4.0), 0);
+        let events = foreground_drag_events((1.0, 2.0), DragPath::new((1.0, 2.0), (3.0, 4.0), 0));
         assert_eq!(events.len(), 4);
         assert_eq!(events[2].kind, PointerKind::Dragged);
         assert_eq!(events[2].point, (3.0, 4.0));
@@ -1768,19 +1762,16 @@ mod tests {
 
     #[test]
     fn foreground_drag_posts_unstamped_hid_events_with_deltas_and_no_cursor_warps() {
-        for (pid, path) in [
-            (4242, window_drag((10.0, 20.0), (40.0, 80.0), 3)),
-            (
-                0,
-                Drag {
-                    steps: 3,
-                    ..drag(Aim::desktop(10.0, 20.0), Aim::desktop(40.0, 80.0))
-                },
-            ),
+        for path in [
+            window_drag((10.0, 20.0), (40.0, 80.0), 3),
+            Drag {
+                steps: 3,
+                ..drag(Aim::desktop(10.0, 20.0), Aim::desktop(40.0, 80.0))
+            },
         ] {
             let capture = Capture::start(true);
             let mut observed = Vec::new();
-            drag_foreground(PromptInput::Allow, pid, path, |x, y| observed.push((x, y))).unwrap();
+            drag_foreground(PromptInput::Allow, path, |x, y| observed.push((x, y))).unwrap();
 
             assert_eq!(
                 capture.warps(),
@@ -1834,7 +1825,7 @@ mod tests {
 
     #[test]
     fn foreground_drag_deltas_accumulate_without_rounding_drift() {
-        let events = foreground_drag_events((0.0, 0.0), (10.0, -5.0), 3);
+        let events = foreground_drag_events((0.0, 0.0), DragPath::new((0.0, 0.0), (10.0, -5.0), 3));
         let deltas: Vec<_> = events
             .iter()
             .filter(|event| event.kind == PointerKind::Dragged)
@@ -1865,7 +1856,10 @@ mod tests {
 
     #[test]
     fn foreground_drag_deltas_saturate_on_extreme_coordinates() {
-        let single = foreground_drag_events((-1e20, -1e20), (1e20, 1e20), 1);
+        let single = foreground_drag_events(
+            (-1e20, -1e20),
+            DragPath::new((-1e20, -1e20), (1e20, 1e20), 1),
+        );
         assert_eq!(single.len(), 4);
         assert_eq!(single[0].delta, (0, 0));
         assert_eq!(single[1].delta, (0, 0));
@@ -1873,7 +1867,10 @@ mod tests {
         assert_eq!(single[2].delta, (i64::MAX, i64::MAX));
         assert_eq!(single[3].delta, (0, 0));
 
-        let multi = foreground_drag_events((-1e20, -1e20), (1e20, 1e20), 3);
+        let multi = foreground_drag_events(
+            (-1e20, -1e20),
+            DragPath::new((-1e20, -1e20), (1e20, 1e20), 3),
+        );
         let deltas: Vec<_> = multi
             .iter()
             .filter(|event| event.kind == PointerKind::Dragged)
@@ -1881,7 +1878,8 @@ mod tests {
             .collect();
         assert_eq!(deltas, [(0, 0), (i64::MAX, i64::MAX), (0, 0)]);
 
-        let reverse = foreground_drag_events((1e20, 1e20), (-1e20, -1e20), 1);
+        let reverse =
+            foreground_drag_events((1e20, 1e20), DragPath::new((1e20, 1e20), (-1e20, -1e20), 1));
         assert_eq!(reverse[2].delta, (i64::MIN, i64::MIN));
     }
 
@@ -2316,10 +2314,10 @@ mod tests {
             }),
             ("drag_foreground", |prompt| {
                 let path = drag(Aim::desktop(5.0, 5.0), Aim::desktop(6.0, 6.0));
-                drag_foreground(prompt, 0, path, |_, _| {})
+                drag_foreground(prompt, path, |_, _| {})
             }),
             ("drag_foreground (window)", |prompt| {
-                drag_foreground(prompt, 1, window_drag((5.0, 5.0), (6.0, 6.0), 1), |_, _| {})
+                drag_foreground(prompt, window_drag((5.0, 5.0), (6.0, 6.0), 1), |_, _| {})
             }),
         ];
         let _prompt = PromptShown::start();
@@ -2367,7 +2365,7 @@ mod tests {
                 window_drag(from, to, 1),
             ] {
                 let capture = Capture::start(true);
-                let result = drag_foreground(PromptInput::Refuse, 1, path, |_, _| {});
+                let result = drag_foreground(PromptInput::Refuse, path, |_, _| {});
                 let error = result.expect_err("a drag onto or off a prompt is refused");
                 assert!(error.is::<PromptProtected>(), "{error}");
                 assert!(capture.posted().is_empty(), "{from:?}->{to:?} posted");
@@ -2378,7 +2376,6 @@ mod tests {
         let capture = Capture::start(true);
         drag_foreground(
             PromptInput::Refuse,
-            0,
             drag(Aim::desktop(10.0, 10.0), Aim::desktop(20.0, 20.0)),
             |_, _| {},
         )

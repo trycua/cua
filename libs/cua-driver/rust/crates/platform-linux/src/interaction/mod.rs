@@ -8,15 +8,20 @@
 //! activate and report steps.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
 
 use crate::desktop::{Compositor, Desktop};
+use crate::input::focus_guard::{self, FocusSnapshot};
+use crate::input::foreground::{self as x11, Activated};
+use crate::input::handback::{popup_after, Borrowed};
 use crate::input::{ForegroundOptions, ForegroundReport, Request};
 use crate::wayland::PointerButton;
 use cua_driver_core::desktop_state::foreground;
-use cua_driver_core::desktop_state::{DesktopMode, Window};
+use cua_driver_core::desktop_state::{DesktopMode, Window, Worker};
+use cua_driver_core::os_backend::with_foreground;
 use cua_driver_core::screen_lock::{admit, LockScope};
 use cua_driver_core::tool::DesktopLease;
 
@@ -164,53 +169,91 @@ pub fn with_x11_foreground<T>(
     mode: RestoreMode,
     body: impl FnOnce(Request<'_>) -> Result<T>,
 ) -> Result<(T, ForegroundReport)> {
-    use crate::input::handback::{popup_after, Borrowed};
-    use crate::input::{focus_guard, foreground as x11};
-    use cua_driver_core::desktop_state::Worker;
-    if DesktopMode::foreground() {
-        let worker = Worker::direct()?;
-        let activated = x11::activate(req, xid, opts, true)?;
-        activated.validate(&worker)?;
-        return Ok((worker.run(|| body(req))?, activated.report(req)));
-    }
-    let lease = (mode == RestoreMode::RestorePrevious)
-        .then(|| hold_transaction(req))
-        .transpose()?;
-    let req = Request {
-        transaction: lease.as_ref().or(req.transaction),
-        ..req
-    };
-    // Checked again once the target is confirmed active.
-    admit_lock(LockScope::TargetBoundInput, None)?;
-    let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
-    let Borrowed {
-        worker,
-        saved,
-        may_activate,
-    } = focus_guard::borrow(xid, target_pid, mode)?;
-    let activated = x11::activate(req, xid, opts, may_activate);
-    // A revoked loan has no remaining probe budget. Surface its reason even
-    // when activation itself timed out or a notification races the probe.
-    worker.check()?;
-    let activated = activated?;
-    // Re-check after activation (in case the screen locked while waiting for
-    // focus). `LockState::Unknown` (an owned screensaver or live probe failed)
-    // still refuses even though `activate` confirmed X11 focus, while
-    // `LockState::Unavailable` (headless Xvfb) requires this confirmed focus.
-    let admission = admit_lock(LockScope::WindowInput, Some(true));
-    worker.check()?;
-    admission?;
-    activated.validate(&worker)?;
-    let value = worker.run(|| body(req))?;
-    let mut report = activated.report(req);
-    if let Some(saved) = saved {
-        let target = Window {
-            pid: target_pid.unwrap_or_default(),
-            id: xid,
+    with_foreground(
+        || X11Front::acquire(req, xid, opts, mode),
+        |front| {
+            let req = Request {
+                transaction: front.lease.as_ref().or(req.transaction),
+                ..req
+            };
+            let value = front.worker.run(|| body(req))?;
+            let mut report = front.activated.report(req);
+            if let Some(saved) = &front.saved {
+                report.menu_open = popup_after(&**saved, front.target);
+            }
+            Ok((value, report))
+        },
+    )
+}
+
+/// An X11 window that holds the active window and the input focus. Dropping it
+/// gives the focus back, then lets the next transaction in.
+struct X11Front {
+    activated: Activated,
+    saved: Option<Arc<FocusSnapshot>>,
+    worker: Worker,
+    lease: Option<DesktopLease>,
+    target: Window,
+}
+
+impl X11Front {
+    fn acquire(
+        req: Request<'_>,
+        xid: u64,
+        opts: ForegroundOptions,
+        mode: RestoreMode,
+    ) -> Result<Self> {
+        if DesktopMode::foreground() {
+            let worker = Worker::direct()?;
+            let activated = x11::activate(req, xid, opts, true)?;
+            activated.validate(&worker)?;
+            return Ok(Self {
+                activated,
+                saved: None,
+                worker,
+                lease: None,
+                target: Window { pid: 0, id: xid },
+            });
+        }
+        let lease = (mode == RestoreMode::RestorePrevious)
+            .then(|| hold_transaction(req))
+            .transpose()?;
+        let req = Request {
+            transaction: lease.as_ref().or(req.transaction),
+            ..req
         };
-        report.menu_open = popup_after(&*saved, target);
+        // Checked again once the target is confirmed active.
+        admit_lock(LockScope::TargetBoundInput, None)?;
+        let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
+        let Borrowed {
+            worker,
+            saved,
+            may_activate,
+        } = focus_guard::borrow(xid, target_pid, mode)?;
+        let activated = x11::activate(req, xid, opts, may_activate);
+        // A revoked loan has no remaining probe budget. Surface its reason even
+        // when activation itself timed out or a notification races the probe.
+        worker.check()?;
+        let activated = activated?;
+        // Re-check after activation (in case the screen locked while waiting for
+        // focus). `LockState::Unknown` (an owned screensaver or live probe failed)
+        // still refuses even though `activate` confirmed X11 focus, while
+        // `LockState::Unavailable` (headless Xvfb) requires this confirmed focus.
+        let admission = admit_lock(LockScope::WindowInput, Some(true));
+        worker.check()?;
+        admission?;
+        activated.validate(&worker)?;
+        Ok(Self {
+            activated,
+            saved,
+            worker,
+            lease,
+            target: Window {
+                pid: target_pid.unwrap_or_default(),
+                id: xid,
+            },
+        })
     }
-    Ok((value, report))
 }
 
 /// [`foreground::transaction`] for a Linux input request: it holds the desktop

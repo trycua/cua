@@ -27,7 +27,7 @@ fn image_scale(([_, _, w, h], delivered): Shown) -> f64 {
 /// Give each row that has a frame its rectangle in the image. AT-SPI rows are
 /// also ordered and narrowed to the window; `true` when the text tree then
 /// names where its rows are.
-pub(super) fn rows(
+pub(crate) fn rows(
     rows: &mut Projection<'_>,
     markdown: &mut String,
     source: &mut TreeSource,

@@ -6,15 +6,12 @@
 //! envelope.
 
 use super::{
-    ActivateFault, FocusGuardReport, FrameFault, KillFault, LaunchFault, ShotFault, WindowFault,
+    ActivateFault, Blocked, Caution, FocusGuardReport, FrameFault, InputFault, KillFault,
+    LaunchFault, PixelPoint, ShotFault, WindowFault, Withheld,
 };
 use crate::{
-    action_record::ActionExecutionRecord,
-    observations::ObservationRefusal,
-    protocol::{Content, ToolResult},
+    action_record::ActionExecutionRecord, observations::ObservationRefusal, protocol::ToolResult,
 };
-use serde_json::{json, Value};
-use std::borrow::Cow;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Refusal {
@@ -55,20 +52,12 @@ pub enum Refusal {
         /// What the attempt did to the user's focus, where that is watched.
         focus: Option<Box<FocusGuardReport>>,
     },
-    /// The display is off and would not wake, so there is nothing to capture.
-    #[error("{0}")]
-    DisplayAsleep(String),
-    /// Something the caller can read about in `fields`, an object published
-    /// beside the message, is in the way.
-    #[error("{detail}")]
-    Blocked {
-        detail: Cow<'static, str>,
-        fields: Value,
-        /// Text published after `detail`.
-        notes: Vec<Content>,
-        /// What the recording keeps of input that went out all the same.
-        record: Option<Box<ActionExecutionRecord>>,
-    },
+    /// Core stopped the call, or the desktop did.
+    #[error("{}", crate::wire::withheld(.0).text)]
+    Withheld(Withheld),
+    /// Input did not go out, or did not all go out.
+    #[error("{}", crate::wire::input_fault(&.0.fault).text)]
+    Input(Box<Blocked>),
     /// It was tried and failed. The message is the whole answer.
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
@@ -85,88 +74,58 @@ impl Refusal {
         Self::failed(format!("Task error: {error}"))
     }
 
-    /// A reason with a `code`, its message and an object of evidence
-    /// published beside them.
-    pub fn other(
-        code: impl Into<Cow<'static, str>>,
-        detail: impl Into<Cow<'static, str>>,
-        mut fields: Value,
-    ) -> Self {
-        fields["code"] = json!(code.into());
-        Self::reported(detail, fields)
-    }
-
-    /// Like [`Self::other`], for evidence that already has its `code` or none.
-    pub fn reported(detail: impl Into<Cow<'static, str>>, fields: Value) -> Self {
-        Self::Blocked {
-            detail: detail.into(),
-            fields,
-            notes: Vec::new(),
-            record: None,
-        }
-    }
-
-    /// Background input can't reach the target and foreground input can:
-    /// `why` it can is the reason of the escalation offered. `effect` is
-    /// `refused` unless `fields` names the effect of input already sent.
-    pub fn background(
-        code: &'static str,
-        detail: impl Into<Cow<'static, str>>,
-        why: impl Into<String>,
-        mut fields: Value,
-    ) -> Self {
-        if fields["effect"].is_null() {
-            fields["effect"] = json!("refused");
-        }
-        fields["suggestion"] = json!("Retry this action with delivery_mode:\"foreground\".");
-        fields["escalation"] = json!({"recommended": "foreground", "reason": why.into()});
-        Self::other(code, detail, fields)
-    }
-
-    /// Set one published field, or replace it: a background route that works
-    /// is a better `suggestion` than the foreground.
-    pub fn with(mut self, field: &str, value: impl Into<Value>) -> Self {
-        if let Self::Blocked { fields, .. } = &mut self {
-            fields[field] = value.into();
+    /// Name the pixel a pointer action was aimed at.
+    pub fn at(mut self, point: PixelPoint) -> Self {
+        if let Self::Input(blocked) = &mut self {
+            blocked.at = Some(point);
         }
         self
     }
 
-    /// Replace the message with `words` of it.
-    pub fn reworded(mut self, words: impl FnOnce(&str) -> String) -> Self {
-        if let Self::Blocked { detail, .. } = &mut self {
-            *detail = words(detail).into();
-        }
-        self
-    }
-
-    /// Say `text` after the message.
-    pub fn note(mut self, text: impl Into<String>) -> Self {
-        if let Self::Blocked { notes, .. } = &mut self {
-            notes.push(Content::text(text));
+    /// Say this beside the refusal.
+    pub fn beside(mut self, caution: Caution) -> Self {
+        if let Self::Input(blocked) = &mut self {
+            blocked.caution = Some(caution);
         }
         self
     }
 
     /// Some of the input went out first: `record` is what the recording keeps
     /// of it.
-    pub fn after(mut self, sent: ActionExecutionRecord) -> Self {
-        if let Self::Blocked { record, .. } = &mut self {
-            *record = Some(Box::new(sent));
+    pub fn after(mut self, record: ActionExecutionRecord) -> Self {
+        if let Self::Input(blocked) = &mut self {
+            blocked.sent = Some(Box::new(record));
         }
         self
     }
 
-    /// The evidence published beside the message, null without any.
-    pub fn fields(&self) -> &Value {
+    /// The fault, when input was in the way.
+    pub fn fault(&self) -> Option<&InputFault> {
         match self {
-            Self::Blocked { fields, .. } => fields,
-            _ => &Value::Null,
+            Self::Input(blocked) => Some(&blocked.fault),
+            _ => None,
         }
     }
 
-    pub fn code(&self) -> Option<&str> {
-        self.fields()["code"].as_str()
+    /// The published reason, if this refusal has one.
+    pub fn code(&self) -> Option<String> {
+        let words = match self {
+            Self::Input(blocked) => crate::wire::input_fault(&blocked.fault),
+            Self::Withheld(why) => crate::wire::withheld(why),
+            _ => return None,
+        };
+        let fields = words.fields;
+        let code = fields["code"].as_str();
+        code.or_else(|| fields["refusal"]["code"].as_str())
+            .map(str::to_owned)
+    }
+
+    /// The object published beside the message.
+    #[cfg(test)]
+    pub(crate) fn fields(self) -> serde_json::Value {
+        ToolResult::from(self)
+            .structured_content
+            .unwrap_or_default()
     }
 }
 
@@ -197,44 +156,9 @@ impl From<Refusal> for ToolResult {
             Refusal::Launch { fault, focus } => {
                 crate::wire::launch_refused(&fault, focus.as_deref())
             }
-            Refusal::DisplayAsleep(message) => {
-                let refusal = json!({"code": "display_asleep", "message": message});
-                let fields =
-                    json!({"code": "display_asleep", "status": "refused", "refusal": refusal});
-                ToolResult::error(message).with_structured(fields)
-            }
-            Refusal::Blocked {
-                detail,
-                fields,
-                notes,
-                record,
-            } => {
-                let mut result = ToolResult::error(detail).with_structured(fields);
-                result.content.extend(notes);
-                result.action_record = record.map(|record| *record);
-                result
-            }
+            Refusal::Withheld(why) => crate::wire::withheld(&why).into(),
+            Refusal::Input(blocked) => crate::wire::blocked(*blocked),
             Refusal::Failed(error) => ToolResult::error(error.to_string()),
-        }
-    }
-}
-
-/// An error core already wrote, such as a missing argument.
-impl From<ToolResult> for Refusal {
-    fn from(result: ToolResult) -> Self {
-        let mut content = result.content.into_iter();
-        let detail = match content.next() {
-            Some(Content::Text { text, .. }) => text,
-            _ => String::new(),
-        };
-        match result.structured_content {
-            Some(fields) => Self::Blocked {
-                detail: detail.into(),
-                fields,
-                notes: content.collect(),
-                record: result.action_record.map(Box::new),
-            },
-            None => Self::failed(detail),
         }
     }
 }
@@ -243,54 +167,30 @@ impl From<ToolResult> for Refusal {
 mod tests {
     use super::*;
     use crate::{
-        element_token::ResolvedElement, observations::Observations, security_prompt,
+        element_token::ResolvedElement,
+        observations::Observations,
+        os_backend::{Event, NoBackground},
         snapshot_test_support::Payload,
     };
+    use serde_json::{json, Value};
 
     fn wire(refusal: impl Into<Refusal>) -> Value {
         serde_json::to_value(ToolResult::from(refusal.into())).unwrap()
     }
 
     #[test]
-    fn a_background_refusal_offers_the_foreground_retry() {
-        let forged = json!({"event_kind": "mouse_click", "code": "forged", "suggestion": "forged"});
-        let refusal = |fields| {
-            Refusal::background(
-                "background_occluded",
-                "Not sent.",
-                "a window covers it",
-                fields,
-            )
-        };
-        let mut expected = json!({
-            "content": [{"type": "text", "text": "Not sent."}],
-            "isError": true,
-            "structuredContent": {
-                "code": "background_occluded",
-                "effect": "refused",
-                "event_kind": "mouse_click",
-                "suggestion": "Retry this action with delivery_mode:\"foreground\".",
-                "escalation": {"recommended": "foreground", "reason": "a window covers it"},
-            },
-        });
-        assert_eq!(wire(refusal(forged.clone())), expected);
-        expected["structuredContent"]["suggestion"] = json!("use get_window_state");
-        assert_eq!(
-            wire(refusal(forged).with("suggestion", "use get_window_state")),
-            expected
-        );
-        // Input that went out before the refusal keeps its own effect.
-        let sent = wire(refusal(json!({"effect": "partial"})));
-        assert_eq!(sent["structuredContent"]["effect"], "partial");
-    }
-
-    #[test]
     fn a_background_refusal_is_recorded_as_a_refusal() {
-        let refusal = Refusal::background("background_unavailable", "No.", "dropped", json!({}));
-        let record = crate::action_record::ActionExecutionRecord::from_legacy(
+        let refusal = Refusal::from(NoBackground::Modifiers {
+            event: Event::Click,
+        });
+        assert_eq!(refusal.code().as_deref(), Some("background_unavailable"));
+        let published = &wire(refusal)["structuredContent"];
+        assert_eq!(published["effect"], "refused");
+        assert_eq!(published["escalation"]["recommended"], "foreground");
+        let record = ActionExecutionRecord::from_legacy(
             "press_key",
             &json!({"pid": 1, "window_id": 2, "key": "f5", "delivery_mode": "background"}),
-            &wire(refusal)["structuredContent"],
+            published,
         )
         .expect("a background refusal normalizes");
         let public = record.public_result().expect("a refusal projects");
@@ -320,31 +220,23 @@ mod tests {
     }
 
     #[test]
-    fn a_reason_publishes_its_code_and_evidence() {
+    fn a_refused_point_shows_both_frames_and_what_to_restore() {
+        let refusal = Refusal::from(InputFault::FocusUnconfirmed {
+            detail: "Not sent.".into(),
+        })
+        .at(PixelPoint {
+            window: (1, 2),
+            screen: Some((3, 4)),
+        })
+        .beside(Caution::Cleanup("the pointer stayed".into()));
+        let shown = wire(refusal);
         assert_eq!(
-            wire(Refusal::other(
-                "window_id_not_found",
-                "gone",
-                json!({"pid": 42, "code": "forged"})
-            )),
-            json!({
-                "content": [{"type": "text", "text": "gone"}],
-                "isError": true,
-                "structuredContent": {"code": "window_id_not_found", "pid": 42},
-            })
+            shown["content"][0]["text"],
+            "Not sent. [window_point=(1, 2) screen_point=(3, 4)]"
         );
-    }
-
-    #[test]
-    fn an_error_core_wrote_crosses_the_boundary_unchanged() {
-        let written = [
-            ToolResult::error("Missing required integer field: pid"),
-            ToolResult::from(security_prompt::refusal("SecurityAgent")),
-        ];
-        for result in written {
-            let expected = serde_json::to_value(&result).unwrap();
-            assert_eq!(wire(result), expected);
-        }
+        assert_eq!(shown["content"][1]["text"], "Warning: the pointer stayed.");
+        assert_eq!(shown["structuredContent"]["screen_point"], json!([3, 4]));
+        assert_eq!(shown["structuredContent"]["warning"], "the pointer stayed");
     }
 
     #[test]

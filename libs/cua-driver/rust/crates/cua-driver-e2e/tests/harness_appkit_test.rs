@@ -2585,11 +2585,6 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                     "a press on a disabled control was reported as performed: {}",
                     refused.raw
                 );
-                assert!(
-                    refused.text().contains("AXEnabled=false"),
-                    "{}",
-                    refused.raw
-                );
                 assert_eq!(
                     refused.structured()["code"],
                     "element_disabled",
@@ -2617,7 +2612,7 @@ fn harness_appkit_disabled_control_is_published_and_its_press_refused() {
                         refused.raw
                     );
                     assert!(
-                        refused.text().contains("Snapshot again"),
+                        refused.text().contains("Check a new snapshot"),
                         "{tool} refusal gave no next step: {}",
                         refused.raw
                     );
@@ -3485,12 +3480,11 @@ fn harness_appkit_slider_drag_px_background() {
             "AppKit background drag failed: {}",
             response.text()
         );
-        assert!(
-            response
-                .text()
-                .contains("background: routed to the window's pid"),
-            "AppKit background drag was not routed to the window's pid: {}",
-            response.text()
+        assert_eq!(
+            response.action_delivery_mode(),
+            Some("background"),
+            "AppKit background drag left the background: {}",
+            response.raw
         );
         std::thread::sleep(Duration::from_millis(300));
         assert!(

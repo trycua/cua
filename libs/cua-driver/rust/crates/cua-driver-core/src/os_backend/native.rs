@@ -10,13 +10,149 @@ use cua_driver_contract::{AgentOverlayCapture, AppInfo, WindowKind};
 use std::time::Duration;
 
 /// What this OS, or the session it runs, is able to do.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OsCapabilities {
+    /// `check_permissions` can raise a prompt of the OS for the user.
+    pub prompts_for_permissions: bool,
     /// A background window drag can run beside other input.
     pub independent_drag: bool,
     /// Pixel input goes to whichever window has the focus, so it reaches no
     /// other one in the background.
     pub pixels_need_focus: bool,
+    /// An element token alone names the process.
+    pub token_names_pid: bool,
+    /// Keys may name a window without its process.
+    pub windows_without_pid: bool,
+    /// `drag` acts on one exact window only.
+    pub drag_needs_window: bool,
+    /// `scroll` takes an element or a point, not both.
+    pub scroll_takes_one_target: bool,
+    /// A bare point names a display in the refusal of a click.
+    pub click_names_display: bool,
+    /// More than one press needs a plain left click.
+    pub strict_click_count: bool,
+    /// A focus click in the background can place the focus without a press.
+    pub focus_without_press: bool,
+    /// `hover` on a window can move the real pointer in the foreground.
+    pub foreground_hover: bool,
+    /// The largest pid and window id the OS has, 0 for no limit.
+    pub largest_pid: u32,
+    pub largest_window: u64,
+    /// What names an app to launch.
+    pub launch_by: LaunchBy,
+    /// How long a window capture may take. `None` lets the caller say.
+    pub capture_timeout: Option<Duration>,
+    /// A walk can wait as long again for the app or its page to answer first.
+    pub walks_wait_for_apps: bool,
+    /// A walk that never returned ends a read that has no image either.
+    pub silent_walk_fails: bool,
+    /// The accessibility tree leaves out rows that are scrolled away.
+    pub hides_scrolled_rows: bool,
+    /// `get_window_state` finds the window of a process by itself.
+    pub finds_window: bool,
+    /// The driver's own windows are targets like any other.
+    pub lists_own_windows: bool,
+    /// An empty window list says which app is in front instead.
+    pub explains_no_window: bool,
+    /// Windows are measured in points, which their images have to match.
+    pub points: bool,
+    /// A window image can be a smaller preview the compositor made.
+    pub previews: bool,
+    /// Desktop actions take pixels of the capture, not of the screen.
+    pub desktop_pixels_of_capture: bool,
+}
+
+/// What a launch goes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchBy {
+    /// Anything a call can name.
+    Any,
+    /// A command or an app name. A bundle id is only a file name.
+    Command,
+    /// A bundle id or an app name; files to open have to exist.
+    Bundle,
+}
+
+/// What each OS is like. An adapter starts from its own and adds what depends
+/// on the session.
+impl OsCapabilities {
+    const NONE: Self = Self {
+        prompts_for_permissions: false,
+        independent_drag: false,
+        pixels_need_focus: false,
+        token_names_pid: false,
+        windows_without_pid: false,
+        drag_needs_window: false,
+        scroll_takes_one_target: false,
+        click_names_display: false,
+        strict_click_count: false,
+        focus_without_press: false,
+        foreground_hover: false,
+        largest_pid: 0,
+        largest_window: 0,
+        launch_by: LaunchBy::Any,
+        capture_timeout: None,
+        walks_wait_for_apps: false,
+        silent_walk_fails: false,
+        hides_scrolled_rows: false,
+        finds_window: false,
+        lists_own_windows: false,
+        explains_no_window: false,
+        points: false,
+        previews: false,
+        desktop_pixels_of_capture: false,
+    };
+    pub const LINUX: Self = Self {
+        windows_without_pid: true,
+        drag_needs_window: true,
+        scroll_takes_one_target: true,
+        largest_pid: i32::MAX as u32,
+        launch_by: LaunchBy::Command,
+        capture_timeout: Some(Duration::from_secs(30)),
+        walks_wait_for_apps: true,
+        silent_walk_fails: true,
+        finds_window: true,
+        lists_own_windows: true,
+        previews: true,
+        ..Self::NONE
+    };
+    pub const MACOS: Self = Self {
+        token_names_pid: true,
+        click_names_display: true,
+        strict_click_count: true,
+        focus_without_press: true,
+        foreground_hover: true,
+        largest_pid: i32::MAX as u32,
+        largest_window: u32::MAX as u64,
+        launch_by: LaunchBy::Bundle,
+        walks_wait_for_apps: true,
+        silent_walk_fails: true,
+        points: true,
+        ..Self::NONE
+    };
+    pub const WINDOWS: Self = Self {
+        capture_timeout: Some(Duration::from_secs(4)),
+        hides_scrolled_rows: true,
+        explains_no_window: true,
+        desktop_pixels_of_capture: true,
+        ..Self::NONE
+    };
+
+    #[cfg(test)]
+    pub(crate) fn of(platform: cua_driver_contract::Platform) -> Self {
+        use cua_driver_contract::Platform::*;
+        match platform {
+            Linux => Self::LINUX,
+            Macos => Self::MACOS,
+            Windows => Self::WINDOWS,
+        }
+    }
+
+    /// Whether the OS could have such a process and window.
+    pub fn addresses(&self, pid: u32, window: u64) -> bool {
+        let within = |id: u64, largest: u64| largest == 0 || id <= largest;
+        within(pid.into(), self.largest_pid.into()) && within(window, self.largest_window)
+    }
 }
 
 /// One top-level window.

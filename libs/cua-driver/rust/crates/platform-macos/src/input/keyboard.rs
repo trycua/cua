@@ -8,7 +8,9 @@ use core_graphics::{
     event::{CGEvent, CGEventFlags},
     event_source::CGEventSource,
 };
-use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
+use cua_driver_core::{
+    desktop_state::Dispatch, os_backend::KeyForwarder, security_prompt::PromptInput,
+};
 use foreign_types::ForeignType;
 use std::sync::{Arc, Mutex};
 
@@ -36,19 +38,10 @@ pub fn is_screen_sharing_pid(pid: i32) -> bool {
     key_forwarder_for_pid(pid) == Some(KeyForwarder::ScreenSharing)
 }
 
-/// An app that is an input forwarder rather than a text consumer: it relays
-/// physical virtual-key transitions to a guest and ignores the Unicode string
-/// attached to a synthetic keycode-0 event, so ordinary PID-routed text
-/// arrives as repeated A keys. Keep these special cases explicit so ordinary
-/// PID-routed text input retains its layout-independent Unicode path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyForwarder {
-    ScreenSharing,
-    /// Xcode's Simulator: every character typed into an iOS app arrived as
-    /// the A key (`abc` became `Aaa`, or `ㅁㅁㅁ` on a Korean guest keyboard).
-    IosSimulator,
-}
-
+/// The apps that send physical keycodes on to another system. A Unicode string
+/// is attached to a synthetic keycode-0 event, so ordinary PID-routed text
+/// arrives there as repeated A keys: `abc` typed into an iOS app in Xcode's
+/// Simulator became `Aaa`, or `ㅁㅁㅁ` on a Korean guest keyboard.
 fn key_forwarder_for_bundle_id(bundle_id: &str) -> Option<KeyForwarder> {
     match bundle_id {
         SCREEN_SHARING_BUNDLE_ID => Some(KeyForwarder::ScreenSharing),
@@ -484,7 +477,7 @@ pub fn type_text_global(
 /// transitions.
 ///
 /// This is reserved for a caller that has guarded the exact target with
-/// `with_foreground_hid_activation`. Remote-input clients such as Screen
+/// `ForegroundHold`. Remote-input clients such as Screen
 /// Sharing forward virtual keycodes and modifier transitions, not the Unicode
 /// payload carried by keycode 0, so the ordinary text synthesis path cannot be
 /// used for them.

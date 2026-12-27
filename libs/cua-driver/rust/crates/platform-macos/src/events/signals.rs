@@ -29,7 +29,7 @@ pub(crate) enum AxSignal {
     /// The app's focused or main window changed.
     KeyWindow,
     FocusedElement,
-    Value,
+    ValueChanged,
     Selection,
     /// A window or another element got a new title.
     Title,
@@ -45,7 +45,7 @@ impl AxSignal {
             "AXApplicationDeactivated" => Self::Deactivated,
             "AXFocusedWindowChanged" | "AXMainWindowChanged" => Self::KeyWindow,
             "AXFocusedUIElementChanged" => Self::FocusedElement,
-            "AXValueChanged" => Self::Value,
+            "AXValueChanged" => Self::ValueChanged,
             "AXSelectedChildrenChanged" | "AXSelectedRowsChanged" => Self::Selection,
             "AXTitleChanged" => Self::Title,
             _ => return None,
@@ -333,7 +333,7 @@ mod tests {
             ("AXFocusedWindowChanged", AxSignal::KeyWindow),
             ("AXMainWindowChanged", AxSignal::KeyWindow),
             ("AXFocusedUIElementChanged", AxSignal::FocusedElement),
-            ("AXValueChanged", AxSignal::Value),
+            ("AXValueChanged", AxSignal::ValueChanged),
             ("AXSelectedChildrenChanged", AxSignal::Selection),
             ("AXSelectedRowsChanged", AxSignal::Selection),
             ("AXTitleChanged", AxSignal::Title),
@@ -365,15 +365,15 @@ mod tests {
     #[test]
     fn a_notice_from_before_arming_is_not_an_answer() {
         let hub = AxSignals::new();
-        hub.notify(PID, AxSignal::Value);
-        hub.notify(PID, AxSignal::Value);
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        hub.notify(PID, AxSignal::ValueChanged);
+        hub.notify(PID, AxSignal::ValueChanged);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let cap = Duration::from_millis(30);
         let start = Instant::now();
         assert!(!wait.arrived(cap));
         assert!(start.elapsed() >= cap);
         assert_eq!(wait.until(Duration::ZERO, Some), Some(0));
-        hub.notify(PID, AxSignal::Value);
+        hub.notify(PID, AxSignal::ValueChanged);
         assert!(wait.arrived(Duration::ZERO), "sent between arm and wait");
         assert_eq!(wait.until(Duration::ZERO, Some), Some(1));
     }
@@ -408,14 +408,14 @@ mod tests {
     #[test]
     fn a_stream_of_notices_does_not_turn_the_wait_into_a_busy_loop() {
         let hub = AxSignals::new();
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let cap = Duration::from_millis(60);
         let done = std::sync::atomic::AtomicBool::new(false);
         let mut reads = 0u128;
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    hub.notify(PID, AxSignal::Value);
+                    hub.notify(PID, AxSignal::ValueChanged);
                     thread::sleep(Duration::from_micros(200));
                 }
             });
@@ -441,7 +441,7 @@ mod tests {
         let hub = AxSignals::new();
         hub.notify(PID, AxSignal::Activated);
         let wait = hub.arm(PID as i32, &[AxSignal::Activated]);
-        hub.notify(PID, AxSignal::Value);
+        hub.notify(PID, AxSignal::ValueChanged);
         hub.notify(PID + 1, AxSignal::Activated);
         assert!(!wait.arrived(Duration::from_millis(20)));
         // The first app is watched again; the other app's notice stays its own.
@@ -458,7 +458,7 @@ mod tests {
     #[test]
     fn a_silent_app_costs_the_cap_and_is_read_at_growing_gaps() {
         let hub = AxSignals::new();
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let cap = Duration::from_millis(200);
         let start = Instant::now();
         let mut reads = 0;
@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn a_fact_that_already_holds_returns_without_waiting() {
         let hub = AxSignals::new();
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let start = Instant::now();
         assert_eq!(wait.until(CAP, |_| Some("now")), Some("now"));
         assert!(wait.until_held(CAP, Duration::ZERO, || true));
@@ -487,7 +487,7 @@ mod tests {
     #[test]
     fn an_unnoticed_change_is_still_read_before_the_cap() {
         let hub = AxSignals::new();
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let start = Instant::now();
         let landed = Duration::from_millis(25);
         assert!(wait

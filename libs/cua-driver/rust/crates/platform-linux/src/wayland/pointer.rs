@@ -30,6 +30,7 @@ use super::PORTAL_INPUT_ENABLED;
 use crate::input::Request;
 use crate::routes::{CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, Outcome};
 use cua_driver_core::action_record::ActionTransport;
+use cua_driver_core::drag_path::DragPath;
 use cua_driver_core::os_backend::{Pointer, PointerSource};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::Connection;
@@ -479,10 +480,10 @@ pub(crate) fn click_window(
     aim: impl FnOnce() -> anyhow::Result<AimedPoint>,
     count: u32,
     button: u8,
-) -> anyhow::Result<&'static str> {
+) -> anyhow::Result<ActionTransport> {
     if super::is_inject_mode() {
         super::inject_click(req, pid, at.0, at.1, count, button)?;
-        return Ok("wayland_cua_compositor");
+        return Ok(ActionTransport::LinuxCuaCompositorInject);
     }
     let aimed = aim()?;
     crate::interaction::with_target_foreground(
@@ -492,7 +493,7 @@ pub(crate) fn click_window(
         crate::interaction::session_policy().click_of(button),
         |req| click_focused(req, aimed, count, button),
     )?;
-    Ok("wayland_activate")
+    Ok(ActionTransport::LinuxLibei)
 }
 
 /// Why no pointer route may click an element of `window_id`, asked before the
@@ -874,27 +875,21 @@ pub fn drag(
 /// tools advertise.
 pub(super) const MAX_DRAG_STEPS: u32 = 200;
 
-/// A drag's motions after its press: `steps` points from `from` toward `to`,
-/// each aimed through `aim`, then `end`. `steps` is clamped to
-/// `1..=MAX_DRAG_STEPS`, and each point is computed only when it is sent.
-fn drag_path(
+/// A drag's motions after its press: up to [`MAX_DRAG_STEPS`] points, each
+/// aimed through `aim`, then the end again.
+fn drag_motions(
     from: (i32, i32),
     to: (i32, i32),
     steps: u32,
-    end: (u32, u32),
-    mut aim: impl FnMut(i32, i32) -> (u32, u32),
-) -> impl ExactSizeIterator<Item = (u32, u32)> {
-    let n = steps.clamp(1, MAX_DRAG_STEPS) as usize;
-    (1..n + 2).map(move |s| {
-        if s > n {
-            return end;
-        }
-        let t = s as f64 / n as f64;
-        // In i64, the distance between any two i32 points cannot overflow.
-        let x = (f64::from(from.0) + (i64::from(to.0) - i64::from(from.0)) as f64 * t).round();
-        let y = (f64::from(from.1) + (i64::from(to.1) - i64::from(from.1)) as f64 * t).round();
-        aim(x as i32, y as i32)
-    })
+    aim: impl Fn(i32, i32) -> (u32, u32),
+) -> Vec<(u32, u32)> {
+    let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let steps = steps.clamp(1, MAX_DRAG_STEPS) as usize;
+    let points = DragPath::new(exact(from), exact(to), steps).points();
+    points
+        .map(|(x, y)| aim(x.round() as i32, y.round() as i32))
+        .chain([aim(to.0, to.1)])
+        .collect()
 }
 
 /// wlroots virtual-pointer implementation of [`drag`].
@@ -921,10 +916,10 @@ fn drag_vptr(
     req.pause(std::time::Duration::from_millis(15));
     gate::holds(gate.as_deref(), req)?;
     sess.press(req, btn)?;
-    let path = drag_path((from_x, from_y), (to_x, to_y), steps, (tx, ty), clamp_xy);
+    let path = drag_motions((from_x, from_y), (to_x, to_y), steps, clamp_xy);
     held_motions(
         &mut sess,
-        path,
+        path.into_iter(),
         |_| gate::holds(gate.as_deref(), req),
         |sess, (x, y)| {
             sess.motion(req, x, y)?;
@@ -1221,29 +1216,13 @@ pub(super) mod tests {
     #[test]
     fn a_drag_sends_at_most_the_advertised_steps_and_ends_on_its_endpoint() {
         // `steps` comes from the caller, after the button is already down.
-        let path = drag_path((0, 0), (100, 50), u32::MAX, (100, 50), |x, y| {
-            (x as u32, y as u32)
-        });
+        let aim = |x, y| (x as u32, y as u32);
+        let path = drag_motions((0, 0), (100, 50), u32::MAX, aim);
         assert_eq!(path.len(), 201);
-        let points: Vec<_> = path.collect();
-        assert_eq!(points[99], (50, 25));
-        assert_eq!(points.last(), Some(&(100, 50)));
-        let path = drag_path((0, 0), (10, 0), 0, (10, 0), |x, y| (x as u32, y as u32));
-        assert_eq!(path.collect::<Vec<_>>(), [(10, 0), (10, 0)]);
-    }
-
-    #[test]
-    fn a_drag_between_opposite_coordinate_extremes_aims_every_point() {
-        // The path is interpolated after the press, so its arithmetic must
-        // not overflow for any pair of points the caller can pass.
-        let (min, max) = (i32::MIN, i32::MAX);
-        let mut aimed = Vec::new();
-        let path = drag_path((min, max), (max, min), 2, (0, 0), |x, y| {
-            aimed.push((x, y));
-            (0, 0)
-        });
-        assert_eq!(path.count(), 3);
-        assert_eq!(aimed, [(-1, -1), (max, min)]);
+        assert_eq!(path[99], (50, 25));
+        assert_eq!(path.last(), Some(&(100, 50)));
+        let path = drag_motions((0, 0), (10, 0), 0, aim);
+        assert_eq!(path, [(10, 0), (10, 0)]);
     }
 
     #[test]

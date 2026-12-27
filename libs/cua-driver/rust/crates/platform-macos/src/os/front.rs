@@ -7,7 +7,7 @@
 use crate::{
     ax::bindings::{raise_exact_window_of_pid, scan_dock_windows, DockWindow},
     input::skylight,
-    tools::process_exists,
+    os::window_target::process_exists,
     windows::{
         is_description_indicator_shaped, overlap_area, WindowBounds, WindowDescription, WindowInfo,
     },
@@ -523,7 +523,7 @@ mod tests {
                 }
             });
             let started = Instant::now();
-            let result = std::sync::Arc::new(crate::tools::ToolState::new(false, false, None))
+            let result = std::sync::Arc::new(crate::os::native::State::new(false, false, None))
                 .tool(cua_driver_core::os_backend::Operation::Activate)
                 .invoke(json!({ "pid": pid }))
                 .await;
@@ -544,7 +544,7 @@ mod tests {
         // worker stops.
         let lane_wait = runtime.block_on(async {
             let call = cua_driver_core::tool::DesktopCall::acquire().await.unwrap();
-            let activate = std::sync::Arc::new(crate::tools::ToolState::new(false, false, None))
+            let activate = std::sync::Arc::new(crate::os::native::State::new(false, false, None))
                 .tool(cua_driver_core::os_backend::Operation::Activate);
             let invoke = call.scope(activate.invoke(json!({ "pid": pid })));
             assert!(tokio::time::timeout(Duration::from_millis(100), invoke)

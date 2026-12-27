@@ -657,7 +657,7 @@ impl<S: SnapshotPayload> Observations<S> {
         pid: i32,
         window_id: Option<u64>,
         session: Option<&str>,
-    ) -> Result<ScreenshotContext, ToolResult> {
+    ) -> Result<ScreenshotContext, ObservationRefusal> {
         let state = self.state();
         let frame = match window_id {
             Some(window_id) => state
@@ -699,7 +699,7 @@ impl<S: SnapshotPayload> Observations<S> {
         };
         frame
             .map(|frame| frame.context)
-            .map_err(|why| refusal::screenshot_context(pid, window_id, &why).into())
+            .map_err(|why| refusal::screenshot_context(pid, window_id, &why))
     }
 
     /// The native-image / delivered-image scale for a window-relative pixel
@@ -711,7 +711,7 @@ impl<S: SnapshotPayload> Observations<S> {
         pid: i32,
         window_id: Option<u64>,
         call: &crate::call::Call,
-    ) -> Result<f64, ToolResult> {
+    ) -> Result<f64, ObservationRefusal> {
         if call.pixels == crate::call::Pixels::Native {
             return Ok(1.0);
         }

@@ -13,14 +13,15 @@
 //! the system input queue, not posted messages. This module exposes
 //! [`is_xaml_host_hwnd`] so callers (e.g. the `type_text` tool) can route
 //! around the PostMessage path for those targets — see CUA-543 and
-//! `tools::type_text` for the routing logic. The actual UIA
-//! `ValuePattern.SetValue` injection lives in the tools layer alongside
+//! `os::text` for the routing logic. The actual UIA
+//! `ValuePattern.SetValue` injection lives in `uia::text` alongside
 //! the existing `set_value` tool; this module deliberately stays
 //! Win32-only so the unit tests don't depend on UIA initialisation.
 
 use crate::foreground_error::{refuse_foreground, ForegroundError};
 use anyhow::{bail, Result};
-use cua_driver_core::desktop_state::{desktop, Dispatch};
+use cua_driver_core::desktop_state::{desktop, Dispatch, Worker};
+use cua_driver_core::os_backend::with_foreground;
 use std::collections::HashSet;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -39,10 +40,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::foreground_error::{restores_previous, ForegroundNotRestored, TypingTurn};
+use crate::unfocused_text::UnfocusedTextProbe;
 use crate::win32::edit::{is_edit_class, ES_READONLY};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
 use cua_driver_core::pacing;
-use cua_driver_core::unfocused_text::UnfocusedTextProbe;
 
 // ── XAML / UWP host detection ────────────────────────────────────────────────
 //
@@ -1158,134 +1159,172 @@ fn with_confirmed_foreground<T>(
     focus: impl FnOnce() -> Result<()>,
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
 ) -> Result<T> {
-    let previous = unsafe { GetForegroundWindow() };
-    let worker = crate::focus::begin(target, previous, true)?;
-    if worker.first && previous != target {
-        let _ = unsafe { crate::input::force_foreground_assisted(target) };
-    }
-    if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
-        let actual = unsafe { GetForegroundWindow() };
-        refuse_foreground!(
-            "Windows did not confirm exact target HWND {:?} for {operation} \
+    with_foreground(
+        || ConfirmedForeground::acquire(target, operation),
+        |front| front.run_turn(target, operation, focus, body),
+    )
+}
+
+/// The target in front, its thread active. Dropping it gives the front back,
+/// unless the turn chose to leave it.
+struct ConfirmedForeground {
+    worker: Worker,
+    target: ForegroundTarget,
+}
+
+impl ConfirmedForeground {
+    fn acquire(target: HWND, operation: &str) -> Result<Self> {
+        let previous = unsafe { GetForegroundWindow() };
+        let worker = crate::focus::begin(target, previous, true)?;
+        if worker.first && previous != target {
+            let _ = unsafe { crate::input::force_foreground_assisted(target) };
+        }
+        if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
+            let actual = unsafe { GetForegroundWindow() };
+            refuse_foreground!(
+                "Windows did not confirm exact target HWND {:?} for {operation} \
              within 500 ms (actual foreground HWND {:?}). Windows refused the foreground \
              change, usually because another window holds the foreground lock; no input \
              was sent. Retry, or use background delivery where the target accepts it.",
-            target.0,
-            actual.0
-        );
-    }
-    // Focus and input both need the target's queue to be active, not just
-    // the foreground pointer. Confirm it without attaching.
-    if !wait_for_thread_activation(target, Duration::from_millis(500)) {
-        let error = activation_not_processed_error(target, target, operation);
-        return Err(error);
-    }
-
-    let Some(foreground_target) = crate::win32::capture_foreground_target(target.0 as usize as u64)
-    else {
-        refuse_foreground!(
-            "exact target HWND {:?} disappeared before {operation}; \
-             no input was sent",
-            target.0
-        );
-    };
-
-    let mut attachment: Option<InputQueueAttachment> = None;
-    let mut turn = TypingTurn::NotSent;
-    let mut result = (|| {
-        // Confirm exact target foreground before `focus()` so any nested
-        // click fallback inside `focus_cached_element_for_foreground` can
-        // reuse this active foreground guard in `Phase::Holding`.
-        worker.validate(|| {
-            if unsafe { GetForegroundWindow() } != target || !thread_activation_processed(target) {
-                refuse_foreground!("target lost foreground before element focus");
-            }
-            Ok(())
-        })?;
-        focus()?;
-        let deadline = Dispatch::current().limit(Instant::now() + Duration::from_millis(250));
-        let actual = desktop()
-            .until(deadline, |_| {
-                let actual = unsafe { GetForegroundWindow() };
-                foreground_matches_target_or_owned_window(foreground_target, actual.0 as u64)
-                    .then_some(actual)
-            })
-            .unwrap_or_default();
-        if !foreground_matches_target_or_owned_window(foreground_target, actual.0 as usize as u64) {
-            refuse_foreground!(
-                "exact target HWND {:?} or a verified same-process \
-                 owned window was not foreground while preparing {operation} \
-                 (actual foreground HWND {:?}); no input was sent",
                 target.0,
                 actual.0
             );
         }
-        // The focus step may have moved the foreground to an owned window;
-        // that window's thread must also have processed its activation before
-        // the queue is shared (see `thread_activation_processed`).
-        if !wait_for_thread_activation(actual, Duration::from_millis(500)) {
-            return Err(activation_not_processed_error(target, actual, operation));
+        // Focus and input both need the target's queue to be active, not just
+        // the foreground pointer. Confirm it without attaching.
+        if !wait_for_thread_activation(target, Duration::from_millis(500)) {
+            let error = activation_not_processed_error(target, target, operation);
+            return Err(error);
         }
-        // Attach before inserting anything: attaching resets the shared key
-        // state, which must not race with modifiers the body is about to send.
-        worker.validate(|| {
-            let ready = unsafe { GetForegroundWindow() } == actual
-                && thread_activation_processed(actual)
-                && foreground_matches_target_or_owned_window(foreground_target, actual.0 as u64);
-            if !ready {
-                refuse_foreground!("target changed during queue attachment");
-            }
-            Ok(())
-        })?;
-        attachment = InputQueueAttachment::attach(actual);
-        body(attachment.as_ref(), foreground_target, &mut turn)
-    })();
 
-    if cua_driver_core::desktop_state::DesktopMode::foreground() {
-        // No pending handback can redirect a queued event. Text still
-        // verifies each paced unit and retains its own partial-send error.
-        return result;
+        let Some(captured) = crate::win32::capture_foreground_target(target.0 as usize as u64)
+        else {
+            refuse_foreground!(
+                "exact target HWND {:?} disappeared before {operation}; \
+             no input was sent",
+                target.0
+            );
+        };
+        Ok(Self {
+            worker,
+            target: captured,
+        })
     }
 
-    // Keep the target foreground until its thread has read every inserted
-    // event; restoring earlier hands the unread tail to another window (#4477).
-    // Paced text already saw each unit read, so it skips the final drain.
-    if result.is_ok() && turn != TypingTurn::Drained {
-        turn = match attachment.as_ref() {
-            Some(attachment) if attachment.wait_for_drain(Duration::from_secs(2)) => {
-                TypingTurn::Drained
+    fn run_turn<T>(
+        &self,
+        target: HWND,
+        operation: &str,
+        focus: impl FnOnce() -> Result<()>,
+        body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
+    ) -> Result<T> {
+        let (worker, foreground_target) = (&self.worker, self.target);
+        let mut attachment: Option<InputQueueAttachment> = None;
+        let mut turn = TypingTurn::NotSent;
+        let mut result = (|| {
+            // Confirm exact target foreground before `focus()` so any nested
+            // click fallback inside `focus_cached_element_for_foreground` can
+            // reuse this active foreground guard in `Phase::Holding`.
+            worker.validate(|| {
+                if unsafe { GetForegroundWindow() } != target
+                    || !thread_activation_processed(target)
+                {
+                    refuse_foreground!("target lost foreground before element focus");
+                }
+                Ok(())
+            })?;
+            focus()?;
+            let deadline = Dispatch::current().limit(Instant::now() + Duration::from_millis(250));
+            let actual = desktop()
+                .until(deadline, |_| {
+                    let actual = unsafe { GetForegroundWindow() };
+                    foreground_matches_target_or_owned_window(foreground_target, actual.0 as u64)
+                        .then_some(actual)
+                })
+                .unwrap_or_default();
+            if !foreground_matches_target_or_owned_window(
+                foreground_target,
+                actual.0 as usize as u64,
+            ) {
+                refuse_foreground!(
+                    "exact target HWND {:?} or a verified same-process \
+                 owned window was not foreground while preparing {operation} \
+                 (actual foreground HWND {:?}); no input was sent",
+                    target.0,
+                    actual.0
+                );
             }
-            Some(attachment) => {
-                // Same evidence as a stalled text unit: whether the target
-                // thread still answers messages (busy in its own handler vs.
-                // waiting on input it never gets) and where its focus is.
-                let actual = unsafe { GetForegroundWindow() };
-                result = Err(ForegroundError::Stalled(format!(
-                    "Windows did not confirm that the target read the \
+            // The focus step may have moved the foreground to an owned window;
+            // that window's thread must also have processed its activation before
+            // the queue is shared (see `thread_activation_processed`).
+            if !wait_for_thread_activation(actual, Duration::from_millis(500)) {
+                return Err(activation_not_processed_error(target, actual, operation));
+            }
+            // Attach before inserting anything: attaching resets the shared key
+            // state, which must not race with modifiers the body is about to send.
+            worker.validate(|| {
+                let ready = unsafe { GetForegroundWindow() } == actual
+                    && thread_activation_processed(actual)
+                    && foreground_matches_target_or_owned_window(
+                        foreground_target,
+                        actual.0 as u64,
+                    );
+                if !ready {
+                    refuse_foreground!("target changed during queue attachment");
+                }
+                Ok(())
+            })?;
+            attachment = InputQueueAttachment::attach(actual);
+            body(attachment.as_ref(), foreground_target, &mut turn)
+        })();
+
+        if cua_driver_core::desktop_state::DesktopMode::foreground() {
+            // No pending handback can redirect a queued event. Text still
+            // verifies each paced unit and retains its own partial-send error.
+            return result;
+        }
+
+        // Keep the target foreground until its thread has read every inserted
+        // event; restoring earlier hands the unread tail to another window (#4477).
+        // Paced text already saw each unit read, so it skips the final drain.
+        if result.is_ok() && turn != TypingTurn::Drained {
+            turn = match attachment.as_ref() {
+                Some(attachment) if attachment.wait_for_drain(Duration::from_secs(2)) => {
+                    TypingTurn::Drained
+                }
+                Some(attachment) => {
+                    // Same evidence as a stalled text unit: whether the target
+                    // thread still answers messages (busy in its own handler vs.
+                    // waiting on input it never gets) and where its focus is.
+                    let actual = unsafe { GetForegroundWindow() };
+                    result = Err(ForegroundError::Stalled(format!(
+                        "Windows did not confirm that the target read the \
                      {operation} input within 2000 ms. It was inserted and may still appear in \
                      the target. Nothing was retried; inspect the target before repeating it. \
                      Foreground window now: {fg}. {detail}",
-                    fg = window_label(actual),
-                    detail = attachment.stall_detail(actual),
-                ))
-                .into());
-                TypingTurn::Undrained
-            }
-            None => {
-                sleep(Duration::from_millis(40));
-                TypingTurn::Settled
-            }
-        };
+                        fg = window_label(actual),
+                        detail = attachment.stall_detail(actual),
+                    ))
+                    .into());
+                    TypingTurn::Undrained
+                }
+                None => {
+                    sleep(Duration::from_millis(40));
+                    TypingTurn::Settled
+                }
+            };
+        }
+        drop(attachment);
+        if !restores_previous(turn) {
+            worker.leave_focus(
+                "Windows lost the foreground or did not confirm the input queue drained",
+            );
+            // Marked even when the target was already in front: a caller that
+            // fronted it (browser setup) must not restore its own prior window.
+            return result.map_err(|error| ForegroundNotRestored { error, turn }.into());
+        }
+        result
     }
-    drop(attachment);
-    if !restores_previous(turn) {
-        worker
-            .leave_focus("Windows lost the foreground or did not confirm the input queue drained");
-        // Marked even when the target was already in front: a caller that
-        // fronted it (browser setup) must not restore its own prior window.
-        return result.map_err(|error| ForegroundNotRestored { error, turn }.into());
-    }
-    result
 }
 
 /// Unassigned virtual key used as a harmless input-drain sentinel (the same

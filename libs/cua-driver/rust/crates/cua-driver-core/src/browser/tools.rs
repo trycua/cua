@@ -352,19 +352,7 @@ impl BrowserTool {
             if refusal.code != Code::BackgroundUnavailable {
                 return ToolResult::from(refusal);
             }
-            crate::os_backend::Refusal::background(
-                refusal.code.as_str(),
-                format!("browser_prepare refused: {}", refusal.message),
-                refusal.message.clone(),
-                json!({"status":"refused", "refusal":refusal}),
-            )
-            .with(
-                "suggestion",
-                "Not blocked: use get_window_state on this window and act through the \
-                 accessibility tree (set_value, click by element token). Use \
-                 delivery_mode:\"foreground\" only if that fails and nobody is using the screen.",
-            )
-            .into()
+            crate::wire::browser_not_prepared(&refusal)
         })?;
         let (action, done, bound, next) = match prepared {
             Prepared::Already => (

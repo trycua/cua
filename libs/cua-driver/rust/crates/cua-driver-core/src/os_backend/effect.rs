@@ -9,7 +9,6 @@ use crate::{
     desktop_state::{desktop, DesktopSnapshot},
     engine::activate::Activation,
 };
-use std::future::Future;
 use std::time::{Duration, Instant};
 
 /// Something the OS will announce, armed before the act that causes it so that
@@ -91,11 +90,11 @@ impl Foreground for Activation {
 
 /// Run `body` while `acquire`'s guard holds the foreground. The guard is
 /// dropped on every way out of `body`.
-pub async fn with_foreground<G, T, E>(
-    acquire: impl Future<Output = Result<G, E>>,
+pub fn with_foreground<G, T, E>(
+    acquire: impl FnOnce() -> Result<G, E>,
     body: impl FnOnce(&G) -> Result<T, E>,
 ) -> Result<T, E> {
-    let guard = acquire.await?;
+    let guard = acquire()?;
     body(&guard)
 }
 
@@ -153,8 +152,8 @@ mod tests {
         assert_eq!((silent, waits.get()), (Ok(None), 0));
     }
 
-    #[tokio::test]
-    async fn the_foreground_is_given_back_after_the_body_even_when_it_fails() {
+    #[test]
+    fn the_foreground_is_given_back_after_the_body_even_when_it_fails() {
         let order = RefCell::new(Vec::new());
         struct Guard<'a>(&'a RefCell<Vec<&'static str>>);
         impl Drop for Guard<'_> {
@@ -162,19 +161,18 @@ mod tests {
                 self.0.borrow_mut().push("release");
             }
         }
-        let run = async |fails: bool| {
-            with_foreground(async { Ok(Guard(&order)) }, |_| {
-                order.borrow_mut().push("body");
-                (!fails).then_some(1).ok_or("failed")
-            })
-            .await
+        let run = |fails: bool| {
+            with_foreground(
+                || Ok(Guard(&order)),
+                |_| {
+                    order.borrow_mut().push("body");
+                    (!fails).then_some(1).ok_or("failed")
+                },
+            )
         };
-        assert_eq!((run(false).await, run(true).await), (Ok(1), Err("failed")));
+        assert_eq!((run(false), run(true)), (Ok(1), Err("failed")));
         assert_eq!(*order.borrow(), ["body", "release", "body", "release"]);
-        let refused = with_foreground(async { Err::<(), _>("busy") }, |_| -> Result<(), _> {
-            panic!()
-        })
-        .await;
+        let refused = with_foreground(|| Err::<(), _>("busy"), |_| -> Result<(), _> { panic!() });
         assert_eq!(refused, Err("busy"));
     }
 }

@@ -8,8 +8,8 @@
 use crate::{
     accessibility::Frame,
     os_backend::{
-        AppList, Display, Distorted, KillFault, Monitor, Pid, Pointer, PointerSource, Terminated,
-        WindowDetail, WindowInventory, WindowRecord,
+        AppList, CursorAnswer, Display, Distorted, KillFault, Monitor, Pid, Pointer, PointerSource,
+        Terminated, WindowDetail, WindowInventory, WindowRecord,
     },
     protocol::ToolResult,
 };
@@ -17,19 +17,29 @@ use cua_driver_contract::{AgentOverlayCapture, Platform, WindowKind};
 use serde_json::{json, Value};
 
 mod activate;
+mod delivered;
 mod focus_guard;
 mod frame;
+mod input_fault;
 mod launch;
 mod observe;
+mod permissions;
 pub(crate) use activate::{activate_fault, activation};
+pub(crate) use delivered::delivered;
 pub use focus_guard::{FocusGuardReport, SameAppWindow};
 pub(crate) use frame::frame_fault;
+pub(crate) use input_fault::{blocked, input_fault, withheld};
 pub(crate) use launch::{launch_fault, launch_refused, launched};
 pub use observe::non_ax_escalation;
+#[cfg(test)]
+pub(crate) use observe::page_pending;
 pub(crate) use observe::{
-    focused_row, no_tree, nothing_read, page_pending, pixel_frame_fault, preamble, shot_failure,
-    unanswered_walk, walk, window_facts, window_fault, FrameFailure, Shortfall, Timings,
+    closing, desktop_failed, desktop_image, focused_row, nothing_read, pixel_frame_fault,
+    shot_failure, silent_tree, unanswered_walk, window_facts, window_fault, FrameFailure,
+    ResponseParts, Shortfall, Timings,
 };
+
+pub use permissions::permissions;
 
 fn answer(text: impl Into<String>, facts: Value) -> ToolResult {
     let result = ToolResult::text(text);
@@ -37,6 +47,58 @@ fn answer(text: impl Into<String>, facts: Value) -> ToolResult {
         result
     } else {
         result.with_structured(facts)
+    }
+}
+
+/// The window's browser took no DevTools connection in the background.
+pub(crate) fn browser_not_prepared(refusal: &crate::browser::BrowserRefusal) -> ToolResult {
+    let text = format!("browser_prepare refused: {}", refusal.message);
+    let facts = json!({
+        "code": refusal.code.as_str(),
+        "effect": "refused",
+        "status": "refused",
+        "refusal": refusal,
+        "escalation": {"recommended": "foreground", "reason": refusal.message},
+        "suggestion": "Not blocked: use get_window_state on this window and act through the \
+                       accessibility tree (set_value, click by element token). Use \
+                       delivery_mode:\"foreground\" only if that fails and nobody is using the \
+                       screen.",
+    });
+    ToolResult::error(text).with_structured(facts)
+}
+
+/// What a cursor control changed or found.
+pub(crate) fn cursor(answered: CursorAnswer) -> ToolResult {
+    match answered {
+        CursorAnswer::Updated {
+            session,
+            label,
+            enabled,
+        } => {
+            let mut facts = json!({"session": session});
+            if let Some(label) = label {
+                facts["badge"] = json!({"show_session_label": label});
+            }
+            if let Some(enabled) = enabled {
+                facts["enabled"] = json!(enabled);
+            }
+            answer(format!("Updated cursor for session '{session}'."), facts)
+        }
+        CursorAnswer::State {
+            session,
+            enabled,
+            label,
+            position,
+        } => {
+            let facts = json!({
+                "session": session,
+                "enabled": enabled,
+                "position": position.map(|(x, y)| json!({"x": x, "y": y})),
+                "badge": {"show_session_label": label},
+            });
+            let text = format!("Agent cursor state for session '{session}'.");
+            answer(text, facts)
+        }
     }
 }
 
@@ -582,7 +644,9 @@ mod tests {
 
     #[test]
     fn a_display_that_stays_off_is_a_typed_refusal() {
-        let (text, facts) = wire(Refusal::DisplayAsleep("display_asleep: off".into()));
+        let (text, facts) = wire(Refusal::Withheld(
+            crate::os_backend::Withheld::DisplayAsleep("display_asleep: off".into()),
+        ));
         assert_eq!(
             (&facts["code"], &facts["status"]),
             (&json!("display_asleep"), &json!("refused"))

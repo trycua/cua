@@ -33,33 +33,6 @@ pub fn input_may_have_landed(error: &anyhow::Error) -> bool {
     error.is::<InputMayHaveLanded>()
 }
 
-/// The outcome of an action whose effect the caller reads back from the UI
-/// before deciding anything. One that failed after it was sent may have
-/// acted, so it counts as sent and the readback decides; a refusal there
-/// would hide what it did. Other errors are returned.
-pub fn action_sent<T>(result: Result<T>) -> Result<()> {
-    match result {
-        Ok(_) => Ok(()),
-        Err(error) if input_may_have_landed(&error) => {
-            tracing::debug!("action may have acted, reading it back: {error:#}");
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn an_action_that_may_have_acted_is_read_back_not_refused() {
-    let sent = anyhow::Error::new(InputMayHaveLanded(
-        "doAction failed: raised after acting".into(),
-    ));
-    assert!(action_sent(Err::<(), _>(sent.context("the exact checkbox action"))).is_ok());
-    assert!(action_sent(Ok(("click".to_owned(), false, false))).is_ok());
-    let unsent = action_sent(Err::<(), _>(anyhow::anyhow!("no Action interface")));
-    assert_eq!(unsent.unwrap_err().to_string(), "no Action interface");
-}
-
 /// Stable address on one AT-SPI bus connection, including the owning frame.
 /// Unique bus names prevent a restarted process from reusing an observed path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -560,10 +533,7 @@ pub fn unlisted_window_note(pid: u32) -> Option<String> {
 /// success.
 pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
     if let Some(observed) = cache::cached_element(pid, None, idx) {
-        return TokenElement::new(idx, observed, false).act(
-            |object| native::perform_action_ref(crate::input::Request::default(), object),
-            |idx| native::perform_action(pid, idx),
-        );
+        return perform_action_observed(crate::input::Request::default(), &observed);
     }
     native::perform_action(pid, idx)
 }
@@ -575,44 +545,26 @@ pub fn perform_action_observed(
     req: crate::input::Request<'_>,
     element: &cache::CachedElement,
 ) -> Result<(String, bool, bool)> {
-    let Some(object_ref) = element.object_ref.as_ref() else {
-        return Err(
-            native::CachedElementGone("observed element has no D-Bus address".into()).into(),
-        );
-    };
-    native::perform_action_ref(req, object_ref)
+    native::perform_action_ref(req, element.object()?)
 }
 
 /// Whether the exact object a snapshot observed is on screen right now
 /// (its own state set carries `Showing`). Never re-walks.
 pub fn element_showing_observed(element: &cache::CachedElement) -> Result<bool> {
-    let Some(object_ref) = element.object_ref.as_ref() else {
-        return Err(
-            native::CachedElementGone("observed element has no D-Bus address".into()).into(),
-        );
-    };
-    native::element_showing_ref(object_ref)
+    native::element_showing_ref(element.object()?)
 }
 
 /// Whether the exact object a snapshot observed is enabled right now. `None`
 /// when it exposes no state set. Never re-walks.
 pub fn element_enabled_observed(element: &cache::CachedElement) -> Result<Option<bool>> {
-    let Some(object_ref) = element.object_ref.as_ref() else {
-        return Err(
-            native::CachedElementGone("observed element has no D-Bus address".into()).into(),
-        );
-    };
-    native::element_enabled_ref(object_ref)
+    native::element_enabled_ref(element.object()?)
 }
 
 /// Give an indexed AT-SPI element keyboard focus without activating its window.
 pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
     if let Some(observed) = cache::cached_element(pid, None, idx) {
-        return focus_token(
-            crate::input::Request::default(),
-            pid,
-            &TokenElement::new(idx, observed, false),
-        );
+        let observed = TokenElement::new(idx, observed);
+        return focus_token(crate::input::Request::default(), &observed);
     }
     native::focus_element(crate::input::Request::default(), pid, idx)
 }
@@ -863,46 +815,6 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
     native::focused_control(pid)
 }
 
-pub fn get_element_bounds(pid: u32, idx: usize) -> Result<(i32, i32, u32, u32)> {
-    if let Some(bounds) = cached_bounds(pid, None, idx) {
-        return Ok(bounds);
-    }
-    native::get_element_bounds(pid, idx)
-}
-
-pub fn get_element_bounds_for_window(
-    pid: u32,
-    xid: u64,
-    idx: usize,
-) -> Result<(i32, i32, u32, u32)> {
-    if let Some(bounds) = cached_bounds(pid, Some(xid), idx) {
-        return Ok(bounds);
-    }
-    native::get_element_bounds_for_window(pid, xid, idx)
-}
-
-/// Bounds for element `idx` from the last snapshot of (pid, xid): the frame
-/// the snapshot recorded, or — when the snapshot ran out of bounds budget —
-/// one `GetExtents` on the cached object identity. `None` only when the
-/// snapshot never saw the element (or the object is gone), in which case the
-/// caller re-walks.
-fn cached_bounds(pid: u32, xid: Option<u64>, idx: usize) -> Option<(i32, i32, u32, u32)> {
-    let element = cache::cached_element(pid, xid, idx)?;
-    if let Some(bounds) = element.bounds {
-        return Some(bounds);
-    }
-    let object_ref = element.object_ref.as_ref()?;
-    match native::element_bounds_ref(object_ref, pid, xid.unwrap_or(0), element.in_web_content) {
-        Ok(bounds) => Some(bounds),
-        Err(error) => {
-            tracing::debug!(
-                "cached element {idx} (pid {pid}) bounds lookup failed, re-resolving: {error:#}"
-            );
-            None
-        }
-    }
-}
-
 pub use native::{is_window_membership_unproven, require_window_element, WindowElement};
 
 /// Whether `get_window_state` may bind this snapshot's elements to window
@@ -913,82 +825,39 @@ pub fn snapshot_binds_window(pid: u32, xid: u64, window_scoped: bool, trusted: b
 
 /// The element an element token names, carried from token resolution to the
 /// action. Every action addresses `observed`, the object the token's own
-/// snapshot saw, never the index in another snapshot of the process.
+/// snapshot saw: one that is gone is [`native::CachedElementGone`], a stale
+/// token, and never another element at the same index.
 #[derive(Clone, Debug)]
 pub struct TokenElement {
-    /// Position in the token's snapshot, for messages and re-resolution.
+    /// Position in the token's snapshot, for messages.
     pub index: usize,
     pub observed: cache::CachedElement,
-    /// Where no window proof applies (X11, Hyprland, compositors without a
-    /// GNOME Shell), an action whose observed object fails re-resolves
-    /// `index` in a fresh application walk, as before. After a window proof
-    /// it never does, so a gone object is a stale token.
-    pub may_reresolve: bool,
 }
 
 impl TokenElement {
-    pub fn new(index: usize, observed: cache::CachedElement, window_scoped: bool) -> Self {
-        Self {
-            index,
-            observed,
-            may_reresolve: !window_scoped,
-        }
+    pub fn new(index: usize, observed: cache::CachedElement) -> Self {
+        Self { index, observed }
     }
 
-    /// The D-Bus object every token action addresses first.
+    /// The D-Bus object every token action addresses.
     pub fn object(&self) -> Result<&native::ObjectRef> {
-        self.observed.object_ref.as_ref().ok_or_else(|| {
-            native::CachedElementGone("observed element has no D-Bus address".into()).into()
-        })
-    }
-
-    /// Act on the observed object. When that fails, re-resolve the index with
-    /// `by_index` only if `may_reresolve` allows it.
-    fn act<T>(
-        &self,
-        on_object: impl FnOnce(&native::ObjectRef) -> Result<T>,
-        by_index: impl FnOnce(usize) -> Result<T>,
-    ) -> Result<T> {
-        let error = match self.object().and_then(on_object) {
-            Ok(done) => return Ok(done),
-            Err(error) => error,
-        };
-        // Input that may have landed is never sent again by index, and a Qt
-        // single-line field's refusal is the observed widget's own answer.
-        if !self.may_reresolve
-            || input_may_have_landed(&error)
-            || error.is::<native::QtLineEditSetsText>()
-        {
-            return Err(error);
-        }
-        tracing::debug!(
-            "observed element {} action failed, re-resolving: {error:#}",
-            self.index
-        );
-        by_index(self.index)
+        self.observed.object()
     }
 }
 
 /// Give the token's element keyboard focus without activating its window.
-pub fn focus_token(req: crate::input::Request<'_>, pid: u32, token: &TokenElement) -> Result<bool> {
-    token.act(
-        |object| native::focus_element_ref(req, object),
-        |idx| native::focus_element(req, pid, idx),
-    )
+pub fn focus_token(req: crate::input::Request<'_>, token: &TokenElement) -> Result<bool> {
+    native::focus_element_ref(req, token.object()?)
 }
 
-/// Write `text` into `token`, returning the exact accessible written (including
-/// when `token` re-resolved by index) and its pre-write snapshot for read-back.
+/// Write `text` into `token`, returning the exact accessible written and its
+/// pre-write snapshot for read-back.
 pub(crate) fn type_into_token_target(
     req: crate::input::Request<'_>,
-    pid: u32,
     token: &TokenElement,
     text: &str,
 ) -> Result<WrittenEditable> {
-    token.act(
-        |object| native::type_into_editable_ref_target(req, object, text),
-        |idx| native::type_into_editable_at_target(req, pid, idx, text),
-    )
+    native::type_into_editable_ref_target(req, token.object()?, text)
 }
 
 /// Poll the written accessible briefly and classify whether `text` landed.
@@ -1044,24 +913,14 @@ pub(crate) fn read_readback_ref(
 /// Return the exact option label when a selection was made. The match
 /// can ignore case and surrounding space, but its readback must compare
 /// against the option that was actually chosen. Plain edits stay exact.
-pub(crate) fn write_token_value(
-    pid: u32,
-    token: &TokenElement,
-    value: &str,
-) -> Result<Option<String>> {
-    token
-        .act(
-            |object| match native::set_value_ref(object, value) {
-                // A missing value route is the element's own answer, not a
-                // failure to reach it, so it is never re-resolved.
-                Err(error) if native::is_no_value_route(&error) => {
-                    Ok(select_option(object, value).unwrap_or(Err(error)).map(Some))
-                }
-                done => done.map(|()| Ok(None)),
-            },
-            |idx| Ok(native::set_value(pid, idx, value).map(|()| None)),
-        )
-        .and_then(|done| done)
+pub(crate) fn write_token_value(token: &TokenElement, value: &str) -> Result<Option<String>> {
+    let object = token.object()?;
+    match native::set_value_ref(object, value) {
+        Err(error) if native::is_no_value_route(&error) => {
+            select_option(object, value).unwrap_or(Err(error)).map(Some)
+        }
+        done => done.map(|()| None),
+    }
 }
 
 /// The open popup of the token's combo box: activate the option `value`
@@ -1083,7 +942,7 @@ pub fn read_value_token(token: &TokenElement) -> Option<String> {
 }
 
 /// Screen bounds of the token's element: the frame its snapshot recorded, or
-/// one `GetExtents` on the observed object.
+/// what the observed object says now.
 pub fn token_bounds(
     pid: u32,
     xid: Option<u64>,
@@ -1092,20 +951,24 @@ pub fn token_bounds(
     if let Some(bounds) = token.observed.bounds {
         return Ok(bounds);
     }
-    token.act(
-        |object| {
-            native::element_bounds_ref(object, pid, xid.unwrap_or(0), token.observed.in_web_content)
-        },
-        |idx| match xid {
-            Some(xid) => native::get_element_bounds_for_window(pid, xid, idx),
-            None => native::get_element_bounds(pid, idx),
-        },
-    )
+    let object = token.object()?;
+    let read =
+        native::element_bounds_ref(object, pid, xid.unwrap_or(0), token.observed.in_web_content);
+    match read {
+        // Some frames can only be placed from the tree around the element.
+        Err(error) if !error.is::<native::CachedElementGone>() => {
+            tracing::debug!(
+                "element [{}] needs a walk for its bounds: {error:#}",
+                token.index
+            );
+            let observed = WindowElement::Identity(token.observed.identity.clone());
+            native::element_bounds(pid, xid, &observed)
+        }
+        read => read,
+    }
 }
 
-/// Scroll the token's element. A fresh walk finds it by its observed
-/// identity; only where `may_reresolve` allows it does a gone identity fall
-/// back to the index.
+/// Scroll the token's element, which a fresh walk finds by its identity.
 pub fn scroll_token(
     pid: u32,
     token: &TokenElement,
@@ -1114,13 +977,7 @@ pub fn scroll_token(
     by: cua_driver_contract::ScrollBy,
 ) -> Result<ScrollProgress> {
     let observed = WindowElement::Identity(token.observed.identity.clone());
-    match native::scroll_element(pid, &observed, direction, amount, by) {
-        Err(error) if token.may_reresolve && error.is::<native::CachedElementGone>() => {
-            let index = WindowElement::Index(token.index);
-            native::scroll_element(pid, &index, direction, amount, by)
-        }
-        result => result,
-    }
+    native::scroll_element(pid, &observed, direction, amount, by)
 }
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
@@ -1482,82 +1339,17 @@ mod budget_tests {
 }
 
 #[cfg(test)]
-mod token_dispatch_tests {
-    use super::*;
-
-    fn token(window_scoped: bool) -> TokenElement {
-        let path = "/window_b/text";
-        TokenElement::new(
-            3,
-            cache::CachedElement {
-                key: 0,
-                identity: AtspiIdentity {
-                    bus_name: ":1.42".into(),
-                    path: path.into(),
-                    frame_bus_name: ":1.42".into(),
-                    frame_path: "/frame".into(),
-                },
-                object_ref: Some(native::ObjectRef {
-                    bus: ":1.42".into(),
-                    path: path.into(),
-                }),
-                role: "text".into(),
-                disabled: false,
-                in_web_content: false,
-                bounds: None,
-            },
-            window_scoped,
-        )
-    }
-
-    fn gone(_: &native::ObjectRef) -> Result<String> {
-        Err(native::CachedElementGone("cached element is gone".into()).into())
-    }
-
-    #[test]
-    fn stale_kwin_token_cannot_cross_into_the_first_application_window() {
-        // A precedes B in the application walk, but B was first in its snapshot.
-        let (a, b) = (0, 1);
-        let belongs = |element, frame: Option<usize>| {
-            native::window_element_membership(element, frame, || frame.is_some())
-        };
-        assert!(belongs(None, Some(b)).is_err());
-        assert!(belongs(Some(a), Some(b)).is_err());
-        assert!(belongs(Some(b), None).is_err());
-        belongs(Some(b), Some(b)).unwrap();
-        let error = token(true)
-            .act(gone, |idx| {
-                panic!("stale window B token targeted window A at index {idx}")
-            })
-            .unwrap_err();
-        assert!(error.is::<native::CachedElementGone>());
-    }
-
-    #[test]
-    fn input_that_may_have_landed_is_never_re_sent_by_index() {
-        let sent = |_: &native::ObjectRef| -> Result<String> {
-            Err(InputMayHaveLanded("EditableText.InsertText did not answer in time".into()).into())
-        };
-        let error = token(false)
-            .act(sent, |_| panic!("re-sent input that may have landed"))
-            .unwrap_err();
-        assert!(input_may_have_landed(&error));
-        // A failure before anything was sent still re-resolves.
-        let retried = token(false).act(gone, |_| Ok("by index".to_owned()));
-        assert_eq!(retried.unwrap(), "by index");
-    }
-
-    #[test]
-    fn an_unproven_session_re_resolves_only_after_the_observed_object_fails() {
-        let unproven = token(false);
-        let reresolved = unproven.act(gone, |idx| Ok(format!("index {idx}")));
-        assert_eq!(reresolved.unwrap(), "index 3");
-        let observed = unproven.act(
-            |object| Ok(object.path.clone()),
-            |_| panic!("re-resolved after the observed object answered"),
-        );
-        assert_eq!(observed.unwrap(), "/window_b/text");
-    }
+#[test]
+fn a_token_in_another_or_no_window_proves_no_membership() {
+    // A precedes B in the application walk, but B was first in its snapshot.
+    let (a, b) = (0, 1);
+    let belongs = |element, frame: Option<usize>| {
+        native::window_element_membership(element, frame, || frame.is_some())
+    };
+    assert!(belongs(None, Some(b)).is_err());
+    assert!(belongs(Some(a), Some(b)).is_err());
+    assert!(belongs(Some(b), None).is_err());
+    belongs(Some(b), Some(b)).unwrap();
 }
 
 #[cfg(test)]

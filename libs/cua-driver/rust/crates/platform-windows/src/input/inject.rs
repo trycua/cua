@@ -34,6 +34,7 @@ use crate::focus::{ForegroundHold, FOREGROUND_HOLDS};
 use anyhow::{bail, Result};
 use core::ffi::c_void;
 use cua_driver_core::desktop_state::{desktop, Dispatch};
+use cua_driver_core::drag_path::DragPath;
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
@@ -851,13 +852,10 @@ fn stroke(
     dispatch.admit()?;
     send(POINTER_FLAG_DOWN | held, from)?;
     let moves = (|| -> Result<()> {
-        for i in 1..=steps {
+        let ends = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+        for (x, y) in DragPath::new(ends(from), ends(to), steps).points() {
             sleep(Duration::from_millis(interval_ms));
-            let t = i as f64 / steps as f64;
-            let point = (
-                from.0 + ((to.0 - from.0) as f64 * t).round() as i32,
-                from.1 + ((to.1 - from.1) as f64 * t).round() as i32,
-            );
+            let point = (x.round() as i32, y.round() as i32);
             dispatch.admit()?;
             send(POINTER_FLAG_UPDATE | held, point)?;
             last = point;

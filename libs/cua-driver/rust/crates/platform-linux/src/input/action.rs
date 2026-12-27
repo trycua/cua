@@ -255,6 +255,82 @@ mod tests {
         assert_eq!(worker().await, Duration::from_millis(800));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_call_holds_the_desktop_until_its_late_cleanup_is_done() {
+        use cua_driver_core::tool::DesktopCall;
+        // niri: call 1 focused its window, then waited in niri past its budget.
+        // Its worker gives focus back afterwards. Desktop typing that started in
+        // between would have focus moved away under it.
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let call_1 = {
+            let events = events.clone();
+            DesktopCall::acquire()
+                .await
+                .unwrap()
+                .scope(spawn_blocking_bounded(
+                    "call 1",
+                    Duration::from_millis(50),
+                    move |req| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        // The next key is refused, but focus still goes back.
+                        assert!(req.admit(|| ()).is_err());
+                        events.lock().unwrap().push("call 1 gave focus back");
+                        Ok(())
+                    },
+                ))
+                .await
+                .unwrap()
+        };
+        assert!(call_1.is_err());
+        DesktopCall::acquire()
+            .await
+            .unwrap()
+            .scope(async { events.lock().unwrap().push("call 2 typed") })
+            .await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["call 1 gave focus back", "call 2 typed"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn input_that_cannot_be_cancelled_never_overlaps_the_next_desktop_action() {
+        use cua_driver_core::tool::DesktopCall;
+        // A wtype child does not read the call's action, and an abandoned XTest
+        // call still sends its releases: a worker whose call timed out, or whose
+        // caller went away, can still send input. That input must not reach
+        // whatever the next desktop action targets.
+        for budget in [50, 60_000] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let worker_events = events.clone();
+            let call = DesktopCall::acquire().await.unwrap();
+            let call_1 = async move {
+                call.scope(spawn_blocking_bounded(
+                    "call 1",
+                    Duration::from_millis(budget),
+                    move |_| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        worker_events.lock().unwrap().push("call 1 typed");
+                        Ok(())
+                    },
+                ))
+                .await
+            };
+            // A 50 ms budget times out; with 60 s the caller is dropped first.
+            let _ = tokio::time::timeout(Duration::from_millis(100), call_1).await;
+            DesktopCall::acquire()
+                .await
+                .unwrap()
+                .scope(async { events.lock().unwrap().push("call 2 typed") })
+                .await;
+            assert_eq!(
+                *events.lock().unwrap(),
+                ["call 1 typed", "call 2 typed"],
+                "budget {budget} ms"
+            );
+        }
+    }
+
     #[test]
     fn an_abandoned_or_expired_action_admits_nothing() {
         let action = Action::new(Duration::from_secs(60));

@@ -8,7 +8,7 @@ use crate::{
     apps,
     ax::{
         bindings::{ax_error_name, focused_element_of_pid},
-        enablement::web_content_pending,
+        enablement::{web_content_pending, web_content_seen},
         exact_target::gather_background_facts_within,
         popup_host::popup_host_window,
         snapshot::AxSnapshot,
@@ -71,7 +71,8 @@ fn look_up(target: WindowTarget) -> Result<WindowDescription, WindowFault> {
             app: Some(seen.app_name),
         }),
         None => Err(WindowFault::NotFound {
-            pid_alive: i32::try_from(target.pid.0).is_ok_and(crate::tools::process_exists),
+            pid_alive: i32::try_from(target.pid.0)
+                .is_ok_and(crate::os::window_target::process_exists),
         }),
     }
 }
@@ -146,6 +147,9 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
         },
     };
     let page = tree.nodes.iter().any(AXNode::is_page_content);
+    if page {
+        web_content_seen(pid);
+    }
     RawTree {
         snapshot: matched.then(|| AxSnapshot::from_nodes(&tree.nodes)),
         markdown: tree.tree_markdown,
@@ -208,7 +212,7 @@ pub(crate) fn background(
     );
     let read =
         !found.lock_probe_timed_out && (found.ipc_stop.is_none() || found.facts.app_unresponsive);
-    let action = crate::tools::window_keyboard_action(BackgroundAction::GenericKey);
+    let action = crate::os::key_scope::window_keyboard_action(BackgroundAction::GenericKey);
     read.then_some((found.facts, action))
 }
 

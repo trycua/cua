@@ -5,13 +5,16 @@ use crate::{
     call::Call,
     delivery::DeliveryMode,
     engine::apps::WindowFilter,
-    os_backend::{ActivateFault, OsBackend, Refusal, WindowInventory, WindowRecord, WindowScope},
+    os_backend::{
+        ActivateFault, OsBackend, OsCapabilities, Refusal, WindowInventory, WindowRecord,
+        WindowScope, Withheld,
+    },
     protocol::ToolResult,
     security_prompt::PromptInput,
     tool_args::{app_filter_matches, parse_typed_input},
     wire,
 };
-use cua_driver_contract::{InvokeMenuInput, Platform};
+use cua_driver_contract::InvokeMenuInput;
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::HashMap};
 
@@ -27,7 +30,7 @@ impl Menu {
     pub(crate) fn parse(
         mut args: Value,
         default_window: impl FnOnce(u32) -> Option<u64>,
-    ) -> Result<Self, Refusal> {
+    ) -> Result<Self, ToolResult> {
         let prompt = PromptInput::from_args(&args);
         let delivery = DeliveryMode::from_args(&args);
         if args["window_id"].is_null() {
@@ -38,7 +41,7 @@ impl Menu {
         }
         let input: InvokeMenuInput = parse_typed_input("invoke_menu", args)?;
         if !(1..=16).contains(&input.path.len()) {
-            return Err(menu_refusal(
+            return Err(menu_path(
                 "invoke_menu: path must contain between 1 and 16 segments",
             ));
         }
@@ -49,7 +52,7 @@ impl Menu {
             .map(|(index, segment)| {
                 let segment = segment.trim();
                 if segment.is_empty() {
-                    Err(menu_refusal(format!(
+                    Err(menu_path(format!(
                         "invoke_menu: path segment {index} is empty"
                     )))
                 } else {
@@ -67,10 +70,8 @@ impl Menu {
     }
 }
 
-pub fn menu_refusal(message: impl Into<String>) -> Refusal {
-    let message = message.into();
-    let refusal = json!({"code": "menu_path_unavailable", "message": message});
-    Refusal::reported(message, json!({"status": "refused", "refusal": refusal}))
+fn menu_path(message: impl Into<String>) -> ToolResult {
+    Refusal::from(Withheld::MenuPath(message.into())).into()
 }
 
 pub struct ActivateWindow {
@@ -88,14 +89,10 @@ impl ActivateWindow {
         }
     }
 
-    pub(crate) fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
+    pub(crate) fn parse(args: &Value, os: &OsCapabilities) -> Result<Self, ToolResult> {
         use crate::tool_args::ArgsExt;
         let pid = match args.get("pid").and_then(Value::as_i64) {
-            Some(pid)
-                if pid > 0
-                    && (platform != Platform::Macos || pid <= i32::MAX as i64)
-                    && pid <= u32::MAX as i64 =>
-            {
+            Some(pid) if (1..=i64::from(u32::MAX)).contains(&pid) && os.addresses(pid as u32, 0) => {
                 pid as u32
             }
             Some(pid) => {
@@ -104,14 +101,12 @@ impl ActivateWindow {
                 ))
                 .with_structured(json!({"code":"bring_to_front_pid_out_of_range","pid":pid})))
             }
-            None if platform == Platform::Linux && args.get("pid").is_none() => 0,
+            None if os.windows_without_pid && args.get("pid").is_none() => 0,
             None => return Err(ToolResult::error("Missing required integer field: pid")),
         };
         let window_id = args.opt_u64("window_id");
         if let Some(value) = args.get("window_id") {
-            if window_id
-                .is_none_or(|id| id == 0 || (platform == Platform::Macos && id > u32::MAX as u64))
-            {
+            if window_id.is_none_or(|id| id == 0 || !os.addresses(0, id)) {
                 return Err(ToolResult::error("bring_to_front: window_id is out of range. Use a window_id from list_windows.").with_structured(json!({
                     "code":"bring_to_front_window_id_out_of_range","pid":pid,"window_id":value,"activated":false,"request_accepted":false
                 })));
@@ -138,10 +133,10 @@ pub(crate) async fn list<B: OsBackend>(
 
 fn inventory<B: OsBackend>(os: &B, filter: &WindowFilter) -> Result<WindowInventory, Refusal> {
     let names = RefCell::new(HashMap::new());
-    let own = std::process::id();
+    let (own, can) = (std::process::id(), os.capabilities());
     let wanted = |pid: u32, app: &str| {
         // The driver's own windows (the agent cursor overlay) are no targets.
-        if pid == own && B::PLATFORM != Platform::Linux {
+        if pid == own && !can.lists_own_windows {
             return false;
         }
         let Some(filter) = &filter.app else {
@@ -165,7 +160,7 @@ fn inventory<B: OsBackend>(os: &B, filter: &WindowFilter) -> Result<WindowInvent
     });
     dense_z(&mut found.windows);
     if let Some(pid) = filter.pid.filter(|_| found.windows.is_empty()) {
-        if B::PLATFORM == Platform::Windows {
+        if can.explains_no_window {
             found.notes.push(wire::no_window_of(pid, os.front_app()));
         }
     }
@@ -206,21 +201,27 @@ mod tests {
 
     #[test]
     fn native_target_width_and_legacy_pid_rules_apply_before_activation() {
-        let parse = |platform, args: Value| ActivateWindow::parse(&args, platform);
+        let parse = |os: &OsCapabilities, args: Value| ActivateWindow::parse(&args, os);
         let window = json!({"pid":42,"window_id":1u64<<32});
-        assert!(parse(Platform::Macos, window.clone()).is_err());
+        assert!(parse(&OsCapabilities::MACOS, window.clone()).is_err());
         assert_eq!(
-            parse(Platform::Windows, window).unwrap().window_id,
+            parse(&OsCapabilities::WINDOWS, window).unwrap().window_id,
             Some(1u64 << 32)
         );
         assert_eq!(
-            parse(Platform::Linux, json!({"window_id":8})).unwrap().pid,
+            parse(&OsCapabilities::LINUX, json!({"window_id":8}))
+                .unwrap()
+                .pid,
             0
         );
-        for os in [Platform::Linux, Platform::Macos, Platform::Windows] {
+        for os in [
+            OsCapabilities::LINUX,
+            OsCapabilities::MACOS,
+            OsCapabilities::WINDOWS,
+        ] {
             for value in [json!(0), json!(-1), json!(null), json!("oops")] {
-                assert!(parse(os, json!({"pid":value})).is_err());
-                assert!(parse(os, json!({"pid":42,"window_id":value})).is_err());
+                assert!(parse(&os, json!({"pid":value})).is_err());
+                assert!(parse(&os, json!({"pid":42,"window_id":value})).is_err());
             }
         }
     }

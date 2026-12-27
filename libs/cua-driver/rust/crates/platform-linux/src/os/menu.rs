@@ -12,7 +12,9 @@ use super::{
 use crate::{
     atspi::native::{invoke_menu_path_in, MenuMustOpen, MenuOpening},
     input::{
-        delivery::BackgroundUnavailable, focus_guard::guarded, focus_report::with_focus_guard,
+        delivery::BackgroundUnavailable,
+        focus_guard::guarded,
+        focus_report::{as_sent, with_focus_guard},
         ForegroundOptions, Request,
     },
     interaction::{session_policy, ForegroundGuard, Front, RestoreMode},
@@ -125,6 +127,8 @@ impl Menus for Native {
         });
         let sent = invoked.map(|()| accepted(ActualDelivery::Foreground));
         let noted = note_action_still_running(sent.map_err(not_invoked), window.pid);
-        tokio::runtime::Handle::current().block_on(noted)
+        let sent = tokio::runtime::Handle::current().block_on(noted)?;
+        front.later(as_sent(&sent));
+        Ok(sent)
     }
 }

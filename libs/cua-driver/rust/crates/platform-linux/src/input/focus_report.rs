@@ -150,6 +150,14 @@ pub(crate) fn with_foreground_report(
     outcome.evidence(EvidenceKind::NativeApiResult, seen)
 }
 
+/// Keep the record of `sent` whatever the foreground guard saw; its notes still
+/// apply. For a menu command: the menus on the way to it are windows that open
+/// and close too, so a window change says nothing about the command.
+pub(crate) fn as_sent(sent: &DeliveryOutcome) -> impl FnOnce(DeliveryOutcome) -> DeliveryOutcome {
+    let record = sent.record.clone();
+    move |judged| DeliveryOutcome { record, ..judged }
+}
+
 /// Say what the background focus guard saw move. What it put back is no news.
 pub(crate) fn with_focus_guard(
     outcome: DeliveryOutcome,
@@ -262,6 +270,39 @@ mod tests {
         let kept = with_foreground_report(read, &elsewhere);
         assert_eq!(kept.record.effect, ActionEffect::Confirmed);
         assert!(kept.notes.is_empty());
+    }
+
+    /// The menus that open on the way to a menu command prove nothing about it.
+    /// The window an element's own action opens does prove that action.
+    #[test]
+    fn a_window_change_confirms_an_element_action_but_no_menu_command() {
+        let sent = DeliveryOutcome::sent(
+            ActionTransport::LinuxAtSpiAction,
+            ActualDelivery::Foreground,
+        );
+        let popup = Some("appeared: popup window 7 (200x300 at 1,2)");
+        let menu_open = ForegroundReport {
+            menu_open: Some(42),
+            ..check(FocusAfter::SamePid, popup, true, false)
+        };
+        let element = with_foreground_report(sent.clone(), &menu_open);
+        assert_eq!(element.record.effect, ActionEffect::Confirmed);
+
+        let sent = sent.evidence(EvidenceKind::NativeApiResult, "AT-SPI accepted it");
+        let elsewhere = check(FocusAfter::Elsewhere, None, false, false);
+        for report in [&menu_open, &elsewhere] {
+            let judged = with_foreground_report(sent.clone(), report);
+            assert_ne!(judged.record.effect, ActionEffect::Unverifiable);
+            let command = as_sent(&sent)(judged);
+            assert_eq!(command.record.effect, ActionEffect::Unverifiable);
+            assert_eq!(command.record.evidence.len(), 1);
+            assert_eq!(command.record.evidence[0].detail, "AT-SPI accepted it");
+            let kept = command
+                .notes
+                .iter()
+                .any(|note| note == notes::MENU_KEEPS_FOCUS);
+            assert_eq!(kept, report.menu_open.is_some());
+        }
     }
 
     #[test]

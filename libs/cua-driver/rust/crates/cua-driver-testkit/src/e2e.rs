@@ -607,7 +607,7 @@ impl CaseSpec {
             let covered_target_refusal = self.delivery == Delivery::Foreground
                 && self.scope == Scope::Window
                 && self.driver_route == DriverRoute::WindowsSendInput
-                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
+                && allowed_codes == &[RefusalCode::TargetOccluded];
             // KWin's input gate takes only points the caller verified, so a
             // foreground pointer gesture addressed by element must refuse
             // before the focus or the pointer moves.
@@ -2767,6 +2767,36 @@ mod tests {
             ),
         ] {
             assert!(gesture(targeting, route, code).is_err());
+        }
+    }
+
+    #[test]
+    fn a_covered_foreground_target_is_refused_as_occluded_without_a_leak() {
+        let drag = |route, code, oracles| {
+            CaseSpec::delivered(
+                "covered-drag",
+                "wpf",
+                "wpf",
+                "drag",
+                Targeting::Px,
+                Delivery::Foreground,
+                Scope::Window,
+                route,
+                oracles,
+            )
+            .expecting_refusal(vec![code])
+            .validate()
+        };
+        let input = DriverRoute::WindowsSendInput;
+        let occluded = RefusalCode::TargetOccluded;
+        let proof = || vec![OracleKind::FixtureState, OracleKind::NoLeakedInput];
+        drag(input, occluded, proof()).expect("a covered target may be declared refused");
+        for (route, code, oracles) in [
+            (input, RefusalCode::ForegroundUnavailable, proof()),
+            (DriverRoute::LinuxXTest, occluded, proof()),
+            (input, occluded, vec![OracleKind::FixtureState]),
+        ] {
+            assert!(drag(route, code, oracles).is_err());
         }
     }
 

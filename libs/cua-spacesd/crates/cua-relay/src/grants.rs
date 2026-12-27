@@ -23,6 +23,10 @@
 //!   spacesd), until the account has been authorized again at its old role
 //!   or the mark outlives every ticket that could predate it.
 //!
+//! Requests and revokes are stamped by one clock that keeps them in order
+//! within a millisecond too ([`Grants::authorize_stamp`],
+//! [`Grants::revoke_stamp`]).
+//!
 //! Both are persisted next to the directory so a relay restart can't
 //! reopen the hole, and both forget entries after the horizon.
 
@@ -302,12 +306,36 @@ impl State {
     }
 }
 
+/// The latest stamps handed out (ms), so that a revoke is never earlier than
+/// a request that began before it, and a request is always later than a
+/// revoke that began before it. The wall clock alone cannot tell the two
+/// apart within one millisecond.
+#[derive(Default)]
+struct Stamps {
+    authorized: u64,
+    revoked: u64,
+}
+
+impl Stamps {
+    fn authorize(&mut self, now: u64) -> u64 {
+        let at = now.max(self.revoked + 1);
+        self.authorized = self.authorized.max(at);
+        at
+    }
+
+    fn revoke(&mut self, now: u64) -> u64 {
+        self.revoked = now.max(self.authorized).max(self.revoked);
+        self.revoked
+    }
+}
+
 /// The store (see the module docs).
 #[derive(Default)]
 pub struct Grants {
     /// The grants file, written off the request path.
     file: StateFile,
     state: Mutex<State>,
+    stamps: Mutex<Stamps>,
     /// Where write failures are counted and reported.
     storage: Arc<Storage>,
 }
@@ -336,8 +364,22 @@ impl Grants {
         Ok(Self {
             file: StateFile::new(Some(path), store::GRANTS, storage.clone()),
             state: Mutex::new(state),
+            stamps: Mutex::default(),
             storage,
         })
+    }
+
+    /// The time (ms) of a request about to be authorized. Take it before
+    /// reading the caller's role: a revoke that starts later is stamped at
+    /// or after it, one that started earlier is stamped before it.
+    pub fn authorize_stamp(&self) -> u64 {
+        self.stamps.lock().expect("stamps").authorize(now_ms())
+    }
+
+    /// The time (ms) of a revoke. Take it after the change of access is in
+    /// the directory: a request stamped later reads the new access.
+    pub fn revoke_stamp(&self) -> u64 {
+        self.stamps.lock().expect("stamps").revoke(now_ms())
     }
 
     /// Whether the grants file is writable: no write failed lately without
@@ -443,9 +485,9 @@ impl Grants {
             .is_some_and(|at| issued.is_none_or(|iat| iat.saturating_mul(1000) <= *at))
     }
 
-    /// Records that `who` was authorized on `machine` as `role`; `at` is
-    /// taken before the role was computed, so a revoke that races the
-    /// request still counts as later.
+    /// Records that `who` was authorized on `machine` as `role`; `at`
+    /// ([`Grants::authorize_stamp`]) is taken before the role was computed,
+    /// so a revoke that races the request still counts as later.
     pub fn record(&self, machine: &str, who: &Identity, role: Role, at: u64) {
         let mut state = self.state.lock().expect("grants");
         let users = state.seen.entry(machine.to_owned()).or_default();
@@ -536,7 +578,8 @@ impl Grants {
     }
 
     /// Marks `user`'s access to `machine` as revoked (or lowered to `now`)
-    /// at `at`. Tickets it holds that may predate this are refused.
+    /// at `at` ([`Grants::revoke_stamp`]). Tickets it holds that may predate
+    /// this are refused.
     pub fn revoke(&self, machine: &str, user: &str, before: u8, now: Option<u8>, at: u64) {
         let mut state = self.state.lock().expect("grants");
         let mark = state
@@ -685,6 +728,35 @@ mod tests {
             format!("Bearer {t2}").parse().unwrap(),
         );
         assert_eq!(tickets_in(&"/media".parse().unwrap(), &multi), vec![t1, t2]);
+    }
+
+    #[test]
+    fn stamps_order_requests_and_revokes_within_one_millisecond() {
+        let mut stamps = Stamps::default();
+        // The clock stands still (or steps back) all along.
+        let before = stamps.authorize(1_000);
+        let revoke = stamps.revoke(1_000);
+        assert!(revoke >= before, "a request it raced counts as earlier");
+        let after = stamps.authorize(1_000);
+        assert!(after > revoke, "a request after it is not refused by it");
+        let again = stamps.revoke(900);
+        assert!(again >= after);
+        assert!(stamps.authorize(900) > again);
+        // Requests alone never run ahead of the clock.
+        assert_eq!(stamps.authorize(2_000), 2_000);
+        assert_eq!(stamps.authorize(2_000), 2_000);
+    }
+
+    #[test]
+    fn a_request_right_after_a_revoke_passes_and_a_racing_one_does_not() {
+        let g = Grants::in_memory();
+        for _ in 0..1_000 {
+            let racing = g.authorize_stamp();
+            g.revoke("m", "bob", 2, Some(1), g.revoke_stamp());
+            let later = g.authorize_stamp();
+            assert!(g.revoked_since("m", "bob", racing));
+            assert!(!g.revoked_since("m", "bob", later));
+        }
     }
 
     #[test]

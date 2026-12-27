@@ -974,7 +974,7 @@ impl Relay {
     /// including the owner, keeps their sessions (CUA-1416, CUA-1417).
     pub(crate) fn reauthorize(&self, machines: Option<&[String]>) {
         use crate::grants::rank;
-        let at = crate::grants::now_ms();
+        let at = self.grants.revoke_stamp();
         let ids = match machines {
             Some(ids) => ids.to_vec(),
             None => {
@@ -1057,7 +1057,7 @@ impl Relay {
     }
 
     pub(crate) fn cut_account(&self, account: &str, machines: Option<&[String]>) {
-        let at = crate::grants::now_ms();
+        let at = self.grants.revoke_stamp();
         let ids = match machines {
             Some(ids) => ids.to_vec(),
             None => self.grants.machines(),
@@ -1114,7 +1114,7 @@ impl Relay {
             .map(|(role, _)| rank(role));
         if now.is_none_or(|n| n < s.role) {
             // A change the relay hasn't acted on yet: act on it now.
-            self.revoke_user(id, &ticket.user, s.role, now, crate::grants::now_ms());
+            self.revoke_user(id, &ticket.user, s.role, now, self.grants.revoke_stamp());
             return false;
         }
         crate::grants::ticket_allowed(ticket, Some(&s), mark, now)
@@ -3120,7 +3120,7 @@ async fn authorize_account_client(
 ) -> Result<Authorized, Response> {
     // Taken before the role is computed: a revoke racing this request
     // counts as later (see `Grants::record`).
-    let authorized_at = crate::grants::now_ms();
+    let authorized_at = relay.grants.authorize_stamp();
     let headers = request.headers();
     let record = match relay.directory.get(id) {
         Some(record) => Some(record),
@@ -3480,6 +3480,7 @@ async fn authorize_account_client(
                 dcls: phone_device
                     .as_ref()
                     .map(|_| crate::phone::CLASS_MOBILE.to_owned()),
+                auth_time: who.auth_time,
             };
             Some(relay.key.sign(&claims))
         }

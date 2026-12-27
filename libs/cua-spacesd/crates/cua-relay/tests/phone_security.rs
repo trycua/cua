@@ -1046,6 +1046,7 @@ async fn approving_or_revoking_from_a_phone_needs_a_sign_in_made_just_now() {
     };
     let (status, body) = approve(false).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains(r#""code":"reauth_required""#), "{body}");
     assert!(
         body.contains(
             "approving a phone or computer from a phone needs you to sign in again just now"
@@ -1066,9 +1067,12 @@ async fn approving_or_revoking_from_a_phone_needs_a_sign_in_made_just_now() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    assert!(r.text().await.unwrap().contains(
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "reauth_required");
+    assert_eq!(
+        body["error"],
         "removing another phone or computer from a phone needs you to sign in again just now"
-    ));
+    );
 }
 
 /// Junk registrations made with a stolen token cannot pile up and lock the

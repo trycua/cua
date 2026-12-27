@@ -871,6 +871,161 @@
      "options": [],
      "subcommand_optional": false,
      "subcommands": []
+    },
+    {
+     "abstract": "Approve the permission prompts through the Mac's Screen Sharing (VNC) server, for a Mac nobody is sitting at",
+     "after_help": "Examples:\n  # Save the screen of $CUA_VNC_SERVER\n  cua-driver permissions vnc shot screen.png",
+     "arguments": [],
+     "discussion": "Only with the owner's authorization; see the macOS permissions reference. Screen Sharing input does not depend on Cua Driver's own permissions, so this works before they are granted, from this Mac or another computer. Run `permissions grant` on the Mac to raise the prompts, approve each one from screenshots, then check with `permissions status`.\n\nCredentials come only from the environment: CUA_VNC_USER and CUA_VNC_PASSWORD for a macOS account, or CUA_VNC_PASSWORD alone for a VNC password. Each click and typed variable is logged to $CUA_VNC_LOG, default ~/.cache/cua-driver/vnc-approvals.log, before it is sent; an unwritable log stops it.\n\nVNC encrypts only the macOS account credentials, not the session: screenshots and typed text cross the network in the clear. Reach a remote Mac through an SSH tunnel or a network you trust.",
+     "flags": [],
+     "hidden": false,
+     "name": "vnc",
+     "options": [
+      {
+       "default_value": null,
+       "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
+       "hidden": false,
+       "is_optional": true,
+       "name": "server",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "type": "string"
+      }
+     ],
+     "subcommand_optional": false,
+     "subcommands": [
+      {
+       "abstract": "Save a PNG of the whole screen, readable only by you",
+       "after_help": "Examples:\n  # Save the remote Mac's screen\n  cua-driver permissions vnc shot screen.png --server mac.local",
+       "arguments": [
+        {
+         "default_value": null,
+         "help": "PNG path to write",
+         "hidden": false,
+         "is_optional": false,
+         "name": "out",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "path"
+        }
+       ],
+       "discussion": "",
+       "flags": [],
+       "hidden": false,
+       "name": "shot",
+       "options": [
+        {
+         "default_value": null,
+         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
+         "hidden": false,
+         "is_optional": true,
+         "name": "server",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        }
+       ],
+       "subcommand_optional": false,
+       "subcommands": []
+      },
+      {
+       "abstract": "Click at a pixel of the screenshot and log what the click approves",
+       "after_help": "Examples:\n  # Turn on a switch and log it\n  cua-driver permissions vnc click 640 412 --label \"CuaDriver: Accessibility\"",
+       "arguments": [
+        {
+         "default_value": null,
+         "help": "Pixel column in the screenshot",
+         "hidden": false,
+         "is_optional": false,
+         "name": "x",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "integer"
+        },
+        {
+         "default_value": null,
+         "help": "Pixel row in the screenshot",
+         "hidden": false,
+         "is_optional": false,
+         "name": "y",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "integer"
+        }
+       ],
+       "discussion": "",
+       "flags": [],
+       "hidden": false,
+       "name": "click",
+       "options": [
+        {
+         "default_value": null,
+         "help": "What the click approves, such as 'CuaDriver: Accessibility'",
+         "hidden": false,
+         "is_optional": false,
+         "name": "label",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        },
+        {
+         "default_value": null,
+         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
+         "hidden": false,
+         "is_optional": true,
+         "name": "server",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        }
+       ],
+       "subcommand_optional": false,
+       "subcommands": []
+      },
+      {
+       "abstract": "Type the value of an environment variable, then press Return",
+       "after_help": "Examples:\n  # Type a password the owner gave you\n  cua-driver permissions vnc type-env VM_PASSWORD",
+       "arguments": [
+        {
+         "default_value": null,
+         "help": "Environment variable that holds the text",
+         "hidden": false,
+         "is_optional": false,
+         "name": "name",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        }
+       ],
+       "discussion": "The value is never printed or logged.",
+       "flags": [],
+       "hidden": false,
+       "name": "type-env",
+       "options": [
+        {
+         "default_value": null,
+         "help": "The Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER, port 5900",
+         "hidden": false,
+         "is_optional": true,
+         "name": "server",
+         "possible_values": [],
+         "repeatable": false,
+         "short_name": null,
+         "type": "string"
+        }
+       ],
+       "subcommand_optional": false,
+       "subcommands": []
+      }
+     ]
     }
    ]
   },

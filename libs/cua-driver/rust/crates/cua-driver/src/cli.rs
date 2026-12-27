@@ -14,6 +14,7 @@ mod docs;
 pub mod permissions;
 pub mod recording;
 pub mod tools;
+mod vnc;
 
 use args::{Cli, Cmd, KwinCommand, PermissionsCommand, SessionsCommand, TelemetryCommand};
 use clap::{CommandFactory as _, FromArgMatches as _};
@@ -174,6 +175,7 @@ fn run_finite(command: Cmd) {
                     permissions::status(daemon.json, daemon.socket.as_deref())
                 }
                 PermissionsCommand::Grant => permissions::grant(),
+                PermissionsCommand::Vnc { server, command } => vnc::run(server, command),
             }
         }
         Cmd::Recording { socket, command } => {
@@ -300,6 +302,9 @@ mod tests {
             "permissions --json --socket /s",
             "permissions status --json",
             "permissions grant",
+            "permissions vnc shot s.png --server mac:5901",
+            "permissions vnc --server mac click 10 20 --label=Accessibility",
+            "permissions vnc type-env VM_PASSWORD",
             "recording",
             "recording render in out.mp4 --scale 2 --no-zoom --fast-forward",
             "config set max_image_dimension -1",
@@ -329,7 +334,19 @@ mod tests {
             "sessions --json=yes",
             "stop --expected-pid 0",
             "permissions grant --socket /s",
+            "permissions --socket /s grant",
             "permissions vnc",
+            "permissions vnc --socket /s",
+            "permissions vnc paste x",
+            "permissions vnc shot",
+            "permissions vnc shot s.png --socket /s",
+            "permissions vnc shot s.png --label x",
+            // A password belongs in the environment, not in the process list.
+            "permissions vnc shot s.png --password x",
+            "permissions vnc click 1 2",
+            "permissions vnc click 1 2 --label=",
+            "permissions vnc click 1 -2 --label x",
+            "permissions vnc click 1 65536 --label x",
             "revoke",
             // A misspelled guard must not stop the daemon without its check.
             "stop --expected-pidd 1",

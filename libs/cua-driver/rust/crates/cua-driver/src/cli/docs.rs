@@ -91,7 +91,10 @@ fn argument(arg: &Arg) -> Value {
 
 fn value_type(arg: &Arg) -> &'static str {
     let id = arg.get_value_parser().type_id();
-    if id == TypeId::of::<u8>() || id == TypeId::of::<u32>() {
+    if [TypeId::of::<u8>(), TypeId::of::<u16>(), TypeId::of::<u32>()]
+        .iter()
+        .any(|integer| id == *integer)
+    {
         "integer"
     } else if id == TypeId::of::<f64>() {
         "number"

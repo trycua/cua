@@ -621,6 +621,10 @@ pub(super) fn grant() {
                      choose {app_path}, and turn it on."
             );
         }
+        println!(
+            "Nobody at this Mac? With Screen Sharing on, `{cli_name} permissions vnc` \
+             can approve the prompts from here or another computer."
+        );
         exit(1);
     }
 

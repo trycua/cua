@@ -670,6 +670,79 @@ pub enum PermissionsCommand {
         after_help = "Examples:\n  # Request the grants for CuaDriver.app\n  cua-driver permissions grant"
     )]
     Grant,
+    /// Approve the permission prompts through the Mac's Screen Sharing (VNC) server, for a Mac nobody is sitting at.
+    ///
+    /// Only with the owner's authorization; see the macOS permissions
+    /// reference. Screen Sharing input does not depend on Cua Driver's own
+    /// permissions, so this works before they are granted, from this Mac or
+    /// another computer. Run `permissions grant` on the Mac to raise the
+    /// prompts, approve each one from screenshots, then check with
+    /// `permissions status`.
+    ///
+    /// Credentials come only from the environment: CUA_VNC_USER and
+    /// CUA_VNC_PASSWORD for a macOS account, or CUA_VNC_PASSWORD alone for a
+    /// VNC password. Each click and typed variable is logged to $CUA_VNC_LOG,
+    /// default ~/.cache/cua-driver/vnc-approvals.log, before it is sent; an
+    /// unwritable log stops it.
+    ///
+    /// VNC encrypts only the macOS account credentials, not the session:
+    /// screenshots and typed text cross the network in the clear. Reach a
+    /// remote Mac through an SSH tunnel or a network you trust.
+    #[command(
+        after_help = "Examples:\n  # Save the screen of $CUA_VNC_SERVER\n  cua-driver permissions vnc shot screen.png"
+    )]
+    Vnc {
+        /// The Mac's Screen Sharing server, host[:port]. Default
+        /// $CUA_VNC_SERVER, port 5900.
+        #[arg(long, global = true, value_name = "HOST")]
+        server: Option<String>,
+        #[command(subcommand)]
+        command: VncCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VncCommand {
+    /// Save a PNG of the whole screen, readable only by you.
+    #[command(
+        after_help = "Examples:\n  # Save the remote Mac's screen\n  cua-driver permissions vnc shot screen.png --server mac.local"
+    )]
+    Shot {
+        /// PNG path to write.
+        #[arg(value_name = "out")]
+        out: PathBuf,
+    },
+    /// Click at a pixel of the screenshot and log what the click approves.
+    #[command(
+        after_help = "Examples:\n  # Turn on a switch and log it\n  cua-driver permissions vnc click 640 412 --label \"CuaDriver: Accessibility\""
+    )]
+    Click {
+        /// Pixel column in the screenshot.
+        #[arg(value_name = "x")]
+        x: u16,
+        /// Pixel row in the screenshot.
+        #[arg(value_name = "y")]
+        y: u16,
+        /// What the click approves, such as 'CuaDriver: Accessibility'.
+        #[arg(long, value_name = "TEXT", value_parser = not_blank)]
+        label: String,
+    },
+    /// Type the value of an environment variable, then press Return.
+    ///
+    /// The value is never printed or logged.
+    #[command(
+        after_help = "Examples:\n  # Type a password the owner gave you\n  cua-driver permissions vnc type-env VM_PASSWORD"
+    )]
+    TypeEnv {
+        /// Environment variable that holds the text.
+        #[arg(value_name = "name")]
+        name: String,
+    },
+}
+
+fn not_blank(text: &str) -> Result<String, &'static str> {
+    let named = !text.trim().is_empty();
+    named.then(|| text.to_owned()).ok_or("name the prompt")
 }
 
 #[derive(Debug, Default, Subcommand)]

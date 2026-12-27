@@ -30,6 +30,7 @@ mod stop;
 mod telemetry;
 #[cfg(test)]
 mod test_support;
+mod vnc;
 
 use cua_driver_core::ipc::lanes::Surface;
 use platform_main::{Platform, PlatformMainHooks};

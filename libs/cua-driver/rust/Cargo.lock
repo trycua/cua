@@ -943,6 +943,7 @@ dependencies = [
 name = "cua-driver"
 version = "0.87.0"
 dependencies = [
+ "aes",
  "anyhow",
  "async-trait",
  "base64",
@@ -955,12 +956,15 @@ dependencies = [
  "cua-driver-testkit",
  "cua-telemetry",
  "cursor-overlay",
+ "des",
  "dispatch2",
  "embed-resource",
  "flate2",
  "image",
  "jsonschema",
  "libc",
+ "md-5",
+ "num-bigint",
  "platform-linux",
  "platform-macos",
  "platform-windows",
@@ -979,6 +983,7 @@ dependencies = [
  "uuid",
  "windows 0.61.3",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -1202,6 +1207,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 dependencies = [
  "powerfmt",
+]
+
+[[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]

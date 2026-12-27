@@ -34,7 +34,7 @@ cua-driver doctor
 
 On macOS, the installed `CuaDriver.app` needs Accessibility and Screen
 Recording permission; `MACOS.md` explains how to grant it, including through
-an MDM profile. On Windows, the
+an MDM profile or, when the owner authorizes it, an agent. On Windows, the
 daemon must run in an interactive user desktop rather than Session 0. On
 Linux, the daemon must share the graphical session and AT-SPI session bus.
 
@@ -94,8 +94,9 @@ missing. See `RECORDING.md`.
 
 The skill is versioned with Cua Driver releases. Back up personal edits before updating: updates replace the installed pack.
 The pack version does not identify the running daemon; inspect the live tool
-schema when versions differ. 
-From a local checkout,From a local checkout, `libs/cua-driver/scripts/install-local.sh` installs the
+schema when versions differ.
+
+From a local checkout, `libs/cua-driver/scripts/install-local.sh` installs the
 source-built macOS driver as `cua-driver-local` and `CuaDriverLocal.app`, without
 replacing the release installation. Keep standalone and embedded identity rules from
 `MACOS.md` and `EMBEDDING.md`; launching a raw binary is not a substitute for

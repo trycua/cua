@@ -25,7 +25,7 @@ Use the CLI by default when a shell is available, or the existing MCP connection
 
 Bare MCP owns a runtime on Windows/Linux and upgrades through the signed `CuaDriver.app` service identity on macOS. Across all three OSes, bare `cua-driver mcp` serves the [packed tools](SKILL.md#packed-mcp-tools) (`apps`, `computer` and, when allowed, `browser`). `--legacy-mcp` serves the full tool list, including the individual recording controls. `cua-driver mcp --socket <endpoint>` explicitly selects a service (legacy tool list). One-shot CLI calls are service-backed. Starting a process that serves MCP is not the same as connecting a client: use the harness's MCP integration, not independent shell writes to a dead stdin.
 
-For missing software, use the installation instructions in [README.md](README.md) with user approval. To update, run the installer again. After an approved update, check both the executable and daemon. Do not interpret a nonzero installer exit as proof that nothing changed. On macOS, [MACOS.md](MACOS.md#install-and-approve-permissions) covers approving Cua Driver's own Accessibility and Screen Recording prompts.
+For missing software, use the installation instructions in [README.md](README.md) with user approval. To update, run the installer again. After an approved update, check both the executable and daemon. Do not interpret a nonzero installer exit as proof that nothing changed. On macOS, [MACOS.md](MACOS.md#install-and-approve-permissions) covers approving Cua Driver's own Accessibility and Screen Recording prompts, including when an owner may authorize you to do it.
 
 `cua connect setup --cua-driver --skills-only` replaces the installed pack. Back up personal edits before refreshing.
 

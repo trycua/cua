@@ -150,6 +150,48 @@ fn bounded_step(req: crate::input::Request<'_>, cap: std::time::Duration) -> std
         .saturating_duration_since(std::time::Instant::now())
 }
 
+/// End a failed write into the element named by `element_token` unless it is a
+/// foreground call that may try focusing the same element for real keys, or
+/// the element is a `terminal`, which the terminal route types into.
+///
+/// A background call must not retry through an untargeted route: the focused
+/// widget can be another field, so succeeding there would write into a control
+/// the caller did not name.
+fn targeted_type_failure(
+    delivery: crate::input::delivery::DeliveryMode,
+    index: usize,
+    terminal: bool,
+    error: anyhow::Error,
+) -> Option<ToolResult> {
+    if let Some(stale) = stale_observed_element("type_text", index, &error) {
+        return Some(stale);
+    }
+    if crate::atspi::input_may_have_landed(&error) {
+        return Some(atspi_text_outcome_unknown(delivery, &error));
+    }
+    if delivery.is_foreground() || terminal {
+        return None;
+    }
+    let unavailable = if error.is::<crate::atspi::native::QtLineEditSetsText>() {
+        crate::input::delivery::BackgroundUnavailable::QtLineEditSetsText
+    } else {
+        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly
+    };
+    Some(crate::input::delivery::background_unavailable_error(
+        unavailable,
+    ))
+}
+
+/// Whether the target window belongs to a terminal emulator.
+async fn is_terminal_target(pid: u32, xid: u64) -> bool {
+    is_terminal_process(pid)
+        || cua_driver_core::desktop_state::spawn_blocking(move || {
+            crate::terminal::is_terminal_window(xid)
+        })
+        .await
+        .unwrap_or(false)
+}
+
 struct GatedReadbackHost<'a> {
     req: crate::input::Request<'a>,
     gate: &'a dyn InputGate,
@@ -676,6 +718,7 @@ impl super::backend::Native {
         // AX addressing names one exact editable. Try this focus-free route
         // before native Wayland keyboard injection, which can only target the
         // compositor's globally focused surface.
+        let mut terminal = false;
         if let Some(element) = token.clone() {
             let text_at = text.clone();
             let target = element.clone();
@@ -692,12 +735,6 @@ impl super::backend::Native {
                 Ok(result) => result,
                 Err(error) => return error,
             };
-            if let Err(error) = &targeted {
-                // The observed object is gone: nothing was written to it.
-                if let Some(stale) = stale_observed_element("type_text", element.index, error) {
-                    return stale;
-                }
-            }
             match targeted {
                 Ok(written) => {
                     let result = type_text_ax_result_verified(
@@ -711,26 +748,18 @@ impl super::backend::Native {
                     .await;
                     return attach_focus_guard(result, guard.as_ref());
                 }
-                // Sent and failed: the text may be in the field. Report that
-                // instead of a refusal whose foreground retry, or a later key
-                // route, would type it twice.
-                Err(error) if crate::atspi::input_may_have_landed(&error) => {
-                    return atspi_text_outcome_unknown(delivery, &error);
+                Err(error) => {
+                    // VTE has no EditableText, so this write always fails there.
+                    // The terminal route below reaches the named widget.
+                    terminal = !crate::wayland::is_wayland()
+                        && element.observed.role.eq_ignore_ascii_case("terminal")
+                        && is_terminal_target(pid, xid).await;
+                    if let Some(result) =
+                        targeted_type_failure(delivery, element.index, terminal, error)
+                    {
+                        return result;
+                    }
                 }
-                Err(error)
-                    if !delivery.is_foreground()
-                        && error.is::<crate::atspi::native::QtLineEditSetsText>() =>
-                {
-                    return crate::input::delivery::background_unavailable_error(
-                        crate::input::delivery::BackgroundUnavailable::QtLineEditSetsText,
-                    );
-                }
-                Err(_) if !delivery.is_foreground() && crate::wayland::is_wayland() => {
-                    return crate::input::delivery::background_unavailable_error(
-                        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                    );
-                }
-                _ => {}
             }
         }
 
@@ -838,13 +867,9 @@ impl super::backend::Native {
         // Try pty-master injection first (most reliable), then XTest key
         // synthesis. Either way the structured response reports
         // `path: "key_events"` so callers can verify the route taken.
-        let pid_is_terminal = is_terminal_process(pid);
-        let wm_class_is_terminal = cua_driver_core::desktop_state::spawn_blocking(move || {
-            crate::terminal::is_terminal_window(xid)
-        })
-        .await
-        .unwrap_or(false);
-        if pid_is_terminal || wm_class_is_terminal {
+        // A named terminal keeps its first answer: a second lookup that failed
+        // would send the text on to the untargeted routes.
+        if terminal || is_terminal_target(pid, xid).await {
             let text_len = text.chars().count();
             let text_t = text.clone();
             let foreground = delivery.is_foreground();
@@ -1346,5 +1371,54 @@ fn mpx_type_text_with_skipped_characters_is_an_error() {
     assert_eq!(
         skipped.structured_content.unwrap()["skipped_characters"],
         "約"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_targeted_background_type_failure_never_falls_through_to_another_field() {
+    use crate::input::delivery::DeliveryMode;
+
+    let rejected = || anyhow::anyhow!("element 2 is not writable through AT-SPI EditableText");
+    for mode in [
+        DeliveryMode::BackgroundPreferred,
+        DeliveryMode::BackgroundStrict,
+    ] {
+        let result = targeted_type_failure(mode, 2, false, rejected())
+            .expect("a rejected background write into the named element must end the call");
+        let structured = result.structured_content.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(structured["code"], "background_unavailable");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["escalation"]["recommended"], "foreground");
+    }
+
+    let qt = targeted_type_failure(
+        DeliveryMode::BackgroundStrict,
+        2,
+        false,
+        crate::atspi::native::QtLineEditSetsText.into(),
+    )
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert!(qt["detail"].as_str().unwrap().contains("setText"));
+
+    let sent = anyhow::Error::new(crate::atspi::InputMayHaveLanded(
+        "EditableText.InsertText did not answer in time".into(),
+    ));
+    let unknown = targeted_type_failure(DeliveryMode::BackgroundStrict, 2, true, sent)
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(unknown["effect"], "unverifiable");
+
+    assert!(
+        targeted_type_failure(DeliveryMode::Foreground, 2, false, rejected()).is_none(),
+        "foreground may still focus the same element and type real keys"
+    );
+    assert!(
+        targeted_type_failure(DeliveryMode::BackgroundStrict, 2, true, rejected()).is_none(),
+        "a terminal takes the text through its own route"
     );
 }

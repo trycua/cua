@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.1](https://github.com/trycua/cua/compare/cua-spaces-v0.46.0...cua-spaces-v0.46.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-cli:** fail closed on unavailable --steps and decouple linux push from docker ([#10673](https://github.com/trycua/cua/issues/10673)) ([1a51bb6](https://github.com/trycua/cua/commit/1a51bb6fe4d8ea1f51bc3ab7b1298f64ee921a16))
+* **cua-relay:** settle mesh joins and revocations under one lock order ([#10675](https://github.com/trycua/cua/issues/10675)) ([05f2442](https://github.com/trycua/cua/commit/05f24421a12a26740a33c149d9f28dfd07eb7e9d))
+* **cua-volume:** eliminate shipper lost wakeup, RTT poisoning, and sim races ([#10668](https://github.com/trycua/cua/issues/10668)) ([02a1689](https://github.com/trycua/cua/commit/02a168930ab23c71b0e8ae1faa2bb0cd0e2ba29d))
+
 ## [0.46.0](https://github.com/trycua/cua/compare/cua-spaces-v0.45.30...cua-spaces-v0.46.0) (2026-12-27)
 
 

@@ -416,16 +416,28 @@ async fn a_run_on_a_laptop_goes_back_to_the_studio_when_it_returns() {
         w.sim.get("laptop").node.status().await.peers[0].health != "up"
     })
     .await;
-    w.sups["laptop"]
+    // The write cannot reach the owner, so the laptop refuses to queue an
+    // unordered pending run and asks for authority instead.
+    let err = w.sups["laptop"]
         .start_run("ada", serde_json::json!({}))
         .await
-        .unwrap();
-    // (The write cannot reach the owner, so the laptop needs authority.)
+        .unwrap_err();
+    assert_eq!(err.tag(), "backend", "{err}");
+    assert!(
+        w.sim
+            .get("laptop")
+            .store
+            .head(".cua-runs/ada.json")
+            .await
+            .unwrap()
+            .is_none(),
+        "failed offline start_run must not queue a pending run record"
+    );
     needs_authority(w.sim.get("laptop"), "agents/ada/.cua-lease").await;
     let started = w.sups["laptop"]
         .start_run("ada", serde_json::json!({}))
         .await;
-    assert!(started.is_ok());
+    assert!(started.is_ok(), "{started:?}");
     eventually("the laptop runs it", 20, || async {
         w.log.lock().unwrap().iter().any(|e| e.0 == "laptop")
     })
@@ -437,6 +449,15 @@ async fn a_run_on_a_laptop_goes_back_to_the_studio_when_it_returns() {
         w.log.lock().unwrap().iter().any(|e| e.0 == "studio")
     })
     .await;
+    let studio_note = w.sups["studio"].runs().await.unwrap()[0].note.clone();
+    assert!(
+        studio_note.starts_with("Resumed on studio"),
+        "{studio_note}"
+    );
+    assert!(
+        !studio_note.contains("where studio left off"),
+        "{studio_note}"
+    );
     eventually("it finishes", 60, || async {
         w.result_on("laptop", "ada").await.is_some()
     })
@@ -522,4 +543,69 @@ async fn a_takeover_across_architectures_says_built_programs_are_not_reused() {
         "{note}"
     );
     w.stop_all().await;
+}
+
+#[tokio::test]
+async fn offline_start_run_requests_authority_and_rejects_duplicates() {
+    let mut cfg = cua_volume::replica::Config::fast();
+    // Keep idle takeover out of the way so only start_run's ordered write
+    // triggers authority acquisition.
+    cfg.idle_takeover = Duration::from_secs(300);
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], cfg).await;
+    group_ready(&sim, "studio").await;
+    let laptop = sim.get("laptop");
+    let sup = Supervision::new(
+        laptop.node.clone(),
+        laptop.backend.clone(),
+        SupervisionConfig::fast(),
+        Arc::new(Steps {
+            n: 1,
+            step_ms: 10,
+            log: Arc::new(Mutex::new(vec![])),
+        }),
+        None,
+    );
+    sim.cut("studio", "laptop");
+    eventually("laptop marks studio down", 15, || async {
+        laptop.node.status().await.peers[0].health == "down"
+    })
+    .await;
+    assert!(!laptop.node.is_owner().await);
+
+    let err = sup
+        .start_run("ada", serde_json::json!({"v": 1}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.tag(), "backend", "{err}");
+    assert!(
+        laptop
+            .store
+            .head(".cua-runs/ada.json")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(laptop.node.status().await.pending.is_empty());
+
+    // The failed ordered write recorded want_authority, so the laptop takes
+    // ownership without an extra probe write.
+    eventually("laptop takes ownership after start_run", 15, || async {
+        laptop.node.is_owner().await
+    })
+    .await;
+
+    sup.start_run("ada", serde_json::json!({"v": 1}))
+        .await
+        .unwrap();
+    let dup = sup
+        .start_run("ada", serde_json::json!({"v": 2}))
+        .await
+        .unwrap_err();
+    assert_eq!(dup.tag(), "precondition_failed", "{dup}");
+    let (bytes, _) = laptop.store.get(".cua-runs/ada.json", None).await.unwrap();
+    let rec: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(rec["spec"], serde_json::json!({"v": 1}));
+
+    sup.stop().await;
+    sim.shutdown().await;
 }

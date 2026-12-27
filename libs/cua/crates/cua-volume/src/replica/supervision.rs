@@ -279,9 +279,18 @@ impl Note {
 }
 
 struct Live {
+    epoch: u64,
     fenced: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
     _awake: Option<AwakeToken>,
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Default)]
@@ -296,6 +305,7 @@ struct Inner {
     cfg: SupervisionConfig,
     driver: Arc<dyn Driver>,
     awake: Option<Awake>,
+    loop_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     live: tokio::sync::Mutex<HashMap<String, Live>>,
     seen: tokio::sync::Mutex<HashMap<String, Seen>>,
     notes: std::sync::Mutex<HashMap<String, Note>>,
@@ -342,6 +352,7 @@ impl Supervision {
                 cfg,
                 driver,
                 awake,
+                loop_task: Default::default(),
                 live: Default::default(),
                 seen: Default::default(),
                 notes: Default::default(),
@@ -352,23 +363,35 @@ impl Supervision {
         }
     }
 
-    /// Starts the loop.
+    /// Starts the loop. Calling it more than once or after `stop` is a no-op.
     pub fn spawn(&self) {
+        let mut slot = self.inner.loop_task.lock().expect("loop_task");
+        if slot.is_some() || self.inner.stop.load(Ordering::SeqCst) {
+            return;
+        }
         let me = self.inner.clone();
-        tokio::spawn(async move {
+        *slot = Some(tokio::spawn(async move {
             while !me.stop.load(Ordering::SeqCst) {
                 tokio::time::sleep(me.cfg.tick).await;
+                if me.stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 if let Err(e) = me.tick().await {
                     tracing::debug!(error = %e, "supervision tick");
                 }
             }
-        });
+        }));
     }
 
     /// Stops the loop and the runs here (they are not fenced: another
     /// machine takes them when the lease goes stale).
     pub async fn stop(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
+        let loop_task = self.inner.loop_task.lock().expect("loop_task").take();
+        if let Some(t) = loop_task {
+            t.abort();
+            let _ = t.await;
+        }
         let all: Vec<Live> = self
             .inner
             .live
@@ -382,8 +405,11 @@ impl Supervision {
         }
     }
 
-    /// Records a run. The most reliable machine takes it on its next look;
-    /// this machine does if it is the only one.
+    /// Records a run with a create-only ordered write so duplicate starts
+    /// cannot overwrite an existing run and an unreachable owner triggers
+    /// authority acquisition instead of queueing an unordered pending write.
+    /// The most reliable machine takes it on its next look; this machine does
+    /// if it is the only one.
     pub async fn start_run(&self, agent: &str, spec: serde_json::Value) -> Result<StartInfo> {
         // A name the Volume would refuse fails here, not silently later.
         crate::path::agent_home(agent)?;
@@ -397,7 +423,11 @@ impl Supervision {
         };
         self.inner
             .backend
-            .put(&run_key(agent), serde_json::to_vec(&rec)?, Condition::None)
+            .put(
+                &run_key(agent),
+                serde_json::to_vec(&rec)?,
+                Condition::IfNoneMatch,
+            )
             .await?;
         let machines = self.inner.node.machines().await;
         let run_on = preferred(&machines).map(|m| m.name.clone());
@@ -418,13 +448,13 @@ impl Supervision {
     pub async fn runs(&self) -> Result<Vec<RunView>> {
         let mut out = vec![];
         for m in self.inner.backend.list(RUNS_DIR).await? {
-            let Ok((b, _)) = self.inner.backend.get(&m.key, None).await else {
-                continue;
+            let b = match self.inner.backend.get(&m.key, None).await {
+                Ok((b, _)) => b,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
             };
-            let Ok(rec) = serde_json::from_slice::<RunRecord>(&b) else {
-                continue;
-            };
-            let lease = self.inner.read_lease(&rec.agent).await.ok().flatten();
+            let rec: RunRecord = serde_json::from_slice(&b)?;
+            let lease = self.inner.read_lease(&rec.agent).await?;
             let running_here = self.inner.live.lock().await.contains_key(&rec.agent);
             out.push(RunView {
                 agent: rec.agent.clone(),
@@ -480,11 +510,23 @@ impl Inner {
         let me = self.node.machine().to_string();
         let pref = preferred(&machines).map(|m| m.id.clone());
         for m in self.backend.list(RUNS_DIR).await? {
-            let Ok((b, _)) = self.backend.get(&m.key, None).await else {
-                continue;
+            if self.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let b = match self.backend.get(&m.key, None).await {
+                Ok((b, _)) => b,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => {
+                    tracing::warn!(key = %m.key, error = %e, "supervision: could not read run record");
+                    continue;
+                }
             };
-            let Ok(rec) = serde_json::from_slice::<RunRecord>(&b) else {
-                continue;
+            let rec = match serde_json::from_slice::<RunRecord>(&b) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    tracing::warn!(key = %m.key, error = %e, "supervision: could not decode run record");
+                    continue;
+                }
             };
             if rec.state == "done" {
                 self.drop_live(&rec.agent, true).await;
@@ -496,13 +538,15 @@ impl Inner {
     }
 
     async fn drop_live(&self, agent: &str, fence: bool) {
-        if let Some(l) = self.live.lock().await.remove(agent) {
+        let live = self.live.lock().await.remove(agent);
+        if let Some(l) = live {
             if fence {
                 l.fenced.store(true, Ordering::SeqCst);
             }
-            // Give the driver a moment to stop at a step boundary.
-            let t = l.task;
-            let _ = tokio::time::timeout(self.cfg.ttl, t).await;
+            // Give the driver a moment to stop at a step boundary; abort it if
+            // the grace window expires or if this future is cancelled.
+            let _abort = AbortOnDrop(l.task.abort_handle());
+            let _ = tokio::time::timeout(self.cfg.ttl, l.task).await;
         }
     }
 
@@ -516,7 +560,10 @@ impl Inner {
         let agent = &rec.agent;
         let lease = match self.read_lease(agent).await {
             Ok(l) => l,
-            Err(_) => return,
+            Err(e) => {
+                tracing::warn!(agent, error = %e, "supervision: could not read lease");
+                return;
+            }
         };
         let running_here = self.live.lock().await.contains_key(agent);
         match lease {
@@ -549,13 +596,21 @@ impl Inner {
                 };
                 if l.holder == me {
                     if !running_here {
-                        // A restart of this machine's process while it held
-                        // the run: take it again at the next epoch.
+                        // Either another machine handed the lease to us
+                        // (beat == 0, previous != me) or this process
+                        // restarted while holding the run. Preserve the
+                        // handoff origin in the former case.
+                        let handed = l.beat == 0 && !l.previous.is_empty() && l.previous != me;
+                        let (previous, previous_arch) = if handed {
+                            (l.previous.clone(), l.previous_arch.clone())
+                        } else {
+                            (me.to_string(), l.arch.clone())
+                        };
                         let next = LeaseRec {
                             epoch: l.epoch + 1,
                             beat: 0,
-                            previous: me.to_string(),
-                            previous_arch: l.arch.clone(),
+                            previous,
+                            previous_arch,
                             ..l.clone()
                         };
                         self.claim(rec, next, Condition::IfMatch(etag), false).await;
@@ -587,9 +642,7 @@ impl Inner {
                 // The preferred machine takes a run whose holder is down
                 // (after a short grace) or whose beat stopped.
                 let take = dead || (holder_down && quiet_for >= self.cfg.down_grace);
-                // Or the holder handed it to this machine.
-                let handed = l.holder == me;
-                if take || handed {
+                if take {
                     let next = LeaseRec {
                         holder: me.to_string(),
                         name: self.node.name().to_string(),
@@ -614,6 +667,9 @@ impl Inner {
         cond: Condition,
         fresh: bool,
     ) {
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
         // The holder's own architecture goes into the lease.
         l.arch = self
             .node
@@ -641,34 +697,7 @@ impl Inner {
     }
 
     async fn start_driver(self: &Arc<Self>, rec: &RunRecord, l: LeaseRec, resume: Resume) {
-        let fenced = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(AtomicU64::new(l.progress));
-        self.progress
-            .lock()
-            .expect("progress")
-            .insert(rec.agent.clone(), progress.clone());
-        let awake = self
-            .awake
-            .as_ref()
-            .map(|f| f(&format!("Cua: the durable agent {} is running", rec.agent)));
-        let held = Arc::new(AtomicU64::new(resume.held));
-        let ctx = RunCtx {
-            agent: rec.agent.clone(),
-            epoch: l.epoch,
-            spec: rec.spec.clone(),
-            machine: self.node.machine().to_string(),
-            backend: self.backend.clone(),
-            resume: resume.clone(),
-            fenced: fenced.clone(),
-            progress,
-            held: held.clone(),
-        };
-        let driver = self.driver.clone();
-        let me = self.clone();
-        let agent = rec.agent.clone();
-        let from = l.previous.clone();
-        let to = self.node.name().to_string();
-        let from_name = machines_name(&self.node, &from).await;
+        let from_name = machines_name(&self.node, &l.previous).await;
         let arch_change =
             if !l.previous_arch.is_empty() && !l.arch.is_empty() && l.previous_arch != l.arch {
                 let keys = self
@@ -684,8 +713,39 @@ impl Inner {
             } else {
                 None
             };
+        // Hold `live` across the stop check, spawn and insert so `stop()`
+        // cannot drain before `insert`, and a driver that ends immediately
+        // cannot remove its entry before it is inserted.
+        let mut live = self.live.lock().await;
+        if self.stop.load(Ordering::SeqCst) || live.contains_key(&rec.agent) {
+            return;
+        }
+        let fenced = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(l.progress));
+        self.progress
+            .lock()
+            .expect("progress")
+            .insert(rec.agent.clone(), progress.clone());
+        let awake = self
+            .awake
+            .as_ref()
+            .map(|f| f(&format!("Cua: the durable agent {} is running", rec.agent)));
+        let held = Arc::new(AtomicU64::new(resume.held));
+        let epoch = l.epoch;
+        let ctx = RunCtx {
+            agent: rec.agent.clone(),
+            epoch,
+            spec: rec.spec.clone(),
+            machine: self.node.machine().to_string(),
+            backend: self.backend.clone(),
+            resume: resume.clone(),
+            fenced: fenced.clone(),
+            progress,
+            held: held.clone(),
+        };
+        let to = self.node.name().to_string();
         self.notes.lock().expect("notes").insert(
-            agent.clone(),
+            rec.agent.clone(),
             Note {
                 fresh: resume.fresh,
                 reported: resume.reported,
@@ -695,29 +755,51 @@ impl Inner {
                 arch_change,
             },
         );
+        let driver = self.driver.clone();
+        let me = self.clone();
+        let agent = rec.agent.clone();
+        let fenced_done = fenced.clone();
         let rec2 = rec.clone();
         let task = tokio::spawn(async move {
             let end = driver.drive(ctx).await;
             match end {
                 DriveEnd::Done(outcome) => {
+                    if fenced_done.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let mut done = rec2.clone();
                     done.state = "done".into();
                     done.outcome = outcome;
-                    if let Ok(b) = serde_json::to_vec(&done) {
-                        let _ = me.backend.put(&run_key(&agent), b, Condition::None).await;
+                    match serde_json::to_vec(&done) {
+                        Ok(b) => {
+                            if let Err(e) =
+                                me.backend.put(&run_key(&agent), b, Condition::None).await
+                            {
+                                tracing::warn!(agent = %agent, error = %e, "supervision: could not record run completion");
+                                me.remove_live_epoch(&agent, epoch).await;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(agent = %agent, error = %e, "supervision: could not encode run completion");
+                            me.remove_live_epoch(&agent, epoch).await;
+                        }
                     }
                 }
-                DriveEnd::Fenced => {}
+                DriveEnd::Fenced => {
+                    me.remove_live_epoch(&agent, epoch).await;
+                }
                 DriveEnd::Failed(why) => {
                     tracing::warn!(agent = %agent, %why, "supervision: the driver failed");
-                    // The lease goes stale and the preferred machine re-drives.
-                    me.live.lock().await.remove(&agent);
+                    // Remove only this epoch's entry so a stale driver cannot
+                    // clear a newer epoch, and the next tick can re-drive.
+                    me.remove_live_epoch(&agent, epoch).await;
                 }
             }
         });
-        self.live.lock().await.insert(
+        live.insert(
             rec.agent.clone(),
             Live {
+                epoch,
                 fenced,
                 task,
                 _awake: awake,
@@ -725,12 +807,15 @@ impl Inner {
         );
     }
 
-    async fn fence_here(&self, agent: &str) {
-        if let Some(l) = self.live.lock().await.remove(agent) {
-            l.fenced.store(true, Ordering::SeqCst);
-            let t = l.task;
-            let _ = tokio::time::timeout(self.cfg.ttl, t).await;
+    async fn remove_live_epoch(&self, agent: &str, epoch: u64) {
+        let mut live = self.live.lock().await;
+        if live.get(agent).is_some_and(|l| l.epoch == epoch) {
+            live.remove(agent);
         }
+    }
+
+    async fn fence_here(&self, agent: &str) {
+        self.drop_live(agent, true).await;
     }
 
     /// The holder's tick: renew by compare-and-swap, and hand the run to a
@@ -780,7 +865,7 @@ impl Inner {
                     beat: 0,
                     progress,
                     previous: me.to_string(),
-                    arch: target.facts.arch.clone(),
+                    arch: super::roles::normalize_arch(&target.facts.arch),
                     previous_arch: l.arch.clone(),
                 };
                 if let Ok(k) = lease_key(&rec.agent)
@@ -819,5 +904,824 @@ impl Inner {
                 // saved here and sync later); the beat just does not move.
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::backend::{ObjectMeta, VersionInfo};
+    use crate::fs::FsBackend;
+    use crate::replica::simnet::SimNet;
+    use crate::replica::{Config, Facts, Member};
+
+    struct HookBackend {
+        inner: FsBackend,
+        list_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+        fail_put_key: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for HookBackend {
+        fn kind(&self) -> &'static str {
+            self.inner.kind()
+        }
+        async fn put(&self, key: &str, bytes: Vec<u8>, cond: Condition) -> Result<ObjectMeta> {
+            if self.fail_put_key.as_deref() == Some(key) {
+                return Err(Error::Backend("injected put failure".into()));
+            }
+            self.inner.put(key, bytes, cond).await
+        }
+        async fn get(&self, key: &str, version: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
+            self.inner.get(key, version).await
+        }
+        async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
+            self.inner.head(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+            if let Some((entered, release)) = &self.list_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str, cond: Condition) -> Result<()> {
+            self.inner.delete(key, cond).await
+        }
+        async fn versions(&self, key: &str) -> Result<Vec<VersionInfo>> {
+            self.inner.versions(key).await
+        }
+    }
+
+    struct TrackedAwake {
+        active: Arc<AtomicUsize>,
+        dropped: Arc<Notify>,
+    }
+
+    impl Drop for TrackedAwake {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            self.dropped.notify_waiters();
+        }
+    }
+
+    fn tracked_awake() -> (Awake, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<Notify>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(Notify::new());
+        let (c, a, d) = (calls.clone(), active.clone(), dropped.clone());
+        let awake: Awake = Arc::new(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+            a.fetch_add(1, Ordering::SeqCst);
+            Box::new(TrackedAwake {
+                active: a.clone(),
+                dropped: d.clone(),
+            })
+        });
+        (awake, calls, active, dropped)
+    }
+
+    async fn test_node(id: &str, arch: &str) -> (tempfile::TempDir, ReplicaNode, FsBackend) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBackend::new(dir.path().join("data"));
+        let net = SimNet::new();
+        let (tr, _rx) = net.join(id);
+        let facts = Facts {
+            rank: 9000,
+            free_disk: 500 << 30,
+            arch: arch.into(),
+            ..Default::default()
+        };
+        let member = Member {
+            id: id.into(),
+            name: id.into(),
+            facts: facts.clone(),
+            last_seen_ms: 0,
+        };
+        let node = ReplicaNode::open(
+            Config::fast(),
+            id,
+            id,
+            dir.path(),
+            store.clone(),
+            Arc::new(tr),
+            vec![member],
+        )
+        .await
+        .unwrap();
+        node.set_facts(facts);
+        (dir, node, store)
+    }
+
+    struct ImmediateFail {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for ImmediateFail {
+        async fn drive(&self, _ctx: RunCtx) -> DriveEnd {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            DriveEnd::Failed("boom".into())
+        }
+    }
+
+    struct HangDriver {
+        active: Arc<AtomicUsize>,
+        started: Arc<Notify>,
+        dropped: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for HangDriver {
+        async fn drive(&self, _ctx: RunCtx) -> DriveEnd {
+            struct Guard(Arc<AtomicUsize>, Arc<Notify>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                    self.1.notify_waiters();
+                }
+            }
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let _guard = Guard(self.active.clone(), self.dropped.clone());
+            self.started.notify_waiters();
+            std::future::pending::<DriveEnd>().await
+        }
+    }
+
+    struct GatedDone {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        finished: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for GatedDone {
+        async fn drive(&self, _ctx: RunCtx) -> DriveEnd {
+            self.started.notify_waiters();
+            self.release.notified().await;
+            self.finished.notify_waiters();
+            DriveEnd::Done("ok".into())
+        }
+    }
+
+    struct GatedEnd {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        end: DriveEnd,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for GatedEnd {
+        async fn drive(&self, _ctx: RunCtx) -> DriveEnd {
+            self.started.notify_waiters();
+            self.release.notified().await;
+            self.end.clone()
+        }
+    }
+
+    struct ImmediateDone;
+
+    #[async_trait::async_trait]
+    impl Driver for ImmediateDone {
+        async fn drive(&self, _ctx: RunCtx) -> DriveEnd {
+            DriveEnd::Done("ok".into())
+        }
+    }
+
+    fn sample_rec(agent: &str, spec: serde_json::Value) -> RunRecord {
+        RunRecord {
+            agent: agent.into(),
+            spec,
+            state: "running".into(),
+            created_by: "studio".into(),
+            created_ms: 1,
+            outcome: String::new(),
+        }
+    }
+
+    fn sample_lease(holder: &str, epoch: u64) -> LeaseRec {
+        LeaseRec {
+            holder: holder.into(),
+            name: holder.into(),
+            epoch,
+            beat: 0,
+            progress: 0,
+            previous: String::new(),
+            arch: "amd64".into(),
+            previous_arch: String::new(),
+        }
+    }
+
+    fn fresh_resume() -> Resume {
+        Resume {
+            fresh: true,
+            reported: 0,
+            held: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn start_run_rejects_duplicate_and_preserves_original_spec() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let driver = Arc::new(ImmediateDone);
+        let sup = Supervision::new(
+            node,
+            Arc::new(store.clone()),
+            SupervisionConfig::fast(),
+            driver,
+            None,
+        );
+
+        sup.start_run("ada", serde_json::json!({"v": 1}))
+            .await
+            .unwrap();
+        let err = sup
+            .start_run("ada", serde_json::json!({"v": 2}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.tag(), "precondition_failed", "{err}");
+
+        let (bytes, _) = store.get(&run_key("ada"), None).await.unwrap();
+        let mut rec: RunRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rec.spec, serde_json::json!({"v": 1}));
+        assert_eq!(rec.state, "running");
+
+        // A finished run also cannot be overwritten by a duplicate start_run.
+        rec.state = "done".into();
+        rec.outcome = "finished".into();
+        store
+            .put(
+                &run_key("ada"),
+                serde_json::to_vec(&rec).unwrap(),
+                Condition::None,
+            )
+            .await
+            .unwrap();
+        let err = sup
+            .start_run("ada", serde_json::json!({"v": 3}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.tag(), "precondition_failed", "{err}");
+    }
+
+    #[tokio::test]
+    async fn start_driver_immediate_failure_does_not_leak_and_respects_epoch() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (awake, _, active, dropped) = tracked_awake();
+        let sup = Supervision::new(
+            node,
+            Arc::new(store),
+            SupervisionConfig::fast(),
+            Arc::new(ImmediateFail {
+                calls: calls.clone(),
+            }),
+            Some(awake),
+        );
+        let rec = sample_rec("ada", serde_json::json!({}));
+
+        for epoch in 1..=50 {
+            let notified = dropped.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            sup.inner
+                .start_driver(&rec, sample_lease("studio", epoch), fresh_resume())
+                .await;
+            if active.load(Ordering::SeqCst) > 0 {
+                tokio::time::timeout(Duration::from_secs(2), notified)
+                    .await
+                    .expect("awake token dropped after immediate failure");
+            }
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert!(!sup.inner.live.lock().await.contains_key("ada"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 50);
+
+        // A stale epoch cleanup must not remove a newer epoch's live entry.
+        let started = Arc::new(Notify::new());
+        let hang_dropped = Arc::new(Notify::new());
+        let hang_active = Arc::new(AtomicUsize::new(0));
+        let (_dir2, node2, store2) = test_node("studio", "amd64").await;
+        let sup2 = Supervision::new(
+            node2,
+            Arc::new(store2),
+            SupervisionConfig::fast(),
+            Arc::new(HangDriver {
+                active: hang_active,
+                started: started.clone(),
+                dropped: hang_dropped,
+            }),
+            None,
+        );
+        let wait_start = started.notified();
+        tokio::pin!(wait_start);
+        wait_start.as_mut().enable();
+        sup2.inner
+            .start_driver(&rec, sample_lease("studio", 5), fresh_resume())
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), wait_start)
+            .await
+            .unwrap();
+        sup2.inner.remove_live_epoch("ada", 4).await;
+        assert!(sup2.inner.live.lock().await.contains_key("ada"));
+        sup2.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stop_blocks_in_flight_start_driver_and_late_spawn() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let backend = Arc::new(HookBackend {
+            inner: store,
+            list_gate: Some((entered.clone(), release.clone())),
+            fail_put_key: None,
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (awake, awake_calls, active, _) = tracked_awake();
+        let sup = Supervision::new(
+            node,
+            backend,
+            SupervisionConfig::fast(),
+            Arc::new(ImmediateFail {
+                calls: calls.clone(),
+            }),
+            Some(awake),
+        );
+        let rec = sample_rec("ada", serde_json::json!({}));
+        let mut lease = sample_lease("studio", 2);
+        lease.previous = "laptop".into();
+        lease.previous_arch = "arm64".into();
+
+        let wait_enter = entered.notified();
+        let inner = sup.inner.clone();
+        let start = tokio::spawn(async move {
+            inner.start_driver(&rec, lease, fresh_resume()).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), wait_enter)
+            .await
+            .unwrap();
+
+        sup.stop().await;
+        sup.spawn();
+        assert!(sup.inner.loop_task.lock().unwrap().is_none());
+
+        release.notify_one();
+        start.await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(awake_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(sup.inner.live.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drop_live_aborts_unresponsive_driver_on_timeout() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let mut cfg = SupervisionConfig::fast();
+        cfg.ttl = Duration::from_millis(30);
+        let sup = Supervision::new(
+            node,
+            Arc::new(store),
+            cfg,
+            Arc::new(HangDriver {
+                active: active.clone(),
+                started: started.clone(),
+                dropped: dropped.clone(),
+            }),
+            None,
+        );
+        let wait_start = started.notified();
+        tokio::pin!(wait_start);
+        wait_start.as_mut().enable();
+        sup.inner
+            .start_driver(
+                &sample_rec("ada", serde_json::json!({})),
+                sample_lease("studio", 1),
+                fresh_resume(),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), wait_start)
+            .await
+            .unwrap();
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        let wait_drop = dropped.notified();
+        tokio::pin!(wait_drop);
+        wait_drop.as_mut().enable();
+        sup.inner.drop_live("ada", true).await;
+        if active.load(Ordering::SeqCst) > 0 {
+            tokio::time::timeout(Duration::from_secs(2), wait_drop)
+                .await
+                .expect("unresponsive driver aborted on timeout");
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(sup.inner.live.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drop_live_releases_live_lock_while_awaiting_driver() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut cfg = SupervisionConfig::fast();
+        cfg.ttl = Duration::from_secs(30);
+        let sup = Supervision::new(
+            node,
+            Arc::new(store),
+            cfg,
+            Arc::new(GatedEnd {
+                started: started.clone(),
+                release: release.clone(),
+                end: DriveEnd::Done("ok".into()),
+            }),
+            None,
+        );
+        sup.start_run("ada", serde_json::json!({})).await.unwrap();
+        let wait_start = started.notified();
+        tokio::pin!(wait_start);
+        wait_start.as_mut().enable();
+        sup.inner
+            .start_driver(
+                &sample_rec("ada", serde_json::json!({})),
+                sample_lease("studio", 1),
+                fresh_resume(),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), wait_start)
+            .await
+            .unwrap();
+
+        let fenced = sup
+            .inner
+            .live
+            .lock()
+            .await
+            .get("ada")
+            .unwrap()
+            .fenced
+            .clone();
+        let inner = sup.inner.clone();
+        let drop_task = tokio::spawn(async move {
+            inner.drop_live("ada", true).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !fenced.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drop_live sets fenced before awaiting driver");
+        assert!(!drop_task.is_finished());
+
+        {
+            let guard = sup
+                .inner
+                .live
+                .try_lock()
+                .expect("live lock must be released while drop_live awaits driver");
+            assert!(guard.is_empty());
+        }
+        let runs = tokio::time::timeout(Duration::from_secs(2), sup.runs())
+            .await
+            .expect("runs must not block while drop_live awaits driver")
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].running_here);
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), drop_task)
+            .await
+            .expect("drop_live exits once driver stops")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drop_live_does_not_deadlock_when_driver_fails() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut cfg = SupervisionConfig::fast();
+        cfg.ttl = Duration::from_secs(30);
+        let sup = Supervision::new(
+            node,
+            Arc::new(store),
+            cfg,
+            Arc::new(GatedEnd {
+                started: started.clone(),
+                release: release.clone(),
+                end: DriveEnd::Failed("boom".into()),
+            }),
+            None,
+        );
+        let wait_start = started.notified();
+        tokio::pin!(wait_start);
+        wait_start.as_mut().enable();
+        sup.inner
+            .start_driver(
+                &sample_rec("ada", serde_json::json!({})),
+                sample_lease("studio", 1),
+                fresh_resume(),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), wait_start)
+            .await
+            .unwrap();
+
+        let fenced = sup
+            .inner
+            .live
+            .lock()
+            .await
+            .get("ada")
+            .unwrap()
+            .fenced
+            .clone();
+        let inner = sup.inner.clone();
+        let drop_task = tokio::spawn(async move {
+            inner.drop_live("ada", true).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !fenced.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drop_live sets fenced before awaiting driver");
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), drop_task)
+            .await
+            .expect("drop_live must not deadlock when driver returns Failed")
+            .unwrap();
+        assert!(sup.inner.live.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_fenced_return_clears_live_and_awake_token() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (awake, _, active, dropped) = tracked_awake();
+        let sup = Supervision::new(
+            node,
+            Arc::new(store.clone()),
+            SupervisionConfig::fast(),
+            Arc::new(GatedEnd {
+                started: started.clone(),
+                release: release.clone(),
+                end: DriveEnd::Fenced,
+            }),
+            Some(awake),
+        );
+        sup.start_run("ada", serde_json::json!({})).await.unwrap();
+        let wait_start = started.notified();
+        tokio::pin!(wait_start);
+        wait_start.as_mut().enable();
+        sup.inner
+            .start_driver(
+                &sample_rec("ada", serde_json::json!({})),
+                sample_lease("studio", 1),
+                fresh_resume(),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), wait_start)
+            .await
+            .unwrap();
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert!(sup.inner.live.lock().await.contains_key("ada"));
+
+        let wait_drop = dropped.notified();
+        tokio::pin!(wait_drop);
+        wait_drop.as_mut().enable();
+        release.notify_one();
+        if active.load(Ordering::SeqCst) > 0 {
+            tokio::time::timeout(Duration::from_secs(2), wait_drop)
+                .await
+                .expect("live entry and awake token cleared after direct Fenced return");
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(sup.inner.live.lock().await.is_empty());
+
+        let (bytes, _) = store.get(&run_key("ada"), None).await.unwrap();
+        let rec: RunRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rec.state, "running");
+    }
+
+    #[tokio::test]
+    async fn fenced_done_is_ignored_and_failed_done_put_clears_live() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+        let sup = Supervision::new(
+            node,
+            Arc::new(store.clone()),
+            SupervisionConfig::fast(),
+            Arc::new(GatedDone {
+                started: started.clone(),
+                release: release.clone(),
+                finished: finished.clone(),
+            }),
+            None,
+        );
+        sup.start_run("ada", serde_json::json!({})).await.unwrap();
+        let wait_start = started.notified();
+        tokio::pin!(wait_start);
+        wait_start.as_mut().enable();
+        sup.inner
+            .start_driver(
+                &sample_rec("ada", serde_json::json!({})),
+                sample_lease("studio", 1),
+                fresh_resume(),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), wait_start)
+            .await
+            .unwrap();
+
+        let wait_done = finished.notified();
+        tokio::pin!(wait_done);
+        wait_done.as_mut().enable();
+        let live = sup.inner.live.lock().await.remove("ada").unwrap();
+        live.fenced.store(true, Ordering::SeqCst);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), wait_done)
+            .await
+            .unwrap();
+        live.task.await.unwrap();
+
+        let (bytes, _) = store.get(&run_key("ada"), None).await.unwrap();
+        let rec: RunRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rec.state, "running");
+
+        // When recording Done fails, the live entry and awake token are cleared
+        // so the supervisor does not keep renewing a finished driver.
+        let (_dir2, node2, store2) = test_node("studio", "amd64").await;
+        let (awake, _, active, dropped) = tracked_awake();
+        let backend = Arc::new(HookBackend {
+            inner: store2,
+            list_gate: None,
+            fail_put_key: Some(run_key("ada")),
+        });
+        let sup2 = Supervision::new(
+            node2,
+            backend,
+            SupervisionConfig::fast(),
+            Arc::new(ImmediateDone),
+            Some(awake),
+        );
+        let wait_drop = dropped.notified();
+        tokio::pin!(wait_drop);
+        wait_drop.as_mut().enable();
+        sup2.inner
+            .start_driver(
+                &sample_rec("ada", serde_json::json!({})),
+                sample_lease("studio", 1),
+                fresh_resume(),
+            )
+            .await;
+        if active.load(Ordering::SeqCst) > 0 {
+            tokio::time::timeout(Duration::from_secs(2), wait_drop)
+                .await
+                .expect("live entry cleared after failed Done put");
+        }
+        assert!(sup2.inner.live.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handoff_claim_preserves_previous_holder_and_arch() {
+        let (_dir, node, store) = test_node("studio", "x86_64").await;
+        let started = Arc::new(Notify::new());
+        let sup = Supervision::new(
+            node,
+            Arc::new(store.clone()),
+            SupervisionConfig::fast(),
+            Arc::new(HangDriver {
+                active: Arc::new(AtomicUsize::new(0)),
+                started: started.clone(),
+                dropped: Arc::new(Notify::new()),
+            }),
+            None,
+        );
+        sup.start_run("ada", serde_json::json!({})).await.unwrap();
+        store
+            .put(
+                "agents/ada/target/debug/ada",
+                b"bin".to_vec(),
+                Condition::None,
+            )
+            .await
+            .unwrap();
+        let handed = LeaseRec {
+            holder: "studio".into(),
+            name: "studio".into(),
+            epoch: 3,
+            beat: 0,
+            progress: 5,
+            previous: "laptop".into(),
+            arch: "amd64".into(),
+            previous_arch: "arm64".into(),
+        };
+        store
+            .put(
+                &lease_key("ada").unwrap(),
+                serde_json::to_vec(&handed).unwrap(),
+                Condition::None,
+            )
+            .await
+            .unwrap();
+
+        let wait_start = started.notified();
+        tokio::pin!(wait_start);
+        wait_start.as_mut().enable();
+        sup.inner.tick().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wait_start)
+            .await
+            .unwrap();
+
+        let (lease, _) = sup.inner.read_lease("ada").await.unwrap().unwrap();
+        assert_eq!(lease.epoch, 4);
+        assert_eq!(lease.previous, "laptop");
+        assert_eq!(lease.previous_arch, "arm64");
+        assert_eq!(lease.arch, "amd64");
+        let note = &sup.runs().await.unwrap()[0].note;
+        assert!(
+            note.starts_with("Resumed on studio where laptop left off"),
+            "{note}"
+        );
+        assert!(note.contains("laptop is arm64"), "{note}");
+
+        // After a renewal (beat >= 1), losing the local live entry is a
+        // self-restart and records this machine as the previous holder.
+        let mut renewed = lease.clone();
+        renewed.beat = 2;
+        store
+            .put(
+                &lease_key("ada").unwrap(),
+                serde_json::to_vec(&renewed).unwrap(),
+                Condition::None,
+            )
+            .await
+            .unwrap();
+        if let Some(l) = sup.inner.live.lock().await.remove("ada") {
+            l.task.abort();
+        }
+        let wait_restart = started.notified();
+        tokio::pin!(wait_restart);
+        wait_restart.as_mut().enable();
+        sup.inner.tick().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wait_restart)
+            .await
+            .unwrap();
+        let (restarted, _) = sup.inner.read_lease("ada").await.unwrap().unwrap();
+        assert_eq!(restarted.epoch, 5);
+        assert_eq!(restarted.previous, "studio");
+        assert_eq!(restarted.previous_arch, "amd64");
+        sup.stop().await;
+    }
+
+    #[tokio::test]
+    async fn runs_surfaces_corrupt_run_record_and_lease_errors() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let sup = Supervision::new(
+            node,
+            Arc::new(store.clone()),
+            SupervisionConfig::fast(),
+            Arc::new(ImmediateDone),
+            None,
+        );
+        store
+            .put(&run_key("ada"), b"{bad".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let err = sup.runs().await.unwrap_err();
+        assert_eq!(err.tag(), "backend", "{err}");
+
+        store
+            .put(
+                &run_key("ada"),
+                serde_json::to_vec(&sample_rec("ada", serde_json::json!({}))).unwrap(),
+                Condition::None,
+            )
+            .await
+            .unwrap();
+        store
+            .put(
+                &lease_key("ada").unwrap(),
+                b"{bad".to_vec(),
+                Condition::None,
+            )
+            .await
+            .unwrap();
+        let err = sup.runs().await.unwrap_err();
+        assert_eq!(err.tag(), "backend", "{err}");
     }
 }

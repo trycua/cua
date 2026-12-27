@@ -73,6 +73,10 @@ pub(crate) struct WindowEnumeration {
     /// the same `CGWindowListCopyWindowInfo` call when requested and
     /// `kCGWindowListOptionOnScreenOnly` was not set.
     pub(crate) all_descriptions: Option<Vec<WindowDescription>>,
+    /// Unfiltered `kCGWindowListOptionOnScreenOnly |
+    /// kCGWindowListExcludeDesktopElements` snapshot shared from the same
+    /// enumeration when requested and `kCGWindowListOptionOnScreenOnly` was set.
+    pub(crate) on_screen_descriptions: Option<Arc<[WindowDescription]>>,
     /// Generation fence captured before `CGWindowListCopyWindowInfo` and the
     /// window ids queued for caching so callers can stamp completion time
     /// after downstream filtering and classification.
@@ -924,22 +928,42 @@ pub fn all_windows() -> Vec<WindowInfo> {
 }
 
 pub(crate) fn all_windows_with_space_snapshot() -> WindowEnumeration {
-    all_layer0(true)
-}
-
-/// [`all_windows`] without the Space snapshot, for callers that read only
-/// window ids, owners, titles, and bounds.
-pub(crate) fn all_windows_without_spaces() -> Vec<WindowInfo> {
-    all_layer0(false).windows
-}
-
-fn all_layer0(spaces: bool) -> WindowEnumeration {
     enumerate_windows(
         kCGWindowListExcludeDesktopElements,
         LayerFilter::ZeroOnly,
         None,
-        spaces,
+        true,
     )
+}
+
+/// [`all_windows`] without the Space snapshot or live z-order pass, for callers
+/// that read only window ids, owners, titles, and bounds. Leaves `z_index` and
+/// Space fields as `None`.
+pub(crate) fn all_windows_without_spaces() -> Vec<WindowInfo> {
+    enumerate_windows_inner(
+        kCGWindowListExcludeDesktopElements,
+        LayerFilter::ZeroOnly,
+        None,
+        false,
+        false,
+        false,
+    )
+    .windows
+}
+
+/// Layer-0 windows of `pid` (including off-screen) without the Space snapshot
+/// or live z-order pass, avoiding cloning unrelated processes' windows. Leaves
+/// `z_index` and Space fields as `None`.
+pub(crate) fn pid_layer0_windows_without_spaces(pid: i32) -> Vec<WindowInfo> {
+    enumerate_windows_inner(
+        kCGWindowListExcludeDesktopElements,
+        LayerFilter::ZeroOnly,
+        Some(pid),
+        false,
+        false,
+        false,
+    )
+    .windows
 }
 
 /// Enumerate only on-screen windows.
@@ -989,7 +1013,7 @@ pub(crate) fn pid_windows_with_space_snapshot(pid: i32, on_screen_only: bool) ->
         Some(pid),
         true,
         true,
-        !on_screen_only,
+        true,
     )
 }
 
@@ -2042,18 +2066,114 @@ const INDICATOR_HEIGHT: std::ops::RangeInclusive<f64> = 12.0..=40.0;
 /// its bounds. Every window is described, whatever `list_windows` was asked
 /// to filter, because the service's window belongs to another process.
 pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
-    window_sharing_indicator_ids_in(&descriptions(kCGWindowListExcludeDesktopElements))
+    window_sharing_indicator_ids_with(any_theme_widget_service_for_current_user, || {
+        descriptions(kCGWindowListExcludeDesktopElements)
+    })
+}
+
+const XPC_PROXY_PATH: &str = "/usr/libexec/xpcproxy";
+
+fn classify_theme_widget_service_path(path: &str) -> Option<bool> {
+    // XPC helpers spawned through `xpcproxy` retain the same PID and start
+    // stamp across `POSIX_SPAWN_SETEXEC`, so treat `xpcproxy` as inconclusive
+    // and never cache it as a negative result.
+    if path == XPC_PROXY_PATH || path.ends_with("/xpcproxy") {
+        return None;
+    }
+    Some(path == THEME_WIDGET_SERVICE_PATH)
+}
+
+/// Bounded `(pid, start_stamp)` cache for `ThemeWidgetControlViewService`
+/// classification, reusing `PanelServiceCache` (`MAX_PANEL_SERVICE_CACHE_ENTRIES`
+/// = 2048, `PANEL_SERVICE_CACHE_TTL` = 60 s) so full-UID scans do not thrash
+/// and negative entries expire cleanly.
+fn theme_widget_service_cache() -> &'static Mutex<PanelServiceCache> {
+    static CACHE: OnceLock<Mutex<PanelServiceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PanelServiceCache::new()))
+}
+
+fn is_theme_widget_service_with(
+    cache: &Mutex<PanelServiceCache>,
+    pid: i32,
+    now: Instant,
+    read_stamp: impl Fn(i32) -> Option<ProcessStartStamp>,
+    executable_path: impl FnOnce(i32) -> Option<String>,
+) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let Some(stamp) = read_stamp(pid) else {
+        return executable_path(pid)
+            .as_deref()
+            .and_then(classify_theme_widget_service_path)
+            .unwrap_or(false);
+    };
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup(pid, stamp, now)
+    {
+        return hit;
+    }
+    let Some(is_service) = executable_path(pid)
+        .as_deref()
+        .and_then(classify_theme_widget_service_path)
+    else {
+        return false;
+    };
+    // Re-read the start stamp after probing so PID reuse during `proc_pidpath`
+    // cannot poison the cache for the replacement process.
+    if read_stamp(pid) == Some(stamp) {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(pid, stamp, is_service, now);
+    }
+    is_service
+}
+
+fn is_theme_widget_service(pid: i32) -> bool {
+    is_theme_widget_service_with(
+        theme_widget_service_cache(),
+        pid,
+        Instant::now(),
+        crate::ax::enablement::process_start_stamp,
+        executable_for_pid,
+    )
+}
+
+fn any_theme_widget_service_in(
+    pids: Option<Vec<i32>>,
+    is_service: impl FnMut(i32) -> bool,
+) -> bool {
+    match pids {
+        Some(pids) => pids.into_iter().any(is_service),
+        // Fail closed to the full WindowServer window-list check when `proc_listpids` fails.
+        None => true,
+    }
+}
+
+fn any_theme_widget_service_for_current_user() -> bool {
+    any_theme_widget_service_in(current_user_pids(), is_theme_widget_service)
+}
+
+fn window_sharing_indicator_ids_with(
+    any_service: impl FnOnce() -> bool,
+    fetch_descriptions: impl FnOnce() -> Vec<WindowDescription>,
+) -> std::collections::HashSet<u32> {
+    if !any_service() {
+        return std::collections::HashSet::new();
+    }
+    window_sharing_indicator_ids_in(&fetch_descriptions())
 }
 
 /// [`window_sharing_indicator_ids`] over an already-fetched unfiltered
 /// `kCGWindowListExcludeDesktopElements` snapshot (every layer and owner,
-/// including off-screen windows).
+/// including off-screen windows) or an unfiltered on-screen snapshot.
 pub(crate) fn window_sharing_indicator_ids_in(
     windows: &[WindowDescription],
 ) -> std::collections::HashSet<u32> {
-    sharing_indicators_in(windows, |pid| {
-        executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
-    })
+    sharing_indicators_in(windows, is_theme_widget_service)
 }
 
 /// [`window_sharing_indicator_ids`] over a window list in any order: an
@@ -2129,6 +2249,7 @@ pub(crate) fn prefer_layer0(windows: &mut Vec<WindowInfo>) {
 /// layer filter on enumeration and off identity lookup is what lets
 /// `get_window_state` tell "no such window" apart from "exists, but is not a
 /// layer-0 window" (issue #2237).
+#[cfg(test)]
 pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
     enumerate_windows(
         kCGWindowListExcludeDesktopElements,
@@ -2194,7 +2315,7 @@ pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> Window
         None,
         true,
         true,
-        !on_screen_only,
+        true,
     )
 }
 
@@ -2346,6 +2467,10 @@ fn should_retain_all_descriptions(options: u32, retain_all_descriptions: bool) -
     retain_all_descriptions && options == kCGWindowListExcludeDesktopElements
 }
 
+fn should_retain_on_screen_descriptions(options: u32, retain_all_descriptions: bool) -> bool {
+    retain_all_descriptions && options == ON_SCREEN_EXCL_DESKTOP
+}
+
 fn should_skip_redundant_shared_cache_write(
     from_shared_on_screen: bool,
     has_space_query: bool,
@@ -2412,6 +2537,7 @@ fn enumerate_windows_inner(
                     windows: vec![],
                     current_space_id,
                     all_descriptions: None,
+                    on_screen_descriptions: None,
                     cache_stamp: None,
                 };
             }
@@ -2430,6 +2556,7 @@ fn enumerate_windows_inner(
                     windows: vec![],
                     current_space_id,
                     all_descriptions: None,
+                    on_screen_descriptions: None,
                     cache_stamp: None,
                 };
             }
@@ -2505,34 +2632,10 @@ fn enumerate_windows_inner(
         } else if !admitted {
             return;
         }
-        let WindowDescription {
-            window_id,
-            pid,
-            app_name,
-            title,
-            bounds,
-            layer,
-            is_on_screen,
-            ..
-        } = description;
-
-        results.push(WindowInfo {
-            window_id,
-            pid,
-            app_name,
-            title,
-            bounds,
-            layer,
-            z_index: None,
-            is_on_screen,
-            current_space_id: None,
-            on_current_space: None,
-            space_ids: None,
-            kind: WindowKind::Normal,
-        });
+        results.push(window_info_from_description(description));
     };
 
-    if let Some(shared) = shared_on_screen {
+    if let Some(shared) = &shared_on_screen {
         for description in shared.iter() {
             visit(description.clone());
         }
@@ -2609,10 +2712,13 @@ fn enumerate_windows_inner(
         }
     }
 
+    let on_screen_descriptions = shared_on_screen
+        .filter(|_| should_retain_on_screen_descriptions(options, retain_all_descriptions));
     WindowEnumeration {
         windows: results,
         current_space_id,
         all_descriptions,
+        on_screen_descriptions,
         cache_stamp,
     }
 }
@@ -2681,6 +2787,8 @@ fn on_screen_window_ids(options: u32) -> Vec<u32> {
         base::{CFTypeRef, TCFType},
     };
 
+    #[cfg(test)]
+    THREAD_FULL_WINDOW_LIST_CALLS.with(|c| c.set(c.get() + 1));
     let raw_ref = unsafe {
         CGWindowListCopyWindowInfo(options | kCGWindowListOptionOnScreenOnly, kCGNullWindowID)
     };
@@ -2772,14 +2880,42 @@ fn get_bounds_num(
         .unwrap_or(0.0)
 }
 
+fn window_info_from_description(description: WindowDescription) -> WindowInfo {
+    let WindowDescription {
+        window_id,
+        pid,
+        app_name,
+        title,
+        bounds,
+        layer,
+        is_on_screen,
+        ..
+    } = description;
+    WindowInfo {
+        window_id,
+        pid,
+        app_name,
+        title,
+        bounds,
+        layer,
+        z_index: None,
+        is_on_screen,
+        current_space_id: None,
+        on_current_space: None,
+        space_ids: None,
+        kind: WindowKind::Normal,
+    }
+}
+
 /// Look up a window by its CGWindowID across every layer.
 ///
 /// Returns `None` only when WindowServer has no record of the id at all —
 /// which is precisely the "closed or fabricated window_id" signal callers need.
+/// Uses a targeted [`describe_window`] lookup (preserving desktop-element
+/// exclusion below layer 0) and leaves `z_index` and Space fields
+/// (`current_space_id`, `on_current_space`, `space_ids`) as `None`.
 pub fn window_info_by_id(window_id: u32) -> Option<WindowInfo> {
-    all_windows_any_layer()
-        .into_iter()
-        .find(|w| w.window_id == window_id)
+    describe_window(window_id).map(window_info_from_description)
 }
 
 /// Whether `window_id` is on the current Space of its display. `None` when
@@ -3026,12 +3162,31 @@ unsafe extern "C" {
 /// does not report them as on screen even while the panel is showing (seen on
 /// a macOS 26.5 guest), so an on-screen-only list never finds them.
 pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
-    panel_key_recipient_in(&all_windows_without_spaces(), pid, window, |candidate| {
-        if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
-            return false;
-        }
-        is_open_save_panel_service(candidate)
-    })
+    panel_key_recipient_with(
+        any_open_save_panel_service_for_current_user,
+        all_windows_without_spaces,
+        pid,
+        window,
+        |candidate| {
+            if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
+                return false;
+            }
+            is_open_save_panel_service(candidate)
+        },
+    )
+}
+
+fn panel_key_recipient_with(
+    any_panel_service: impl FnOnce() -> bool,
+    fetch_windows: impl FnOnce() -> Vec<WindowInfo>,
+    pid: i32,
+    window: u32,
+    is_panel_for_app: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    if !any_panel_service() {
+        return None;
+    }
+    panel_key_recipient_in(&fetch_windows(), pid, window, is_panel_for_app)
 }
 
 type ProcessStartStamp = (u64, u64);
@@ -3067,6 +3222,7 @@ impl PanelServiceCache {
                 .unwrap_or(Duration::ZERO)
                 >= PANEL_SERVICE_CACHE_TTL
         {
+            self.entries.remove(&pid);
             return None;
         }
         self.clock = self.clock.wrapping_add(1);
@@ -3376,7 +3532,18 @@ const MENU_WINDOW_LAYER: i32 = 101;
 /// The ids of the menu windows `pid` has on screen; `None` when
 /// WindowServer's window list could not be read (unknown, never "no menu").
 pub(crate) fn menu_window_ids(pid: i32) -> Option<Vec<u32>> {
-    menu_window_ids_in(&descriptions(kCGWindowListExcludeDesktopElements), pid)
+    let shared = on_screen_descriptions_shared_inner();
+    menu_window_ids_from_snapshot(shared.is_null, &shared.descriptions, pid)
+}
+
+fn menu_window_ids_from_snapshot(
+    is_null: bool,
+    windows: &[WindowDescription],
+    pid: i32,
+) -> Option<Vec<u32>> {
+    (!is_null)
+        .then(|| menu_window_ids_in(windows, pid))
+        .flatten()
 }
 
 fn menu_window_ids_in(windows: &[WindowDescription], pid: i32) -> Option<Vec<u32>> {
@@ -6295,5 +6462,430 @@ mod tests {
             false,
             LayerFilter::AnyLayer,
         ));
+    }
+
+    #[test]
+    fn should_retain_on_screen_descriptions_only_for_unfiltered_on_screen_pass() {
+        assert!(should_retain_on_screen_descriptions(
+            ON_SCREEN_EXCL_DESKTOP,
+            true
+        ));
+        assert!(!should_retain_on_screen_descriptions(
+            ON_SCREEN_EXCL_DESKTOP,
+            false
+        ));
+        assert!(!should_retain_on_screen_descriptions(
+            kCGWindowListExcludeDesktopElements,
+            true
+        ));
+        assert!(!should_retain_on_screen_descriptions(0, true));
+    }
+
+    #[test]
+    fn panel_key_recipient_with_short_circuits_when_no_panel_service_runs() {
+        assert_eq!(
+            panel_key_recipient_with(
+                || false,
+                || panic!("must not enumerate windows when no panel service is running"),
+                800,
+                10,
+                |_| true,
+            ),
+            None
+        );
+
+        let bounds = WindowBounds {
+            x: 100.0,
+            y: 100.0,
+            width: 600.0,
+            height: 400.0,
+        };
+        let host = WindowInfo {
+            window_id: 10,
+            pid: 800,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: bounds.clone(),
+            layer: 0,
+            z_index: None,
+            is_on_screen: true,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+            kind: WindowKind::Normal,
+        };
+        let service = WindowInfo {
+            window_id: 11,
+            pid: 900,
+            app_name: "Panel".into(),
+            is_on_screen: false,
+            ..host.clone()
+        };
+        assert_eq!(
+            panel_key_recipient_with(
+                || true,
+                || vec![host, service],
+                800,
+                10,
+                |candidate| candidate == 900,
+            ),
+            Some(900)
+        );
+    }
+
+    #[test]
+    fn theme_widget_service_cache_and_indicator_guard() {
+        // Guard skips window-list fetch when no theme-widget service is running.
+        let empty = window_sharing_indicator_ids_with(
+            || false,
+            || panic!("must not enumerate windows when no theme-widget service is running"),
+        );
+        assert!(empty.is_empty());
+
+        // `any_theme_widget_service_in` fails closed when `proc_listpids` fails.
+        assert!(any_theme_widget_service_in(None, |_| {
+            panic!("must not probe PIDs on proc_listpids failure")
+        }));
+        assert!(!any_theme_widget_service_in(Some(vec![1, 2]), |_| false));
+        assert!(any_theme_widget_service_in(Some(vec![1, 2]), |pid| pid == 2));
+
+        // Cache stores positive and negative entries, skips inconclusive None,
+        // and invalidates when the process start stamp changes.
+        let cache = Mutex::new(PanelServiceCache::new());
+        let t0 = Instant::now();
+        let stamp_a = std::cell::Cell::new(Some((100u64, 1u64)));
+        let mut probes = 0;
+
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            0,
+            t0,
+            |_| panic!("non-positive PID must not read stamp"),
+            |_| panic!("non-positive PID must not probe"),
+        ));
+
+        assert!(is_theme_widget_service_with(
+            &cache,
+            42,
+            t0,
+            |_| stamp_a.get(),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert!(is_theme_widget_service_with(
+            &cache,
+            42,
+            t0 + Duration::from_secs(30),
+            |_| stamp_a.get(),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert_eq!(probes, 1, "positive result must hit cache");
+
+        // Stamp change (PID reuse) invalidates and re-probes; negative result caches.
+        stamp_a.set(Some((200u64, 2u64)));
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            42,
+            t0 + Duration::from_secs(31),
+            |_| stamp_a.get(),
+            |_| {
+                probes += 1;
+                Some("/usr/bin/true".into())
+            }
+        ));
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            42,
+            t0 + Duration::from_secs(60),
+            |_| stamp_a.get(),
+            |_| {
+                probes += 1;
+                Some("/usr/bin/true".into())
+            }
+        ));
+        assert_eq!(probes, 2, "negative result must hit cache under new stamp");
+
+        // Inconclusive `None` executable path is not cached.
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            43,
+            t0,
+            |_| Some((300, 3)),
+            |_| {
+                probes += 1;
+                None
+            }
+        ));
+        assert!(is_theme_widget_service_with(
+            &cache,
+            43,
+            t0,
+            |_| Some((300, 3)),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert_eq!(probes, 4);
+
+        // Missing start stamp bypasses the cache without storing.
+        assert!(is_theme_widget_service_with(
+            &cache,
+            44,
+            t0,
+            |_| None,
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            44,
+            t0,
+            |_| Some((400, 4)),
+            |_| {
+                probes += 1;
+                Some("/usr/bin/true".into())
+            }
+        ));
+        assert_eq!(probes, 6);
+
+        // Mid-probe start stamp change (PID reuse during probe) must not poison cache.
+        let stamp_reads = std::cell::Cell::new(0);
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            45,
+            t0,
+            |_| {
+                let n = stamp_reads.get() + 1;
+                stamp_reads.set(n);
+                if n == 1 {
+                    Some((500, 1))
+                } else {
+                    Some((500, 2))
+                }
+            },
+            |_| {
+                probes += 1;
+                Some("/usr/bin/true".into())
+            }
+        ));
+        assert!(is_theme_widget_service_with(
+            &cache,
+            45,
+            t0,
+            |_| Some((500, 1)),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert_eq!(probes, 8, "mid-probe stamp mismatch must skip caching");
+    }
+
+    #[test]
+    fn theme_widget_service_cache_skips_xpcproxy_expires_ttl_and_holds_large_uid_scans() {
+        let cache = Mutex::new(PanelServiceCache::new());
+        let t0 = Instant::now();
+        let mut probes = 0;
+
+        // (a) `/usr/libexec/xpcproxy` (and other `.../xpcproxy` paths) are
+        // inconclusive and must not be cached as `false` before `exec`.
+        for proxy_path in [XPC_PROXY_PATH, "/System/Library/xpcproxy"] {
+            assert!(!is_theme_widget_service_with(
+                &cache,
+                50,
+                t0,
+                |_| Some((10, 1)),
+                |_| {
+                    probes += 1;
+                    Some(proxy_path.into())
+                }
+            ));
+        }
+        assert!(is_theme_widget_service_with(
+            &cache,
+            50,
+            t0 + Duration::from_millis(5),
+            |_| Some((10, 1)),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert_eq!(probes, 3, "xpcproxy must not cache negative result");
+
+        // Unrelated suffix like `myxpcproxy` is still cached as negative.
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            51,
+            t0,
+            |_| Some((11, 1)),
+            |_| {
+                probes += 1;
+                Some("/usr/bin/myxpcproxy".into())
+            }
+        ));
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            51,
+            t0 + Duration::from_secs(10),
+            |_| Some((11, 1)),
+            |_| panic!("non-xpcproxy binary must stay cached"),
+        ));
+        assert_eq!(probes, 4);
+
+        // (b) Negative `false` entry hits just before 60 s and expires at 60 s TTL.
+        assert!(!is_theme_widget_service_with(
+            &cache,
+            51,
+            t0 + PANEL_SERVICE_CACHE_TTL - Duration::from_secs(1),
+            |_| Some((11, 1)),
+            |_| panic!("negative entry must still hit before 60 s TTL"),
+        ));
+        assert!(is_theme_widget_service_with(
+            &cache,
+            51,
+            t0 + PANEL_SERVICE_CACHE_TTL,
+            |_| Some((11, 1)),
+            |_| {
+                probes += 1;
+                Some(THEME_WIDGET_SERVICE_PATH.into())
+            }
+        ));
+        assert_eq!(probes, 5, "negative entry must re-probe at 60 s TTL");
+
+        // (c) Capacity holds > 128 distinct PIDs (up to 2048) without thrashing.
+        let large_cache = Mutex::new(PanelServiceCache::new());
+        let mut large_probes = 0;
+        let scan_count = 256i32;
+        assert!(scan_count > 128);
+        for pid in 1000..(1000 + scan_count) {
+            assert!(!is_theme_widget_service_with(
+                &large_cache,
+                pid,
+                t0,
+                |p| Some((1, p as u64)),
+                |_| {
+                    large_probes += 1;
+                    Some("/usr/bin/true".into())
+                }
+            ));
+        }
+        assert_eq!(large_probes, scan_count);
+        for pid in 1000..(1000 + scan_count) {
+            assert!(!is_theme_widget_service_with(
+                &large_cache,
+                pid,
+                t0 + Duration::from_secs(30),
+                |p| Some((1, p as u64)),
+                |_| panic!("PID {pid} must remain cached across >128-process scan"),
+            ));
+        }
+        assert_eq!(large_probes, scan_count);
+
+        // Full capacity matches `MAX_PANEL_SERVICE_CACHE_ENTRIES` (2048).
+        let full_cache = Mutex::new(PanelServiceCache::new());
+        for pid in 1..=(MAX_PANEL_SERVICE_CACHE_ENTRIES as i32) {
+            assert!(!is_theme_widget_service_with(
+                &full_cache,
+                pid,
+                t0,
+                |p| Some((1, p as u64)),
+                |_| Some("/usr/bin/true".into()),
+            ));
+        }
+        for pid in 1..=(MAX_PANEL_SERVICE_CACHE_ENTRIES as i32) {
+            assert!(!is_theme_widget_service_with(
+                &full_cache,
+                pid,
+                t0 + Duration::from_secs(30),
+                |p| Some((1, p as u64)),
+                |_| panic!("PID {pid} must remain cached up to 2048 entries"),
+            ));
+        }
+    }
+
+    #[test]
+    fn menu_window_ids_from_snapshot_preserves_null_and_empty_as_unknown() {
+        let menu = cover_window(11, 42, MENU_WINDOW_LAYER, 1.0, 0.0);
+        let normal = cover_window(10, 42, 0, 1.0, 0.0);
+        assert_eq!(
+            menu_window_ids_from_snapshot(true, std::slice::from_ref(&menu), 42),
+            None
+        );
+        assert_eq!(menu_window_ids_from_snapshot(false, &[], 42), None);
+        assert_eq!(
+            menu_window_ids_from_snapshot(false, std::slice::from_ref(&normal), 42),
+            Some(vec![])
+        );
+        assert_eq!(
+            menu_window_ids_from_snapshot(false, &[normal, menu], 42),
+            Some(vec![11])
+        );
+    }
+
+    #[test]
+    fn window_info_from_description_leaves_z_index_and_spaces_none() {
+        let desc = sample_cached_desc(55, 77, 8, true);
+        let info = window_info_from_description(desc.clone());
+        assert_eq!(info.window_id, desc.window_id);
+        assert_eq!(info.pid, desc.pid);
+        assert_eq!(info.app_name, desc.app_name);
+        assert_eq!(info.title, desc.title);
+        assert_eq!(info.bounds, desc.bounds);
+        assert_eq!(info.layer, desc.layer);
+        assert_eq!(info.is_on_screen, desc.is_on_screen);
+        assert_eq!(info.z_index, None);
+        assert_eq!(info.current_space_id, None);
+        assert_eq!(info.on_current_space, None);
+        assert_eq!(info.space_ids, None);
+        assert_eq!(info.kind, WindowKind::Normal);
+    }
+
+    #[test]
+    fn all_windows_without_spaces_and_pid_variant_use_single_scan_with_no_z_index() {
+        assert!(!should_fetch_live_z_order(
+            kCGWindowListExcludeDesktopElements,
+            false,
+            10
+        ));
+        reset_thread_ipc_counters_for_test();
+        let all = all_windows_without_spaces();
+        let (full_calls, describe_calls) = thread_ipc_counters_for_test();
+        assert_eq!(
+            full_calls, 1,
+            "expected single CGWindowListCopyWindowInfo scan"
+        );
+        assert_eq!(describe_calls, 0);
+        assert!(all.iter().all(|w| w.z_index.is_none()));
+
+        reset_thread_ipc_counters_for_test();
+        let by_pid = pid_layer0_windows_without_spaces(std::process::id() as i32);
+        let (full_calls, describe_calls) = thread_ipc_counters_for_test();
+        assert_eq!(
+            full_calls, 1,
+            "expected single CGWindowListCopyWindowInfo scan"
+        );
+        assert_eq!(describe_calls, 0);
+        assert!(by_pid.iter().all(|w| w.z_index.is_none()));
+
+        reset_thread_ipc_counters_for_test();
+        assert!(window_info_by_id(u32::MAX).is_none());
+        let (full_calls, describe_calls) = thread_ipc_counters_for_test();
+        assert_eq!(
+            full_calls, 0,
+            "window_info_by_id must not run full window-list scan"
+        );
+        assert_eq!(
+            describe_calls, 1,
+            "window_info_by_id must use targeted describe_window"
+        );
     }
 }

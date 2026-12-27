@@ -32,25 +32,46 @@
 //! variants of MoveTo / ClickPulse — see the wrapper around
 //! `apply_command_base` below.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cua_driver_core::agent_cursor::{OverlayHostState, OverlayUnavailableReason};
 use cursor_overlay::{
-    CursorConfig, CursorKey, Overlay, OverlayCommand, OverlayMsg, PinSlot, RenderEntry,
-    RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
+    CursorConfig, CursorKey, KeyedOverlayCommand, MsgOutcome, Overlay, OverlayCommand, OverlayMsg,
+    PinSlot, RenderEntry, RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
+    DEFAULT_CURSOR_KEY,
 };
 
 pub(crate) use cursor_overlay::draws_cursor;
 
 use crate::cursor::display_layout::DisplayLayout;
 
-pub(crate) static OVERLAY: Overlay<RenderState, MacScreen> = Overlay::new();
+/// macOS overlay channel message. Reuses [`Overlay`]'s message type parameter
+/// so `GlideTo` travels in FIFO order over the existing non-blocking queue
+/// without locking `OVERLAY.map` on the calling worker thread.
+#[derive(Debug, Clone)]
+pub(crate) enum MacOverlayMsg {
+    Base(OverlayMsg),
+    GlideTo {
+        key: CursorKey,
+        x: f64,
+        y: f64,
+        target: Option<[f64; 4]>,
+    },
+}
+
+impl From<OverlayMsg> for MacOverlayMsg {
+    fn from(msg: OverlayMsg) -> Self {
+        Self::Base(msg)
+    }
+}
+
+pub(crate) static OVERLAY: Overlay<RenderState, MacScreen, MacOverlayMsg> = Overlay::new();
 /// The overlay's own windows, main display first. They outlive a renderer
 /// that stopped.
 static WINDOW_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -213,20 +234,56 @@ pub(crate) fn overlay_window_id() -> Option<u32> {
 /// cleared is still treated as visible this long.
 const OVERLAY_CLEAR_GRACE: Duration = Duration::from_millis(250);
 
+/// No overlay pixels are painted and no clear-grace window is active.
+const PAINT_STATE_CLEAN: u64 = 0;
+/// Overlay pixels may be visible (uninitialized, actively painting, or renderer
+/// stopped with its last frame left on screen). Values in
+/// `1..PAINT_STATE_ALWAYS_EXCLUDE` encode `clear_ms + 1` relative to
+/// [`PAINT_EPOCH`].
+const PAINT_STATE_ALWAYS_EXCLUDE: u64 = u64::MAX;
+
+static PAINT_EPOCH: OnceLock<Instant> = OnceLock::new();
+static OVERLAY_PAINT_STATE: AtomicU64 = AtomicU64::new(PAINT_STATE_ALWAYS_EXCLUDE);
+
+fn paint_now_ms() -> u64 {
+    let epoch = *PAINT_EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn encode_paint_clear_ms(now_ms: u64) -> u64 {
+    now_ms.saturating_add(1).min(PAINT_STATE_ALWAYS_EXCLUDE - 1)
+}
+
+fn paint_state_may_show_pixels(state: u64, now_ms: u64) -> bool {
+    match state {
+        PAINT_STATE_CLEAN => false,
+        PAINT_STATE_ALWAYS_EXCLUDE => true,
+        encoded => {
+            let cleared_ms = encoded - 1;
+            let grace_ms = u64::try_from(OVERLAY_CLEAR_GRACE.as_millis()).unwrap_or(u64::MAX);
+            // Fail closed if a caller supplies an earlier timestamp. Use `<=`
+            // so up to 0.999 ms of floor-truncation in `paint_now_ms()` never
+            // shortens the clear-grace window below `OVERLAY_CLEAR_GRACE`.
+            now_ms
+                .checked_sub(cleared_ms)
+                .is_none_or(|elapsed| elapsed <= grace_ms)
+        }
+    }
+}
+
 /// Whether overlay pixels may be on screen right now: a cursor, its session
 /// pill, a fade, or a focus rect. Desktop captures only need to exclude the
-/// overlay window when this is true.
+/// overlay window when this is true. Lock-free so capture never blocks on the
+/// overlay render loop mutex.
 pub(crate) fn overlay_may_show_pixels() -> bool {
-    OVERLAY
-        .read(|map| {
-            map.platform.paints
-                || map
-                    .platform
-                    .last_paint
-                    .is_some_and(|last| last.elapsed() < OVERLAY_CLEAR_GRACE)
-        })
-        // A stopped renderer leaves its last frame on screen.
-        .unwrap_or(true)
+    let state = OVERLAY_PAINT_STATE.load(Ordering::Acquire);
+    match state {
+        PAINT_STATE_CLEAN => false,
+        // Before `init()`, while painting, or after a stopped renderer leaves
+        // its last frame on screen.
+        PAINT_STATE_ALWAYS_EXCLUDE => true,
+        _ => paint_state_may_show_pixels(state, paint_now_ms()),
+    }
 }
 
 fn contains(f: ScreenFrame, (x, y): (f64, f64)) -> bool {
@@ -354,10 +411,9 @@ fn cursor_tile<'a>(
 pub(crate) struct MacScreen {
     /// The displays the current windows cover; none until AppKit is up.
     layout: DisplayLayout,
-    /// Whether the last composed frame could hold visible pixels, and when
-    /// that was last true.
+    /// Whether the last composed frame could hold visible pixels.
+    /// Mirrored into `OVERLAY_PAINT_STATE` along with the clear-grace deadline.
     paints: bool,
-    last_paint: Option<Instant>,
 }
 
 type RenderMap = cursor_overlay::RenderMap<RenderState, MacScreen>;
@@ -439,6 +495,8 @@ fn showable_pin(
 pub fn init(cfg: CursorConfig) {
     let enabled = cfg.enabled;
     if OVERLAY.init(cfg, MacScreen::default()) {
+        let _ = PAINT_EPOCH.get_or_init(Instant::now);
+        OVERLAY_PAINT_STATE.store(PAINT_STATE_CLEAN, Ordering::Release);
         if enabled {
             OVERLAY.state.mark_starting();
         } else {
@@ -469,12 +527,21 @@ pub fn revive_cursor(key: CursorKey) {
 /// Glide `key`'s cursor to `(x, y)` without holding up the calling action.
 /// `target` is the frame of the element it moves to, if known.
 pub fn animate_cursor_to(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
-    let display = |screen: &MacScreen| {
-        let d = screen.layout.display_at(x, y)?;
-        Some(ScreenFrame::new(d.x, d.y, d.width, d.height))
-    };
-    if let Some(glide) = OVERLAY.glide(&key, (x, y), target, display) {
-        send_command(key, glide);
+    enqueue_glide_to(&OVERLAY, key, x, y, target);
+}
+
+fn enqueue_glide_to(
+    overlay: &Overlay<RenderState, MacScreen, MacOverlayMsg>,
+    key: CursorKey,
+    x: f64,
+    y: f64,
+    target: Option<[f64; 4]>,
+) {
+    if !draws_cursor(&key) {
+        return;
+    }
+    if let Some(tx) = overlay.queue.get() {
+        let _ = tx.try_send(MacOverlayMsg::GlideTo { key, x, y, target });
     }
 }
 
@@ -557,24 +624,179 @@ impl RenderEntry for RenderState {
         //     from the current position so the animation is continuous).
         //   - ClickPulse only updates `self.pos` if the cursor is still at
         //     the sentinel (otherwise the animation already landed it there).
-        match cmd {
-            OverlayCommand::PinAbove(wid) => {
-                // The overlay window joins every Space, so a target on another
-                // Space would otherwise animate over the user's current one at
-                // that window's coordinates. Unknown membership keeps painting.
-                self.core.pinned_target_off_workspace = u32::try_from(wid)
-                    .ok()
-                    .and_then(crate::windows::window_on_current_space_by_id)
-                    == Some(false);
-                self.core.apply_command_base(cmd, true, true)
-            }
-            other => self.core.apply_command_base(other, true, true),
-        }
+        // `PinAbove` Space membership is resolved in `render_loop` strictly
+        // outside `OVERLAY.cursors()` and applied via `apply_mac_overlay_msg`,
+        // so synchronous WindowServer/Space IPC never holds `OVERLAY.map`.
+        self.core.apply_command_base(cmd, true, true)
     }
 
     // `needs_frame_tick` uses the shared default predicate. Stationary cursors
     // waiting out their opaque idle-hide countdown park on `idle_fade_wait()`
     // instead of repainting at 60 fps, matching Linux and Windows.
+}
+
+/// Whether `wid` is known to sit on a Space other than the active Space of its
+/// display. Uses the cached window description and single-Space cache to avoid
+/// synchronous WindowServer IPC in the common single-Space case; misses and
+/// multi-Space/off-screen windows fall back to `live_on_current_space` (which
+/// runs outside `OVERLAY.map`).
+fn is_window_off_current_space_with(
+    wid: u32,
+    cached_desc: impl FnOnce(u32) -> Option<crate::windows::WindowDescription>,
+    cached_single_space: impl FnOnce() -> bool,
+    live_on_current_space: impl FnOnce(u32) -> Option<bool>,
+) -> bool {
+    if let Some(desc) = cached_desc(wid) {
+        // Non-layer-0 windows yield `None` in `on_current_space_for_description`
+        // (unknown membership keeps painting).
+        if desc.layer != 0 {
+            return false;
+        }
+        if desc.is_on_screen && cached_single_space() {
+            return false;
+        }
+    }
+    live_on_current_space(wid) == Some(false)
+}
+
+fn is_window_off_current_space(wid: u32) -> bool {
+    is_window_off_current_space_with(
+        wid,
+        crate::windows::cached_window_description,
+        crate::input::skylight::SpaceQuery::cached_all_displays_single_space,
+        crate::windows::window_on_current_space_by_id,
+    )
+}
+
+/// Final surviving `(batch_index, wid)` of `OverlayCommand::PinAbove` for each
+/// cursor key in `batch`, updating `ended` in place to mirror `RenderMap::ended`
+/// across ticks. Earlier pins superseded by a later `PinAbove`, `Unpin`, or
+/// non-default `Remove` are omitted, as are pins for keys already ended in a
+/// prior or current batch without an intervening `Revive` (which `RenderMap`
+/// will drop).
+fn collect_final_pin_targets(
+    batch: &[MacOverlayMsg],
+    ended: &mut HashSet<CursorKey>,
+) -> HashMap<CursorKey, (usize, u64)> {
+    let mut final_pins = HashMap::new();
+    for (idx, msg) in batch.iter().enumerate() {
+        match msg {
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key,
+                cmd: OverlayCommand::PinAbove(wid),
+            })) if !key.is_empty() && !ended.contains(key) => {
+                final_pins.insert(key.clone(), (idx, *wid));
+            }
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key,
+                cmd: OverlayCommand::Unpin,
+            })) => {
+                final_pins.remove(key);
+            }
+            MacOverlayMsg::Base(OverlayMsg::Remove(key))
+                if !key.is_empty() && key != DEFAULT_CURSOR_KEY =>
+            {
+                final_pins.remove(key);
+                ended.insert(key.clone());
+            }
+            MacOverlayMsg::Base(OverlayMsg::Revive(key))
+                if !key.is_empty() && key != DEFAULT_CURSOR_KEY =>
+            {
+                ended.remove(key);
+            }
+            _ => {}
+        }
+    }
+    final_pins
+}
+
+/// Resolve each distinct `wid` referenced by `final_pins` once.
+fn resolve_pin_targets_off_workspace(
+    final_pins: &HashMap<CursorKey, (usize, u64)>,
+    mut is_off_space: impl FnMut(u32) -> bool,
+) -> HashMap<u64, bool> {
+    let mut resolved = HashMap::new();
+    for &(_, wid) in final_pins.values() {
+        resolved
+            .entry(wid)
+            .or_insert_with(|| u32::try_from(wid).ok().is_some_and(&mut is_off_space));
+    }
+    resolved
+}
+
+/// Render-thread counterpart of `Overlay::glide`: seeds an unplaced cursor
+/// inside the display covering `(x, y)` and issues `MoveTo` with `FRAC_PI_4`
+/// only when the cursor animates.
+fn apply_glide_to(
+    map: &mut RenderMap,
+    key: CursorKey,
+    x: f64,
+    y: f64,
+    target: Option<[f64; 4]>,
+) -> MsgOutcome {
+    if !draws_cursor(&key) {
+        return MsgOutcome::Ignored;
+    }
+    let frame = map
+        .platform
+        .layout
+        .display_at(x, y)
+        .map(|d| ScreenFrame::new(d.x, d.y, d.width, d.height));
+    map.seed_start_if_unplaced(&key, x, y, frame);
+    let animates = map
+        .cursors
+        .get(&key)
+        .is_some_and(|cursor| cursor.core().animates());
+    if !animates {
+        return if map.ended.contains(&key) {
+            MsgOutcome::Dropped(key)
+        } else {
+            MsgOutcome::Ignored
+        };
+    }
+    map.apply_command(
+        key,
+        OverlayCommand::MoveTo {
+            x,
+            y,
+            // Arrive pointing up and to the left, like the system cursor.
+            end_heading_radians: std::f64::consts::FRAC_PI_4,
+            target,
+        },
+    )
+}
+
+fn apply_mac_overlay_msg(
+    map: &mut RenderMap,
+    idx: usize,
+    msg: MacOverlayMsg,
+    final_pins: &HashMap<CursorKey, (usize, u64)>,
+    resolved_off_workspace: &HashMap<u64, bool>,
+) -> MsgOutcome {
+    match msg {
+        MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+            key,
+            cmd: OverlayCommand::PinAbove(wid),
+        })) => {
+            let is_final = final_pins.get(&key) == Some(&(idx, wid));
+            let outcome = map.apply_command(key, OverlayCommand::PinAbove(wid));
+            if let Some(applied_key) = outcome.applied_key() {
+                if let Some(cursor) = map.cursors.get_mut(applied_key) {
+                    // The overlay window joins every Space, so a target on another
+                    // Space would otherwise animate over the user's current one at
+                    // that window's coordinates. Unknown membership keeps painting.
+                    cursor.core.pinned_target_off_workspace = if is_final {
+                        resolved_off_workspace.get(&wid).copied().unwrap_or(false)
+                    } else {
+                        false
+                    };
+                }
+            }
+            outcome
+        }
+        MacOverlayMsg::Base(base) => map.apply_msg(base),
+        MacOverlayMsg::GlideTo { key, x, y, target } => apply_glide_to(map, key, x, y, target),
+    }
 }
 
 const DISPLAY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
@@ -1266,7 +1488,7 @@ unsafe fn rebuild_surfaces(
     surfaces
 }
 
-unsafe fn run_appkit(rx: std::sync::mpsc::Receiver<OverlayMsg>) {
+unsafe fn run_appkit(rx: std::sync::mpsc::Receiver<MacOverlayMsg>) {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
@@ -1320,6 +1542,7 @@ unsafe fn run_appkit(rx: std::sync::mpsc::Receiver<OverlayMsg>) {
             struct MacRenderLoopGuard;
             impl Drop for MacRenderLoopGuard {
                 fn drop(&mut self) {
+                    OVERLAY_PAINT_STATE.store(PAINT_STATE_ALWAYS_EXCLUDE, Ordering::Release);
                     OVERLAY.stop(OverlayUnavailableReason::RendererStopped);
                 }
             }
@@ -1362,7 +1585,7 @@ unsafe fn run_appkit(rx: std::sync::mpsc::Receiver<OverlayMsg>) {
 fn render_loop(
     mut surfaces: Vec<DisplaySurface>,
     mut layout: DisplayLayout,
-    rx: std::sync::mpsc::Receiver<OverlayMsg>,
+    rx: std::sync::mpsc::Receiver<MacOverlayMsg>,
     display_callback_registered: bool,
     mut seen_display_generation: u64,
 ) {
@@ -1391,6 +1614,10 @@ fn render_loop(
     // What an overlay without a cursor to follow stays above.
     let mut last_pinned: Option<u64> = None;
     let mut owner: Option<CursorKey> = None;
+    // Render-thread mirror of `RenderMap::ended` so cross-tick late `PinAbove`
+    // messages for tombstoned keys skip off-lock Space probes without locking
+    // `OVERLAY.map`.
+    let mut ended_keys: HashSet<CursorKey> = HashSet::new();
     let promoted_owner: PromotedOwner = Arc::new(Mutex::new(None));
     let mut last_display_check = Instant::now();
     let mut display_check_failed = false;
@@ -1499,6 +1726,14 @@ fn render_loop(
         // `OVERLAY.cursors()` mutex and at most once per `HOVER_POLL_INTERVAL`
         // so tool calls animating/pressing the cursor never stall on HID IPC.
         let had_theme_wait = theme_frame_wait.is_some();
+        // Drain pending messages and resolve Space membership for the final
+        // surviving `PinAbove` per cursor key strictly outside
+        // `OVERLAY.cursors()` so WindowServer/Space IPC never blocks callers
+        // that acquire `OVERLAY.map`.
+        let batch: Vec<MacOverlayMsg> = first_msg.into_iter().chain(rx.try_iter()).collect();
+        let final_pins = collect_final_pin_targets(&batch, &mut ended_keys);
+        let resolved_off_workspace =
+            resolve_pin_targets_off_workspace(&final_pins, is_window_off_current_space);
         let (
             pinned_wid,
             raise_unpinned,
@@ -1524,16 +1759,27 @@ fn render_loop(
                         // newly arrived command still starts at dt = 0.
                         advance_parked(map, elapsed_dt);
                     }
-                    // Drain via get-or-create; track the last-touched key so we
-                    // can read its pinned_wid after ticking.
-                    for msg in first_msg.into_iter().chain(rx.try_iter()) {
-                        had_msg = true;
-                        let outcome = map.apply_msg(msg);
+                    // Apply the drained batch via get-or-create; track the
+                    // last-touched key so we can read its pinned_wid after
+                    // ticking.
+                    for (idx, msg) in batch.into_iter().enumerate() {
+                        let is_glide = matches!(msg, MacOverlayMsg::GlideTo { .. });
+                        let outcome = apply_mac_overlay_msg(
+                            map,
+                            idx,
+                            msg,
+                            &final_pins,
+                            &resolved_off_workspace,
+                        );
+                        if !is_glide || outcome.applied_key().is_some() {
+                            had_msg = true;
+                        }
                         had_dirty_msg |= outcome.is_dirty();
                         if let Some(key) = outcome.applied_key() {
                             last_key = Some(key.clone());
                         }
                     }
+                    debug_assert_eq!(ended_keys, map.ended);
                     // Tick every cursor while a continuous animation/fade is in
                     // progress, or at dt = 0 right after a dirty command so a
                     // just-created path/click starts without waiting a frame.
@@ -1650,16 +1896,18 @@ fn render_loop(
             || had_theme_wait
             || display_checked;
         if check_surfaces {
-            let plans = {
+            let (plans, cleared_paint) = {
                 let mut cursors = OVERLAY.cursors();
                 let Some(map) = cursors.as_mut() else {
                     break;
                 };
-                map.platform.paints = map.cursors.values().any(cursor_may_paint);
-                if map.platform.paints {
-                    map.platform.last_paint = Some(Instant::now());
+                let was_painting = map.platform.paints;
+                let paints = map.cursors.values().any(cursor_may_paint);
+                map.platform.paints = paints;
+                if paints {
+                    OVERLAY_PAINT_STATE.store(PAINT_STATE_ALWAYS_EXCLUDE, Ordering::Release);
                 }
-                surfaces
+                let plans = surfaces
                     .iter()
                     .zip(caches.iter_mut())
                     .map(|(surface, cache)| {
@@ -1668,7 +1916,8 @@ fn render_loop(
                             cache.plan(map.cursors.values(), surface.geometry, allow_loop_cache),
                         )
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (plans, was_painting && !paints)
             };
             for ((layer, plan), cache) in plans.into_iter().zip(caches.iter_mut()) {
                 match cache.finalize(plan, allow_loop_cache, pixmap_to_cgimage) {
@@ -1680,6 +1929,11 @@ fn render_loop(
                         scale,
                     } => dispatch_set_layer_contents(layer, Some((image, frame, scale))),
                 }
+            }
+            if cleared_paint {
+                // Start the clear-grace timer after clear updates are queued
+                // for WindowServer.
+                OVERLAY_PAINT_STATE.store(encode_paint_clear_ms(paint_now_ms()), Ordering::Release);
             }
             has_pixels = caches.iter().any(SurfaceRenderCache::has_pixels);
             painted = has_pixels;
@@ -4661,5 +4915,403 @@ mod tests {
             seen_generation,
             seen_generation
         ));
+    }
+
+    fn test_window_desc(
+        wid: u32,
+        layer: i32,
+        is_on_screen: bool,
+    ) -> crate::windows::WindowDescription {
+        crate::windows::WindowDescription {
+            window_id: wid,
+            pid: 100,
+            app_name: "Demo".into(),
+            title: "Main".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn is_window_off_current_space_fast_paths_and_fallbacks() {
+        // Cached non-layer-0: false with zero single-space or live probes.
+        assert!(!is_window_off_current_space_with(
+            10,
+            |_| Some(test_window_desc(10, 8, false)),
+            || false,
+            |_| panic!("non-layer-0 must not invoke live probe"),
+        ));
+
+        // Cached on-screen layer-0 on single-Space: false with zero live probes.
+        assert!(!is_window_off_current_space_with(
+            11,
+            |_| Some(test_window_desc(11, 0, true)),
+            || true,
+            |_| panic!("single-Space on-screen layer-0 must not invoke live probe"),
+        ));
+
+        // Cached off-screen layer-0 even on single-Space: must invoke live probe.
+        for (live, expected) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let mut called = 0;
+            let got = is_window_off_current_space_with(
+                12,
+                |_| Some(test_window_desc(12, 0, false)),
+                || true,
+                |wid| {
+                    called += 1;
+                    assert_eq!(wid, 12);
+                    live
+                },
+            );
+            assert_eq!(called, 1);
+            assert_eq!(got, expected);
+        }
+
+        // Cache miss or multi-Space: must invoke live probe.
+        for (cached, single_space) in [(None, true), (Some(test_window_desc(13, 0, true)), false)] {
+            for (live, expected) in [(Some(false), true), (Some(true), false), (None, false)] {
+                let mut called = 0;
+                let got = is_window_off_current_space_with(
+                    13,
+                    |_| cached.clone(),
+                    || single_space,
+                    |wid| {
+                        called += 1;
+                        assert_eq!(wid, 13);
+                        live
+                    },
+                );
+                assert_eq!(called, 1);
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn collect_and_resolve_pin_targets_deduplicates_and_drops_superseded() {
+        let pin = |key: &str, wid: u64| {
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: key.into(),
+                cmd: OverlayCommand::PinAbove(wid),
+            }))
+        };
+        let unpin = |key: &str| {
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: key.into(),
+                cmd: OverlayCommand::Unpin,
+            }))
+        };
+
+        let batch = vec![
+            pin("a", 10),
+            pin("a", 20),
+            pin("b", 20),
+            pin("unpinned", 30),
+            unpin("unpinned"),
+            pin("removed", 40),
+            MacOverlayMsg::Base(OverlayMsg::Remove("removed".into())),
+            pin("removed", 41),
+            pin("revived", 50),
+            MacOverlayMsg::Base(OverlayMsg::Remove("revived".into())),
+            MacOverlayMsg::Base(OverlayMsg::Revive("revived".into())),
+            pin("revived", 51),
+            pin(DEFAULT_CURSOR_KEY, 60),
+            MacOverlayMsg::Base(OverlayMsg::Remove(DEFAULT_CURSOR_KEY.into())),
+            pin("", 70),
+        ];
+
+        let mut ended = HashSet::new();
+        let final_pins = collect_final_pin_targets(&batch, &mut ended);
+        assert_eq!(final_pins.len(), 4);
+        assert_eq!(final_pins.get("a"), Some(&(1, 20)));
+        assert_eq!(final_pins.get("b"), Some(&(2, 20)));
+        assert_eq!(final_pins.get("revived"), Some(&(11, 51)));
+        assert_eq!(final_pins.get(DEFAULT_CURSOR_KEY), Some(&(12, 60)));
+
+        let mut probed = Vec::new();
+        let resolved = resolve_pin_targets_off_workspace(&final_pins, |wid| {
+            probed.push(wid);
+            wid == 20
+        });
+        probed.sort_unstable();
+        assert_eq!(probed, vec![20, 51, 60]);
+        assert_eq!(resolved.get(&20), Some(&true));
+        assert_eq!(resolved.get(&51), Some(&false));
+        assert_eq!(resolved.get(&60), Some(&false));
+        assert_eq!(ended, HashSet::from([String::from("removed")]));
+    }
+
+    #[test]
+    fn collect_final_pin_targets_skips_cross_tick_ended_keys_until_revived() {
+        let pin = |key: &str, wid: u64| {
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: key.into(),
+                cmd: OverlayCommand::PinAbove(wid),
+            }))
+        };
+        let mut map = RenderMap::new(CursorConfig::default(), MacScreen::default());
+        let mut ended = HashSet::new();
+
+        // Tick 1: remove a session key (and verify guarded keys are not tombstoned).
+        let tick1 = vec![
+            pin("sess", 10),
+            MacOverlayMsg::Base(OverlayMsg::Remove("sess".into())),
+            MacOverlayMsg::Base(OverlayMsg::Remove(DEFAULT_CURSOR_KEY.into())),
+            MacOverlayMsg::Base(OverlayMsg::Remove(String::new())),
+        ];
+        let pins1 = collect_final_pin_targets(&tick1, &mut ended);
+        assert!(pins1.is_empty());
+        assert_eq!(ended, HashSet::from([String::from("sess")]));
+        let resolved1 = resolve_pin_targets_off_workspace(&pins1, |_| {
+            panic!("tick 1 has no surviving pins to resolve")
+        });
+        for (idx, msg) in tick1.into_iter().enumerate() {
+            apply_mac_overlay_msg(&mut map, idx, msg, &pins1, &resolved1);
+        }
+        assert_eq!(ended, map.ended);
+
+        // Tick 2: late PinAbove for the previously ended key skips off-lock resolution,
+        // while the guarded default key still resolves.
+        let tick2 = vec![pin("sess", 11), pin(DEFAULT_CURSOR_KEY, 12)];
+        let pins2 = collect_final_pin_targets(&tick2, &mut ended);
+        assert_eq!(pins2.len(), 1);
+        assert_eq!(pins2.get(DEFAULT_CURSOR_KEY), Some(&(1, 12)));
+        let mut probed2 = Vec::new();
+        let resolved2 = resolve_pin_targets_off_workspace(&pins2, |wid| {
+            probed2.push(wid);
+            false
+        });
+        assert_eq!(probed2, vec![12]);
+        let outcomes2: Vec<_> = tick2
+            .into_iter()
+            .enumerate()
+            .map(|(idx, msg)| apply_mac_overlay_msg(&mut map, idx, msg, &pins2, &resolved2))
+            .collect();
+        assert_eq!(outcomes2[0], MsgOutcome::Dropped("sess".into()));
+        assert!(!map.cursors.contains_key("sess"));
+        assert_eq!(map.cursors[DEFAULT_CURSOR_KEY].core.pinned_wid, Some(12));
+        assert_eq!(ended, map.ended);
+
+        // Tick 3: pin before Revive is skipped; pin after Revive resolves and applies.
+        let tick3 = vec![
+            pin("sess", 13),
+            MacOverlayMsg::Base(OverlayMsg::Revive("sess".into())),
+            pin("sess", 14),
+        ];
+        let pins3 = collect_final_pin_targets(&tick3, &mut ended);
+        assert_eq!(pins3.len(), 1);
+        assert_eq!(pins3.get("sess"), Some(&(2, 14)));
+        let mut probed3 = Vec::new();
+        let resolved3 = resolve_pin_targets_off_workspace(&pins3, |wid| {
+            probed3.push(wid);
+            wid == 14
+        });
+        assert_eq!(probed3, vec![14]);
+        for (idx, msg) in tick3.into_iter().enumerate() {
+            apply_mac_overlay_msg(&mut map, idx, msg, &pins3, &resolved3);
+        }
+        assert_eq!(map.cursors["sess"].core.pinned_wid, Some(14));
+        assert!(map.cursors["sess"].core.pinned_target_off_workspace);
+        assert!(ended.is_empty());
+        assert_eq!(ended, map.ended);
+
+        // Tick 4: subsequent tick after Revive keeps resolving normally.
+        let tick4 = vec![pin("sess", 15)];
+        let pins4 = collect_final_pin_targets(&tick4, &mut ended);
+        assert_eq!(pins4.get("sess"), Some(&(0, 15)));
+    }
+
+    #[test]
+    fn apply_glide_to_seeds_display_respects_disabled_ended_and_preserves_off_workspace() {
+        use super::super::display_layout::{DisplayGeometry, DisplayLayout};
+
+        let mut map = RenderMap::new(
+            CursorConfig::default(),
+            MacScreen {
+                layout: DisplayLayout {
+                    generation: 1,
+                    displays: vec![DisplayGeometry {
+                        id: 1,
+                        x: 1000.0,
+                        y: 0.0,
+                        width: 800.0,
+                        height: 600.0,
+                        backing_scale: 2.0,
+                        is_primary: true,
+                    }],
+                },
+                paints: false,
+            },
+        );
+
+        let batch = vec![
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: "sess".into(),
+                cmd: OverlayCommand::PinAbove(42),
+            })),
+            MacOverlayMsg::GlideTo {
+                key: "sess".into(),
+                x: 1005.0,
+                y: 5.0,
+                target: Some([1000.0, 0.0, 20.0, 20.0]),
+            },
+        ];
+        let mut ended = HashSet::new();
+        let final_pins = collect_final_pin_targets(&batch, &mut ended);
+        let resolved = HashMap::from([(42u64, true)]);
+        for (idx, msg) in batch.into_iter().enumerate() {
+            let outcome = apply_mac_overlay_msg(&mut map, idx, msg, &final_pins, &resolved);
+            assert_eq!(outcome.applied_key().map(String::as_str), Some("sess"));
+        }
+        let cursor = &map.cursors["sess"].core;
+        assert!(cursor.placed);
+        // Seed flipped down-right inside the secondary display frame.
+        assert!(cursor.pos.0 >= 1002.0 && cursor.pos.0 <= 1798.0);
+        assert!(cursor.pos.1 >= 2.0 && cursor.pos.1 <= 598.0);
+        assert!(cursor.trajectory.is_some());
+        assert!(cursor.pinned_target_off_workspace);
+
+        // Disabled cursor does not glide.
+        map.apply_command("off".into(), OverlayCommand::SetEnabled(false));
+        let off_outcome = apply_glide_to(&mut map, "off".into(), 1200.0, 200.0, None);
+        assert_eq!(off_outcome, MsgOutcome::Ignored);
+        assert!(map.cursors["off"].core.trajectory.is_none());
+
+        // Ended/tombstoned cursor does not resurrect.
+        map.remove("gone".into());
+        let gone_outcome = apply_glide_to(&mut map, "gone".into(), 1200.0, 200.0, None);
+        assert_eq!(gone_outcome, MsgOutcome::Dropped("gone".into()));
+        assert!(!map.cursors.contains_key("gone"));
+
+        // Empty key is ignored.
+        assert_eq!(
+            apply_glide_to(&mut map, String::new(), 1200.0, 200.0, None),
+            MsgOutcome::Ignored
+        );
+    }
+
+    #[test]
+    fn animate_cursor_to_enqueues_glide_without_locking_map() {
+        let overlay: Overlay<RenderState, MacScreen, MacOverlayMsg> = Overlay::new();
+        // Before init, enqueue is a non-blocking no-op.
+        enqueue_glide_to(&overlay, "s".into(), 1.0, 2.0, None);
+        assert!(overlay.init(CursorConfig::default(), MacScreen::default()));
+        let rx = overlay.receiver.lock().unwrap().take().unwrap();
+        let _held = overlay.cursors();
+        // Empty key is ignored; valid key enqueues while `overlay.map` is locked.
+        enqueue_glide_to(&overlay, String::new(), 5.0, 6.0, None);
+        enqueue_glide_to(&overlay, "s".into(), 10.0, 20.0, None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MacOverlayMsg::GlideTo { ref key, x, y, target: None })
+                if key == "s" && (x, y) == (10.0, 20.0)
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn apply_mac_overlay_msg_clears_superseded_and_ignores_ended_pin_above() {
+        let mut map = RenderMap::new(CursorConfig::default(), MacScreen::default());
+        let batch = vec![
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: "sess".into(),
+                cmd: OverlayCommand::PinAbove(10),
+            })),
+            MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: "sess".into(),
+                cmd: OverlayCommand::PinAbove(20),
+            })),
+        ];
+        let mut ended = HashSet::new();
+        let final_pins = collect_final_pin_targets(&batch, &mut ended);
+        let resolved = HashMap::from([(20u64, true)]);
+        for (idx, msg) in batch.into_iter().enumerate() {
+            apply_mac_overlay_msg(&mut map, idx, msg, &final_pins, &resolved);
+        }
+        assert_eq!(map.cursors["sess"].core.pinned_wid, Some(20));
+        assert!(map.cursors["sess"].core.pinned_target_off_workspace);
+
+        // Subsequent on-Space pin clears `pinned_target_off_workspace`.
+        let batch2 = vec![MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: "sess".into(),
+            cmd: OverlayCommand::PinAbove(30),
+        }))];
+        let final_pins2 = collect_final_pin_targets(&batch2, &mut ended);
+        let resolved2 = HashMap::from([(30u64, false)]);
+        apply_mac_overlay_msg(
+            &mut map,
+            0,
+            batch2.into_iter().next().unwrap(),
+            &final_pins2,
+            &resolved2,
+        );
+        assert_eq!(map.cursors["sess"].core.pinned_wid, Some(30));
+        assert!(!map.cursors["sess"].core.pinned_target_off_workspace);
+
+        // Ended cursor is not resurrected by a late PinAbove.
+        map.remove("ended".into());
+        let batch3 = vec![MacOverlayMsg::Base(OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: "ended".into(),
+            cmd: OverlayCommand::PinAbove(40),
+        }))];
+        let final_pins3 = collect_final_pin_targets(&batch3, &mut HashSet::new());
+        let resolved3 = HashMap::from([(40u64, true)]);
+        let outcome = apply_mac_overlay_msg(
+            &mut map,
+            0,
+            batch3.into_iter().next().unwrap(),
+            &final_pins3,
+            &resolved3,
+        );
+        assert_eq!(outcome, MsgOutcome::Dropped("ended".into()));
+        assert!(!map.cursors.contains_key("ended"));
+    }
+
+    #[test]
+    fn paint_state_may_show_pixels_respects_grace_and_sentinels() {
+        assert!(!paint_state_may_show_pixels(PAINT_STATE_CLEAN, 0));
+        assert!(!paint_state_may_show_pixels(PAINT_STATE_CLEAN, 10_000));
+        assert!(paint_state_may_show_pixels(PAINT_STATE_ALWAYS_EXCLUDE, 0));
+        assert!(paint_state_may_show_pixels(
+            PAINT_STATE_ALWAYS_EXCLUDE,
+            u64::MAX
+        ));
+
+        let cleared_at_0 = encode_paint_clear_ms(0);
+        assert_eq!(cleared_at_0, 1);
+        assert_ne!(cleared_at_0, PAINT_STATE_CLEAN);
+        assert_ne!(cleared_at_0, PAINT_STATE_ALWAYS_EXCLUDE);
+        assert!(paint_state_may_show_pixels(cleared_at_0, 0));
+        assert!(paint_state_may_show_pixels(cleared_at_0, 250));
+        assert!(!paint_state_may_show_pixels(cleared_at_0, 251));
+
+        let cleared_at_1000 = encode_paint_clear_ms(1000);
+        assert!(paint_state_may_show_pixels(cleared_at_1000, 999));
+        assert!(paint_state_may_show_pixels(cleared_at_1000, 1000));
+        assert!(paint_state_may_show_pixels(cleared_at_1000, 1249));
+        // Inclusive boundary guards against up to 0.999 ms floor-truncation.
+        assert!(paint_state_may_show_pixels(cleared_at_1000, 1250));
+        assert!(!paint_state_may_show_pixels(cleared_at_1000, 1251));
+        assert!(!paint_state_may_show_pixels(cleared_at_1000, 5000));
+
+        // Saturation never collides with `PAINT_STATE_ALWAYS_EXCLUDE`.
+        assert_ne!(encode_paint_clear_ms(u64::MAX), PAINT_STATE_ALWAYS_EXCLUDE);
+    }
+
+    #[test]
+    fn render_state_apply_command_pin_above_sets_wid_without_window_server() {
+        let mut state = RenderState::from_config(CursorConfig::default());
+        crate::windows::reset_thread_ipc_counters_for_test();
+        assert!(state.apply_command(OverlayCommand::PinAbove(42)));
+        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
+        assert_eq!(state.core.pinned_wid, Some(42));
+        assert!(!state.core.pinned_target_off_workspace);
     }
 }

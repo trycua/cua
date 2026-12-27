@@ -9,14 +9,12 @@
 //! All coordinates are in window-local screenshot pixels (same space as
 //! `get_window_state` returns).
 
-use core_graphics::geometry::CGPoint;
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 use cua_driver_core::delivery::DeliveryMode;
 use cua_driver_core::desktop_state::{desktop, spawn_blocking, DesktopMode};
 use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
 use cua_driver_core::protocol::Content;
-use cua_driver_core::security_prompt::PromptInput;
 use serde_json::Value;
 
 use std::sync::Arc;
@@ -26,8 +24,8 @@ use super::action_common::{input_refusal, run_input, BackgroundPixelFocus, Known
 use super::ToolState;
 use crate::apps;
 use crate::input::mouse::{
-    button_named, drag_background, drag_foreground, restore_cursor_if_unmoved, saved_cursor, Aim,
-    BackgroundDragOutcome, Drag,
+    button_named, drag_background, drag_foreground_restoring_cursor, Aim, BackgroundDragOutcome,
+    Drag,
 };
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
@@ -80,7 +78,12 @@ impl super::backend::Native {
                     modifiers: &modifiers,
                     button,
                 };
-                drag_restoring_cursor(prompt, None, drag, observe)
+                drag_foreground_restoring_cursor(prompt, 0, drag, observe, |restoring| {
+                    // An open drag-and-drop session follows the pointer.
+                    if let Some(pid) = restoring.then(drag_image_owner).flatten() {
+                        await_drag_session_end(pid);
+                    }
+                })
             })
             .await;
             apps::invalidate_frontmost_pid_cache();
@@ -241,7 +244,18 @@ impl super::backend::Native {
                             return crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,
                                 wid,
-                                || drag_restoring_cursor(prompt, Some(pid), drag, observe),
+                                || {
+                                    // Hold the front until AppKit finishes the
+                                    // drop: restoring the previous app while the
+                                    // session is still open cancels it.
+                                    drag_foreground_restoring_cursor(
+                                        prompt,
+                                        pid,
+                                        drag,
+                                        observe,
+                                        |_| await_drag_session_end(pid),
+                                    )
+                                },
                             )
                             .map(|()| BackgroundDrag::Gesture);
                         }
@@ -520,34 +534,6 @@ enum BackgroundDrag {
 /// Show each dispatched pointer position on the agent cursor.
 fn observe(cursors: Arc<CursorRegistry>, cursor_key: String) -> impl FnMut(f64, f64) {
     move |x, y| cursors.follow(&cursor_key, x, y)
-}
-
-/// A foreground HID drag that, on an isolated desktop, hands the hardware
-/// pointer back once the drop has finished, unless the user moved it. A
-/// desktop drag has no `pid`.
-fn drag_restoring_cursor(
-    prompt: PromptInput,
-    pid: Option<i32>,
-    drag: Drag<'_>,
-    mut observe: impl FnMut(f64, f64),
-) -> anyhow::Result<()> {
-    let prior = saved_cursor();
-    let mut last = drag.from.screen;
-    let result = drag_foreground(prompt, pid.unwrap_or(0), drag, |x, y| {
-        last = (x, y);
-        observe(x, y);
-    });
-    // An open drag-and-drop session follows the pointer, and restoring the
-    // previous app cancels it.
-    if result.is_ok() {
-        if let Some(pid) = pid.or_else(|| prior.and_then(|_| drag_image_owner())) {
-            await_drag_session_end(pid);
-        }
-    }
-    if let Some(prior) = prior {
-        restore_cursor_if_unmoved(prior, CGPoint::new(last.0, last.1));
-    }
-    result
 }
 
 /// The app showing a drag image, for a drag not addressed to one.

@@ -240,8 +240,10 @@ pub(crate) fn click_desktop_with_windows(
     let point = CGPoint::new(x, y);
     let source = agent_event_source()?;
     let prior = restore_cursor
-        .then(|| cursor_location_with(&source))
-        .flatten();
+        .then(|| {
+            cursor_location_with(&source).ok_or_else(|| anyhow::anyhow!("CGEvent::new failed"))
+        })
+        .transpose()?;
     // Warp the REAL cursor to the point first (the macOS peer of Linux XTest's
     // pointer warp). A synthetic MouseMoved event does not relocate the hardware
     // cursor, and AppKit hit-tests some clicks against the actual cursor
@@ -308,12 +310,21 @@ pub(crate) fn click_desktop_with_windows(
     // if the user moved the physical mouse during the action. The exact
     // foreground guard remains active around this entire helper.
     if let Some(prior) = prior {
-        if result.is_ok() {
-            sleep(CURSOR_RESTORE_SETTLE);
-        }
-        restore_cursor_if_unmoved(prior, point);
+        settle_and_restore_cursor(prior, point, result.is_ok());
     }
     result
+}
+
+/// Hand the pointer back once the target has had time to consume the events
+/// `posted` at `injected`. A pointer that was already there needs no wait.
+fn settle_and_restore_cursor(prior: CGPoint, injected: CGPoint, posted: bool) {
+    if cursor_at(prior, injected) {
+        return;
+    }
+    if posted {
+        sleep(CURSOR_RESTORE_SETTLE);
+    }
+    restore_cursor_if_unmoved(prior, injected);
 }
 
 fn cursor_location_with(source: &CGEventSource) -> Option<CGPoint> {
@@ -338,7 +349,7 @@ fn current_cursor_location() -> Option<CGPoint> {
 /// Capture the hardware cursor position on an isolated desktop so a
 /// foreground/fallback pointer action can restore it afterwards. Returns
 /// `None` in `--foreground` host mode.
-pub(crate) fn saved_cursor() -> Option<CGPoint> {
+fn saved_cursor() -> Option<CGPoint> {
     cua_driver_core::desktop_state::DesktopMode::prior(current_cursor_location)
 }
 
@@ -351,7 +362,7 @@ fn cursor_still_at_injected_point(current: CGPoint, injected: CGPoint) -> bool {
 
 /// Restore the hardware cursor to `prior` when it is still near `injected`
 /// (yielding if the user moved the physical mouse) and not already at `prior`.
-pub(crate) fn restore_cursor_if_unmoved(prior: CGPoint, injected: CGPoint) -> bool {
+fn restore_cursor_if_unmoved(prior: CGPoint, injected: CGPoint) -> bool {
     let Some(current) = current_cursor_location() else {
         return false;
     };
@@ -449,10 +460,7 @@ pub fn scroll_wheel_desktop(
         Ok(())
     })();
     if let Some(prior) = prior {
-        if result.is_ok() {
-            sleep(CURSOR_RESTORE_SETTLE);
-        }
-        restore_cursor_if_unmoved(prior, CGPoint::new(x, y));
+        settle_and_restore_cursor(prior, CGPoint::new(x, y), result.is_ok());
     }
     result
 }
@@ -1184,6 +1192,32 @@ pub fn drag_foreground(
     // gesture, including pointer-capture release, before that restore happens.
     sleep(Duration::from_millis(100));
     Ok(())
+}
+
+/// [`drag_foreground`] that, on an isolated desktop, hands the hardware pointer
+/// back unless the user moved it. `await_drop` runs after a completed gesture
+/// while the pointer is still on the drop point, and is told whether the
+/// pointer will be handed back.
+pub(crate) fn drag_foreground_restoring_cursor(
+    prompt: PromptInput,
+    pid: i32,
+    drag: Drag<'_>,
+    mut observe: impl FnMut(f64, f64),
+    await_drop: impl FnOnce(bool),
+) -> anyhow::Result<()> {
+    let prior = saved_cursor();
+    let mut last = drag.from.screen;
+    let result = drag_foreground(prompt, pid, drag, |x, y| {
+        last = (x, y);
+        observe(x, y);
+    });
+    if result.is_ok() {
+        await_drop(prior.is_some());
+    }
+    if let Some(prior) = prior {
+        restore_cursor_if_unmoved(prior, CGPoint::new(last.0, last.1));
+    }
+    result
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2620,6 +2654,37 @@ mod tests {
         let capture = Capture::with_cursor(true, Some(target));
         click(true, &|| Ok(())).unwrap();
         assert_eq!(capture.warp_points(), vec![target]);
+    }
+
+    #[tokio::test]
+    async fn foreground_drag_restores_cursor_after_the_drop_only_when_isolated_and_unmoved() {
+        use cua_driver_core::desktop_state::DesktopMode::{self, Background, Foreground};
+        let (prior, from, to) = ((10.0, 20.0), (100.0, 100.0), (300.0, 400.0));
+        // Runs one drag; `at_drop` is where the pointer is when the drop ends.
+        let drag = |mode: DesktopMode, at_drop| {
+            mode.scope(async move {
+                let capture = Capture::with_cursor(true, Some(prior));
+                let mut told = None;
+                let path = window_drag(from, to, 1);
+                let allow = PromptInput::Allow;
+                drag_foreground_restoring_cursor(
+                    allow,
+                    1,
+                    path,
+                    |_, _| {},
+                    |restoring| {
+                        assert_eq!(capture.warps(), 0, "the pointer left before the drop ended");
+                        capture.set_cursor(Some(at_drop));
+                        told = Some(restoring);
+                    },
+                )
+                .unwrap();
+                (told, capture.warp_points())
+            })
+        };
+        assert_eq!(drag(Background, to).await, (Some(true), vec![prior]));
+        assert_eq!(drag(Background, (500.0, 600.0)).await, (Some(true), vec![]));
+        assert_eq!(drag(Foreground, to).await, (Some(false), vec![]));
     }
 
     /// The caller decides: a modified element click restores in `--foreground` host

@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_contract::SetWindowFrameInput;
-use cua_driver_core::desktop_state::desktop;
+//! Move and size a window through Accessibility, confirmed by WindowServer.
+
+use super::observe::Window;
+use cua_driver_core::{
+    desktop_state::desktop,
+    os_backend::{FrameFault, FramePart, FrameReadback, Rect, Verified},
+};
 use std::time::{Duration, Instant};
 pub(crate) mod parking;
 
@@ -14,25 +19,31 @@ struct Frame {
     height: f64,
 }
 
+impl From<Rect> for Frame {
+    fn from([x, y, width, height]: Rect) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+impl From<Frame> for Rect {
+    fn from(frame: Frame) -> Self {
+        [frame.x, frame.y, frame.width, frame.height]
+    }
+}
+
+/// A window and the frame it is to have.
+struct Placement {
+    pid: u32,
+    window_id: u32,
+    frame: Frame,
+}
+
 impl Frame {
-    fn from_input(input: &SetWindowFrameInput) -> Self {
-        Self {
-            x: input.x,
-            y: input.y,
-            width: input.width,
-            height: input.height,
-        }
-    }
-
-    fn from_ax(rect: [f64; 4]) -> Self {
-        Self {
-            x: rect[0],
-            y: rect[1],
-            width: rect[2],
-            height: rect[3],
-        }
-    }
-
     fn is_valid(self) -> bool {
         self.x.is_finite()
             && self.y.is_finite()
@@ -69,30 +80,15 @@ impl Frame {
     }
 }
 
-#[derive(Debug)]
-struct FrameOutcome {
-    requested: Frame,
-    observed: Option<Frame>,
-    confirmed: bool,
-    changed: bool,
-    mutation_errors: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FrameMutation {
-    Position,
-    Size,
-}
-
 // Position must precede size. On macOS Tahoe, writing AXPosition immediately
 // after AXSize can silently restore the window's previous size even though both
 // accessibility writes return success.
-const FRAME_MUTATION_ORDER: [FrameMutation; 2] = [FrameMutation::Position, FrameMutation::Size];
+const FRAME_MUTATION_ORDER: [FramePart; 2] = [FramePart::Position, FramePart::Size];
 
-const POSITION_ONLY: [FrameMutation; 1] = [FrameMutation::Position];
-const SIZE_ONLY: [FrameMutation; 1] = [FrameMutation::Size];
+const POSITION_ONLY: [FramePart; 1] = [FramePart::Position];
+const SIZE_ONLY: [FramePart; 1] = [FramePart::Size];
 
-fn corrective_mutations(requested: Frame, observed: Frame) -> &'static [FrameMutation] {
+fn corrective_mutations(requested: Frame, observed: Frame) -> &'static [FramePart] {
     const TOLERANCE: f64 = 2.0;
     match (
         requested.position_approximately_eq(observed, TOLERANCE),
@@ -109,7 +105,7 @@ fn initial_mutations(
     requested: Frame,
     ax: Option<Frame>,
     window_server: Option<Frame>,
-) -> &'static [FrameMutation] {
+) -> &'static [FramePart] {
     const TOLERANCE: f64 = 2.0;
     // Stage Manager can report a thumbnail through WindowServer. AX keeps the
     // logical size, so a move of a fixed-size window can skip the AXSize write.
@@ -192,23 +188,21 @@ fn window_server_frame(window_id: u32) -> Option<Frame> {
     })
 }
 
-/// True when the tool targets a window in the driver's own process.
-///
-/// AX writes to same-process windows run inline on the calling thread instead
-/// of IPC to the target's main thread. `mutate_and_verify` runs on a tokio
-/// `spawn_blocking` worker, so writing `AXPosition`/`AXSize` on our own window
-/// trips AppKit's main-thread assertion and takes the daemon down (see #4323).
-/// Refusing is consistent with pre-0.30.3 behavior, which rejected these
-/// windows via the then-unconditional settable-`AXSize` check.
-fn is_self_process_target(pid: u32) -> bool {
-    pid == std::process::id()
+pub(crate) fn set(window: &Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+    let target = window.target();
+    let to = Placement {
+        pid: target.pid.0,
+        window_id: target.window.0 as u32,
+        frame: to.into(),
+    };
+    if !crate::virtual_display::has_displays() {
+        return apply(&to, Operation::Direct);
+    }
+    apply(&to, Operation::Move(&mut parking::lock()))
 }
 
-fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String> {
-    if !crate::virtual_display::has_displays() {
-        return apply_frame(input, Operation::Direct);
-    }
-    apply_frame(input, Operation::Move(&mut parking::lock()))
+fn failed(why: String) -> FrameFault {
+    FrameFault::Failed(why)
 }
 
 enum Operation<'a> {
@@ -220,67 +214,31 @@ enum Operation<'a> {
     ),
 }
 
-fn apply_frame(
-    input: &SetWindowFrameInput,
-    mut operation: Operation<'_>,
-) -> Result<FrameOutcome, String> {
-    use crate::ax::bindings::{copy_bool_attr, perform_action, set_bool_attr};
-    use crate::{
-        ax::bindings::{
-            element_screen_rect, is_attribute_settable, kAXErrorSuccess, set_point_attr,
-            set_size_attr, window_of_app, Ax,
-        },
-        windows::WindowOwner,
+fn apply(to: &Placement, mut operation: Operation<'_>) -> Result<FrameReadback, FrameFault> {
+    use crate::ax::bindings::{
+        copy_bool_attr, element_screen_rect, is_attribute_settable, kAXErrorSuccess,
+        perform_action, set_bool_attr, set_point_attr, set_size_attr, window_of_app, Ax,
     };
 
-    let pid = i32::try_from(input.pid)
-        .map_err(|_| format!("pid {} is out of range on macOS", input.pid))?;
-    let window_id = u32::try_from(input.window_id)
-        .map_err(|_| format!("window_id {} is out of range on macOS", input.window_id))?;
-    let requested = Frame::from_input(input);
-    if !requested.is_valid() {
-        return Err("x/y must be finite and width/height must be finite positive numbers".into());
+    // AX writes to a window of this process run inline, on a worker thread,
+    // and trip AppKit's main-thread assertion (#4323).
+    if to.pid == std::process::id() {
+        return Err(FrameFault::OwnWindow);
     }
-
-    // Same-process AX writes run inline on this `spawn_blocking` worker thread,
-    // tripping AppKit's main-thread assertion (SIGTRAP, daemon down). Refuse
-    // before touching WindowServer/AX state.
-    if is_self_process_target(input.pid) {
-        return Err(format!(
-            "refusing to move window_id {window_id} in the driver's own process (pid {}): AppKit window writes must run on the main thread",
-            input.pid
-        ));
-    }
-
-    match crate::windows::resolve_window_owner(pid, window_id) {
-        WindowOwner::SamePid => {}
-        WindowOwner::ForeignPid {
-            owner_pid,
-            owner_app_name,
-        } => {
-            return Err(format!(
-                "window_id {window_id} belongs to pid {owner_pid} ({owner_app_name}), not pid {pid}"
-            ));
-        }
-        WindowOwner::Unknown => {
-            return Err(format!(
-                "window_id {window_id} is closed, stale, or unknown to WindowServer"
-            ));
-        }
-    }
-
+    let (pid, window_id, requested) = (to.pid as i32, to.window_id, to.frame);
     unsafe {
         let app = Ax::app_within(pid, 2.0)
-            .ok_or_else(|| format!("could not create an accessibility element for pid {pid}"))?;
+            .ok_or_else(|| failed(format!("no accessibility element for pid {pid}")))?;
         let window = window_of_app(*app, pid, window_id).ok_or_else(|| {
-            format!(
-                "window_id {window_id} belongs to pid {pid} in WindowServer but has no matching AXWindow"
-            )
+            failed(format!(
+                "window_id {window_id} belongs to pid {pid} in WindowServer but has no matching \
+                 AXWindow"
+            ))
         })?;
         window.set_timeout(2.0);
         let target = *window;
         let before = window_server_frame(window_id);
-        let logical = element_screen_rect(target).map(Frame::from_ax);
+        let logical = element_screen_rect(target).map(Frame::from);
         // On a smaller fallback display even a fixed-size window can
         // return its title bar to the visible area. Keep explicit resize
         // requests strict and adjust only automatic restoration.
@@ -296,18 +254,13 @@ fn apply_frame(
         };
         let mutations = initial_mutations(requested, logical, before);
         if !is_attribute_settable(target, "AXPosition") {
-            return Err(format!(
-                "window_id {window_id} does not expose a settable AXPosition"
-            ));
+            return Err(FrameFault::Fixed(FramePart::Position));
         }
-        if mutations.contains(&FrameMutation::Size) && !is_attribute_settable(target, "AXSize") {
-            return Err(format!(
-                "window_id {window_id} does not expose a settable AXSize"
-            ));
+        if mutations.contains(&FramePart::Size) && !is_attribute_settable(target, "AXSize") {
+            return Err(FrameFault::Fixed(FramePart::Size));
         }
-        let before = before.ok_or_else(|| {
-            format!("could not read the current WindowServer frame of window_id {window_id}")
-        })?;
+        let before = before
+            .ok_or_else(|| failed(format!("window_id {window_id} has no WindowServer frame")))?;
         let current = logical.filter(|f| f.is_valid()).unwrap_or(before);
         let minimized = if matches!(operation, Operation::Direct) {
             None
@@ -316,15 +269,17 @@ fn apply_frame(
         };
         let pending = match &mut operation {
             Operation::Direct => None,
-            Operation::Move(journal) => journal.prepare(
-                input,
-                current,
-                minimized,
-                before.is_thumbnail_of(current),
-                !is_attribute_settable(target, "AXSize"),
-            )?,
+            Operation::Move(journal) => journal
+                .prepare(
+                    to,
+                    current,
+                    minimized,
+                    before.is_thumbnail_of(current),
+                    !is_attribute_settable(target, "AXSize"),
+                )
+                .map_err(FrameFault::Failed)?,
             Operation::Restore(_, Some(display)) if !parking::overlaps(display, current) => {
-                return Err("window already moved off the agent display".into());
+                return Err(failed("window already moved off the agent display".into()));
             }
             Operation::Restore(..) => {
                 if minimized == Some(true) {
@@ -337,15 +292,15 @@ fn apply_frame(
         };
         let mut epoch = desktop().snapshot().epoch;
         let mut mutation_errors = Vec::new();
-        let apply_mutations = |mutations: &[FrameMutation]| {
+        let apply_mutations = |mutations: &[FramePart]| {
             let mut errors = Vec::new();
             for mutation in mutations {
                 let (attribute, error) = match mutation {
-                    FrameMutation::Position => (
+                    FramePart::Position => (
                         "AXPosition",
                         set_point_attr(target, "AXPosition", requested.x, requested.y),
                     ),
-                    FrameMutation::Size => (
+                    FramePart::Size => (
                         "AXSize",
                         set_size_attr(target, "AXSize", requested.width, requested.height),
                     ),
@@ -372,7 +327,7 @@ fn apply_frame(
             // writes converge instead of continually undoing each other.
             if next.correct {
                 if let Some(rect) = element_screen_rect(target) {
-                    let corrections = corrective_mutations(requested, Frame::from_ax(rect));
+                    let corrections = corrective_mutations(requested, rect.into());
                     mutation_errors.extend(apply_mutations(corrections));
                 }
             }
@@ -383,11 +338,9 @@ fn apply_frame(
             desktop().changed_after(epoch, until);
             epoch = desktop().snapshot().epoch;
         }
-        let confirmed = observed.is_some_and(|frame| frame.approximately_eq(requested, 2.0));
-        let changed = observed.is_some_and(|frame| !frame.approximately_eq(before, 2.0));
         let settled = || {
             element_screen_rect(target)
-                .map(Frame::from_ax)
+                .map(Frame::from)
                 .filter(|f| f.is_valid())
         };
         match operation {
@@ -415,40 +368,14 @@ fn apply_frame(
                 }
             }
         }
-        Ok(FrameOutcome {
-            requested,
-            observed,
-            confirmed,
-            changed,
-            mutation_errors,
+        Ok(FrameReadback {
+            requested: requested.into(),
+            before: Some(before.into()),
+            after: observed.map(Into::into),
+            tolerance: 2.0,
+            errors: mutation_errors,
         })
     }
-}
-
-fn readback(outcome: FrameOutcome) -> cua_driver_core::os_backend::FrameReadback {
-    FrameReadback {
-        transport: ActionTransport::MacosAxWindowFrame,
-        confirmed: outcome.confirmed,
-        changed: outcome.changed,
-        evidence: outcome.observed.map(|_| {
-            if outcome.confirmed {
-                "WindowServer matched the requested frame within 2 points"
-            } else {
-                "WindowServer returned a frame that did not match the request"
-            }
-        }),
-        detail: format!(
-            "requested={:?} observed={:?} mutation_errors={:?}",
-            outcome.requested, outcome.observed, outcome.mutation_errors,
-        ),
-    }
-}
-
-use cua_driver_core::{action_record::ActionTransport, os_backend::FrameReadback};
-pub(super) fn set_frame(
-    input: cua_driver_contract::SetWindowFrameInput,
-) -> Result<FrameReadback, String> {
-    mutate_and_verify(&input).map(readback)
 }
 
 #[cfg(test)]
@@ -665,53 +592,13 @@ mod tests {
     }
 
     #[test]
-    fn self_process_target_matches_only_the_driver_pid() {
-        let own = std::process::id();
-        assert!(is_self_process_target(own));
-        assert!(!is_self_process_target(own.wrapping_add(1)));
-    }
-
-    #[test]
-    fn set_window_frame_refuses_windows_in_the_driver_process() {
-        // Must fail before any WindowServer/AX access, so this runs without
-        // Accessibility permissions or a visible window.
-        let input = SetWindowFrameInput {
+    fn the_drivers_own_window_is_refused_before_accessibility_is_asked() {
+        let to = Placement {
             pid: std::process::id(),
             window_id: 1,
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-            session: None,
+            frame: Frame::from([0.0, 0.0, 800.0, 600.0]),
         };
-        let error = mutate_and_verify(&input).expect_err("own-process target must be refused");
-        assert!(
-            error.contains("own process"),
-            "unexpected refusal message: {error}"
-        );
-    }
-
-    #[test]
-    fn missing_frame_readback_is_unverifiable_without_fabricated_evidence() {
-        let frame = Frame {
-            x: 10.0,
-            y: 20.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        let record = readback(FrameOutcome {
-            requested: frame,
-            observed: None,
-            confirmed: false,
-            changed: false,
-            mutation_errors: vec!["AXPosition timed out".into()],
-        })
-        .record();
-        let projection = record.public_result().expect("valid projection");
-        assert_eq!(
-            projection.effect,
-            cua_driver_core::action_record::ActionEffect::Unverifiable
-        );
-        assert_eq!(projection.evidence, None);
+        let refused = apply(&to, Operation::Direct);
+        assert_eq!(refused.unwrap_err(), FrameFault::OwnWindow);
     }
 }

@@ -5,7 +5,9 @@
 //! and the evidence. Core turns it into a tool result, so each reason has one
 //! envelope.
 
-use super::{ActivateFault, FocusGuardReport, KillFault, LaunchFault, ShotFault, WindowFault};
+use super::{
+    ActivateFault, FocusGuardReport, FrameFault, KillFault, LaunchFault, ShotFault, WindowFault,
+};
 use crate::{
     action_record::ActionExecutionRecord,
     observations::ObservationRefusal,
@@ -32,6 +34,13 @@ pub enum Refusal {
     /// A process was not ended.
     #[error("{}", crate::wire::kill_fault(*.pid, .fault).0)]
     Kill { pid: u32, fault: KillFault },
+    /// A window's rectangle was not written.
+    #[error("{}", crate::wire::frame_fault(*.target, .fault).0)]
+    Frame {
+        /// The pid and the window the call named.
+        target: (u32, Option<u64>),
+        fault: FrameFault,
+    },
     /// Nothing was brought to the front.
     #[error("{}", crate::wire::activate_fault(*.target, .fault).0)]
     Activate {
@@ -175,6 +184,10 @@ impl From<Refusal> for ToolResult {
             }
             Refusal::Kill { pid, fault } => {
                 let (message, fields) = crate::wire::kill_fault(pid, &fault);
+                ToolResult::error(message).with_structured(fields)
+            }
+            Refusal::Frame { target, fault } => {
+                let (message, fields) = crate::wire::frame_fault(target, &fault);
                 ToolResult::error(message).with_structured(fields)
             }
             Refusal::Activate { target, fault } => {

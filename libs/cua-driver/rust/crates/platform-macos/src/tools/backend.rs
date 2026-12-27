@@ -2,18 +2,18 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::ToolState;
-use crate::os::{front, launch, observe, process, screen, windows};
+use crate::os::{frame, front, launch, observe, process, screen, windows};
 use async_trait::async_trait;
-use cua_driver_contract::{Platform, SetWindowFrameInput};
+use cua_driver_contract::Platform;
 use cua_driver_core::{
     background_input::{BackgroundAction, BackgroundTargetFacts},
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     os_backend::{
         ActivateWindow, Activation, Answer, AppList, AppNames, Click, CursorCommand,
-        DeliveryOutcome, Display, Drag, FrameReadback, Hover, Input, Key, KillFault, Launch,
-        Launched, Menu, OsBackend, Pointer, RawDesktop, RawTree, Refusal, Scroll, ShotRead,
-        ShotRequest, Terminated, Text, TreeWalk, WindowFacts, WindowFault, WindowId,
+        DeliveryOutcome, Display, Drag, FrameFault, FrameReadback, Hover, Input, Key, KillFault,
+        Launch, Launched, Menu, OsBackend, Pointer, RawDesktop, RawTree, Rect, Refusal, Scroll,
+        ShotRead, ShotRequest, Terminated, Text, TreeWalk, WindowFacts, WindowFault, WindowId,
         WindowInventory, WindowScope, WindowTarget,
     },
     walk_defaults::WalkLimits,
@@ -100,6 +100,9 @@ impl OsBackend for Native {
     fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, WindowFault> {
         observe::facts(window)
     }
+    fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+        frame::set(window, to)
+    }
     fn is_chromium(&self, window: &observe::Window) -> bool {
         observe::window_is_chromium(window)
     }
@@ -172,9 +175,6 @@ impl OsBackend for Native {
     }
     fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
         process::terminate(pid)
-    }
-    fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String> {
-        super::set_window_frame::set_frame(input)
     }
     async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal> {
         super::invoke_menu::menu(menu).await

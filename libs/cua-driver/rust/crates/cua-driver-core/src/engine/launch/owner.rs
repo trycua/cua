@@ -154,7 +154,10 @@ mod tests {
                 .map(|owner| (owner.pid, owner.windows.len()))
         };
         // A splash screen is not the app.
-        assert_eq!(owner(&[splash.clone()], "libreoffice", &[], 0), None);
+        assert_eq!(
+            owner(std::slice::from_ref(&splash), "libreoffice", &[], 0),
+            None
+        );
         let all = [other, splash, calc];
         assert_eq!(owner(&all, "libreoffice", &[], 0), Some((398, 1)));
         assert_eq!(owner(&all, "localc", &[], 0), Some((512, 1)));

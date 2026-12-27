@@ -143,6 +143,23 @@ fn no_platform_file_builds_a_tool_result() {
     );
 }
 
+/// The adapters in `os/` say what the desktop said. Core words it.
+#[test]
+fn no_native_step_writes_an_answer() {
+    let mut writers = Vec::new();
+    for (file, code) in platform_sources() {
+        let step = file.contains("/src/os/");
+        let words = ["Answer", "Content", "Value", "json"];
+        if step && words.iter().any(|word| names(&code, word)) {
+            writers.push(file);
+        }
+    }
+    assert!(
+        writers.is_empty(),
+        "these steps word an answer: {writers:#?}"
+    );
+}
+
 #[test]
 fn delivery_mode_is_defined_only_in_core() {
     for (file, code) in platform_sources() {

@@ -18,7 +18,7 @@ use crate::{
     tool::Tool,
 };
 use async_trait::async_trait;
-use cua_driver_contract::{AgentOverlayCapture, SetWindowFrameInput};
+use cua_driver_contract::AgentOverlayCapture;
 use std::sync::{Barrier, Mutex};
 
 const LINUX: char = 'l';
@@ -217,7 +217,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
     async fn acquire_foreground(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
         unimplemented!()
     }
-    fn set_frame(&self, _: SetWindowFrameInput) -> Result<FrameReadback, String> {
+    fn set_frame(&self, _: &Self::VerifiedWindow, _: Rect) -> Result<FrameReadback, FrameFault> {
         unimplemented!()
     }
     async fn menu(&self, _: Menu) -> Result<DeliveryOutcome, Refusal> {

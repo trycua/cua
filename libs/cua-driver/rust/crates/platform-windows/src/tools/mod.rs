@@ -35,7 +35,6 @@ mod scroll_coordinates;
 #[cfg(target_os = "windows")]
 mod set_value;
 #[cfg(target_os = "windows")]
-mod set_window_frame;
 #[cfg(target_os = "windows")]
 mod type_text;
 

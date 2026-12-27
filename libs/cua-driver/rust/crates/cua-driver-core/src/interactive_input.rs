@@ -271,20 +271,6 @@ pub enum TargetedButton {
     Forward,
 }
 
-impl TargetedButton {
-    /// `left` (default for anything unknown), `right`, `middle`, `back`,
-    /// `forward`; case-insensitive.
-    pub fn from_name(name: &str) -> Self {
-        match name.to_ascii_lowercase().as_str() {
-            "right" => Self::Right,
-            "middle" => Self::Middle,
-            "back" => Self::Back,
-            "forward" => Self::Forward,
-            _ => Self::Left,
-        }
-    }
-}
-
 /// One pointer operation at a screen point (the platform's global pixel
 /// space for the target display).
 #[derive(Debug, Clone, PartialEq)]

@@ -4,7 +4,7 @@
 //! Serialize frame changes with display removal. Persist the return address
 //! before the first AX write, then reconcile it with the actual destination.
 
-use super::{Frame, SetWindowFrameInput};
+use super::{Frame, Placement};
 use crate::ax::enablement::process_start_stamp;
 use crate::virtual_display::{self, DisplayInfo};
 use core_foundation::{
@@ -223,7 +223,7 @@ impl Journal {
 
     pub(super) fn prepare(
         &mut self,
-        input: &SetWindowFrameInput,
+        to: &Placement,
         frame: Frame,
         minimized: Option<bool>,
         thumbnail: bool,
@@ -237,11 +237,11 @@ impl Journal {
             screens: displays(),
             agents,
         };
-        self.plan(input, frame, layout, |d, agent| {
-            let pid = input.pid;
+        self.plan(to, frame, layout, |d, agent| {
+            let pid = to.pid;
             Ok(Parked {
                 pid,
-                window_id: input.window_id as u32,
+                window_id: to.window_id,
                 started: process_start_stamp(pid as i32)
                     .ok_or("cannot identify process to restore parked window")?,
                 agent,
@@ -257,7 +257,7 @@ impl Journal {
 
     fn plan(
         &mut self,
-        input: &SetWindowFrameInput,
+        to: &Placement,
         frame: Frame,
         layout: Layout,
         capture: impl FnOnce(&DisplayInfo, u32) -> Result<Parked, String>,
@@ -265,9 +265,9 @@ impl Journal {
         let prior = self
             .entries
             .iter()
-            .find(|e| e.pid == input.pid && u64::from(e.window_id) == input.window_id)
+            .find(|e| (e.pid, e.window_id) == (to.pid, to.window_id))
             .cloned();
-        let requested = layout.agent_at(Frame::from_input(input));
+        let requested = layout.agent_at(to.frame);
         let origin = match (containing(&layout.screens, frame), requested) {
             (Some(d), Some(id)) if !layout.is_agent(d.display_id) => Some(capture(d, id)?),
             _ => prior.clone(),
@@ -327,23 +327,23 @@ impl Journal {
             let Some((_, frame)) = screens.resolve(e) else {
                 return false;
             };
-            let input = SetWindowFrameInput {
+            let owner = crate::windows::resolve_window_owner(e.pid as i32, e.window_id);
+            if !matches!(owner, crate::windows::WindowOwner::SamePid) {
+                return true;
+            }
+            let to = Placement {
                 pid: e.pid,
-                window_id: e.window_id.into(),
-                x: frame.x,
-                y: frame.y,
-                width: frame.width,
-                height: frame.height,
-                session: None,
+                window_id: e.window_id,
+                frame,
             };
-            if let Err(error) = super::apply_frame(
-                &input,
+            if let Err(error) = super::apply(
+                &to,
                 super::Operation::Restore(
                     e,
                     removing.and_then(|id| agents.iter().find(|a| a.display_id == id)),
                 ),
             ) {
-                tracing::warn!(%error, "could not restore parked window");
+                tracing::warn!(?error, "could not restore parked window");
             }
             true
         });
@@ -411,20 +411,21 @@ mod tests {
         }
     }
 
-    fn request(id: u32) -> SetWindowFrameInput {
-        SetWindowFrameInput {
+    fn request(id: u32) -> Placement {
+        Placement {
             pid: 42,
             window_id: 11,
-            x: screen(id).x + 100.,
-            y: 45.,
-            width: 700.,
-            height: 560.,
-            session: None,
+            frame: Frame {
+                x: screen(id).x + 100.,
+                y: 45.,
+                width: 700.,
+                height: 560.,
+            },
         }
     }
 
     fn frame(id: u32) -> Frame {
-        Frame::from_input(&request(id))
+        request(id).frame
     }
 
     fn capture(d: &DisplayInfo, agent: u32) -> Result<Parked, String> {

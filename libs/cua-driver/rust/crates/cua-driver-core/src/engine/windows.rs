@@ -2,10 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
-    action_record::{
-        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
-        EvidenceKind, RequestedDelivery,
-    },
     call::Call,
     delivery::DeliveryMode,
     engine::apps::WindowFilter,
@@ -15,7 +11,7 @@ use crate::{
     tool_args::{app_filter_matches, parse_typed_input},
     wire,
 };
-use cua_driver_contract::{InvokeMenuInput, Platform, SetWindowFrameInput};
+use cua_driver_contract::{InvokeMenuInput, Platform};
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::HashMap};
 
@@ -75,69 +71,6 @@ pub fn menu_refusal(message: impl Into<String>) -> Refusal {
     let message = message.into();
     let refusal = json!({"code": "menu_path_unavailable", "message": message});
     Refusal::reported(message, json!({"status": "refused", "refusal": refusal}))
-}
-
-pub struct FrameReadback {
-    pub transport: ActionTransport,
-    pub confirmed: bool,
-    pub changed: bool,
-    pub evidence: Option<&'static str>,
-    pub detail: String,
-}
-
-impl FrameReadback {
-    pub fn record(self) -> ActionExecutionRecord {
-        // Without a readback nothing is known; one that shows no change is
-        // stronger evidence of a no-op than of an unknown outcome.
-        let effect = match (self.evidence.is_some(), self.confirmed, self.changed) {
-            (true, true, _) => ActionEffect::Confirmed,
-            (true, false, false) => ActionEffect::SuspectedNoop,
-            _ => ActionEffect::Unverifiable,
-        };
-        let mut record = ActionExecutionRecord::builder(
-            effect,
-            self.transport,
-            RequestedDelivery::NotApplicable,
-        )
-        .actual_delivery(ActualDelivery::NotApplicable)
-        .detail(self.detail);
-        if let Some(detail) = self.evidence {
-            record = record.evidence(ActionEvidence {
-                kind: EvidenceKind::ValueReadback,
-                detail: detail.into(),
-            });
-        }
-        record.build().expect("set_window_frame record is valid")
-    }
-}
-
-pub(crate) async fn set_frame(
-    os: &impl OsBackend,
-    input: SetWindowFrameInput,
-) -> Result<ToolResult, ToolResult> {
-    if [input.x, input.y, input.width, input.height]
-        .iter()
-        .any(|v| !v.is_finite())
-        || input.width <= 0.0
-        || input.height <= 0.0
-    {
-        return Err(ToolResult::error(
-            "set_window_frame: x/y must be finite and width/height must be finite positive numbers",
-        ));
-    }
-    let os = os.clone();
-    let outcome = crate::desktop_state::spawn_blocking(move || os.set_frame(input))
-        .await
-        .map_err(|err| ToolResult::error(format!("set_window_frame: blocking task failed: {err}")))?
-        .map_err(|err| ToolResult::error(format!("set_window_frame: {err}")))?;
-    Ok(ToolResult::text(if outcome.confirmed {
-        "Set and verified the requested window frame."
-    } else if outcome.evidence.is_none() {
-        "The native window mutation was attempted, but its resulting frame could not be read back."
-    } else {
-        "The window frame did not settle at the requested geometry."
-    })
-    .with_action_record(outcome.record()))
 }
 
 pub struct ActivateWindow {
@@ -255,26 +188,6 @@ pub(crate) fn dense_z(windows: &mut [WindowRecord]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_frame_readback_never_claims_unobserved_success() {
-        let effect = |confirmed, changed, evidence| {
-            let readback = FrameReadback {
-                transport: ActionTransport::WindowsSetWindowPos,
-                confirmed,
-                changed,
-                evidence,
-                detail: String::new(),
-            };
-            readback.record().effect
-        };
-        let read = Some("frame");
-        assert_eq!(effect(true, false, read), ActionEffect::Confirmed);
-        assert_eq!(effect(false, true, read), ActionEffect::Unverifiable);
-        assert_eq!(effect(false, false, read), ActionEffect::SuspectedNoop);
-        assert_eq!(effect(false, false, None), ActionEffect::Unverifiable);
-        assert_eq!(effect(true, false, None), ActionEffect::Unverifiable);
-    }
 
     #[test]
     fn menu_trims_labels_and_rejects_empty_or_unbounded_paths() {

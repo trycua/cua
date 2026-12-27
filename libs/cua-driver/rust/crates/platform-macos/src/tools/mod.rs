@@ -25,7 +25,6 @@ mod press_key;
 pub(crate) mod px_frame;
 mod scroll;
 mod set_value;
-pub(crate) mod set_window_frame;
 mod type_text;
 
 use cua_driver_core::config_tools::{DriverConfig, SessionConfigRegistry};

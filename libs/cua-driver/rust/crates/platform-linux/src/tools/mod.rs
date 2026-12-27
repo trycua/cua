@@ -38,7 +38,6 @@ pub(crate) mod seat_input;
 #[cfg(target_os = "linux")]
 mod set_value;
 #[cfg(target_os = "linux")]
-mod set_window_frame;
 #[cfg(target_os = "linux")]
 mod type_text;
 

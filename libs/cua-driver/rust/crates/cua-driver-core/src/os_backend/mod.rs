@@ -27,12 +27,13 @@ pub use crate::engine::{
         DockedWindow, FrontView, OffScreenWindow, Requested,
     },
     apps::{Applications, WindowFilter},
+    frame::{whole_pixels, FrameFault, FramePart, FrameReadback, Rect},
     launch::{
         is_protected_host, launched_process_running, owner_of_launch, windows_target, Launch,
         LaunchDetail, LaunchFault, LaunchOwner, LaunchRoute, LaunchSearch, LaunchStep, Launched,
         ShellLookupFault, PERMISSIONS_HOST_REQUEST_ARG,
     },
-    windows::{menu_refusal, ActivateWindow, FrameReadback, Menu},
+    windows::{menu_refusal, ActivateWindow, Menu},
 };
 pub use crate::wire::{non_ax_escalation, FocusGuardReport, SameAppWindow};
 pub use effect::{wait_for_effect, with_foreground, FeedSignal, Foreground, SignalToken};
@@ -57,7 +58,7 @@ use crate::{
     capture_runtime::CaptureService,
     clipboard::{register_clipboard_tools, ClipboardBackend},
     delivery::DeliveryMode,
-    engine::{activate, apps, launch, observe, windows},
+    engine::{activate, apps, frame, launch, observe, windows},
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
     security_prompt::PromptInput,
@@ -65,7 +66,7 @@ use crate::{
     tool_args::parse_typed_input,
 };
 use async_trait::async_trait;
-use cua_driver_contract::{Platform, SetWindowFrameInput};
+use cua_driver_contract::Platform;
 use serde_json::Value;
 use std::{
     future::Future,
@@ -139,7 +140,6 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
         &self,
         target: &ActivateWindow,
     ) -> Result<Self::ForegroundGuard, Refusal>;
-    fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String>;
     /// The window a menu call means when it names only the app.
     fn default_window(&self, _pid: u32) -> Option<u64> {
         None
@@ -175,6 +175,13 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     /// What the window system says of the window now, or why it no longer is
     /// the one that was read.
     fn window_facts(&self, window: &Self::VerifiedWindow) -> Result<WindowFacts, WindowFault>;
+    /// Write the window's rectangle, and read it back until it is the one
+    /// asked for or the app has had its time.
+    fn set_frame(
+        &self,
+        window: &Self::VerifiedWindow,
+        frame: Rect,
+    ) -> Result<FrameReadback, FrameFault>;
     /// Whether Chromium draws the window: its first tree takes longer.
     fn is_chromium(&self, _window: &Self::VerifiedWindow) -> bool {
         false
@@ -330,9 +337,7 @@ impl<B: OsBackend> DesktopTool<B> {
                 };
                 types::delivered(sent, requested)
             }
-            SetFrame => {
-                windows::set_frame(os, parse_typed_input("set_window_frame", args)?).await?
-            }
+            SetFrame => frame::set_frame(os, parse_typed_input("set_window_frame", args)?).await?,
         })
     }
 }

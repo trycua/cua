@@ -18,10 +18,12 @@ use serde_json::{json, Value};
 
 mod activate;
 mod focus_guard;
+mod frame;
 mod launch;
 mod observe;
 pub(crate) use activate::{activate_fault, activation};
 pub use focus_guard::{FocusGuardReport, SameAppWindow};
+pub(crate) use frame::frame_fault;
 pub(crate) use launch::{launch_fault, launch_refused, launched};
 pub use observe::non_ax_escalation;
 pub(crate) use observe::{

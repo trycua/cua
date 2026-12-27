@@ -8,8 +8,7 @@
 use crate::capture::DisplayCoverage;
 use crate::desktop::{Compositor, Desktop};
 #[cfg(target_os = "linux")]
-use cua_driver_core::image_utils::CapturedImage;
-use cua_driver_core::os_backend::Pointer;
+use cua_driver_core::{image_utils::CapturedImage, os_backend::Pointer};
 
 /// What one route made of a call.
 pub(crate) enum Outcome<T> {

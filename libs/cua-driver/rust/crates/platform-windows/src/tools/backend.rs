@@ -2,18 +2,18 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::impl_::ToolState;
-use crate::os::{front, launch, observe, process, screen, windows};
+use crate::os::{frame, front, launch, observe, process, screen, windows};
 use async_trait::async_trait;
-use cua_driver_contract::{Platform, SetWindowFrameInput};
+use cua_driver_contract::Platform;
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     os_backend::{
         ActivateWindow, Activation, Answer, AppList, Click, CursorCommand, DeliveryOutcome,
-        Display, Drag, FrameReadback, Hover, Input, Key, KillFault, Launch, Launched, Menu,
-        OsBackend, Pid, Pointer, RawDesktop, RawTree, Refusal, Scroll, ShotRead, ShotRequest,
-        Terminated, Text, TreeWalk, WindowFacts, WindowFault, WindowInventory, WindowScope,
-        WindowTarget,
+        Display, Drag, FrameFault, FrameReadback, Hover, Input, Key, KillFault, Launch, Launched,
+        Menu, OsBackend, Pid, Pointer, RawDesktop, RawTree, Rect, Refusal, Scroll, ShotRead,
+        ShotRequest, Terminated, Text, TreeWalk, WindowFacts, WindowFault, WindowInventory,
+        WindowScope, WindowTarget,
     },
 };
 use std::sync::Arc;
@@ -84,6 +84,9 @@ impl OsBackend for Native {
     }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
     type VerifiedWindow = observe::Window;
+    fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, FrameFault> {
+        frame::set(window, to)
+    }
     fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, WindowFault> {
         observe::verify(target)
     }
@@ -130,9 +133,6 @@ impl OsBackend for Native {
     }
     fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
         process::terminate(pid)
-    }
-    fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String> {
-        super::set_window_frame::set_frame(input)
     }
     async fn menu(&self, menu: Menu) -> Result<DeliveryOutcome, Refusal> {
         super::invoke_menu::menu(menu).await

@@ -92,14 +92,6 @@ pub fn set_cursor_shape_probe(probe: impl Fn() -> SystemCursorShape + Send + Syn
     let _ = PROBE.set(Box::new(probe));
 }
 
-/// Whether this build can report the system cursor shape at all.
-///
-/// Callers should use this to publish the limitation explicitly rather than
-/// letting `Unknown` be mistaken for a transient read failure.
-pub fn cursor_shape_supported() -> bool {
-    PROBE.get().is_some()
-}
-
 /// The shape the OS is drawing right now, or [`SystemCursorShape::Unknown`]
 /// when this platform installed no probe.
 pub fn current_system_cursor_shape() -> SystemCursorShape {
@@ -118,8 +110,7 @@ mod tests {
     /// linked into this crate's tests (which is all of them: core never
     /// depends on a platform crate).
     #[test]
-    fn no_probe_reports_unknown_and_unsupported() {
-        assert!(!cursor_shape_supported());
+    fn no_probe_reports_unknown() {
         assert_eq!(current_system_cursor_shape(), SystemCursorShape::Unknown);
     }
 }

@@ -113,7 +113,7 @@ pub(super) async fn agent_display(args: Value) -> Result<Answer, Refusal> {
             }
         }
         "list" => {
-            let journal = super::set_window_frame::parking::lock();
+            let journal = crate::os::frame::parking::lock();
             let displays: Vec<Value> = virtual_display::list().iter().map(info_json).collect();
             let mut text = format!("{} virtual display(s).", displays.len());
             journal.describe(&mut text);

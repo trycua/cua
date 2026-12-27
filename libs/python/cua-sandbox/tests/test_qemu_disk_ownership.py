@@ -16,6 +16,7 @@ from cua_sandbox import sandbox_state
 from cua_sandbox.builder import build
 from cua_sandbox.image import Image
 from cua_sandbox.runtime import docker as docker_runtime
+from cua_sandbox.runtime import native as native_module
 from cua_sandbox.runtime import qemu
 from cua_sandbox.runtime.base import RuntimeInfo
 from cua_sandbox.runtime.native import NativeRuntime
@@ -1539,3 +1540,664 @@ async def test_owned_overlay_path_skips_symlinked_parent_and_hardlink(
     sym = tmp_path / "ovl" / "sym.q"
     sym.symlink_to(caller2)
     assert qemu._owned_overlay_path(sym, caller2) == sym
+
+
+def _patch_real_native_sdk(monkeypatch):
+    """Stub the Rust SDK boundary while exercising real NativeRuntime.start/stop/delete."""
+
+    class _InvalidPlacement(Exception):
+        pass
+
+    class _InvalidArgument(Exception):
+        pass
+
+    class FakeSandboxes:
+        def __init__(self) -> None:
+            self.created: list[SimpleNamespace] = []
+            self.deleted: list[str] = []
+            self.suspended: list[str] = []
+            self.resumed: list[str] = []
+            self.on_create = None
+            self.fail_delete: BaseException | None = None
+            self.fail_suspend: BaseException | None = None
+
+        async def create(self, options):
+            self.created.append(options)
+            if self.on_create is not None:
+                await self.on_create(options)
+            return SimpleNamespace(
+                info=lambda: SimpleNamespace(services={"env": 3211}),
+                wait_ready=self._wait_ready,
+            )
+
+        async def _wait_ready(self, probes, timeout_ms):
+            return None
+
+        async def delete(self, name: str) -> None:
+            if self.fail_delete is not None:
+                exc = self.fail_delete
+                self.fail_delete = None
+                raise exc
+            self.deleted.append(name)
+
+        async def connect(self, name: str):
+            sandboxes = self
+
+            class Handle:
+                def info(self):
+                    return SimpleNamespace(services={"env": 3211})
+
+                async def suspend(self) -> None:
+                    if sandboxes.fail_suspend is not None:
+                        exc = sandboxes.fail_suspend
+                        sandboxes.fail_suspend = None
+                        raise exc
+                    sandboxes.suspended.append(name)
+
+                async def resume(self) -> None:
+                    sandboxes.resumed.append(name)
+
+            return Handle()
+
+    fake = FakeSandboxes()
+    stub_native = SimpleNamespace(
+        SandboxCreateOptions=lambda **kwargs: SimpleNamespace(**kwargs),
+        ReadinessProbe=lambda **kwargs: SimpleNamespace(**kwargs),
+        CuaError=SimpleNamespace(
+            InvalidPlacement=_InvalidPlacement,
+            InvalidArgument=_InvalidArgument,
+        ),
+    )
+
+    async def no_layers(self, info, image) -> None:
+        return None
+
+    monkeypatch.setattr(native_module, "native", lambda: stub_native)
+    monkeypatch.setattr(
+        native_module, "local_runtime", lambda: SimpleNamespace(sandboxes=lambda: fake)
+    )
+    monkeypatch.setattr(native_module, "_require_spacesd_for_layers", lambda _ref: None)
+    monkeypatch.setattr(NativeRuntime, "_apply_layers", no_layers)
+    return fake
+
+
+def _windows_layered(tmp_path: Path, filename: str = "win-base.qcow2") -> Image:
+    return Image.from_file(str(_disk(tmp_path / filename)), os_type="windows").run("true")
+
+
+def _patch_windows_uefi(monkeypatch, tmp_path: Path, runtime, *, with_template: bool = True):
+    """Stub UEFI firmware lookup and WSL copy so tests create real .efivars.fd sidecars."""
+    code = _disk(tmp_path / "OVMF_CODE.fd")
+    vars_tpl = tmp_path / "OVMF_VARS.fd"
+    if with_template:
+        vars_tpl.write_bytes(b"ovmf-vars-template")
+    if isinstance(runtime, QEMUBaremetalRuntime):
+        monkeypatch.setattr(
+            qemu,
+            "_locate_uefi_firmware",
+            lambda _dir: (code, vars_tpl if with_template else None),
+        )
+        return None
+
+    copied: list[str] = []
+
+    def fake_wsl(cmd: str, timeout: float = 30) -> str:
+        if cmd.startswith("cp "):
+            dest = Path(cmd.split("'", 2)[1])
+            dest.write_bytes(b"ovmf-vars-template")
+            copied.append(str(dest))
+        return ""
+
+    monkeypatch.setattr(
+        qemu,
+        "_locate_uefi_firmware_in",
+        lambda _exists: (
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/OVMF/OVMF_VARS.fd" if with_template else None,
+        ),
+    )
+    monkeypatch.setattr(QEMUWSL2Runtime, "_wsl", staticmethod(fake_wsl))
+    return copied
+
+
+async def test_native_runtime_per_call_ephemeral_override_and_fallback(monkeypatch, tmp_path):
+    sdk = _patch_real_native_sdk(monkeypatch)
+    image = _layered(tmp_path)
+
+    rt_ephem = NativeQEMURuntime(ephemeral=True)
+    await rt_ephem.start(image, "persist", ephemeral=False)
+    await rt_ephem.start(image, "temp", ephemeral=True)
+    persist_ovl = tmp_path / "ovl" / "persist.q"
+    temp_ovl = tmp_path / "ovl" / "temp.q"
+    assert persist_ovl.exists() and temp_ovl.exists()
+    assert rt_ephem.ephemeral is True
+
+    await rt_ephem.stop("persist")
+    assert sdk.suspended == ["persist"]
+    assert sdk.deleted == []
+    assert persist_ovl.exists()
+    assert rt_ephem._ephemeral_by_name["persist"] is False
+
+    await rt_ephem.stop("temp")
+    assert sdk.deleted == ["temp"]
+    assert not temp_ovl.exists()
+    assert rt_ephem._ephemeral_by_name == {"persist": False}
+
+    # Deleting the suspended VM later removes it, its overlay, and its recorded flag.
+    await rt_ephem.delete("persist")
+    assert sdk.deleted == ["temp", "persist"]
+    assert not persist_ovl.exists()
+    assert rt_ephem._ephemeral_by_name == {}
+
+    # Unknown name falls back to constructor self.ephemeral.
+    await rt_ephem.stop("unknown-ephem")
+    assert sdk.deleted[-1] == "unknown-ephem"
+
+    rt_persist = NativeQEMURuntime(ephemeral=False)
+    await rt_persist.start(image, "default-persist")
+    await rt_persist.start(image, "override-temp", ephemeral=True)
+    default_ovl = tmp_path / "ovl" / "default-persist.q"
+    override_ovl = tmp_path / "ovl" / "override-temp.q"
+
+    await rt_persist.stop("default-persist")
+    assert sdk.suspended[-1] == "default-persist"
+    assert default_ovl.exists()
+
+    await rt_persist.stop("override-temp")
+    assert sdk.deleted[-1] == "override-temp"
+    assert not override_ovl.exists()
+
+    await rt_persist.stop("unknown-persist")
+    assert sdk.suspended[-1] == "unknown-persist"
+    assert rt_persist._ephemeral_by_name == {"default-persist": False}
+
+
+async def test_native_runtime_failed_start_and_stop_preserve_ephemeral_record(
+    monkeypatch, tmp_path
+):
+    sdk = _patch_real_native_sdk(monkeypatch)
+    image = _layered(tmp_path)
+
+    rt = NativeQEMURuntime(ephemeral=True)
+    await rt.start(image, "persist", ephemeral=False)
+    persist_ovl = tmp_path / "ovl" / "persist.q"
+
+    async def fail_create(_options):
+        raise RuntimeError("create failed")
+
+    sdk.on_create = fail_create
+    with pytest.raises(RuntimeError, match="create failed"):
+        await rt.start(image, "persist", ephemeral=True)
+    with pytest.raises(RuntimeError, match="create failed"):
+        await rt.start(image, "never-started", ephemeral=False)
+    assert rt._ephemeral_by_name == {"persist": False}
+    sdk.on_create = None
+
+    for exc in (RuntimeError("suspend timeout"), KeyboardInterrupt()):
+        sdk.fail_suspend = exc
+        with pytest.raises(type(exc)):
+            await rt.stop("persist")
+        assert rt._ephemeral_by_name == {"persist": False}
+        assert sdk.deleted == []
+        assert persist_ovl.exists()
+
+    await rt.stop("persist")
+    assert sdk.suspended == ["persist"]
+    assert sdk.deleted == []
+    assert rt._ephemeral_by_name == {"persist": False}
+
+    # Direct delete() clears the recorded ephemeral flag (including after suspend).
+    await rt.delete("persist")
+    assert "persist" not in rt._ephemeral_by_name
+    await rt.start(image, "direct-del", ephemeral=False)
+    await rt.delete("direct-del")
+    assert rt._ephemeral_by_name == {}
+
+    # Failed delete() on a persistent-default runtime keeps the True override for retry.
+    rt_persist = NativeQEMURuntime(ephemeral=False)
+    await rt_persist.start(image, "temp", ephemeral=True)
+    sdk.fail_delete = RuntimeError("delete timeout")
+    with pytest.raises(RuntimeError, match="delete timeout"):
+        await rt_persist.stop("temp")
+    assert rt_persist._ephemeral_by_name == {"temp": True}
+    await rt_persist.stop("temp")
+    assert sdk.deleted[-1] == "temp"
+    assert rt_persist._ephemeral_by_name == {}
+
+
+async def test_native_runtime_persistent_stop_resume_stop_suspends_until_delete(
+    monkeypatch, tmp_path
+):
+    sdk = _patch_real_native_sdk(monkeypatch)
+    image = _layered(tmp_path)
+
+    rt = NativeQEMURuntime(ephemeral=True)
+    await rt.start(image, "persist", ephemeral=False)
+    persist_ovl = tmp_path / "ovl" / "persist.q"
+    assert persist_ovl.exists()
+
+    await rt.stop("persist")
+    assert sdk.suspended == ["persist"]
+    assert sdk.deleted == []
+    assert persist_ovl.exists()
+    assert rt._ephemeral_by_name == {"persist": False}
+
+    await rt.resume(image, "persist")
+    assert sdk.resumed == ["persist"]
+    assert sdk.deleted == []
+    assert persist_ovl.exists()
+    assert rt._ephemeral_by_name == {"persist": False}
+
+    await rt.stop("persist")
+    assert sdk.suspended == ["persist", "persist"]
+    assert sdk.deleted == []
+    assert persist_ovl.exists()
+    assert rt._ephemeral_by_name == {"persist": False}
+
+    await rt.delete("persist")
+    assert sdk.deleted == ["persist"]
+    assert not persist_ovl.exists()
+    assert rt._ephemeral_by_name == {}
+
+
+async def test_native_runtime_persistent_repeated_stop_suspends_without_deleting(
+    monkeypatch, tmp_path
+):
+    sdk = _patch_real_native_sdk(monkeypatch)
+    image = _layered(tmp_path)
+
+    rt = NativeQEMURuntime(ephemeral=True)
+    await rt.start(image, "persist", ephemeral=False)
+    persist_ovl = tmp_path / "ovl" / "persist.q"
+    assert persist_ovl.exists()
+
+    await rt.stop("persist")
+    await rt.stop("persist")
+    assert sdk.suspended == ["persist", "persist"]
+    assert sdk.deleted == []
+    assert persist_ovl.exists()
+    assert rt._ephemeral_by_name == {"persist": False}
+
+
+async def test_native_runtime_explicit_ephemeral_none_falls_back_to_default(monkeypatch, tmp_path):
+    sdk = _patch_real_native_sdk(monkeypatch)
+    image = _layered(tmp_path)
+
+    rt_ephem = NativeQEMURuntime(ephemeral=True)
+    await rt_ephem.start(image, "none-ephem", ephemeral=None)
+    assert rt_ephem._ephemeral_by_name == {"none-ephem": True}
+    await rt_ephem.stop("none-ephem")
+    assert sdk.deleted == ["none-ephem"]
+    assert sdk.suspended == []
+    assert not (tmp_path / "ovl" / "none-ephem.q").exists()
+    assert rt_ephem._ephemeral_by_name == {}
+
+    rt_persist = NativeQEMURuntime(ephemeral=False)
+    await rt_persist.start(image, "none-persist", ephemeral=None)
+    assert rt_persist._ephemeral_by_name == {"none-persist": False}
+    await rt_persist.stop("none-persist")
+    assert sdk.suspended == ["none-persist"]
+    assert sdk.deleted == ["none-ephem"]
+    assert (tmp_path / "ovl" / "none-persist.q").exists()
+    assert rt_persist._ephemeral_by_name == {"none-persist": False}
+
+
+async def test_qemu_wrapper_concurrent_per_call_ephemeral_does_not_mutate_shared_native(
+    runtime, monkeypatch, tmp_path
+):
+    monkeypatch.delenv("CUA_SANDBOX_LEGACY_QEMU", raising=False)
+    sdk = _patch_real_native_sdk(monkeypatch)
+    image = _layered(tmp_path)
+
+    both_entered = asyncio.Event()
+    in_flight = 0
+    observed_attr: list[bool] = []
+
+    async def overlap_create(_options):
+        nonlocal in_flight
+        observed_attr.append(runtime._native.ephemeral)
+        in_flight += 1
+        if in_flight == 2:
+            both_entered.set()
+        await both_entered.wait()
+
+    sdk.on_create = overlap_create
+    await asyncio.gather(
+        runtime.start(image, "vm-ephem", ephemeral=True),
+        runtime.start(image, "vm-persist", ephemeral=False),
+    )
+
+    assert observed_attr == [True, True]
+    assert runtime._native.ephemeral is True
+    ephem_ovl = tmp_path / "ovl" / "vm-ephem.q"
+    persist_ovl = tmp_path / "ovl" / "vm-persist.q"
+    assert ephem_ovl.exists() and persist_ovl.exists()
+
+    await runtime.stop("vm-persist")
+    assert sdk.suspended == ["vm-persist"]
+    assert sdk.deleted == []
+    assert persist_ovl.exists()
+
+    await runtime.stop("vm-ephem")
+    assert sdk.deleted == ["vm-ephem"]
+    assert not ephem_ovl.exists()
+    assert runtime._native._ephemeral_by_name == {"vm-persist": False}
+
+
+async def test_ephemeral_windows_efivars_removed_on_stop_and_safe_on_reuse(
+    runtime, monkeypatch, tmp_path
+):
+    _patch_windows_uefi(monkeypatch, tmp_path, runtime)
+    await runtime.start(_windows_layered(tmp_path), "win-vm")
+
+    overlay = tmp_path / "ovl" / "win-vm.q"
+    efivars = tmp_path / "ovl" / "win-vm.efivars.fd"
+    assert overlay.exists() and efivars.exists()
+
+    await runtime.stop("win-vm")
+    assert not overlay.exists() and not efivars.exists()
+    assert runtime._session_disks == {}
+    assert runtime._session_sidecars == {}
+
+    # A caller file later placed at the deleted sidecar path stays untouched.
+    _disk(efivars)
+    await runtime.stop("win-vm")
+    assert efivars.read_bytes() == b"caller data"
+
+
+async def test_baremetal_windows_efivars_without_template_removed_on_stop(monkeypatch, tmp_path):
+    rt = QEMUBaremetalRuntime()
+    _patch_windows_uefi(monkeypatch, tmp_path, rt, with_template=False)
+    await rt.start(_windows_layered(tmp_path), "win-notpl")
+
+    efivars = tmp_path / "ovl" / "win-notpl.efivars.fd"
+    assert efivars.exists() and efivars.stat().st_size == 256 * 1024
+
+    await rt.stop("win-notpl")
+    assert not efivars.exists()
+    assert rt._session_sidecars == {}
+
+
+@pytest.mark.parametrize("stage", ["copy_partial", "launch", "is_ready", "cancel"])
+async def test_ephemeral_windows_efivars_removed_on_failed_start(
+    runtime, monkeypatch, launches, tmp_path, stage
+):
+    _patch_windows_uefi(monkeypatch, tmp_path, runtime)
+
+    if stage == "copy_partial":
+        if isinstance(runtime, QEMUBaremetalRuntime):
+
+            def partial_copy(_src, dst):
+                Path(dst).write_bytes(b"partial")
+                raise OSError("disk full")
+
+            monkeypatch.setattr(shutil, "copy2", partial_copy)
+        else:
+
+            def partial_wsl(cmd: str, timeout: float = 30) -> str:
+                if cmd.startswith("cp "):
+                    Path(cmd.split("'", 2)[1]).write_bytes(b"partial")
+                    raise RuntimeError("cp interrupted")
+                return ""
+
+            monkeypatch.setattr(QEMUWSL2Runtime, "_wsl", staticmethod(partial_wsl))
+        expected = OSError if isinstance(runtime, QEMUBaremetalRuntime) else RuntimeError
+    elif stage == "launch":
+        launches.returncode = 1
+        expected = RuntimeError
+    else:
+        exc = TimeoutError("not ready") if stage == "is_ready" else asyncio.CancelledError()
+
+        async def fail_ready(self, info, timeout=120):
+            raise exc
+
+        monkeypatch.setattr(type(runtime), "is_ready", fail_ready)
+        expected = type(exc)
+
+    with pytest.raises(expected):
+        await runtime.start(_windows_layered(tmp_path), "win-fail")
+
+    assert not (tmp_path / "ovl" / "win-fail.q").exists()
+    assert not (tmp_path / "ovl" / "win-fail.efivars.fd").exists()
+    assert runtime._session_disks == {}
+    assert runtime._session_sidecars == {}
+
+
+async def test_windows_efivars_preserves_persistent_caller_preexisting_and_dangling_symlink(
+    runtime, monkeypatch, tmp_path
+):
+    _patch_windows_uefi(monkeypatch, tmp_path, runtime)
+
+    # Persistent overlay keeps its sidecar.
+    await runtime.start(_windows_layered(tmp_path), "win-persist", ephemeral=False)
+    await runtime.stop("win-persist")
+    assert (tmp_path / "ovl" / "win-persist.q").exists()
+    assert (tmp_path / "ovl" / "win-persist.efivars.fd").exists()
+
+    # Caller disk booted directly keeps both pre-existing and newly created sidecars.
+    caller_existing = _disk(tmp_path / "caller-a" / "win.qcow2")
+    caller_existing_efi = _disk(tmp_path / "caller-a" / "win.efivars.fd")
+    await runtime.start(Image.from_file(str(caller_existing), os_type="windows"), "win-caller-a")
+    await runtime.stop("win-caller-a")
+    assert caller_existing_efi.read_bytes() == b"caller data"
+
+    caller_fresh = _disk(tmp_path / "caller-b" / "win.qcow2")
+    caller_fresh_efi = tmp_path / "caller-b" / "win.efivars.fd"
+    await runtime.start(Image.from_file(str(caller_fresh), os_type="windows"), "win-caller-b")
+    assert caller_fresh_efi.exists()
+    await runtime.stop("win-caller-b")
+    assert caller_fresh_efi.exists()
+
+    # Pre-existing sidecar matching a new ephemeral overlay name is neither overwritten nor removed.
+    pre_efi = _disk(tmp_path / "ovl" / "win-pre.efivars.fd")
+    await runtime.start(_windows_layered(tmp_path), "win-pre")
+    assert pre_efi.read_bytes() == b"caller data"
+    await runtime.stop("win-pre")
+    assert not (tmp_path / "ovl" / "win-pre.q").exists()
+    assert pre_efi.read_bytes() == b"caller data"
+
+    # Dangling symlink at the sidecar path is not traversed or unlinked.
+    missing_target = tmp_path / "outside-efi.fd"
+    link = tmp_path / "ovl" / "win-link.efivars.fd"
+    link.symlink_to(missing_target)
+    await runtime.start(_windows_layered(tmp_path), "win-link")
+    await runtime.stop("win-link")
+    assert not (tmp_path / "ovl" / "win-link.q").exists()
+    assert link.is_symlink() and not missing_target.exists()
+
+
+async def test_windows_efivars_concurrent_restart_and_chdir(runtime, monkeypatch, tmp_path):
+    _patch_windows_uefi(monkeypatch, tmp_path, runtime)
+    _patch_uuid_tokens(monkeypatch, "aaaa1111" * 4, "bbbb2222" * 4, "cccc3333" * 4)
+    win_img = _windows_layered(tmp_path)
+
+    # Distinct concurrent VMs do not share or delete each other's sidecar.
+    await runtime.start(win_img, "a")
+    await runtime.start(win_img, "b")
+    efi_a = tmp_path / "ovl" / "a.efivars.fd"
+    efi_b = tmp_path / "ovl" / "b.efivars.fd"
+    await runtime.stop("a")
+    assert not efi_a.exists() and efi_b.exists()
+    await runtime.stop("b")
+    assert not efi_b.exists()
+
+    # Concurrent same-name start: first fails after second wins; second's sidecar stays intact.
+    first_ready = asyncio.Event()
+    second_done = asyncio.Event()
+    call_no = 0
+
+    async def interleaved_ready(self, info, timeout=120):
+        nonlocal call_no
+        call_no += 1
+        if call_no == 1:
+            first_ready.set()
+            await second_done.wait()
+            raise TimeoutError("first timed out")
+        return True
+
+    monkeypatch.setattr(type(runtime), "is_ready", interleaved_ready)
+    t1 = asyncio.create_task(runtime.start(win_img, "dup"))
+    await first_ready.wait()
+    await runtime.start(win_img, "dup")
+    second_done.set()
+    with pytest.raises(TimeoutError, match="first timed out"):
+        await t1
+
+    assert not (tmp_path / "ovl" / "dup.efivars.fd").exists()
+    assert (tmp_path / "ovl" / "dup-aaaa1111.efivars.fd").exists()
+
+    # Unstopped Windows -> Linux restart still cleans up the retired Windows sidecar.
+    async def ok_ready(self, info, timeout=120):
+        return True
+
+    monkeypatch.setattr(type(runtime), "is_ready", ok_ready)
+    await runtime.start(win_img, "dup")
+    await runtime.start(_layered(tmp_path), "dup")
+    await runtime.stop("dup")
+    assert not (tmp_path / "ovl" / "dup-aaaa1111.efivars.fd").exists()
+    assert not (tmp_path / "ovl" / "dup-bbbb2222.efivars.fd").exists()
+    assert runtime._session_disks == {}
+    assert runtime._retired_session_disks == {}
+    assert runtime._session_sidecars == {}
+
+    # Relative overlay path survives os.chdir() before failed is_ready() and before stop().
+    dir_a = tmp_path / "chdir-a"
+    dir_b = tmp_path / "chdir-b"
+    dir_a.mkdir()
+    decoy = _disk(dir_b / "rel" / "relvm.efivars.fd")
+    monkeypatch.setattr(build, "session_overlay_path", lambda name: Path("rel") / f"{name}.q")
+
+    monkeypatch.chdir(dir_a)
+    await runtime.start(win_img, "relvm")
+    real_efi = dir_a / "rel" / "relvm.efivars.fd"
+    assert real_efi.exists()
+    monkeypatch.chdir(dir_b)
+    await runtime.stop("relvm")
+    assert not real_efi.exists()
+    assert decoy.read_bytes() == b"caller data"
+
+    # Relative overlay path also survives os.chdir() inside a failed is_ready().
+    async def chdir_and_fail(self, info, timeout=120):
+        os.chdir(dir_b)
+        raise TimeoutError("moved cwd")
+
+    monkeypatch.setattr(type(runtime), "is_ready", chdir_and_fail)
+    monkeypatch.chdir(dir_a)
+    with pytest.raises(TimeoutError, match="moved cwd"):
+        await runtime.start(win_img, "relvm")
+    assert not (dir_a / "rel" / "relvm.q").exists()
+    assert not real_efi.exists()
+    assert decoy.read_bytes() == b"caller data"
+    assert runtime._session_disks == {}
+    assert runtime._session_sidecars == {}
+
+
+async def test_windows_efivars_recreated_overlay_path_preserves_new_caller_sidecar(
+    runtime, monkeypatch, tmp_path
+):
+    _patch_windows_uefi(monkeypatch, tmp_path, runtime)
+    win_img = _windows_layered(tmp_path)
+    ovl = tmp_path / "ovl" / "reuse.q"
+    efi = tmp_path / "ovl" / "reuse.efivars.fd"
+
+    await runtime.start(win_img, "reuse")
+    assert ovl in runtime._session_sidecars
+
+    # External removal plus a new caller sidecar at the same path.
+    ovl.unlink()
+    efi.unlink()
+    _disk(efi)
+
+    await runtime.start(win_img, "reuse")
+    assert ovl not in runtime._session_sidecars
+    await runtime.stop("reuse")
+    assert not ovl.exists()
+    assert efi.read_bytes() == b"caller data"
+    assert runtime._session_sidecars == {}
+
+    # Same setup when the second start fails after recreating ovl: drop stale mapping, keep caller sidecar.
+    efi.unlink()
+    await runtime.start(win_img, "reuse")
+    ovl.unlink()
+    efi.unlink()
+    _disk(efi)
+
+    async def fail_ready(self, info, timeout=120):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(type(runtime), "is_ready", fail_ready)
+    with pytest.raises(RuntimeError, match="boom"):
+        await runtime.start(win_img, "reuse")
+    assert not ovl.exists()
+    assert efi.read_bytes() == b"caller data"
+    assert runtime._session_disks == {}
+    assert runtime._session_sidecars == {}
+
+
+async def test_stop_keyboard_interrupt_in_stop_daemonized_is_retryable(
+    runtime, monkeypatch, tmp_path
+):
+    _patch_windows_uefi(monkeypatch, tmp_path, runtime)
+    await runtime.start(_windows_layered(tmp_path), "win-int")
+
+    overlay = tmp_path / "ovl" / "win-int.q"
+    efivars = tmp_path / "ovl" / "win-int.efivars.fd"
+    attempts = 0
+    real_stop = type(runtime)._stop_daemonized
+
+    def interrupt_once(self, name: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise KeyboardInterrupt()
+        real_stop(self, name)
+
+    monkeypatch.setattr(type(runtime), "_stop_daemonized", interrupt_once)
+
+    with pytest.raises(KeyboardInterrupt):
+        await runtime.stop("win-int")
+
+    assert overlay.exists() and efivars.exists()
+    assert "win-int" in runtime._session_disks
+    assert overlay in runtime._session_sidecars
+    assert "win-int" in runtime._legacy_names
+
+    await runtime.stop("win-int")
+    assert not overlay.exists() and not efivars.exists()
+    assert runtime._session_disks == {}
+    assert runtime._session_sidecars == {}
+    assert "win-int" not in runtime._legacy_names
+
+
+async def test_stop_keyboard_interrupt_in_popen_close_preserves_proc_for_retry(
+    monkeypatch, tmp_path
+):
+    _enable_popen_mode(monkeypatch)
+    proc = _FakePopen(returncode=None)
+    calls = 0
+    real_terminate = proc.terminate
+
+    def interrupt_once() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise KeyboardInterrupt()
+        real_terminate()
+
+    proc.terminate = interrupt_once
+    monkeypatch.setattr(qemu.subprocess, "Popen", lambda *a, **k: proc)
+
+    rt = QEMUBaremetalRuntime()
+    await rt.start(_layered(tmp_path), "popen-int")
+    overlay = tmp_path / "ovl" / "popen-int.q"
+
+    with pytest.raises(KeyboardInterrupt):
+        await rt.stop("popen-int")
+    assert rt._processes.get("popen-int") is proc
+    assert overlay.exists()
+
+    await rt.stop("popen-int")
+    assert proc.terminated
+    assert not overlay.exists()
+    assert rt._processes == {}
+    assert rt._session_disks == {}

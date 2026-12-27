@@ -18,16 +18,55 @@ use cua_proto::env::v1 as pb;
 use super::gang::{self, GangSpec, Verdict, gstate};
 use super::store::{self, Change, Op, OpOut, state};
 use super::{
-    CoordError, Coordinator, Flight, GangPlan, GangRt, Health, Metrics, Phase, Sched, host_job_id,
-    need_of,
+    CoordError, Coordinator, Flight, GangPlan, GangRt, Metrics, Phase, Sched, Unstopped,
+    host_job_id, need_of,
 };
 
 /// A live gang member: job, rank, host, job attempt, gang attempt.
 type LiveMember = (i64, u32, String, u32, u32);
 
-/// Margin over a lost host's own self-fence time before its gang is placed
-/// again.
-const FENCE_MARGIN: Duration = Duration::from_secs(1);
+/// How long until the members `unstopped` are surely stopped (as far as time
+/// alone tells: a host that answers has to say so), and what to say
+/// meanwhile.
+fn fence_wait(unstopped: &[Unstopped]) -> (Duration, String) {
+    let now = Instant::now();
+    let wait = unstopped
+        .iter()
+        .filter_map(|u| u.until)
+        .map(|t| t.saturating_duration_since(now))
+        .max()
+        .unwrap_or_default();
+    let mut why = Vec::new();
+    let silent: Vec<String> = unstopped
+        .iter()
+        .filter(|u| u.until.is_some())
+        .map(|u| {
+            format!(
+                "{} (self-fence {} s)",
+                u.host,
+                u.self_fence_ms.div_ceil(1000)
+            )
+        })
+        .collect();
+    if !silent.is_empty() {
+        why.push(format!(
+            "re-placing once {} must have stopped its member: a host that cannot reach the pool stops its gang members itself",
+            silent.join(", ")
+        ));
+    }
+    let stopping: Vec<&str> = unstopped
+        .iter()
+        .filter(|u| u.until.is_none())
+        .map(|u| u.host.as_str())
+        .collect();
+    if !stopping.is_empty() {
+        why.push(format!(
+            "re-placing once {} says its member of the last attempt stopped",
+            stopping.join(", ")
+        ));
+    }
+    (wait, why.join("; "))
+}
 
 impl Coordinator {
     /// A flight that ends without its host's record of it (it never
@@ -178,9 +217,18 @@ impl Coordinator {
             .collect();
         let mut plans = Vec::new();
         for run in runs {
+            // Never next to a member of an earlier attempt: looked at each
+            // time, because a host can come back (and then has to say its
+            // member ended) or go silent after the gang was queued.
+            let unstopped = g.unstopped(&run);
             let Some(r) = g.gangs.get_mut(&run) else {
                 continue;
             };
+            if !unstopped.is_empty() {
+                r.short = 0;
+                r.waiting = fence_wait(&unstopped).1;
+                continue;
+            }
             let need = need_of(&r.spec);
             // Each member needs a host of its own; elastic capacity (one
             // provider) is no gang member.
@@ -253,6 +301,10 @@ impl Coordinator {
                     rank: rank as u32,
                     node: cands[i].name.clone(),
                     usd_per_hour: cands[i].status.as_ref().map_or(0.0, |s| s.usd_per_hour),
+                    self_fence_after_ms: cands[i]
+                        .status
+                        .as_ref()
+                        .map_or(0, |s| s.self_fence_after_ms),
                     spec,
                 })
                 .collect();
@@ -513,10 +565,11 @@ impl Coordinator {
                         Duration::from_secs(1)
                     };
                     // A lost host stops its members itself once it stops
-                    // hearing from us: place the next attempt only after it
-                    // must have, so no rank ever runs twice at once.
-                    let (wait, fencing) = self.fence_wait(&members);
-                    delay = delay.max(wait);
+                    // hearing from us. `plan_gangs` holds the next attempt
+                    // until it must have, or says it did; the log keeps the
+                    // time for a coordinator that does not look.
+                    let (wait, fencing) =
+                        fence_wait(&self.sched.lock().expect("sched").unstopped(run));
                     waiting = fencing;
                     Metrics::inc(&self.metrics.retries);
                     Op::GangRequeue {
@@ -526,7 +579,7 @@ impl Coordinator {
                         infra: *infra,
                         refill,
                         error: why.clone(),
-                        ready_ms: at + delay.as_millis() as i64,
+                        ready_ms: at + delay.max(wait).as_millis() as i64,
                     }
                 }
             }
@@ -629,49 +682,6 @@ impl Coordinator {
                     .await;
             });
         }
-    }
-
-    /// How long until every lost host among `members`' hosts must have
-    /// stopped its members itself (it reports how long that takes after it
-    /// last heard from us; zero for hosts that do not), and what to say
-    /// meanwhile.
-    fn fence_wait(&self, members: &[gang::MemberRow]) -> (Duration, String) {
-        let g = self.sched.lock().expect("sched");
-        let now = Instant::now();
-        let waits: Vec<(Duration, String, u32)> = members
-            .iter()
-            .filter_map(|m| {
-                let n = g.nodes.get(&m.host)?;
-                if n.health != Health::Down {
-                    return None;
-                }
-                let fence = n.status.as_ref().map_or(0, |s| s.self_fence_after_ms);
-                if fence == 0 {
-                    return None;
-                }
-                let last = n.last_ok?;
-                Some((
-                    (last + Duration::from_millis(u64::from(fence)) + FENCE_MARGIN)
-                        .saturating_duration_since(now),
-                    m.host.clone(),
-                    fence,
-                ))
-            })
-            .collect();
-        let Some(max) = waits.iter().map(|w| w.0).max() else {
-            return (Duration::ZERO, String::new());
-        };
-        let hosts: Vec<String> = waits
-            .iter()
-            .map(|(_, h, f)| format!("{h} (self-fence {} s)", f.div_ceil(1000)))
-            .collect();
-        (
-            max,
-            format!(
-                "re-placing once {} must have stopped its member: a host that cannot reach the pool stops its gang members itself",
-                hosts.join(", ")
-            ),
-        )
     }
 
     /// Start barriers and the progress watchdog of the running gangs:

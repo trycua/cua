@@ -53,6 +53,7 @@ use tokio_util::sync::CancellationToken;
 
 use cua_cluster::link::{FailoverLink, GrpcLink, LinkError, NodeLink, Target};
 use cua_cluster::model::{HostJobState, JobSpec, now_ms};
+use cua_cluster::node::{SELF_FENCE_AFTER, SELF_FENCE_TICK, lease_ref};
 use cua_cluster::placement::{self, Candidate, Need, Policy};
 use journal::{Journal, JournalError, LocalJournal, Recorder};
 use metrics::Metrics;
@@ -170,6 +171,11 @@ struct NodeRt {
     status: Option<pb::HostNodeStatus>,
     last_ok: Option<Instant>,
     first_fail: Option<Instant>,
+    /// The latest a call of ours can have renewed what keeps its gang
+    /// members running (a call whose answer was lost counts): when the last
+    /// one ended. A coordinator that took over counts from its start, by
+    /// when the one before it no longer calls.
+    lease_at: Instant,
     pending_cpu: u64,
     pending_mem: u64,
     pending_jobs: u32,
@@ -178,13 +184,24 @@ struct NodeRt {
     full: bool,
     skew_ms: i64,
     rtt_ms: u32,
-    /// Attempts to cancel when it answers: job -> attempt.
+    /// Attempts given up that may still run there, canceled until it says
+    /// they ended: job -> attempt.
     fences: HashMap<i64, u32>,
     error: String,
     stop: CancellationToken,
 }
 
 impl NodeRt {
+    fn self_fence_ms(&self) -> u32 {
+        let says = self.status.as_ref().map_or(0, |s| s.self_fence_after_ms);
+        self_fence_ms(says, self.row.self_fence_after_ms)
+    }
+
+    /// When what it ran is surely stopped although it does not answer.
+    fn silent_until(&self) -> Instant {
+        self.lease_at + Duration::from_millis(u64::from(self.self_fence_ms())) + FENCE_MARGIN
+    }
+
     fn placeable(&self) -> bool {
         self.health == Health::Up
             && (self.row.state == "ready" || self.row.state == "pinned")
@@ -322,6 +339,18 @@ struct Sched {
     /// session's next drive: its journal is on the host that ran the last).
     /// A preference, never a pin: a host that is gone or full is passed over.
     prefer: HashMap<String, String>,
+    /// Gang members that may still run on hosts removed from the cluster.
+    departed: HashMap<i64, Unstopped>,
+}
+
+/// A host where a gang member that was given up may still run.
+#[derive(Clone, Debug)]
+struct Unstopped {
+    host: String,
+    self_fence_ms: u32,
+    /// When it is surely stopped (`None`: its host answers, and has yet to
+    /// say so).
+    until: Option<Instant>,
 }
 
 /// A member's start barrier and progress as its host last reported them.
@@ -379,6 +408,43 @@ impl Sched {
 
     fn is_member(&self, id: i64) -> bool {
         self.gang_jobs.contains_key(&id)
+    }
+
+    /// Remembers that `attempt` of job `id` may still run on `node`, until
+    /// that host says it ended.
+    fn add_fence(&mut self, node: &str, id: i64, attempt: u32, changes: &mut Vec<Change>) {
+        changes.push(Change::FenceAdd {
+            node: node.to_string(),
+            id,
+            attempt,
+        });
+        if let Some(n) = self.nodes.get_mut(node) {
+            n.fences.insert(id, attempt);
+        }
+    }
+
+    /// Where members of gang `run` that were given up may still run.
+    fn unstopped(&self, run: &str) -> Vec<Unstopped> {
+        let of_run = |id: &i64| self.gang_jobs.get(id).is_some_and(|r| r == run);
+        let mut out: Vec<Unstopped> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.fences.keys().any(of_run))
+            .map(|(name, n)| Unstopped {
+                host: name.clone(),
+                self_fence_ms: n.self_fence_ms(),
+                until: (n.health != Health::Up).then(|| n.silent_until()),
+            })
+            .chain(
+                self.departed
+                    .iter()
+                    .filter(|(id, _)| of_run(id))
+                    .map(|(_, u)| u.clone()),
+            )
+            .collect();
+        let now = Instant::now();
+        out.retain(|u| u.until.is_none_or(|t| t > now));
+        out
     }
 
     fn land(&mut self, f: &Flight) {
@@ -557,6 +623,27 @@ const QUEUE_HIGH: usize = 20_000;
 const ROUND_MAX: usize = 4096;
 /// Lookups of jobs on hosts at once.
 const RECONCILE_AT_ONCE: usize = 64;
+/// How often a host is asked again whether an attempt canceled there ended.
+const FENCE_POLL: Duration = Duration::from_millis(250);
+/// Margin over a silent host's self-fence time before its gang is placed
+/// again.
+const FENCE_MARGIN: Duration = Duration::from_secs(1);
+
+/// How long after a host last heard from us its gang members are surely
+/// stopped (ms): what it says, else what it said when it was last given one,
+/// else (0: not known) the default, never no time at all.
+fn self_fence_ms(says: u32, recorded: u32) -> u32 {
+    match (says, recorded) {
+        (0, 0) => (SELF_FENCE_AFTER + SELF_FENCE_TICK).as_millis() as u32,
+        (0, ms) | (ms, _) => ms,
+    }
+}
+
+/// Whether a host's record says `attempt` no longer runs there: it ended,
+/// or the host went past it. A canceled one still stopping is `running`.
+fn ended_there(j: &pb::HostJob, attempt: u32) -> bool {
+    j.attempt > attempt || HostJobState::parse(&j.state).is_some_and(|s| s.is_terminal())
+}
 
 fn host_job_id(cluster: &str, id: i64) -> String {
     format!("{cluster}-{id}")
@@ -826,6 +913,7 @@ impl Coordinator {
             status: None,
             last_ok: None,
             first_fail: None,
+            lease_at: Instant::now(),
             pending_cpu: 0,
             pending_mem: 0,
             pending_jobs: 0,
@@ -1573,6 +1661,8 @@ impl Coordinator {
             {
                 let mut g = self.sched.lock().expect("sched");
                 if let Some(n) = g.nodes.get_mut(&node) {
+                    // A member it started counts from its start there.
+                    n.lease_at = Instant::now();
                     for (_, s) in chunk {
                         n.pending_cpu = n.pending_cpu.saturating_sub(u64::from(s.millicpus));
                         n.pending_mem = n.pending_mem.saturating_sub(s.memory_mb);
@@ -1661,14 +1751,7 @@ impl Coordinator {
                                 false,
                                 &mut changes,
                             );
-                            changes.push(Change::FenceAdd {
-                                node: node.clone(),
-                                id: *id,
-                                attempt,
-                            });
-                            if let Some(n) = g.nodes.get_mut(&node) {
-                                n.fences.insert(*id, attempt);
-                            }
+                            g.add_fence(&node, *id, attempt, &mut changes);
                         }
                     }
                 }
@@ -2004,17 +2087,24 @@ impl Coordinator {
             if stop.is_cancelled() {
                 return;
             }
-            let (link, cursor, wait) = {
+            let (link, cursor, wait, renew) = {
                 let g = self.sched.lock().expect("sched");
                 let Some(n) = g.nodes.get(&node) else { return };
-                let wait = if n.health == Health::Up && n.fences.is_empty() {
+                // A host whose last answer was lost may hear us all the
+                // same: calls that kept its members alive would then put
+                // off its self-fence for ever. Only the call after one it
+                // answered renews.
+                let renew = n.first_fail.is_none();
+                let wait = if n.health != Health::Up || !renew {
+                    Duration::ZERO
+                } else if n.fences.is_empty() {
                     self.cfg.poll_wait
                 } else {
-                    Duration::ZERO
+                    self.cfg.poll_wait.min(FENCE_POLL)
                 };
-                (n.link.clone(), n.row.cursor, wait)
+                (n.link.clone(), n.row.cursor, wait, renew)
             };
-            let release: Vec<pb::HostJobRef> = self
+            let mut release: Vec<pb::HostJobRef> = self
                 .sched
                 .lock()
                 .expect("sched")
@@ -2033,6 +2123,9 @@ impl Coordinator {
             } else {
                 Duration::ZERO
             };
+            if renew {
+                release.push(lease_ref(&self.cluster_id, self.rec.journal.term()));
+            }
             let started = Instant::now();
             let req = pb::ListHostJobsRequest {
                 after_seq: cursor,
@@ -2045,6 +2138,9 @@ impl Coordinator {
                 _ = stop.cancelled() => return,
                 r = link.list(req) => r,
             };
+            if renew && let Some(n) = self.sched.lock().expect("sched").nodes.get_mut(&node) {
+                n.lease_at = Instant::now();
+            }
             match r {
                 Ok(resp) => {
                     fails = 0;
@@ -2161,7 +2257,8 @@ impl Coordinator {
         if reset {
             return;
         }
-        // Deliver the fences of attempts moved off it while it was gone.
+        // Cancel the attempts given up while it was gone, until it says
+        // each ended: one still stopping runs.
         for (id, attempt) in fences {
             Metrics::inc(&self.metrics.fences);
             let r = link
@@ -2171,18 +2268,28 @@ impl Coordinator {
                     reason: "this attempt ran elsewhere while this host was unreachable".into(),
                 })
                 .await;
-            if r.is_ok() {
-                self.sched
-                    .lock()
-                    .expect("sched")
-                    .nodes
-                    .get_mut(node)
-                    .map(|n| n.fences.remove(&id));
+            let ended = r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, attempt)));
+            if !ended {
+                continue;
+            }
+            let removed = {
+                let mut g = self.sched.lock().expect("sched");
+                g.nodes.get_mut(node).is_some_and(|n| {
+                    let same = n.fences.get(&id) == Some(&attempt);
+                    if same {
+                        n.fences.remove(&id);
+                    }
+                    same
+                })
+            };
+            if removed {
                 self.persist(vec![Change::FenceDone {
                     node: node.to_string(),
                     id,
                 }])
                 .await;
+                // Its gang may be placed again now.
+                self.wake.notify_one();
             }
         }
     }
@@ -2214,6 +2321,8 @@ impl Coordinator {
             for id in ids {
                 let f = g.inflight.remove(&id).expect("flight");
                 if f.user_cancel {
+                    // Whether its cancel arrived is not known: it may run on.
+                    g.add_fence(node, id, f.attempt, &mut changes);
                     g.land(&f);
                     changes.push(Change::Complete {
                         id,
@@ -2245,14 +2354,7 @@ impl Coordinator {
                     true,
                     &mut changes,
                 );
-                changes.push(Change::FenceAdd {
-                    node: node.to_string(),
-                    id,
-                    attempt,
-                });
-                if let Some(n) = g.nodes.get_mut(node) {
-                    n.fences.insert(id, attempt);
-                }
+                g.add_fence(node, id, attempt, &mut changes);
             }
         }
         self.finish(changes, vec![]).await;
@@ -2349,6 +2451,7 @@ impl Coordinator {
                                 true,
                                 &mut changes,
                             );
+                            g.add_fence(&node, id, attempt, &mut changes);
                         }
                     } else {
                         // The host never got this attempt (it has an older
@@ -2373,6 +2476,7 @@ impl Coordinator {
                         false,
                         &mut changes,
                     );
+                    g.add_fence(&node, id, attempt, &mut changes);
                 }
             }
         }
@@ -2438,6 +2542,7 @@ impl Coordinator {
         let mut rt = self.node_rt(row.clone());
         if let Some(old) = keep {
             old.stop.cancel();
+            rt.row.self_fence_after_ms = old.self_fence_ms();
             rt.fences = old.fences;
             if old.row.ledger_id == row.ledger_id || row.ledger_id.is_empty() {
                 rt.row.cursor = old.row.cursor;
@@ -2487,13 +2592,29 @@ impl Coordinator {
                 )));
             };
             rt.stop.cancel();
+            let now = Instant::now();
+            g.departed.retain(|_, u| u.until.is_some_and(|t| t > now));
+            // Nobody asks it any more: what it does not say ended below
+            // ends by its self-fence, counted from now.
+            let gone = Unstopped {
+                host: name.to_string(),
+                self_fence_ms: rt.self_fence_ms(),
+                until: Some(
+                    now + Duration::from_millis(u64::from(rt.self_fence_ms())) + FENCE_MARGIN,
+                ),
+            };
             let ids: Vec<i64> = g
                 .inflight
                 .iter()
                 .filter(|(_, f)| f.node == name)
                 .map(|(id, _)| *id)
                 .collect();
-            let mut flights = Vec::new();
+            let mut flights: Vec<(i64, u32)> = rt.fences.iter().map(|(k, v)| (*k, *v)).collect();
+            for id in ids.iter().chain(rt.fences.keys()) {
+                if g.is_member(*id) {
+                    g.departed.insert(*id, gone.clone());
+                }
+            }
             for id in ids {
                 let f = g.inflight.remove(&id).expect("flight");
                 flights.push((id, f.attempt));
@@ -2511,7 +2632,7 @@ impl Coordinator {
         };
         self.finish(changes, vec![]).await;
         for (id, attempt) in flights {
-            let _ = rt
+            let r = rt
                 .link
                 .cancel(pb::CancelHostJobRequest {
                     job_id: host_job_id(&self.cluster_id, id),
@@ -2519,6 +2640,9 @@ impl Coordinator {
                     reason: "this host was removed from the cluster".into(),
                 })
                 .await;
+            if r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, attempt))) {
+                self.sched.lock().expect("sched").departed.remove(&id);
+            }
         }
         self.persist_ops(vec![Op::NodeDelete {
             name: name.to_string(),
@@ -3124,5 +3248,26 @@ mod tests {
         assert_eq!(sanitize_name("Mac mini (spare)"), "mac-mini--spare");
         assert_eq!(sanitize_name("  "), "host");
         assert_eq!(sanitize_name("ip-172-31-1-5"), "ip-172-31-1-5");
+    }
+
+    #[test]
+    fn an_unknown_self_fence_time_is_the_default() {
+        assert_eq!(self_fence_ms(0, 0), 61_000);
+        assert_eq!(self_fence_ms(0, 300_000), 300_000);
+        assert_eq!(self_fence_ms(5_000, 300_000), 5_000);
+    }
+
+    #[test]
+    fn a_canceled_attempt_ends_only_when_its_host_says_so() {
+        let job = |attempt, state: &str| pb::HostJob {
+            attempt,
+            state: state.into(),
+            ..Default::default()
+        };
+        assert!(!ended_there(&job(1, "running"), 1));
+        assert!(!ended_there(&job(1, ""), 1));
+        assert!(ended_there(&job(1, "canceled"), 1));
+        assert!(ended_there(&job(1, "succeeded"), 1));
+        assert!(ended_there(&job(2, "running"), 1));
     }
 }

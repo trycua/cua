@@ -23,7 +23,9 @@
 //! - **Self-fence.** A gang member whose scheduler has not called the feed
 //!   for [`NodeJobs::set_self_fence_after`] (default 60 s) is stopped here:
 //!   a host cut off from its scheduler never runs a member next to the
-//!   attempt that replaced it ([`FENCED`]).
+//!   attempt that replaced it ([`FENCED`]). A scheduler that names its term
+//!   ([`lease_ref`]) keeps its members alive only with feed calls that carry
+//!   it, and one whose term is over keeps nothing alive.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -184,6 +186,33 @@ fn self_fence_default() -> Duration {
         .map_or(SELF_FENCE_AFTER, Duration::from_secs)
 }
 
+/// How a [`lease_ref`] starts: no job id a scheduler makes does.
+const LEASE_REF: &str = "lease:";
+
+/// A scheduler's sign of life for its gang members on a host, sent among a
+/// feed call's releases ([`NodeJobs::release`]). `scheduler` is the prefix of
+/// its job ids (`<scheduler>-<n>`) and `term` its lease's epoch: once a host
+/// has seen a term, an older one of the same scheduler keeps nothing alive.
+/// A host from before leases finds no such job running and ignores it.
+pub fn lease_ref(scheduler: &str, term: u64) -> pb::HostJobRef {
+    pb::HostJobRef {
+        job_id: format!("{LEASE_REF}{term}:{scheduler}"),
+        attempt: 0,
+    }
+}
+
+/// The (term, scheduler) of a [`lease_ref`].
+fn parse_lease(r: &pb::HostJobRef) -> Option<(u64, &str)> {
+    let (term, scheduler) = r.job_id.strip_prefix(LEASE_REF)?.split_once(':')?;
+    Some((term.parse().ok()?, scheduler))
+}
+
+/// The scheduler of a job id, as [`lease_ref`] names it (with the owner's
+/// prefix on a shared host).
+fn scheduler_key(job_id: &str) -> &str {
+    job_id.rsplit_once('-').map_or(job_id, |(s, _)| s)
+}
+
 /// Whether a job is a gang member (the coordinator gives each its rank and
 /// peers).
 fn is_gang_member(spec: &JobSpec) -> bool {
@@ -304,7 +333,17 @@ struct RunHandle {
     token: CancellationToken,
     /// A gang member: stopped here when its scheduler goes silent.
     gang: bool,
+    /// Its scheduler held a lease here when it started: only that lease
+    /// keeps it alive. One started after the lease lapsed (by an older
+    /// scheduler that took over and names no term) lives by feed calls.
+    leased: bool,
     started: Instant,
+}
+
+/// The newest term of a scheduler seen here, and when it last said so.
+struct Lease {
+    term: u64,
+    at: Instant,
 }
 
 #[derive(Default)]
@@ -321,6 +360,9 @@ struct Inner {
     runs: HashMap<String, RunHandle>,
     /// The last feed call of each scheduler ([`owner_key`]).
     contact: HashMap<String, Instant>,
+    /// The lease of each scheduler that names its term ([`scheduler_key`]):
+    /// its members live by it, not by `contact`.
+    leases: HashMap<String, Lease>,
     used_millicpus: u64,
     used_memory_mb: u64,
     /// Video memory the accepted jobs asked for (MiB).
@@ -341,7 +383,7 @@ struct Inner {
 const RECOVER_PARALLEL: usize = 32;
 
 /// How often the host checks whether a gang member's scheduler went silent.
-const SELF_FENCE_TICK: Duration = Duration::from_secs(1);
+pub const SELF_FENCE_TICK: Duration = Duration::from_secs(1);
 
 /// How long a newly accepted job counts against available memory before
 /// its Space has started and shows up in what the machine reports.
@@ -540,12 +582,14 @@ impl NodeJobs {
             .iter()
             .filter(|(_, r)| r.gang && !r.token.is_cancelled())
             .filter_map(|(id, r)| {
-                // Silent since its last feed call, or since it started when
-                // there was none since.
-                let last = g
-                    .contact
-                    .get(owner_key(id))
-                    .map_or(r.started, |c| (*c).max(r.started));
+                // Silent since its lease was last renewed (its last feed
+                // call, for a scheduler that names no term), or since it
+                // started when there was none since.
+                let last = match g.leases.get(scheduler_key(id)) {
+                    Some(l) if r.leased || l.at > r.started => Some(l.at),
+                    _ => g.contact.get(owner_key(id)).copied(),
+                }
+                .map_or(r.started, |c| c.max(r.started));
                 let silent = last.elapsed();
                 (silent >= after).then(|| (id.clone(), silent.as_secs()))
             })
@@ -561,12 +605,37 @@ impl NodeJobs {
                 r.token.cancel();
             }
         }
+        // A term is remembered as long as any other fence here, so that an
+        // older one cannot come back once it lapsed.
+        let keep = after.max(self.cfg.retention);
+        g.leases.retain(|_, l| l.at.elapsed() < keep);
     }
 
-    /// Releases the start barriers a scheduler names (`owner`: its account
-    /// on a shared host): only attempts running here.
+    /// Renews the lease `refs` carry, if any. `false`: its term is over (a
+    /// newer coordinator of the same jobs has called).
+    fn renew(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) -> bool {
+        let Some((term, scheduler)) = refs.iter().find_map(parse_lease) else {
+            return true;
+        };
+        let key = match owner {
+            Some(o) => Self::owned_id(o, scheduler),
+            None => scheduler.to_string(),
+        };
+        let mut g = self.inner.lock().expect("jobs");
+        let at = Instant::now();
+        let l = g.leases.entry(key).or_insert(Lease { term, at });
+        if term < l.term {
+            return false;
+        }
+        *l = Lease { term, at };
+        true
+    }
+
+    /// Renews the scheduler's lease ([`lease_ref`]) and releases the start
+    /// barriers it names (`owner`: its account on a shared host): only
+    /// attempts running here, and nothing for a scheduler whose term is over.
     pub fn release(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) {
-        if refs.is_empty() {
+        if refs.is_empty() || !self.renew(owner, refs) {
             return;
         }
         let live: Vec<(String, u32)> = {
@@ -1102,10 +1171,15 @@ impl NodeJobs {
                 // running. A cancel or a newer attempt can arrive while the
                 // ledger write below is still in flight.
                 let token = CancellationToken::new();
+                let leased = g
+                    .leases
+                    .get(scheduler_key(&spec.job_id))
+                    .is_some_and(|l| l.at.elapsed() < self.fence_after());
                 let run = RunHandle {
                     attempt: spec.attempt,
                     token: token.clone(),
                     gang: is_gang_member(spec),
+                    leased,
                     started: Instant::now(),
                 };
                 if let Some(old) = g.runs.insert(spec.job_id.clone(), run) {
@@ -1326,7 +1400,8 @@ impl NodeJobs {
     ) -> pb::ListHostJobsResponse {
         let limit = if limit == 0 { 1000 } else { limit.min(5000) } as usize;
         let wait = wait.min(Duration::from_secs(30));
-        // A feed call is its scheduler's sign of life (self-fence).
+        // A feed call is the sign of life of a scheduler that names no term
+        // (self-fence); one that does renews its lease in `release`.
         self.inner
             .lock()
             .expect("jobs")

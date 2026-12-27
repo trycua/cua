@@ -81,6 +81,15 @@ pub struct NodeRow {
     pub added_ms: i64,
     /// Most jobs at once for a provider node.
     pub max_jobs: u32,
+    /// How long after it last heard from us its gang members are surely
+    /// stopped (ms), as it said when it was last given one (0: unknown).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub self_fence_after_ms: u32,
+}
+
+/// Leaves a value nobody set out of the pool log.
+pub(super) fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl std::fmt::Debug for NodeRow {
@@ -99,6 +108,7 @@ impl std::fmt::Debug for NodeRow {
             .field("ledger_id", &self.ledger_id)
             .field("added_ms", &self.added_ms)
             .field("max_jobs", &self.max_jobs)
+            .field("self_fence_after_ms", &self.self_fence_after_ms)
             .finish()
     }
 }
@@ -285,7 +295,7 @@ pub enum Change {
         /// Attempt.
         attempt: u32,
     },
-    /// The fence was delivered.
+    /// The attempt is known to have ended there.
     FenceDone {
         /// Host.
         node: String,
@@ -367,7 +377,8 @@ impl Store {
                provider TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
                os TEXT NOT NULL DEFAULT '', cursor INTEGER NOT NULL DEFAULT 0,
                ledger_id TEXT NOT NULL DEFAULT '', added_ms INTEGER NOT NULL,
-               max_jobs INTEGER NOT NULL DEFAULT 0);
+               max_jobs INTEGER NOT NULL DEFAULT 0,
+               self_fence_after_ms INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS runs(
                id TEXT PRIMARY KEY, created_ms INTEGER NOT NULL,
                concurrency INTEGER NOT NULL DEFAULT 0);
@@ -390,14 +401,18 @@ impl Store {
                PRIMARY KEY(node, job));",
         )
         .map_err(e)?;
-        // Columns added after the table first shipped.
-        let have: Vec<String> = conn
-            .prepare("SELECT name FROM pragma_table_info('jobs')")
-            .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
-            .map_err(e)?;
-        if !have.iter().any(|h| h == "ended_ms") {
-            conn.execute_batch("ALTER TABLE jobs ADD COLUMN ended_ms INTEGER NOT NULL DEFAULT 0;")
+        // Columns added after the tables first shipped.
+        for (table, col) in [("jobs", "ended_ms"), ("nodes", "self_fence_after_ms")] {
+            let have: Vec<String> = conn
+                .prepare("SELECT name FROM pragma_table_info(?1)")
+                .and_then(|mut st| st.query_map([table], |r| r.get(0))?.collect())
                 .map_err(e)?;
+            if !have.iter().any(|h| h == col) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0;"
+                ))
+                .map_err(e)?;
+            }
         }
         // Durable Spaces' table too: a machine that takes over rebuilds it
         // from the pool log before the coordinator starts.
@@ -473,10 +488,11 @@ fn node_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
         ledger_id: r.get(10)?,
         added_ms: r.get(11)?,
         max_jobs: r.get::<_, i64>(12)? as u32,
+        self_fence_after_ms: r.get(13)?,
     })
 }
 
-const NODE_COLS: &str = "name,direct,relay_url,relay_machine,token,via,provider,state,os,cursor,ledger_id,added_ms,max_jobs";
+const NODE_COLS: &str = "name,direct,relay_url,relay_machine,token,via,provider,state,os,cursor,ledger_id,added_ms,max_jobs,self_fence_after_ms";
 
 /// Every host.
 pub fn nodes(c: &Connection) -> StoreResult<Vec<NodeRow>> {
@@ -501,7 +517,7 @@ pub fn node(c: &Connection, name: &str) -> StoreResult<Option<NodeRow>> {
 }
 
 /// Adds or replaces a host (its feed position is kept when its ledger is
-/// the same).
+/// the same, and so is its self-fence time, which [`set_self_fence`] sets).
 pub fn upsert_node(c: &Connection, n: &NodeRow) -> StoreResult<()> {
     c.execute(
         "INSERT INTO nodes(name,direct,relay_url,relay_machine,token,via,provider,state,os,cursor,ledger_id,added_ms,max_jobs)
@@ -530,6 +546,16 @@ pub fn upsert_node(c: &Connection, n: &NodeRow) -> StoreResult<()> {
     .map_err(e)
 }
 
+/// Records the self-fence time a host reported.
+pub fn set_self_fence(c: &Connection, name: &str, after_ms: u32) -> StoreResult<()> {
+    c.execute(
+        "UPDATE nodes SET self_fence_after_ms=?2 WHERE name=?1",
+        params![name, after_ms],
+    )
+    .map(|_| ())
+    .map_err(e)
+}
+
 /// Sets a host's state.
 pub fn set_node_state(c: &Connection, name: &str, state: &str) -> StoreResult<bool> {
     c.execute(
@@ -552,7 +578,7 @@ pub fn delete_node(c: &mut Connection, name: &str) -> StoreResult<bool> {
     Ok(n > 0)
 }
 
-/// Fences not delivered yet: (node, job, attempt).
+/// Attempts not known to have ended yet: (node, job, attempt).
 pub fn fences(c: &Connection) -> StoreResult<Vec<(String, i64, u32)>> {
     let mut st = c
         .prepare("SELECT node, job, attempt FROM fences")
@@ -1264,6 +1290,7 @@ pub fn apply_op(tx: &Connection, op: &Op) -> StoreResult<OpOut> {
                 let mut b = b;
                 b.cursor = row.cursor;
                 b.ledger_id = row.ledger_id.clone();
+                b.self_fence_after_ms = row.self_fence_after_ms;
                 b != row
             }))
         }
@@ -1360,6 +1387,38 @@ mod tests {
             max_output_bytes: 1024,
             ..Default::default()
         }
+    }
+
+    /// A database from before hosts' self-fence times were kept gains the
+    /// column, and adding the host again keeps what was recorded.
+    #[test]
+    fn a_hosts_self_fence_time_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        let row = NodeRow {
+            name: "h".into(),
+            via: "local".into(),
+            state: "ready".into(),
+            ..Default::default()
+        };
+        let s = Store::open(&path).unwrap();
+        s.now(|c| {
+            upsert_node(c, &row)?;
+            c.execute_batch("ALTER TABLE nodes DROP COLUMN self_fence_after_ms")
+                .map_err(e)
+        })
+        .unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        s.now(|c| {
+            assert_eq!(node(c, "h")?.unwrap().self_fence_after_ms, 0);
+            set_self_fence(c, "h", 6000)?;
+            let again = apply_op(c, &Op::Node { row: row.clone() })?;
+            assert!(!again.took_effect());
+            assert_eq!(node(c, "h")?.unwrap().self_fence_after_ms, 6000);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

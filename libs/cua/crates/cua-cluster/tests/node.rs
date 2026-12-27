@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{FakeExec, spec};
-use cua_cluster::node::{NodeConfig, NodeJobs};
+use cua_cluster::node::{FENCED, NodeConfig, NodeJobs, lease_ref};
 
 fn config(dir: &std::path::Path, cpus: u32) -> NodeConfig {
     NodeConfig {
@@ -574,4 +574,94 @@ async fn status_lists_the_kinds_it_creates_as_spaces_and_jobs_refuse_the_rest() 
         "{}",
         r[0].reason
     );
+}
+
+/// A member of a gang of scheduler `pool` that runs until it is canceled.
+fn member(id: &str) -> cua_proto::env::v1::HostJobSpec {
+    let mut s = spec(id, 1, &["hang"]);
+    s.env.insert("CUA_RANK".into(), "0".into());
+    s.env.insert("CUA_PEERS".into(), "127.0.0.1:1".into());
+    s
+}
+
+/// One feed call of a scheduler at `term` (`None`: it names none).
+async fn feed(jobs: &NodeJobs, term: Option<u64>) {
+    if let Some(t) = term {
+        jobs.release(None, &[lease_ref("pool", t)]);
+    }
+    jobs.list(0, 0, Duration::ZERO, false).await;
+}
+
+async fn feed_for(jobs: &NodeJobs, term: Option<u64>, ms: u64) {
+    let end = std::time::Instant::now() + Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        feed(jobs, term).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Only the newest term keeps a gang member alive: neither a coordinator
+/// whose term is over nor a feed call without one puts off the self-fence.
+#[tokio::test]
+async fn a_superseded_term_does_not_put_off_the_self_fence() {
+    for stale in [Some(1), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+        jobs.set_self_fence_after(Duration::from_millis(1500));
+        feed(&jobs, Some(1)).await;
+        jobs.run_batch(vec![member("pool-1")], "pool").await;
+        // Term 2 took over: it keeps the member alive past the fence time.
+        feed_for(&jobs, Some(2), 3000).await;
+        assert_eq!(jobs.get("pool-1").unwrap().state().as_str(), "running");
+        // Only the old coordinator still calls.
+        feed_for(&jobs, stale, 3000).await;
+        let r = wait_state(&jobs, "pool-1", "canceled").await;
+        assert!(r.error.starts_with(FENCED), "{stale:?}: {}", r.error);
+        // Nor does its term come back once the newer one lapsed.
+        jobs.run_batch(vec![member("pool-2")], "pool").await;
+        feed(&jobs, Some(2)).await;
+        feed_for(&jobs, Some(1), 3000).await;
+        wait_state(&jobs, "pool-2", "canceled").await;
+    }
+}
+
+/// Schedulers from before terms keep their members with feed calls, also
+/// where one that named a term ran before them.
+#[tokio::test]
+async fn a_scheduler_without_terms_keeps_its_members_with_feed_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(1));
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    feed_for(&jobs, None, 2500).await;
+    assert_eq!(jobs.get("pool-1").unwrap().state().as_str(), "running");
+    feed(&jobs, Some(7)).await;
+    feed_for(&jobs, None, 2500).await;
+    wait_state(&jobs, "pool-1", "canceled").await;
+    jobs.run_batch(vec![member("pool-2")], "pool").await;
+    feed_for(&jobs, None, 2500).await;
+    assert_eq!(jobs.get("pool-2").unwrap().state().as_str(), "running");
+}
+
+/// On a shared host a term counts only for the account that sent it.
+#[tokio::test]
+async fn a_term_is_its_accounts_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(1));
+    jobs.release(Some("ada"), &[lease_ref("pool", 1)]);
+    jobs.run_batch_for("ada", vec![member("pool-1")], "pool")
+        .await;
+    for _ in 0..50 {
+        jobs.release(Some("bob"), &[lease_ref("pool", 9)]);
+        jobs.release(Some("ada"), &[lease_ref("pool", 1)]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let state = || jobs.get_for("ada", "pool-1", false).unwrap().state;
+    assert_eq!(state(), "running");
+    for _ in 0..50 {
+        jobs.release(Some("bob"), &[lease_ref("pool", 9)]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state(), "canceled");
 }

@@ -115,11 +115,12 @@ impl Hovers for Native {
             return Ok(drawn().note(notes::CURSOR_ONLY));
         }
         let (x, y) = screen;
-        let chromium = spawn_blocking(move || {
-            is_chromium_identity(&apps::bundle_id_for_pid(pid).unwrap_or_default())
+        let app = spawn_blocking(move || {
+            let chromium = is_chromium_identity(&apps::bundle_id_for_pid(pid).unwrap_or_default());
+            (chromium, crate::browser::is_electron(pid))
         });
         let revealed = spawn_blocking(move || input::hover::reveal_alternate_ui(pid, id, x, y));
-        let chromium = chromium.await.unwrap_or(false);
+        let (chromium, electron) = app.await.unwrap_or_default();
         // The browser tools hover without the user's pointer. Bench v2 PR-03
         // agents read the general note as the way forward and moved it.
         let nothing_seen = |sent: DeliveryOutcome| {
@@ -144,8 +145,7 @@ impl Hovers for Native {
             }
             return Ok(nothing_seen(drawn()));
         }
-        let electron = spawn_blocking(move || crate::browser::is_electron(pid)).await;
-        if electron.unwrap_or(false) {
+        if electron {
             let js = input::hover::electron_hover_js(id, local.0, local.1);
             let reply = crate::browser::execute_main(&js, pid).await;
             if reply.is_ok_and(|reply| input::hover::electron_hover_delivered(&reply)) {

@@ -174,9 +174,7 @@ impl Foreground for Guard {
                 return sent;
             };
             apps::invalidate_frontmost_pid_cache();
-            let changes = before.detect();
-            apps::invalidate_frontmost_pid_cache();
-            changes.after(sent)
+            before.detect().after(sent)
         })
     }
 }

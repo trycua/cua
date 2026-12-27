@@ -8,7 +8,7 @@ use super::{
     cover,
     cursor::{pointer_location, resolve_cursor_key},
     foreground::{self, Front, Guard},
-    guarded::{run_input, BackgroundPixelFocus, KnownTarget},
+    guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
     native::Native,
     pixel_route::{self, PointerGesture},
     px_frame,
@@ -180,15 +180,15 @@ impl Drags for Native {
             &mut windows,
         );
         // Keep the user's key focus if the gesture opens a menu, and make the target window key.
-        let stack = windows.as_deref().map(stacked);
-        let key_focus = spawn_blocking(move || KEY_FOCUS.protect(pid, stack.as_ref()))
-            .await
-            .ok()
-            .flatten();
-        let known = KnownTarget::default();
-        let focus =
-            BackgroundPixelFocus::enter(undo, (pid, wid), prior_front, known, &key, windows)
-                .await?;
+        let cursor_key = key.clone();
+        let entered = spawn_blocking(move || {
+            let stack = windows.as_deref().map(stacked);
+            let key_focus = KEY_FOCUS.protect(pid, stack.as_ref());
+            let (target, known) = ((pid, wid), KnownTarget::default());
+            BackgroundPixelFocus::enter(undo, target, prior_front, known, &cursor_key, &windows)
+                .map(|focus| (key_focus, focus))
+        });
+        let (key_focus, focus) = entered.await.map_err(Refusal::task)??;
         let act = Arc::new(act);
         let (os, sending) = (self.clone(), Arc::clone(&act));
         let dragged = run_input(move || {
@@ -198,8 +198,7 @@ impl Drags for Native {
         })
         .await;
         focus.restore().await;
-        let changes = snapshot.detect_async().await;
-        apps::invalidate_frontmost_pid_cache();
+        let changes = changes_since(snapshot).await;
         OVERLAY.send(&key, OverlayCommand::PinAbove(wid.into()));
         drop(key_focus);
 

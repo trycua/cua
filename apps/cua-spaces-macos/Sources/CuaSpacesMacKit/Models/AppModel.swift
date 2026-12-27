@@ -779,6 +779,9 @@ public final class AppModel {
     public private(set) var lastListAnswer: Date?
     /// The list health's clock (tests step it instead of waiting).
     @ObservationIgnored var listClock: @MainActor () -> Date = { Date() }
+    /// Timer for `listTimeout` and `hostTimeout` (tests replace it so a pause
+    /// on the main actor from another suite does not expire an in-memory read).
+    @ObservationIgnored var listDeadline: DeadlineScheduler = dispatchDeadline
     /// Since when the list has been watched (the live services came in, or
     /// the last reconnect).
     private var listWatchedSince = Date()
@@ -834,11 +837,18 @@ public final class AppModel {
     /// The daemon's push of list changes (`watchList`), while it is kept.
     private var listWatch: AnyObject?
     /// The read a push started, and whether another push came meanwhile.
-    private var listPushRead: Task<Void, Never>?
+    @ObservationIgnored private(set) var listPushRead: Task<Void, Never>?
     private var listPushedAgain = false
     /// How long a push waits for the next one before the list is read (a
     /// computer coming up moves several of its Spaces at once).
     static let listPushSettleMs = 100
+    /// Waits out the push settle window before reading (tests hold and release it).
+    @ObservationIgnored var listPushSettle: @MainActor (Duration) async -> Void = {
+        try? await Task.sleep(for: $0)
+    }
+    /// Called after each push reaches the main actor (tests wait on delivery
+    /// instead of polling with sleeps).
+    @ObservationIgnored var onListPush: (@MainActor () -> Void)?
 
     /// Push: the daemon says when the list changed (a Space started or
     /// stopped on another computer, one came up or went away), and the list
@@ -853,12 +863,15 @@ public final class AppModel {
 
     /// One read per burst of pushes; a push during a read reads once more.
     func listPushed() {
+        defer { onListPush?() }
         guard listPushRead == nil else {
             listPushedAgain = true
             return
         }
         listPushRead = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(Self.listPushSettleMs))
+            if let settle = self?.listPushSettle {
+                await settle(.milliseconds(Self.listPushSettleMs))
+            }
             while let self {
                 self.listPushedAgain = false
                 await self.refresh(fresh: true)
@@ -921,7 +934,7 @@ public final class AppModel {
             await self.host.reconcileAccount(ifOlderThan: Self.accountCheckInterval)
         }
         hostInFlight = task
-        let finished = await withDeadline(seconds: hostTimeout) { await task.value }
+        let finished = await withDeadline(seconds: hostTimeout, deadline: listDeadline) { await task.value }
         if finished, hostInFlight == task { hostInFlight = nil }
     }
 
@@ -937,7 +950,7 @@ public final class AppModel {
         }
         guard let task = rowsInFlight else { throw CancellationError() }
         let read = rowsInFlightRead
-        let result = await withTimeout(seconds: listTimeout) { try await task.value }
+        let result = await withTimeout(seconds: listTimeout, deadline: listDeadline) { try await task.value }
         if case .failure(TimeoutError.timedOut) = result {
             // Still running: the next refresh waits on the same read.
         } else if rowsInFlight == task {

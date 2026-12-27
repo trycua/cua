@@ -969,6 +969,54 @@ fn pct(sorted: &[i64], p: f64) -> i64 {
     sorted[i.min(sorted.len() - 1)]
 }
 
+/// The run job `id` belongs to.
+pub fn run_of_job(c: &Connection, id: i64) -> StoreResult<Option<String>> {
+    c.query_row("SELECT run FROM jobs WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(e)
+}
+
+/// Who submitted run `run` ([`cua_cluster::model::ENV_RUN_SUBMITTER`]; empty:
+/// the owner), from what it runs. `None`: no such run.
+pub fn run_submitter(c: &Connection, run: &str) -> StoreResult<Option<String>> {
+    // Only the environment: a spec may hold a bundle.
+    #[derive(serde::Deserialize, Default)]
+    struct Env {
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    }
+    let spec = c
+        .query_row("SELECT spec FROM gangs WHERE run=?1", [run], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(e)?;
+    let spec = match spec {
+        Some(s) => Some(s),
+        None => c
+            .prepare_cached("SELECT spec FROM jobs WHERE run=?1 ORDER BY id LIMIT 1")
+            .map_err(e)?
+            .query_row([run], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(e)?,
+    };
+    match spec {
+        Some(s) => Ok(Some(
+            serde_json::from_str::<Env>(&s)
+                .unwrap_or_default()
+                .env
+                .remove(cua_cluster::model::ENV_RUN_SUBMITTER)
+                .unwrap_or_default(),
+        )),
+        // A run whose jobs are all gone is still a run (the owner's).
+        None => c
+            .query_row("SELECT 1 FROM runs WHERE id=?1", [run], |_| Ok(()))
+            .optional()
+            .map(|r| r.map(|()| String::new()))
+            .map_err(e),
+    }
+}
+
 /// A run's summary (`None`: no such run).
 pub fn run_summary(c: &Connection, run: &str) -> StoreResult<Option<RunSummary>> {
     let Some((created_ms, concurrency)) = c

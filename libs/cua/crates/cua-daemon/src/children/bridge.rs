@@ -167,14 +167,33 @@ pub(crate) fn reap_runs(shared: &Arc<Shared>) {
     for run in super::runs::orphaned(&ledger, alive) {
         let shared = shared.clone();
         let home = home.clone();
+        // One whose submit got no answer: the root of the tree that sent it.
+        let unproven = ledger
+            .runs
+            .get(&run)
+            .filter(|o| o.pending)
+            .map(|o| o.root.clone());
         tokio::spawn(async move {
             use cua_proto::daemon::v1::space_service_server::SpaceService as _;
-            let target = if run.starts_with("l-") {
-                "local"
-            } else {
-                "pool"
-            };
+            let target = super::runs::target_of_run(&run);
             let owner = crate::server::Svc(shared);
+            if let Some(root) = unproven {
+                use super::runs::{Holder, Ledger};
+                let submitter = Ledger::submitter(&home, &root);
+                match super::api::run_holder(&owner, &run, &submitter).await {
+                    Ok(Ok(Holder::Tree)) => {}
+                    // It never landed, or the run is somebody else's: not
+                    // this tree's to cancel.
+                    Ok(Ok(Holder::Free | Holder::Other)) => {
+                        if home.is_dir() {
+                            Ledger::update(&home, |l| l.rollback(&run, &root));
+                        }
+                        return;
+                    }
+                    // The pool does not say: asked again at the next look.
+                    Ok(Err(_)) | Err(_) => return,
+                }
+            }
             let r = owner
                 .pool_request(tonic::Request::new(
                     cua_proto::daemon::v1::PoolRequestRequest {
@@ -243,6 +262,7 @@ pub(crate) async fn write_job_rows(shared: &Arc<Shared>) {
     let rows: Vec<super::runs::JobRowOut> = ledger
         .runs
         .iter()
+        .filter(|(_, owned)| !owned.pending)
         .filter_map(|(run, owned)| super::runs::job_row(run, owned, known.get(run)))
         .collect();
     if !home.is_dir() {

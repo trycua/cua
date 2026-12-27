@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use cua_cluster::jobdir::{self, JobDirs};
 use cua_cluster::machine::MachineExecutor;
 use cua_cluster::member::{self, GuestPaths, MemberCommand};
-use cua_cluster::model::{KIND_MACHINE, KIND_PROCESS, process_refused};
+use cua_cluster::model::{JobKind, KIND_MACHINE, KIND_PROCESS, process_refused};
 use cua_cluster::node::{ExecEnd, ExecOutcome, JobExecutor, Offers};
 use cua_cluster::peers::{GangPeers, MemberNet, PeerRouter, route_member};
 use cua_cluster::{CancellationToken, JobSpec};
@@ -801,6 +801,38 @@ fn container_ip(name: &str) -> Option<std::net::Ipv4Addr> {
         .find_map(|w| w.parse().ok())
 }
 
+/// Why a job from a Space with network rules does not run on the host itself.
+const CONFINED_REFUSED: &str = "this job was submitted from a Space with network rules, and a \
+     dedicated host's own Space would run it outside them (use kind container or vm)";
+
+/// Whether `job` was submitted from a Space whose network rules it must stay
+/// inside. Rules that are missing or cannot be read count as rules.
+fn confined(job: &JobSpec) -> bool {
+    use cua_cluster::model::{ENV_PARENT_NETWORK, ENV_PARENT_SPACE};
+    let said = |k: &str| job.env.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
+    match said(ENV_PARENT_NETWORK) {
+        Some(rules) => serde_json::from_str::<crate::network::NetworkSettings>(rules)
+            .map_or(true, |n| n != crate::network::NetworkSettings::internet()),
+        None => said(ENV_PARENT_SPACE).is_some(),
+    }
+}
+
+/// What a job runs in here: its kind, or the host's pick. A job that must stay
+/// inside its parent's network rules is never given the host itself.
+fn resolve_kind(spec: &JobSpec, dedicated: bool) -> String {
+    if JobKind::parse(&spec.kind) != Ok(JobKind::Auto) {
+        return cua_cluster::model::normalize_auto(&spec.kind);
+    }
+    if dedicated && !confined(spec) {
+        return KIND_MACHINE.into();
+    }
+    if cua_host::provided::is_macos_image(&job_image(spec)) {
+        "vm".into()
+    } else {
+        "container".into()
+    }
+}
+
 /// Starts `job`'s host services for a member in this host's own Space
 /// (`kind = "machine"`): what keeps them alive, and their environment and
 /// files (`None`: it asked for none). An `Err` fails the member before it
@@ -865,7 +897,10 @@ async fn macos_vms_running() -> u32 {
 #[async_trait]
 impl JobExecutor for SpacesExecutor {
     async fn run(&self, job: &JobSpec, space: &str, cancel: CancellationToken) -> ExecOutcome {
-        if job.kind == KIND_MACHINE {
+        if JobKind::parse(&job.kind) == Ok(JobKind::Machine) {
+            if confined(job) {
+                return ExecOutcome::ended(ExecEnd::Error(CONFINED_REFUSED.into()));
+            }
             return match &self.machine {
                 Some(m) if self.is_dedicated() => {
                     self.running.lock().expect("running").insert(space.into());
@@ -970,17 +1005,7 @@ impl JobExecutor for SpacesExecutor {
     }
 
     fn kind_of(&self, spec: &JobSpec) -> String {
-        if !spec.kind.is_empty() {
-            return spec.kind.clone();
-        }
-        if self.is_dedicated() {
-            return KIND_MACHINE.into();
-        }
-        if cua_host::provided::is_macos_image(&job_image(spec)) {
-            "vm".into()
-        } else {
-            "container".into()
-        }
+        resolve_kind(spec, self.is_dedicated())
     }
 
     fn kind_limit(&self, kind: &str) -> Option<(u32, String)> {
@@ -1236,6 +1261,73 @@ mod external_offers_tests {
             ..Default::default()
         };
         assert_eq!(job_image(&job), DEFAULT_LINUX_JOB_IMAGE);
+    }
+}
+
+#[cfg(test)]
+mod confined_kind_tests {
+    use super::*;
+    use cua_cluster::model::{ENV_PARENT_NETWORK, ENV_PARENT_SPACE};
+
+    fn job(kind: &str, env: &[(&str, &str)]) -> JobSpec {
+        JobSpec {
+            kind: kind.into(),
+            image: "ghcr.io/trycua/linux:24.04".into(),
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_job_with_parent_network_rules_never_gets_a_dedicated_host_itself() {
+        let tag = |n: &crate::network::NetworkSettings| serde_json::to_string(n).unwrap();
+        let closed = tag(&crate::network::NetworkSettings::none());
+        let open = tag(&crate::network::NetworkSettings::internet());
+        for env in [
+            vec![
+                (ENV_PARENT_SPACE, "local:a"),
+                (ENV_PARENT_NETWORK, &*closed),
+            ],
+            vec![(ENV_PARENT_NETWORK, &*closed)],
+            // Rules that cannot be read, or that the submitter did not send.
+            vec![(ENV_PARENT_SPACE, "local:a"), (ENV_PARENT_NETWORK, "{oops")],
+            vec![(ENV_PARENT_SPACE, "local:a")],
+        ] {
+            for kind in ["", "  ", "auto"] {
+                let j = job(kind, &env);
+                assert!(confined(&j), "{env:?}");
+                assert_eq!(resolve_kind(&j, true), "container", "{kind:?} {env:?}");
+            }
+        }
+        // The owner's own job, and one from a Space with no rules, as before.
+        for env in [
+            vec![],
+            vec![(ENV_PARENT_SPACE, "local:a"), (ENV_PARENT_NETWORK, &*open)],
+        ] {
+            let j = job("", &env);
+            assert!(!confined(&j), "{env:?}");
+            assert_eq!(resolve_kind(&j, true), KIND_MACHINE);
+            assert_eq!(resolve_kind(&j, false), "container");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dedicated_host_refuses_a_confined_machine_job_however_it_is_spelled() {
+        let home = tempfile::tempdir().unwrap();
+        let exec = SpacesExecutor::local(Spaces::builder().home(home.path()).build()).await;
+        let closed = serde_json::to_string(&crate::network::NetworkSettings::none()).unwrap();
+        for kind in ["machine", "Machine", " MACHINE "] {
+            let j = job(kind, &[(ENV_PARENT_NETWORK, &*closed)]);
+            let out = exec.run(&j, "cj-x-1", CancellationToken::new()).await;
+            assert_eq!(
+                format!("{:?}", out.end),
+                format!("{:?}", ExecEnd::Error(CONFINED_REFUSED.into())),
+                "{kind:?}"
+            );
+        }
     }
 }
 

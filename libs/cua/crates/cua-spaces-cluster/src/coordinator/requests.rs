@@ -11,12 +11,12 @@
 //! | `status` | | machines, queue, counters |
 //! | `submit` | `{run, command, count, image, kind, runtime, cpus, memory_mb, timeout_secs, env, result_path, max_output_bytes, os, arch, on, accelerator, bundle, retries, concurrency, max_attempts}` or `{run, jobs: [{key, spec}], ...}` | `{run, ids, existing}` |
 //! | `submit` (a gang) | the above with `gang: true` and `nodes` (`2`, `"1:2"`, `[1, 2]` or `{min, max}`) | `{run, gang: true, nodes: {min, max}, existing}` |
-//! | `run` / `runs` | `{run}` / `{limit}` | summaries with `state`, `gang`, `cost_usd`, `machine_seconds` (`run`: and `members`) |
-//! | `job_output` | `{job}` or `{run, rank, attempt}`, `from` | `{job, rank, attempt, host, state, from, next, size, data_b64, text, done}` |
+//! | `run` / `runs` | `{run}` / `{limit}` | summaries with `state`, `submitter`, `gang`, `cost_usd`, `machine_seconds` (`run`: and `members`) |
+//! | `job_output` | `{job}` (with `run`: one of that run's) or `{run, rank, attempt}`, `from` | `{job, rank, attempt, host, state, from, next, size, data_b64, text, done}` |
 //! | `run_result` | `{run}` (`index` for a run of jobs) | `{run, state, done, job, host, exit_code, error, result_b64}` |
 //! | `jobs` | `{run, state, after, limit, output}` | jobs |
-//! | `job` | `{id}` | one job with output |
-//! | `cancel_run` / `cancel_job` | `{run}` / `{id}` | |
+//! | `job` | `{id, run}` (`run`: it must be that run's) | one job with output |
+//! | `cancel_run` / `cancel_job` | `{run}` / `{id, run}` | |
 //! | `audit` | `{limit}` | the coordinator's audit, newest first |
 //! | `durable_*` | see [`super::durable`] | |
 //! | `session_start` | `{name, spec: {argv, env, image, kind, on, space, state_dir, label, ...}, max_attempts}` | a `SessionView` |
@@ -29,7 +29,8 @@
 //!
 //! A submit is idempotent per job key (`<run>/<index>` by default), so a
 //! client that retries after a timeout or a change of coordinator never
-//! doubles a run.
+//! doubles a run. A run belongs to whoever submitted it first: a submit from
+//! somebody else (a Space's tree, the owner) to the same id is a conflict.
 
 use std::collections::BTreeMap;
 
@@ -283,6 +284,8 @@ struct JobsQuery {
 #[serde(default)]
 struct Id {
     id: i64,
+    /// The run it must belong to (empty: any).
+    run: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -353,10 +356,15 @@ fn jobs_of(s: &mut Submit, run: &str, max_attempts: u32) -> Result<Vec<NewJob>, 
         } else {
             retries
         };
-        // A native job's run keeps its data on each host under the run.
-        if out.run_id.is_empty() {
-            out.run_id = run.to_string();
+        // A job's data on each host is kept under its run: the run it is
+        // submitted to, never another one's.
+        if !out.run_id.is_empty() && out.run_id != run {
+            return Err(invalid(format!(
+                "a job of run {run} names another run ({:?}) in spec.run_id: leave run_id out",
+                out.run_id
+            )));
         }
+        out.run_id = run.to_string();
         check_kind_and_bundle(&out)?;
         Ok(out)
     };
@@ -435,11 +443,10 @@ fn template_of(s: &Submit) -> Result<JobSpec, CoordError> {
     })
 }
 
-/// A job's bundle is small, and the removed native kind is refused.
+/// A job's bundle is small, and its kind is one there is (the removed native
+/// kind is refused).
 fn check_kind_and_bundle(spec: &JobSpec) -> Result<(), CoordError> {
-    if spec.kind == cua_cluster::model::KIND_PROCESS {
-        return Err(invalid(cua_cluster::model::process_refused()));
-    }
+    cua_cluster::model::JobKind::parse(&spec.kind).map_err(invalid)?;
     if spec.bundle.len() > cua_cluster::model::MAX_BUNDLE {
         return Err(invalid(format!(
             "the bundle is {} bytes; at most {} (1 MiB): leave data out of it",
@@ -546,6 +553,53 @@ fn resolve_machine(coord: &Coordinator, on: &str) -> Result<String, CoordError> 
     }
 }
 
+/// Who submitted what `spec` runs ([`ENV_RUN_SUBMITTER`]); empty: the owner.
+///
+/// [`ENV_RUN_SUBMITTER`]: cua_cluster::model::ENV_RUN_SUBMITTER
+fn submitter_of(spec: &JobSpec) -> &str {
+    spec.env
+        .get(cua_cluster::model::ENV_RUN_SUBMITTER)
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
+/// Refuses a submit to a run somebody else started: a run id is not a claim
+/// on the run that has it.
+async fn check_submitter(
+    coord: &Coordinator,
+    run: &str,
+    submitter: &str,
+) -> Result<(), CoordError> {
+    let r = run.to_string();
+    let holder = coord
+        .store()
+        .call(move |c| store::run_submitter(c, &r))
+        .await
+        .map_err(CoordError::Store)?;
+    match holder {
+        Some(h) if h != submitter => Err(CoordError::Conflict(format!(
+            "run {run} exists and was submitted by someone else; use a new run id"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses job `id` when it is not one of run `run`'s (empty: any run).
+async fn check_job_in_run(coord: &Coordinator, id: i64, run: &str) -> Result<(), CoordError> {
+    if run.is_empty() {
+        return Ok(());
+    }
+    let found = coord
+        .store()
+        .call(move |c| store::run_of_job(c, id))
+        .await
+        .map_err(CoordError::Store)?;
+    if found.as_deref() == Some(run) {
+        return Ok(());
+    }
+    Err(CoordError::NotFound(format!("run {run} has no job {id}")))
+}
+
 /// Answers one request.
 pub async fn handle(
     coord: &Coordinator,
@@ -596,6 +650,7 @@ pub async fn handle(
                 let (min, max) = (g.min, g.max);
                 let argv: String = g.spec.argv.join(" ").chars().take(120).collect();
                 let on = g.spec.on.clone();
+                check_submitter(coord, &run, submitter_of(&g.spec)).await?;
                 let fresh = coord.submit_gang(&run, g).await?;
                 if fresh {
                     coord
@@ -626,8 +681,21 @@ pub async fn handle(
                 .map(|j| j.spec.argv.join(" ").chars().take(120).collect::<String>())
                 .unwrap_or_default();
             let on = jobs.first().map(|j| j.spec.on.clone()).unwrap_or_default();
+            let submitter = jobs
+                .first()
+                .map(|j| submitter_of(&j.spec).to_string())
+                .unwrap_or_default();
+            if jobs.iter().any(|j| submitter_of(&j.spec) != submitter) {
+                return Err(invalid("the jobs of a run have one submitter"));
+            }
+            check_submitter(coord, &run, &submitter).await?;
             let ids = coord.submit(&run, s.concurrency, jobs).await?;
             let fresh = ids.iter().filter(|(_, e)| !*e).count();
+            if fresh < n {
+                // Some were there already: another submit may have taken the
+                // run id since it was checked.
+                check_submitter(coord, &run, &submitter).await?;
+            }
             if fresh > 0 {
                 coord
                     .audit(
@@ -659,7 +727,8 @@ pub async fn handle(
             Ok(json!({ "jobs": jobs }))
         }
         "job" => {
-            let Id { id } = parse(params)?;
+            let Id { id, run } = parse(params)?;
+            check_job_in_run(coord, id, &run).await?;
             match coord
                 .store()
                 .call(move |c| store::job(c, id))
@@ -671,7 +740,8 @@ pub async fn handle(
             }
         }
         "cancel_job" => {
-            let Id { id } = parse(params)?;
+            let Id { id, run } = parse(params)?;
+            check_job_in_run(coord, id, &run).await?;
             let state = coord.cancel_job(id).await?;
             coord
                 .audit("cancel", &caller.describe(), &format!("job {id}"), &state)
@@ -832,6 +902,8 @@ pub async fn answer(
 async fn resolve_job(coord: &Coordinator, q: &Output) -> Result<(i64, u32, u32), CoordError> {
     if q.job > 0 {
         let id = q.job;
+        // A job named with a run is that run's: the job never says which run.
+        check_job_in_run(coord, id, &q.run).await?;
         let found = coord
             .store()
             .call(move |c| {
@@ -867,13 +939,13 @@ async fn resolve_job(coord: &Coordinator, q: &Output) -> Result<(i64, u32, u32),
                 return Ok(m.iter().find(|m| m.rank == rank).map(|m| (m.job, rank, a)));
             }
             let key = format!("{run}/{rank}");
-            Ok(
-                c.query_row("SELECT id FROM jobs WHERE key=?1", [&key], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .ok()
-                .map(|id| (id, rank, 0)),
+            Ok(c.query_row(
+                "SELECT id FROM jobs WHERE key=?1 AND run=?2",
+                [&key, &run],
+                |r| r.get::<_, i64>(0),
             )
+            .ok()
+            .map(|id| (id, rank, 0)))
         })
         .await
         .map_err(CoordError::Store)?;
@@ -919,6 +991,9 @@ async fn run_result(coord: &Coordinator, q: Output) -> Result<Value, CoordError>
     let run = q.run.clone();
     if run.is_empty() {
         return Err(invalid("name the run (`run`)"));
+    }
+    if q.job > 0 {
+        check_job_in_run(coord, q.job, &run).await?;
     }
     let r = run.clone();
     let gang = coord
@@ -994,6 +1069,7 @@ async fn run_view(
                 return Ok(None);
             };
             let gang = super::gang::gang(c, &r)?;
+            let submitter = store::run_submitter(c, &r)?.unwrap_or_default();
             let now = cua_cluster::model::now_ms();
             let members = if gang.is_some() {
                 super::gang::members(c, &r, None, now)?
@@ -1027,11 +1103,11 @@ async fn run_view(
                 .collect::<Result<_, _>>()
                 .map_err(|e| e.to_string())?
             };
-            Ok(Some((sum, gang, members, jobs, now)))
+            Ok(Some((sum, gang, members, jobs, now, submitter)))
         })
         .await
         .map_err(CoordError::Store)?;
-    let Some((sum, gang, members, jobs, now)) = found else {
+    let Some((sum, gang, members, jobs, now, submitter)) = found else {
         return Ok(None);
     };
     let mut v = serde_json::to_value(&sum).unwrap_or_default();
@@ -1101,6 +1177,7 @@ async fn run_view(
             v["state"] = json!(jobs_state(&sum));
         }
     }
+    v["submitter"] = json!(submitter);
     v["machine_seconds"] = json!(seconds);
     v["cost_usd"] = json!(cost);
     if with_members {

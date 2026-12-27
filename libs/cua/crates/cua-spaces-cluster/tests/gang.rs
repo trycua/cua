@@ -568,3 +568,112 @@ async fn jobs_run_again_after_a_failure_with_a_backoff() {
     assert_eq!(p.ran("j2").len(), 2);
     assert_eq!(v["retries"], 1);
 }
+
+/// The refusal of a request that must fail: its status and words.
+async fn refused(p: &Pool, method: &str, params: Value) -> (u16, String) {
+    let (status, body) = requests::answer(&p.coord, method, params.clone(), &Caller::local()).await;
+    assert_ne!(status, 200, "{method} {params}: {body}");
+    (status, body["error"].as_str().unwrap_or("").to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_named_with_a_run_must_be_one_of_that_runs() {
+    let p = Pool::new(2, 0).await;
+    let submit = |run: &str| json!({"run": run, "command": ["work", "20"], "cpus": 1, "memory_mb": 256, "result_path": "out.bin"});
+    let a = p.ask("submit", submit("a")).await["ids"][0].clone();
+    let b = p.ask("submit", submit("b")).await["ids"][0].clone();
+    p.ask("submit", gang("g", "1:1", 20, json!({}))).await;
+    for run in ["a", "b", "g"] {
+        p.wait_state(run, &["succeeded"], 30).await;
+    }
+    for method in ["job_output", "run_result"] {
+        for (run, job) in [("a", &b), ("b", &a), ("g", &a), ("nope", &a)] {
+            let (status, why) = refused(&p, method, json!({"run": run, "job": job})).await;
+            assert_eq!(status, 404, "{method} {run} {job}: {why}");
+            assert!(
+                why.contains(&format!("run {run} has no job {job}")),
+                "{why}"
+            );
+        }
+        let v = p.ask(method, json!({"run": "a", "job": a})).await;
+        assert_eq!(v["job"], a, "{method}");
+    }
+    for method in ["job", "cancel_job"] {
+        assert_eq!(
+            refused(&p, method, json!({"run": "a", "id": b})).await.0,
+            404
+        );
+        p.ask(method, json!({"run": "b", "id": b})).await;
+        p.ask(method, json!({"id": b})).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_jobs_run_id_is_the_run_it_is_submitted_to() {
+    let p = Pool::new(1, 0).await;
+    let with = |run: &str, spec: Value| json!({"run": run, "jobs": [{"spec": spec}]});
+    let spec = |extra: Value| {
+        let mut v = json!({"job_id": "", "attempt": 0, "argv": ["work", "20"], "millicpus": 100, "memory_mb": 64, "timeout_secs": 60, "max_output_bytes": 1024});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    let (status, why) = refused(&p, "submit", with("mine", spec(json!({"run_id": "owner"})))).await;
+    assert_eq!(status, 400, "{why}");
+    assert!(why.contains("run_id"), "{why}");
+    assert_eq!(refused(&p, "run", json!({"run": "mine"})).await.0, 404);
+    for (run, extra) in [("said", json!({"run_id": "said"})), ("unsaid", json!({}))] {
+        p.ask("submit", with(run, spec(extra))).await;
+        let jobs = p.ask("jobs", json!({ "run": run })).await;
+        assert_eq!(jobs["jobs"][0]["spec"]["run_id"], run);
+    }
+    // A kind that is no kind is said at once, not left waiting for a host.
+    let (status, why) = refused(&p, "submit", with("k", spec(json!({"kind": "mach1ne"})))).await;
+    assert_eq!(status, 400, "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submit_never_joins_a_run_somebody_else_submitted() {
+    let p = Pool::new(2, 0).await;
+    let plain = |run: &str, by: &str| {
+        let mut v = json!({"run": run, "command": ["work", "20"], "cpus": 1, "memory_mb": 64});
+        if !by.is_empty() {
+            v["env"] = json!({"CUA_RUN_SUBMITTER": by});
+        }
+        v
+    };
+    let ganged = |run: &str, by: &str| {
+        let mut v = gang(run, "1:1", 20, json!({}));
+        if !by.is_empty() {
+            v["env"] = json!({"CUA_RUN_SUBMITTER": by});
+        }
+        v
+    };
+    p.ask("submit", plain("owner", "")).await;
+    p.ask("submit", ganged("owner-gang", "")).await;
+    p.ask("submit", plain("tree", "pc1:local:root")).await;
+    for (run, by) in [
+        ("owner", "pc1:local:root"),
+        ("owner-gang", "pc1:local:root"),
+        ("tree", ""),
+        // A Space of the same name on another computer.
+        ("tree", "pc2:local:root"),
+    ] {
+        for params in [plain(run, by), ganged(run, by)] {
+            let (status, why) = refused(&p, "submit", params).await;
+            assert_eq!(status, 409, "{run} by {by:?}: {why}");
+        }
+    }
+    // Another run's job, taken by its key: refused, and its id not told.
+    let mut stolen = plain("fresh", "pc1:local:root");
+    stolen["jobs"] = json!([{"key": "owner/0", "spec": {
+        "job_id": "", "attempt": 0, "argv": ["work"], "millicpus": 100, "memory_mb": 64, "timeout_secs": 60,
+        "max_output_bytes": 1024, "env": {"CUA_RUN_SUBMITTER": "pc1:local:root"}}}]);
+    assert_eq!(refused(&p, "submit", stolen).await.0, 409);
+    // Whoever submitted it may send it again, and `run` says who that is.
+    for (run, by) in [("owner", ""), ("tree", "pc1:local:root")] {
+        assert_eq!(p.ask("submit", plain(run, by)).await["existing"], 1);
+        assert_eq!(p.ask("run", json!({ "run": run })).await["submitter"], by);
+    }
+}

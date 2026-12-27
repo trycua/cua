@@ -144,16 +144,17 @@ pub(super) fn set_frame(
     .err()
     .map(|error| format!("SetWindowPos failed: {error}"));
 
+    let ms = std::time::Duration::from_millis;
+    let deadline = std::time::Instant::now() + ms(240);
     let mut observed = None;
-    for _ in 0..6 {
-        if let Ok((_, visible)) = read_frames(hwnd) {
-            observed = Some(visible);
-            if observed == Some(requested) {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
+    // The feed reports every move of the window. DWM may follow a little later.
+    cua_driver_core::desktop_state::desktop().await_fact(deadline, ms(40), ms(40), || {
+        observed = read_frames(hwnd)
+            .ok()
+            .map(|(_, visible)| visible)
+            .or(observed);
+        (observed == Some(requested)).then_some(())
+    });
     let changed = observed.is_some_and(|observed| before != observed);
     let confirmed = observed == Some(requested);
     Ok(FrameReadback {

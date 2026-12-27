@@ -20,7 +20,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 /// `pidfd_open(2)` — a handle to `pid` usable with `pidfd_getfd`.
-fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+pub(crate) fn pidfd_open(pid: u32) -> Option<OwnedFd> {
     // SAFETY: thin syscall wrapper; returns a fresh fd or -1 on error.
     let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     (ret >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ret as i32) })

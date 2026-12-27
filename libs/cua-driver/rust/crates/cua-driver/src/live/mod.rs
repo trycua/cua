@@ -1057,8 +1057,15 @@ impl Live {
             {
                 break;
             }
-            if let Some(miss) =
-                lookup::resolve(&self.driver, view, action, &mut step, deadline).await?
+            if let Some(miss) = lookup::resolve(
+                &self.driver,
+                view,
+                action,
+                &mut step,
+                deadline,
+                camera.streams(),
+            )
+            .await?
             {
                 log.push(format!("{n}. {} error: {miss}", action.name()));
                 log.receipt(false);

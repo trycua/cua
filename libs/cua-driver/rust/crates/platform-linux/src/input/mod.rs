@@ -2861,22 +2861,68 @@ pub fn send_virtual_pointer_scroll(
     })
 }
 
+/// The motion of one master pointer, reported by the server as it moves it.
+/// Empty when the server refuses the selection.
+struct PointerMotion(Option<RustConnection>);
+
+impl PointerMotion {
+    /// Pause between two looks at a pointer whose motion cannot be watched.
+    const UNFED: Duration = Duration::from_millis(2);
+    /// Longest trust in the reports of one that is watched.
+    const MISSED: Duration = Duration::from_millis(50);
+
+    /// Only motion after this call is reported.
+    fn watch(display: Option<&str>, pointer_id: i32) -> Self {
+        use x11rb::protocol::xinput::{ConnectionExt as _, EventMask, XIEventMask};
+        let connect = || {
+            let (conn, screen) = RustConnection::connect(display).ok()?;
+            // Raw events reach a root selection whatever window has the pointer.
+            conn.xinput_xi_query_version(2, 2).ok()?.reply().ok()?;
+            let motion = EventMask {
+                deviceid: u16::try_from(pointer_id).ok()?,
+                mask: vec![XIEventMask::RAW_MOTION],
+            };
+            let root = conn.setup().roots[screen].root;
+            let selected = conn.xinput_xi_select_events(root, &[motion]).ok()?;
+            selected.check().ok()?;
+            Some(conn)
+        };
+        Self(connect())
+    }
+
+    /// Wait for one report not waited for before, for at most `left`.
+    fn pause(&self, left: Duration) {
+        let Some(conn) = &self.0 else {
+            return sleep(Self::UNFED.min(left));
+        };
+        let until = Instant::now() + Self::MISSED.min(left);
+        while let Some(event) = event_before(conn, until) {
+            if matches!(event, x11rb::protocol::Event::XinputRawMotion(_)) {
+                return;
+            }
+        }
+        // A lost connection answers at once.
+        sleep(Self::UNFED.min(until.saturating_duration_since(Instant::now())));
+    }
+}
+
 /// Emit a relative step on the uinput slave and wait until the server has
-/// moved the master to `expect`.
+/// moved the master to `expect`. `motion` watches that master.
 fn step_and_confirm(
     req: Request<'_>,
     display: *mut x11::xlib::Display,
     ids: MasterPointerIds,
     device: &mut VirtualDevice,
+    motion: &PointerMotion,
     dx: i32,
     expect: (i32, i32),
 ) -> bool {
     if emit_relative_motion(req, device, dx, 0).is_err() {
         return false;
     }
-    cua_driver_core::pacing::poll_until(
+    cua_driver_core::pacing::await_until(
         Duration::from_millis(300),
-        Duration::from_millis(2),
+        |left| motion.pause(left),
         || {
             master_input(display, ids.pointer_id)
                 .is_some_and(|state| state.position == expect)
@@ -2908,8 +2954,9 @@ fn prime_scroll_slave(
     y: i32,
 ) {
     let step = if x > 0 { -1 } else { 1 };
-    if step_and_confirm(req, display, ids, device, step, (x + step, y)) {
-        step_and_confirm(req, display, ids, device, -step, (x, y));
+    let motion = PointerMotion::watch(None, ids.pointer_id);
+    if step_and_confirm(req, display, ids, device, &motion, step, (x + step, y)) {
+        step_and_confirm(req, display, ids, device, &motion, -step, (x, y));
     }
 }
 
@@ -4470,6 +4517,48 @@ mod admission_tests {
             read_at
         });
         (window, answering)
+    }
+
+    #[test]
+    fn a_pointer_step_is_reported_once_and_only_after_the_watch_began() {
+        use x11rb::protocol::{xinput::ConnectionExt as _, xtest::ConnectionExt as _};
+        let (_server, display) = private_display();
+        let (user, _) = RustConnection::connect(Some(&display)).unwrap();
+        user.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        // The id every X server gives its first master pointer.
+        let pointer = 2;
+        let step = || {
+            let relative = 1;
+            user.xtest_fake_input(MOTION_NOTIFY_EVENT, relative, 0, x11rb::NONE, 1, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        let reported = |motion: &PointerMotion| {
+            let conn = motion.0.as_ref().expect("motion can be watched");
+            let mut reports = 0;
+            conn.get_input_focus().unwrap().reply().unwrap();
+            while let Some(event) = conn.poll_for_event().unwrap() {
+                reports += i32::from(matches!(event, x11rb::protocol::Event::XinputRawMotion(_)));
+            }
+            reports
+        };
+        step();
+        let motion = PointerMotion::watch(Some(&display), pointer);
+        assert_eq!(reported(&motion), 0);
+        step();
+        motion.pause(Duration::from_secs(3600));
+        // The pause took the one report there was.
+        assert_eq!(reported(&motion), 0);
+        step();
+        assert_eq!(reported(&motion), 1);
+
+        // Nothing to report: the pause is bounded, watched or not.
+        for motion in [motion, PointerMotion::watch(Some(":none"), pointer)] {
+            let started = Instant::now();
+            motion.pause(PointerMotion::UNFED);
+            assert!(started.elapsed() >= PointerMotion::UNFED);
+        }
     }
 
     #[test]

@@ -166,6 +166,23 @@ pub fn poll_until<T>(
     )
 }
 
+/// [`poll_until`] for a change that something announces: `pause` blocks until
+/// the announcement, for at most the time left that it is given.
+pub fn await_until<T>(
+    timeout: Duration,
+    pause: impl FnMut(Duration),
+    check: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let start = Instant::now();
+    poll_until_with(
+        timeout,
+        Duration::MAX,
+        move || start.elapsed(),
+        pause,
+        check,
+    )
+}
+
 fn poll_until_held_with(
     timeout: Duration,
     poll: Duration,
@@ -791,5 +808,34 @@ mod tests {
             resolve(StepPacing::Single, Some("full")),
             StepPacing::Single
         );
+    }
+
+    #[test]
+    fn an_announced_change_is_read_after_each_pause_and_once_more_at_the_end() {
+        let ms = Duration::from_millis;
+        let (pauses, reads) = (Cell::new(0), Cell::new(0));
+        // The announcement ends the pause at once: nothing else is slept.
+        let found = await_until(
+            Duration::from_secs(3600),
+            |left| {
+                assert!(left > Duration::from_secs(3000));
+                pauses.set(pauses.get() + 1);
+            },
+            || {
+                reads.set(reads.get() + 1);
+                (reads.get() == 3).then_some("shown")
+            },
+        );
+        assert_eq!((found, pauses.get(), reads.get()), (Some("shown"), 2, 3));
+
+        // Nothing announced: the one pause gets all the time there is.
+        reads.set(0);
+        let started = Instant::now();
+        let missed = await_until(ms(20), std::thread::sleep, || {
+            reads.set(reads.get() + 1);
+            None::<()>
+        });
+        assert!(missed.is_none() && started.elapsed() >= ms(20));
+        assert_eq!(reads.get(), 2);
     }
 }

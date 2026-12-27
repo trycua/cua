@@ -77,6 +77,8 @@ pub struct Node<'a> {
     pub url: Option<&'a str>,
     pub enabled: Option<bool>,
     pub selected: Option<bool>,
+    /// `None` when the toolkit could not report keyboard focus at all.
+    pub focused: Option<bool>,
     pub is_password: Option<bool>,
     pub checked: Option<CheckedState>,
     pub expanded: Option<bool>,
@@ -138,6 +140,7 @@ impl Node<'_> {
             ("unlabelled", self.unlabelled.then_some(true)),
             ("enabled", self.enabled),
             ("selected", self.selected),
+            ("focused", self.focused),
             ("expanded", self.expanded),
             ("is_password", self.is_password),
         ] {
@@ -304,5 +307,19 @@ mod tests {
         assert_eq!(menu_matches(&["File".into(), "Open".into()], rows), [4, 7]);
         assert_eq!(menu_matches(&["Edit".into(), "Open".into()], rows), [6]);
         assert!(menu_matches(&["Open".into()], rows).is_empty());
+    }
+
+    #[test]
+    fn element_keeps_the_observed_focus_state() {
+        for focused in [None, Some(false), Some(true)] {
+            let node = Node {
+                index: Some(1),
+                role: "button",
+                focused,
+                ..Default::default()
+            };
+            let entry = node.element(Some(7)).unwrap();
+            assert_eq!(entry.get("focused").and_then(Value::as_bool), focused);
+        }
     }
 }

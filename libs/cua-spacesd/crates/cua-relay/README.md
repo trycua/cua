@@ -533,7 +533,7 @@ register machines: `CUA_RELAY_TOKENS`/`CUA_RELAY_TOKEN_FILE` or
 | `CUA_RELAY_MESH_STUN_LISTEN` | unset | UDP address to answer STUN on (`0.0.0.0:3478`). |
 | `CUA_RELAY_MESH_STUN` | the public host on the STUN port | STUN servers advertised to nodes (`host:port`, comma-separated). |
 | `CUA_RELAY_MESH_FILE` | `<state>.mesh.json` | The mesh registry. |
-| `CUA_RELAY_ANALYTICS_KEY_FILE` | `<state file>.analytics-key` | 32-byte secret behind the PostHog distinct id and the short tags log lines carry for an account (HMAC-SHA256; created 0600 on first use). Back it up with the state files; a new key only changes the ids. |
+| `CUA_RELAY_ANALYTICS_KEY_FILE` | `<state file>.analytics-key`, else next to the devices or mesh file | 32-byte secret behind the PostHog distinct id, the short tags log lines carry for an account and the names of static tokens in the mesh registry (HMAC-SHA256; created 0600 on first use). Back it up with the state files; a new key only changes the ids, and forgets which static token an offline machine joined with. |
 | `CUA_RELAY_AUDIT_RETENTION_DAYS` | `400` | Days audit entries (devices and teams) are kept, on top of the per-account count limit. `0`: count limit only. Expired entries leave the file at start and hourly; the hash chain of what is left still verifies. |
 | `CUA_RELAY_MESH_ENDPOINT_RETENTION_DAYS` | `7` | A mesh node offline longer than this loses its stored endpoints (its key registration stays). `0`: never. |
 | `CUA_RELAY_STATE_RESERVE_PERCENT` | `15` | Pool writes leave at least this share of the state volume free (device, session, directory and mesh writes may use it). |

@@ -397,3 +397,137 @@ async fn hosts_are_audited_and_a_sweep_that_deletes_one_forgets_its_relay_machin
     clouds(&w).remove_host(&name).await.unwrap();
     assert!(audit_actions(&w).iter().any(|x| x == "host_removed"));
 }
+
+#[tokio::test]
+async fn a_host_whose_record_cannot_be_saved_fails_stays_listed_and_can_be_removed() {
+    let w = world(false).await;
+    let store = Store::new(w._dir.path());
+    // From the cloud call on, this process cannot write the state.
+    let blocker = store
+        .path()
+        .with_file_name(format!(".state.json.{}.tmp", std::process::id()));
+    let at = blocker.clone();
+    w.fake
+        .on_boot(Arc::new(move |_, _| std::fs::create_dir_all(&at).unwrap()));
+    let machines = || w.fake.account.lock().unwrap().resources.len();
+
+    let err = clouds(&w)
+        .add_host(&AddHost {
+            provider: "fake".into(),
+            type_name: "fake.large".into(),
+            name: "kept".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("could not save"), "{err}");
+    assert!(err.contains("cua cloud hosts rm kept"), "{err}");
+    let recs = store.resources().unwrap();
+    assert_eq!(recs.len(), 1);
+    assert!(recs[0].pending(), "{recs:?}");
+    assert_eq!(machines(), 1);
+
+    // Removing it by name deletes the machine too, though its record never
+    // got the machine's id.
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(clouds(&w).hosts().await.unwrap()[0].name, "kept");
+    clouds(&w).remove_host("kept").await.unwrap();
+    assert_eq!(machines(), 0);
+    assert!(store.resources().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_host_that_joined_is_joined_even_while_its_record_is_pending() {
+    let w = world(true).await;
+    let machine = joined_host(&w).await;
+    let store = Store::new(w._dir.path());
+    let r = store
+        .resources()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.extra.contains_key("host"))
+        .unwrap();
+    store
+        .modify(&r, |x| {
+            x.id = String::new();
+            x.state = "pending".into();
+        })
+        .unwrap();
+    // Not "creating": the pool removes hosts that stay in that state.
+    let h = clouds(&w).hosts().await.unwrap();
+    assert_eq!((h[0].state.as_str(), &h[0].machine), ("joined", &machine));
+}
+
+/// A home with one pending host "racing" the cloud has nothing of yet.
+fn pending_host(w: &World) -> cua_byoc::Resource {
+    let r = cua_byoc::Resource {
+        provider: "fake".into(),
+        resource_type: "instance".into(),
+        name: "cua-host-racing-000001".into(),
+        region: "fake-1".into(),
+        sandbox: "host:racing".into(),
+        state: "pending".into(),
+        created: cua_byoc::model::now(),
+        extra: [
+            ("role".to_string(), "host".to_string()),
+            ("host".to_string(), "racing".to_string()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    Store::new(w._dir.path()).record(r.clone()).unwrap();
+    r
+}
+
+#[tokio::test]
+async fn removing_a_host_whose_create_finishes_meanwhile_does_not_orphan_its_machine() {
+    // The cloud may name the machine as asked or its own way.
+    for name in ["cua-host-racing-000001", "renamed"] {
+        let w = world(false).await;
+        let pending = pending_host(&w);
+        let store = Store::new(w._dir.path());
+        let made = cua_byoc::Resource {
+            id: "i-racing".into(),
+            name: name.into(),
+            state: "running".into(),
+            tags: cua_byoc::model::tags(&store.owner_id().unwrap(), "host:racing", "", 0),
+            ..pending.clone()
+        };
+        // The cloud was asked before the machine showed; the other process
+        // commits it before the removal gets to the record.
+        let (home, fake) = (w._dir.path().to_path_buf(), Arc::downgrade(&w.fake));
+        let (p, m) = (pending.clone(), made.clone());
+        let once = std::sync::Once::new();
+        w.fake.on_list(Arc::new(move || {
+            once.call_once(|| {
+                fake.upgrade().unwrap().preexisting(m.clone());
+                Store::new(&home).commit(&p, vec![m.clone()]).unwrap();
+            });
+        }));
+
+        let err = clouds(&w)
+            .remove_host("racing")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("i-racing") && err.contains("again"), "{err}");
+        let recs = store.resources().unwrap();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0].id, "i-racing");
+        assert!(!w.fake.calls().iter().any(|c| c.starts_with("delete ")));
+
+        // Again, as the error says: the machine and its record go.
+        clouds(&w).remove_host("racing").await.unwrap();
+        assert!(w.fake.account.lock().unwrap().resources.is_empty());
+        assert!(store.resources().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_pending_host_the_cloud_knows_nothing_of_is_removed() {
+    let w = world(false).await;
+    pending_host(&w);
+    clouds(&w).remove_host("racing").await.unwrap();
+    assert!(Store::new(w._dir.path()).resources().unwrap().is_empty());
+}

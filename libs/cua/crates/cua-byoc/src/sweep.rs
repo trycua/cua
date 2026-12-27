@@ -12,7 +12,12 @@
 //! - A candidate is deleted when it has expired (its `cua-expires` tag or
 //!   record), when its sandbox is gone (an instance or sandbox no record
 //!   names, older than a grace period so a create under way is left
-//!   alone), or with `all`. Shared resources (a security group, a
+//!   alone), or with `all`. The automatic sweep, which nobody watches,
+//!   deletes only what has expired and what a failed create left: a machine
+//!   within its time that no record accounts for is reported as
+//!   [`UNTRACKED`] and left to a person (`cua cloud sweep --delete`) or to
+//!   its expiry, because a missing record does not mean an unused machine.
+//!   Shared resources (a security group, a
 //!   firewall rule) go only with `all` and only once no Cua instance is
 //!   left.
 //! - A record whose resource the cloud no longer has is forgotten, but only
@@ -39,9 +44,26 @@ pub const GRACE_SECS: u64 = 30 * 60;
 pub struct Verdict {
     /// Delete it (else keep).
     pub delete: bool,
+    /// Kept only because the sweep is automatic: no record accounts for it.
+    pub untracked: bool,
     /// Why.
     pub reason: String,
 }
+
+/// What a sweep may delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The daemon's own pass: what has expired or a failed create left.
+    Auto,
+    /// `cua cloud sweep`: also machines no Space or host refers to.
+    Orphans,
+    /// `--all`: everything Cua made.
+    All,
+}
+
+/// The action of a machine the automatic sweep found without a record that
+/// accounts for it, and left running.
+pub const UNTRACKED: &str = "untracked";
 
 /// The order a sweep deletes in: machines first, then what they used (a
 /// security group), then the parts of a cloud network from the inside out
@@ -64,17 +86,32 @@ pub fn verdict(
     tags: &BTreeMap<String, String>,
     owner: &str,
     records: &[Resource],
-    all: bool,
+    scope: Scope,
     instances_left: bool,
     now: u64,
 ) -> Verdict {
     let keep = |reason: &str| Verdict {
         delete: false,
+        untracked: false,
         reason: reason.into(),
     };
     let del = |reason: &str| Verdict {
         delete: true,
+        untracked: false,
         reason: reason.into(),
+    };
+    // Unused as far as this home knows, which is all a person asking for a
+    // sweep needs and not enough for one nobody asked for.
+    let orphan = |reason: &str| match scope {
+        Scope::Auto => Verdict {
+            delete: false,
+            untracked: true,
+            reason: format!(
+                "{reason}, but it has not expired: left running (`cua cloud sweep --delete` \
+                 deletes it)"
+            ),
+        },
+        Scope::Orphans | Scope::All => del(reason),
     };
     if !model::is_ours(tags, owner) {
         return keep("not Cua's (tags): never touched");
@@ -90,13 +127,13 @@ pub fn verdict(
         .unwrap_or_else(|| model::tag_expires(tags));
     let shared = !matches!(r.resource_type.as_str(), "instance" | "sandbox");
     if shared {
-        return if all && !instances_left {
+        return if scope == Scope::All && !instances_left {
             del("shared resource, no Cua instance left")
         } else {
             keep("shared by Cua sandboxes here")
         };
     }
-    if all {
+    if scope == Scope::All {
         return del("--all");
     }
     if expires > 0 && now >= expires {
@@ -115,13 +152,13 @@ pub fn verdict(
             keep("its sandbox exists")
         }
         Some(x) if now.saturating_sub(x.created) < GRACE_SECS => keep("being created"),
-        Some(_) => del("its sandbox was never created"),
+        Some(_) => orphan("its sandbox was never created"),
         None => {
             let created = r.created;
             if created > 0 && now.saturating_sub(created) < GRACE_SECS {
                 keep("being created elsewhere")
             } else {
-                del("no sandbox refers to it")
+                orphan("no sandbox refers to it")
             }
         }
     }
@@ -135,22 +172,20 @@ pub const AUTO_ACTOR: &str = "auto-sweep";
 pub struct SweepOpts<'a> {
     /// Delete nothing.
     pub dry_run: bool,
-    /// Every Cua resource, not only expired and orphaned ones.
-    pub all: bool,
+    /// What it may delete. Only a sweep somebody asked for forgets the
+    /// record of a resource the cloud confirms is gone.
+    pub scope: Scope,
     /// What the audit log names as the one who deleted (`sweep`,
     /// `auto-sweep`, `disconnect`).
     pub actor: &'a str,
-    /// May forget the record of a resource the cloud confirms is gone.
-    /// The automatic sweep never does.
-    pub forget_missing: bool,
 }
 
 /// Whether the cloud, asked through `conn`, can answer for `rec`: the
-/// record is from the connection's region (and zone). A record from
-/// anywhere else is only unverified when it is not listed.
+/// record is from the connection's region (and zone), or the cloud has no
+/// regions (Modal). A record from anywhere else is only unverified when it
+/// is not listed.
 pub fn in_scope(rec: &Resource, conn: &Connection) -> bool {
-    !rec.region.is_empty()
-        && rec.region == conn.region
+    conn.covers(&rec.region)
         && (rec.zone.is_empty() || conn.zone.is_empty() || rec.zone == conn.zone)
 }
 
@@ -163,23 +198,25 @@ pub async fn sweep_provider(
 ) -> Result<Vec<CloudSweepItem>> {
     let SweepOpts {
         dry_run,
-        all,
+        scope,
         actor,
-        forget_missing,
     } = opts;
     let owner = store.owner_id().map_err(cua_sandbox_core::Error::Io)?;
-    let records: Vec<Resource> = store
-        .resources()
-        .map_err(cua_sandbox_core::Error::Io)?
-        .into_iter()
-        .filter(|r| r.provider == provider.name())
-        .collect();
+    let read = || -> Result<Vec<Resource>> {
+        Ok(store
+            .resources()
+            .map_err(cua_sandbox_core::Error::Io)?
+            .into_iter()
+            .filter(|r| r.provider == provider.name())
+            .collect())
+    };
+    let records = read()?;
     // Every region this home recorded something in, and the connection's:
     // a host or group made in another region is listed (and deleted) there,
     // never taken for gone because the connection's region does not have it.
     let mut regions: Vec<String> = vec![conn.region.clone()];
     for r in &records {
-        if !r.region.is_empty() && !regions.contains(&r.region) {
+        if !r.region.is_empty() && !conn.covers(&r.region) && !regions.contains(&r.region) {
             regions.push(r.region.clone());
         }
     }
@@ -225,7 +262,7 @@ pub async fn sweep_provider(
     let t = now();
     let instances_left = listed.iter().any(|r| {
         matches!(r.resource_type.as_str(), "instance" | "sandbox")
-            && !verdict(r, &r.tags, &owner, &records, all, true, t).delete
+            && !verdict(r, &r.tags, &owner, &records, scope, true, t).delete
             && r.state != "terminated"
     });
     let mut out = Vec::new();
@@ -236,7 +273,30 @@ pub async fn sweep_provider(
         if r.state == "terminated" {
             continue;
         }
-        let mut v = verdict(r, &r.tags, &owner, &records, all, instances_left, t);
+        let mut v = verdict(r, &r.tags, &owner, &records, scope, instances_left, t);
+        // The listing and the deletes before this one took time: another
+        // process may have recorded this machine since.
+        let fresh = if v.delete && !dry_run {
+            let fresh = read()?;
+            v = verdict(r, &r.tags, &owner, &fresh, scope, instances_left, t);
+            fresh
+        } else {
+            vec![]
+        };
+        // A create whose last write failed: its record gets the machine it
+        // made, so the machine can be listed and removed by name again.
+        if v.untracked
+            && !dry_run
+            && let Some(rec) = records.iter().find(|x| x.pending() && same(x, r))
+            && let Err(e) = store.modify(rec, |x| {
+                x.id = r.id.clone();
+                if x.region.is_empty() {
+                    x.region = r.region.clone();
+                }
+            })
+        {
+            tracing::warn!(resource = %r.id, "its record was not completed: {e}");
+        }
         if !v.delete && r.extra.contains_key(model::DEFAULT_VPC) {
             v.reason.push_str(
                 "; in the account's default VPC: it is replaced on its next replacement, and \
@@ -247,6 +307,8 @@ pub async fn sweep_provider(
             resource: r.wire(t),
             action: if v.delete {
                 "delete".into()
+            } else if v.untracked {
+                UNTRACKED.into()
             } else {
                 "keep".into()
             },
@@ -265,16 +327,13 @@ pub async fn sweep_provider(
                     ));
                     // Its relay machine goes too (removed right after this,
                     // with the other relay machines left behind).
-                    let machine = records
+                    let machine = fresh
                         .iter()
                         .find(|x| same(x, r))
                         .map(|x| x.machine.clone())
                         .filter(|m| !m.is_empty())
                         .or_else(|| r.tags.get(model::tag::MACHINE).cloned())
                         .filter(|m| !m.is_empty());
-                    for rec in records.iter().filter(|x| same(x, r)) {
-                        let _ = store.forget(rec);
-                    }
                     if let Some(m) = machine {
                         let _ = store.record(Resource {
                             provider: r.provider.clone(),
@@ -286,6 +345,9 @@ pub async fn sweep_provider(
                             state: "orphaned".into(),
                             ..Default::default()
                         });
+                    }
+                    if let Err(e) = store.forget(r) {
+                        tracing::warn!(resource = %r.id, "deleted, but still recorded: {e}");
                     }
                 }
                 Err(e) => {
@@ -316,19 +378,30 @@ pub async fn sweep_provider(
         }
         // Not in the listing. Gone only if the cloud, asked where the
         // record says it lives, says so; otherwise it is simply not seen
-        // and stays recorded.
+        // and stays recorded. The automatic sweep forgets nothing, so it
+        // does not ask.
         let scoped = swept.iter().any(|c| in_scope(rec, c));
-        let gone = rec.id.is_empty()
-            || (scoped
-                && match provider.describe(conn_for(&rec.region), rec).await {
+        let gone = scope != Scope::Auto
+            && scoped
+            && (rec.id.is_empty()
+                || match provider.describe(conn_for(&rec.region), rec).await {
                     Ok(None) => true,
                     Ok(Some((state, _))) => state == "terminated",
                     Err(_) => false,
                 });
         let mut w = rec.wire(t);
-        if gone && forget_missing {
+        if gone {
             if !dry_run {
-                let _ = store.forget(rec);
+                match store.forget_unchanged(rec) {
+                    Ok(true) => {}
+                    // Its create finished meanwhile (or it is already
+                    // forgotten): nothing of it is reported gone.
+                    Ok(false) => continue,
+                    Err(e) => {
+                        tracing::warn!(resource = %rec.id, name = %rec.name, "gone, but still recorded: {e}");
+                        continue;
+                    }
+                }
             }
             w.state = "gone".into();
             out.push(CloudSweepItem {
@@ -340,7 +413,7 @@ pub async fn sweep_provider(
                 },
                 reason: "no longer in the cloud".into(),
             });
-        } else if !rec.id.is_empty() {
+        } else if !rec.id.is_empty() || scope != Scope::Auto {
             let reason = if !scoped {
                 format!(
                     "recorded in {}, which did not answer (this connection is in {}): not checked, left alone",
@@ -406,14 +479,14 @@ mod tests {
             (unmanaged, "no managed tag"),
         ] {
             let r = inst("i-x", t.clone(), 1);
-            // Even with all=true, even recorded, even expired.
+            // Whatever the scope, even recorded, even expired.
             let recorded = vec![Resource {
                 expires: 1,
                 ..r.clone()
             }];
-            for all in [false, true] {
-                let v = verdict(&r, &t, "me", &recorded, all, false, NOW);
-                assert!(!v.delete, "{why} all={all}: {v:?}");
+            for scope in [Scope::Auto, Scope::Orphans, Scope::All] {
+                let v = verdict(&r, &t, "me", &recorded, scope, false, NOW);
+                assert!(!v.delete && !v.untracked, "{why} {scope:?}: {v:?}");
             }
         }
     }
@@ -434,23 +507,23 @@ mod tests {
                 &live,
                 "me",
                 std::slice::from_ref(&rec_live),
-                false,
+                Scope::Orphans,
                 true,
                 NOW
             )
             .delete
         );
         // Expired: deleted.
-        assert!(verdict(&rec_live, &expired, "me", &[], false, true, NOW).delete);
+        assert!(verdict(&rec_live, &expired, "me", &[], Scope::Orphans, true, NOW).delete);
         // Unrecorded and old: an orphan of this owner.
         let old = inst("i-2", live.clone(), NOW - GRACE_SECS - 1);
         assert_eq!(
-            verdict(&old, &live, "me", &[], false, true, NOW).reason,
+            verdict(&old, &live, "me", &[], Scope::Orphans, true, NOW).reason,
             "no sandbox refers to it"
         );
         // Unrecorded but young: being created.
         let young = inst("i-3", live.clone(), NOW - 5);
-        assert!(!verdict(&young, &live, "me", &[], false, true, NOW).delete);
+        assert!(!verdict(&young, &live, "me", &[], Scope::Orphans, true, NOW).delete);
         // all: everything ours.
         assert!(
             verdict(
@@ -458,7 +531,7 @@ mod tests {
                 &live,
                 "me",
                 std::slice::from_ref(&rec_live),
-                true,
+                Scope::All,
                 true,
                 NOW
             )
@@ -479,7 +552,7 @@ mod tests {
             ..inst("171928710", live.clone(), NOW - GRACE_SECS - 60)
         };
         let recs = std::slice::from_ref(&host);
-        let v = verdict(&host, &live, "me", recs, false, true, NOW);
+        let v = verdict(&host, &live, "me", recs, Scope::Orphans, true, NOW);
         assert!(!v.delete, "{v:?}");
         let expired = tags("me", "host:hetzner-1", "h", NOW - 1);
         let gone = Resource {
@@ -492,7 +565,7 @@ mod tests {
                 &expired,
                 "me",
                 std::slice::from_ref(&gone),
-                false,
+                Scope::Orphans,
                 true,
                 NOW
             )
@@ -509,9 +582,49 @@ mod tests {
             created: NOW - 5,
             ..inst("i-9", t.clone(), NOW - 5)
         };
-        let v = verdict(&r, &t, "me", std::slice::from_ref(&r), false, true, NOW);
+        let v = verdict(
+            &r,
+            &t,
+            "me",
+            std::slice::from_ref(&r),
+            Scope::Orphans,
+            true,
+            NOW,
+        );
         assert!(v.delete, "{v:?}");
         assert_eq!(v.reason, "a failed create left it");
+    }
+
+    #[test]
+    fn the_automatic_sweep_leaves_what_no_record_accounts_for_until_it_expires() {
+        let live = tags("me", "s", "c", NOW + 3600);
+        let r = inst("i-1", live.clone(), NOW - GRACE_SECS - 1);
+        let half_made = Resource {
+            state: "pending".into(),
+            sandbox: "aws:s".into(),
+            ..r.clone()
+        };
+        for records in [vec![], vec![half_made.clone()]] {
+            let v = verdict(&r, &live, "me", &records, Scope::Auto, true, NOW);
+            assert!(!v.delete && v.untracked, "{v:?}");
+            // The same machine goes when a person asks for the sweep...
+            let v = verdict(&r, &live, "me", &records, Scope::Orphans, true, NOW);
+            assert!(v.delete, "{v:?}");
+            // ...or once its time is over.
+            let over = tags("me", "s", "c", NOW - 1);
+            let v = verdict(&r, &over, "me", &records, Scope::Auto, true, NOW);
+            assert_eq!((v.delete, v.reason.as_str()), (true, "expired"));
+        }
+        // One made without an end never expires, so it is never taken.
+        let endless = tags("me", "s", "c", 0);
+        let v = verdict(&r, &endless, "me", &[], Scope::Auto, true, NOW);
+        assert!(!v.delete && v.untracked, "{v:?}");
+        // A create known to have failed needs nobody.
+        let failed = Resource {
+            state: "failed".into(),
+            ..half_made
+        };
+        assert!(verdict(&r, &live, "me", &[failed], Scope::Auto, true, NOW).delete);
     }
 
     #[test]
@@ -523,8 +636,8 @@ mod tests {
             resource_type: "security_group".into(),
             ..Default::default()
         };
-        assert!(!verdict(&sg, &t, "me", &[], false, false, NOW).delete);
-        assert!(!verdict(&sg, &t, "me", &[], true, true, NOW).delete);
-        assert!(verdict(&sg, &t, "me", &[], true, false, NOW).delete);
+        assert!(!verdict(&sg, &t, "me", &[], Scope::Orphans, false, NOW).delete);
+        assert!(!verdict(&sg, &t, "me", &[], Scope::All, true, NOW).delete);
+        assert!(verdict(&sg, &t, "me", &[], Scope::All, false, NOW).delete);
     }
 }

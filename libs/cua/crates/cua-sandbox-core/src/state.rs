@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
     time::SystemTime,
 };
 
@@ -276,7 +277,8 @@ fn write_private_tmp(path: &Path, data: &[u8]) -> Result<PathBuf> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
-    if let Err(e) = f.write_all(data) {
+    // On disk before the rename: a crash must not leave an empty record.
+    if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
         drop(f);
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
@@ -296,6 +298,16 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Writers in this process, before the lock file that keeps out the others.
+static WRITERS: Mutex<()> = Mutex::new(());
+
+/// Held across a read and the write that depends on it (see
+/// [`StateStore::exclusive`]). The file is closed, and so unlocked, first.
+struct Exclusive {
+    _file: std::fs::File,
+    _writers: MutexGuard<'static, ()>,
+}
+
 /// The state directory (`~/.cua/sandboxes` by default).
 #[derive(Clone, Debug)]
 pub struct StateStore {
@@ -312,6 +324,10 @@ impl Default for StateStore {
 pub fn default_state_dir() -> PathBuf {
     cua_home::cua_home().join("sandboxes")
 }
+
+/// The lock file of a state directory's writers (invisible to state
+/// listings, which read `*.json`).
+const LOCK_FILE: &str = ".lock";
 
 /// Directory of the ephemeral-sandbox leases, inside the state directory
 /// (`.ephemeral/`, invisible to state listings, which read `*.json`).
@@ -354,11 +370,35 @@ impl StateStore {
         Ok(self.dir.join(format!("{name}.json")))
     }
 
+    /// Keeps every other writer of this store out, in this process and in
+    /// others, so a read-modify-write never puts back what one of them just
+    /// replaced or removed. Readers need no lock: files are replaced
+    /// atomically.
+    fn exclusive(&self) -> Result<Exclusive> {
+        cua_home::guard_write(&self.dir)?;
+        std::fs::create_dir_all(&self.dir)?;
+        let writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.dir.join(LOCK_FILE))?;
+        file.lock()?;
+        Ok(Exclusive {
+            _file: file,
+            _writers: writers,
+        })
+    }
+
     /// Writes (or overwrites) a state file (`indent=2`, like Python).
     /// Owner-only (`0600`): a state file can hold a spacesd token.
     pub fn save(&self, state: &SandboxState) -> Result<()> {
-        cua_home::guard_write(&self.dir)?;
-        std::fs::create_dir_all(&self.dir)?;
+        let _lock = self.exclusive()?;
+        self.write(state)
+    }
+
+    /// [`Self::save`] with the lock held.
+    fn write(&self, state: &SandboxState) -> Result<()> {
         let path = self.path(state.name())?;
         write_private(&path, serde_json::to_string_pretty(state)?.as_bytes())
     }
@@ -367,8 +407,7 @@ impl StateStore {
     /// Returns `Ok(true)` if written, `Ok(false)` if a file already existed
     /// (leaving the existing file untouched).
     pub fn save_if_absent(&self, state: &SandboxState) -> Result<bool> {
-        cua_home::guard_write(&self.dir)?;
-        std::fs::create_dir_all(&self.dir)?;
+        let _lock = self.exclusive()?;
         let path = self.path(state.name())?;
         let tmp = write_private_tmp(&path, serde_json::to_string_pretty(state)?.as_bytes())?;
         let linked = match std::fs::hard_link(&tmp, &path) {
@@ -416,6 +455,15 @@ impl StateStore {
 
     /// Merges `fields` into an existing file (`sandbox_state.update`).
     pub fn update(&self, name: &str, fields: Map<String, Value>) -> Result<()> {
+        if !self.path(name)?.exists() {
+            return Ok(());
+        }
+        let _lock = self.exclusive()?;
+        self.merge(name, fields)
+    }
+
+    /// [`Self::update`] with the lock held.
+    fn merge(&self, name: &str, fields: Map<String, Value>) -> Result<()> {
         let Some(mut raw) = self.load_raw(name) else {
             return Ok(());
         };
@@ -430,50 +478,78 @@ impl StateStore {
     /// ids existed, or by another writer) is given a fresh id now. `None`
     /// when there is no such sandbox.
     pub fn ensure_instance_id(&self, name: &str) -> Result<Option<String>> {
-        let recorded = || self.load(name).map(|s| s.instance_id().map(str::to_string));
-        match recorded() {
-            Some(Some(id)) => return Ok(Some(id)),
+        // `Some(None)`: there is such a sandbox, without an id.
+        let recorded = || match self.load(name) {
+            Some(s) => Ok(Some(s.instance_id().map(str::to_string))),
+            None if self.path(name)?.exists() => Err(Error::InvalidArgument(format!(
+                "the record of sandbox {name:?} can't be read"
+            ))),
+            None => Ok(None),
+        };
+        match recorded()? {
             Some(None) => {}
-            None if self.path(name)?.exists() => {
-                return Err(Error::InvalidArgument(format!(
-                    "the record of sandbox {name:?} can't be read"
-                )));
-            }
-            None => return Ok(None),
+            known => return Ok(known.flatten()),
         }
+        // Read again under the lock: another caller may have given it one, or
+        // the sandbox may be gone, or another one by now.
+        let _lock = self.exclusive()?;
+        match recorded()? {
+            Some(None) => {}
+            known => return Ok(known.flatten()),
+        }
+        let id = new_instance_id();
         let mut fields = Map::new();
-        fields.insert(INSTANCE_ID_KEY.into(), Value::String(new_instance_id()));
-        self.update(name, fields)?;
-        // What is on disk counts (another process may have written too).
-        Ok(recorded().flatten())
+        fields.insert(INSTANCE_ID_KEY.into(), Value::String(id.clone()));
+        self.merge(name, fields)?;
+        Ok(Some(id))
+    }
+
+    /// Changes the state of sandbox `name`, if there is one.
+    fn modify(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut SandboxState) -> Result<()>,
+    ) -> Result<()> {
+        if self.load(name).is_none() {
+            return Ok(());
+        }
+        let _lock = self.exclusive()?;
+        if let Some(mut s) = self.load(name) {
+            change(&mut s)?;
+            self.write(&s)?;
+        }
+        Ok(())
     }
 
     /// Sets `status`.
     pub fn set_status(&self, name: &str, status: &str) -> Result<()> {
-        if let Some(mut s) = self.load(name) {
+        self.modify(name, |s| {
             s.set_status(status);
-            self.save(&s)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Records that `name` stopped without being asked to, and why: its
     /// status becomes `stopped` and [`STOP_REASON`] says why, until the
     /// next lifecycle change.
     pub fn record_stop(&self, name: &str, reason: &crate::StopReason) -> Result<()> {
-        if let Some(mut s) = self.load(name) {
+        self.modify(name, |s| {
             s.set_status("stopped");
-            let SandboxState::Local(l) = &mut s;
+            let SandboxState::Local(l) = s;
             l.extra
                 .insert(STOP_REASON.into(), serde_json::to_value(reason)?);
-            self.save(&s)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Removes a state file (missing is fine).
     pub fn delete(&self, name: &str) -> Result<()> {
-        match std::fs::remove_file(self.path(name)?) {
+        let path = self.path(name)?;
+        if !path.exists() {
+            return Ok(());
+        }
+        let _lock = self.exclusive()?;
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -488,6 +564,10 @@ impl StateStore {
             return Ok(false);
         }
         let path = self.path(name)?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let _lock = self.exclusive()?;
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -614,6 +694,7 @@ mod tests {
     use cua_vmm::egress::EgressPolicy;
     use cua_vmm::network::{EgressVia, NetworkPreset, NetworkSettings};
     use serde_json::json;
+    use std::sync::Barrier;
 
     #[test]
     fn complete_network_settings_read_back() {
@@ -677,5 +758,86 @@ mod tests {
             let e = parse_network_settings(&bad).unwrap_err();
             assert!(e.contains(why), "{bad}: {e}");
         }
+    }
+
+    fn record(name: &str, created_at: &str) -> SandboxState {
+        SandboxState::Local(LocalState {
+            name: name.into(),
+            runtime_type: "docker".into(),
+            status: "running".into(),
+            created_at: created_at.into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn concurrent_callers_agree_on_one_instance_id() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let name = format!("old-{round}");
+            // Each caller has a store of its own, as another process would.
+            let store = || StateStore::new(dir.path());
+            store().save(&record(&name, "then")).unwrap();
+            let start = Barrier::new(9);
+            let ids: Vec<String> = std::thread::scope(|s| {
+                let callers: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            store().ensure_instance_id(&name).unwrap().unwrap()
+                        })
+                    })
+                    .collect();
+                // Another writer of the same record loses nothing either.
+                s.spawn(|| {
+                    start.wait();
+                    store().set_status(&name, "stopped").unwrap();
+                });
+                callers.into_iter().map(|c| c.join().unwrap()).collect()
+            });
+            let kept = store().load(&name).unwrap();
+            assert_eq!(kept.status(), "stopped");
+            assert!(
+                ids.iter().all(|id| Some(id.as_str()) == kept.instance_id()),
+                "{ids:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sandbox_made_again_meanwhile_keeps_its_own_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        store.save(&record("dev", "before")).unwrap();
+        // The caller saw the old record without an id and waits for the lock.
+        let held = store.exclusive().unwrap();
+        let caller = {
+            let store = store.clone();
+            std::thread::spawn(move || store.ensure_instance_id("dev"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Meanwhile it is deleted and made again, with an id.
+        std::fs::remove_file(store.path("dev").unwrap()).unwrap();
+        let mut again = record("dev", "after");
+        let SandboxState::Local(l) = &mut again;
+        l.extra
+            .insert(INSTANCE_ID_KEY.into(), Value::String("new".into()));
+        store.write(&again).unwrap();
+        drop(held);
+        assert_eq!(caller.join().unwrap().unwrap().as_deref(), Some("new"));
+        assert_eq!(store.load("dev").unwrap(), again);
+
+        // Deleted for good: nothing brings it back.
+        store.save(&record("gone", "before")).unwrap();
+        let held = store.exclusive().unwrap();
+        let caller = {
+            let store = store.clone();
+            std::thread::spawn(move || store.ensure_instance_id("gone"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::remove_file(store.path("gone").unwrap()).unwrap();
+        drop(held);
+        assert_eq!(caller.join().unwrap().unwrap(), None);
+        assert!(store.load("gone").is_none());
     }
 }

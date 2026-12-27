@@ -977,6 +977,13 @@ impl Backend for DaemonBackend {
             None => self.space_id(target)?,
         };
         let space = self.connect(&id).await?;
+        // Checked again, as `open_target` does: another Space may have taken
+        // the name or address meanwhile, and this copy is not in it.
+        if let Some(instance) = target_id
+            && self.instance_id(&id)? != instance
+        {
+            return Err(KvError::NotFound(format!("Space {target:?}")));
+        }
         let resp = space
             .spacesd()
             .map_err(|e| backend_err("spacesd channel", e))?

@@ -35,6 +35,8 @@ struct FakeBackend {
     /// The `launch` flag of every launching delivery.
     launches: Mutex<Vec<bool>>,
     captures: Mutex<Vec<ImportSpec>>,
+    /// The browser's cookies have another value since.
+    rotated: Mutex<bool>,
     /// Makes every wipe fail like a removed Space or an expired import.
     wipe_gone: Mutex<bool>,
     /// Name -> immutable Space id. A name absent here resolves to a stable
@@ -61,7 +63,7 @@ fn cap(n: record::NewRecord, app: &str) -> Captured {
 }
 
 /// One cookie of `site`.
-fn cookie_item(app: &str, site: &str, name: &str) -> Captured {
+fn cookie_item(app: &str, site: &str, name: &str, value: &[u8]) -> Captured {
     cap(
         record::cookie_record(&CookieRecord {
             creation_utc: None,
@@ -80,7 +82,7 @@ fn cookie_item(app: &str, site: &str, name: &str) -> Captured {
             secure: true,
             source_port: None,
             source_scheme: None,
-            value: b"FIXTURE-SECRET".to_vec(),
+            value: value.to_vec(),
         })
         .unwrap(),
         app,
@@ -136,7 +138,12 @@ impl Backend for FakeBackend {
         self.captures.lock().unwrap().push(spec.clone());
         let mut out = Vec::new();
         for s in &spec.sites {
-            out.push(cookie_item(&spec.app, &s.site, "user_session"));
+            let value: &[u8] = if *self.rotated.lock().unwrap() {
+                b"ROTATED-SECRET"
+            } else {
+                b"FIXTURE-SECRET"
+            };
+            out.push(cookie_item(&spec.app, &s.site, "user_session", value));
             if s.include_passwords {
                 out.push(password_item(&spec.app, &s.site, "octo"));
             }
@@ -2683,6 +2690,8 @@ async fn a_grant_for_another_item_does_not_extend_a_carried_one() {
     let r = rig().await;
     let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
     r.broker.set_auto_wipe(&r.cua, true).await.unwrap();
+    // Unlocked, so it may come along without asking.
+    unlock_items(&r, &[&items[0].id], &[]).await;
     teleport_to(&r, &items[0].id, "dev").await;
     let first = live(&r).await[0].expires_ms;
     r.broker.set_auto_wipe(&r.cua, false).await.unwrap();
@@ -2695,6 +2704,126 @@ async fn a_grant_for_another_item_does_not_extend_a_carried_one() {
         .unwrap();
     assert_eq!(out.items.len(), 2);
     assert_eq!(out.expires_ms, first);
+}
+
+/// The Space was renamed: `dev` is another one now, and that is the only one
+/// the item may still go to.
+#[tokio::test]
+async fn a_renamed_space_brings_nothing_along_that_its_old_name_allows() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let (a, b) = (items[0].id.as_str(), items[1].id.as_str());
+    r.backend.rebind("dev", "id1");
+    teleport_to(&r, a, "dev").await;
+    r.backend.rebind("lab", "id1");
+    r.backend.rebind("dev", "id2");
+    let only_dev = ItemPolicy {
+        allowed_targets: vec!["dev".into()],
+        ..Default::default()
+    };
+    r.broker.set_item_policy(&r.cua, a, only_dev).await.unwrap();
+    let out = r
+        .broker
+        .teleport(&r.cua, send(None, &[b], "lab"))
+        .await
+        .unwrap();
+    assert_eq!(out.items, [b.to_string()]);
+    assert_eq!(*r.backend.bound.lock().unwrap(), ["id1", "id1"]);
+    assert_eq!(
+        r.backend.delivered_hosts.lock().unwrap()[1],
+        [".gitlab.com".to_string()]
+    );
+    assert!(!last_prompt(&r).contains("github.com"));
+}
+
+/// What was allowed for a Space stays allowed for it under its next name.
+#[tokio::test]
+async fn a_renamed_space_keeps_what_was_allowed_for_it() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let (a, b) = (items[0].id.as_str(), items[1].id.as_str());
+    r.backend.rebind("dev", "id1");
+    unlock_items(&r, &[a], &["dev"]).await;
+    teleport_to(&r, a, "dev").await;
+    r.backend.rebind("lab", "id1");
+    let out = r
+        .broker
+        .teleport(&r.cua, send(None, &[b], "lab"))
+        .await
+        .unwrap();
+    assert_eq!(out.items, [b.to_string(), a.to_string()]);
+}
+
+/// A grant or a rule for B alone: A comes along only as the copy the Space
+/// already has, and never when it always asks.
+#[tokio::test]
+async fn a_grant_or_rule_for_another_item_never_brings_a_changed_or_locked_one() {
+    #[derive(Debug, PartialEq)]
+    enum A {
+        Same,
+        Rotated,
+        Locked,
+        IdentityProvider,
+        UnknownRevision,
+    }
+    for by_rule in [false, true] {
+        for case in [
+            A::Same,
+            A::Rotated,
+            A::Locked,
+            A::IdentityProvider,
+            A::UnknownRevision,
+        ] {
+            let r = rig().await;
+            let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+            let (a, b) = (items[0].id.clone(), items[1].id.clone());
+            unlock_items(&r, &[&a], &[]).await;
+            teleport_to(&r, &a, "dev").await;
+            assert_eq!(live(&r).await[0].revs, [(a.clone(), 1)].into());
+            let r = rewrite(r, |m| match case {
+                A::Same | A::Rotated => {}
+                A::Locked => m.items.get_mut(&a).unwrap().policy.unattended = false,
+                A::IdentityProvider => m.items.get_mut(&a).unwrap().identity_provider = true,
+                A::UnknownRevision => m.deliveries[0].revs.clear(),
+            })
+            .await;
+            if case == A::Rotated {
+                // The site signed in again: the saved cookie has another value.
+                *r.backend.rotated.lock().unwrap() = true;
+                import_sites(&r, &["github.com"]).await;
+                let all = all_items(&r).await;
+                assert_eq!(all.iter().find(|i| i.id == a).unwrap().rev, 2);
+            }
+            let token = if by_rule {
+                unlock_items(&r, &[&b], &[]).await;
+                rule(&r, &[&b], &["dev"]).await;
+                None
+            } else {
+                Some(grant(&r, &r.koala, "gitlab.com", "dev").await.0)
+            };
+            let asked = r.presence.asked.lock().unwrap().len();
+            let out = r
+                .broker
+                .teleport(&r.koala, send(token, &[&b], "dev"))
+                .await
+                .unwrap();
+            assert_eq!(r.presence.asked.lock().unwrap().len(), asked);
+            let hosts = r.backend.delivered_hosts.lock().unwrap()[1].clone();
+            let log = r.broker.audit_tail(&r.cua, 100).await.unwrap();
+            let left_out = log.iter().any(|e| {
+                e.event.kind == "teleport.authorize" && e.event.detail.contains("left_out=1")
+            });
+            if case == A::Same {
+                assert_eq!(out.items, [b, a], "{case:?} by_rule={by_rule}");
+                assert_eq!(hosts.len(), 2);
+                assert!(!left_out);
+            } else {
+                assert_eq!(out.items, [b], "{case:?} by_rule={by_rule}");
+                assert_eq!(hosts, [".gitlab.com"]);
+                assert!(left_out, "{log:?}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -2748,6 +2877,95 @@ async fn import_and_teleport_names_what_comes_along() {
     assert!(asked.contains("already there: .github.com"), "{asked}");
     assert_eq!(out.items.len(), 2);
     assert_eq!(out.items[1], a);
+}
+
+type WhileAsked = Box<dyn Fn(&Broker) + Send + Sync>;
+
+/// Does something with the broker while the user looks at a teleport prompt.
+#[derive(Default)]
+struct ActWhileAsked {
+    broker: std::sync::OnceLock<std::sync::Weak<Broker>>,
+    act: std::sync::Mutex<Option<WhileAsked>>,
+}
+
+impl cua_keyvault::UserPresence for ActWhileAsked {
+    fn confirm(&self, reason: &str) -> cua_keyvault::Result<()> {
+        if reason.starts_with("Teleport")
+            && let Some(act) = self.act.lock().unwrap().take()
+        {
+            act(&self.broker.get().unwrap().upgrade().unwrap());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn what_the_user_withdraws_while_asked_is_not_delivered() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let (a, b) = (items[0].id.clone(), items[1].id.clone());
+    teleport_to(&r, &a, "dev").await;
+    let Rig {
+        _dir,
+        broker,
+        backend,
+        cua,
+        ..
+    } = r;
+    drop(broker);
+    let cfg = BrokerConfig {
+        dir: _dir.path().join("keyvault"),
+        keychain_path: None,
+        os_protector: false,
+    };
+    let presence = Arc::new(ActWhileAsked::default());
+    let broker = Arc::new(Broker::new(cfg, backend.clone(), presence.clone()).unwrap());
+    presence.broker.set(Arc::downgrade(&broker)).unwrap();
+    let unlock = UnlockRequest {
+        passphrase: Some("correct horse battery".into()),
+        recovery_key: None,
+    };
+    broker.unlock(&cua, unlock).await.unwrap();
+    let while_asked = |act: WhileAsked| *presence.act.lock().unwrap() = Some(act);
+    // The requested item, then the one that would come along.
+    for id in [&b, &a] {
+        let (caller, item) = (cua.clone(), id.clone());
+        while_asked(Box::new(move |broker| {
+            let elsewhere = ItemPolicy {
+                allowed_targets: vec!["other".into()],
+                ..Default::default()
+            };
+            tokio::runtime::Handle::current()
+                .block_on(broker.set_item_policy(&caller, &item, elsewhere))
+                .unwrap();
+        }));
+        let res = broker.teleport(&cua, send(None, &[&b], "dev")).await;
+        assert!(matches!(res, Err(Error::Forbidden(_))), "{res:?}");
+        broker
+            .set_item_policy(&cua, id, ItemPolicy::default())
+            .await
+            .unwrap();
+    }
+    let caller = cua.clone();
+    while_asked(Box::new(move |broker| {
+        tokio::runtime::Handle::current()
+            .block_on(broker.set_disabled(&caller, true))
+            .unwrap();
+    }));
+    let res = broker.teleport(&cua, send(None, &[&b], "dev")).await;
+    assert!(matches!(res, Err(Error::Disabled)), "{res:?}");
+    assert_eq!(backend.delivered.lock().unwrap().len(), 1, "only the first");
+}
+
+#[tokio::test]
+async fn a_rule_prompt_names_the_space_and_not_only_its_name() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    r.backend.rebind("dev", "id1");
+    unlock_items(&r, &[&a], &[]).await;
+    rule(&r, &[&a], &["dev"]).await;
+    let asked = last_prompt(&r);
+    assert!(asked.contains("to dev [id1] without asking"), "{asked}");
 }
 
 /// Makes `dev` another Space while the user looks at the prompt.
@@ -2907,6 +3125,7 @@ fn a_delivery_written_before_ids_reads_as_unbound() {
     }))
     .unwrap();
     assert_eq!(d.target_id, None);
+    assert!(d.revs.is_empty());
     assert!(d.live(2));
 }
 

@@ -586,6 +586,10 @@ pub struct Delivery {
     pub provider_id: String,
     /// Items in this import.
     pub items: Vec<String>,
+    /// The payload revision ([`ItemMeta::rev`]) of each item in it. An item
+    /// without one (a record from before it was kept) counts as changed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revs: BTreeMap<String, u64>,
     /// Who caused it.
     pub caller_fp: String,
     /// Delivered, Unix ms.

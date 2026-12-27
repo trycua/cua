@@ -911,6 +911,8 @@ struct Shipment {
     /// The ones an earlier delivery left in the same Space, brought again
     /// because the new import replaces that one.
     carried: Vec<String>,
+    /// The payload revision of each item it ships.
+    revs: BTreeMap<String, u64>,
     /// The deliveries it replaces.
     superseded: Vec<Delivery>,
 }
@@ -928,15 +930,32 @@ fn live_in<'a>(
     })
 }
 
+/// Whether `it` may be brought again to `target`. An allowed name means the
+/// Space it was when the user allowed it, so a name that is another Space now
+/// allows nothing here, and a renamed Space keeps what it was allowed.
+fn may_return_to(it: &ItemMeta, target: &Target) -> bool {
+    let allowed = &it.policy.allowed_targets;
+    allowed.is_empty()
+        || allowed.iter().any(|t| match it.target_ids.get(t) {
+            Some(id) => *id == target.id,
+            None => *t == target.name,
+        })
+}
+
 /// What a new delivery of `provider` to `target` has to bring again besides
 /// `requested`: the items the ones it replaces hold, that are still in the
 /// vault, may still go to this Space, and can be delivered.
+///
+/// `covered` is set when nobody is asked (a grant or a rule): it says which
+/// items that authorization names. Any other item comes along only as the
+/// very copy the Space already has, and never one that always asks.
 fn carried_items(
     meta: &crate::model::Meta,
     target: &Target,
     provider: &str,
     requested: &[String],
     passwords_ok: bool,
+    covered: Option<&dyn Fn(&String) -> bool>,
     now: u64,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -945,10 +964,12 @@ fn carried_items(
             let Some(it) = meta.items.get(i) else {
                 continue;
             };
-            // The Space may have been renamed since.
-            let allowed =
-                it.policy.allows_target(&target.name) || it.policy.allows_target(&d.target);
-            if allowed
+            let unasked = covered.is_none_or(|covered| {
+                covered(i)
+                    || (!it.locked() && !it.identity_provider && d.revs.get(i) == Some(&it.rev))
+            });
+            if unasked
+                && may_return_to(it, target)
                 && (it.kind.deliverable() || passwords_ok)
                 && !requested.contains(i)
                 && !out.contains(i)
@@ -2227,7 +2248,7 @@ impl Broker {
             let mut st = self.state.lock().await;
             let meta = Self::vault_mut(&mut st)?.meta()?;
             let now = crate::now_ms();
-            let carried = carried_items(meta, &bound, &provider, &[], with_passwords, now);
+            let carried = carried_items(meta, &bound, &provider, &[], with_passwords, None, now);
             let again = describe_carried(meta, &carried);
             (carried, again)
         };
@@ -2752,6 +2773,9 @@ impl Broker {
         let fp = caller.fingerprint();
         let budget = budget_key(caller);
         let now = crate::now_ms();
+        // Before the state lock: resolving reads (and may write) files. Only
+        // an answer without a prompt needs it, so a failure counts there.
+        let target_ids = self.resolve_target_ids(&req.targets);
         let mut st = self.state.lock().await;
         if Self::settings(&st)?.disabled {
             return Err(Error::Disabled);
@@ -2852,7 +2876,7 @@ impl Broker {
         // without a prompt. The caller still never sees a value: it gets a
         // capability token for a delivery INTO the Space.
         if view.needs_import.is_empty() && view.items.iter().all(|i| !i.locked()) {
-            let target_ids = self.resolve_target_ids(&view.request.targets)?;
+            let target_ids = target_ids?;
             if policy::unattended_eligible(
                 &view.items,
                 &view.request.targets,
@@ -3385,7 +3409,7 @@ impl Broker {
             "Let {} teleport {} item(s) to {} without asking, for {}",
             who.join(", "),
             rule.items.len(),
-            rule.targets.join(", "),
+            describe_targets(&rule.targets, &rule.target_ids),
             human_secs((rule.not_after_ms - now) / 1000)
         ))
         .await?;
@@ -3659,8 +3683,15 @@ impl Broker {
                 if requested.is_empty() {
                     continue;
                 }
-                let carried =
-                    carried_items(&meta, &target, provider, &requested, passwords_ok, now);
+                let carried = carried_items(
+                    &meta,
+                    &target,
+                    provider,
+                    &requested,
+                    passwords_ok,
+                    (authority != Authority::Interactive).then_some(&covered),
+                    now,
+                );
                 let mut payloads = Vec::new();
                 for i in requested.iter().chain(&carried) {
                     // A big file's bytes live in a blob; put them back.
@@ -3673,6 +3704,11 @@ impl Broker {
                     provider: provider.to_string(),
                     scope: payloads[0].scope.clone(),
                     entries: crate::record::codec_for(provider).import(&payloads)?,
+                    revs: requested
+                        .iter()
+                        .chain(&carried)
+                        .map(|i| (i.clone(), meta.items[i].rev))
+                        .collect(),
                     requested,
                     carried,
                     superseded: live_in(&meta, &target.id, provider, now).cloned().collect(),
@@ -3743,12 +3779,33 @@ impl Broker {
         {
             let requested: usize = shipments.iter().map(|s| s.requested.len()).sum();
             let carried: usize = shipments.iter().map(|s| s.carried.len()).sum();
+            // In the Space now, and gone from it with the import this replaces.
+            let left_out = shipments
+                .iter()
+                .flat_map(|s| {
+                    let old = s.superseded.iter().flat_map(|d| &d.items);
+                    old.filter(|i| !s.revs.contains_key(*i))
+                })
+                .collect::<BTreeSet<_>>()
+                .len();
             let mut st = self.state.lock().await;
+            // The kill switch or a policy may have changed while the user was
+            // asked.
+            if let Some(err) = Self::withdrawn(&mut st, &shipments, &target)? {
+                let mut e = ev("teleport.deny", caller, "deny");
+                e.target = Some(req.target.clone());
+                e.detail = format!("withdrawn before delivery: {err}");
+                Self::audit(&mut st, e);
+                return Err(err);
+            }
             let mut e = ev("teleport.authorize", caller, "allow");
             e.target = Some(req.target.clone());
             e.detail = format!("{} items={requested}", authority.describe());
             if carried > 0 {
                 e.detail.push_str(&format!(" carried={carried}"));
+            }
+            if left_out > 0 {
+                e.detail.push_str(&format!(" left_out={left_out}"));
             }
             if req.include_passwords {
                 e.detail.push_str(" INCLUDING SAVED PASSWORDS");
@@ -3870,6 +3927,7 @@ impl Broker {
                     target_id: Some(target.id.clone()),
                     provider_id: s.provider.clone(),
                     items: s.requested.iter().chain(&s.carried).cloned().collect(),
+                    revs: s.revs.clone(),
                     caller_fp: fp.clone(),
                     delivered_ms: now,
                     expires_ms,
@@ -3889,6 +3947,32 @@ impl Broker {
             Some(err) => Err(err),
             None => Ok(outcome),
         }
+    }
+
+    /// Why `shipments` may not leave for `target` any more: the vault was
+    /// turned off, or an item was deleted or its policy narrowed since they
+    /// were put together.
+    fn withdrawn(st: &mut State, shipments: &[Shipment], target: &Target) -> Result<Option<Error>> {
+        if Self::settings(st)?.disabled {
+            return Ok(Some(Error::Disabled));
+        }
+        let meta = Self::vault_mut(st)?.meta()?;
+        let refused = |i: &String, ok: &dyn Fn(&ItemMeta) -> bool| match meta.items.get(i) {
+            Some(it) if ok(it) => None,
+            Some(_) => Some(Error::Forbidden(format!(
+                "item {i} may not go to {} (its policy)",
+                target.name
+            ))),
+            None => Some(Error::NotFound(format!("item {i}"))),
+        };
+        Ok(shipments.iter().find_map(|s| {
+            let asked = |it: &ItemMeta| it.policy.allows_target(&target.name);
+            let again = |it: &ItemMeta| may_return_to(it, target);
+            let mut requested = s.requested.iter();
+            requested
+                .find_map(|i| refused(i, &asked))
+                .or_else(|| s.carried.iter().find_map(|i| refused(i, &again)))
+        }))
     }
 
     /// Signs in to a site in a target Space with a saved password. The

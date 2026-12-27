@@ -1623,6 +1623,7 @@ mod tests {
                     target_id: None,
                     provider_id: "chrome".into(),
                     items: vec![id.into()],
+                    revs: Default::default(),
                     caller_fp: String::new(),
                     delivered_ms: 1,
                     expires_ms: u64::MAX,

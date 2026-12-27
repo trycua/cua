@@ -5,6 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::id::{Provider, SpaceId, authority};
+use crate::instance::SpaceEnd;
 use crate::operator::{ControlServerDisplay, OperatorDisplay};
 use crate::registry::{Credential, Registry, cua_home};
 use crate::space::{Gateway, Space, SpaceInfo, SpacePower, SpaceResize};
@@ -714,6 +715,21 @@ pub fn is_generated_name(name: &str) -> bool {
         })
 }
 
+/// An open connection to a Space.
+struct Connection {
+    space: Space,
+    /// The instance id recorded for the Space when it was made
+    /// ([`crate::instance`]): what has the name or address under another one
+    /// is another Space, never reached through this.
+    instance: Option<String>,
+}
+
+/// What was recorded about a Space before it was connected to.
+pub(crate) struct Recorded {
+    endpoint: Option<String>,
+    instance: Option<String>,
+}
+
 pub(crate) struct Inner {
     /// Windows shown in a Space other than their own ([`crate::stream_registry`]).
     #[cfg(feature = "spaces-stream")]
@@ -731,7 +747,7 @@ pub(crate) struct Inner {
     pub(crate) operator_display: Arc<dyn OperatorDisplay>,
     probe_timeout: Duration,
     pub(crate) download_dir: PathBuf,
-    connections: tokio::sync::Mutex<HashMap<String, Space>>,
+    connections: tokio::sync::Mutex<HashMap<String, Connection>>,
     /// The relay session (online, connected at) of the computer behind each
     /// cached connection when it was made: a computer that reconnected since
     /// (its cua-spacesd restarted) is dialed again ([`session_changed`]).
@@ -1678,10 +1694,10 @@ impl Spaces {
             }
             Err(e) => return Err(e),
         };
-        // Added again by address: it is the Space known here only if it
-        // takes the same token. Anything else may be another computer that
-        // now has the address, so it starts as another Space.
-        if matches!(id, SpaceId::Direct { .. }) && record.is_some() {
+        // Added again by address or machine id: it is the Space known here
+        // only if it is recorded with the same token. Anything else may be
+        // another computer that now has it, so it starts as another Space.
+        if matches!(id, SpaceId::Direct { .. } | SpaceId::Relay { .. }) {
             let known = self
                 .inner
                 .registry
@@ -2138,7 +2154,7 @@ impl Spaces {
         let me = self.clone();
         let attempt = tokio::spawn(async move {
             let _turn = gate.turn.clone().lock_owned().await;
-            if let Some(s) = me.inner.connections.lock().await.get(&key).cloned() {
+            if let Some(s) = me.open_connection(&key).await {
                 return Ok(s);
             }
             // What the relay says about the computer now: one that came
@@ -2189,13 +2205,33 @@ impl Spaces {
         )
     }
 
+    /// The open connection to `key`, unless the Space there is another one
+    /// than it was made for (then it is dropped).
+    async fn open_connection(&self, key: &str) -> Option<Space> {
+        let (space, instance) = {
+            let all = self.inner.connections.lock().await;
+            let c = all.get(key)?;
+            (c.space.clone(), c.instance.clone())
+        };
+        if self.instance_of_key(key) == instance {
+            return Some(space);
+        }
+        tracing::info!(space = %key, "another Space is there now; reconnecting");
+        self.forget_stale_connection(key).await;
+        None
+    }
+
+    fn instance_of_key(&self, key: &str) -> Option<String> {
+        self.recorded_instance_id(&SpaceId::parse(key).ok()?)
+    }
+
     /// The open connection to `key`, unless its route went stale or it can
     /// move to the mesh now (then it is dropped, to connect again).
-    async fn cached_connection(&self, key: &str) -> Option<Space> {
+    pub(crate) async fn cached_connection(&self, key: &str) -> Option<Space> {
         let key = key.to_string();
         // Bound first: the cache's guard must be gone before the lock is
         // taken again below.
-        let cached = self.inner.connections.lock().await.get(&key).cloned();
+        let cached = self.open_connection(&key).await;
         // Connected while its cua-spacesd didn't answer (the Space was still
         // waking, as after a daemon restart): dial again, or the Space stays
         // without spacesd until it is restarted and agents can't start there.
@@ -2313,8 +2349,9 @@ impl Spaces {
             return Err(Error::SpacesdNotAvailable { space: key, reason });
         }
         // Read before connecting so a restart in between looks stale instead
-        // of matching the old endpoint.
-        let local_ep = self.local_recorded_endpoint(&key);
+        // of matching the old endpoint, and a Space replaced in between is not
+        // taken for the one that answered.
+        let recorded = self.recorded_for(&key);
         let s = match self
             .connect(&id, &credential, name.as_deref(), record.as_ref())
             .await
@@ -2353,7 +2390,7 @@ impl Spaces {
             .lock()
             .expect("sessions")
             .insert(key.clone(), session);
-        self.cache_connection(key, s.clone(), Some(local_ep)).await;
+        self.cache_connection(key, s.clone(), Some(recorded)).await;
         // Probing a persisted local sandbox that is not in `spaces.json` must
         // stay side-effect-free (no automatic extension/volume attachment).
         #[cfg(feature = "mcp")]
@@ -2438,21 +2475,29 @@ impl Spaces {
         }
     }
 
-    async fn cache_connection(
+    pub(crate) async fn cache_connection(
         &self,
         key: String,
         space: Space,
-        local_endpoint: Option<Option<String>>,
+        recorded: Option<Recorded>,
     ) {
+        let Recorded { endpoint, instance } = recorded.unwrap_or_else(|| self.recorded_for(&key));
         if key.starts_with("local:") {
-            let ep = local_endpoint.unwrap_or_else(|| self.local_recorded_endpoint(&key));
             self.inner
                 .connected_local_endpoints
                 .lock()
                 .expect("local endpoints")
-                .insert(key.clone(), ep);
+                .insert(key.clone(), endpoint);
         }
-        self.inner.connections.lock().await.insert(key, space);
+        let connection = Connection { space, instance };
+        self.inner.connections.lock().await.insert(key, connection);
+    }
+
+    fn recorded_for(&self, key: &str) -> Recorded {
+        Recorded {
+            endpoint: self.local_recorded_endpoint(key),
+            instance: self.instance_of_key(key),
+        }
     }
 
     /// Forgets the cached connection to `key` (its next use dials again),
@@ -4258,15 +4303,13 @@ impl Spaces {
             self.detach_attached_space(&id.to_string()).await;
         }
         let instance = self.recorded_instance_id(&id);
-        let message = self.delete_space(&id).await?;
-        // Its Keyvault logins, grants and rules end with it.
-        if let Some(instance) = instance {
-            self.retire_instance(
-                &id.to_string(),
-                &instance,
-                crate::instance::SpaceEnd::Deleted,
-            )
-            .await;
+        let (message, end) = self.delete_space(&id).await?;
+        // Its Keyvault logins, grants and rules end with it. (One that was
+        // only forgotten ended while it still answered.)
+        if end == SpaceEnd::Deleted
+            && let Some(instance) = instance
+        {
+            self.retire_instance(&id.to_string(), &instance, end).await;
         }
         // What lived in the Space (its persistent agents) ends with it.
         #[cfg(feature = "mcp")]
@@ -4284,25 +4327,30 @@ impl Spaces {
         Ok(message)
     }
 
-    async fn delete_space(&self, id: &SpaceId) -> Result<String> {
+    /// Deletes the Space, or only forgets one that keeps running: its
+    /// instance is ended then, over the connection that is open, before that
+    /// is dropped. Says which.
+    async fn delete_space(&self, id: &SpaceId) -> Result<(String, SpaceEnd)> {
         let id = id.clone();
-        self.drop_connection(&id).await;
         self.inner.thumbnails.remove(&id.to_string());
         // A Space in your cloud: its sandbox goes, with everything the
         // sandbox layer made for it (instance, relay machine).
         if let Some(sandbox) = self.cloud_sandbox_of(&id.to_string())? {
+            self.drop_connection(&id).await;
             self.inner.sandboxes.delete(&sandbox).await?;
             let _ = self.inner.registry.remove(&id.to_string());
             if let SpaceId::Relay { machine_id } = &id {
                 self.relay_forget(machine_id);
             }
-            return Ok(format!("Deleted {id} (sandbox {sandbox} in your cloud)."));
+            let message = format!("Deleted {id} (sandbox {sandbox} in your cloud).");
+            return Ok((message, SpaceEnd::Deleted));
         }
         let what = match &id {
             // Cua Cloud has ended: a legacy `cloud:` Space has nothing to
             // delete. `remove` forgets its record.
             SpaceId::Cloud { .. } => return Err(cua_sandbox_core::Error::CloudEnded.into()),
             SpaceId::Local { name } => {
+                self.drop_connection(&id).await;
                 // By name: a stopped or unreachable Space deletes too (a
                 // handle needs it running), with no connect round trip.
                 match self.inner.sandboxes.delete(name).await {
@@ -4312,7 +4360,8 @@ impl Spaces {
                 // A Space this machine provides to another device leaves
                 // the relay and the host's list too (audited).
                 crate::host_spaces::forget_provided(self, &id.to_string()).await;
-                format!("Deleted {id} (local sandbox {name}).")
+                let message = format!("Deleted {id} (local sandbox {name}).");
+                (message, SpaceEnd::Deleted)
             }
             SpaceId::Direct { .. } => {
                 // A Space a direct host created (`on="host:<name>"`): that
@@ -4320,18 +4369,20 @@ impl Spaces {
                 if let Some((host, on_host)) =
                     self.inner.registry.direct_host_of(&id.to_string())?
                 {
+                    self.drop_connection(&id).await;
                     let message = self
                         .delete_on_direct_host_space(&id, &host, &on_host)
                         .await?;
                     self.inner.registry.remove(&id.to_string())?;
-                    return Ok(message);
+                    return Ok((message, SpaceEnd::Deleted));
                 }
                 self.end_instance(&id).await?;
                 self.drop_connection(&id).await;
                 let _ = self.inner.registry.forget_direct(&id.to_string());
-                format!(
+                let message = format!(
                     "Removed {id} (added by address, so only forgotten; the computer is untouched)."
-                )
+                );
+                (message, SpaceEnd::Forgotten)
             }
             SpaceId::Relay { machine_id } => {
                 // A Space one of your machines provides is deleted there.
@@ -4340,24 +4391,26 @@ impl Spaces {
                 // that device deletes it (asked through the relay), or the
                 // refusal says where.
                 if let Some(m) = row.as_ref().filter(|m| crate::cloud::is_cloud_machine(m)) {
+                    self.drop_connection(&id).await;
                     let message = self.delete_cloud_elsewhere(m).await?;
                     let _ = self.inner.registry.remove(&id.to_string());
                     self.relay_forget(machine_id);
-                    return Ok(message);
+                    return Ok((message, SpaceEnd::Deleted));
                 }
                 match row.as_ref().and_then(|m| m.host.clone().map(|h| (m, h))) {
                     Some((m, host)) => {
+                        self.drop_connection(&id).await;
                         let message = self.delete_on_host(m, &host).await?;
                         let _ = self.inner.registry.remove(&id.to_string());
                         self.relay_forget(machine_id);
-                        return Ok(message);
+                        return Ok((message, SpaceEnd::Deleted));
                     }
                     // A Space that registered itself as a machine of yours:
                     // its record leaves the relay directory.
                     None => {
                         self.end_instance(&id).await?;
                         self.drop_connection(&id).await;
-                        match row {
+                        let message = match row {
                             Some(m)
                                 if m.role == "owner" && crate::relay::is_registered_space(&m) =>
                             {
@@ -4374,7 +4427,8 @@ impl Spaces {
                                  that computer is gone, `cua spaces relay-unregister {id}`)."
                             ),
                             None => format!("Removed {id} (disconnected)."),
-                        }
+                        };
+                        (message, SpaceEnd::Forgotten)
                     }
                 }
             }

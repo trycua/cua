@@ -74,6 +74,16 @@ impl Spaces {
             {
                 Some(registry.ensure_instance_id(&canonical)?)
             }
+            // The relay just said it has no such machine: whatever registers
+            // under the id next is another Space, so none is named now.
+            SpaceId::Relay { .. }
+                if self
+                    .inner
+                    .relay_confirmed
+                    .load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                self.recorded_instance_id(id)
+            }
             _ if registry.get(&canonical)?.is_some() => {
                 Some(registry.ensure_instance_id(&canonical)?)
             }
@@ -152,8 +162,14 @@ impl Spaces {
     }
 
     /// Ends the instances of relay machines the directory (`listed`, just
-    /// read) no longer has: a machine registered later under the same id is
-    /// another Space. One recorded in the registry on its own stands.
+    /// read) no longer has, recorded in the registry or not: a machine
+    /// registered later under the same id is another Space.
+    ///
+    /// This sees only what a read of the directory shows. The relay gives a
+    /// machine no identity of its registration ([`cua_host::relay::Machine`]
+    /// has the id its owner chose and the time of its current session, which
+    /// every reconnect changes), so one removed and registered again under
+    /// its id between two reads is not told apart here.
     pub(crate) fn end_unlisted_relay_instances(&self, listed: &[crate::relay::RelayMachine]) {
         let registry = &self.inner.registry;
         let unlisted = |id: &str| {
@@ -167,16 +183,9 @@ impl Spaces {
         {
             return;
         }
-        let Ok(recorded) = registry.list() else {
-            return;
-        };
         let ended = registry.update_all_meta(|all| {
             all.iter_mut()
-                .filter(|(id, m)| {
-                    !m.instance_id.is_empty()
-                        && unlisted(id)
-                        && !recorded.iter().any(|s| &s.id == *id)
-                })
+                .filter(|(id, m)| !m.instance_id.is_empty() && unlisted(id))
                 .map(|(id, m)| (id.clone(), std::mem::take(&mut m.instance_id)))
                 .collect::<Vec<_>>()
         });
@@ -264,6 +273,75 @@ mod tests {
 
         list(&spaces, &["machine-one", "machine-two"]);
         assert_ne!(spaces.instance_id(&id).unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn a_recorded_relay_space_ends_too_when_it_is_unlisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(dir.path()).build();
+        let id = SpaceId::parse("relay:machine-one").unwrap();
+        let record = cua_proto::daemon::v1::Space {
+            id: id.to_string(),
+            ..Default::default()
+        };
+        let registry = &spaces.inner.registry;
+        registry.upsert(record, Default::default()).unwrap();
+        let first = spaces.instance_id(&id).unwrap();
+        list(&spaces, &["machine-one"]);
+        let listed = spaces.inner.relay_cache.lock().unwrap().clone();
+        spaces.end_unlisted_relay_instances(&listed);
+        assert_eq!(spaces.instance_id(&id).unwrap(), first, "listed: stays");
+
+        list(&spaces, &[]);
+        spaces.end_unlisted_relay_instances(&[]);
+        spaces
+            .inner
+            .relay_confirmed
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(spaces.space_of_instance(&first), None);
+        // Nothing is there now, so no identity is made up for what comes.
+        assert!(matches!(spaces.instance_id(&id), Err(Error::NotFound(_))));
+        list(&spaces, &["machine-one"]);
+        assert_ne!(spaces.instance_id(&id).unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn a_cached_connection_ends_with_the_instance_it_was_made_for() {
+        use cua_spacesd_client::testing::{MockAuth, MockServer};
+        let at = MockServer::start(MockAuth::default()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(dir.path()).build();
+        let direct = spaces.add(&at.url(), None, None).await.unwrap().id;
+        let space = spaces.space(&direct).await.unwrap();
+        let state = spaces.inner.sandboxes.state().dir().join("dev.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        let sandbox = |instance: &str| {
+            let mut s = serde_json::to_value(cua_sandbox_core::state::LocalState {
+                name: "dev".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            s["instance_id"] = instance.into();
+            std::fs::write(&state, s.to_string()).unwrap();
+        };
+        for key in [direct.as_str(), "relay:machine-one", "local:dev"] {
+            let id = SpaceId::parse(key).unwrap();
+            sandbox("one");
+            if !matches!(id, SpaceId::Local { .. }) {
+                spaces.inner.registry.ensure_instance_id(key).unwrap();
+            }
+            spaces
+                .cache_connection(key.into(), space.clone(), None)
+                .await;
+            assert!(spaces.cached_connection(key).await.is_some(), "{key}");
+            // Another process puts another Space there.
+            sandbox("two");
+            spaces.inner.registry.end_instance(key).unwrap();
+            assert!(spaces.cached_connection(key).await.is_none(), "{key}");
+            // It is gone for good, not only while the ids differ.
+            sandbox("one");
+            assert!(spaces.cached_connection(key).await.is_none(), "{key}");
+        }
     }
 
     #[test]

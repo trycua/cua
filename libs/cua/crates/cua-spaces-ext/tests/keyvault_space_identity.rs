@@ -27,6 +27,7 @@ use cua_sandbox_core::{
     InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalSummary,
     RuntimeError, Sandboxes,
 };
+use cua_spaces::instance::{SpaceEnd, SpaceRetirement};
 use cua_spaces::{SpaceCreate, SpaceId, Spaces};
 use cua_spaces_ext::daemon::keyvault::{DaemonBackend, Keyvault};
 use cua_spaces_ext::teleport::AppSessions;
@@ -487,6 +488,53 @@ async fn a_direct_space_added_again_at_its_address_is_another_space() {
     assert_ne!(fourth, third);
     add(None).await;
     assert_ne!(r.id_of(&id), fourth);
+}
+
+/// The daemon's retirement hook, noting what it was told.
+struct Noted(Arc<dyn SpaceRetirement>, Mutex<Vec<(String, SpaceEnd)>>);
+
+#[async_trait::async_trait]
+impl SpaceRetirement for Noted {
+    async fn retire(&self, space: &str, instance: &str, end: SpaceEnd) {
+        self.1.lock().unwrap().push((instance.to_string(), end));
+        self.0.retire(space, instance, end).await;
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_space_added_by_address_ends_it_once_and_wipes_it() {
+    let r = rig().await;
+    let hook = cua_spaces_ext::daemon::keyvault::KeyvaultRetirement(r.broker.clone());
+    let noted = Arc::new(Noted(Arc::new(hook), Mutex::default()));
+    r.spaces.set_space_retirement(Some(noted.clone()));
+    let items = r.import().await;
+    for locked in [false, true] {
+        let at = mock().await;
+        let id = r.spaces.add(&at.url(), None, None).await.unwrap().id;
+        let instance = r.id_of(&id);
+        r.send(&r.cua, None, &items[0], &id).await.unwrap();
+        if locked {
+            r.broker.lock(&r.cua).await.unwrap();
+        }
+        noted.1.lock().unwrap().clear();
+        r.spaces.delete(&id).await.unwrap();
+        assert_eq!(
+            *noted.1.lock().unwrap(),
+            [(instance, SpaceEnd::Forgotten)],
+            "locked={locked}"
+        );
+        // A locked vault can't say what to wipe; it closes at the unlock.
+        assert_eq!(at.state.teleport_wipes().len(), usize::from(!locked));
+    }
+    let unlock = cua_keyvault::broker::UnlockRequest {
+        passphrase: Some("correct horse battery".into()),
+        recovery_key: None,
+    };
+    r.broker.unlock(&r.cua, unlock).await.unwrap();
+    assert_eq!(r.live_deliveries().await, 0);
+    let log = r.broker.audit_tail(&r.cua, 100).await.unwrap();
+    let closed = log.iter().filter(|e| e.event.kind == "target.close");
+    assert_eq!(closed.count(), 2, "each delivery is closed once");
 }
 
 #[tokio::test]

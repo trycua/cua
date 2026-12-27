@@ -837,9 +837,10 @@ impl Registry {
                     m.volume_legacy = false;
                     self.write_meta(&meta)?;
                 }
-                // An address is reused: whatever a Space added here before
-                // left behind, this one is another.
-                if space.id.starts_with("direct:") {
+                // An address or a machine id is reused: whatever a Space
+                // recorded here before left behind, this one is another. (A
+                // local Space's instance id is in its sandbox's record.)
+                if !space.id.starts_with("local:") {
                     let mut meta = self.read_meta()?;
                     meta.entry(space.id.clone()).or_default().instance_id =
                         cua_sandbox_core::state::new_instance_id();
@@ -1108,6 +1109,23 @@ mod tests {
         assert_eq!(r.end_instance(id).unwrap(), Some(second.clone()));
         assert_eq!(r.end_instance(id).unwrap(), None);
         assert_ne!(r.ensure_instance_id(id).unwrap(), second);
+    }
+
+    #[test]
+    fn every_new_record_that_is_not_local_starts_another_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::new(dir.path());
+        for id in ["direct:10.0.0.7:8765", "relay:machine-one", "cloud:old"] {
+            let left = r.ensure_instance_id(id).unwrap();
+            r.upsert(space(id), Credential::default()).unwrap();
+            let made = r.meta(id).unwrap().instance_id;
+            assert_eq!(made.len(), 32, "{id}");
+            assert_ne!(made, left, "{id}");
+            r.upsert(space(id), Credential::default()).unwrap();
+            assert_eq!(r.meta(id).unwrap().instance_id, made, "{id}");
+        }
+        r.upsert(space("local:dev"), Credential::default()).unwrap();
+        assert!(r.meta("local:dev").is_none_or(|m| m.instance_id.is_empty()));
     }
 
     #[test]

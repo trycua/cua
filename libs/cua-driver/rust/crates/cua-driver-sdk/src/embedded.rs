@@ -1494,7 +1494,7 @@ pub(crate) fn prevent_console_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
+
     fn options(mode: EmbeddedPermissionMode) -> EmbeddedDriverHostOptions {
         EmbeddedDriverHostOptions {
             binary_path: std::env::current_dir()
@@ -2004,38 +2004,49 @@ mod tests {
         assert_eq!(host.state(), EmbeddedDriverHostState::Stopped);
     }
 
-    /// On the paused clock a poll would advance the time, and the OS report
-    /// of the exit does not. The child wakes only its latest watcher, here the
-    /// cancelled one, and every remaining caller still gets the exit.
+    /// The runtime has no timer, so a wait that polled would panic. The child
+    /// wakes only its latest watcher, here the cancelled one, and every
+    /// remaining caller still gets the exit.
     #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn every_exit_waiter_wakes_on_the_exit_without_a_poll() {
+    #[test]
+    fn every_exit_waiter_wakes_on_the_exit_without_a_poll() {
         let host = EmbeddedCuaDriverHost::new(
             "/example/cua-driver".into(),
             "com.example.exit-wait-event".into(),
         )
         .unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let generation = "exit-wait-event-generation";
-        let stdin = enter_ready_with_stand_in(&host, directory.path(), generation);
-        let started = tokio::time::Instant::now();
-        let mut waits: Vec<_> = (0..3)
-            .map(|_| tokio::spawn(host.clone().wait_for_exit(generation.into())))
-            .collect();
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        waits.pop().unwrap().abort();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+        let all_exits = async move {
+            let directory = tempfile::tempdir().unwrap();
+            let generation = "exit-wait-event-generation";
+            let stdin = enter_ready_with_stand_in(&host, directory.path(), generation);
+            let mut waits: Vec<_> = (0..3)
+                .map(|_| tokio::spawn(host.clone().wait_for_exit(generation.into())))
+                .collect();
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(waits.iter().all(|wait| !wait.is_finished()));
+            waits.pop().unwrap().abort();
             drop(stdin);
+            let mut codes = Vec::new();
+            for wait in waits {
+                codes.push(wait.await.unwrap().unwrap().code);
+            }
+            (codes, host.state())
+        };
+        // On a thread of its own, so a lost wake fails the test, not hangs it.
+        let (done, exits) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap();
+            let _ = done.send(runtime.block_on(all_exits));
         });
-        for wait in waits {
-            assert_eq!(wait.await.unwrap().unwrap().code, Some(7));
-        }
-        release.join().unwrap();
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert_eq!(host.state(), EmbeddedDriverHostState::Stopped);
+        assert_eq!(
+            exits.recv_timeout(Duration::from_secs(10)),
+            Ok((vec![Some(7); 2], EmbeddedDriverHostState::Stopped))
+        );
     }
 
     /// Whoever reaps the daemon first, a pending exit wait still ends.

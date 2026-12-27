@@ -331,13 +331,22 @@ mod tests {
             "permissions grant --socket /s",
             "permissions vnc",
             "revoke",
+            // A misspelled guard must not stop the daemon without its check.
+            "stop --expected-pidd 1",
+            "revoke --session s --grant existing-profile",
+            "revoke --all --grant existing-profile",
+            "revoke --session s --browser chrome",
             "revoke --all --session s",
             "revoke --all --browser chrome",
             "grant status --ttl 5m",
+            "grant status --browser chrome",
+            "grant revoke",
+            "grant existing-profile --yes",
             "recording start",
             "perception parse --image a.png --json",
             "autostart",
             "autostart bogus",
+            "perception parse --image a.png --capture c.json --json --bogus",
             "--bogus",
         ] {
             assert!(parse_line(line).is_err(), "{line}");

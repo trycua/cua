@@ -12,7 +12,7 @@ on:
     paths:
       - ".github/workflows/smoke-cua-driver-live.yml"
       - "scripts/ci/cua-driver-live-smoke/**"
-      - "libs/cua-driver/rust/crates/cua-driver/src/live/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/cli.rs"
       - "libs/cua-driver/rust/crates/cua-driver/src/cli/**"
       - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard/**"

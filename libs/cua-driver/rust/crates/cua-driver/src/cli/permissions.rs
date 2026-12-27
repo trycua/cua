@@ -694,55 +694,31 @@ pub(super) fn grant() {
 mod tests {
     use super::*;
 
+    /// Both switches are not enough: this process must also have taken a test
+    /// screenshot and recorded it.
     #[test]
-    fn permission_grant_requires_live_capture_probe() {
-        let stale = json!({
-            "accessibility": true,
-            "screen_recording": true,
-            "screen_recording_capturable": false
-        });
-
-        assert!(!permission_grant_is_ready(&stale));
-        assert!(permission_grant_needs_direct_capture(&stale));
-    }
-
-    #[test]
-    fn permission_grant_accepts_all_live_checks() {
-        let ready = json!({
-            "accessibility": true,
-            "screen_recording": true,
-            "screen_recording_capturable": true,
-            "direct_capture_verification": {}
-        });
-
+    fn permission_grant_needs_a_working_and_recorded_test_screenshot() {
+        let status = |extra: Value| {
+            let mut status = json!({"accessibility": true, "screen_recording": true});
+            let fields = extra.as_object().unwrap().clone();
+            status.as_object_mut().unwrap().extend(fields);
+            status
+        };
+        let ready = status(json!({
+            "screen_recording_capturable": true, "direct_capture_verification": {},
+        }));
         assert!(permission_grant_is_ready(&ready));
         assert!(!permission_grant_needs_direct_capture(&ready));
-    }
 
-    #[test]
-    fn permission_grant_rejects_verification_errors_with_stale_evidence() {
-        let failed = json!({
-            "accessibility": true,
-            "screen_recording": true,
-            "screen_recording_capturable": true,
-            "direct_capture_verification": {},
-            "direct_capture_verification_error": {
-                "code": "direct_capture_verification_store_failed",
-                "message": "read-only evidence store"
-            }
-        });
-
-        assert!(!permission_grant_is_ready(&failed));
-    }
-
-    #[test]
-    fn permission_grant_missing_live_probe_is_not_ready() {
-        let incomplete = json!({
-            "accessibility": true,
-            "screen_recording": true
-        });
-
-        assert!(!permission_grant_is_ready(&incomplete));
+        let stale = status(json!({"screen_recording_capturable": false}));
+        assert!(permission_grant_needs_direct_capture(&stale));
+        let not_recorded = status(json!({
+            "screen_recording_capturable": true, "direct_capture_verification": {},
+            "direct_capture_verification_error": {"code": "direct_capture_verification_store_failed"},
+        }));
+        for incomplete in [stale, not_recorded, status(json!({}))] {
+            assert!(!permission_grant_is_ready(&incomplete), "{incomplete}");
+        }
     }
 
     #[test]

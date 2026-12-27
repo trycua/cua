@@ -277,7 +277,7 @@ fn run_driver_cli(binary: &Path, home: &Path, args: &[&str]) -> std::process::Ou
     Command::new(binary)
         .args(args)
         .env("CUA_DRIVER_RS_HOME", home)
-        .env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1")
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
         .stdin(Stdio::null())
         .output()
@@ -408,9 +408,9 @@ impl MacosDaemon {
             .arg("--stderr")
             .arg(&log)
             .arg(&app)
-            .args(["--args", "--socket", &socket, "--pid-file", &pid_file])
+            .args(["--args", "serve"])
+            .args(["--socket", &socket, "--pid-file", &pid_file])
             .args([
-                "serve",
                 "--permission-mode",
                 "unrestricted",
                 "--dangerously-bypass-approvals",
@@ -428,7 +428,7 @@ impl MacosDaemon {
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let output = Command::new(&daemon.binary)
-                .args(["--socket", &daemon.socket, "status"])
+                .args(["status", "--socket", &daemon.socket])
                 .stdin(Stdio::null())
                 .output();
             if output.as_ref().is_ok_and(|output| {
@@ -454,7 +454,7 @@ impl MacosDaemon {
 impl Drop for MacosDaemon {
     fn drop(&mut self) {
         let _ = Command::new(&self.binary)
-            .args(["--socket", &self.socket, "stop"])
+            .args(["stop", "--socket", &self.socket])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

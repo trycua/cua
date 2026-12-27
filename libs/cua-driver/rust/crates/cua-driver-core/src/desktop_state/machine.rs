@@ -7,7 +7,7 @@
 //!
 //! A notice is a reason to re-read the native fact, never proof of input
 //! delivery. No platform call, client callback or I/O runs under the lock.
-//! See cua-driver/models/desktop_state.tla for the admission/cleanup boundary.
+//! See cua-driver-live/models/desktop_state.tla for the admission/cleanup boundary.
 
 use super::loan::Loan;
 use std::cell::RefCell;

@@ -15,14 +15,15 @@ frozen to `0.12.6`, because a compatible later release must change them.
 - `python-package.json` locks package-root exports and callable signatures.
 - `typescript-package.json` locks package subpath exports, declaration exports,
   and the generated `CuaDriver` declaration methods.
-- `cli.json` locks the CLI help header/catalog and selected manifest fields.
+- `cli.json` lists the invocations that other programs in this repository depend
+  on. Every one must parse.
 - `mcp.json` locks initialize, tools-list envelope/tool fields, and the
   method-not-found error category.
 - `apps/` contains unchanged Rust, Python, and TypeScript applications written
   against that baseline. CI compiles or executes them against candidate
   packages.
 
-Additive manifest fields, tools, and package metadata are permitted. Removing
+Additive tools and package metadata are permitted. Removing
 or changing an item recorded here requires an explicit compatibility decision
 and an intentional fixture update.
 
@@ -58,5 +59,7 @@ fixture drops `CursorTrajectoryLike`; no baseline application used these items.
 RFC 2549 independently accepts one additive CLI change: `cua-driver mcp
 --direct`. Bare MCP behavior remains platform-defined (direct on Windows and
 Linux, signed app service on macOS), while `--socket` continues to select an
-explicit service. The semantic compatibility test permits that additive flag
-without rewriting the frozen `cli.json` baseline.
+explicit service. Release 0.88 is an accepted breaking change of the CLI: it removes the
+`connect`, `mcp-config`, `skills`, `update`, `check-update`, `channel`,
+`manifest`, `test`, `diagnose` and `permissions vnc` commands, and options must
+follow the command.

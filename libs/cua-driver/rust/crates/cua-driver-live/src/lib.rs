@@ -1281,10 +1281,8 @@ async fn close(camera: &mut Option<Camera>) {
     }
 }
 
-/// Serve the live surface: `computer` for `cua-driver mcp --pid`, or the
-/// packed desktop surface of `cua-driver mcp`. `grants` are the launch-time
-/// grants of the desktop surface. Returns the process exit status.
-/// Serve the live surface on stdio, over a runtime this process owns. The
+/// Serve the live surface on stdio, over a runtime this process owns:
+/// `computer` for `cua-driver mcp --pid`, or the packed desktop surface. The
 /// target is bound before `open` compiles policy and starts the runtime.
 pub fn serve_live(grant: Grant, open: impl FnOnce() -> Result<Arc<CuaDriver>>) -> Result<()> {
     let target = match grant.pid {

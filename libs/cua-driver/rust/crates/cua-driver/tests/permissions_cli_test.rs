@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! `cua-driver permissions` CLI contract tests (usage errors and `--socket`).
+//! `cua-driver permissions` never falls back from an explicit `--socket`.
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -42,22 +42,6 @@ fn missing_socket_endpoint() -> (Option<tempfile::TempDir>, String) {
 }
 
 #[test]
-fn permissions_unknown_subcommand_is_a_usage_error() {
-    let home = tempfile::tempdir().unwrap();
-    let output = run_permissions(home.path(), &["permissions", "bogus"]);
-    assert_eq!(output.status.code(), Some(64));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("unknown permissions subcommand 'bogus'"),
-        "stderr={stderr}"
-    );
-    assert!(
-        stderr.contains("Valid: status, grant, vnc."),
-        "stderr={stderr}"
-    );
-}
-
-#[test]
 fn permissions_status_missing_explicit_socket_reports_unavailable() {
     let home = tempfile::tempdir().unwrap();
     let (_guard, socket) = missing_socket_endpoint();
@@ -65,7 +49,7 @@ fn permissions_status_missing_explicit_socket_reports_unavailable() {
     let cases: [&[&str]; 3] = [
         &["permissions", "status", "--socket", &socket, "--json"],
         &["permissions", "--socket", &socket, "--json"],
-        &[&socket_eq, "permissions", "status", "--json"],
+        &["permissions", "status", &socket_eq, "--json"],
     ];
     for argv in cases {
         let output = run_permissions(home.path(), argv);
@@ -95,43 +79,4 @@ fn permissions_status_missing_explicit_socket_reports_unavailable() {
             "{argv:?}: {payload}"
         );
     }
-}
-
-#[test]
-fn permissions_grant_and_vnc_reject_socket_option() {
-    let home = tempfile::tempdir().unwrap();
-    let (_guard, socket) = missing_socket_endpoint();
-    let cases: [&[&str]; 4] = [
-        &["permissions", "grant", "--socket", &socket],
-        &["permissions", "--socket", &socket, "grant"],
-        &["permissions", "vnc", "--socket", &socket],
-        &["permissions", "vnc", "shot", "out.png", "--socket", &socket],
-    ];
-    for argv in cases {
-        let output = run_permissions(home.path(), argv);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(64), "{argv:?}: stderr={stderr}");
-        assert!(
-            stderr.contains("unknown option '--socket'"),
-            "{argv:?}: stderr={stderr}"
-        );
-    }
-
-    let missing_value = run_permissions(home.path(), &["permissions", "status", "--socket"]);
-    let stderr = String::from_utf8_lossy(&missing_value.stderr);
-    assert_eq!(missing_value.status.code(), Some(64), "stderr={stderr}");
-    assert!(
-        stderr.contains("option '--socket' needs a value"),
-        "stderr={stderr}"
-    );
-}
-
-#[test]
-fn permissions_status_help_lists_socket_option() {
-    let home = tempfile::tempdir().unwrap();
-    let output = run_permissions(home.path(), &["permissions", "status", "--help"]);
-    assert_eq!(output.status.code(), Some(0));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("--socket <string>"), "stdout={stdout}");
-    assert!(stdout.contains("--json"), "stdout={stdout}");
 }

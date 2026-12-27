@@ -580,7 +580,7 @@ pub struct RevokeArgs {
     pub all: bool,
     /// With --grant, revoke only this Chromium browser from a scoped grant.
     /// Repeat for several.
-    #[arg(long, requires = "grant")]
+    #[arg(long, requires = "grant", conflicts_with_all = ["session", "all"])]
     pub browser: Vec<String>,
     #[command(flatten)]
     pub daemon: DaemonArgs,

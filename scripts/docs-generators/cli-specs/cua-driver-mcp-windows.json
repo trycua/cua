@@ -1922,23 +1922,6 @@
    "read_only": false
   },
   {
-   "description": "Check the saved stable/nightly Cua Driver channel for a release on GitHub. Returns current and selected channels, current and latest versions, an `update_available` boolean, the install one-liner, and the release notes URL. Read-only — never installs. Pacman-owned Linux executables return package-manager guidance without checking GitHub. Mirror of `cua-driver check-update --json`.",
-   "destructive": false,
-   "idempotent": true,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-      "type": "string"
-     }
-    },
-    "type": "object"
-   },
-   "name": "check_for_update",
-   "read_only": true
-  },
-  {
    "description": "Parse one immutable registered capture into model-neutral text and icon regions.",
    "destructive": false,
    "idempotent": true,

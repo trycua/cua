@@ -411,7 +411,7 @@ jobs:
             sleep 1
           done
           test -S "$socket"
-          "$installed" --socket "$socket" call get_config '{}' \
+          "$installed" call --socket "$socket" get_config '{}' \
             | tee "$RUNNER_TEMP/cua-driver-local-config.json"
           grep -Fq "$CUA_DRIVER_SOURCE_SHA" "$RUNNER_TEMP/cua-driver-local-config.json"
       - name: Upload installer evidence

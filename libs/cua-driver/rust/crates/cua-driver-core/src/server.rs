@@ -748,9 +748,7 @@ fn size_bucket(size: usize) -> OutputSizeBucket {
 }
 
 /// Dispatch one MCP JSON-RPC request against the registry (initialize /
-/// tools/list / tools/call). Shared by the stdio loop above and the
-/// daemon's HTTP transport (`cua-driver`'s `mcp_http`) so both speak the
-/// exact same MCP semantics.
+/// tools/list / tools/call).
 pub async fn handle_request(
     req: Request,
     id: serde_json::Value,

@@ -1089,7 +1089,6 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "CUA_DRIVER_RS_TELEMETRY_ENABLED"
                 | "CUA_DRIVER_DISABLE_SCREENCAPTURE"
                 | "CUA_TELEMETRY_ENABLED"
-                | "CUA_DRIVER_RS_UPDATE_CHECK"
         )
 }
 

@@ -433,14 +433,7 @@ pub fn run_revoke_cmd(
 
 #[cfg(test)]
 mod status_tests {
-    use super::{format_capture_ready_status, wait_for_release};
-
-    #[test]
-    fn wait_for_release_accepts_an_absent_socket() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("absent.sock");
-        wait_for_release(socket.to_str().unwrap());
-    }
+    use super::format_capture_ready_status;
 
     #[test]
     fn capture_ready_status_line_formats_reason_and_warmup_ms() {

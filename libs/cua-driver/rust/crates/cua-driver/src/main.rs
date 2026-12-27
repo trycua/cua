@@ -250,42 +250,36 @@ mod mcp_runtime_selection_tests {
         assert!(!packed(false, false, true));
     }
 
+    /// macOS keeps its app service, embedded hosts name their own endpoint,
+    /// and only `--direct` or a plain Linux or Windows start owns a runtime.
     #[test]
-    fn embedded_host_without_private_endpoint_fails_closed() {
-        let error = mcp_uses_direct_runtime_for(true, None, false, false, false).unwrap_err();
-        assert!(error.to_string().contains("--socket"));
-        let error = mcp_uses_direct_runtime_for(true, None, true, false, false).unwrap_err();
-        assert!(error.to_string().contains("--socket"));
-        let error = mcp_uses_direct_runtime_for(true, None, false, false, true).unwrap_err();
-        assert!(error.to_string().contains("--socket"));
-    }
-
-    #[test]
-    fn normal_linux_and_windows_stdio_own_the_runtime() {
-        assert!(mcp_uses_direct_runtime_for(false, None, false, false, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), false, false, false).unwrap());
-    }
-
-    #[test]
-    fn windows_session_0_proxies_when_default_daemon_is_listening() {
-        assert!(!mcp_uses_direct_runtime_for(false, None, false, false, true).unwrap());
-        assert!(mcp_uses_direct_runtime_for(false, None, false, true, true).unwrap());
-    }
-
-    #[test]
-    fn normal_macos_stdio_preserves_the_service_boundary() {
-        assert!(!mcp_uses_direct_runtime_for(false, None, true, false, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), true, false, false).unwrap());
-    }
-
-    #[test]
-    fn explicit_direct_owns_the_runtime_on_macos_and_in_embedded_hosts() {
-        assert!(mcp_uses_direct_runtime_for(false, None, true, true, false).unwrap());
-        assert!(mcp_uses_direct_runtime_for(true, None, true, true, false).unwrap());
-        assert!(mcp_uses_direct_runtime_for(true, None, false, true, false).unwrap());
-        let error =
-            mcp_uses_direct_runtime_for(false, Some("service"), true, true, false).unwrap_err();
-        assert!(error.to_string().contains("mutually exclusive"));
+    fn the_runtime_owner_follows_the_host_and_the_options() {
+        const SOCKET: Option<&str> = Some("service");
+        for (embedded, socket, macos, direct, session_0, expected) in [
+            (false, None, false, false, false, Ok(true)),
+            (false, SOCKET, false, false, false, Ok(false)),
+            (false, None, false, false, true, Ok(false)),
+            (false, None, false, true, true, Ok(true)),
+            (false, None, true, false, false, Ok(false)),
+            (false, SOCKET, true, false, false, Ok(false)),
+            (false, None, true, true, false, Ok(true)),
+            (true, None, true, true, false, Ok(true)),
+            (true, None, false, true, false, Ok(true)),
+            (true, None, false, false, false, Err("--socket")),
+            (true, None, true, false, false, Err("--socket")),
+            (true, None, false, false, true, Err("--socket")),
+            (false, SOCKET, true, true, false, Err("mutually exclusive")),
+        ] {
+            let owner = mcp_uses_direct_runtime_for(embedded, socket, macos, direct, session_0);
+            let case = (embedded, socket, macos, direct, session_0);
+            match (owner, expected) {
+                (Ok(owner), Ok(expected)) => assert_eq!(owner, expected, "{case:?}"),
+                (Err(error), Err(reason)) => {
+                    assert!(error.to_string().contains(reason), "{case:?}: {error}")
+                }
+                (owner, _) => panic!("{case:?}: {owner:?}"),
+            }
+        }
     }
 }
 

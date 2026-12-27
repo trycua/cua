@@ -23,26 +23,22 @@ pub(super) fn cli() -> Value {
         "name": root.get_name(),
         "version": env!("CARGO_PKG_VERSION"),
         "abstract": text(root.get_about()),
-        "commands": subcommands(&root, false),
+        "commands": subcommands(&root),
         "exit_codes": EXIT_CODES.map(|(code, meaning)| json!({ "code": code, "meaning": meaning })),
     })
 }
 
-fn subcommands(command: &Command, nested: bool) -> Value {
-    let commands = command.get_subcommands();
-    commands.map(|command| describe(command, nested)).collect()
+fn subcommands(command: &Command) -> Value {
+    command.get_subcommands().map(describe).collect()
 }
 
-fn describe(command: &Command, nested: bool) -> Value {
+fn describe(command: &Command) -> Value {
     let about = text(command.get_about());
     let long = text(command.get_long_about());
     let args = |keep: fn(&Arg) -> bool| -> Value {
-        // clap copies a global option to every subcommand; document it once.
-        let own = |arg: &&Arg| arg.get_id() != "help" && !(nested && arg.is_global_set());
         command
             .get_arguments()
-            .filter(own)
-            .filter(|arg| keep(arg))
+            .filter(|arg| arg.get_id() != "help" && keep(arg))
             .map(argument)
             .collect()
     };
@@ -54,7 +50,7 @@ fn describe(command: &Command, nested: bool) -> Value {
         "arguments": args(Arg::is_positional),
         "options": args(|arg| !arg.is_positional() && takes_value(arg)),
         "flags": args(|arg| !arg.is_positional() && !takes_value(arg)),
-        "subcommands": subcommands(command, true),
+        "subcommands": subcommands(command),
         "subcommand_optional": command.has_subcommands() && !command.is_subcommand_required_set(),
         "after_help": text(command.get_after_help()),
     })
@@ -155,7 +151,8 @@ mod tests {
         };
         let config = command("config");
         assert_eq!(config["options"][0]["name"], "socket");
-        assert_eq!(config["subcommands"][0]["options"], json!([]));
+        // An inherited option is documented on each subcommand that accepts it.
+        assert_eq!(config["subcommands"][0]["options"][0]["name"], "socket");
         assert_eq!(config["subcommand_optional"], true);
         assert_eq!(command("autostart")["subcommand_optional"], false);
         assert_eq!(command("dump-docs")["options"][0]["default_value"], "all");

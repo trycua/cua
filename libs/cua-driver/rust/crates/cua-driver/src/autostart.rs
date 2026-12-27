@@ -643,24 +643,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_task_path_strips_short_extended_drive_prefix() {
+    fn windows_task_path_strips_only_a_short_extended_drive_prefix() {
         assert_eq!(
             windows_task_path(r"\\?\C:\Users\Example\cua-driver.exe".to_owned()),
             r"C:\Users\Example\cua-driver.exe"
         );
-    }
-
-    #[test]
-    fn windows_task_path_preserves_extended_unc_path() {
-        let path = r"\\?\UNC\server\share\cua-driver.exe";
-        assert_eq!(windows_task_path(path.to_owned()), path);
-    }
-
-    #[test]
-    fn windows_task_path_preserves_extended_long_drive_path() {
-        let path = format!(r"\\?\C:\{}\cua-driver.exe", "nested".repeat(50));
-        assert!(path.len() >= 260);
-        assert_eq!(windows_task_path(path.clone()), path);
+        let long = format!(r"\\?\C:\{}\cua-driver.exe", "nested".repeat(50));
+        for path in [r"\\?\UNC\server\share\cua-driver.exe", &long] {
+            assert_eq!(windows_task_path(path.to_owned()), path);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -781,120 +772,72 @@ mod tests {
         status.code().expect("powershell reported no exit code")
     }
 
-    /// The regression itself: declining UAC raises a non-terminating error, so
-    /// the pre-fix `$p = Start-Process ...; exit $p.ExitCode` exited 0 and
-    /// `enable()` reported a registered autostart entry (#3179).
+    /// Declining UAC raises a non-terminating error, which once read as
+    /// success and left `enable()` reporting an entry that did not exist (#3179).
     #[cfg(target_os = "windows")]
     #[test]
-    fn declined_uac_exits_non_zero() {
-        let declined = "Write-Error 'This command cannot be run due to the error: \
-                        The operation was canceled by the user.'";
-        assert_eq!(elevation_script_exit_code(declined), 1);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn absent_process_object_exits_non_zero() {
-        assert_eq!(elevation_script_exit_code("return $null"), 1);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn absent_child_exit_code_exits_non_zero() {
-        assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = $null }"),
-            1
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn accepted_uac_forwards_the_child_exit_code() {
-        assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = 0 }"),
-            0
-        );
-        assert_eq!(
-            elevation_script_exit_code("return [pscustomobject]@{ ExitCode = 3 }"),
-            3
-        );
+    fn elevation_forwards_the_child_exit_code_and_never_invents_success() {
+        for (start_process, exit) in [
+            ("Write-Error 'The operation was canceled by the user.'", 1),
+            ("return $null", 1),
+            ("return [pscustomobject]@{ ExitCode = $null }", 1),
+            ("return [pscustomobject]@{ ExitCode = 0 }", 0),
+            ("return [pscustomobject]@{ ExitCode = 3 }", 3),
+        ] {
+            assert_eq!(
+                elevation_script_exit_code(start_process),
+                exit,
+                "{start_process}"
+            );
+        }
     }
 
     // ── Post-registration verification ────────────────────────────────────
 
     #[test]
-    fn present_task_confirms_registration() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::Registered),
-            RegistrationCheck::Confirmed
-        );
-    }
-
-    #[test]
-    fn absent_task_contradicts_reported_success() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::NotRegistered),
-            RegistrationCheck::Missing
-        );
-    }
-
-    #[test]
-    fn unanswerable_query_is_never_a_false_failure() {
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::PermissionDenied),
-            RegistrationCheck::Unverifiable
-        );
-        assert_eq!(
-            classify_registration_check(TaskQueryOutcome::Unknown),
-            RegistrationCheck::Unverifiable
-        );
-    }
-
-    #[test]
-    fn successful_task_query_is_registered() {
-        assert_eq!(
-            classify_task_query(true, Some(0)),
-            TaskQueryOutcome::Registered
-        );
-        assert_eq!(
-            classify_task_query(true, Some(HRESULT_ACCESS_DENIED as i32)),
-            TaskQueryOutcome::Registered
-        );
-    }
-
-    #[test]
-    fn file_not_found_is_not_registered() {
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_FILE_NOT_FOUND as i32)),
-            TaskQueryOutcome::NotRegistered
-        );
-    }
-
-    #[test]
-    fn access_failure_is_permission_denied() {
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_ACCESS_DENIED as i32)),
-            TaskQueryOutcome::PermissionDenied
-        );
-    }
-
-    #[test]
-    fn unrecognized_failure_is_unknown() {
-        const HRESULT_PATH_NOT_FOUND: u32 = 0x8007_0003;
-        const HRESULT_RPC_SERVER_UNAVAILABLE: u32 = 0x8007_06BA;
-
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_PATH_NOT_FOUND as i32)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(
-            classify_task_query(false, Some(HRESULT_RPC_SERVER_UNAVAILABLE as i32)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(
-            classify_task_query(false, Some(1)),
-            TaskQueryOutcome::Unknown
-        );
-        assert_eq!(classify_task_query(false, None), TaskQueryOutcome::Unknown);
+    fn a_registration_check_only_fails_when_the_task_is_known_to_be_missing() {
+        use RegistrationCheck::{Confirmed, Missing, Unverifiable};
+        use TaskQueryOutcome::{NotRegistered, PermissionDenied, Registered, Unknown};
+        const RPC_SERVER_UNAVAILABLE: u32 = 0x8007_06BA;
+        for (success, code, outcome, check) in [
+            (true, Some(0), Registered, Confirmed),
+            (
+                true,
+                Some(HRESULT_ACCESS_DENIED as i32),
+                Registered,
+                Confirmed,
+            ),
+            (
+                false,
+                Some(HRESULT_FILE_NOT_FOUND as i32),
+                NotRegistered,
+                Missing,
+            ),
+            (
+                false,
+                Some(HRESULT_ACCESS_DENIED as i32),
+                PermissionDenied,
+                Unverifiable,
+            ),
+            (
+                false,
+                Some(RPC_SERVER_UNAVAILABLE as i32),
+                Unknown,
+                Unverifiable,
+            ),
+            (false, Some(1), Unknown, Unverifiable),
+            (false, None, Unknown, Unverifiable),
+        ] {
+            assert_eq!(
+                classify_task_query(success, code),
+                outcome,
+                "{success} {code:?}"
+            );
+            assert_eq!(
+                classify_registration_check(outcome),
+                check,
+                "{success} {code:?}"
+            );
+        }
     }
 }

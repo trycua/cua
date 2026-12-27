@@ -34,7 +34,7 @@ cua-driver doctor
 
 On macOS, the installed `CuaDriver.app` needs Accessibility and Screen
 Recording permission; `MACOS.md` explains how to grant it, including through
-an MDM profile or, when the owner authorizes it, an agent. On Windows, the
+an MDM profile. On Windows, the
 daemon must run in an interactive user desktop rather than Session 0. On
 Linux, the daemon must share the graphical session and AT-SPI session bus.
 
@@ -46,16 +46,11 @@ From ClawHub:
 clawhub install @cua/driver
 ```
 
-Or let the installed driver add the version-matched skill to detected agent
-directories:
+Or let the [Cua CLI](https://cua.ai/docs/cua-cli) add it to every agent it finds:
 
 ```bash
-cua-driver skills install
+cua connect setup --cua-driver --skills-only
 ```
-
-The direct installer keeps only the current host's platform guide by default.
-Use `--all-platforms` when the agent assists users across operating systems.
-`cua-driver skills update` refreshes the pack to match a later driver release.
 
 ## Reading order
 
@@ -99,14 +94,8 @@ missing. See `RECORDING.md`.
 
 The skill is versioned with Cua Driver releases. Back up personal edits before updating: updates replace the installed pack.
 The pack version does not identify the running daemon; inspect the live tool
-schema when versions differ. For bleeding-edge validation against a matching
-source build (not an arbitrary installed release):
-
-```bash
-cua-driver skills install --from main
-```
-
-From a local checkout, `libs/cua-driver/scripts/install-local.sh` installs the
+schema when versions differ. 
+From a local checkout,From a local checkout, `libs/cua-driver/scripts/install-local.sh` installs the
 source-built macOS driver as `cua-driver-local` and `CuaDriverLocal.app`, without
 replacing the release installation. Keep standalone and embedded identity rules from
 `MACOS.md` and `EMBEDDING.md`; launching a raw binary is not a substitute for

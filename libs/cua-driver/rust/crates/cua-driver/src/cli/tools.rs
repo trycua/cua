@@ -358,77 +358,33 @@ fn first_sentence(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A result whose text says more than its structured content.
-    fn prose_result() -> serde_json::Value {
-        serde_json::json!({
-            "content": [{"type": "text", "text": "# Drag\nPress, move, release."}],
-            "structuredContent": {"topic": "drag", "platform": "macOS"}
-        })
-    }
-
     #[test]
-    fn call_output_defaults_to_structured_json_and_leaves_text_out() {
-        let out = render_call_stdout(&prose_result(), None, false).unwrap();
-        let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(printed["topic"], "drag");
-        assert!(!out.contains("Press, move, release."));
-    }
-
-    #[test]
-    fn call_text_flag_prints_the_text_blocks_instead_of_structured_json() {
-        let out = render_call_stdout(&prose_result(), None, true).unwrap();
-        assert_eq!(out, "# Drag\nPress, move, release.");
-    }
-
-    #[test]
-    fn call_text_flag_joins_several_text_blocks_and_skips_other_content() {
-        let result = serde_json::json!({
-            "content": [
-                {"type": "text", "text": "first"},
-                {"type": "image", "data": "AAAA", "mimeType": "image/png"},
-                {"type": "text", "text": "second"}
-            ],
-            "structuredContent": {"ok": true}
+    fn call_prints_structured_json_unless_text_is_asked_for() {
+        use serde_json::{json, Value};
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let image = json!({"type": "image", "data": "AAAA", "mimeType": "image/png"});
+        let both = json!({
+            "content": [text("first"), image, text("second")],
+            "structuredContent": {"topic": "drag"},
         });
-        let out = render_call_stdout(&result, None, true).unwrap();
-        assert_eq!(out, "first\nsecond");
-    }
+        let text_only = json!({"content": [text("one"), text("two")]});
+        let json_only = json!({"structuredContent": {"x": 1}});
+        let print = |result: &Value, as_text| render_call_stdout(result, None, as_text);
+        let printed = |out: Option<String>| serde_json::from_str::<Value>(&out.unwrap()).unwrap();
 
-    #[test]
-    fn call_text_flag_falls_back_to_structured_json_when_there_is_no_text() {
-        let result = serde_json::json!({"structuredContent": {"x": 1, "y": 2}});
-        let out = render_call_stdout(&result, None, true).unwrap();
-        let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(printed, serde_json::json!({"x": 1, "y": 2}));
-    }
+        assert_eq!(printed(print(&both, false)), json!({"topic": "drag"}));
+        assert_eq!(print(&both, true).unwrap(), "first\nsecond");
+        assert_eq!(print(&text_only, false).unwrap(), "one\ntwo");
+        assert_eq!(printed(print(&json_only, true)), json!({"x": 1}));
+        for as_text in [false, true] {
+            assert!(print(&json!({"content": []}), as_text).is_none());
+        }
 
-    #[test]
-    fn call_output_without_structured_content_prints_the_text() {
-        let result = serde_json::json!({
-            "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
-        });
+        let with_image = render_call_stdout(&json_only, Some(("QUJD", "image/png")), false);
         assert_eq!(
-            render_call_stdout(&result, None, false).unwrap(),
-            "one\ntwo"
+            printed(with_image),
+            json!({"x": 1, "screenshot_png_b64": "QUJD", "screenshot_mime_type": "image/png"})
         );
-    }
-
-    #[test]
-    fn call_output_with_nothing_printable_prints_nothing() {
-        let result = serde_json::json!({"content": []});
-        assert!(render_call_stdout(&result, None, false).is_none());
-        assert!(render_call_stdout(&result, None, true).is_none());
-    }
-
-    #[test]
-    fn call_output_still_merges_the_image_into_structured_json() {
-        let result = serde_json::json!({"structuredContent": {"snapshot_id": "s1"}});
-        let image = Some(("QUJD", "image/png"));
-        let out = render_call_stdout(&result, image, false).unwrap();
-        let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(printed["snapshot_id"], "s1");
-        assert_eq!(printed["screenshot_png_b64"], "QUJD");
-        assert_eq!(printed["screenshot_mime_type"], "image/png");
     }
 
     /// #4802: `call` does not start a daemon. Its hint names a start that
@@ -492,31 +448,11 @@ mod daemon_compatibility_tests {
 
     #[test]
     fn incompatible_daemon_is_refused_before_a_cli_action_can_dispatch() {
-        let directory = cua_driver_testkit::socket_tempdir().unwrap();
-        let socket = directory.path().join("driver.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut request_line = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut request_line)
-                .unwrap();
-            let request: serde_json::Value = serde_json::from_str(&request_line).unwrap();
-            assert_eq!(request["method"], "metadata");
-
-            let mut metadata = cua_driver_core::daemon::current_daemon_metadata();
-            metadata.contract_version = "incompatible-test-contract".into();
-            let mut writer = stream;
-            writeln!(
-                writer,
-                "{}",
-                serde_json::json!({"ok": true, "result": metadata})
-            )
-            .unwrap();
-        });
-
-        let path = socket.to_str().unwrap();
-        let error = daemon_problem(path, || unreachable!("a daemon answered")).unwrap();
+        let mut metadata = cua_driver_core::daemon::current_daemon_metadata();
+        metadata.contract_version = "incompatible-test-contract".into();
+        let reply = serde_json::json!({"ok": true, "result": metadata}).to_string();
+        let (path, server) = daemon_answering(vec![reply]);
+        let error = daemon_problem(&path, || unreachable!("a daemon answered")).unwrap();
         assert!(
             error.starts_with(&format!(
                 "Cua Driver daemon on {path} is incompatible: invalid daemon response: \
@@ -524,7 +460,7 @@ mod daemon_compatibility_tests {
             )),
             "{error}"
         );
-        server.join().unwrap();
+        assert_eq!(server.join().unwrap(), ["metadata"]);
     }
 
     /// Answer each connection in turn with one line, and return the methods asked.

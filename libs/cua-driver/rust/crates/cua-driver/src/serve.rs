@@ -145,6 +145,7 @@ async fn serve_claimed_socket(
 
     // Idle-session and recording maintenance is owned by the SDK runtime so
     // direct embedded applications and daemon-backed clients behave alike.
+
     // Announce and record the PID only once the endpoint is bound, so a launch
     // that lost it never overwrites the PID file of the daemon that holds it.
     eprintln!("Cua Driver daemon listening on {socket_path}");

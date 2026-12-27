@@ -485,6 +485,16 @@ mod tests {
         assert_eq!(daemon["tool_observation_owner"], "daemon");
     }
 
+    /// Whether this adapter saw `session` end, even if its next call would
+    /// recreate it.
+    fn tombstoned(sdk: &SdkAdapter, session: &str) -> bool {
+        sdk.public_sessions
+            .lock()
+            .unwrap()
+            .ended
+            .contains_key(session)
+    }
+
     #[tokio::test]
     async fn public_observation_mirror_tracks_end_and_revival() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
@@ -570,9 +580,9 @@ mod tests {
             &first.runtime_prefix,
         );
         assert_eq!(evicted, vec![format!("{}{session}", first.runtime_prefix)]);
-        assert!(first.is_session_ended(session, None));
+        assert!(tombstoned(&first, session));
         assert!(
-            !second.is_session_ended(session, None),
+            !tombstoned(&second, session),
             "a private end hook must not tombstone another runtime's same public label"
         );
 
@@ -581,9 +591,9 @@ mod tests {
             .await
             .expect("revive first session");
         assert_eq!(first.revoke_all_sessions().await, 1);
-        assert!(first.is_session_ended(session, None));
+        assert!(tombstoned(&first, session));
         assert!(
-            !second.is_session_ended(session, None),
+            !tombstoned(&second, session),
             "bulk revoke must remain scoped to the owning runtime"
         );
 
@@ -629,10 +639,10 @@ mod tests {
             .expect("start session");
 
         sdk.shutdown().await.expect("shutdown");
-        assert!(sdk.is_session_ended(session, None));
+        assert!(tombstoned(&sdk, session));
         assert!(sdk.end_session(session).await.is_err());
         assert!(
-            sdk.is_session_ended(session, None),
+            tombstoned(&sdk, session),
             "a failed in-band end must not erase an out-of-band tombstone"
         );
     }

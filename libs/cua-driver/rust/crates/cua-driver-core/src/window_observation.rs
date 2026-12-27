@@ -4,7 +4,7 @@
 //! The operator controls the window observation deadline. A result can
 //! contain only effects verified before it was sealed. The next authorized
 //! action can mention a later structural event without crediting either
-//! input. See cua-driver/models/desktop_state.tla.
+//! input. See cua-driver-live/models/desktop_state.tla.
 
 use crate::desktop_state::{desktop, DesktopMode, DesktopState, Dispatch, Event};
 use crate::pacing::{self, StepPacing, BATCH_PACING_ENV};

@@ -8,7 +8,7 @@ use std::fs::File;
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
 
-use super::{back_off_after_accept_error, is_fatal_accept_error, Client};
+use super::Client;
 use crate::serve::control::socket_accepts;
 
 pub type Reader = OwnedReadHalf;
@@ -60,7 +60,8 @@ impl Listener {
                     anyhow::bail!("accept on {socket_path}: {error}");
                 }
                 Err(error) => {
-                    back_off_after_accept_error(socket_path, error).await;
+                    tracing::warn!("accept on {socket_path} failed: {error}; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
             };
@@ -169,8 +170,38 @@ fn authenticate_embedded_host_connection(stream: &UnixStream) -> anyhow::Result<
     Ok(())
 }
 
+/// True when an `accept` error reflects a permanently broken socket rather
+/// than a transient condition such as descriptor exhaustion or an aborted
+/// handshake.
+fn is_fatal_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+    )
+}
+
 #[cfg(test)]
 mod socket_tests {
+    #[test]
+    fn only_a_broken_socket_stops_accepting() {
+        use super::is_fatal_accept_error;
+        for (code, fatal) in [
+            (libc::EBADF, true),
+            (libc::EINVAL, true),
+            (libc::ENOTSOCK, true),
+            (libc::EOPNOTSUPP, true),
+            (libc::EMFILE, false),
+            (libc::ENFILE, false),
+            (libc::ECONNABORTED, false),
+            (libc::EAGAIN, false),
+            (libc::EINTR, false),
+        ] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert_eq!(is_fatal_accept_error(&error), fatal, "{code}");
+        }
+        assert!(!is_fatal_accept_error(&std::io::Error::other("transient")));
+    }
+
     use super::{
         authenticate_unix_peer, authenticate_unix_uid, remove_owned_socket, remove_stale_socket,
         secure_local_socket, socket_identity,

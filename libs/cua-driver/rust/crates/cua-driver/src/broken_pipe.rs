@@ -13,9 +13,8 @@
 //! the CLI silently when an internal socket or worker pipe closes, hiding the
 //! diagnostics those paths already report. Instead, finite commands install a
 //! panic hook that recognises only a broken pipe on the process's own stdout or
-//! stderr and reports shell status 141 (SIGPIPE on Unix for commands without
-//! a completion event). Every other panic keeps the previous
-//! hook's behavior.
+//! stderr and exits with shell status 141. Every other panic keeps the
+//! previous hook's behavior.
 //!
 //! Long-lived transports (`mcp`, `serve`, and bare invocation, which runs MCP)
 //! do not install the hook, so their existing per-task panic handling is
@@ -36,7 +35,7 @@ pub fn install() {
             .map(String::as_str)
             .or_else(|| info.payload().downcast_ref::<&str>().copied());
         if message.is_some_and(is_broken_pipe_print_panic) {
-            terminate_for_broken_pipe();
+            crate::cli::exit(BROKEN_PIPE_EXIT_CODE);
         }
         previous(info);
     }));
@@ -60,22 +59,6 @@ pub fn is_broken_pipe_print_panic(message: &str) -> bool {
         return false;
     };
     std::io::Error::from_raw_os_error(code).kind() == ErrorKind::BrokenPipe
-}
-
-fn terminate_for_broken_pipe() -> ! {
-    // Keep the shell-visible exit code of an observed command. Unobserved
-    // commands (including children of older launchers) retain SIGPIPE.
-    if crate::cli::complete(BROKEN_PIPE_EXIT_CODE) {
-        std::process::exit(BROKEN_PIPE_EXIT_CODE);
-    }
-    #[cfg(unix)]
-    // SAFETY: restoring the default disposition and raising a signal on the
-    // current process are async-signal-safe libc calls with no Rust invariants.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        libc::raise(libc::SIGPIPE);
-    }
-    std::process::exit(BROKEN_PIPE_EXIT_CODE)
 }
 
 #[cfg(test)]

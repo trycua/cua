@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::node::{Inner, State, save_eras};
@@ -15,7 +15,80 @@ use super::roles::Role;
 use super::wire::{Msg, RecordW};
 use crate::backend::Backend;
 
-pub(super) type Shipping = std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>;
+/// Per-peer shipper slot: absence means idle, `Running` means a task is
+/// active, and `Again` means another wake arrived while it was active so it
+/// must re-check before leaving the map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShipState {
+    Running,
+    Again,
+}
+
+pub(super) type Shipping = std::sync::Mutex<HashMap<String, ShipState>>;
+
+/// Round-trip time sample carried by an acknowledgement.
+#[derive(Clone, Copy, Debug)]
+enum RttSample {
+    /// Do not update `ack_rtt_ms` (for example, a full-volume snapshot).
+    None,
+    /// A single inline record append (or delete): full moving-average sample.
+    Single(f64),
+    /// A multi-record append or a single put whose body must be pulled: only
+    /// lowers `ack_rtt_ms` when faster, so catch-up batches and bulk transfers
+    /// do not make a peer look too slow for small single writes.
+    Batch(f64),
+}
+
+struct ShipSlot {
+    inner: Arc<Inner>,
+    peer: String,
+    active: bool,
+}
+
+impl ShipSlot {
+    /// Consumes a pending re-run mark, or removes the peer from the shipping
+    /// map so the next wake spawns a fresh shipper.
+    fn finish_or_repeat(&mut self) -> bool {
+        let mut m = self.inner.shipping.lock().expect("shipping");
+        if let Some(state) = m.get_mut(&self.peer)
+            && *state == ShipState::Again
+        {
+            *state = ShipState::Running;
+            return true;
+        }
+        m.remove(&self.peer);
+        self.active = false;
+        false
+    }
+}
+
+impl Drop for ShipSlot {
+    fn drop(&mut self) {
+        if self.active {
+            let again = self
+                .inner
+                .shipping
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&self.peer))
+                == Some(ShipState::Again);
+            if again {
+                self.inner.wake.notify_one();
+            }
+        }
+    }
+}
+
+async fn run_shipper(slot: ShipSlot) {
+    slot.inner.ship_until_idle(&slot.peer).await;
+    continue_shipper(slot).await;
+}
+
+async fn continue_shipper(mut slot: ShipSlot) {
+    while slot.finish_or_repeat() {
+        slot.inner.ship_until_idle(&slot.peer).await;
+    }
+}
 
 /// Whether this machine and `peer` are still in `lineage`.
 fn same_lineage(st: &State, peer: &str, lineage: &str) -> bool {
@@ -62,26 +135,32 @@ impl Inner {
                 if self.ctl_link(&peer).is_none() {
                     continue;
                 }
-                let flag = {
-                    let mut m = self.shipping.lock().expect("shipping");
-                    m.entry(peer.clone()).or_default().clone()
-                };
-                if flag.swap(true, Ordering::SeqCst) {
+                let Some(slot) = self.claim_shipper(&peer) else {
                     continue;
-                }
-                let me = self.clone();
-                tokio::spawn(async move {
-                    me.ship_until_idle(&peer).await;
-                    flag.store(false, Ordering::SeqCst);
-                });
+                };
+                tokio::spawn(run_shipper(slot));
             }
         }
+    }
+
+    fn claim_shipper(self: &Arc<Self>, peer: &str) -> Option<ShipSlot> {
+        let mut m = self.shipping.lock().expect("shipping");
+        if let Some(state) = m.get_mut(peer) {
+            *state = ShipState::Again;
+            return None;
+        }
+        m.insert(peer.to_string(), ShipState::Running);
+        Some(ShipSlot {
+            inner: self.clone(),
+            peer: peer.to_string(),
+            active: true,
+        })
     }
 
     async fn ship_until_idle(self: &Arc<Self>, peer: &str) {
         let mut last_acked = None;
         loop {
-            if self.closed.load(Ordering::SeqCst) {
+            if self.closed.load(Ordering::SeqCst) || self.self_away.load(Ordering::SeqCst) {
                 return;
             }
             let Some(link) = self.ctl_link(peer) else {
@@ -117,7 +196,10 @@ impl Inner {
                     .await;
                 match r {
                     Ok((Msg::Ack { applied }, _)) => {
-                        if !self.set_acked(peer, applied, &lineage).await {
+                        if !self
+                            .set_acked(peer, applied, &lineage, RttSample::None)
+                            .await
+                        {
                             return;
                         }
                     }
@@ -152,8 +234,17 @@ impl Inner {
                     body,
                 });
             }
-            let t0 = std::time::Instant::now();
+            // Tokio's clock so unit tests can pause and advance it cleanly.
+            let t0 = tokio::time::Instant::now();
             let n_out = out.len();
+            let single_bulk_pull = matches!(
+                out.as_slice(),
+                [RecordW {
+                    op: Op::Put { .. },
+                    body: None,
+                    ..
+                }]
+            );
             let reply = link
                 .call(
                     Msg::Append {
@@ -164,11 +255,24 @@ impl Inner {
                     self.cfg.call_timeout * 10,
                 )
                 .await;
-            tracing::debug!(peer, n = n_out, took = ?t0.elapsed(), ok = reply.is_ok(), "replica: append sent");
+            let took = t0.elapsed();
+            tracing::debug!(
+                peer,
+                n = n_out,
+                ?took,
+                ok = reply.is_ok(),
+                "replica: append sent"
+            );
             last_acked = Some(acked);
             match reply {
                 Ok((Msg::Ack { applied }, _)) => {
-                    if !self.set_acked(peer, applied, &lineage).await {
+                    let ms = took.as_secs_f64() * 1000.0;
+                    let sample = if n_out == 1 && !single_bulk_pull {
+                        RttSample::Single(ms)
+                    } else {
+                        RttSample::Batch(ms)
+                    };
+                    if !self.set_acked(peer, applied, &lineage, sample).await {
                         return;
                     }
                     if applied > acked {
@@ -222,26 +326,37 @@ impl Inner {
         }
     }
 
-    async fn set_acked(&self, peer: &str, applied: super::era::Pos, lineage: &str) -> bool {
+    async fn set_acked(
+        &self,
+        peer: &str,
+        applied: super::era::Pos,
+        lineage: &str,
+        sample: RttSample,
+    ) -> bool {
         {
             let mut st = self.st.lock().await;
             if !same_lineage(&st, peer, lineage) {
                 return false;
             }
-            let sample = st
-                .written_at
-                .get(&applied)
-                .map(|t| t.elapsed().as_millis() as f64);
             if let Some(p) = st.peers.get_mut(peer) {
                 // A repeated or late acknowledgement is no measure of how
                 // fast the machine answers, nor a sign that it recovered.
                 if p.answer(applied) {
-                    if let Some(ms) = sample {
-                        p.ack_rtt_ms = if p.ack_rtt_ms == 0.0 {
-                            ms
-                        } else {
-                            0.7 * p.ack_rtt_ms + 0.3 * ms
-                        };
+                    match sample {
+                        RttSample::Single(ms) => {
+                            p.ack_rtt_ms = Some(match p.ack_rtt_ms {
+                                None => ms,
+                                Some(cur) => 0.7 * cur + 0.3 * ms,
+                            });
+                        }
+                        RttSample::Batch(ms) => {
+                            if let Some(cur) = p.ack_rtt_ms
+                                && ms < cur
+                            {
+                                p.ack_rtt_ms = Some(0.7 * cur + 0.3 * ms);
+                            }
+                        }
+                        RttSample::None => {}
                     }
                     p.problem = None;
                 }
@@ -268,8 +383,8 @@ mod tests {
     use super::super::simnet::SimNet;
     use super::super::wire::{self, Beat, Chan, Frame, Hello};
     use super::*;
+    use crate::backend::{Condition, ObjectMeta};
     use crate::fs::FsBackend;
-    use std::time::Instant;
     use tokio::io::AsyncWriteExt as _;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -318,8 +433,14 @@ mod tests {
     }
 
     async fn ack(node: &ReplicaNode, applied: Pos) -> bool {
+        ack_with(node, applied, RttSample::None).await
+    }
+
+    async fn ack_with(node: &ReplicaNode, applied: Pos, sample: RttSample) -> bool {
         let lineage = node.inner.st.lock().await.eras.lineage.clone();
-        node.inner.set_acked("laptop", applied, &lineage).await
+        node.inner
+            .set_acked("laptop", applied, &lineage, sample)
+            .await
     }
 
     async fn beat(node: &ReplicaNode, lineage: Option<&str>, applied: Pos) {
@@ -434,25 +555,25 @@ mod tests {
         assert!(ack(&node, at(5)).await);
         {
             let mut st = node.inner.st.lock().await;
-            let written = Instant::now() - Duration::from_millis(100);
-            for seq in 4..=6 {
-                st.written_at.insert(at(seq), written);
-            }
             st.peers.get_mut("laptop").unwrap().problem = Some("disk full".into());
         }
         for stale in [5, 4] {
-            assert!(ack(&node, at(stale)).await);
+            assert!(ack_with(&node, at(stale), RttSample::Single(100.0)).await);
             let st = node.inner.st.lock().await;
             let p = &st.peers["laptop"];
-            assert_eq!(p.ack_rtt_ms, 0.0, "ack of {stale}");
+            assert_eq!(p.ack_rtt_ms, None, "ack of {stale}");
             assert_eq!((p.acked, p.applied), (at(5), at(5)), "ack of {stale}");
             assert_eq!(p.problem.as_deref(), Some("disk full"), "ack of {stale}");
         }
         // News is measured, and shows that the machine recovered.
-        assert!(ack(&node, at(6)).await);
+        assert!(ack_with(&node, at(6), RttSample::Single(100.0)).await);
         let st = node.inner.st.lock().await;
         let p = &st.peers["laptop"];
-        assert!(p.ack_rtt_ms >= 100.0, "{}", p.ack_rtt_ms);
+        assert!(
+            p.ack_rtt_ms.is_some_and(|ms| ms >= 100.0),
+            "{:?}",
+            p.ack_rtt_ms
+        );
         assert_eq!((p.acked, p.applied), (at(6), at(6)));
         assert_eq!(p.problem, None);
     }
@@ -544,13 +665,17 @@ mod tests {
 
     /// One record in the studio's log, for the laptop to miss.
     async fn write_one(node: &ReplicaNode) {
+        write_at(node, 1).await;
+    }
+
+    async fn write_at(node: &ReplicaNode, seq: u64) {
         let mut st = node.inner.st.lock().await;
         let op = Op::Delete {
-            key: "a".into(),
-            version: "v".into(),
+            key: format!("a-{seq}"),
+            version: format!("v-{seq}"),
             prev: None,
         };
-        assert_eq!(node.inner.commit_locked(&mut st, op).unwrap(), at(1));
+        assert_eq!(node.inner.commit_locked(&mut st, op).unwrap(), at(seq));
     }
 
     /// Nothing arrives, for ten rounds of the shipping loop and a half.
@@ -698,5 +823,411 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_while_a_shipper_is_finishing_does_not_wait_for_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = SimNet::new();
+        let (_laptop, mut dialed) = net.join("laptop");
+        let node = studio_on(&net, dir.path()).await;
+        tokio::spawn(node.inner.clone().ship_all_loop());
+        let h = hello(&node, None, Pos::ZERO).await;
+        let (laptop, mut requests) = connect(&node, &mut dialed, h).await;
+        // Let the initial wake from `connect` drain against the empty log.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(node.inner.shipping.lock().unwrap().is_empty());
+
+        // Enter the exact window after `ship_until_idle` drops `st` on an
+        // empty log and before the shipper releases its slot.
+        let slot = node.inner.claim_shipper("laptop").unwrap();
+        slot.inner.ship_until_idle("laptop").await;
+
+        write_at(&node, 1).await;
+        node.inner.wake.notify_one();
+        // Let `ship_all_loop` handle the wake and go back to sleep well
+        // before the 100 ms fallback timer fires.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            requests.try_recv().is_err(),
+            "a second concurrent shipper must not be spawned"
+        );
+        assert_eq!(
+            node.inner.shipping.lock().unwrap().get("laptop").copied(),
+            Some(ShipState::Again)
+        );
+
+        let released = tokio::time::Instant::now();
+        let finish = tokio::spawn(continue_shipper(slot));
+        let f = tokio::time::timeout(Duration::from_millis(20), requests.recv())
+            .await
+            .expect("stalled waiting for fallback timer")
+            .unwrap();
+        assert!(
+            released.elapsed() < Duration::from_millis(20),
+            "stalled for {:?}",
+            released.elapsed()
+        );
+        assert!(
+            matches!(&f.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].pos == at(1)),
+            "sent {f:?}"
+        );
+        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), finish)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(node.inner.shipping.lock().unwrap().is_empty());
+
+        // Dropping a slot directly (as on panic or cancellation) also frees
+        // the peer so a later wake ships immediately.
+        let abandoned = node.inner.claim_shipper("laptop").unwrap();
+        drop(abandoned);
+        assert!(node.inner.shipping.lock().unwrap().is_empty());
+
+        let written = tokio::time::Instant::now();
+        write_at(&node, 2).await;
+        node.inner.wake.notify_one();
+        let f2 = tokio::time::timeout(Duration::from_millis(20), requests.recv())
+            .await
+            .expect("shipper stayed wedged after drop")
+            .unwrap();
+        assert!(
+            written.elapsed() < Duration::from_millis(20),
+            "stalled for {:?}",
+            written.elapsed()
+        );
+        assert!(
+            matches!(&f2.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].pos == at(2)),
+            "sent {f2:?}"
+        );
+        laptop.reply(f2.id, Msg::Ack { applied: at(2) }, &[]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(node.inner.shipping.lock().unwrap().is_empty());
+
+        // Dropping a slot marked Again must re-notify the shipping loop so the
+        // pending work does not wait for the 100 ms fallback timer.
+        let abandoned_again = node.inner.claim_shipper("laptop").unwrap();
+        write_at(&node, 3).await;
+        node.inner.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(requests.try_recv().is_err());
+        assert_eq!(
+            node.inner.shipping.lock().unwrap().get("laptop").copied(),
+            Some(ShipState::Again)
+        );
+        let dropped = tokio::time::Instant::now();
+        drop(abandoned_again);
+        assert!(node.inner.shipping.lock().unwrap().is_empty());
+        let f3 = tokio::time::timeout(Duration::from_millis(20), requests.recv())
+            .await
+            .expect("dropping an Again slot must re-notify the shipping loop")
+            .unwrap();
+        assert!(
+            dropped.elapsed() < Duration::from_millis(20),
+            "stalled for {:?}",
+            dropped.elapsed()
+        );
+        assert!(
+            matches!(&f3.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].pos == at(3)),
+            "sent {f3:?}"
+        );
+        laptop.reply(f3.id, Msg::Ack { applied: at(3) }, &[]);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(node.inner.shipping.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_age_batches_and_snapshots_do_not_poison_ack_rtt() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = SimNet::new();
+        let (_laptop, mut dialed) = net.join("laptop");
+        let node = studio_on(&net, dir.path()).await;
+        let h = hello(&node, None, Pos::ZERO).await;
+        let (laptop, mut requests) = connect(&node, &mut dialed, h).await;
+        let rtt = async || node.inner.st.lock().await.peers["laptop"].ack_rtt_ms;
+        assert_eq!(rtt().await, None);
+
+        // A record that sat queued while the peer was away or in another
+        // volume is timed from when the append is sent, not from commit time.
+        write_at(&node, 1).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(4)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let cur = rtt().await.unwrap();
+        assert!((cur - 4.0).abs() < 0.01, "rtt={cur}");
+
+        // A slow multi-record catch-up batch does not inflate ack_rtt_ms.
+        write_at(&node, 2).await;
+        write_at(&node, 3).await;
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        assert!(matches!(&f.msg, Msg::Append { records, .. } if records.len() == 2));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(3) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let cur = rtt().await.unwrap();
+        assert!((cur - 4.0).abs() < 0.01, "rtt={cur}");
+
+        // A full snapshot does not inflate ack_rtt_ms either.
+        node.inner.st.lock().await.log.reset_to(at(4)).unwrap();
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        assert!(matches!(&f.msg, Msg::Snapshot { at: p } if *p == at(4)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let cur = rtt().await.unwrap();
+        assert!((cur - 4.0).abs() < 0.01, "rtt={cur}");
+
+        // A genuinely slow single-record append raises ack_rtt_ms past half
+        // of ack_wait (20 ms), so writes stop waiting for the peer.
+        write_at(&node, 5).await;
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(5) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let high = rtt().await.unwrap();
+        assert!(high > 10.0, "rtt={high}");
+        let before_waits = node.ack_waits();
+        assert_eq!(node.inner.wait_durable(at(6)).await, (1, false));
+        assert_eq!(node.ack_waits(), before_waits);
+
+        // A fast batch pulls an elevated ack_rtt_ms back down.
+        write_at(&node, 6).await;
+        write_at(&node, 7).await;
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(7) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let cur = rtt().await.unwrap();
+        assert!(cur < high, "rtt={cur} high={high}");
+
+        // Reconnecting clears the previous connection's RTT estimate.
+        let h = hello(&node, None, at(7)).await;
+        node.inner.peer_up(h).await;
+        assert_eq!(rtt().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_and_sub_ms_rtt_samples_do_not_collide_with_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = SimNet::new();
+        let (_laptop, mut dialed) = net.join("laptop");
+        let node = studio_on(&net, dir.path()).await;
+        let rtt = async || node.inner.st.lock().await.peers["laptop"].ack_rtt_ms;
+
+        assert_eq!(rtt().await, None);
+        // A batch sample does not initialize an unset estimate.
+        assert!(ack_with(&node, at(1), RttSample::Batch(50.0)).await);
+        assert_eq!(rtt().await, None);
+
+        // A 0.0 ms single sample sets Some(0.0) so a subsequent 210.0 ms sample
+        // is EWMA-smoothed (~63.0 ms) instead of jumping directly to 210.0 ms.
+        assert!(ack_with(&node, at(2), RttSample::Single(0.0)).await);
+        assert_eq!(rtt().await, Some(0.0));
+        assert!(ack_with(&node, at(3), RttSample::Single(210.0)).await);
+        let cur = rtt().await.unwrap();
+        assert!((cur - 63.0).abs() < 0.01, "rtt={cur}");
+
+        // A live Append RPC preserves fractional milliseconds instead of
+        // truncating to whole milliseconds.
+        let h = hello(&node, None, at(3)).await;
+        let (laptop, mut requests) = connect(&node, &mut dialed, h).await;
+        assert_eq!(rtt().await, None);
+        node.inner.st.lock().await.log.reset_to(at(3)).unwrap();
+        write_at(&node, 4).await;
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        // `advance` shifts the paused clock by an exact fractional millisecond;
+        // SimNet's `sleep_until` may still step by a 1 ms timer-wheel tick, so
+        // check that the 0.5 ms fractional component is preserved.
+        tokio::time::advance(Duration::from_micros(500)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let frac_ms = rtt().await.unwrap();
+        assert!(
+            (0.5..=2.0).contains(&frac_ms) && (frac_ms.fract() - 0.5).abs() < 0.01,
+            "rtt={frac_ms}"
+        );
+
+        // Joining another lineage clears the RTT estimate back to None.
+        let h = hello(&node, Some("another volume"), at(10)).await;
+        node.inner.join_lineage(h).await;
+        assert_eq!(rtt().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_bulk_pull_put_is_classified_as_batch_rtt() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = SimNet::new();
+        let (_laptop, mut dialed) = net.join("laptop");
+        let node = studio_on(&net, dir.path()).await;
+        let h = hello(&node, None, Pos::ZERO).await;
+        let (laptop, mut requests) = connect(&node, &mut dialed, h).await;
+        let rtt = async || node.inner.st.lock().await.peers["laptop"].ack_rtt_ms;
+
+        // A slow single bulk-pull Put (body.is_none()) while unset leaves RTT None.
+        let large_size = node.inner.cfg.inline_max as u64 + 1;
+        {
+            let mut st = node.inner.st.lock().await;
+            let op = Op::Put {
+                meta: ObjectMeta {
+                    key: "big-0".into(),
+                    size: large_size,
+                    etag: "e0".into(),
+                    version: "v0".into(),
+                    modified_ms: 0,
+                },
+                prev: None,
+            };
+            assert_eq!(node.inner.commit_locked(&mut st, op).unwrap(), at(1));
+        }
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        assert!(
+            matches!(&f.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].body.is_none()),
+            "sent {f:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rtt().await, None);
+
+        // A single inline Put still counts as a full Single sample.
+        let meta = node
+            .inner
+            .store
+            .put("small", b"tiny".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        {
+            let mut st = node.inner.st.lock().await;
+            let op = Op::Put { meta, prev: None };
+            assert_eq!(node.inner.commit_locked(&mut st, op).unwrap(), at(2));
+        }
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        assert!(
+            matches!(&f.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].body.is_some()),
+            "sent {f:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(4)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(2) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let cur = rtt().await.unwrap();
+        assert!((cur - 4.0).abs() < 0.01, "rtt={cur}");
+
+        // A slow single bulk-pull Put does not inflate an existing RTT estimate.
+        {
+            let mut st = node.inner.st.lock().await;
+            let op = Op::Put {
+                meta: ObjectMeta {
+                    key: "big-1".into(),
+                    size: large_size,
+                    etag: "e1".into(),
+                    version: "v1".into(),
+                    modified_ms: 0,
+                },
+                prev: None,
+            };
+            assert_eq!(node.inner.commit_locked(&mut st, op).unwrap(), at(3));
+        }
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        assert!(
+            matches!(&f.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].body.is_none()),
+            "sent {f:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(3) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let cur = rtt().await.unwrap();
+        assert!((cur - 4.0).abs() < 0.01, "rtt={cur}");
+
+        // A fast single bulk-pull Put pulls an elevated RTT estimate back down.
+        write_at(&node, 4).await;
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(4) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let high = rtt().await.unwrap();
+        assert!(high > 10.0, "rtt={high}");
+
+        {
+            let mut st = node.inner.st.lock().await;
+            let op = Op::Put {
+                meta: ObjectMeta {
+                    key: "big-2".into(),
+                    size: large_size,
+                    etag: "e2".into(),
+                    version: "v2".into(),
+                    modified_ms: 0,
+                },
+                prev: None,
+            };
+            assert_eq!(node.inner.commit_locked(&mut st, op).unwrap(), at(5));
+        }
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        assert!(
+            matches!(&f.msg, Msg::Append { records, .. } if records.len() == 1 && records[0].body.is_none()),
+            "sent {f:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        laptop.reply(f.id, Msg::Ack { applied: at(5) }, &[]);
+        tokio::time::timeout(Duration::from_secs(1), ship)
+            .await
+            .unwrap()
+            .unwrap();
+        let cur = rtt().await.unwrap();
+        assert!(cur < high, "rtt={cur} high={high}");
     }
 }

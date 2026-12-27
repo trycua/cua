@@ -261,15 +261,28 @@ pub async fn group_ready(sim: &Sim, owner: &str) {
         true
     })
     .await;
-    // Everyone is connected to everyone.
-    eventually("the machines are connected", 15, || async {
+    // Everyone agrees on the owner, is connected, and believes the others are up.
+    eventually_explained("the machines are connected and up", 15, || async {
+        let mut issues = vec![];
         for m in sim.m.values() {
             let s = m.node.status().await;
-            if s.peers.iter().any(|p| !p.connected) {
-                return false;
+            if s.owner != owner {
+                issues.push(format!("{}: owner={}", m.id, s.owner));
+            }
+            for p in &s.peers {
+                if !p.connected || p.health != "up" {
+                    issues.push(format!(
+                        "{}->{}: connected={} health={}",
+                        m.id, p.id, p.connected, p.health
+                    ));
+                }
             }
         }
-        true
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues.join(", "))
+        }
     })
     .await;
 }

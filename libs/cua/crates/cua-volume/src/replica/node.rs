@@ -185,8 +185,9 @@ pub(super) struct PeerState {
     /// When that run of refusals began.
     pub first_refusal: Option<Instant>,
     /// How long its acknowledgements take (a moving average, ms): a machine
-    /// that takes longer than half the wait is not waited for.
-    pub ack_rtt_ms: f64,
+    /// that takes longer than half the wait is not waited for. `None` until
+    /// an acknowledgement is timed or after resetting on reconnect/lineage change.
+    pub ack_rtt_ms: Option<f64>,
     /// Writes in a row that waited for its acknowledgement in vain: a
     /// machine that does not answer is not waited for until it does.
     pub missed_acks: u32,
@@ -225,12 +226,9 @@ pub(super) struct State {
     pub handbacks: u64,
     pub fenced_writes: u64,
     pub conflict_copies: u64,
-    /// Our own recent writes by position, for the read-your-writes wait.
     pub healthy: bool,
     /// When a local operation last needed to order a write itself.
     pub authority_wanted: Option<Instant>,
-    /// When each recent record was written here (to time acknowledgements).
-    pub written_at: std::collections::BTreeMap<Pos, Instant>,
 }
 
 #[derive(Default)]
@@ -380,7 +378,6 @@ impl ReplicaNode {
                 conflict_copies: 0,
                 healthy: true,
                 authority_wanted: None,
-                written_at: Default::default(),
             }),
             gate: tokio::sync::Mutex::new(()),
             links: Mutex::new(HashMap::new()),
@@ -779,7 +776,7 @@ impl Inner {
             missed_acks: 0,
             refusals: 0,
             first_refusal: None,
-            ack_rtt_ms: 0.0,
+            ack_rtt_ms: None,
         })
     }
 
@@ -1080,6 +1077,7 @@ impl Inner {
             };
             p.answered = p.acked;
             p.missed_acks = 0;
+            p.ack_rtt_ms = None;
             p.backoff = self.cfg.dial_backoff_min;
             p.dialing = false;
             let _ = owner_now;

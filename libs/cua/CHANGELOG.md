@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.36.3](https://github.com/trycua/cua/compare/cua-sdk-v0.36.2...cua-sdk-v0.36.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces-cluster:** harden gang dual-execution fencing across partitions, host removal, and coordinator takeover ([#10713](https://github.com/trycua/cua/issues/10713)) ([96355e6](https://github.com/trycua/cua/commit/96355e69f3e2fa6b0dd287fb1375e8b8cda4e9f1))
+* **cua-spaces:** enforce host-port allowlist, per-Space serialization, and teardown retries ([#10717](https://github.com/trycua/cua/issues/10717)) ([d902d21](https://github.com/trycua/cua/commit/d902d21023047864fb5bbf3c1d6d98a8ca01ef5f))
+* **cua-spaces:** fail closed on exit policy errors, apply live rule updates, and isolate hotspot ownership ([#10712](https://github.com/trycua/cua/issues/10712)) ([bce0c20](https://github.com/trycua/cua/commit/bce0c20b39e6210c6bf09055fa23deafdb822faf))
+* **cua-vmm:** build microVM ext4 rootfs in-process from an in-memory OCI layer tree ([#10716](https://github.com/trycua/cua/issues/10716)) ([1f3b11d](https://github.com/trycua/cua/commit/1f3b11d1d7bd6b2bcf597d598f26e94477f16390))
+
+
+### Performance Improvements
+
+* **cua-compat:** use O(1) id lookup in Daytona::find and isolate overhead guard ([#10719](https://github.com/trycua/cua/issues/10719)) ([f701978](https://github.com/trycua/cua/commit/f701978d4af895aa4c5a35a0332bed0eff764bba))
+
 ## [0.36.2](https://github.com/trycua/cua/compare/cua-sdk-v0.36.1...cua-sdk-v0.36.2) (2026-12-27)
 
 

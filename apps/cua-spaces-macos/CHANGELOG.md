@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.45.26](https://github.com/trycua/cua/compare/cua-spaces-v0.45.25...cua-spaces-v0.45.26) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** stop agent menu settings sync loop ([#10603](https://github.com/trycua/cua/issues/10603)) ([332ddd3](https://github.com/trycua/cua/commit/332ddd3ae177f0d6f636d4819a4ffa1ad4ccbf66)), closes [#10423](https://github.com/trycua/cua/issues/10423)
+* **cua:** clean up orphaned Lume dirs on delete and Linux pre-create failure ([#10597](https://github.com/trycua/cua/issues/10597)) ([9716724](https://github.com/trycua/cua/commit/9716724769427ecaac00c6a1f308a05908708850)), closes [#10331](https://github.com/trycua/cua/issues/10331)
+
 ## [0.45.25](https://github.com/trycua/cua/compare/cua-spaces-v0.45.24...cua-spaces-v0.45.25) (2026-12-27)
 
 

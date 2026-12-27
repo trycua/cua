@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.36.0](https://github.com/trycua/cua/compare/cua-sdk-v0.35.14...cua-sdk-v0.36.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628))
+
+### Features
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628)) ([116adc6](https://github.com/trycua/cua/commit/116adc68e7d2311299e45740f2650f03cc4b0697))
+
+
+### Bug Fixes
+
+* **cua-cli:** fail closed on unavailable --steps and decouple linux push from docker ([#10673](https://github.com/trycua/cua/issues/10673)) ([1a51bb6](https://github.com/trycua/cua/commit/1a51bb6fe4d8ea1f51bc3ab7b1298f64ee921a16))
+* **cua-relay:** settle mesh joins and revocations under one lock order ([#10675](https://github.com/trycua/cua/issues/10675)) ([05f2442](https://github.com/trycua/cua/commit/05f24421a12a26740a33c149d9f28dfd07eb7e9d))
+* **cua-spaces:** avoid duplicate sample when starting resources loop ([#10654](https://github.com/trycua/cua/issues/10654)) ([dd596c5](https://github.com/trycua/cua/commit/dd596c5f2d8f69b18aa08516d2ce310a27dbe730))
+* **cua-vmm:** trust the host's proxy CA in the built-in Linux runtime ([#10643](https://github.com/trycua/cua/issues/10643)) ([d948d03](https://github.com/trycua/cua/commit/d948d03a665329ce911ead95da6e54da49d037de)), closes [#7964](https://github.com/trycua/cua/issues/7964)
+* **cua-volume:** eliminate shipper lost wakeup, RTT poisoning, and sim races ([#10668](https://github.com/trycua/cua/issues/10668)) ([02a1689](https://github.com/trycua/cua/commit/02a168930ab23c71b0e8ae1faa2bb0cd0e2ba29d))
+* **cua-volume:** only a new acknowledgement makes writes wait for a machine again ([#10652](https://github.com/trycua/cua/issues/10652)) ([638e048](https://github.com/trycua/cua/commit/638e048b19b99186c0d95bd3aa6b12661a52871d))
+* **cua-volume:** surface fs listing errors and tighten supervision ([#10680](https://github.com/trycua/cua/issues/10680)) ([a15e986](https://github.com/trycua/cua/commit/a15e986283ebdbca3d9063521731fa60b4eb7b97))
+* **keyvault:** avoid SUN_LEN staging overflow and surface reclaim retry errors ([#10653](https://github.com/trycua/cua/issues/10653)) ([a39c9f6](https://github.com/trycua/cua/commit/a39c9f6cd0ee7c7f3958411af17eee2b5030f96e))
+
 ## [0.35.14](https://github.com/trycua/cua/compare/cua-sdk-v0.35.13...cua-sdk-v0.35.14) (2026-12-27)
 
 

@@ -105,6 +105,21 @@ pub fn gate(relay: &Relay, session: Option<&str>, who: &Identity) -> Result<Gate
     Err(NOT_ENROLLED.into())
 }
 
+/// Whether a client [`gate`] let in as `device` still would be: what a
+/// connection that takes a while to join checks again.
+pub(crate) fn still_admitted(relay: &Relay, account: &str, device: Option<&str>) -> bool {
+    if !relay.config.device_enrollment || relay.config.oidc.is_none() {
+        return true;
+    }
+    match device {
+        Some(id) => {
+            relay.devices.is_enrolled(id)
+                && relay.devices.get(id).is_some_and(|d| d.account == account)
+        }
+        None => relay.devices.in_grace(now_secs()),
+    }
+}
+
 /// The device session a request carries.
 pub fn session_header(headers: &HeaderMap) -> Option<&str> {
     headers
@@ -465,6 +480,9 @@ async fn register(
     {
         Ok(r) => {
             let state = r.device.state(now_secs());
+            if !r.superseded.is_empty() {
+                relay.drop_revoked_devices(&who.account);
+            }
             tracing::info!(account = %crate::ident::tag(&who.account), device = %r.device.id, ?state, superseded = ?r.superseded, "device registered");
             Json(serde_json::json!({
                 "device": view(&r.device, Some(&r.device.id)),
@@ -551,6 +569,8 @@ async fn approve(
         .await
     {
         Ok(d) => {
+            // Approving a new key of a computer replaces its old device.
+            relay.drop_revoked_devices(&who.account);
             tracing::info!(account = %crate::ident::tag(&who.account), device = %d.id, approver = %approver, "device approved");
             Json(serde_json::json!({ "device": view(&d, Some(&approver)) })).into_response()
         }
@@ -618,6 +638,7 @@ async fn revoke(
         .await
     {
         Ok(d) => {
+            relay.drop_revoked_devices(&who.account);
             // Open streams and outstanding tickets of the revoked device's
             // user end too (tickets don't say which device they were minted
             // on; the user's other devices reconnect). No one else is cut.
@@ -663,6 +684,7 @@ async fn revoke_phones(
             .await
         {
             Ok(d) => {
+                relay.drop_revoked_devices(&who.account);
                 if d.is_phone() {
                     // Only the phones' streams: the account's computers keep theirs.
                     relay.cut_phones(&d.user);

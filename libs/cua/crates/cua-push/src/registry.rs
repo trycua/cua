@@ -496,13 +496,19 @@ impl Registry {
         Ok(p)
     }
 
-    /// Forgets everything about `account` (account erasure).
-    pub fn erase(&self, account: &str) -> Result<(), RegistryError> {
+    /// Forgets everything about `account` (account erasure). Returns whether
+    /// it held anything. A failed write leaves the account in place, so the
+    /// same call again finishes the job.
+    pub fn erase(&self, account: &str) -> Result<bool, RegistryError> {
         let mut st = self.state.lock().expect("push registry");
-        if st.accounts.remove(account).is_some() {
-            self.save(&st)?;
+        let Some(held) = st.accounts.remove(account) else {
+            return Ok(false);
+        };
+        if let Err(e) = self.save(&st) {
+            st.accounts.insert(account.to_string(), held);
+            return Err(e);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -763,8 +769,24 @@ mod tests {
     fn erasing_an_account_forgets_its_phones() {
         let r = Registry::in_memory();
         reg(&r, "a", 1, 1).unwrap();
-        r.erase("a").unwrap();
+        assert!(r.erase("a").unwrap());
         assert!(r.phones("a").is_empty());
+        assert!(!r.erase("a").unwrap());
+    }
+
+    #[test]
+    fn an_erase_that_could_not_be_saved_is_finished_by_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("push.json");
+        let r = Registry::open(&path).unwrap();
+        reg(&r, "a", 1, 1).unwrap();
+        // The temporary file cannot be created over a directory.
+        let tmp = path.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(matches!(r.erase("a"), Err(RegistryError::Storage(_))));
+        std::fs::remove_dir(&tmp).unwrap();
+        assert!(r.erase("a").unwrap());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&dev(1)));
     }
 
     #[test]

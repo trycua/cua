@@ -491,6 +491,7 @@ pub(crate) fn shared_with(
         email: email.filter(|_| verified).map(str::to_owned),
         name: None,
         auth_time: None,
+        issued_at: None,
         mfa: false,
         orgs: Vec::new(),
         azp: None,

@@ -86,6 +86,9 @@ pub struct Identity {
     /// issuer says. Refreshing a session keeps it, so it tells a fresh
     /// sign-in from a long-lived session (device bootstrap).
     pub auth_time: Option<u64>,
+    /// When the token was issued (`iat`), if the issuer says: tells a token
+    /// from before an account's erasure ([`crate::grants`]) from a later one.
+    pub issued_at: Option<u64>,
     /// Whether this token's authentication context proves a second factor
     /// (`acr` in [`OidcConfig::mfa_acr_values`], or `amr` intersecting
     /// [`OidcConfig::mfa_amr_values`]). Used to enroll a brand-new device on
@@ -507,6 +510,7 @@ impl OidcValidator {
                 .map(|e| e.to_ascii_lowercase()),
             name: text("name").or_else(|| text("preferred_username")),
             auth_time: claims.get("auth_time").and_then(|v| v.as_u64()),
+            issued_at: claims.get("iat").and_then(|v| v.as_u64()),
             mfa,
             orgs: org_claims(&claims),
             azp,

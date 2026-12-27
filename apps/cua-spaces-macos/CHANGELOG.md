@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.46.3](https://github.com/trycua/cua/compare/cua-spaces-v0.46.2...cua-spaces-v0.46.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-compat:** support daytona 2.x v0-sdk and 0.233+ multi-node surface ([#10684](https://github.com/trycua/cua/issues/10684)) ([b91c003](https://github.com/trycua/cua/commit/b91c0034fbc54d9da1c45c0a243e59e5e877b575))
+* **cua-daemon-core:** strip ai.cua.create label in warm-pool templates ([#10682](https://github.com/trycua/cua/issues/10682)) ([35a32ee](https://github.com/trycua/cua/commit/35a32ee728e1964759c90a13b2e1e308c692b400))
+* **cua-vmm:** pass -config in Lume fake_running_gateway test fixture ([#10690](https://github.com/trycua/cua/issues/10690)) ([6b88de1](https://github.com/trycua/cua/commit/6b88de16e2a8c6c3d7c17bf75d4f9089bc87fd45))
+* **cua-vmm:** use compact /24 tree subnets and surface rollout guard failures ([#10685](https://github.com/trycua/cua/issues/10685)) ([219f69a](https://github.com/trycua/cua/commit/219f69a0c9cd1766d1ef8d5b8615e128042ffc3f))
+
+## [0.46.2](https://github.com/trycua/cua/compare/cua-spaces-v0.46.1...cua-spaces-v0.46.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-volume:** surface fs listing errors and tighten supervision ([#10680](https://github.com/trycua/cua/issues/10680)) ([a15e986](https://github.com/trycua/cua/commit/a15e986283ebdbca3d9063521731fa60b4eb7b97))
+
+## [0.46.1](https://github.com/trycua/cua/compare/cua-spaces-v0.46.0...cua-spaces-v0.46.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-cli:** fail closed on unavailable --steps and decouple linux push from docker ([#10673](https://github.com/trycua/cua/issues/10673)) ([1a51bb6](https://github.com/trycua/cua/commit/1a51bb6fe4d8ea1f51bc3ab7b1298f64ee921a16))
+* **cua-relay:** settle mesh joins and revocations under one lock order ([#10675](https://github.com/trycua/cua/issues/10675)) ([05f2442](https://github.com/trycua/cua/commit/05f24421a12a26740a33c149d9f28dfd07eb7e9d))
+* **cua-volume:** eliminate shipper lost wakeup, RTT poisoning, and sim races ([#10668](https://github.com/trycua/cua/issues/10668)) ([02a1689](https://github.com/trycua/cua/commit/02a168930ab23c71b0e8ae1faa2bb0cd0e2ba29d))
+
 ## [0.46.0](https://github.com/trycua/cua/compare/cua-spaces-v0.45.30...cua-spaces-v0.46.0) (2026-12-27)
 
 

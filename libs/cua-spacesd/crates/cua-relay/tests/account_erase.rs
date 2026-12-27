@@ -433,7 +433,7 @@ async fn an_unknown_account_is_a_200_with_zero_counts() {
     ] {
         assert_eq!(v[k], 0, "{k}: {v}");
     }
-    for k in ["usage", "plan_cache", "pool", "spaces_settings"] {
+    for k in ["push", "usage", "plan_cache", "pool", "spaces_settings"] {
         assert_eq!(v[k], false, "{k}: {v}");
     }
     assert_eq!(
@@ -895,4 +895,43 @@ async fn internal_routes_refuse_requests_that_came_through_a_proxy() {
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
     }
     env.stop.cancel();
+}
+
+#[tokio::test]
+async fn it_erases_the_accounts_phones_and_alert_preferences() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("push.json");
+    let hub = Arc::new(cua_push::PushHub::new(
+        cua_push::Registry::open(&file).unwrap(),
+        Arc::new(cua_push::MockProvider::new()),
+    ));
+    for sub in [ADA, BOB] {
+        hub.registry
+            .register(
+                sub,
+                &format!("dev_{sub}"),
+                cua_push::Platform::Ios,
+                &sub.replace('-', "0").repeat(4),
+                "ai.cua.spaces.mobile",
+                false,
+                "phone",
+                None,
+                "en",
+                true,
+            )
+            .unwrap();
+    }
+    let relay = Relay::new(RelayConfig {
+        push: Some(cua_relay::push_api::PushConfig::new(hub.clone())),
+        ..config(&issuer, dir.path(), Some(INTERNAL))
+    });
+    let base = serve(&relay).await;
+    let (s, v) = erase_on(&base, ADA, &[], Some(INTERNAL)).await;
+    assert_eq!((s, &v["push"]), (StatusCode::OK, &json!(true)), "{v}");
+    assert!(hub.registry.phones(ADA).is_empty());
+    assert_eq!(hub.registry.phones(BOB).len(), 1);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(ADA));
+    let (s, v) = erase_on(&base, ADA, &[], Some(INTERNAL)).await;
+    assert_eq!((s, &v["push"]), (StatusCode::OK, &json!(false)), "{v}");
 }

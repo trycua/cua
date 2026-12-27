@@ -305,6 +305,7 @@ impl SessionClaims {
             email: self.email.clone(),
             name: self.name.clone(),
             auth_time: self.auth_time,
+            issued_at: None,
             mfa: self.mfa,
             azp: None,
             orgs: self
@@ -1024,6 +1025,7 @@ mod tests {
             email: Some("ada@example.com".into()),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: vec![OrgClaim {

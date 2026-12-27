@@ -1496,6 +1496,7 @@ mod tests {
             email: Some(email.into()),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),

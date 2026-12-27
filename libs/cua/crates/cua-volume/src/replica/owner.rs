@@ -284,8 +284,11 @@ impl Inner {
     /// Waits up to `ack_wait` for enough copies of `pos`; the write never
     /// fails because a machine is away.
     pub(super) async fn wait_durable(&self, pos: Pos) -> (usize, bool) {
-        let deadline = Instant::now() + self.cfg.ack_wait;
+        // Tokio's clock, the one the sleep below runs on, so that a test can
+        // pause both.
+        let deadline = tokio::time::Instant::now() + self.cfg.ack_wait;
         let mut rx = self.acks.subscribe();
+        let mut waited = false;
         loop {
             let (copies, want, possible) = {
                 let st = self.st.lock().await;
@@ -300,7 +303,7 @@ impl Inner {
             if want < 2 || possible < want {
                 return (copies, false);
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
                 // Whoever did not answer in time is not waited for again
                 // until it answers.
@@ -314,6 +317,10 @@ impl Inner {
                     }
                 }
                 return (copies, false);
+            }
+            if !waited {
+                waited = true;
+                self.ack_waits.fetch_add(1, Ordering::Relaxed);
             }
             tokio::select! {
                 _ = rx.changed() => {}

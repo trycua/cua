@@ -1212,6 +1212,7 @@ trait AxGatherOps {
         ax_target: u32,
     ) -> Vec<WindowServerRow>;
     fn screen_locked_cached(&mut self) -> bool;
+    fn screen_locked_if_cached(&mut self) -> Option<bool>;
     fn screen_locked_fresh_bounded(&mut self, timeout: Duration) -> Option<bool>;
     fn locked_on_screen_siblings(&mut self, window_id: u32) -> Option<usize>;
 }
@@ -1487,6 +1488,10 @@ impl AxGatherOps for LiveAxGatherOps {
         crate::session::screen_locked()
     }
 
+    fn screen_locked_if_cached(&mut self) -> Option<bool> {
+        crate::session::screen_locked_if_cached()
+    }
+
     fn screen_locked_fresh_bounded(&mut self, timeout: Duration) -> Option<bool> {
         crate::session::screen_locked_fresh_bounded(timeout)
     }
@@ -1731,19 +1736,27 @@ fn gather_ax_background_facts_with<O: AxGatherOps>(
             !app_unresponsive && !ax_timed_out && (count_locked_siblings || target.is_none());
         false
     } else if count_locked_siblings {
-        let budget = remaining_for_lock(ops.now());
-        if budget.is_zero() && ax_timed_out {
-            // AX already exhausted the shared deadline; leave `lock_probe_timed_out`
-            // false so callers attribute the fail-closed refusal to `ax_timeout`
-            // (with `advice: None`) rather than an unattempted lock probe.
+        if !app_unresponsive && target.is_some() && ops.screen_locked_if_cached() == Some(false) {
+            // Reuse a fresh, notification-backed unlocked observation when AX
+            // confirmed the target window is present and responsive, avoiding an
+            // uncached `CGSessionCopyCurrentDictionary` probe on a tight post-AX
+            // deadline under WindowServer contention.
             false
         } else {
-            set_phase(phase, GATE_PHASE_SESSION_LOCK);
-            match probe_bounded(ops, budget) {
-                Some(locked) => locked,
-                None => {
-                    lock_probe_timed_out = true;
-                    false
+            let budget = remaining_for_lock(ops.now());
+            if budget.is_zero() && ax_timed_out {
+                // AX already exhausted the shared deadline; leave `lock_probe_timed_out`
+                // false so callers attribute the fail-closed refusal to `ax_timeout`
+                // (with `advice: None`) rather than an unattempted lock probe.
+                false
+            } else {
+                set_phase(phase, GATE_PHASE_SESSION_LOCK);
+                match probe_bounded(ops, budget) {
+                    Some(locked) => locked,
+                    None => {
+                        lock_probe_timed_out = true;
+                        false
+                    }
                 }
             }
         }
@@ -2732,153 +2745,178 @@ mod tests {
         );
     }
 
+    struct FakeOps {
+        now: std::time::Instant,
+        chromium: super::ChromiumEnablement,
+        chromium_calls: usize,
+        list_result: Option<Result<Vec<u32>, super::AxListError>>,
+        list_calls: usize,
+        id_stop: Option<crate::ax::responsiveness::AxIpcStop>,
+        ancestry_stop: Option<crate::ax::responsiveness::AxIpcStop>,
+        advance_on_hidden: std::time::Duration,
+        hidden_calls: usize,
+        focused_calls: usize,
+        focused: Option<u32>,
+        cancel_on_focused: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        owning_calls: usize,
+        lock_fresh: Option<bool>,
+        lock_fresh_calls: usize,
+        lock_cached: bool,
+        lock_cached_calls: usize,
+        lock_if_cached_calls: usize,
+        lock_cache: crate::event_cache::EventCache<()>,
+        sheets: Vec<(u32, Vec<u32>)>,
+    }
+
+    impl FakeOps {
+        fn new(now: std::time::Instant) -> Self {
+            Self {
+                now,
+                chromium: super::ChromiumEnablement::Immediate,
+                chromium_calls: 0,
+                list_result: Some(Ok(vec![10])),
+                list_calls: 0,
+                id_stop: None,
+                ancestry_stop: None,
+                advance_on_hidden: std::time::Duration::ZERO,
+                hidden_calls: 0,
+                focused_calls: 0,
+                focused: Some(10),
+                cancel_on_focused: None,
+                owning_calls: 0,
+                lock_fresh: Some(false),
+                lock_fresh_calls: 0,
+                lock_cached: false,
+                lock_cached_calls: 0,
+                lock_if_cached_calls: 0,
+                lock_cache: crate::event_cache::EventCache::new(),
+                sheets: Vec::new(),
+            }
+        }
+    }
+
+    impl super::AxGatherOps for FakeOps {
+        type Window = u32;
+        fn now(&self) -> std::time::Instant {
+            self.now
+        }
+        fn has_app(&self) -> bool {
+            true
+        }
+        fn ensure_chromium(&mut self, _: Option<std::time::Instant>) -> super::ChromiumEnablement {
+            self.chromium_calls += 1;
+            match &self.chromium {
+                super::ChromiumEnablement::Stopped(s) => super::ChromiumEnablement::Stopped(*s),
+                _ => super::ChromiumEnablement::Immediate,
+            }
+        }
+        fn list_windows(
+            &mut self,
+            _: Option<std::time::Instant>,
+        ) -> Result<Vec<u32>, super::AxListError> {
+            self.list_calls += 1;
+            self.list_result.take().unwrap_or_else(|| Ok(Vec::new()))
+        }
+        fn read_window_id(
+            &mut self,
+            w: &u32,
+            _: Option<std::time::Instant>,
+        ) -> Result<Option<u32>, crate::ax::responsiveness::AxIpcStop> {
+            if let Some(s) = self.id_stop {
+                return Err(s);
+            }
+            Ok(Some(*w))
+        }
+        fn read_minimized(
+            &mut self,
+            _: &u32,
+            _: Option<std::time::Instant>,
+        ) -> Result<Option<bool>, crate::ax::responsiveness::AxIpcStop> {
+            Ok(Some(false))
+        }
+        fn full_union(
+            &mut self,
+            _: Result<Vec<(u32, Option<Option<u32>>)>, crate::ax::bindings::AXError>,
+            _: Option<std::time::Instant>,
+        ) -> (Vec<(u32, Option<u32>)>, bool, Option<u32>) {
+            (Vec::new(), true, None)
+        }
+        fn windows_with_sheets(&mut self, _: Option<std::time::Instant>) -> Vec<(u32, Vec<u32>)> {
+            self.sheets.clone()
+        }
+        fn read_app_hidden(
+            &mut self,
+            _: Option<std::time::Instant>,
+        ) -> Result<Option<bool>, crate::ax::responsiveness::AxIpcStop> {
+            self.hidden_calls += 1;
+            self.now += self.advance_on_hidden;
+            Ok(Some(false))
+        }
+        fn read_element_ancestry(
+            &mut self,
+            _: Option<std::time::Instant>,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<ElementAncestry, crate::ax::responsiveness::AxIpcStop> {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(crate::ax::responsiveness::AxIpcStop::Timeout);
+            }
+            if let Some(stop) = self.ancestry_stop {
+                return Err(stop);
+            }
+            Ok(ElementAncestry::ProvenDescendant)
+        }
+        fn read_focused_window(
+            &mut self,
+            _: Option<std::time::Instant>,
+        ) -> Result<Option<u32>, crate::ax::responsiveness::AxIpcStop> {
+            self.focused_calls += 1;
+            if let Some(cancel) = &self.cancel_on_focused {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(self.focused)
+        }
+        fn owning_window_id(
+            &mut self,
+            w: &u32,
+            _: Option<std::time::Instant>,
+        ) -> Option<super::AxWindowId> {
+            self.owning_calls += 1;
+            Some(super::AxWindowId::window(*w))
+        }
+        fn ax_mapped_window_rows(
+            &mut self,
+            _: &[super::AxWindowRecord],
+            _: u32,
+        ) -> Vec<super::WindowServerRow> {
+            Vec::new()
+        }
+        fn screen_locked_cached(&mut self) -> bool {
+            self.lock_cached_calls += 1;
+            self.lock_cached
+        }
+        fn screen_locked_if_cached(&mut self) -> Option<bool> {
+            self.lock_if_cached_calls += 1;
+            let now = self.now;
+            crate::session::screen_locked_if_cached_with(
+                &self.lock_cache,
+                crate::session::SCREEN_LOCK_CACHE_TTL,
+                || now,
+            )
+        }
+        fn screen_locked_fresh_bounded(&mut self, _: std::time::Duration) -> Option<bool> {
+            self.lock_fresh_calls += 1;
+            self.lock_fresh
+        }
+        fn locked_on_screen_siblings(&mut self, _: u32) -> Option<usize> {
+            Some(0)
+        }
+    }
+
     #[test]
     fn gather_ax_within_enforces_deadline_cfequal_and_bounded_lock_probe() {
-        use super::{
-            gather_ax_background_facts_with, AxGatherOps, AxListError, AxWindowId, AxWindowRecord,
-            ChromiumEnablement, WindowServerRow,
-        };
+        use super::{gather_ax_background_facts_with, AxWindowId, ChromiumEnablement};
         use crate::ax::responsiveness::AxIpcStop;
         use std::time::{Duration, Instant};
-
-        struct FakeOps {
-            now: Instant,
-            chromium: ChromiumEnablement,
-            chromium_calls: usize,
-            list_result: Option<Result<Vec<u32>, AxListError>>,
-            list_calls: usize,
-            id_stop: Option<AxIpcStop>,
-            ancestry_stop: Option<AxIpcStop>,
-            advance_on_hidden: Duration,
-            hidden_calls: usize,
-            focused_calls: usize,
-            focused: Option<u32>,
-            owning_calls: usize,
-            lock_fresh: Option<bool>,
-            lock_fresh_calls: usize,
-            lock_cached: bool,
-            lock_cached_calls: usize,
-            sheets: Vec<(u32, Vec<u32>)>,
-        }
-
-        impl FakeOps {
-            fn new(now: Instant) -> Self {
-                Self {
-                    now,
-                    chromium: ChromiumEnablement::Immediate,
-                    chromium_calls: 0,
-                    list_result: Some(Ok(vec![10])),
-                    list_calls: 0,
-                    id_stop: None,
-                    ancestry_stop: None,
-                    advance_on_hidden: Duration::ZERO,
-                    hidden_calls: 0,
-                    focused_calls: 0,
-                    focused: Some(10),
-                    owning_calls: 0,
-                    lock_fresh: Some(false),
-                    lock_fresh_calls: 0,
-                    lock_cached: false,
-                    lock_cached_calls: 0,
-                    sheets: Vec::new(),
-                }
-            }
-        }
-
-        impl AxGatherOps for FakeOps {
-            type Window = u32;
-            fn now(&self) -> Instant {
-                self.now
-            }
-            fn has_app(&self) -> bool {
-                true
-            }
-            fn ensure_chromium(&mut self, _: Option<Instant>) -> ChromiumEnablement {
-                self.chromium_calls += 1;
-                match &self.chromium {
-                    ChromiumEnablement::Stopped(s) => ChromiumEnablement::Stopped(*s),
-                    _ => ChromiumEnablement::Immediate,
-                }
-            }
-            fn list_windows(&mut self, _: Option<Instant>) -> Result<Vec<u32>, AxListError> {
-                self.list_calls += 1;
-                self.list_result.take().unwrap_or_else(|| Ok(Vec::new()))
-            }
-            fn read_window_id(
-                &mut self,
-                w: &u32,
-                _: Option<Instant>,
-            ) -> Result<Option<u32>, AxIpcStop> {
-                if let Some(s) = self.id_stop {
-                    return Err(s);
-                }
-                Ok(Some(*w))
-            }
-            fn read_minimized(
-                &mut self,
-                _: &u32,
-                _: Option<Instant>,
-            ) -> Result<Option<bool>, AxIpcStop> {
-                Ok(Some(false))
-            }
-            fn full_union(
-                &mut self,
-                _: Result<Vec<(u32, Option<Option<u32>>)>, crate::ax::bindings::AXError>,
-                _: Option<Instant>,
-            ) -> (Vec<(u32, Option<u32>)>, bool, Option<u32>) {
-                (Vec::new(), true, None)
-            }
-            fn windows_with_sheets(&mut self, _: Option<Instant>) -> Vec<(u32, Vec<u32>)> {
-                self.sheets.clone()
-            }
-            fn read_app_hidden(&mut self, _: Option<Instant>) -> Result<Option<bool>, AxIpcStop> {
-                self.hidden_calls += 1;
-                self.now += self.advance_on_hidden;
-                Ok(Some(false))
-            }
-            fn read_element_ancestry(
-                &mut self,
-                _: Option<Instant>,
-                cancel: Option<&std::sync::atomic::AtomicBool>,
-            ) -> Result<ElementAncestry, AxIpcStop> {
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                    return Err(AxIpcStop::Timeout);
-                }
-                if let Some(stop) = self.ancestry_stop {
-                    return Err(stop);
-                }
-                Ok(ElementAncestry::ProvenDescendant)
-            }
-            fn read_focused_window(
-                &mut self,
-                _: Option<Instant>,
-            ) -> Result<Option<u32>, AxIpcStop> {
-                self.focused_calls += 1;
-                Ok(self.focused)
-            }
-            fn owning_window_id(&mut self, w: &u32, _: Option<Instant>) -> Option<AxWindowId> {
-                self.owning_calls += 1;
-                Some(AxWindowId::window(*w))
-            }
-            fn ax_mapped_window_rows(
-                &mut self,
-                _: &[AxWindowRecord],
-                _: u32,
-            ) -> Vec<WindowServerRow> {
-                Vec::new()
-            }
-            fn screen_locked_cached(&mut self) -> bool {
-                self.lock_cached_calls += 1;
-                self.lock_cached
-            }
-            fn screen_locked_fresh_bounded(&mut self, _: Duration) -> Option<bool> {
-                self.lock_fresh_calls += 1;
-                self.lock_fresh
-            }
-            fn locked_on_screen_siblings(&mut self, _: u32) -> Option<usize> {
-                Some(0)
-            }
-        }
 
         // Legacy wrapper returns fail-closed facts for an invalid pid.
         let (invalid_ax, invalid_focus) =
@@ -3077,5 +3115,329 @@ mod tests {
         assert_eq!(out.ipc_stop, Some(AxIpcStop::Timeout));
         assert!(out.ax.screen_locked);
         assert!(!out.lock_probe_timed_out);
+    }
+
+    #[test]
+    fn count_locked_siblings_reuses_fresh_unlocked_cache_and_probes_fail_closed_otherwise() {
+        use super::gather_ax_background_facts_with;
+        use crate::ax::responsiveness::AxIpcStop;
+        use crate::session::SCREEN_LOCK_CACHE_TTL;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let seeded_at = Instant::now();
+
+        // 1. Fresh unlocked notification-backed cache (age = 10 s < 60 s) skips
+        //    `screen_locked_fresh_bounded` even when the remaining budget is tight
+        //    and a live probe would time out.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        ops.lock_fresh = None;
+        let phase = AtomicU8::new(super::GATE_PHASE_INIT);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(11)),
+            None,
+            Some(&phase),
+        );
+        assert_eq!(ops.lock_if_cached_calls, 1);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert_eq!(ops.lock_cached_calls, 0);
+        assert!(!out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+        assert_eq!(out.ax.locked_on_screen_siblings, None);
+        assert_eq!(phase.load(Ordering::Acquire), super::GATE_PHASE_AX);
+
+        // 1b. Fresh unlocked cache also succeeds without a spurious lock timeout
+        //     when AX finished right at the shared deadline (zero remaining budget).
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        ops.advance_on_hidden = Duration::from_secs(2);
+        ops.lock_fresh = None;
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_if_cached_calls, 1);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert!(!out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+
+        // 2. After lock-state notification invalidation, `screen_locked_fresh_bounded`
+        //    is invoked fail-closed.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        ops.lock_cache.invalidate();
+        ops.lock_fresh = Some(true);
+        let phase = AtomicU8::new(super::GATE_PHASE_INIT);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            Some(&phase),
+        );
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+        assert_eq!(out.ax.locked_on_screen_siblings, Some(0));
+        assert_eq!(
+            phase.load(Ordering::Acquire),
+            super::GATE_PHASE_WINDOWSERVER
+        );
+
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        ops.lock_cache.invalidate();
+        ops.lock_fresh = None;
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(!out.ax.screen_locked);
+        assert!(out.lock_probe_timed_out);
+
+        // 3. Expired cache (age >= SCREEN_LOCK_CACHE_TTL) invokes `screen_locked_fresh_bounded`
+        //    fail-closed.
+        for age in [
+            SCREEN_LOCK_CACHE_TTL,
+            SCREEN_LOCK_CACHE_TTL + Duration::from_secs(1),
+        ] {
+            let now = seeded_at + age;
+            let mut ops = FakeOps::new(now);
+            ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+            ops.lock_fresh = None;
+            let out = gather_ax_background_facts_with(
+                &mut ops,
+                42,
+                10,
+                false,
+                false,
+                true,
+                Some(now + Duration::from_secs(2)),
+                None,
+                None,
+            );
+            assert_eq!(ops.lock_fresh_calls, 1, "age={age:?}");
+            assert!(!out.ax.screen_locked, "age={age:?}");
+            assert!(out.lock_probe_timed_out, "age={age:?}");
+        }
+
+        // 4. Observer NOT installed invokes `screen_locked_fresh_bounded` fail-closed
+        //    even when a fresh unlocked entry is present.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(false, Some(((), seeded_at)));
+        ops.lock_fresh = None;
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(!out.ax.screen_locked);
+        assert!(out.lock_probe_timed_out);
+
+        // 5. After a live locked probe (`refresh(|| None)` clears the prior
+        //    unlocked entry because `EventCache<()>` never stores `locked`),
+        //    `screen_locked_fresh_bounded` runs live for lock-shield recovery.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        assert_eq!(ops.lock_cache.refresh(|| None), None);
+        ops.lock_fresh = Some(false);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(!out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+
+        // 6. Empty cache with observer installed invokes `screen_locked_fresh_bounded`.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, None);
+        ops.lock_fresh = None;
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(out.lock_probe_timed_out);
+
+        // 7. Degraded AX (`target.is_none()` or `app_unresponsive`) bypasses a fresh
+        //    unlocked cache and probes live fail-closed.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        ops.list_result = Some(Ok(vec![]));
+        ops.lock_fresh = Some(true);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_if_cached_calls, 0);
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        ops.id_stop = Some(AxIpcStop::AppUnresponsive);
+        ops.lock_fresh = Some(true);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_if_cached_calls, 0);
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(out.ax.app_unresponsive);
+        assert!(out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+
+        // 8. Cancelled caller stays fail-closed without reading the cache or probing.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        let cancel = AtomicBool::new(true);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            Some(&cancel),
+            None,
+        );
+        assert_eq!(ops.lock_if_cached_calls, 0);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert!(!out.ax.screen_locked);
+        assert_eq!(out.ipc_stop, Some(AxIpcStop::Timeout));
+
+        // 8b. Post-AX cancellation (where `target.is_some()` and `cancel` flips
+        //     `true` once AX finishes) skips both the cache and live probe and
+        //     marks `lock_probe_timed_out = true` fail-closed.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        ops.cancel_on_focused = Some(Arc::clone(&cancel));
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            Some(&cancel),
+            None,
+        );
+        assert_eq!(ops.focused_calls, 1);
+        assert!(out.ax.ax_window_present);
+        assert!(!out.ax.app_unresponsive);
+        assert_eq!(out.ipc_stop, None);
+        assert_eq!(ops.lock_if_cached_calls, 0);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert!(!out.ax.screen_locked);
+        assert!(out.lock_probe_timed_out);
+
+        // 9. After a live locked probe clears the cache, a timed-out live probe
+        //    sets `lock_probe_timed_out` fail-closed.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        assert_eq!(ops.lock_cache.refresh(|| None), None);
+        ops.lock_fresh = None;
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(!out.ax.screen_locked);
+        assert!(out.lock_probe_timed_out);
+
+        // 10. Clock regression (`now < seeded_at`) fails closed and probes live.
+        let mut ops = FakeOps::new(seeded_at);
+        ops.lock_cache
+            .seed_for_test(true, Some(((), seeded_at + Duration::from_secs(1))));
+        ops.lock_fresh = None;
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(2)),
+            None,
+            None,
+        );
+        assert_eq!(ops.lock_if_cached_calls, 1);
+        assert_eq!(ops.lock_fresh_calls, 1);
+        assert!(!out.ax.screen_locked);
+        assert!(out.lock_probe_timed_out);
     }
 }

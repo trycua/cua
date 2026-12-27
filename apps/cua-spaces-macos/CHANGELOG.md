@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.45.27](https://github.com/trycua/cua/compare/cua-spaces-v0.45.26...cua-spaces-v0.45.27) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-cluster:** use portable PCI fixture dir names in sysinfo test ([#10611](https://github.com/trycua/cua/issues/10611)) ([ed1651e](https://github.com/trycua/cua/commit/ed1651ec84dbf3780a24e9c22a2add2c85c5ed8a)), closes [#6744](https://github.com/trycua/cua/issues/6744)
+* **cua-spaces:** list agent runs without starting a process ([#10605](https://github.com/trycua/cua/issues/10605)) ([ce8d0dc](https://github.com/trycua/cua/commit/ce8d0dc4dcf1454bd52b59fdef205e8c38a8a8e2)), closes [#10341](https://github.com/trycua/cua/issues/10341)
+* **cua-spaces:** report real unreachable cause instead of missing cua-spacesd ([#10609](https://github.com/trycua/cua/issues/10609)) ([c59eef9](https://github.com/trycua/cua/commit/c59eef9ecf7db2a0edf806c9db6cbb01d9d26569)), closes [#6339](https://github.com/trycua/cua/issues/6339)
+* **spaces-macos:** bundle cua 0.35.13 in Cua Spaces ([#10610](https://github.com/trycua/cua/issues/10610)) ([e98ae2d](https://github.com/trycua/cua/commit/e98ae2dfa2b055c1c4591db6405977d8a819b784))
+
 ## [0.45.26](https://github.com/trycua/cua/compare/cua-spaces-v0.45.25...cua-spaces-v0.45.26) (2026-12-27)
 
 

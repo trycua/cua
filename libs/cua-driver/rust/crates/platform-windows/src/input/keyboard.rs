@@ -976,6 +976,9 @@ pub fn send_text_synthesized_paced_after_focus(
     with_confirmed_foreground(target, "text delivery", focus, |w, att, ft, turn| unsafe {
         let mut sends = foreground_events(&units, att.is_some())?;
         if let Some(att) = att {
+            // Restoring focus later relies on the exact window; direct
+            // foreground input may follow the target into a window it opens.
+            let exact = !cua_driver_core::desktop_state::DesktopMode::foreground();
             for (k, events) in sends.enumerate() {
                 w.validate(|| {
                     let actual = GetForegroundWindow();
@@ -989,6 +992,16 @@ pub fn send_text_synthesized_paced_after_focus(
                                 remaining = n - k,
                             ),
                         ));
+                    }
+                    // Its `Open` can arrive before its `Focus`.
+                    if exact && actual != att.foreground {
+                        return Err(ForegroundError::Changed(format!(
+                            "focus moved to another window of the target: {label}; {k} of {n} \
+                             text units were read and the remaining {remaining} were not sent.",
+                            label = window_label(actual),
+                            remaining = n - k,
+                        ))
+                        .into());
                     }
                     Ok(())
                 })?;
@@ -1330,6 +1343,8 @@ enum UnitRead {
 /// queue leaves it without a focus window, so keys and the activation itself
 /// wait on this thread, which never reads input.
 struct InputQueueAttachment {
+    /// The window confirmed in front right before attaching.
+    foreground: HWND,
     own_thread: u32,
     target_thread: u32,
     serviced: std::cell::Cell<u32>,
@@ -1484,6 +1499,7 @@ impl InputQueueAttachment {
         unsafe { AttachThreadInput(own_thread, target_thread, true) }
             .as_bool()
             .then(|| Self {
+                foreground,
                 own_thread,
                 target_thread,
                 serviced: std::cell::Cell::new(0),

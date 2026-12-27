@@ -77,7 +77,11 @@ Each action writes to `turn-NNNNN/` (five-digit zero-padded counter):
   dispatch, such as a click with an unknown or expired `capture_id`, the
   state walk is skipped and the state is recorded as `not_applicable` with
   the classification `action_refused_before_dispatch`. Pass
-  `include_accessibility_tree: false` to record without state.
+  `include_accessibility_tree: false` to record without state. On macOS a
+  native table, list or outline that reports which rows are in view shows
+  only those, even when the action targeted another row. A closing line of
+  `tree_markdown` counts the rows left out, and `truncated` stays `false`
+  for them.
 - `before.png` and `after.png`: target-window images immediately before
   and after the action. Window capture remains scoped to the target when
   another window covers it.

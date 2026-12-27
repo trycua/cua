@@ -48,15 +48,19 @@ impl EvidenceSource for Native {
             Some(w) => u32::try_from(w).ok()?,
             None => crate::windows::resolve_main_window_id(pid).ok()?,
         };
-        let result = crate::ax::tree::walk_tree_budgeted(
+        let owner = crate::windows::resolve_window_owner(pid, resolved_wid);
+        let result = crate::ax::tree::walk_tree_reaching(
             pid,
-            Some(resolved_wid),
+            Some((resolved_wid, owner)),
             None,
             crate::ax::tree::DEFAULT_MAX_DEPTH,
             cua_driver_core::walk_budget::WalkBudget::new(
                 budget.timeout_ms,
                 crate::ax::tree::DEFAULT_MAX_ELEMENTS,
             ),
+            // The rows in view, like an ordinary `get_window_state` read.
+            false,
+            crate::ax::tree::WalkPacing::Snapshot,
         );
         let element_count = result
             .nodes

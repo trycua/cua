@@ -718,6 +718,7 @@ impl super::backend::Native {
         // AX addressing names one exact editable. Try this focus-free route
         // before native Wayland keyboard injection, which can only target the
         // compositor's globally focused surface.
+        let mut terminal = false;
         if let Some(element) = token.clone() {
             let text_at = text.clone();
             let target = element.clone();
@@ -750,7 +751,7 @@ impl super::backend::Native {
                 Err(error) => {
                     // VTE has no EditableText, so this write always fails there.
                     // The terminal route below reaches the named widget.
-                    let terminal = !crate::wayland::is_wayland()
+                    terminal = !crate::wayland::is_wayland()
                         && element.observed.role.eq_ignore_ascii_case("terminal")
                         && is_terminal_target(pid, xid).await;
                     if let Some(result) =
@@ -866,7 +867,9 @@ impl super::backend::Native {
         // Try pty-master injection first (most reliable), then XTest key
         // synthesis. Either way the structured response reports
         // `path: "key_events"` so callers can verify the route taken.
-        if is_terminal_target(pid, xid).await {
+        // A named terminal keeps its first answer: a second lookup that failed
+        // would send the text on to the untargeted routes.
+        if terminal || is_terminal_target(pid, xid).await {
             let text_len = text.chars().count();
             let text_t = text.clone();
             let foreground = delivery.is_foreground();

@@ -142,10 +142,10 @@ export const PAGES: PageSpec[] = [
     slug: 'env-process',
     title: 'Processes and files',
     description:
-      'cua.env.v1 ProcessService and FilesystemService: guest processes, and stat, list, watch, read, chunked upload and signed URLs.',
+      'cua.env.v1 ProcessService, AgentRunsService and FilesystemService: guest processes, agent run records, and stat, list, watch, read, chunked upload and signed URLs.',
     intro:
-      'Detached, reattachable guest processes with PTY support and bounded scrollback; file and directory operations, watchers, chunked transfers and signed HTTP URLs.',
-    files: ['cua/env/v1/process.proto', 'cua/env/v1/filesystem.proto'],
+      'Detached, reattachable guest processes with PTY support and bounded scrollback; the records of agent runs, read without starting a process; file and directory operations, watchers, chunked transfers and signed HTTP URLs.',
+    files: ['cua/env/v1/process.proto', 'cua/env/v1/agent_runs.proto', 'cua/env/v1/filesystem.proto'],
   },
   {
     slug: 'env-computer',

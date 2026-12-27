@@ -37,6 +37,10 @@ pub const PROCESS_START_DEADLINE: Duration = Duration::from_secs(30);
 const READ_AHEAD_BYTES: usize = 8 * 1024 * 1024;
 /// Contiguous output of one stream is merged into events of at most this size.
 const MERGE_BYTES: usize = 1024 * 1024;
+/// Pages of agent runs read in one listing at most.
+const MAX_RUN_PAGES: usize = 100;
+/// Agent runs kept from one listing at most; more than cua-spacesd serves.
+const MAX_RUN_RECORDS: usize = 50_000;
 
 /// A command to run. No shell is involved unless [`Command::shell`] is used.
 #[derive(Clone, Debug, Default)]
@@ -1110,6 +1114,47 @@ impl SpacesdClient {
             .await?
             .into_inner()
             .processes)
+    }
+
+    /// The records of every agent run on the computer, by run id, read
+    /// without starting a process there (`AgentRunsService`). `None` when
+    /// its cua-spacesd answers `UNIMPLEMENTED`: it predates the service, or
+    /// cannot read the records itself. A listing that never ends is an
+    /// [`Error::Protocol`].
+    pub async fn agent_run_records(&self) -> Result<Option<Vec<pb::AgentRunRecord>>> {
+        let mut runs = Vec::new();
+        let mut after = String::new();
+        for _ in 0..MAX_RUN_PAGES {
+            let page = self
+                .retry_policy()
+                .run(|_| async {
+                    let request = pb::ListAgentRunsRequest {
+                        after_run_id: after.clone(),
+                    };
+                    match self.agent_runs().list_agent_runs(request).await {
+                        Ok(page) => Ok(Some(page.into_inner())),
+                        Err(e) if e.code() == tonic::Code::Unimplemented => Ok(None),
+                        Err(e) => Err(e.into()),
+                    }
+                })
+                .await?;
+            let Some(page) = page else { return Ok(None) };
+            runs.extend(page.runs);
+            if runs.len() > MAX_RUN_RECORDS {
+                return Err(Error::Protocol(format!(
+                    "the server listed more than {MAX_RUN_RECORDS} agent runs"
+                )));
+            }
+            // Ids only go up, so a server that repeats a page cannot keep
+            // this going.
+            if page.next_run_id <= after {
+                return Ok(Some(runs));
+            }
+            after = page.next_run_id;
+        }
+        Err(Error::Protocol(format!(
+            "the server's list of agent runs did not end after {MAX_RUN_PAGES} pages"
+        )))
     }
 }
 

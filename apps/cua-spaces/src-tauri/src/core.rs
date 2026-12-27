@@ -1557,7 +1557,7 @@ impl AppCore {
         space: &str,
     ) -> CmdResult<Vec<crate::agents::SpaceAgentRun>> {
         let s = self.space(space).await?;
-        let runs = s.agents().await.map_err(msg)?.list().await.map_err(msg)?;
+        let runs = s.agent_runs().await.map_err(msg)?;
         Ok(runs.iter().map(crate::agents::space_agent_run).collect())
     }
 

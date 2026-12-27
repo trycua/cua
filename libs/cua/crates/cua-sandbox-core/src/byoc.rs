@@ -622,8 +622,9 @@ pub struct CloudSweepItem {
     /// The resource.
     #[serde(flatten)]
     pub resource: CloudResource,
-    /// `delete` (dry run), `deleted`, `keep`, `forget`, `forgotten` or
-    /// `failed`.
+    /// `delete` (dry run), `deleted`, `keep`, `forget`, `forgotten`,
+    /// `failed`, or `untracked` (the automatic sweep only: a machine no
+    /// record accounts for, left running).
     pub action: String,
     /// Why.
     #[serde(default)]
@@ -894,9 +895,10 @@ pub trait CloudManager: Send + Sync + 'static {
     async fn cordon_host(&self, _name: &str, _cordoned: bool) -> Result<()> {
         Err(not_built())
     }
-    /// The automatic sweep the daemon schedules: deletes what
-    /// `cloud_sweep` with `dry_run: false` (and not `all`) deletes, in
-    /// every connected cloud; one failing cloud does not stop the others.
+    /// The automatic sweep the daemon schedules: deletes what has expired
+    /// and what a failed create left, in every connected cloud; one failing
+    /// cloud does not stop the others. A machine that has not expired is
+    /// never deleted for having no record; only `cloud_sweep` does that.
     async fn auto_sweep(&self) -> Result<CloudSweepReport>;
 
     /// `cloud_audit`: the newest `limit` lines of the audit log, newest

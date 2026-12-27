@@ -192,9 +192,18 @@ impl CloudSandboxes {
     async fn rollback(&self, conn: &Connection, owner: &str, made: &[Resource], machine: &str) {
         for r in made {
             if r.id.is_empty() {
-                let listed = self.api.list_owned(conn, owner).await.unwrap_or_default();
-                if !listed.iter().any(|x| x.name == r.name) {
-                    let _ = self.store.forget(r);
+                // An error can hide a machine that was made: unless the
+                // cloud says there is none, the record stays, marked for the
+                // sweeper.
+                let ended = match self.api.list_owned(conn, owner).await {
+                    Ok(listed) if !listed.iter().any(|x| x.name == r.name) => self.store.forget(r),
+                    _ => self
+                        .store
+                        .modify(r, |x| x.state = "failed".into())
+                        .map(|_| ()),
+                };
+                if let Err(e) = ended {
+                    tracing::warn!(name = %r.name, "failed create still recorded as pending: {e}");
                 }
                 continue;
             }
@@ -577,6 +586,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 return Err(e);
             }
         };
+        let pending = rec.clone();
         let mut all = Vec::new();
         for (i, r) in made.into_iter().enumerate() {
             let r = if i == 0 {
@@ -587,15 +597,31 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             } else {
                 r
             };
-            self.store.record(r.clone()).map_err(Self::io)?;
+            all.push(r);
+        }
+        if let Err(e) = self.store.commit(&pending, all.clone()) {
             self.store.audit(audit::of_resource(
                 "resource_created",
-                &r,
+                &rec,
+                "user",
+                "failed",
+                &e.to_string(),
+            ));
+            return Err(Error::Cloud(format!(
+                "{} created {}, but cua could not save its record ({e}). It is running and still \
+                 recorded as being created: `cua cloud sweep` lists it",
+                self.api.title(),
+                rec.id
+            )));
+        }
+        for r in &all {
+            self.store.audit(audit::of_resource(
+                "resource_created",
+                r,
                 "user",
                 "ok",
                 "the cloud created it",
             ));
-            all.push(r);
         }
         // 4. The guest boots and joins the relay.
         let budget = spec.timeout.max(ONLINE_WAIT);
@@ -733,12 +759,14 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
     async fn stop(&self, id: &str) -> Result<()> {
         let conn = self.connection()?;
         let owner = self.store.owner_id().map_err(Self::io)?;
-        let mut rec = self
+        let rec = self
             .record_of(id)?
             .ok_or_else(|| Error::NotFound(format!("{}:{id}", self.api.name())))?;
         self.api.stop(&conn, &rec, &owner).await?;
-        rec.state = "stopped".into();
-        self.store.record(rec).map_err(Self::io)
+        self.store
+            .modify(&rec, |x| x.state = "stopped".into())
+            .map(|_| ())
+            .map_err(Self::io)
     }
 
     async fn start(&self, id: &str) -> Result<ProviderInstance> {
@@ -754,7 +782,9 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 .await?;
         }
         rec.state = "running".into();
-        self.store.record(rec.clone()).map_err(Self::io)?;
+        self.store
+            .modify(&rec, |x| x.state = "running".into())
+            .map_err(Self::io)?;
         Ok(self.instance(&rec, Status::Running, &conn))
     }
 }

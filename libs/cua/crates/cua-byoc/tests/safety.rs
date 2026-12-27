@@ -314,6 +314,90 @@ async fn one_automatic_pass_deletes_only_what_sweep_delete_would() {
 }
 
 #[tokio::test]
+async fn an_automatic_pass_leaves_a_running_machine_that_lost_its_record() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    let t = model::now();
+    let old = t - 2 * 3600;
+    let tags = |space: &str, expires: u64| model::tags(&owner, space, "", expires);
+    let record = |id: &str, name: &str, space: &str, state: &str| {
+        store
+            .record(Resource {
+                provider: "aws".into(),
+                id: id.into(),
+                name: name.into(),
+                resource_type: "instance".into(),
+                sandbox: format!("aws:{space}"),
+                state: state.into(),
+                created: old,
+                expires: t + 3600,
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    // No record at all; a record that never got past pending; a create
+    // known to have failed; and one whose time is over.
+    put(&w, "i-lost", tags("lost", t + 3600), old);
+    put(&w, "i-half", tags("half", t + 3600), old);
+    record("", "i-half", "half", "pending");
+    put(&w, "i-failed", tags("failed", t + 3600), old);
+    record("i-failed", "i-failed", "failed", "failed");
+    put(&w, "i-expired", tags("expired", t - 1), old);
+
+    for pass in 1..=2 {
+        let r = clouds.auto_sweep().await.unwrap();
+        let left: Vec<String> = inventory(&w).into_keys().collect();
+        assert_eq!(left, ["i-half", "i-lost"], "pass {pass}");
+        let mut untracked: Vec<&str> = r
+            .resources
+            .iter()
+            .filter(|i| i.action == cua_byoc::sweep::UNTRACKED)
+            .map(|i| i.resource.id.as_str())
+            .collect();
+        untracked.sort();
+        assert_eq!(untracked, ["i-half", "i-lost"], "pass {pass}");
+        let line = cua_byoc::autosweep::summary(&r).unwrap();
+        assert!(line.contains("2 left running"), "{line}");
+        assert!(line.contains("i-lost"), "{line}");
+    }
+    // The half-made one can now be found by its cloud id.
+    let recs = store.resources().unwrap();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].id, "i-half");
+
+    // A person who asks for the sweep still gets both removed.
+    clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert!(inventory(&w).is_empty());
+    assert!(store.resources().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_space_whose_record_cannot_be_saved_fails_and_keeps_its_pending_record() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    // From the cloud call on, this process cannot write the state.
+    let blocker = store
+        .path()
+        .with_file_name(format!(".state.json.{}.tmp", std::process::id()));
+    let at = blocker.clone();
+    w.fake
+        .on_boot(Arc::new(move |_, _| std::fs::create_dir_all(&at).unwrap()));
+
+    let err = w.sandboxes.create(create("full-disk")).await.unwrap_err();
+    assert!(err.to_string().contains("could not save"), "{err}");
+    let recs = store.resources().unwrap();
+    assert_eq!(recs.len(), 1);
+    assert!(recs[0].pending(), "{recs:?}");
+    assert_eq!(inventory(&w).len(), 1);
+    std::fs::remove_dir(&blocker).unwrap();
+}
+
+#[tokio::test]
 async fn an_unreachable_cloud_does_not_stop_the_others() {
     let dir = tempfile::tempdir().unwrap();
     let a = FakeProvider::new("aws", Tier::Vm);

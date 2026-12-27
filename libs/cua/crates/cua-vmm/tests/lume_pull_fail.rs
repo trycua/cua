@@ -393,7 +393,7 @@ fn ensure_linux_test_disk() -> std::path::PathBuf {
             let tmp = bin_dir.join("qemu-img.tmp");
             std::fs::write(
                 &tmp,
-                "#!/bin/sh\nif [ \"$1\" = convert ] && [ \"$#\" -ge 6 ]; then\n  exec cp \"$5\" \"$6\"\nfi\nexit 1\n",
+                "#!/bin/sh\nif [ \"$1\" = convert ] && [ \"$#\" -eq 8 ]; then\n  exec cp \"$7\" \"$8\"\nfi\nexit 1\n",
             )
             .unwrap();
             use std::os::unix::fs::PermissionsExt;

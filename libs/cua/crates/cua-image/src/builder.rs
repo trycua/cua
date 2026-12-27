@@ -341,7 +341,7 @@ pub async fn build_vm(
         let st = qemu.load(&name)?;
         let disk = opts.out_dir.join(format!("disk-{}.qcow2", opts.arch.oci()));
         let _ = std::fs::remove_file(&disk);
-        cua_vmm::qemu::img::convert(&st.disk, &disk, true, None).await?;
+        cua_vmm::qemu::img::convert(&qemu.admitted_disk(&st.disk)?, &disk, true, None).await?;
         clock.lap("flatten + compress (qemu-img convert -c)");
         let (d, arch, out) = (disk.clone(), opts.arch.oci().to_string(), opts.out_dir.join(format!("containerdisk-{}", opts.arch.oci())));
         let image = tokio::task::spawn_blocking(move || crate::containerdisk::pack(&d, &arch, &out))

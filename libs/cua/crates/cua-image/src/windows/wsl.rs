@@ -179,11 +179,17 @@ pub fn qemu_command(plan: &InstallPlan, stage: &str) -> String {
         "-device ahci,id=ahci".into(),
         "-device ide-hd,drive=disk0,bus=ahci.0,bootindex=1".into(),
         // The Windows ISO first: a blank disk first leaves OVMF in the EFI shell.
-        format!("-drive file={stage}/windows.iso,if=none,media=cdrom,readonly=on,id=cd0"),
+        format!(
+            "-drive file={stage}/windows.iso,format=raw,if=none,media=cdrom,readonly=on,id=cd0"
+        ),
         "-device ide-cd,drive=cd0,bus=ahci.1,bootindex=0".into(),
-        format!("-drive file={stage}/unattend.iso,if=none,media=cdrom,readonly=on,id=cd1"),
+        format!(
+            "-drive file={stage}/unattend.iso,format=raw,if=none,media=cdrom,readonly=on,id=cd1"
+        ),
         "-device ide-cd,drive=cd1,bus=ahci.2".into(),
-        format!("-drive file={stage}/virtio-win.iso,if=none,media=cdrom,readonly=on,id=cd2"),
+        format!(
+            "-drive file={stage}/virtio-win.iso,format=raw,if=none,media=cdrom,readonly=on,id=cd2"
+        ),
         "-device ide-cd,drive=cd2,bus=ahci.3".into(),
         "-display none".into(),
         format!("-qmp tcp:0.0.0.0:{QMP_PORT},server,nowait"),

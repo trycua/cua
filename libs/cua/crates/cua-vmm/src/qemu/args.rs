@@ -287,7 +287,16 @@ pub fn build(cfg: &LaunchConfig) -> Vec<String> {
     }
     if let Some(iso) = &cfg.install_iso {
         match cfg.arch {
-            Arch::X86_64 => push(&["-cdrom", &iso.display().to_string(), "-boot", "d"]),
+            // `-cdrom`, but with the format given instead of probed.
+            Arch::X86_64 => push(&[
+                "-drive",
+                &format!(
+                    "file={},index=2,format=raw,readonly=on,media=cdrom",
+                    iso.display().to_string().replace(',', ",,")
+                ),
+                "-boot",
+                "d",
+            ]),
             Arch::Aarch64 => {
                 push(&[
                     "-drive",
@@ -447,22 +456,6 @@ fn display(a: &mut Vec<String>, cfg: &LaunchConfig) {
         Some(d) if cfg.vnc_password => push(&["-vnc", &format!("127.0.0.1:{d},password=on")]),
         Some(d) => push(&["-vnc", &format!("127.0.0.1:{d}")]),
         None => push(&["-vnc", "none"]),
-    }
-}
-
-/// Disk format inferred from the file extension (for boot disks that are not
-/// our own overlays).
-pub fn disk_format_for(path: &std::path::Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("qcow2") => "qcow2",
-        Some("vhdx") => "vhdx",
-        Some("vmdk") => "vmdk",
-        _ => "raw",
     }
 }
 
@@ -975,7 +968,13 @@ mod tests {
         c.install_iso = Some("/iso/win.iso".into());
         let a = build(&c);
         assert!(has(&a, ["-loadvm", "ck1"]));
-        assert!(has(&a, ["-cdrom", "/iso/win.iso"]));
+        assert!(has(
+            &a,
+            [
+                "-drive",
+                "file=/iso/win.iso,index=2,format=raw,readonly=on,media=cdrom"
+            ]
+        ));
         let mut c = cfg(Arch::Aarch64, "hvf");
         c.install_iso = Some("/iso/deb.iso".into());
         let a = build(&c);
@@ -1006,12 +1005,5 @@ mod tests {
             ["-device", "virtio-blk-pci,drive=disk0,bootindex=1"]
         ));
         assert!(!a.iter().any(|x| x.starts_with("ahci")));
-    }
-
-    #[test]
-    fn disk_format_from_extension() {
-        assert_eq!(disk_format_for("a/b.QCOW2".as_ref()), "qcow2");
-        assert_eq!(disk_format_for("a/b.img".as_ref()), "raw");
-        assert_eq!(disk_format_for("a/b.vhdx".as_ref()), "vhdx");
     }
 }

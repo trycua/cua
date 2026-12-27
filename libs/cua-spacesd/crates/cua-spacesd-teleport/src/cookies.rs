@@ -259,6 +259,7 @@ pub(crate) fn destination_cipher(
     record: &mut ImportRecord,
 ) -> Result<DestCipher> {
     if platform == Platform::Windows {
+        record.guard(local_state)?;
         let existed = local_state.is_file();
         let mut random = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut random);
@@ -267,7 +268,7 @@ pub(crate) fn destination_cipher(
                 .map_err(|e| TeleportError::Provider(format!("Windows browser key: {e}")))?;
         if created && !existed {
             // A Local State this import made goes with it on wipe.
-            record.file_written(local_state);
+            record.file_created(local_state)?;
         }
         return Ok(DestCipher::Gcm(key));
     }
@@ -314,6 +315,7 @@ fn install_into_db(
     items: &[CookieItem],
     record: &mut ImportRecord,
 ) -> Result<usize> {
+    record.guard(db)?;
     if !db.is_file() {
         // Never-launched browser: create the database Chrome itself would.
         create_cookies_db(db)
@@ -994,6 +996,6 @@ mod tests {
         let plain = chromium_crypto::gcm::decrypt(&key, &enc).unwrap();
         assert_eq!(&plain[..32], Sha256::digest(b".github.com").as_slice());
         assert_eq!(&plain[32..], b"gh-win");
-        assert!(record.files.contains(&local_state));
+        assert!(record.wrote(&local_state));
     }
 }

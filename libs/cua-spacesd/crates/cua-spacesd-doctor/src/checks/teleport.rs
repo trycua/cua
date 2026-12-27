@@ -382,7 +382,13 @@ pub fn import_fixture(home: &std::path::Path) -> Check {
     };
     let host = std::sync::Arc::new(cua_spacesd_teleport::FakeHost::new());
     let receiver = cua_spacesd_teleport::Receiver::with_host(home.to_path_buf(), host.clone());
-    let outcome = match receiver.import_bundle(Cursor::new(bundle), "firefox", false) {
+    let ledgers = cua_spacesd_teleport::LedgerStore::new(home.join(".cua-doctor-ledgers"));
+    let delivery = cua_spacesd_teleport::Delivery {
+        ledgers: &ledgers,
+        import_id: "doctor",
+        expires_at_ms: 0,
+    };
+    let outcome = match receiver.import_bundle(Cursor::new(bundle), "firefox", false, &delivery) {
         Ok(o) => o,
         Err(e) => return Check::new(id, Status::Fail, format!("import: {e}")),
     };

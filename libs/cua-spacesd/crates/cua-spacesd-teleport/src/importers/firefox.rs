@@ -19,7 +19,7 @@ use cua_teleport_bundle::layout::firefox::{
 };
 use cua_teleport_bundle::{LaunchSpec, Platform, WindowRestore};
 
-use super::{write_entry, write_new};
+use super::write_entry;
 use crate::{ImportProvider, ImportRecord, Result};
 
 /// The Firefox importer.
@@ -122,22 +122,21 @@ impl ImportProvider for FirefoxImporter {
         if !top_ss.is_file() {
             let recovery = profile_dir.join("sessionstore-backups/recovery.jsonlz4");
             if recovery.is_file() {
-                record.file_written(&top_ss);
-                let _ = std::fs::copy(&recovery, &top_ss);
+                record.write_file(&top_ss, 0o600, &std::fs::read(&recovery)?)?;
             }
         }
 
         // Onboarding-skip + proxy prefs, and make this the default profile so a
         // plain relaunch (Dock) also opens it.
-        write_new(
+        record.write_file(
             &profile_dir.join("user.js"),
+            0o600,
             ONBOARDING_USER_JS.as_bytes(),
-            record,
         )?;
-        write_new(
+        record.write_file(
             &root.join("profiles.ini"),
+            0o600,
             default_profiles_ini().as_bytes(),
-            record,
         )?;
 
         // Reopen the captured tabs deterministically as launch arguments (the

@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use cua_proto::env::v1::teleport_service_server::{TeleportService, TeleportServiceServer};
 use cua_proto::env::v1::*;
-use cua_spacesd_teleport::ledger::{create_private_dir_all, now_ms};
+use cua_spacesd_teleport::ledger::{create_private_dir_all, now_ms, LEGACY_ROOT};
 use cua_spacesd_teleport::{
-    conflict_free_path, validate_relative_path, IgnoreRules, Ledger, LedgerStore, Receiver,
+    conflict_free_path, validate_relative_path, Delivery, IgnoreRules, LedgerStore, Receiver,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -71,15 +71,20 @@ impl TeleportServiceImpl {
     /// Creates the service. `receiver` decides where imports land and how
     /// apps are launched (tests pass a fake host).
     pub fn new(ctx: ServerContext, receiver: Arc<Receiver>) -> Self {
-        let ledger_root = ctx
-            .config()
-            .teleport_ledger_dir
-            .clone()
-            .unwrap_or_else(|| LedgerStore::default_root(&ctx.config().data_dir));
+        let ledger = match &ctx.config().teleport_ledger_dir {
+            Some(dir) => LedgerStore::new(dir),
+            None => {
+                let store = LedgerStore::new(LedgerStore::default_root(&ctx.config().data_dir));
+                if let Err(e) = store.adopt(Path::new(LEGACY_ROOT)) {
+                    tracing::warn!(error = %e, "older teleport ledgers left in {LEGACY_ROOT}");
+                }
+                store
+            }
+        };
         let service = Self {
             ctx,
             receiver,
-            ledger: LedgerStore::new(ledger_root),
+            ledger,
             imports: Arc::default(),
             transfers: Arc::default(),
         };
@@ -191,30 +196,6 @@ impl TeleportServiceImpl {
     fn staging_dir(&self) -> PathBuf {
         self.ctx.config().data_dir.join("teleport")
     }
-
-    /// Records a committed import in its ledger, merged with an earlier
-    /// import under the same id.
-    fn write_ledger(
-        &self,
-        import_id: &str,
-        provider: &str,
-        record: &cua_spacesd_teleport::ImportRecord,
-        expires_at_ms: u64,
-    ) -> std::io::Result<()> {
-        let mut merged = record.clone();
-        if let Some(previous) = self.ledger.read(import_id)? {
-            let mut earlier = previous.record();
-            earlier.merge(&merged);
-            merged = earlier;
-        }
-        self.ledger.write(&Ledger::new(
-            import_id,
-            provider,
-            &merged,
-            expires_at_ms,
-            now_ms(),
-        ))
-    }
 }
 
 fn log_wipe(import_id: &str, report: &cua_spacesd_teleport::WipeReport, why: &str) {
@@ -222,6 +203,7 @@ fn log_wipe(import_id: &str, report: &cua_spacesd_teleport::WipeReport, why: &st
         import_id,
         why,
         removed = report.removed_paths.len(),
+        restored = report.restored_paths.len(),
         keychain_items = report.keychain_items_removed,
         cookie_rows = report.cookie_rows_removed,
         "teleport import wiped"
@@ -437,6 +419,7 @@ impl TeleportService for TeleportServiceImpl {
         let path = staging.clone();
         let import_id = body.import_id.clone();
         let ctx = self.ctx.clone();
+        let ledgers = self.ledger.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             // S1: a sealed delivery (cua_machine_seal) is unsealed here,
             // before the bundle is parsed at all, so the importer below
@@ -444,6 +427,12 @@ impl TeleportService for TeleportServiceImpl {
             // The guest's existing sha256 check (above, on the raw bytes
             // as received) already covers the sealed wire bytes.
             let raw = std::fs::read(&path)?;
+            let delivery = Delivery {
+                ledgers: &ledgers,
+                import_id: &import_id,
+                expires_at_ms: options.expires_at_ms,
+            };
+            let launch = options.launch_after;
             if cua_machine_seal::looks_sealed(&raw) {
                 let envelope = cua_machine_seal::SealedEnvelope::from_bytes(&raw).map_err(|e| {
                     std::io::Error::new(
@@ -471,10 +460,10 @@ impl TeleportService for TeleportServiceImpl {
                     )
                 })?;
                 let cursor = std::io::Cursor::new(plaintext.to_vec());
-                Ok::<_, std::io::Error>(receiver.import_bundle(cursor, &app, options.launch_after))
+                Ok::<_, std::io::Error>(receiver.import_bundle(cursor, &app, launch, &delivery))
             } else {
                 let file = std::fs::File::open(&path)?;
-                Ok::<_, std::io::Error>(receiver.import_bundle(file, &app, options.launch_after))
+                Ok::<_, std::io::Error>(receiver.import_bundle(file, &app, launch, &delivery))
             }
         })
         .await
@@ -499,32 +488,10 @@ impl TeleportService for TeleportServiceImpl {
             cua_spacesd_teleport::ImportError::Failed(m) => {
                 status(Code::Internal, ErrorReason::DeliveryFailed, m)
             }
+            cua_spacesd_teleport::ImportError::NotLedgered(_) => {
+                crate::error::internal(e.to_string())
+            }
         })?;
-        // Every committed import is ledgered. If that fails the import is
-        // undone: a session nobody can wipe must not stay in the guest.
-        let ledgered = {
-            let service = self.clone();
-            let import_id = body.import_id.clone();
-            let provider = outcome.provider_id.clone();
-            let record = outcome.record.clone();
-            let expires = options.expires_at_ms;
-            tokio::task::spawn_blocking(move || {
-                let result = service.write_ledger(&import_id, &provider, &record, expires);
-                if result.is_err() {
-                    let _ = service
-                        .receiver
-                        .wipe(&Ledger::new(&import_id, &provider, &record, 0, 0));
-                }
-                result
-            })
-            .await
-            .map_err(|e| crate::error::internal(e.to_string()))?
-        };
-        if let Err(e) = ledgered {
-            return Err(crate::error::internal(format!(
-                "could not record the import ledger, import undone: {e}"
-            )));
-        }
         let mut skipped = Vec::new();
         if options.close_running_app {
             skipped.push(
@@ -858,7 +825,7 @@ impl TeleportServiceImpl {
         }
         let service = self.clone();
         let wiped = tokio::task::spawn_blocking(move || {
-            let ledgers = if body.all {
+            let import_ids = if body.all {
                 let (ledgers, unreadable) = service.ledger.list();
                 for bad in &unreadable {
                     tracing::warn!(
@@ -867,26 +834,29 @@ impl TeleportServiceImpl {
                         "unreadable teleport ledger left in place"
                     );
                 }
-                ledgers
+                ledgers.into_iter().map(|l| l.import_id).collect()
             } else {
-                match service.ledger.read(&body.import_id) {
-                    Ok(Some(ledger)) => vec![ledger],
-                    Ok(None) => return Err(session_not_found("import", &body.import_id)),
-                    Err(e) => return Err(io_status(&e, service.ledger.root())),
-                }
+                vec![body.import_id]
             };
             let mut response = WipeImportResponse::default();
-            for ledger in ledgers {
+            for import_id in import_ids {
                 let report = service
                     .ledger
                     .wipe_and_forget(
-                        &ledger,
+                        &import_id,
                         &service.receiver.dest_home,
                         &*service.receiver.host,
                     )
                     .map_err(|e| io_status(&e, service.ledger.root()))?;
-                log_wipe(&ledger.import_id, &report, "requested");
-                response.wiped_import_ids.push(ledger.import_id.clone());
+                let Some(report) = report else {
+                    if body.all {
+                        // Expired and swept in the meantime.
+                        continue;
+                    }
+                    return Err(session_not_found("import", &import_id));
+                };
+                log_wipe(&import_id, &report, "requested");
+                response.wiped_import_ids.push(import_id);
                 response
                     .removed_paths
                     .extend(report.removed_paths.iter().map(|p| p.display().to_string()));
@@ -1065,8 +1035,10 @@ mod tests {
         assert_eq!(ledger.provider, "chrome");
         // The cookies, and the note that a signed-in browser is available.
         assert_eq!(ledger.files.len(), 2, "{:?}", ledger.files);
-        assert!(ledger.files[0].ends_with("Default/Cookies"));
-        assert!(ledger.files[1].ends_with(".cua/teleport/signed-in-browser.json"));
+        assert!(ledger.files[0].path.ends_with("Default/Cookies"));
+        assert!(ledger.files[1]
+            .path
+            .ends_with(".cua/teleport/signed-in-browser.json"));
         #[cfg(unix)]
         {
             assert_eq!(mode(&h.ledger), 0o700);
@@ -1084,7 +1056,7 @@ mod tests {
         assert_eq!(response.wiped_import_ids, ["imp-1"]);
         assert!(response
             .removed_paths
-            .contains(&ledger.files[0].display().to_string()));
+            .contains(&ledger.files[0].path.display().to_string()));
         assert_eq!(response.keychain_items_removed, 0);
         assert_eq!(home_files(&h.home), vec![h.home.join("preexisting")]);
         assert_eq!(std::fs::read_dir(&h.home).unwrap().count(), 1);
@@ -1145,7 +1117,8 @@ mod tests {
         let wiped = h.service.sweep_ledgers(now + 2_000).await;
         assert_eq!(wiped, ["old"]);
         let files = home_files(&h.home);
-        assert_eq!(files.len(), 2, "{files:?}");
+        // Two cookie files, and the note the live imports still stand behind.
+        assert_eq!(files.len(), 3, "{files:?}");
         assert!(files.iter().all(|f| !f.to_string_lossy().contains("/Old/")));
         let store = h.service.ledger_store();
         assert!(store.read("old").unwrap().is_none());

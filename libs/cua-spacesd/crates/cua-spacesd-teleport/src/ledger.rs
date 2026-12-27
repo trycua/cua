@@ -4,35 +4,110 @@
 //! What an import left in the guest, and how to take it back out.
 //!
 //! Every importer reports what it wrote into an [`ImportRecord`]: each file
-//! it wrote, each directory it created (not ones that already existed),
-//! each Keychain item it installed, and each cookie, saved login and
+//! it wrote and whether that file was new or replaced one (see
+//! [`crate::backups`]), each directory it created (not ones that already
+//! existed), each Keychain item it installed, and each cookie, saved login and
 //! localStorage value it merged into a browser's own store. Nothing is inferred
 //! after the fact.
 //!
-//! After a successful import the server persists the record as a
-//! [`Ledger`] in a [`LedgerStore`]: one JSON file per import, mode 0600, in a
-//! 0700 directory. The default root is `/run/cua/teleport-ledger` when
-//! `/run/cua` exists and is writable (tmpfs in Cua images, so a reboot also
-//! forgets the paths it names), else `<data_dir>/teleport/ledger`.
+//! A successful import is persisted as a [`Ledger`] in a [`LedgerStore`]: one
+//! JSON file per import, mode 0600, in a 0700 directory. The default root is
+//! `<data_dir>/teleport/ledger`, on disk: what an import replaced must outlive
+//! a reboot, and so must the record of where it belongs.
 //!
-//! [`wipe`] undoes a ledger: it removes the ledgered files, the directories
-//! the import created and the Keychain items it installed, and `DELETE`s
-//! its cookie rows out of a `Cookies` database that is itself untouched
-//! (never named in `files`), through the injected [`HostEffects`]. It never
-//! follows a symlink and refuses any path that is not strictly inside the
-//! destination home.
+//! Wiping a ledger ([`LedgerStore::wipe_and_forget`]) deletes the files the
+//! import created, puts back the ones it replaced, removes the directories it
+//! created and the Keychain items it installed, and `DELETE`s its cookie rows
+//! out of a `Cookies` database that is itself untouched (never named in
+//! `files`), through the injected [`HostEffects`]. It never follows a symlink
+//! and refuses any path that is not strictly inside the destination home.
+//!
+//! Deliveries overlap, and are wiped in any order. Each has a number, so the
+//! writes to one path form a stack across ledgers. Wiping the newest puts back
+//! what it replaced. Wiping an older one leaves the live file alone and hands
+//! what it had replaced to the delivery above it.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::backups::{self, Backup, JournalLine, Vault};
 use crate::host::HostEffects;
 
 /// Current ledger file format.
-pub const LEDGER_VERSION: u32 = 1;
+///
+/// 2: a file says whether it was created or replaced one. Version 1 named
+/// paths only; they read as created.
+pub const LEDGER_VERSION: u32 = 2;
+
+/// Whether a file an import wrote was there before.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOrigin {
+    /// It was not: a wipe deletes it.
+    #[default]
+    Created,
+    /// It was, and this is the kept copy: a wipe puts it back.
+    Replaced(Backup),
+}
+
+/// One file an import wrote or set aside.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "FileRefForm")]
+pub struct FileRef {
+    /// Absolute path.
+    pub path: PathBuf,
+    /// Number of the delivery that wrote it; a higher one wrote later.
+    pub seq: u64,
+    /// What was there before.
+    pub origin: FileOrigin,
+    /// What was there was part of a store of several files, which the
+    /// delivery replaced as a whole ([`backups::companions`]).
+    pub part: bool,
+}
+
+/// How a ledger file may spell a [`FileRef`].
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileRefForm {
+    /// Version 1.
+    Path(PathBuf),
+    Full {
+        path: PathBuf,
+        seq: u64,
+        origin: FileOrigin,
+        part: bool,
+    },
+}
+
+impl From<FileRefForm> for FileRef {
+    fn from(form: FileRefForm) -> Self {
+        match form {
+            FileRefForm::Path(path) => Self {
+                path,
+                seq: 0,
+                origin: FileOrigin::Created,
+                part: false,
+            },
+            FileRefForm::Full {
+                path,
+                seq,
+                origin,
+                part,
+            } => Self {
+                path,
+                seq,
+                origin,
+                part,
+            },
+        }
+    }
+}
 
 /// A Keychain item an import installed (never its secret).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -104,18 +179,46 @@ pub struct FirefoxItemRef {
     pub digest: String,
 }
 
+/// One item an import merged into a store that is not its own file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemRef {
+    /// A cookie.
+    Cookie(CookieRowRef),
+    /// A Chromium saved login.
+    Login(LoginRowRef),
+    /// Chromium localStorage values.
+    Storage(StorageKeysRef),
+    /// A Firefox login or localStorage value.
+    Firefox(FirefoxItemRef),
+}
+
+impl ItemRef {
+    /// The database file, or the LevelDB directory.
+    fn store(&self) -> PathBuf {
+        match self {
+            Self::Cookie(r) => r.db.clone(),
+            Self::Login(r) => r.db.clone(),
+            Self::Storage(r) => r.db.clone(),
+            Self::Firefox(r) => r.profile.join(&r.store),
+        }
+    }
+}
+
 /// What one import wrote, as reported by the importer while it wrote it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportRecord {
-    /// Absolute paths of files written (created or overwritten).
-    pub files: Vec<PathBuf>,
+    /// The delivery's number; 0 when it is not part of a [`LedgerStore`].
+    pub seq: u64,
+    /// Files written (created or replaced).
+    pub files: Vec<FileRef>,
     /// Absolute paths of directories this import created, parents first.
     pub created_dirs: Vec<PathBuf>,
     /// Keychain items installed.
     pub keychain_items: Vec<KeychainRef>,
     /// Cookie rows written into an existing `Cookies` database (never
     /// ledgered as a whole file: an importer that owns the database will
-    /// have already called [`Self::file_written`] for it, so this is only
+    /// have already called [`Self::file_created`] for it, so this is only
     /// the merge case, into a database the import did not create).
     pub cookie_rows: Vec<CookieRowRef>,
     /// localStorage keys written into a `Local Storage` LevelDB.
@@ -124,6 +227,11 @@ pub struct ImportRecord {
     pub login_rows: Vec<LoginRowRef>,
     /// Logins and localStorage values written into a Firefox profile.
     pub firefox_items: Vec<FirefoxItemRef>,
+    /// Items of older, already wiped deliveries, in stores this one replaced:
+    /// taken out once the store is back.
+    pub beneath: Vec<ItemRef>,
+    /// Where replaced files are kept; `None` refuses to replace any.
+    pub(crate) vault: Option<Vault>,
     /// Things the user should be told about that did not fail the import
     /// (e.g. the app will ask once for a password). Reported back to the
     /// client, never ledgered.
@@ -134,6 +242,9 @@ impl ImportRecord {
     /// `std::fs::create_dir_all`, recording each directory that did not
     /// exist before.
     pub fn create_dir_all(&mut self, dir: &Path) -> io::Result<()> {
+        if self.vault.as_ref().is_none_or(|v| v.home != dir) {
+            self.guard(dir)?;
+        }
         let mut missing = Vec::new();
         let mut cursor = Some(dir);
         while let Some(path) = cursor {
@@ -142,6 +253,11 @@ impl ImportRecord {
             }
             missing.push(path.to_path_buf());
             cursor = path.parent();
+        }
+        if let Some(vault) = &self.vault {
+            for path in missing.iter().rev() {
+                vault.journal(&JournalLine::Directory(path.clone()), false)?;
+            }
         }
         std::fs::create_dir_all(dir)?;
         for path in missing.into_iter().rev() {
@@ -152,11 +268,119 @@ impl ImportRecord {
         Ok(())
     }
 
-    /// Records a written file.
-    pub fn file_written(&mut self, path: &Path) {
-        if !self.files.iter().any(|p| p == path) {
-            self.files.push(path.to_path_buf());
+    /// Refuses a destination that is, or is reached through, a symlink, or
+    /// that lies outside the home or inside the ledger directory. Returns what
+    /// is there.
+    pub fn guard(&self, path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+        let refuse =
+            |why: String| io::Error::new(io::ErrorKind::InvalidInput, format!("refused: {why}"));
+        let Some(vault) = &self.vault else {
+            return match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    Err(refuse(format!("{} is a symlink", path.display())))
+                }
+                Ok(meta) => Ok(Some(meta)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
+        };
+        let rel = confine(path, &vault.home)
+            .map_err(|why| refuse(format!("{}: {why}", path.display())))?;
+        if path.starts_with(&vault.ledgers) {
+            return Err(refuse(format!(
+                "{} is in the import ledger",
+                path.display()
+            )));
         }
+        match probe(&vault.home, &rel) {
+            Ok(Probe::Present(meta)) => Ok(Some(meta)),
+            Ok(Probe::Missing) => Ok(None),
+            Err(Blocked::Symlink(why)) => Err(refuse(why)),
+            Err(Blocked::Io(why)) => Err(io::Error::other(why)),
+        }
+    }
+
+    /// Writes `bytes` to `dest` atomically with permission bits `mode`
+    /// (Unix), creating parent directories. A file that is there already is
+    /// kept first, together with the files that belong to it
+    /// ([`backups::companions`]), so a wipe puts it back.
+    pub fn write_file(&mut self, dest: &Path, mode: u32, bytes: &[u8]) -> io::Result<()> {
+        if let Some(parent) = dest.parent() {
+            self.create_dir_all(parent)?;
+        }
+        self.guard(dest)?;
+        let part = backups::is_part(dest)?;
+        // Also around a new database: a stray log would be applied to it.
+        let sqlite = backups::is_sqlite(dest) || backups::is_sqlite_content(bytes);
+        for path in backups::companions(dest, sqlite)? {
+            if !self.wrote(&path) {
+                self.keep(&path, true)?;
+                std::fs::remove_file(&path)?;
+            }
+        }
+        if !self.wrote(dest) {
+            self.keep(dest, part)?;
+        }
+        replace_with(dest, false, |file| {
+            file.write_all(bytes)?;
+            keep_owner(dest, file)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            Ok(())
+        })
+    }
+
+    /// Records the file at `path`, which this import is about to change, and
+    /// keeps a copy of it when there is one.
+    fn keep(&mut self, path: &Path, part: bool) -> io::Result<()> {
+        let origin = match self.guard(path)? {
+            None => FileOrigin::Created,
+            Some(_) => {
+                let vault = self.vault.as_mut().ok_or_else(|| {
+                    io::Error::other(format!(
+                        "{} exists and there is nowhere to keep it",
+                        path.display()
+                    ))
+                })?;
+                FileOrigin::Replaced(vault.keep(path)?)
+            }
+        };
+        self.note(path, origin, part)
+    }
+
+    fn note(&mut self, path: &Path, origin: FileOrigin, part: bool) -> io::Result<()> {
+        let file = FileRef {
+            path: path.to_path_buf(),
+            seq: self.seq,
+            origin,
+            part,
+        };
+        if let Some(vault) = &self.vault {
+            // The journal names a kept file before that file changes.
+            let durable = file.origin != FileOrigin::Created;
+            vault.journal(&JournalLine::File(file.clone()), durable)?;
+        }
+        self.files.push(file);
+        Ok(())
+    }
+
+    /// Records a file this import created by other means than
+    /// [`Self::write_file`]. It must not have been there before.
+    pub fn file_created(&mut self, path: &Path) -> io::Result<()> {
+        if self.wrote(path) {
+            return Ok(());
+        }
+        self.note(path, FileOrigin::Created, false)
+    }
+
+    /// True if this import wrote the file at `path`.
+    pub fn wrote(&self, path: &Path) -> bool {
+        self.files.iter().any(|f| f.path == path)
     }
 
     /// Records an installed Keychain item.
@@ -229,44 +453,61 @@ impl ImportRecord {
         }
     }
 
-    /// Adds everything in `other` that is not already here.
-    pub fn merge(&mut self, other: &ImportRecord) {
-        for f in &other.files {
-            self.file_written(f);
-        }
-        for r in &other.cookie_rows {
-            if !self.cookie_rows.contains(r) {
-                self.cookie_rows.push(r.clone());
+    /// Adds an item merged into a store, unless it is here already.
+    fn add_item(&mut self, item: ItemRef) {
+        fn add<T: PartialEq>(to: &mut Vec<T>, item: T) {
+            if !to.contains(&item) {
+                to.push(item);
             }
         }
-        for r in &other.login_rows {
-            if !self.login_rows.contains(r) {
-                self.login_rows.push(r.clone());
+        match item {
+            ItemRef::Cookie(r) => add(&mut self.cookie_rows, r),
+            ItemRef::Login(r) => add(&mut self.login_rows, r),
+            ItemRef::Firefox(r) => add(&mut self.firefox_items, r),
+            ItemRef::Storage(r) => match self.local_storage.iter_mut().find(|x| x.db == r.db) {
+                Some(x) => r.keys.into_iter().for_each(|k| add(&mut x.keys, k)),
+                None => self.local_storage.push(r),
+            },
+        }
+    }
+
+    /// Takes out every item this import merged into a store.
+    fn take_items(&mut self) -> Vec<ItemRef> {
+        let cookies = std::mem::take(&mut self.cookie_rows);
+        let logins = std::mem::take(&mut self.login_rows);
+        let storage = std::mem::take(&mut self.local_storage);
+        let firefox = std::mem::take(&mut self.firefox_items);
+        cookies
+            .into_iter()
+            .map(ItemRef::Cookie)
+            .chain(logins.into_iter().map(ItemRef::Login))
+            .chain(storage.into_iter().map(ItemRef::Storage))
+            .chain(firefox.into_iter().map(ItemRef::Firefox))
+            .collect()
+    }
+
+    /// Adds everything in `earlier`, a record of the same import, that is not
+    /// already here.
+    fn merge(&mut self, mut earlier: ImportRecord) {
+        for item in earlier.take_items() {
+            self.add_item(item);
+        }
+        for item in earlier.beneath {
+            if !self.beneath.contains(&item) {
+                self.beneath.push(item);
             }
         }
-        for r in &other.firefox_items {
-            if !self.firefox_items.contains(r) {
-                self.firefox_items.push(r.clone());
+        for f in earlier.files {
+            if !self.wrote(&f.path) {
+                self.files.push(f);
             }
         }
-        for r in &other.local_storage {
-            for k in &r.keys {
-                match self.local_storage.iter_mut().find(|x| x.db == r.db) {
-                    Some(x) if !x.keys.contains(k) => x.keys.push(k.clone()),
-                    Some(_) => {}
-                    None => self.local_storage.push(StorageKeysRef {
-                        db: r.db.clone(),
-                        keys: vec![k.clone()],
-                    }),
-                }
+        for d in earlier.created_dirs {
+            if !self.created_dirs.contains(&d) {
+                self.created_dirs.push(d);
             }
         }
-        for d in &other.created_dirs {
-            if !self.created_dirs.contains(d) {
-                self.created_dirs.push(d.clone());
-            }
-        }
-        for k in &other.keychain_items {
+        for k in earlier.keychain_items {
             self.keychain_installed(&k.service, &k.account);
         }
     }
@@ -274,7 +515,7 @@ impl ImportRecord {
     /// True if a file, Firefox store or other created directory named here
     /// lies under `dir`.
     fn holds_under(&self, dir: &Path) -> bool {
-        self.files.iter().any(|f| f.starts_with(dir))
+        self.files.iter().any(|f| f.path.starts_with(dir))
             || self
                 .firefox_items
                 .iter()
@@ -294,6 +535,7 @@ impl ImportRecord {
             && self.local_storage.is_empty()
             && self.login_rows.is_empty()
             && self.firefox_items.is_empty()
+            && self.beneath.is_empty()
     }
 }
 
@@ -306,8 +548,11 @@ pub struct Ledger {
     pub import_id: String,
     /// Provider that imported the bundle.
     pub provider: String,
-    /// Absolute paths of files written.
-    pub files: Vec<PathBuf>,
+    /// The delivery's number, 0 before version 2.
+    #[serde(default)]
+    pub seq: u64,
+    /// Files written.
+    pub files: Vec<FileRef>,
     /// Absolute paths of directories the import created.
     pub directories: Vec<PathBuf>,
     /// Keychain items installed.
@@ -326,6 +571,13 @@ pub struct Ledger {
     /// Logins and localStorage values written into a Firefox profile.
     #[serde(default)]
     pub firefox_items: Vec<FirefoxItemRef>,
+    /// See [`ImportRecord::beneath`].
+    #[serde(default)]
+    pub beneath: Vec<ItemRef>,
+    /// What an earlier wipe could not undo: only the entries named here are
+    /// left, the files beside them have been dealt with.
+    #[serde(default)]
+    pub partly_wiped: bool,
     /// Unix ms after which the import is wiped; 0 = never.
     pub expires_at_ms: u64,
     /// Unix ms of the import.
@@ -345,6 +597,7 @@ impl Ledger {
             version: LEDGER_VERSION,
             import_id: import_id.to_owned(),
             provider: provider.to_owned(),
+            seq: record.seq,
             files: record.files.clone(),
             directories: record.created_dirs.clone(),
             keychain_items: record.keychain_items.clone(),
@@ -352,14 +605,17 @@ impl Ledger {
             local_storage: record.local_storage.clone(),
             login_rows: record.login_rows.clone(),
             firefox_items: record.firefox_items.clone(),
+            beneath: record.beneath.clone(),
+            partly_wiped: false,
             expires_at_ms,
             imported_at_ms,
         }
     }
 
-    /// The ledger as a record (for merging a re-import of the same id).
+    /// The ledger as a record.
     pub fn record(&self) -> ImportRecord {
         ImportRecord {
+            seq: self.seq,
             files: self.files.clone(),
             created_dirs: self.directories.clone(),
             keychain_items: self.keychain_items.clone(),
@@ -367,6 +623,8 @@ impl Ledger {
             local_storage: self.local_storage.clone(),
             login_rows: self.login_rows.clone(),
             firefox_items: self.firefox_items.clone(),
+            beneath: self.beneath.clone(),
+            vault: None,
             notices: Vec::new(),
         }
     }
@@ -386,34 +644,52 @@ pub struct UnreadableLedger {
     pub error: String,
 }
 
-/// One JSON file per import under a 0700 directory.
+/// One JSON file per import under a 0700 directory, and the files those
+/// imports replaced in `backups/` below it.
 #[derive(Clone, Debug)]
 pub struct LedgerStore {
     root: PathBuf,
+    /// Held while a delivery lands or is taken back, by every clone: two of
+    /// them may touch the same files and each other's ledgers.
+    changes: Arc<Mutex<()>>,
 }
 
-/// The tmpfs parent preferred for ledgers.
-pub const RUN_CUA: &str = "/run/cua";
+/// Where ledgers were kept before version 2 when `/run/cua` was writable.
+pub const LEGACY_ROOT: &str = "/run/cua/teleport-ledger";
 
 impl LedgerStore {
     /// A store rooted at `root` (created 0700 on first write).
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    /// `/run/cua/teleport-ledger` when `/run/cua` exists and is writable,
-    /// else `<data_dir>/teleport/ledger`.
-    pub fn default_root(data_dir: &Path) -> PathBuf {
-        Self::default_root_with(Path::new(RUN_CUA), data_dir)
-    }
-
-    /// [`Self::default_root`] with an explicit run directory (testable).
-    pub fn default_root_with(run_dir: &Path, data_dir: &Path) -> PathBuf {
-        if dir_writable(run_dir) {
-            run_dir.join("teleport-ledger")
-        } else {
-            data_dir.join("teleport").join("ledger")
+        Self {
+            root: root.into(),
+            changes: Arc::default(),
         }
+    }
+
+    /// `<data_dir>/teleport/ledger`.
+    pub fn default_root(data_dir: &Path) -> PathBuf {
+        data_dir.join("teleport").join("ledger")
+    }
+
+    /// Moves the ledgers an older version kept in `old` here.
+    pub fn adopt(&self, old: &Path) -> io::Result<()> {
+        let _changes = self.lock();
+        let old = Self::new(old);
+        for ledger in old.list().0 {
+            if self.read(&ledger.import_id)?.is_none() {
+                self.write(&ledger)?;
+            }
+            old.remove(&ledger.import_id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ()> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn backups(&self) -> PathBuf {
+        self.root.join("backups")
     }
 
     /// The root directory.
@@ -540,6 +816,8 @@ impl LedgerStore {
 pub struct WipeReport {
     /// Paths removed (files, and created directories left empty).
     pub removed_paths: Vec<PathBuf>,
+    /// Files put back to what they were before the import.
+    pub restored_paths: Vec<PathBuf>,
     /// Keychain items removed.
     pub keychain_items_removed: u32,
     /// Cookie rows deleted from an existing `Cookies` database (the
@@ -552,7 +830,9 @@ pub struct WipeReport {
     /// Saved logins deleted, or put back to what they were before the import.
     pub login_rows_removed: u32,
     /// Ledgered paths refused (outside the home, `..`, symlinks), with why.
-    /// Never retried: a refused entry is not trusted.
+    /// Not retried: a refused entry is not trusted. The exception is a file
+    /// that replaced one of the user's, which also stays in `failed` so the
+    /// kept original is not lost.
     pub refused: Vec<(PathBuf, String)>,
     /// Entries that failed for an I/O reason and should be retried.
     pub failed: ImportRecord,
@@ -724,7 +1004,7 @@ fn delete_login_row(row: &LoginRowRef) -> rusqlite::Result<usize> {
 
 /// Takes the ledgered logins and localStorage values out of Firefox profiles,
 /// one store at a time. A store that fails keeps all its entries for a retry.
-fn wipe_firefox_items(ledger: &Ledger, dest_home: &Path, report: &mut WipeReport) {
+fn wipe_firefox_items(ledger: &ImportRecord, dest_home: &Path, report: &mut WipeReport) {
     use crate::firefox_items::{undo_items, StoreKind};
 
     let mut stores: std::collections::BTreeMap<(&Path, &Path), Vec<&FirefoxItemRef>> =
@@ -769,7 +1049,204 @@ fn wipe_firefox_items(ledger: &Ledger, dest_home: &Path, report: &mut WipeReport
     }
 }
 
-/// Undoes `ledger` under `dest_home`: removes its files, the directories it
+/// The other ledgers in a store, while one delivery is taken out from among
+/// them.
+struct Pool {
+    ledgers: Vec<Ledger>,
+    changed: BTreeSet<usize>,
+    /// Who wrote each path: delivery number, position in `ledgers`.
+    writers: HashMap<PathBuf, Vec<(u64, usize)>>,
+}
+
+impl Pool {
+    fn new(ledgers: Vec<Ledger>) -> Self {
+        let mut writers: HashMap<PathBuf, Vec<(u64, usize)>> = HashMap::new();
+        for (at, ledger) in ledgers.iter().enumerate() {
+            for f in &ledger.files {
+                writers.entry(f.path.clone()).or_default().push((f.seq, at));
+            }
+        }
+        Self {
+            ledgers,
+            changed: BTreeSet::new(),
+            writers,
+        }
+    }
+
+    fn edit(&mut self, at: usize) -> &mut Ledger {
+        self.changed.insert(at);
+        &mut self.ledgers[at]
+    }
+
+    /// The delivery that wrote over `file` next, itself or the store it is
+    /// part of. An equal number is the same write, already handed over by a
+    /// wipe that was cut off.
+    fn over(&self, file: &FileRef) -> Option<(u64, usize)> {
+        let itself = self.writers.get(&file.path).into_iter().flatten();
+        let store = backups::anchor(&file.path).filter(|_| file.part);
+        let store = store.iter().filter_map(|p| self.writers.get(p)).flatten();
+        itself
+            .filter(|(seq, _)| *seq >= file.seq)
+            .chain(store.filter(|(seq, _)| *seq > file.seq))
+            .min()
+            .copied()
+    }
+
+    /// The first delivery after `seq` that replaced the store at `store`.
+    fn over_store(&self, seq: u64, store: &Path) -> Option<usize> {
+        let files = self
+            .ledgers
+            .iter()
+            .enumerate()
+            .flat_map(|(at, l)| l.files.iter().map(move |f| (f.seq, at, &f.path)));
+        files
+            .filter(|(s, _, path)| *s > seq && path.starts_with(store))
+            .map(|(s, at, _)| (s, at))
+            .min()
+            .map(|(_, at)| at)
+    }
+
+    /// Takes out of `record` what newer deliveries lie on, and gives it to
+    /// them. What stays in `record` is live. Can be repeated.
+    fn hand_over(&mut self, record: &mut ImportRecord) {
+        let mut above: HashMap<PathBuf, Option<usize>> = HashMap::new();
+        let own = record.take_items().into_iter().map(|i| (i, true));
+        let beneath = std::mem::take(&mut record.beneath);
+        let beneath = beneath.into_iter().map(|i| (i, false));
+        for (item, own) in own.chain(beneath) {
+            let store = item.store();
+            let at = *above
+                .entry(store.clone())
+                .or_insert_with(|| self.over_store(record.seq, &store));
+            match at {
+                // It was in this delivery's own version of the store, which
+                // goes with the hand-over of that file below.
+                Some(_) if own && record.files.iter().any(|f| f.path.starts_with(&store)) => {}
+                Some(at) => {
+                    let ledger = self.edit(at);
+                    if !ledger.beneath.contains(&item) {
+                        ledger.beneath.push(item);
+                    }
+                }
+                None if own => record.add_item(item),
+                None => record.beneath.push(item),
+            }
+        }
+        let written: HashSet<PathBuf> = record.files.iter().map(|f| f.path.clone()).collect();
+        let mut handed = HashSet::new();
+        for file in std::mem::take(&mut record.files) {
+            let Some((seq, at)) = self.over(&file) else {
+                record.files.push(file);
+                continue;
+            };
+            let above = self.edit(at);
+            match above.files.iter_mut().find(|f| f.path == file.path) {
+                Some(f) => f.origin = file.origin,
+                None => above.files.push(FileRef {
+                    path: file.path.clone(),
+                    seq,
+                    origin: file.origin,
+                    part: file.part,
+                }),
+            }
+            handed.insert((at, file.path));
+        }
+        // Files the app had added to a store of this delivery were kept by the
+        // one that replaced that store, but are not part of what comes back.
+        for at in handed.iter().map(|(at, _)| *at).collect::<BTreeSet<_>>() {
+            for file in &mut self.edit(at).files {
+                let of_this_store =
+                    || backups::anchor(&file.path).is_some_and(|a| handed.contains(&(at, a)));
+                if file.part && !written.contains(&file.path) && of_this_store() {
+                    file.origin = FileOrigin::Created;
+                }
+            }
+        }
+    }
+
+    /// Gives the stores `record` created, and others have merged items into
+    /// since, to one of those. The items of `record` itself are taken out one
+    /// by one.
+    fn hand_over_shared_stores(&mut self, record: &mut ImportRecord) {
+        let stores = |record: ImportRecord| {
+            let mut record = record;
+            let items = record.take_items();
+            items.iter().map(ItemRef::store).collect::<HashSet<_>>()
+        };
+        let own = stores(record.clone());
+        if own.is_empty() {
+            return;
+        }
+        let theirs: Vec<_> = self.ledgers.iter().map(|l| stores(l.record())).collect();
+        for file in std::mem::take(&mut record.files) {
+            let shared = own
+                .iter()
+                .filter(|s| file.origin == FileOrigin::Created && file.path.starts_with(s))
+                .find_map(|s| theirs.iter().position(|t| t.contains(s)));
+            match shared {
+                Some(at) => self.edit(at).files.push(file),
+                None => record.files.push(file),
+            }
+        }
+    }
+}
+
+/// Undoes one file entry.
+fn wipe_file(file: &FileRef, backups: &Path, dest_home: &Path, report: &mut WipeReport) {
+    let path = &file.path;
+    let found = access(report, path, dest_home, false, "a file");
+    let done = match (&file.origin, found) {
+        (FileOrigin::Created, Access::Missing | Access::Refused) => return,
+        // The original is not given up: it goes back once the path is clear.
+        (_, Access::Refused | Access::Failed) => {
+            report.failed.files.push(file.clone());
+            return;
+        }
+        (FileOrigin::Created, Access::Present) => match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            removed => removed.map(|()| &mut report.removed_paths),
+        },
+        (FileOrigin::Replaced(backup), Access::Present | Access::Missing) => path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| backup.restore(backups, path))
+            .map(|()| &mut report.restored_paths),
+    };
+    match done {
+        Ok(paths) => paths.push(path.clone()),
+        Err(e) => {
+            report.errors.push(format!("{}: {e}", path.display()));
+            report.failed.files.push(file.clone());
+        }
+    }
+}
+
+/// Files the app has since added to a store that is going away: they are part
+/// of it, and would corrupt the store that comes back.
+fn added_companions(record: &ImportRecord, backups: &Path) -> Vec<FileRef> {
+    let mut known: HashSet<PathBuf> = record.files.iter().map(|f| f.path.clone()).collect();
+    let mut added = Vec::new();
+    for file in &record.files {
+        let sqlite = backups::is_sqlite(&file.path)
+            || matches!(&file.origin, FileOrigin::Replaced(b) if b.is_sqlite(backups));
+        for path in backups::companions(&file.path, sqlite).unwrap_or_default() {
+            // Beside a store this import never replaced, they are the user's.
+            let ours = backups::anchor(&path).is_some_and(|a| record.wrote(&a));
+            if ours && known.insert(path.clone()) {
+                added.push(FileRef {
+                    path,
+                    seq: file.seq,
+                    origin: FileOrigin::Created,
+                    part: true,
+                });
+            }
+        }
+    }
+    added
+}
+
+/// Undoes `record` under `dest_home`: removes the files it created, puts back
+/// the ones it replaced (from `backups`), and removes the directories it
 /// created (see below), its Keychain items and what it wrote into existing
 /// stores (through `host` for the Keychain; everything else directly).
 ///
@@ -778,25 +1255,75 @@ fn wipe_firefox_items(ledger: &Ledger, dest_home: &Path, report: &mut WipeReport
 /// other apps' state (`~/Library/Application Support` on a fresh home), so
 /// nothing the ledger does not name is ever deleted. Files an app wrote
 /// after the import therefore keep their directory.
-pub fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeReport {
+fn undo(
+    record: &ImportRecord,
+    backups: &Path,
+    dest_home: &Path,
+    host: &dyn HostEffects,
+) -> WipeReport {
     let mut report = WipeReport::default();
-    for path in &ledger.files {
-        match access(&mut report, path, dest_home, false, "a file") {
-            Access::Present => match std::fs::remove_file(path) {
-                Ok(()) => report.removed_paths.push(path.clone()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    report.errors.push(format!("{}: {e}", path.display()));
-                    report.failed.file_written(path);
-                }
-            },
-            Access::Failed => report.failed.file_written(path),
-            Access::Missing | Access::Refused => {}
+    // Items in a store the import replaced as a whole go with it. Firefox's
+    // also have entries in an undo log, which must see the store they are in.
+    let replaced = |store: &Path| {
+        let mut files = record.files.iter();
+        files.any(|f| f.origin != FileOrigin::Created && f.path.starts_with(store))
+    };
+    let mut first = ImportRecord::default();
+    let mut last = ImportRecord::default();
+    for item in record.clone().take_items() {
+        match (replaced(&item.store()), &item) {
+            (false, _) => last.add_item(item),
+            (true, ItemRef::Firefox(_)) => first.add_item(item),
+            (true, _) => {}
         }
     }
+    wipe_firefox_items(&first, dest_home, &mut report);
+    // Deletions first: a file set aside comes back beside the others only
+    // once those of the other generation are gone.
+    let (created, kept): (Vec<_>, Vec<_>) = record
+        .files
+        .iter()
+        .partition(|f| f.origin == FileOrigin::Created);
+    for file in created.into_iter().chain(kept) {
+        wipe_file(file, backups, dest_home, &mut report);
+    }
+    for item in &record.beneath {
+        let store = item.store();
+        if report
+            .failed
+            .files
+            .iter()
+            .any(|f| f.path.starts_with(&store))
+        {
+            report.failed.beneath.push(item.clone());
+        } else {
+            last.add_item(item.clone());
+        }
+    }
+    wipe_items(&last, dest_home, &mut report);
+    wipe_directories(&record.created_dirs, dest_home, &mut report);
+    for item in &record.keychain_items {
+        match crate::keychain::remove_generic(host, &item.service, &item.account) {
+            Ok(true) => report.keychain_items_removed += 1,
+            Ok(false) => {}
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("keychain item {:?}: {e}", item.service));
+                report
+                    .failed
+                    .keychain_installed(&item.service, &item.account);
+            }
+        }
+    }
+    report
+}
+
+/// Takes merged items out of stores that stay.
+fn wipe_items(ledger: &ImportRecord, dest_home: &Path, report: &mut WipeReport) {
     for row in &ledger.cookie_rows {
         // A missing database has no row to delete.
-        match access(&mut report, &row.db, dest_home, false, "a Cookies database") {
+        match access(report, &row.db, dest_home, false, "a Cookies database") {
             Access::Present => {
                 match delete_cookie_row(&row.db, &row.host_key, &row.name, &row.path) {
                     // Counts rows actually deleted: a second wipe removes nothing.
@@ -812,13 +1339,7 @@ pub fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeRe
         }
     }
     for row in &ledger.login_rows {
-        match access(
-            &mut report,
-            &row.db,
-            dest_home,
-            false,
-            "a Login Data database",
-        ) {
+        match access(report, &row.db, dest_home, false, "a Login Data database") {
             Access::Present => match delete_login_row(row) {
                 Ok(n) => report.login_rows_removed += n as u32,
                 Err(e) => {
@@ -831,7 +1352,7 @@ pub fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeRe
         }
     }
     for r in &ledger.local_storage {
-        match access(&mut report, &r.db, dest_home, true, "a LevelDB directory") {
+        match access(report, &r.db, dest_home, true, "a LevelDB directory") {
             Access::Present => {
                 let keys: Vec<Vec<u8>> =
                     r.keys.iter().filter_map(|k| hex::decode(k).ok()).collect();
@@ -847,11 +1368,15 @@ pub fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeRe
             Access::Missing | Access::Refused => {}
         }
     }
-    wipe_firefox_items(ledger, dest_home, &mut report);
-    let mut dirs: Vec<&PathBuf> = ledger.directories.iter().collect();
+    wipe_firefox_items(ledger, dest_home, report);
+}
+
+/// Removes the directories an import created that are empty by now.
+fn wipe_directories(created: &[PathBuf], dest_home: &Path, report: &mut WipeReport) {
+    let mut dirs: Vec<&PathBuf> = created.iter().collect();
     dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for path in dirs {
-        match access(&mut report, path, dest_home, true, "a directory") {
+        match access(report, path, dest_home, true, "a directory") {
             Access::Present => match std::fs::remove_dir(path) {
                 Ok(()) => report.removed_paths.push(path.clone()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -872,21 +1397,6 @@ pub fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeRe
             Access::Missing | Access::Refused => {}
         }
     }
-    for item in &ledger.keychain_items {
-        match crate::keychain::remove_generic(host, &item.service, &item.account) {
-            Ok(true) => report.keychain_items_removed += 1,
-            Ok(false) => {}
-            Err(e) => {
-                report
-                    .errors
-                    .push(format!("keychain item {:?}: {e}", item.service));
-                report
-                    .failed
-                    .keychain_installed(&item.service, &item.account);
-            }
-        }
-    }
-    report
 }
 
 /// The outcome of wiping one ledger in a store.
@@ -899,56 +1409,284 @@ pub struct Wiped {
 }
 
 impl LedgerStore {
-    /// Wipes `ledger` and then removes it, or, when some entries failed for
-    /// an I/O reason, rewrites it with just those so a later sweep retries.
-    pub fn wipe_and_forget(
+    /// The record for a new delivery into `home`. The caller holds
+    /// [`Self::lock`] until the delivery is committed or rolled back.
+    pub(crate) fn begin(
         &self,
-        ledger: &Ledger,
+        home: &Path,
+        import_id: &str,
+        provider: &str,
+    ) -> io::Result<ImportRecord> {
+        self.ensure_root()?;
+        let backups = self.backups();
+        create_private_dir_all(&backups)?;
+        let known = self.list().0;
+        let used = known
+            .iter()
+            .flat_map(|l| l.files.iter().map(|f| f.seq).chain([l.seq]))
+            .chain(backups::deliveries(&backups)?)
+            .max()
+            .unwrap_or(0);
+        // The clock keeps it above a ledger that cannot be read, too.
+        let seq = now_ms().max(used + 1);
+        Ok(ImportRecord {
+            seq,
+            vault: Some(Vault {
+                ledgers: self.root.clone(),
+                backups,
+                home: home.to_path_buf(),
+                seq,
+                import_id: import_id.to_owned(),
+                provider: provider.to_owned(),
+                kept: 0,
+            }),
+            ..ImportRecord::default()
+        })
+    }
+
+    /// Every other import's ledger.
+    fn others(&self, import_id: &str) -> Vec<Ledger> {
+        let mut ledgers = self.list().0;
+        ledgers.retain(|l| l.import_id != import_id);
+        ledgers
+    }
+
+    fn write_changed(&self, pool: &Pool) -> io::Result<()> {
+        pool.changed
+            .iter()
+            .try_for_each(|at| self.write(&pool.ledgers[*at]))
+    }
+
+    /// Ledgers a finished import. What an earlier import under the same id
+    /// left is merged into it.
+    pub(crate) fn commit(
+        &self,
+        record: &ImportRecord,
+        import_id: &str,
+        provider: &str,
+        expires_at_ms: u64,
+    ) -> io::Result<()> {
+        let mut ledger = Ledger::new(import_id, provider, record, expires_at_ms, now_ms());
+        if let Some(earlier) = self.read(import_id)? {
+            let mut earlier = earlier.record();
+            let mut ledgers = self.others(import_id);
+            ledgers.push(ledger);
+            let mut pool = Pool::new(ledgers);
+            pool.hand_over(&mut earlier);
+            pool.changed.remove(&(pool.ledgers.len() - 1));
+            self.write_changed(&pool)?;
+            ledger = pool.ledgers.remove(pool.ledgers.len() - 1);
+            let mut merged = ledger.record();
+            merged.merge(earlier);
+            ledger = Ledger::new(import_id, provider, &merged, expires_at_ms, now_ms());
+        }
+        self.write(&ledger)?;
+        self.finish(record.seq);
+        Ok(())
+    }
+
+    /// Undoes an import that is not ledgered. What could not be undone is
+    /// ledgered on its own, for the next sweep.
+    pub(crate) fn roll_back(
+        &self,
+        provider: &str,
+        record: &ImportRecord,
         dest_home: &Path,
         host: &dyn HostEffects,
     ) -> io::Result<WipeReport> {
-        let report = wipe(ledger, dest_home, host);
-        if report.complete() {
-            self.remove(&ledger.import_id)?;
-        } else {
-            let mut rest = Ledger::new(
-                &ledger.import_id,
-                &ledger.provider,
-                &report.failed,
-                ledger.expires_at_ms,
-                ledger.imported_at_ms,
-            );
-            rest.version = ledger.version;
-            self.write(&rest)?;
-        }
+        let id = format!("unfinished-{}", record.seq);
+        let ledger = Ledger::new(&id, provider, record, 1, now_ms());
+        let report = self.undo_ledger(&ledger, dest_home, host)?;
+        self.finish(record.seq);
         Ok(report)
     }
 
-    /// Wipes every readable ledger that expired at `now_ms`. Unreadable
-    /// ledgers are returned untouched for the caller to log; they are never
-    /// dropped.
-    pub fn sweep_expired(
+    /// The journal of delivery `seq` has done its work. A journal that stays
+    /// behind is dealt with by [`Self::recover`].
+    fn finish(&self, seq: u64) {
+        let _ = std::fs::remove_file(backups::journal_path(&self.backups(), seq));
+        self.drop_unneeded_backups();
+    }
+
+    /// Deletes kept files no ledger names. Does nothing while a ledger cannot
+    /// be read: it may name any of them.
+    fn drop_unneeded_backups(&self) {
+        let (ledgers, unreadable) = self.list();
+        if !unreadable.is_empty() {
+            return;
+        }
+        let needed: HashSet<&Path> = ledgers
+            .iter()
+            .flat_map(|l| &l.files)
+            .filter_map(|f| match &f.origin {
+                FileOrigin::Replaced(backup) => Some(backup.file.as_path()),
+                FileOrigin::Created => None,
+            })
+            .collect();
+        let backups = self.backups();
+        for seq in backups::deliveries(&backups).unwrap_or_default() {
+            // What fails is tried again after the next change.
+            let _ = backups::drop_unneeded(&backups, seq, |f| needed.contains(f));
+        }
+    }
+
+    /// Undoes imports that were cut off (spacesd or the guest went down) before
+    /// they were ledgered.
+    pub(crate) fn recover(
         &self,
-        now_ms: u64,
         dest_home: &Path,
         host: &dyn HostEffects,
     ) -> (Vec<Wiped>, Vec<UnreadableLedger>) {
-        let (ledgers, mut unreadable) = self.list();
-        let mut wiped = Vec::new();
-        for ledger in ledgers.into_iter().filter(|l| l.expired(now_ms)) {
-            match self.wipe_and_forget(&ledger, dest_home, host) {
-                Ok(report) => wiped.push(Wiped {
-                    import_id: ledger.import_id,
-                    report,
-                }),
+        let backups = self.backups();
+        let (mut wiped, mut unreadable) = (Vec::new(), Vec::new());
+        let mut deliveries = backups::deliveries(&backups).unwrap_or_default();
+        // Newest first: each puts back what the one before it wrote.
+        deliveries.reverse();
+        for seq in deliveries {
+            match self.recover_one(seq, dest_home, host) {
+                Ok(done) => wiped.extend(done),
                 Err(e) => unreadable.push(UnreadableLedger {
-                    path: self.path_for(&ledger.import_id),
+                    path: backups::journal_path(&backups, seq),
                     error: e.to_string(),
                 }),
             }
         }
         (wiped, unreadable)
     }
+
+    fn recover_one(
+        &self,
+        seq: u64,
+        dest_home: &Path,
+        host: &dyn HostEffects,
+    ) -> io::Result<Option<Wiped>> {
+        let Some(lines) = backups::read_journal(&self.backups(), seq)? else {
+            return Ok(None);
+        };
+        let mut record = ImportRecord {
+            seq,
+            ..ImportRecord::default()
+        };
+        let mut begin = None;
+        for line in lines {
+            match line {
+                JournalLine::Begin {
+                    import_id,
+                    provider,
+                } => begin = Some((import_id, provider)),
+                JournalLine::File(file) => record.files.push(file),
+                JournalLine::Directory(dir) => record.created_dirs.push(dir),
+            }
+        }
+        let Some((import_id, provider)) = begin else {
+            // Cut off in its first line: nothing had changed yet.
+            self.finish(seq);
+            return Ok(None);
+        };
+        if self.read(&import_id)?.is_some_and(|l| l.seq == seq) {
+            // Ledgered; only the journal was left.
+            self.finish(seq);
+            return Ok(None);
+        }
+        let report = self.roll_back(&provider, &record, dest_home, host)?;
+        Ok(Some(Wiped { import_id, report }))
+    }
+
+    /// Undoes `ledger` and then removes it, or, when some entries failed,
+    /// rewrites it with just those so a later sweep retries. Ledgers it hands
+    /// anything to are on disk before a file is touched.
+    fn undo_ledger(
+        &self,
+        ledger: &Ledger,
+        dest_home: &Path,
+        host: &dyn HostEffects,
+    ) -> io::Result<WipeReport> {
+        let mut record = ledger.record();
+        let mut pool = Pool::new(self.others(&ledger.import_id));
+        pool.hand_over(&mut record);
+        pool.hand_over_shared_stores(&mut record);
+        self.write_changed(&pool)?;
+        let backups = self.backups();
+        if !ledger.partly_wiped {
+            record.files.extend(added_companions(&record, &backups));
+        }
+        let mut report = undo(&record, &backups, dest_home, host);
+        if report.complete() {
+            self.remove(&ledger.import_id)?;
+        } else {
+            report.failed.seq = ledger.seq;
+            // Already due, also when the wipe came before the expiry.
+            let mut rest = Ledger::new(
+                &ledger.import_id,
+                &ledger.provider,
+                &report.failed,
+                1,
+                ledger.imported_at_ms,
+            );
+            rest.partly_wiped = true;
+            self.write(&rest)?;
+        }
+        Ok(report)
+    }
+
+    /// Wipes the import `import_id` and forgets its ledger, but for entries
+    /// that failed. `Ok(None)` when there is no such import.
+    pub fn wipe_and_forget(
+        &self,
+        import_id: &str,
+        dest_home: &Path,
+        host: &dyn HostEffects,
+    ) -> io::Result<Option<WipeReport>> {
+        let _changes = self.lock();
+        let Some(ledger) = self.read(import_id)? else {
+            return Ok(None);
+        };
+        let report = self.undo_ledger(&ledger, dest_home, host)?;
+        self.drop_unneeded_backups();
+        Ok(Some(report))
+    }
+
+    /// Wipes every readable ledger that expired at `now_ms`, and undoes imports
+    /// that were cut off. Unreadable ledgers are returned untouched for the
+    /// caller to log; they are never dropped.
+    pub fn sweep_expired(
+        &self,
+        now_ms: u64,
+        dest_home: &Path,
+        host: &dyn HostEffects,
+    ) -> (Vec<Wiped>, Vec<UnreadableLedger>) {
+        let _changes = self.lock();
+        let (mut wiped, mut unreadable) = self.recover(dest_home, host);
+        let (ledgers, bad) = self.list();
+        unreadable.extend(bad);
+        let expired = ledgers.into_iter().filter(|l| l.expired(now_ms));
+        for import_id in expired.map(|l| l.import_id) {
+            // Read again: the wipe before this one may have changed it.
+            let undone = self.read(&import_id).and_then(|ledger| {
+                ledger
+                    .map(|l| self.undo_ledger(&l, dest_home, host))
+                    .transpose()
+            });
+            match undone {
+                Ok(Some(report)) => wiped.push(Wiped { import_id, report }),
+                Ok(None) => {}
+                Err(e) => unreadable.push(UnreadableLedger {
+                    path: self.path_for(&import_id),
+                    error: e.to_string(),
+                }),
+            }
+        }
+        if !wiped.is_empty() {
+            self.drop_unneeded_backups();
+        }
+        (wiped, unreadable)
+    }
+}
+
+/// Wipes a ledger that is in no store.
+#[cfg(test)]
+pub(crate) fn wipe(ledger: &Ledger, dest_home: &Path, host: &dyn HostEffects) -> WipeReport {
+    undo(&ledger.record(), Path::new("no-backups"), dest_home, host)
 }
 
 /// Unix time now, in milliseconds.
@@ -957,27 +1695,6 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn dir_writable(dir: &Path) -> bool {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        _ => return false,
-    }
-    // Probe by creating (and removing) a unique file: permission bits alone
-    // do not account for read-only mounts.
-    let probe = dir.join(format!(".cua-ledger-probe-{}", std::process::id()));
-    match create_new_private(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
 }
 
 /// Creates `path` with `O_EXCL` and mode 0600.
@@ -992,9 +1709,8 @@ pub fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// Replaces `path` atomically: a 0600 temp file created with `O_EXCL` beside
-/// it, synced, then renamed over the old one, whose owner it keeps. Each call
-/// has its own temp file, so threads can write the same `path`.
+/// Replaces `path` atomically with a 0600 file that keeps the old one's owner.
+/// Each call has its own temp file, so threads can write the same `path`.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(test)]
     if BLOCKED_WRITE.with_borrow(|blocked| blocked.as_deref() == Some(path)) {
@@ -1003,26 +1719,46 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
             "test blocked write",
         ));
     }
+    replace_with(path, true, |file| {
+        file.write_all(bytes)?;
+        keep_owner(path, file)
+    })
+}
+
+/// Replaces `path` atomically with a new 0600 file that `fill` writes, created
+/// with `O_EXCL` beside it. A symlink at `path` is replaced, not followed.
+/// `durable` waits until the new file is on disk.
+pub(crate) fn replace_with(
+    path: &Path,
+    durable: bool,
+    fill: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut file = create_new_private(&tmp)?;
-    let written = file
-        .write_all(bytes)
-        .and_then(|_| keep_owner(path, &file))
-        .and_then(|_| file.sync_all());
+    let written = fill(&mut file).and_then(|()| if durable { file.sync_all() } else { Ok(()) });
     drop(file);
-    if let Err(e) = written.and_then(|_| std::fs::rename(&tmp, path)) {
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    // Makes the rename itself durable, where directories can be synced.
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    if durable {
+        if let Some(dir) = path.parent() {
+            sync_dir(dir);
+        }
     }
     Ok(())
+}
+
+/// Makes renames and new files in `dir` durable, where directories can be
+/// synced.
+pub(crate) fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 #[cfg(test)]
@@ -1116,18 +1852,30 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    fn created(path: &Path) -> FileRef {
+        FileRef {
+            path: path.to_path_buf(),
+            seq: 0,
+            origin: FileOrigin::Created,
+            part: false,
+        }
+    }
+
     fn ledger(id: &str, files: &[PathBuf], dirs: &[PathBuf], expires: u64) -> Ledger {
         Ledger {
             version: LEDGER_VERSION,
             import_id: id.into(),
             provider: "chrome".into(),
-            files: files.to_vec(),
+            seq: 0,
+            files: files.iter().map(|p| created(p)).collect(),
             directories: dirs.to_vec(),
             keychain_items: vec![],
             cookie_rows: vec![],
             local_storage: vec![],
             login_rows: vec![],
             firefox_items: vec![],
+            beneath: vec![],
+            partly_wiped: false,
             expires_at_ms: expires,
             imported_at_ms: 1,
         }
@@ -1199,8 +1947,10 @@ mod tests {
         let store = LedgerStore::new(home.path().join("ledgers"));
         // rmdir refuses a path that ends in ".", for root too.
         let l = ledger("i", &[], &[outer.clone(), inner.join(".")], 0);
+        store.write(&l).unwrap();
         let report = store
-            .wipe_and_forget(&l, home.path(), &FakeHost::new())
+            .wipe_and_forget("i", home.path(), &FakeHost::new())
+            .unwrap()
             .unwrap();
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert_eq!(report.failed.created_dirs, [inner.clone(), outer.clone()]);
@@ -1208,7 +1958,8 @@ mod tests {
         assert_eq!(rest.directories, [inner.clone(), outer.clone()]);
         std::fs::remove_dir(&inner).unwrap();
         let report = store
-            .wipe_and_forget(&rest, home.path(), &FakeHost::new())
+            .wipe_and_forget("i", home.path(), &FakeHost::new())
+            .unwrap()
             .unwrap();
         assert!(report.complete(), "{:?}", report.errors);
         assert!(!outer.exists());
@@ -1243,22 +1994,6 @@ mod tests {
     }
 
     #[test]
-    fn default_root_prefers_a_writable_run_dir() {
-        let run = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        assert_eq!(
-            LedgerStore::default_root_with(run.path(), data.path()),
-            run.path().join("teleport-ledger")
-        );
-        assert_eq!(
-            LedgerStore::default_root_with(&run.path().join("missing"), data.path()),
-            data.path().join("teleport/ledger")
-        );
-        // The probe leaves nothing behind.
-        assert_eq!(std::fs::read_dir(run.path()).unwrap().count(), 0);
-    }
-
-    #[test]
     fn wipe_removes_files_and_created_dirs_only() {
         let home = tempfile::tempdir().unwrap();
         let h = home.path();
@@ -1269,7 +2004,9 @@ mod tests {
             .create_dir_all(&h.join(".config/app/Default"))
             .unwrap();
         std::fs::write(h.join(".config/app/Default/Cookies"), b"c").unwrap();
-        record.file_written(&h.join(".config/app/Default/Cookies"));
+        record
+            .file_created(&h.join(".config/app/Default/Cookies"))
+            .unwrap();
         // Written by the app after the import, inside a created dir.
         std::fs::write(h.join(".config/app/Default/Cookies-journal"), b"j").unwrap();
         let l = Ledger::new("x", "chrome", &record, 0, 1);
@@ -1365,7 +2102,9 @@ mod tests {
         let mut record = ImportRecord::default();
         record.create_dir_all(&h.join(".claude")).unwrap();
         std::fs::write(h.join(".claude/.credentials.json"), b"c").unwrap();
-        record.file_written(&h.join(".claude/.credentials.json"));
+        record
+            .file_created(&h.join(".claude/.credentials.json"))
+            .unwrap();
         std::fs::write(h.join(".claude/later.txt"), b"l").unwrap();
         let report = wipe(
             &Ledger::new("x", "claude-code", &record, 0, 1),
@@ -1482,5 +2221,125 @@ mod tests {
         assert!(h.join("live").exists() && h.join("forever").exists());
         assert!(store.read("old").unwrap().is_none());
         assert!(store.read("live").unwrap().is_some());
+    }
+    /// spacesd or the guest went down half way through an import: the journal
+    /// is enough to put everything back.
+    #[test]
+    fn an_import_that_was_cut_off_is_undone_by_the_next_sweep() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let file = h.join("config");
+        std::fs::write(&file, b"mine").unwrap();
+        let cut_off = |store: &LedgerStore| {
+            let mut record = store.begin(h, "i", "chrome").unwrap();
+            record.write_file(&file, 0o600, b"theirs").unwrap();
+            record
+                .write_file(&h.join("new/file"), 0o600, b"new")
+                .unwrap();
+            record
+        };
+        let store = LedgerStore::new(state.path().join("ledger"));
+        let record = cut_off(&store);
+        // The last line was cut off too.
+        let journal = backups::journal_path(&store.backups(), record.seq);
+        let mut out = std::fs::File::options()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        out.write_all(b"{\"file\":{\"pa").unwrap();
+        drop(out);
+
+        let store = LedgerStore::new(store.root());
+        let (wiped, unreadable) = store.sweep_expired(0, h, &FakeHost::new());
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(wiped.len(), 1);
+        assert_eq!(wiped[0].import_id, "i");
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert!(!h.join("new").exists());
+        assert_eq!(std::fs::read_dir(store.backups()).unwrap().count(), 0);
+
+        // Cut off just after it was ledgered: nothing to undo.
+        let record = cut_off(&store);
+        store
+            .write(&Ledger::new("i", "chrome", &record, 0, 1))
+            .unwrap();
+        let (wiped, _) = store.sweep_expired(0, h, &FakeHost::new());
+        assert!(wiped.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        store.wipe_and_forget("i", h, &FakeHost::new()).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    }
+
+    /// An import that cannot be ledgered is undone, and a wipe that is cut off
+    /// between two ledgers can be repeated.
+    #[test]
+    fn a_ledger_that_cannot_be_written_changes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let host = FakeHost::new();
+        let file = h.join("config");
+        std::fs::write(&file, b"mine").unwrap();
+        let store = LedgerStore::new(state.path().join("ledger"));
+        let deliver = |id: &str| {
+            let mut record = store.begin(h, id, "chrome").unwrap();
+            record.write_file(&file, 0o600, id.as_bytes()).unwrap();
+            let committed = store.commit(&record, id, "chrome", 0);
+            if committed.is_err() {
+                let undone = store.roll_back("chrome", &record, h, &host).unwrap();
+                assert!(undone.complete(), "{undone:?}");
+            }
+            committed
+        };
+        deliver("a").unwrap();
+        {
+            let _blocked = block_private_write(&store.path_for("b"));
+            deliver("b").unwrap_err();
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"a");
+        deliver("b").unwrap();
+        {
+            let _blocked = block_private_write(&store.path_for("b"));
+            store.wipe_and_forget("a", h, &host).unwrap_err();
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"b");
+        // As if it stopped after `b` was rewritten and before `a` was removed.
+        let a = store.read("a").unwrap().unwrap();
+        store.wipe_and_forget("a", h, &host).unwrap();
+        store.write(&a).unwrap();
+        store.wipe_and_forget("a", h, &host).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"b");
+        store.wipe_and_forget("b", h, &host).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert_eq!(std::fs::read_dir(store.backups()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_bundle_cannot_write_outside_the_home_or_into_the_ledger() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let store = LedgerStore::new(h.join("state/ledger"));
+        let mut record = store.begin(h, "i", "chrome").unwrap();
+        for path in [
+            h.join("../escaped"),
+            store.path_for("other"),
+            store.backups().join("1/0"),
+        ] {
+            let error = record.write_file(&path, 0o600, b"x").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        }
+        assert!(record.is_empty());
+    }
+
+    /// Without a store there is nowhere to keep a file, so none is replaced.
+    #[test]
+    fn a_record_without_a_store_never_replaces_a_file() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("f");
+        std::fs::write(&file, b"mine").unwrap();
+        let mut record = ImportRecord::default();
+        record.write_file(&file, 0o600, b"theirs").unwrap_err();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
     }
 }

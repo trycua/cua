@@ -3,7 +3,7 @@
 //! build, pinned by SHA-256; its arm64 build also boots under
 //! Virtualization.framework), the guest init (`cua-microvm-init`, shipped
 //! next to `cua`), `pasta` (passt) for unprivileged networking, and
-//! `mkfs.ext4`/`debugfs` (and `sqfstar` for squashfs bases) for disk images.
+//! `mkfs.ext4` for scratch disks (and `sqfstar` for squashfs bases).
 //! A Mac needs `cua-vz` and the network gateway instead ([`super::vz`],
 //! [`crate::netgw`]).
 
@@ -279,7 +279,6 @@ pub async fn report(root: &Path) -> MicroVmReport {
         init: init_bin(),
         pasta: pasta_bin(),
         sqfstar: host::which("sqfstar"),
-        debugfs: host::which("debugfs"),
         init_static: init_bin()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| super::rootfs::elf_interpreter(&b))

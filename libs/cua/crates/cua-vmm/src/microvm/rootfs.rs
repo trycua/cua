@@ -2,175 +2,93 @@
 //! squashfs (built once per image digest), the init's initramfs, and the
 //! empty ext4 a VM's scratch disk is copied from.
 //!
-//! The rootfs is built without privileges: the OCI layers are merged into
-//! one tar stream (whiteouts and opaque directories applied, ownership and
-//! modes kept from the tar headers) and piped into `sqfstar`.
+//! The rootfs is built without privileges and without unpacking the image on
+//! the host: the OCI layers are merged into a tree in memory
+//! ([`super::layers`]), which is written as ext4 ([`super::ext4`]) or
+//! squashfs in process, or piped into `sqfstar` as one tar stream.
 
-use std::collections::HashSet;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::layers::{Item, Kind, Node, Tree};
 use crate::error::{Result, VmmError};
 
-/// Opens a layer blob, gunzipping it when it is gzip.
-fn open_layer(path: &Path) -> Result<Box<dyn Read>> {
-    let mut f = std::fs::File::open(path)?;
-    let mut magic = [0u8; 4];
-    let n = f.read(&mut magic)?;
-    let f = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
-    if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-        return Ok(Box::new(flate2::read::GzDecoder::new(f)));
+/// Bytes of an image as a path to hand to an archive writer (never to open).
+fn os_path(b: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(b))
     }
-    if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        return Err(VmmError::invalid(format!(
-            "{}: zstd-compressed layers are not supported for microVMs yet (use a gzip image)",
-            path.display()
-        )));
+    #[cfg(not(unix))]
+    PathBuf::from(String::from_utf8_lossy(b).into_owned())
+}
+
+fn tar_header(n: &Node, kind: tar::EntryType) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(kind);
+    h.set_mode(n.mode);
+    h.set_uid(n.uid.into());
+    h.set_gid(n.gid.into());
+    h.set_mtime(n.mtime);
+    h.set_size(0);
+    h
+}
+
+/// Writes `tree` as one tar to `out`: directories and everything without
+/// contents, then the files, then hard links.
+fn write_tar(tree: &Tree, out: impl Write) -> Result<()> {
+    use tar::EntryType as T;
+    fn xattrs<W: Write>(b: &mut tar::Builder<W>, n: &Node) -> Result<()> {
+        let px: Vec<(String, &[u8])> = n
+            .xattrs
+            .iter()
+            .map(|(k, v)| (format!("SCHILY.xattr.{k}"), v.as_slice()))
+            .collect();
+        b.append_pax_extensions(px.iter().map(|(k, v)| (k.as_str(), *v)))?;
+        Ok(())
     }
-    Ok(Box::new(f))
-}
-
-/// A layer path without `./` or a trailing `/`; `None` for the root and for
-/// paths that leave it.
-fn normalize(raw: &[u8]) -> Option<String> {
-    let s = String::from_utf8_lossy(raw);
-    let mut parts = Vec::new();
-    for c in s.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => return None,
-            c => parts.push(c),
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
-}
-
-fn parent_of(p: &str) -> &str {
-    p.rsplit_once('/').map(|(a, _)| a).unwrap_or("")
-}
-
-/// Every proper ancestor of `p` (`a/b/c` → `a/b`, `a`).
-fn ancestors(p: &str) -> impl Iterator<Item = &str> {
-    let mut cur = p;
-    std::iter::from_fn(move || {
-        let (a, _) = cur.rsplit_once('/')?;
-        cur = a;
-        Some(a)
-    })
-}
-
-/// Which entries of each layer (bottom first) end up in the merged tree.
-///
-/// Walks the layers top-down: an entry is kept unless an upper layer
-/// already has its path, deleted it (`.wh.<name>`), made an ancestor
-/// opaque (`.wh..wh..opq`) or replaced an ancestor with a non-directory.
-pub fn plan_merge(layers: &[Vec<(String, bool)>]) -> Vec<Vec<bool>> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut nondir: HashSet<String> = HashSet::new();
-    let mut deleted: HashSet<String> = HashSet::new();
-    let mut opaque: HashSet<String> = HashSet::new();
-    let mut keep: Vec<Vec<bool>> = layers.iter().map(|l| vec![false; l.len()]).collect();
-    for (li, layer) in layers.iter().enumerate().rev() {
-        let (mut new_deleted, mut new_opaque) = (Vec::new(), Vec::new());
-        for (ei, (path, is_dir)) in layer.iter().enumerate() {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            if name == ".wh..wh..opq" {
-                new_opaque.push(parent_of(path).to_string());
-                continue;
-            }
-            if let Some(target) = name.strip_prefix(".wh.") {
-                let parent = parent_of(path);
-                new_deleted.push(if parent.is_empty() {
-                    target.to_string()
-                } else {
-                    format!("{parent}/{target}")
-                });
-                continue;
-            }
-            if seen.contains(path) || deleted.contains(path) {
-                continue;
-            }
-            if ancestors(path)
-                .any(|a| deleted.contains(a) || opaque.contains(a) || nondir.contains(a))
-                || (!opaque.is_empty() && opaque.contains(""))
-            {
-                continue;
-            }
-            keep[li][ei] = true;
-            seen.insert(path.clone());
-            if !is_dir {
-                nondir.insert(path.clone());
-            }
-        }
-        deleted.extend(new_deleted);
-        opaque.extend(new_opaque);
-    }
-    keep
-}
-
-/// Lists each layer's entries as `(path, is_dir)`, in archive order.
-fn list_layer(path: &Path) -> Result<Vec<(String, bool)>> {
-    let mut out = Vec::new();
-    let mut a = tar::Archive::new(open_layer(path)?);
-    for e in a.entries()? {
-        let e = e?;
-        let p = normalize(&e.path_bytes()).unwrap_or_default();
-        out.push((p, e.header().entry_type().is_dir()));
-    }
-    Ok(out)
-}
-
-/// Writes the merged tree of `layers` (bottom first) as one tar to `out`.
-pub fn merge_layers(layers: &[PathBuf], out: impl Write) -> Result<()> {
-    let listed: Vec<Vec<(String, bool)>> = layers
-        .iter()
-        .map(|l| list_layer(l))
-        .collect::<Result<_>>()?;
-    let keep = plan_merge(&listed);
     let mut b = tar::Builder::new(out);
-    b.mode(tar::HeaderMode::Complete);
-    for (li, layer) in layers.iter().enumerate() {
-        let mut a = tar::Archive::new(open_layer(layer)?);
-        for (ei, e) in a.entries()?.enumerate() {
-            let mut e = e?;
-            if !keep[li].get(ei).copied().unwrap_or(false) {
+    let items = tree.walk();
+    let mut names = vec![PathBuf::new(); tree.capacity()];
+    for Item { path, id, .. } in items.iter().filter(|i| i.first) {
+        let (n, path) = (tree.node(*id), os_path(path));
+        let ty = match &n.kind {
+            Kind::File { .. } => {
+                names[*id] = path;
                 continue;
             }
-            let Some(path) = normalize(&e.path_bytes()) else {
-                continue;
-            };
-            let xattrs: Vec<(String, Vec<u8>)> = match e.pax_extensions() {
-                Ok(Some(px)) => px
-                    .flatten()
-                    .filter_map(|x| {
-                        let k = x.key().ok()?;
-                        k.starts_with("SCHILY.xattr.")
-                            .then(|| (k.to_string(), x.value_bytes().to_vec()))
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            if !xattrs.is_empty() {
-                b.append_pax_extensions(xattrs.iter().map(|(k, v)| (k.as_str(), v.as_slice())))?;
+            Kind::Dir(_) => T::Directory,
+            Kind::Symlink(_) => T::Symlink,
+            Kind::Char(..) => T::Char,
+            Kind::Block(..) => T::Block,
+            Kind::Fifo => T::Fifo,
+        };
+        let mut h = tar_header(n, ty);
+        xattrs(&mut b, n)?;
+        match &n.kind {
+            Kind::Symlink(to) => b.append_link(&mut h, &path, os_path(to))?,
+            Kind::Char(major, minor) | Kind::Block(major, minor) => {
+                h.set_device_major(*major)?;
+                h.set_device_minor(*minor)?;
+                b.append_data(&mut h, &path, std::io::empty())?;
             }
-            let mut h = e.header().clone();
-            match h.entry_type() {
-                tar::EntryType::Link | tar::EntryType::Symlink => {
-                    let target = e
-                        .link_name_bytes()
-                        .map(|t| String::from_utf8_lossy(&t).into_owned())
-                        .unwrap_or_default();
-                    let target = if h.entry_type() == tar::EntryType::Link {
-                        normalize(target.as_bytes()).unwrap_or(target)
-                    } else {
-                        target
-                    };
-                    b.append_link(&mut h, &path, &target)?;
-                }
-                _ => b.append_data(&mut h, &path, &mut e)?,
-            }
+            _ => b.append_data(&mut h, &path, std::io::empty())?,
         }
+        names[*id] = path;
+    }
+    tree.for_each_file(|id, size, r| {
+        let n = tree.node(id);
+        let mut h = tar_header(n, T::Regular);
+        h.set_size(size);
+        xattrs(&mut b, n)?;
+        b.append_data(&mut h, &names[id], r)?;
+        Ok(())
+    })?;
+    for Item { path, id, .. } in items.iter().filter(|i| !i.first) {
+        let mut h = tar_header(tree.node(*id), T::Link);
+        b.append_link(&mut h, os_path(path), &names[*id])?;
     }
     b.finish()?;
     Ok(())
@@ -184,6 +102,7 @@ pub fn build_squashfs(layers: &[PathBuf], out: &Path) -> Result<()> {
             "install squashfs-tools 4.6 or newer (Ubuntu: sudo apt-get install squashfs-tools)",
         )
     })?;
+    let tree = Tree::read(layers)?;
     let partial = out.with_extension("partial");
     let _ = std::fs::remove_file(&partial);
     let mut child = Command::new(sqfstar)
@@ -207,7 +126,7 @@ pub fn build_squashfs(layers: &[PathBuf], out: &Path) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()?;
     let stdin = child.stdin.take().expect("piped");
-    let merged = merge_layers(layers, std::io::BufWriter::with_capacity(1 << 20, stdin));
+    let merged = write_tar(&tree, std::io::BufWriter::with_capacity(1 << 20, stdin));
     let out_status = child.wait_with_output()?;
     if let Err(e) = merged {
         let _ = std::fs::remove_file(&partial);
@@ -227,17 +146,17 @@ pub fn build_squashfs(layers: &[PathBuf], out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A slice of the merged tarball, opened only while backhand reads it (a
+/// One file in the spool of file contents, opened only while backhand reads it (a
 /// rootfs has tens of thousands of files: one descriptor each would run
 /// out).
-struct TarSlice {
+struct SpoolSlice {
     path: std::sync::Arc<PathBuf>,
     offset: u64,
     left: u64,
     file: Option<std::io::Take<std::io::BufReader<std::fs::File>>>,
 }
 
-impl Read for TarSlice {
+impl Read for SpoolSlice {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         use std::io::Seek;
         if self.left == 0 {
@@ -263,7 +182,7 @@ impl Read for TarSlice {
 /// boot from [`cua_microvm_init::XATTRS_FILE`] at the image's root.
 #[derive(serde::Serialize)]
 struct Xattr<'a> {
-    path: &'a str,
+    path: std::borrow::Cow<'a, str>,
     name: &'a str,
     value: String,
 }
@@ -275,106 +194,33 @@ pub fn squashfs_dev(major: u32, minor: u32) -> u32 {
 }
 
 /// Builds `out` (zstd squashfs, 1 MiB blocks) from the image's layers in
-/// process, for hosts without `sqfstar` (macOS): the merged tree is written
-/// to a tarball next to `out`, indexed, then added to the image in path
-/// order (each file read from its slice of the tarball). Hard links become
-/// copies (which squashfs deduplicates); extended attributes go to
+/// process, for hosts without `sqfstar` (macOS): the contents of the merged
+/// tree's files are written one after the other to a spool file next to
+/// `out`, then every node is added to the image in path order (each file read
+/// from its slice of the spool). Hard links become copies (which squashfs
+/// deduplicates); extended attributes go to
 /// [`cua_microvm_init::XATTRS_FILE`] for the guest init.
 pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
     use backhand::compression::Compressor;
     use backhand::{FilesystemCompressor, FilesystemWriter, NodeHeader};
-    use std::collections::{BTreeMap, HashMap};
 
-    enum Kind {
-        Dir,
-        File { offset: u64, len: u64 },
-        Link(String),
-        Symlink(String),
-        Char(u32),
-        Block(u32),
-        Fifo,
-    }
-    let tarball = out.with_extension("tar.partial");
+    let spool = out.with_extension("data.partial");
     let partial = out.with_extension("partial");
     let _ = std::fs::remove_file(&partial);
     let result = (|| -> Result<()> {
-        merge_layers(
-            layers,
-            std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tarball)?),
-        )?;
-        // Path → what it is, its header, and its xattrs. Sorted by path
-        // components (backhand's own order), so every node is appended.
-        let mut entries: BTreeMap<PathBuf, (Kind, NodeHeader)> = BTreeMap::new();
-        let mut xattrs: Vec<(String, String, Vec<u8>)> = Vec::new();
-        let mut a = tar::Archive::new(BufReader::with_capacity(
-            1 << 20,
-            std::fs::File::open(&tarball)?,
-        ));
-        for e in a.entries()? {
-            let mut e = e?;
-            let Some(path) = normalize(&e.path_bytes()) else {
-                continue;
-            };
-            if let Ok(Some(px)) = e.pax_extensions() {
-                for x in px.flatten() {
-                    if let Ok(k) = x.key()
-                        && let Some(name) = k.strip_prefix("SCHILY.xattr.")
-                    {
-                        xattrs.push((path.clone(), name.to_string(), x.value_bytes().to_vec()));
-                    }
-                }
-            }
-            let h = e.header();
-            let header = NodeHeader::new(
-                (h.mode().unwrap_or(0o644) & 0o7777) as u16,
-                h.uid().unwrap_or(0) as u32,
-                h.gid().unwrap_or(0) as u32,
-                h.mtime().unwrap_or(0).min(u64::from(u32::MAX)) as u32,
-            );
-            let dev = || {
-                squashfs_dev(
-                    h.device_major().ok().flatten().unwrap_or(0),
-                    h.device_minor().ok().flatten().unwrap_or(0),
-                )
-            };
-            let link = || {
-                e.link_name_bytes()
-                    .map(|t| String::from_utf8_lossy(&t).into_owned())
-                    .unwrap_or_default()
-            };
-            let kind = match h.entry_type() {
-                tar::EntryType::Directory => Kind::Dir,
-                tar::EntryType::Symlink => Kind::Symlink(link()),
-                tar::EntryType::Link => {
-                    Kind::Link(normalize(link().as_bytes()).unwrap_or_default())
-                }
-                tar::EntryType::Char => Kind::Char(dev()),
-                tar::EntryType::Block => Kind::Block(dev()),
-                tar::EntryType::Fifo => Kind::Fifo,
-                tar::EntryType::Regular
-                | tar::EntryType::Continuous
-                | tar::EntryType::GNUSparse => Kind::File {
-                    offset: e.raw_file_position(),
-                    len: e.size(),
-                },
-                _ => continue,
-            };
-            entries.insert(PathBuf::from("/").join(&path), (kind, header));
-        }
-        let files: HashMap<PathBuf, (u64, u64, NodeHeader)> = entries
-            .iter()
-            .filter_map(|(p, (k, h))| match k {
-                Kind::File { offset, len } => Some((p.clone(), (*offset, *len, *h))),
-                _ => None,
-            })
-            .collect();
-        let shared = std::sync::Arc::new(tarball.clone());
-        let slice = |offset: u64, len: u64| TarSlice {
-            path: shared.clone(),
-            offset,
-            left: len,
-            file: None,
-        };
+        let tree = Tree::read(layers)?;
+        let mut offsets = vec![0u64; tree.capacity()];
+        let mut end = 0;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&spool)?);
+        tree.for_each_file(|id, size, r| {
+            offsets[id] = end;
+            end += size;
+            std::io::copy(r, &mut w)?;
+            Ok(())
+        })?;
+        w.flush()?;
+        drop(w);
+        let shared = std::sync::Arc::new(spool.clone());
         let mut fs = FilesystemWriter::default();
         fs.set_compressor(
             FilesystemCompressor::new(Compressor::Zstd, None)
@@ -388,50 +234,49 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
         let bad = |p: &Path, e: backhand::BackhandError| {
             VmmError::other(format!("squashfs: {}: {e}", p.display()))
         };
-        // Parents an image leaves out (layers need not list them).
-        let mut dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        dirs.insert(PathBuf::from("/"));
-        let implicit = NodeHeader::new(0o755, 0, 0, 0);
-        for (path, (kind, header)) in &entries {
-            if let Some(parent) = path.parent()
-                && !dirs.contains(parent)
-            {
-                fs.push_dir_all(parent, implicit)
-                    .map_err(|e| bad(parent, e))?;
-                for a in parent.ancestors() {
-                    dirs.insert(a.to_path_buf());
-                }
+        let items = tree.walk();
+        let mut listed = Vec::new();
+        // Parents first and in backhand's own order: every node is appended.
+        for Item { path, id, .. } in &items {
+            let n = tree.node(*id);
+            for (name, value) in &n.xattrs {
+                listed.push(Xattr {
+                    path: String::from_utf8_lossy(path),
+                    name,
+                    value: base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        value,
+                    ),
+                });
             }
-            let r = match kind {
-                Kind::Dir => {
-                    dirs.insert(path.clone());
-                    fs.push_dir(path, *header)
+            let header = NodeHeader::new(
+                n.mode as u16,
+                n.uid,
+                n.gid,
+                n.mtime.min(u64::from(u32::MAX)) as u32,
+            );
+            let path = os_path(path);
+            match &n.kind {
+                Kind::Dir(_) => fs.push_dir(&path, header),
+                Kind::File { size, .. } => {
+                    let slice = SpoolSlice {
+                        path: shared.clone(),
+                        offset: offsets[*id],
+                        left: *size,
+                        file: None,
+                    };
+                    fs.push_file(slice, &path, header)
                 }
-                Kind::File { offset, len } => fs.push_file(slice(*offset, *len), path, *header),
-                Kind::Link(target) => match files.get(&PathBuf::from("/").join(target)) {
-                    // A hard link keeps its target's metadata.
-                    Some((offset, len, h)) => fs.push_file(slice(*offset, *len), path, *h),
-                    None => continue,
-                },
-                Kind::Symlink(target) => fs.push_symlink(target, path, *header),
-                Kind::Char(d) => fs.push_char_device(*d, path, *header),
-                Kind::Block(d) => fs.push_block_device(*d, path, *header),
-                Kind::Fifo => fs.push_fifo(path, *header),
-            };
-            r.map_err(|e| bad(path, e))?;
+                Kind::Symlink(to) => fs.push_symlink(os_path(to), &path, header),
+                Kind::Char(a, b) => fs.push_char_device(squashfs_dev(*a, *b), &path, header),
+                Kind::Block(a, b) => fs.push_block_device(squashfs_dev(*a, *b), &path, header),
+                Kind::Fifo => fs.push_fifo(&path, header),
+            }
+            .map_err(|e| bad(&path, e))?;
         }
-        let listed: Vec<Xattr> = xattrs
-            .iter()
-            .map(|(path, name, value)| Xattr {
-                path,
-                name,
-                value: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, value),
-            })
-            .collect();
-        let sidecar = serde_json::to_vec(&listed)?;
         if !listed.is_empty() {
             fs.push_file(
-                std::io::Cursor::new(sidecar),
+                std::io::Cursor::new(serde_json::to_vec(&listed)?),
                 format!("/{}", cua_microvm_init::XATTRS_FILE),
                 NodeHeader::new(0o600, 0, 0, 0),
             )
@@ -445,7 +290,7 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
         std::fs::rename(&partial, out)?;
         Ok(())
     })();
-    let _ = std::fs::remove_file(&tarball);
+    let _ = std::fs::remove_file(&spool);
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
     }
@@ -565,215 +410,22 @@ pub fn expand_template(template: &[u8], dest: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
-/// One entry's metadata, applied to the ext4 image after `mkfs.ext4 -d`
-/// (which copies the unprivileged extraction's owner and modes).
-struct Meta {
-    path: String,
-    uid: u64,
-    gid: u64,
-    /// Full `st_mode` (type and permission bits).
-    mode: u32,
-    /// Character or block device: (`c`/`b`, major, minor).
-    dev: Option<(char, u32, u32)>,
-}
-
-fn debugfs_quote(p: &str) -> String {
-    format!("\"/{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// The debugfs script that gives every entry its owner and mode, and
-/// creates device nodes (an unprivileged extraction cannot).
-fn debugfs_script(metas: &[Meta]) -> String {
-    let mut out = String::new();
-    for m in metas {
-        let q = debugfs_quote(&m.path);
-        if let Some((t, maj, min)) = m.dev {
-            out.push_str(&format!("mknod {q} {t} {maj} {min}\n"));
-        }
-        out.push_str(&format!("sif {q} uid {}\n", m.uid));
-        out.push_str(&format!("sif {q} gid {}\n", m.gid));
-        out.push_str(&format!("sif {q} mode 0{:o}\n", m.mode));
-    }
-    out
-}
-
-/// Builds `out`, an ext4 image of the image's layers sized for read-only
-/// use, without privileges: the merged tree is extracted as this user,
-/// copied in by `mkfs.ext4 -d`, then `debugfs` restores every owner and
-/// mode and creates device nodes. An ext4 base can be mapped into guests
+/// Builds `out`, an ext4 image of the image's layers packed for read-only
+/// use, in process ([`super::ext4`]). An ext4 base can be mapped into guests
 /// with DAX (virtio-pmem): every VM reads the host's page cache, so a
 /// browser's binary is in memory once per host, not once per VM.
 pub fn build_ext4(layers: &[PathBuf], out: &Path) -> Result<()> {
-    let mkfs = crate::host::which("mkfs.ext4").ok_or_else(|| {
-        VmmError::missing(
-            "mkfs.ext4",
-            "install e2fsprogs (sudo apt-get install e2fsprogs)",
-        )
-    })?;
-    let debugfs = crate::host::which("debugfs").ok_or_else(|| {
-        VmmError::missing(
-            "debugfs",
-            "install e2fsprogs (sudo apt-get install e2fsprogs)",
-        )
-    })?;
-    let work = out.with_extension("work");
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
-    let result = (|| -> Result<()> {
-        let tarball = work.join("rootfs.tar");
-        merge_layers(
-            layers,
-            std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tarball)?),
-        )?;
-        let root = work.join("root");
-        std::fs::create_dir_all(&root)?;
-        let mut metas = Vec::new();
-        let mut a = tar::Archive::new(BufReader::with_capacity(
-            1 << 20,
-            std::fs::File::open(&tarball)?,
-        ));
-        a.set_preserve_permissions(false);
-        a.set_unpack_xattrs(false);
-        a.set_overwrite(true);
-        for e in a.entries()? {
-            let mut e = e?;
-            let Some(path) = normalize(&e.path_bytes()) else {
-                continue;
-            };
-            let h = e.header();
-            let kind = h.entry_type();
-            let perm = h.mode().unwrap_or(0o644) & 0o7777;
-            let (ty, dev) = match kind {
-                tar::EntryType::Directory => (0o040000, None),
-                tar::EntryType::Symlink => (0o120000, None),
-                tar::EntryType::Char => (
-                    0o020000,
-                    Some((
-                        'c',
-                        h.device_major().ok().flatten().unwrap_or(0),
-                        h.device_minor().ok().flatten().unwrap_or(0),
-                    )),
-                ),
-                tar::EntryType::Block => (
-                    0o060000,
-                    Some((
-                        'b',
-                        h.device_major().ok().flatten().unwrap_or(0),
-                        h.device_minor().ok().flatten().unwrap_or(0),
-                    )),
-                ),
-                tar::EntryType::Fifo => (0o010000, None),
-                _ => (0o100000, None),
-            };
-            let meta = Meta {
-                path: path.clone(),
-                uid: h.uid().unwrap_or(0),
-                gid: h.gid().unwrap_or(0),
-                mode: ty | perm,
-                dev,
-            };
-            match kind {
-                // Created in the image by debugfs.
-                tar::EntryType::Char | tar::EntryType::Block => {}
-                tar::EntryType::Fifo => {
-                    let p = root.join(&path);
-                    if let Some(parent) = p.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes())
-                        .map_err(|e| VmmError::other(e.to_string()))?;
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::mkfifo(c.as_ptr(), 0o644);
-                    }
-                    #[cfg(not(unix))]
-                    let _ = c;
-                }
-                tar::EntryType::Link => {
-                    // Hard links keep the target's metadata.
-                    e.unpack_in(&root)?;
-                    continue;
-                }
-                _ => {
-                    e.unpack_in(&root)?;
-                }
-            }
-            #[cfg(unix)]
-            if kind != tar::EntryType::Symlink {
-                // Owner-writable while mkfs copies the tree (debugfs puts
-                // the real mode back).
-                let p = root.join(&path);
-                if let Ok(md) = std::fs::symlink_metadata(&p) {
-                    use std::os::unix::fs::PermissionsExt;
-                    let want = if md.is_dir() { 0o755 } else { 0o644 };
-                    let _ = std::fs::set_permissions(
-                        &p,
-                        std::fs::Permissions::from_mode(md.permissions().mode() | want),
-                    );
-                }
-            }
-            metas.push(meta);
-        }
-        std::fs::remove_file(&tarball)?;
-        let used = crate::disk::allocated_size(&root);
-        // Room for metadata and the device nodes; 2 MiB aligned (pmem).
-        let size = (used + used / 5 + (256 << 20)).div_ceil(2 << 20) * (2 << 20);
-        let partial = out.with_extension("partial");
+    let mut tree = Tree::read(layers)?;
+    // Every ext4 has one; `e2fsck` asks for it.
+    tree.ensure_root_dir(b"lost+found", 0o700);
+    let partial = out.with_extension("partial");
+    let _ = std::fs::remove_file(&partial);
+    let built = super::ext4::write(&tree, &partial)
+        .and_then(|()| std::fs::rename(&partial, out).map_err(Into::into));
+    if built.is_err() {
         let _ = std::fs::remove_file(&partial);
-        std::fs::File::create(&partial)?.set_len(size)?;
-        let o = Command::new(&mkfs)
-            .args([
-                "-q",
-                "-F",
-                "-m",
-                "0",
-                "-b",
-                "4096",
-                "-O",
-                "^has_journal",
-                "-E",
-                "root_owner=0:0",
-                "-d",
-            ])
-            .arg(&root)
-            .arg(&partial)
-            .stdin(Stdio::null())
-            .output()?;
-        if !o.status.success() {
-            let _ = std::fs::remove_file(&partial);
-            return Err(VmmError::Command {
-                cmd: "mkfs.ext4 -d".into(),
-                code: o.status.code(),
-                stderr: String::from_utf8_lossy(&o.stderr).trim().to_string(),
-            });
-        }
-        let script = work.join("fixups.debugfs");
-        std::fs::write(&script, debugfs_script(&metas))?;
-        let o = Command::new(&debugfs)
-            .arg("-w")
-            .arg("-f")
-            .arg(&script)
-            .arg(&partial)
-            .stdin(Stdio::null())
-            .output()?;
-        if !o.status.success() {
-            let _ = std::fs::remove_file(&partial);
-            return Err(VmmError::Command {
-                cmd: "debugfs".into(),
-                code: o.status.code(),
-                stderr: String::from_utf8_lossy(&o.stderr).trim().to_string(),
-            });
-        }
-        std::fs::rename(&partial, out)?;
-        Ok(())
-    })();
-    // Directories the extraction made unwritable would block removal.
-    let _ = Command::new("chmod")
-        .args(["-R", "u+rwX"])
-        .arg(&work)
-        .status();
-    let _ = std::fs::remove_dir_all(&work);
-    result
+    }
+    built
 }
 
 pub use crate::elf::interpreter as elf_interpreter;
@@ -982,10 +634,6 @@ pub fn overlay_data(from: &Path, to: &Path) -> Result<u64> {
 mod tests {
     use super::*;
 
-    fn layer(entries: &[(&str, bool)]) -> Vec<(String, bool)> {
-        entries.iter().map(|(p, d)| (p.to_string(), *d)).collect()
-    }
-
     // Firecracker diff snapshots (overlay_data's only caller) exist on Linux
     // hosts only. APFS reports SEEK_DATA/SEEK_HOLE at its own allocation
     // granularity, so on macOS the holes of this sparse file read back as data.
@@ -1020,65 +668,6 @@ mod tests {
     }
 
     #[test]
-    fn upper_layers_win_and_whiteouts_delete() {
-        let l0 = layer(&[
-            ("etc", true),
-            ("etc/a", false),
-            ("etc/b", false),
-            ("opt", true),
-            ("opt/x", false),
-            ("var", true),
-            ("var/log", true),
-            ("var/log/old", false),
-            ("link", false),
-        ]);
-        let l1 = layer(&[
-            ("etc", true),
-            ("etc/a", false),
-            ("etc/.wh.b", false),
-            ("opt/.wh..wh..opq", false),
-            ("opt/y", false),
-            ("var/.wh.log", false),
-            ("link", true),
-            ("link/inside", false),
-        ]);
-        let keep = plan_merge(&[l0.clone(), l1.clone()]);
-        let kept = |li: usize, l: &[(String, bool)]| -> Vec<String> {
-            l.iter()
-                .zip(&keep[li])
-                .filter(|(_, k)| **k)
-                .map(|((p, _), _)| p.clone())
-                .collect()
-        };
-        assert_eq!(
-            kept(1, &l1),
-            ["etc", "etc/a", "opt/y", "link", "link/inside"]
-        );
-        // etc/a and etc come from the upper layer; b is deleted, the opaque
-        // opt hides x, the deleted var/log hides its file, and the upper
-        // `link` directory replaces the lower file.
-        assert_eq!(kept(0, &l0), ["opt", "var"]);
-    }
-
-    #[test]
-    fn a_non_directory_hides_what_was_below_it() {
-        let l0 = layer(&[("usr", true), ("usr/lib", true), ("usr/lib/x", false)]);
-        let l1 = layer(&[("usr/lib", false)]);
-        let keep = plan_merge(&[l0, l1]);
-        assert_eq!(keep[0], [true, false, false]);
-        assert_eq!(keep[1], [true]);
-    }
-
-    #[test]
-    fn paths_are_normalized() {
-        assert_eq!(normalize(b"./etc/passwd").as_deref(), Some("etc/passwd"));
-        assert_eq!(normalize(b"usr/bin/").as_deref(), Some("usr/bin"));
-        assert_eq!(normalize(b"./"), None);
-        assert_eq!(normalize(b"../escape"), None);
-        assert_eq!(ancestors("a/b/c").collect::<Vec<_>>(), ["a/b", "a"]);
-    }
-
-    #[test]
     fn merged_tar_keeps_ownership_and_links() {
         let dir = tempfile::tempdir().unwrap();
         let mk = |name: &str, f: &dyn Fn(&mut tar::Builder<Vec<u8>>)| {
@@ -1109,7 +698,7 @@ mod tests {
             b.append_link(&mut h, "bin/su2", "bin/su").unwrap();
         });
         let mut out = Vec::new();
-        merge_layers(&[l0, l1], &mut out).unwrap();
+        write_tar(&Tree::read(&[l0, l1]).unwrap(), &mut out).unwrap();
         let mut a = tar::Archive::new(&out[..]);
         let mut seen = Vec::new();
         for e in a.entries().unwrap() {
@@ -1118,6 +707,10 @@ mod tests {
             match p.as_str() {
                 "bin/su" => assert_eq!(e.header().mode().unwrap(), 0o4755),
                 "home/cua/.profile" => assert_eq!(e.header().uid().unwrap(), 1000),
+                "bin" | "home" | "home/cua" => {
+                    assert!(e.header().entry_type().is_dir());
+                    assert_eq!(e.header().mode().unwrap(), 0o755);
+                }
                 "bin/su2" => assert_eq!(
                     e.link_name().unwrap().unwrap().display().to_string(),
                     "bin/su"
@@ -1126,7 +719,7 @@ mod tests {
             }
             seen.push(p);
         }
-        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen.len(), 6, "{seen:?}");
     }
 
     /// The in-process squashfs (macOS) holds the merged tree as `sqfstar`
@@ -1181,8 +774,8 @@ mod tests {
         let out = dir.path().join("rootfs.sqfs");
         build_squashfs_native(&[layer], &out).unwrap();
         assert!(
-            !out.with_extension("tar.partial").exists(),
-            "the tarball is removed"
+            !out.with_extension("data.partial").exists(),
+            "the spool is removed"
         );
 
         let fs = FilesystemReader::from_reader(std::io::BufReader::new(
@@ -1220,8 +813,10 @@ mod tests {
         }
         let listed: Vec<cua_microvm_init::Xattr> =
             serde_json::from_slice(&read(&format!("/{}", cua_microvm_init::XATTRS_FILE))).unwrap();
-        assert_eq!(listed.len(), 1);
+        // Hard links are copies here, so each needs the attribute.
+        assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].path, "usr/bin/ping");
+        assert_eq!(listed[1].path, "usr/bin/pong");
         assert_eq!(listed[0].name, "security.capability");
         assert_eq!(listed[0].value, "AQAAAg==");
         assert_eq!(squashfs_dev(1, 3), 0x103);
@@ -1278,39 +873,6 @@ mod tests {
             "the source is untouched"
         );
         assert!(clone_file(&a, &b).is_err(), "never over an existing file");
-    }
-
-    #[test]
-    fn the_ext4_fixups_restore_owners_modes_and_devices() {
-        let s = debugfs_script(&[
-            Meta {
-                path: "usr/bin/sudo".into(),
-                uid: 0,
-                gid: 0,
-                mode: 0o104755,
-                dev: None,
-            },
-            Meta {
-                path: "home/my \"user\"".into(),
-                uid: 1000,
-                gid: 1000,
-                mode: 0o040750,
-                dev: None,
-            },
-            Meta {
-                path: "dev/null".into(),
-                uid: 0,
-                gid: 0,
-                mode: 0o020666,
-                dev: Some(('c', 1, 3)),
-            },
-        ]);
-        assert!(s.contains("sif \"/usr/bin/sudo\" mode 0104755\n"), "{s}");
-        assert!(
-            s.contains("sif \"/home/my \\\"user\\\"\" uid 1000\n"),
-            "{s}"
-        );
-        assert!(s.contains("mknod \"/dev/null\" c 1 3\n"), "{s}");
     }
 
     #[test]

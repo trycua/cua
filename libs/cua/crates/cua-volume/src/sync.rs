@@ -47,11 +47,11 @@ pub const DEFAULT_IGNORES: &[&str] = &[
 
 /// Whether `rel` (a `/`-separated relative path) is excluded.
 pub fn ignored(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    let name = parts.last().copied().unwrap_or("");
-    if name.starts_with(crate::drive::INTERNAL_PREFIX) {
+    if crate::drive::is_internal(rel) {
         return true;
     }
+    let parts: Vec<&str> = rel.split('/').collect();
+    let name = parts.last().copied().unwrap_or("");
     DEFAULT_IGNORES.iter().any(|p| {
         if let Some(dir) = p.strip_suffix('/') {
             parts[..parts.len().saturating_sub(1)].contains(&dir)
@@ -339,6 +339,8 @@ mod tests {
             "a.log",
             "openclaw/credentials/k",
             ".cua-lease",
+            ".cua-foo/bar.txt",
+            "a/.CUA-foo/b/c.txt",
         ] {
             assert!(ignored(yes), "{yes}");
         }

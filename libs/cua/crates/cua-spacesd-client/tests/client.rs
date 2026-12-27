@@ -397,6 +397,13 @@ async fn small_upload_download_and_typed_errors(t: Transport) {
     assert_eq!(r.sha256, sha(&body[..1000]));
     assert_eq!(std::fs::read(&out).unwrap(), body[..1000].to_vec());
 
+    // A name as long as the filesystem allows still downloads.
+    let long = dir.path().join("n".repeat(255));
+    env.download_to_file("/tmp/b.bin", &long, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&long).unwrap(), body[..1000].to_vec());
+
     // A failed download leaves an existing local file intact and no temp
     // file behind.
     let kept = dir.path().join("kept.bin");
@@ -1081,4 +1088,84 @@ async fn a_list_of_runs_may_take_every_page_allowed() {
     *srv.state.agent_runs.lock().unwrap() = Some(runs.clone());
     let env = connect_to(&srv.url(), Transport::Native).await;
     assert_eq!(env.agent_run_records().await.unwrap(), Some(runs));
+}
+
+#[tokio::test]
+async fn download_under_never_leaves_the_folder_or_replaces_a_file() {
+    let srv = MockServer::start(MockAuth::default()).await;
+    srv.state.put_file("/f", b"guest".to_vec());
+    let env = connect_to(&srv.url(), Transport::Native).await;
+    let host = tempfile::tempdir().unwrap();
+    let root = host.path().join("root");
+    let outside = host.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let kind = |e: Error| match e {
+        Error::Io(e) => e.kind(),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let r = env
+        .download_under("/f", &root, "a/b.txt", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(r.sha256, sha(b"guest"));
+    let landed = root.join("a").join("b.txt");
+    assert_eq!(std::fs::read(&landed).unwrap(), b"guest");
+
+    // A file already there stays as it is.
+    std::fs::write(&landed, b"mine").unwrap();
+    let e = env
+        .download_under("/f", &root, "a/b.txt", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(kind(e), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&landed).unwrap(), b"mine");
+
+    for bad in [
+        r"..\..\Startup\x.bat",
+        "../outside/x",
+        "/outside/x",
+        r"C:\evil.txt",
+        "C:evil.txt",
+        r"\\server\share\x",
+        "CON",
+        "a/NUL.txt",
+        "COM1",
+        "nul\0byte",
+        "",
+    ] {
+        let e = env
+            .download_under("/f", &root, bad, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(kind(e), std::io::ErrorKind::InvalidInput, "{bad:?}");
+    }
+
+    // Neither a linked folder nor a linked file (dangling or not) is
+    // written through.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        std::fs::write(outside.join("kept"), b"mine").unwrap();
+        symlink(&outside, root.join("dir")).unwrap();
+        symlink(outside.join("kept"), root.join("file")).unwrap();
+        symlink(outside.join("new"), root.join("dangling")).unwrap();
+        for rel in ["dir/x", "file", "dangling"] {
+            let e = env
+                .download_under("/f", &root, rel, Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(kind(e), std::io::ErrorKind::AlreadyExists, "{rel}");
+        }
+        assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"mine");
+    }
+    let left = std::fs::read_dir(&outside).unwrap().count();
+    assert_eq!(left, usize::from(cfg!(unix)));
+
+    // A failed download leaves nothing behind.
+    env.download_under("/nope", &root, "a/c.txt", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(std::fs::read_dir(root.join("a")).unwrap().count(), 1);
 }

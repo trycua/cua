@@ -10,6 +10,7 @@
 use crate::{
     client::SpacesdClient,
     error::{Error, ErrorDetails, Result},
+    host_path::{new_host_file_under, publish_new},
     process::duration_pb,
     transport::Transport,
 };
@@ -536,7 +537,9 @@ impl SpacesdClient {
         Ok(buf)
     }
 
-    /// Downloads `path` to a local file. The bytes land in a fresh temp file
+    /// Downloads `path` to the exact local file named, replacing it. For a
+    /// name that came from the guest use [`SpacesdClient::download_under`],
+    /// which checks it and never replaces. The bytes land in a fresh temp file
     /// next to `local` that is renamed over it only once the whole download
     /// verified, so a failed or interrupted download leaves any existing
     /// `local` untouched.
@@ -559,6 +562,34 @@ impl SpacesdClient {
         if written.is_err() {
             let _ = tokio::fs::remove_file(&tmp).await;
         }
+        written
+    }
+
+    /// Downloads `path` to the new file `rel` (`/`-separated) under the
+    /// existing host folder `root`, creating the folders between them. `rel`
+    /// may come from the guest: a name that is not a plain file name on every
+    /// host is refused ([`crate::check_host_relative_path`]), a symlink below
+    /// `root` is never followed and an existing file is never replaced. The
+    /// file appears only once the whole download verified.
+    pub async fn download_under(
+        &self,
+        path: &str,
+        root: &Path,
+        rel: &str,
+        options: DownloadOptions,
+    ) -> Result<DownloadResult> {
+        let local = new_host_file_under(root, rel).await?;
+        let (tmp, mut f) = create_download_temp(&local).await?;
+        let written = async {
+            let res = self.download_with(path, options, &mut f).await?;
+            f.flush().await?;
+            f.sync_all().await?;
+            drop(f);
+            publish_new(&tmp, &local).await?;
+            Ok::<_, Error>(res)
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&tmp).await;
         written
     }
 
@@ -896,19 +927,17 @@ impl SpacesdClient {
 }
 
 /// A fresh, exclusively created temp file beside `local` (never an existing
-/// file or symlink) for [`SpacesdClient::download_to_file`] to fill.
+/// file or symlink) for a download to fill.
 async fn create_download_temp(local: &Path) -> Result<(PathBuf, tokio::fs::File)> {
     let dir = match local.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let name = local
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".into());
     let mut last = None;
     for _ in 0..16 {
-        let tmp = dir.join(format!(".{name}.{:016x}.part", rand::random::<u64>()));
+        // Not named after `local`: a name near the filesystem's limit leaves
+        // no room for a suffix.
+        let tmp = dir.join(format!(".cua-dl-{:016x}.part", rand::random::<u64>()));
         match tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

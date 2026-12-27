@@ -13,7 +13,10 @@
 use crate::error::{Error, Result};
 use crate::space::Space;
 use crate::walk::{self, WalkEntry};
-use cua_spacesd_client::{DownloadOptions, UploadOptions, pb};
+use cua_spacesd_client::{
+    DownloadOptions, UploadOptions, check_host_component, check_host_relative_path,
+    create_host_dir_under, pb,
+};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -679,7 +682,9 @@ impl Space {
     /// Copies a file or folder out of the Space into `dest_dir` on this host.
     /// Nothing on the host is overwritten: when `dest_dir/<name>` exists the
     /// copy lands at `<name> (1).ext` (or `(2)`, ...), and the report names
-    /// the path used. To replace one exact host file, use
+    /// the path used. A file whose name is not a plain file name on every
+    /// host (`..\..\x.bat`, `C:x`, `NUL.txt`) is refused, before any
+    /// file is written. To replace one exact host file, use
     /// `SpacesdClient::download_to_file`.
     pub async fn download(&self, remote: &str, dest_dir: &Path) -> Result<DownloadReport> {
         let windows = self.is_windows();
@@ -690,13 +695,20 @@ impl Space {
         };
         let entry = self.spacesd()?.stat(remote).await?;
         let name = guest_file_name(remote, windows);
+        check_host_component(name)
+            .map_err(|e| Error::invalid(format!("cannot download {remote:?}: {e}")))?;
         tokio::fs::create_dir_all(dest_dir).await?;
         let is_dir = entry.r#type == pb::FileType::Directory as i32;
         if !is_dir {
             let out = keep_both_path(&dest_dir.join(name));
             let res = self
                 .spacesd()?
-                .download_to_file(remote, &out, DownloadOptions::default())
+                .download_under(
+                    remote,
+                    dest_dir,
+                    &file_name(&out)?,
+                    DownloadOptions::default(),
+                )
                 .await?;
             let quarantined = quarantine(&out);
             return Ok(DownloadReport {
@@ -710,11 +722,13 @@ impl Space {
                 quarantined,
             });
         }
-        let root = keep_both_path(&dest_dir.join(name));
-        tokio::fs::create_dir_all(&root).await?;
         let listing = self.spacesd()?.list_dir(remote, 64).await?;
-        let (mut files, mut bytes) = (0, 0);
+        let mut wanted = vec![];
         for e in &listing {
+            let is_dir = e.r#type == pb::FileType::Directory as i32;
+            if !is_dir && e.r#type != pb::FileType::File as i32 {
+                continue;
+            }
             let Some(rel) = e
                 .path
                 .strip_prefix(remote)
@@ -722,20 +736,24 @@ impl Space {
             else {
                 continue;
             };
-            let parts: Vec<&str> = rel.split(|c| is_guest_sep(c, windows)).collect();
-            if parts.iter().any(|s| *s == ".." || s.is_empty()) {
-                continue;
-            }
-            let local = parts.iter().fold(root.clone(), |p, s| p.join(s));
-            if e.r#type == pb::FileType::Directory as i32 {
-                tokio::fs::create_dir_all(&local).await?;
-            } else if e.r#type == pb::FileType::File as i32 {
-                if let Some(parent) = local.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
+            // Split by the guest's rules, then judged by every host's.
+            let rel = rel
+                .split(|c| is_guest_sep(c, windows))
+                .collect::<Vec<_>>()
+                .join("/");
+            check_host_relative_path(&rel)
+                .map_err(|why| Error::invalid(format!("cannot download {:?}: {why}", e.path)))?;
+            wanted.push((e, rel, is_dir));
+        }
+        let root = create_new_dir(&dest_dir.join(name)).await?;
+        let (mut files, mut bytes) = (0, 0);
+        for (e, rel, is_dir) in &wanted {
+            if *is_dir {
+                create_host_dir_under(&root, rel).await?;
+            } else {
                 let res = self
                     .spacesd()?
-                    .download_to_file(&e.path, &local, DownloadOptions::default())
+                    .download_under(&e.path, &root, rel, DownloadOptions::default())
                     .await?;
                 files += 1;
                 bytes += res.size;
@@ -808,6 +826,23 @@ fn keep_both_path(path: &Path) -> PathBuf {
         }
     }
     parent.join(format!("{stem} ({:016x}){ext}", rand::random::<u64>()))
+}
+
+/// Creates `path`, or the first free [`keep_both_path`] beside it, as a new
+/// folder: one that appears meanwhile is not used.
+async fn create_new_dir(path: &Path) -> Result<PathBuf> {
+    let mut last = None;
+    for _ in 0..16 {
+        let dir = keep_both_path(path);
+        match tokio::fs::create_dir(&dir).await {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last
+        .unwrap_or_else(|| std::io::Error::other("no free folder name"))
+        .into())
 }
 
 #[cfg(test)]

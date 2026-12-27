@@ -5,7 +5,11 @@
 //! steps as closures; the order they run in, and what a missing answer means,
 //! is decided here.
 
-use crate::desktop_state::{desktop, DesktopSnapshot};
+use crate::{
+    desktop_state::{desktop, DesktopSnapshot},
+    engine::activate::Activation,
+};
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 /// Something the OS will announce, armed before the act that causes it so that
@@ -71,13 +75,27 @@ pub fn wait_for_effect<S: SignalToken, T, E>(
     }
 }
 
+/// The foreground, held by one call. Dropping it gives back whatever was
+/// borrowed to get it. `bring_to_front` borrows nothing: its window stays.
+pub trait Foreground: Send {
+    /// What getting it did, and what was seen of it.
+    fn activation(&self) -> Activation;
+}
+
+/// Nothing was borrowed.
+impl Foreground for Activation {
+    fn activation(&self) -> Activation {
+        self.clone()
+    }
+}
+
 /// Run `body` while `acquire`'s guard holds the foreground. The guard is
-/// dropped, and so gives back what it took, on every way out of `body`.
-pub fn with_foreground<G, T, E>(
-    acquire: impl FnOnce() -> Result<G, E>,
+/// dropped on every way out of `body`.
+pub async fn with_foreground<G, T, E>(
+    acquire: impl Future<Output = Result<G, E>>,
     body: impl FnOnce(&G) -> Result<T, E>,
 ) -> Result<T, E> {
-    let guard = acquire()?;
+    let guard = acquire.await?;
     body(&guard)
 }
 
@@ -135,8 +153,8 @@ mod tests {
         assert_eq!((silent, waits.get()), (Ok(None), 0));
     }
 
-    #[test]
-    fn the_foreground_is_given_back_after_the_body_even_when_it_fails() {
+    #[tokio::test]
+    async fn the_foreground_is_given_back_after_the_body_even_when_it_fails() {
         let order = RefCell::new(Vec::new());
         struct Guard<'a>(&'a RefCell<Vec<&'static str>>);
         impl Drop for Guard<'_> {
@@ -144,22 +162,19 @@ mod tests {
                 self.0.borrow_mut().push("release");
             }
         }
-        let run = |fails: bool| {
-            with_foreground(
-                || Ok(Guard(&order)),
-                |_| {
-                    order.borrow_mut().push("body");
-                    if fails {
-                        Err("failed")
-                    } else {
-                        Ok(1)
-                    }
-                },
-            )
+        let run = async |fails: bool| {
+            with_foreground(async { Ok(Guard(&order)) }, |_| {
+                order.borrow_mut().push("body");
+                (!fails).then_some(1).ok_or("failed")
+            })
+            .await
         };
-        assert_eq!((run(false), run(true)), (Ok(1), Err("failed")));
+        assert_eq!((run(false).await, run(true).await), (Ok(1), Err("failed")));
         assert_eq!(*order.borrow(), ["body", "release", "body", "release"]);
-        let refused = with_foreground(|| Err::<(), _>("busy"), |_| -> Result<(), _> { panic!() });
+        let refused = with_foreground(async { Err::<(), _>("busy") }, |_| -> Result<(), _> {
+            panic!()
+        })
+        .await;
         assert_eq!(refused, Err("busy"));
     }
 }

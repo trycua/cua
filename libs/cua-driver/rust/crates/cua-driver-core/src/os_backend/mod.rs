@@ -21,6 +21,10 @@ mod schema;
 mod types;
 
 pub use crate::engine::{
+    activate::{
+        borrow_window, bring_app, bring_window, ActivateFault, Activation, AppFront, DockScan,
+        DockedWindow, FrontView, OffScreenWindow, Requested,
+    },
     apps::{
         launched_process_running, Applications, Launch, WindowFilter, LAUNCH_EXITED,
         LAUNCH_WITHOUT_WINDOW,
@@ -31,7 +35,7 @@ pub use crate::engine::{
     },
     windows::{menu_refusal, ActivateWindow, FrameReadback, Menu},
 };
-pub use effect::{wait_for_effect, with_foreground, FeedSignal, SignalToken};
+pub use effect::{wait_for_effect, with_foreground, FeedSignal, Foreground, SignalToken};
 pub use native::{
     AppList, AppNames, DesktopDetail, Display, Distorted, KillFault, Monitor, Monitors,
     OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, Verified,
@@ -46,7 +50,7 @@ use crate::{
     call::Call,
     clipboard::{register_clipboard_tools, ClipboardBackend},
     delivery::DeliveryMode,
-    engine::{apps, observe, windows},
+    engine::{activate, apps, observe, windows},
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
     screen_lock::ScreenshotPublish,
@@ -119,7 +123,13 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     fn front_app(&self) -> Option<(Pid, String)> {
         None
     }
-    async fn activate(&self, target: ActivateWindow) -> Result<Answer, Refusal>;
+    type ForegroundGuard: Foreground;
+    /// Take the foreground for the window, or the app, a call names. Returns
+    /// once the OS says who has it, which need not be the target.
+    async fn acquire_foreground(
+        &self,
+        target: &ActivateWindow,
+    ) -> Result<Self::ForegroundGuard, Refusal>;
     fn set_frame(&self, input: SetWindowFrameInput) -> Result<FrameReadback, String>;
     /// The window a menu call means when it names only the app.
     fn default_window(&self, _pid: u32) -> Option<u64> {
@@ -279,7 +289,7 @@ impl<B: OsBackend> DesktopTool<B> {
             }
             Activate => {
                 let target = ActivateWindow::parse(&args, B::PLATFORM)?;
-                os.activate(target).await?.into()
+                activate::bring_to_front(os, target).await?
             }
             ListApps => apps::list(os).await?,
             ListWindows => windows::list(os, WindowFilter::parse(&args)?).await?,

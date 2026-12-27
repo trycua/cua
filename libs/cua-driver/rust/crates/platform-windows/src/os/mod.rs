@@ -5,6 +5,7 @@
 //! asks the desktop one thing and returns what it said; the order of the
 //! steps, their state and the answer a client reads belong to core.
 
+pub(crate) mod front;
 pub(crate) mod process;
 pub(crate) mod screen;
 pub(crate) mod windows;

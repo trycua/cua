@@ -1365,7 +1365,7 @@ impl BrowserActivation {
                 == Some(true)
                 && crate::ax::bindings::focused_window_id_of_pid(pid)
                     .is_some_and(|window| window.own == window_id);
-            let confirmed = super::bring_to_front::activate_exact_window_blocking(pid, window_id);
+            let confirmed = crate::os::front::borrow(pid, window_id);
             await_front_settled(pid, window_id, front_hold(already_front, confirmed));
         }
         activation
@@ -1383,7 +1383,7 @@ impl BrowserActivation {
 impl Drop for BrowserActivation {
     fn drop(&mut self) {
         if let Some(previous_pid) = self.previous_pid {
-            super::bring_to_front::reactivate_application(previous_pid);
+            crate::os::front::give_back(previous_pid);
         }
     }
 }

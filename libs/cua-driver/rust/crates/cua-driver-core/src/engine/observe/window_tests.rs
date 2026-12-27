@@ -107,7 +107,8 @@ impl<const OS: char> OsBackend for Fake<OS> {
     fn windows(&self, _: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
         unimplemented!()
     }
-    async fn activate(&self, _: ActivateWindow) -> Result<Answer, Refusal> {
+    type ForegroundGuard = Activation;
+    async fn acquire_foreground(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
         unimplemented!()
     }
     fn set_frame(&self, _: SetWindowFrameInput) -> Result<FrameReadback, String> {

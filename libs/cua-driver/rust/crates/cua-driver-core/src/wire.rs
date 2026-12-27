@@ -16,6 +16,9 @@ use crate::{
 use cua_driver_contract::{AgentOverlayCapture, Platform, WindowKind};
 use serde_json::{json, Value};
 
+mod activate;
+pub(crate) use activate::{activate_fault, activation};
+
 fn answer(text: impl Into<String>, facts: Value) -> ToolResult {
     let result = ToolResult::text(text);
     if facts.is_null() {

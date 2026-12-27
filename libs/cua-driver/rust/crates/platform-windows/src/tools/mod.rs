@@ -12,7 +12,6 @@ use cua_driver_core::tool::ToolRegistry;
 #[cfg(target_os = "windows")]
 pub(crate) mod backend;
 #[cfg(target_os = "windows")]
-mod bring_to_front;
 #[cfg(any(target_os = "windows", test))]
 mod check_permissions;
 #[cfg(target_os = "windows")]
@@ -26,7 +25,7 @@ mod get_window_state;
 #[cfg(target_os = "windows")]
 mod hover;
 #[cfg(target_os = "windows")]
-mod impl_;
+pub(crate) mod impl_;
 #[cfg(target_os = "windows")]
 mod invoke_menu;
 #[cfg(target_os = "windows")]

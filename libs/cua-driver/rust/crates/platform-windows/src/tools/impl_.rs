@@ -656,7 +656,7 @@ pub(super) async fn keyboard_target(
     Ok(hwnd)
 }
 
-pub(super) async fn input_window(pid: u32, hwnd_opt: Option<u64>) -> Result<u64, Refusal> {
+pub(crate) async fn input_window(pid: u32, hwnd_opt: Option<u64>) -> Result<u64, Refusal> {
     if let Some(hwnd) = hwnd_opt {
         return Ok(hwnd);
     }

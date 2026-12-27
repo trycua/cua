@@ -9,7 +9,7 @@ use crate::{
     call::Call,
     delivery::DeliveryMode,
     engine::apps::WindowFilter,
-    os_backend::{OsBackend, Refusal, WindowInventory, WindowRecord, WindowScope},
+    os_backend::{ActivateFault, OsBackend, Refusal, WindowInventory, WindowRecord, WindowScope},
     protocol::ToolResult,
     security_prompt::PromptInput,
     tool_args::{app_filter_matches, parse_typed_input},
@@ -147,6 +147,14 @@ pub struct ActivateWindow {
 }
 
 impl ActivateWindow {
+    /// Why it was not activated.
+    pub fn refused(&self, fault: ActivateFault) -> Refusal {
+        Refusal::Activate {
+            target: (self.pid, self.window_id),
+            fault,
+        }
+    }
+
     pub(crate) fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
         use crate::tool_args::ArgsExt;
         let pid = match args.get("pid").and_then(Value::as_i64) {

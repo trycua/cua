@@ -6,6 +6,7 @@
 //! native steps and hands typed values to [`crate::wire`]. No workflow keeps
 //! state between calls.
 
+pub(crate) mod activate;
 pub(crate) mod apps;
 pub(crate) mod observe;
 pub(crate) mod windows;

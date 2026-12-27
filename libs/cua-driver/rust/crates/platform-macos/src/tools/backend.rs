@@ -2,16 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::ToolState;
-use crate::os::{process, screen, windows};
+use crate::os::{front, process, screen, windows};
 use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
     os_backend::{
-        ActivateWindow, Answer, AppList, AppNames, Click, CursorCommand, DeliveryOutcome, Display,
-        Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, KillFault, Launch, Menu,
-        OsBackend, Pointer, RawDesktop, RawWindowObservation, Refusal, Scroll, Terminated, Text,
-        WindowInventory, WindowRead, WindowScope, WindowTarget,
+        ActivateWindow, Activation, Answer, AppList, AppNames, Click, CursorCommand,
+        DeliveryOutcome, Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key,
+        KillFault, Launch, Menu, OsBackend, Pointer, RawDesktop, RawWindowObservation, Refusal,
+        Scroll, Terminated, Text, WindowInventory, WindowRead, WindowScope, WindowTarget,
     },
     screen_lock::ScreenshotPublish,
 };
@@ -35,7 +35,7 @@ pub(crate) struct Native {
 
 #[cfg(test)]
 impl ToolState {
-    pub(super) fn tool(
+    pub(crate) fn tool(
         self: &Arc<Self>,
         operation: cua_driver_core::os_backend::Operation,
     ) -> cua_driver_core::os_backend::DesktopTool<Native> {
@@ -187,9 +187,10 @@ impl OsBackend for Native {
     fn app_names(&self, pid: u32) -> AppNames {
         windows::app_names(pid)
     }
-    async fn activate(&self, target: ActivateWindow) -> Result<Answer, Refusal> {
+    type ForegroundGuard = Activation;
+    async fn acquire_foreground(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
-        self.bring_to_front(target).await
+        front::acquire(target).await
     }
     fn applications(&self) -> AppList {
         crate::apps::list_all_apps()

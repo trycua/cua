@@ -2,16 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::impl_::ToolState;
-use crate::os::{process, screen, windows};
+use crate::os::{front, process, screen, windows};
 use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
     os_backend::{
-        ActivateWindow, Answer, AppList, Click, CursorCommand, DeliveryOutcome, Display, Drag,
-        FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, KillFault, Launch, Menu,
-        OsBackend, OsCapabilities, Pointer, RawDesktop, RawWindowObservation, Refusal, Scroll,
-        Terminated, Text, WindowInventory, WindowRead, WindowScope, WindowTarget,
+        ActivateWindow, Activation, Answer, AppList, Click, CursorCommand, DeliveryOutcome,
+        Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, KillFault,
+        Launch, Menu, OsBackend, OsCapabilities, Pointer, RawDesktop, RawWindowObservation,
+        Refusal, Scroll, Terminated, Text, WindowInventory, WindowRead, WindowScope, WindowTarget,
     },
     screen_lock::ScreenshotPublish,
 };
@@ -138,8 +138,9 @@ impl OsBackend for Native {
     fn windows(&self, scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
         windows::list(scope)
     }
-    async fn activate(&self, target: ActivateWindow) -> Result<Answer, Refusal> {
-        self.bring_to_front(target).await
+    type ForegroundGuard = Activation;
+    async fn acquire_foreground(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
+        front::acquire(target).await
     }
     fn applications(&self) -> AppList {
         super::list_apps::applications()

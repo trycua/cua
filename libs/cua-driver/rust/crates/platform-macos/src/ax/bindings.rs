@@ -23,6 +23,7 @@ use core_foundation::{
     number::CFNumber,
     string::{CFString as CFStr, CFStringGetCharacters, CFStringRef},
 };
+use cua_driver_core::os_backend::{DockScan, DockedWindow};
 use std::os::raw::{c_int, c_void};
 
 // ── AXUIElement opaque type ──────────────────────────────────────────────────
@@ -812,28 +813,6 @@ unsafe fn read_minimized(window: AXUIElementRef) -> Result<Option<bool>, AXError
     Ok(read_optional_attr(window, "AXMinimized")?.and_then(|value| bool_of(&value)))
 }
 
-/// A window its application reports as minimized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MinimizedWindow {
-    /// `None` when the window did not give its id, so it cannot be addressed.
-    pub(crate) window_id: Option<u32>,
-    /// The application's `AXMainWindow`.
-    pub(crate) main: bool,
-    /// An `AXStandardWindow`, not a dialog or a panel.
-    pub(crate) standard: bool,
-}
-
-/// The windows an application lists, by whether they sit in the Dock.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct DockScan {
-    /// The minimized windows, in `AXWindows` order.
-    pub(crate) minimized: Vec<MinimizedWindow>,
-    /// The ids of the windows that are not minimized.
-    pub(crate) open: Vec<u32>,
-    /// The list and the state of every window in it could be read.
-    pub(crate) complete: bool,
-}
-
 /// Which windows of `pid` sit in the Dock, as `AXWindows` lists them.
 pub(crate) fn scan_dock_windows(pid: i32) -> DockScan {
     let Some(app) = Ax::app_within(pid, MINIMIZED_TIMEOUT_SECONDS) else {
@@ -858,8 +837,8 @@ pub(crate) fn scan_dock_windows(pid: i32) -> DockScan {
                         Err(kAXErrorInvalidUIElement) => return None,
                         answer => answer.ok().flatten(),
                     };
-                    Some(MinimizedWindow {
-                        window_id,
+                    Some(DockedWindow {
+                        window: window_id.map(u64::from),
                         main: main.as_ref() == Some(window),
                         standard: copy_string_attr(**window, "AXSubrole").as_deref()
                             == Some("AXStandardWindow"),
@@ -868,7 +847,7 @@ pub(crate) fn scan_dock_windows(pid: i32) -> DockScan {
                 .collect(),
             open: open
                 .iter()
-                .filter_map(|window| ax_get_window_id(**window))
+                .filter_map(|window| ax_get_window_id(**window).map(u64::from))
                 .collect(),
             complete,
         }

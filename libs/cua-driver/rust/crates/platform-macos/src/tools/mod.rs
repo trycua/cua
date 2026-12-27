@@ -6,7 +6,6 @@
 mod action_common;
 mod agent_display;
 pub(crate) mod backend;
-mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
 mod check_permissions;
@@ -42,7 +41,7 @@ use std::sync::Arc;
 use crate::{ax::snapshot::Snapshots, cursor::CursorRegistry};
 
 /// Whether the kernel has `pid`. `EPERM` still proves the process exists.
-fn process_exists(pid: i32) -> bool {
+pub(crate) fn process_exists(pid: i32) -> bool {
     pid > 0
         && (unsafe { libc::kill(pid, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
@@ -3333,7 +3332,7 @@ impl Default for ToolState {
 }
 
 impl ToolState {
-    fn new(
+    pub(crate) fn new(
         cursor_overlay_available: bool,
         host_owns_permission_ux: bool,
         host_bundle_id: Option<String>,

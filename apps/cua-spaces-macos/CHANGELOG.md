@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.10](https://github.com/trycua/cua/compare/cua-spaces-v0.46.9...cua-spaces-v0.46.10) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-cli:** allowlist MCP --out extensions and refuse overwrites ([#10741](https://github.com/trycua/cua/issues/10741)) ([165cbe0](https://github.com/trycua/cua/commit/165cbe026b8a803ef7d2c18e33619deeb204bc33))
+
 ## [0.46.9](https://github.com/trycua/cua/compare/cua-spaces-v0.46.8...cua-spaces-v0.46.9) (2026-12-27)
 
 

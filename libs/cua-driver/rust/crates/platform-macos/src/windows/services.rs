@@ -32,11 +32,7 @@ unsafe extern "C" {
 /// its bounds. Every window is described, whatever `list_windows` was asked
 /// to filter, because the service's window belongs to another process.
 pub(crate) fn window_sharing_indicator_ids() -> HashSet<u32> {
-    if user_runs(is_theme_widget_service) {
-        window_sharing_indicator_ids_in(&all_descriptions())
-    } else {
-        HashSet::new()
-    }
+    window_sharing_indicator_ids_in(&all_descriptions())
 }
 
 /// [`window_sharing_indicator_ids`] among windows already read.
@@ -105,78 +101,12 @@ fn is_theme_widget_service(pid: i32) -> bool {
     executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
 }
 
-/// Whether the user runs a process that is `wanted`, so that a window list is
-/// read only when it can tell something. A process list that can't be read
-/// rules nothing out.
-fn user_runs(wanted: impl FnMut(i32) -> bool) -> bool {
-    current_user_pids().is_none_or(|pids| pids.into_iter().any(wanted))
-}
-
-/// The processes of the current effective user.
-fn current_user_pids() -> Option<Vec<i32>> {
-    // `<sys/proc_info.h>`: `#define PROC_UID_ONLY 4`.
-    const PROC_UID_ONLY: u32 = 4;
-    extern "C" {
-        fn proc_listpids(
-            kind: u32,
-            typeinfo: u32,
-            buffer: *mut std::ffi::c_void,
-            buffersize: libc::c_int,
-        ) -> libc::c_int;
-    }
-    let uid = unsafe { libc::geteuid() };
-    current_user_pids_with(|buf| {
-        let (ptr, len) = match buf {
-            Some(slice) => (
-                slice.as_mut_ptr().cast(),
-                libc::c_int::try_from(std::mem::size_of_val(slice)).ok()?,
-            ),
-            None => (std::ptr::null_mut(), 0),
-        };
-        let ret = unsafe { proc_listpids(PROC_UID_ONLY, uid, ptr, len) };
-        (ret >= 0).then_some(ret as usize)
-    })
-}
-
-fn current_user_pids_with(
-    mut query: impl FnMut(Option<&mut [i32]>) -> Option<usize>,
-) -> Option<Vec<i32>> {
-    let pid_size = std::mem::size_of::<i32>();
-    let mut min_capacity = 0usize;
-    // Retry once with a larger buffer if new processes spawned between sizing
-    // and filling; fail closed (`None`) if still filled to capacity so trailing
-    // PIDs can never be silently truncated.
-    for slack in [32usize, 256usize] {
-        let needed = query(None)?;
-        if needed == 0 {
-            return Some(Vec::new());
-        }
-        let capacity = needed
-            .div_ceil(pid_size)
-            .max(min_capacity)
-            .checked_add(slack)?;
-        let cap_bytes = capacity.checked_mul(pid_size)?;
-        let _ = libc::c_int::try_from(cap_bytes).ok()?;
-        let mut pids = vec![0i32; capacity];
-        let written = query(Some(&mut pids))?;
-        if written >= cap_bytes {
-            min_capacity = capacity;
-            continue;
-        }
-        pids.truncate(written / pid_size);
-        pids.retain(|pid| *pid > 0);
-        return Some(pids);
-    }
-    None
-}
-
 /// Whether `window` is an Open or Save panel: owned by AppKit's panel service,
 /// or an app's own panel frame, which the service shadows with a window of the
-/// same bounds.
+/// same bounds. Only the owner of such a window is asked what it runs: asking
+/// every process of the user costs more than the window list.
 pub(crate) fn is_open_save_panel(window: &WindowDescription) -> bool {
-    is_open_save_panel_service(window.pid)
-        || user_runs(is_open_save_panel_service)
-            && is_open_save_panel_in(&all_descriptions(), window, is_open_save_panel_service)
+    is_open_save_panel_in(&all_descriptions(), window, is_open_save_panel_service)
 }
 
 fn is_open_save_panel_in(
@@ -197,9 +127,6 @@ fn is_open_save_panel_in(
 /// does not report them as on screen even while the panel is showing (seen on
 /// a macOS 26.5 guest), so an on-screen-only list never finds them.
 pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
-    if !user_runs(is_open_save_panel_service) {
-        return None;
-    }
     let mut windows = all_descriptions();
     windows.retain(|window| window.layer == 0);
     panel_key_recipient_in(&windows, pid, window, |candidate| {
@@ -478,56 +405,6 @@ mod tests {
             panel_key_recipient_in(&[frame, service], 800, 1253, |pid| pid == 900),
             Some(900)
         );
-    }
-
-    #[test]
-    fn current_user_pids_retries_on_full_buffer_and_fails_closed() {
-        let pid_size = std::mem::size_of::<i32>();
-
-        // Fits on first try; filters non-positive PIDs.
-        let ok = current_user_pids_with(|buf| match buf {
-            None => Some(2 * pid_size),
-            Some(slice) => {
-                slice[0] = 0;
-                slice[1] = -3;
-                slice[2] = 42;
-                Some(3 * pid_size)
-            }
-        });
-        assert_eq!(ok, Some(vec![42]));
-
-        // Full buffer on first attempt retries with a strictly larger buffer.
-        let mut seen_caps = Vec::new();
-        let retried = current_user_pids_with(|buf| match buf {
-            None => Some(4 * pid_size),
-            Some(slice) => {
-                seen_caps.push(slice.len());
-                if seen_caps.len() == 1 {
-                    Some(std::mem::size_of_val(slice))
-                } else {
-                    slice[0] = 99;
-                    Some(pid_size)
-                }
-            }
-        });
-        assert_eq!(retried, Some(vec![99]));
-        assert_eq!(seen_caps.len(), 2);
-        assert!(seen_caps[1] > seen_caps[0]);
-
-        // Full buffer on both attempts fails closed (`None`).
-        let mut attempts = 0usize;
-        let truncated = current_user_pids_with(|buf| match buf {
-            None => Some(4 * pid_size),
-            Some(slice) => {
-                attempts += 1;
-                Some(std::mem::size_of_val(slice))
-            }
-        });
-        assert_eq!(attempts, 2);
-        assert_eq!(truncated, None);
-
-        // Query error fails closed.
-        assert_eq!(current_user_pids_with(|_| None), None);
     }
 
     #[test]

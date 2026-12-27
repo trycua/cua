@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use cua_driver_core::desktop_state::desktop;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
-    os_backend::{notes, DeliveryOutcome, Refusal},
+    os_backend::{notes, DeliveryOutcome, Refusal, RefusalCode},
 };
 
 use super::{
@@ -490,6 +490,15 @@ fn chosen_by(route: &str) -> DeliveryOutcome {
     DeliveryOutcome::sent(ActionTransport::MacosAxValue, ActualDelivery::Background).by(route)
 }
 
+fn no_such_option(value: &str, titles: &[&str]) -> Refusal {
+    let detail = if titles.is_empty() {
+        "the popup lists no options, even with its menu open".to_owned()
+    } else {
+        format!("no option is called \"{value}\"; the options are {titles:?}")
+    };
+    Refusal::new(RefusalCode::InvalidArguments, detail).reason("option_not_found")
+}
+
 pub(super) fn select_popup_option(field: &Field, value: &str) -> Result<DeliveryOutcome, Refusal> {
     let (element, pid, window_id) = (field.ax(), field.pid, field.window);
     if let Some(chosen) = select_chromium_popup_by_typeahead(element, pid, window_id, value) {
@@ -497,12 +506,7 @@ pub(super) fn select_popup_option(field: &Field, value: &str) -> Result<Delivery
     }
     let not_found = |options: &[PopupOption]| {
         let titles: Vec<_> = options.iter().map(PopupOption::label).collect();
-        let detail = if titles.is_empty() {
-            "the popup lists no options, even with its menu open".to_owned()
-        } else {
-            format!("no option is called \"{value}\"; the options are {titles:?}")
-        };
-        Refusal::failed(detail).reason("option_not_found")
+        no_such_option(value, &titles)
     };
     let already_open = popup_menu_is_open(element);
     let mut options = popup_options(element);
@@ -600,11 +604,28 @@ fn await_popup_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::protocol::ToolResult;
     use std::cell::{Cell, RefCell};
 
     /// A wait for an app that never sends a notice.
     fn silent() -> AxWait<'static> {
         AxWait::arm(0, &[])
+    }
+
+    #[test]
+    fn an_unknown_option_is_a_bad_argument_that_names_the_options() {
+        for (titles, said) in [
+            (&["Low", "High"][..], r#"the options are ["Low", "High"]"#),
+            (&[][..], "lists no options"),
+        ] {
+            let refusal = serde_json::to_value(ToolResult::from(no_such_option("Mid", titles)));
+            let refusal = refusal.unwrap();
+            let facts = &refusal["structuredContent"];
+            assert_eq!(facts["code"], "invalid_arguments");
+            assert_eq!(facts["reason"], "option_not_found");
+            let text = refusal["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(said), "{text}");
+        }
     }
 
     #[test]

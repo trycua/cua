@@ -922,9 +922,9 @@ fn a_click_after_a_tree_only_read_uses_the_earlier_screenshot() {
                 "pid": 1, "window_id": 2, "include_screenshot": screenshot, "_session_id": "a",
             });
             let read = WindowRead::parse(&args, &OsCapabilities::of(platform), limits).unwrap();
-            let scale = read.should_capture.then_some(2.);
+            let image = read.should_capture.then_some((2., (800, 600)));
             let geometry = Some(WindowGeometry::new(size, display_scale));
-            let frame = FrameUpdate::of_read(scale, None, geometry);
+            let frame = FrameUpdate::of_read(image, None, geometry);
             let rows = Rows::Replace(Payload(vec![1]));
             store.record_read(1, 2, read.call.session(), rows, frame);
         };

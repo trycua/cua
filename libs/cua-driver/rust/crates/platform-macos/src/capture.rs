@@ -29,6 +29,7 @@ use cua_driver_core::{
     capture_warmup::CaptureWarmup,
     health_report::CaptureReadiness,
     image_utils::RgbaFrame,
+    observations::{screenshot_size, WindowGeometry},
     os_backend::{
         backing_scale, AttemptOutcome, Extent, RawCapture, Refusal, RefusalCode, ShotAttempt,
         ShotRead, ShotRequest, WindowShot,
@@ -350,19 +351,68 @@ pub(crate) fn window_display_scale(window: &WindowDescription) -> Option<f64> {
     displays::scale_of(window, &displays::active())
 }
 
-/// The size in pixels and the scale a capture of `window` has, without taking
-/// one. `None` means "take it": the size does not follow from the bounds with
-/// certainty, or the capture would be refused and says why.
-pub(crate) fn computed_window_size(window: &WindowDescription) -> Option<((u32, u32), f64)> {
-    let size = displays::certain_size(window, &displays::active())?;
+/// How large a capture of a window is, and how that is known without one.
+pub(crate) struct KnownSize {
+    pub pixels: (u32, u32),
+    pub scale: f64,
+    pub source: &'static str,
+}
+
+/// What a capture of `window` would measure. An error says why it has to be
+/// taken: the size is not certain, or the capture would be refused.
+pub(crate) fn known_window_size(window: &WindowDescription) -> Result<KnownSize, &'static str> {
+    let displays = displays::active();
+    let sized = |source| {
+        move |(pixels, scale)| KnownSize {
+            pixels,
+            scale,
+            source,
+        }
+    };
+    let known = match shown_size(window, &displays, screenshot_size) {
+        Some(shown) => sized("screenshot")(shown),
+        None => {
+            let certain = displays::certain_size(window, &displays).map(sized("computed"));
+            let certain = certain.ok_or("no screenshot of it, and its bounds do not tell")?;
+            if windows::on_current_space_for_description(window) == Some(false) {
+                return Err("it is on another Space");
+            }
+            certain
+        }
+    };
     // Attached sheets, child windows and Open/Save panels are what a capture
     // has shown as something other than their bounds (#2237, #9254).
-    let certain = crate::input::skylight::query_window_parent(window.window_id) == Some(None)
-        && windows::on_current_space_for_description(window) != Some(false)
-        && !windows::is_open_save_panel(window)
-        && refuse_without_direct_capture_consent().is_ok()
-        && crate::permissions::status::screen_recording_granted_cached();
-    certain.then_some(size)
+    if crate::input::skylight::query_window_parent(window.window_id) != Some(None) {
+        return Err("it has a parent, or none could be read");
+    }
+    if windows::is_open_save_panel(window) {
+        return Err("it is an Open or Save panel");
+    }
+    if refuse_without_direct_capture_consent().is_err() {
+        return Err("captures have no consent");
+    }
+    if !crate::permissions::status::screen_recording_granted_cached() {
+        return Err("Screen Recording is not granted");
+    }
+    Ok(known)
+}
+
+/// The size and scale the last screenshot of an ordinary visible window
+/// proved, while its size and its display's scale are the same. It covers a
+/// window that hangs over the edge of its display, whose bounds alone do not
+/// say what a capture shows.
+fn shown_size(
+    window: &WindowDescription,
+    displays: &[displays::Display],
+    screenshot: impl FnOnce(i32, u64, WindowGeometry) -> Option<(u32, u32)>,
+) -> Option<((u32, u32), f64)> {
+    if window.layer != 0 || !window.is_on_screen || window.alpha <= 0.0 {
+        return None;
+    }
+    let size = (window.bounds.width, window.bounds.height);
+    let geometry = WindowGeometry::new(size, displays::scale_of(window, displays)?);
+    let pixels = screenshot(window.pid, u64::from(window.window_id), geometry)?;
+    Some((pixels, backing_scale(size, pixels).ok()?))
 }
 
 fn display_native(leave_out: Option<u32>, cap: u32) -> anyhow::Result<RawCapture> {

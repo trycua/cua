@@ -9,6 +9,7 @@ use crate::{
     windows::{self, describe_window, WindowBounds, WindowDescription},
 };
 use cua_driver_core::os_backend::{backing_scale, PixelPoint, Refusal, RefusalCode};
+use std::time::Instant;
 
 /// A window's screen origin plus the physical-pixels-per-logical-point scale
 /// of its `screencapture` output.
@@ -55,8 +56,8 @@ pub(crate) fn outside(wid: u32, (lx, ly): (f64, f64), bounds: &WindowBounds) -> 
     })
 }
 
-/// Where `window_id` is and how large its capture pixels are. A sheet or panel is measured with a
-/// capture (#2237, #9254). Blocks.
+/// Where `window_id` is and how large its capture pixels are. Only a window whose size is not known
+/// yet, a sheet or a panel is measured with a capture (#2237, #9254). Blocks.
 pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, Refusal> {
     resolve(None, window_id).map(|(frame, _)| frame)
 }
@@ -65,17 +66,21 @@ fn resolve(
     pid: Option<i32>,
     window_id: u32,
 ) -> Result<(WindowPxFrame, WindowDescription), Refusal> {
+    let started = Instant::now();
     let window = describe_window(window_id)
         .filter(|window| framed(window, pid))
         .ok_or_else(|| windows::gone(window_id))?;
     let bounds = window.bounds.clone();
-    let (native_size, scale) = match capture::computed_window_size(&window) {
-        Some(computed) => computed,
-        None => {
+    let (native_size, scale, px_frame_source, why) = match capture::known_window_size(&window) {
+        Ok(known) => (known.pixels, known.scale, known.source, None),
+        Err(why) => {
             let size = capture::native_image(&window)?.dimensions()?;
-            (size, backing_scale((bounds.width, bounds.height), size)?)
+            let scale = backing_scale((bounds.width, bounds.height), size)?;
+            (size, scale, "captured", Some(why))
         }
     };
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    tracing::debug!(window_id, px_frame_source, why, elapsed_us, "pixel frame");
     let frame = WindowPxFrame {
         bounds,
         scale,

@@ -662,13 +662,11 @@ pub(crate) fn window_owner(window: Option<WindowDescription>, pid: i32) -> Windo
 
 /// The executable path of `pid`, as `proc_pidpath` reports it.
 pub(crate) fn executable_for_pid(pid: i32) -> Option<String> {
-    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if len <= 0 {
-        return None;
-    }
-    buffer.truncate(len as usize);
-    String::from_utf8(buffer).ok()
+    let path = buffer.get(..usize::try_from(len).ok()?)?;
+    let path = std::str::from_utf8(path).ok()?;
+    (!path.is_empty()).then(|| path.to_owned())
 }
 
 /// The window a call about `pid` means: its frontmost one, else its largest.

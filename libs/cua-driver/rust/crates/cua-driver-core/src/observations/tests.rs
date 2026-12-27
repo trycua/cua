@@ -575,7 +575,11 @@ const fn geometry(width: f64, height: f64, display_scale: f64) -> Option<WindowG
 }
 
 fn captured(scale: f64, geometry: Option<WindowGeometry>) -> FrameUpdate {
-    FrameUpdate::Captured { scale, geometry }
+    FrameUpdate::Captured {
+        scale,
+        native: Some((1800, 1360)),
+        geometry,
+    }
 }
 
 fn rows(len: usize) -> Rows<Payload> {
@@ -630,6 +634,34 @@ fn a_tree_read_keeps_the_image_while_the_window_geometry_holds() {
     );
     tree("a", None);
     assert_eq!(reason(), "no_screenshot", "unknown geometry proves nothing");
+}
+
+/// A pixel action needs no capture to learn the size of an image the driver
+/// already took, but only while the window and its display are the same.
+#[test]
+fn a_verified_screenshot_measures_its_window_until_the_geometry_changes() {
+    crate::tool::with_runtime_scope("screenshot-size".into(), || {
+        // Other tests in this process register stores too.
+        const PID: i32 = 987_001;
+        let store = Arc::new(Observations::new());
+        register_runtime_store(&store);
+        let size = |window, now: Option<WindowGeometry>| screenshot_size(PID, window, now.unwrap());
+        let read = |frame| store.record_read(PID, 20, Some("a"), rows(1), frame);
+        assert_eq!(size(20, SIZE), None);
+        read(captured(2.0, SIZE));
+        read(FrameUpdate::Omitted { geometry: SIZE });
+        assert_eq!(size(20, SIZE), Some((1800, 1360)));
+        assert_eq!(size(21, SIZE), None, "another window");
+        for changed in [geometry(901.0, 680.0, 1.0), geometry(900.0, 680.0, 2.0)] {
+            assert_eq!(size(20, changed), None);
+        }
+        read(FrameUpdate::Failed {
+            code: "capture_unavailable".into(),
+            timed_out: false,
+        });
+        assert_eq!(size(20, SIZE), None, "a failed capture measures nothing");
+        retire_runtime_scope("screenshot-size");
+    });
 }
 
 #[test]

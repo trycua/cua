@@ -716,11 +716,16 @@ fn finish<B: OsBackend>(
     let update = if view.observation_only {
         SnapshotUpdate::default()
     } else {
-        let size = image.as_ref().map(|image| image.size);
-        let scale =
-            size.map(|size| crate::element_frame::capture_scale(size.delivered, size.original));
+        let taken = image.as_ref().map(|image| {
+            let ImageSize {
+                delivered,
+                original,
+            } = image.size;
+            let scale = crate::element_frame::capture_scale(delivered, original);
+            (scale, original)
+        });
         let frame = FrameUpdate::of_read(
-            scale,
+            taken,
             failure.as_ref().map(wire::shot_code),
             geometry(os.capabilities().points, image.as_ref(), facts.as_ref()),
         );

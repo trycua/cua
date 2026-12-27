@@ -155,3 +155,53 @@ fn a_failure_names_every_backend_unless_the_time_ran_out() {
     let late = failure(7, false, &attempts, took);
     assert_eq!(late.fault().unwrap().reason, Some("timed_out"));
 }
+
+/// The bounds of a window that hangs over the edge of its display don't tell
+/// how large a capture is, but the screenshot the caller aims by does.
+#[test]
+fn the_last_screenshot_measures_a_window_that_hangs_over_its_display() {
+    let rect = |x, width| windows::WindowBounds {
+        x,
+        y: 0.0,
+        width,
+        height: 700.0,
+    };
+    let displays = [displays::Display {
+        id: 1,
+        main: true,
+        frame: rect(0.0, 1024.0),
+        scale: Some(2.0),
+        mirrored: false,
+    }];
+    let window = WindowDescription {
+        window_id: 7,
+        pid: 42,
+        app_name: String::new(),
+        title: String::new(),
+        bounds: rect(300.0, 800.0),
+        layer: 0,
+        is_on_screen: true,
+        alpha: 1.0,
+    };
+    let taken = |pid, id, geometry| {
+        let asked = WindowGeometry::new((800.0, 700.0), 2.0);
+        assert_eq!((pid, id, geometry), (42, 7, asked));
+        Some((1600, 1400))
+    };
+    assert_eq!(displays::certain_size(&window, &displays), None);
+    let shown = shown_size(&window, &displays, taken);
+    assert_eq!(shown, Some(((1600, 1400), 2.0)));
+    assert_eq!(shown_size(&window, &displays, |_, _, _| None), None);
+    let other_surface = |_, _, _| Some((900, 1400));
+    assert_eq!(shown_size(&window, &displays, other_surface), None);
+
+    // A panel, and a window that is not shown, are captured as they are now.
+    let hidden = |change: fn(&mut WindowDescription)| {
+        let mut window = window.clone();
+        change(&mut window);
+        shown_size(&window, &displays, |_, _, _| panic!("asked for it"))
+    };
+    assert_eq!(hidden(|window| window.layer = 8), None);
+    assert_eq!(hidden(|window| window.is_on_screen = false), None);
+    assert_eq!(hidden(|window| window.alpha = 0.0), None);
+}

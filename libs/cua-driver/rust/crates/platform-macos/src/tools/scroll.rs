@@ -628,11 +628,19 @@ fn settled_move<T: PartialEq + Copy>(
 ) -> Option<T> {
     let mut last = before;
     poll_until(SCROLL_TO_VISIBLE_SETTLE, SCROLL_TO_VISIBLE_POLL, || {
-        let now = read();
-        let rested = now.filter(|_| now != before && now == last);
-        last = now;
-        rested
+        came_to_rest(before, &mut last, read())
     })
+}
+
+/// One step of [`settled_move`]: `now`, when it is away from `before` and what
+/// the read before it said.
+fn came_to_rest<T: PartialEq + Copy>(
+    before: Option<T>,
+    last: &mut Option<T>,
+    now: Option<T>,
+) -> Option<T> {
+    let previous = std::mem::replace(last, now);
+    now.filter(|_| now != before && now == previous)
 }
 
 /// Longest a scroll bar button may take to move its scroll bar.
@@ -705,13 +713,19 @@ mod tests {
 
     #[test]
     fn a_scrolled_element_is_read_where_it_rests_and_an_unmoved_one_is_not_a_move() {
-        let run = |reads: &[i32]| {
-            let mut reads = reads.iter().copied().cycle();
-            settled_move(Some(0), || reads.next())
+        let run = |before, reads: &[Option<i32>]| {
+            let mut last = before;
+            reads
+                .iter()
+                .position(|now| came_to_rest(before, &mut last, *now).is_some())
         };
-        assert_eq!(run(&[0, 0, 5, 9, 9]), Some(9));
-        assert_eq!(run(&[0]), None);
-        assert_eq!(settled_move(Some(0), || None), None);
+        let moves = [Some(0), Some(0), Some(5), Some(9), Some(9)];
+        assert_eq!(run(Some(0), &moves), Some(4));
+        assert_eq!(run(Some(0), &moves[..4]), None, "still moving");
+        assert_eq!(run(Some(0), &[Some(0); 9]), None, "never moved");
+        assert_eq!(run(Some(0), &[None; 9]), None, "unreadable");
+        assert_eq!(run(Some(0), &[Some(9), None, Some(9)]), None);
+        assert_eq!(run(None, &[Some(9), Some(9)]), Some(1));
     }
 
     #[test]

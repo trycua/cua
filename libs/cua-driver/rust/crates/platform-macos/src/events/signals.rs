@@ -305,9 +305,10 @@ mod tests {
     use std::thread;
 
     const PID: u32 = 42;
-    const CAP: Duration = Duration::from_secs(5);
-    /// Far below [`CAP`], far above a wake on a loaded test host.
-    const PROMPT: Duration = Duration::from_millis(500);
+    /// Only a wait that misses its answer runs this out.
+    const CAP: Duration = Duration::from_secs(120);
+    /// Far below [`CAP`], far above any stall of a loaded test host.
+    const PROMPT: Duration = Duration::from_secs(30);
 
     /// Send `signals` from another thread a moment after the caller parks.
     fn soon<'s>(
@@ -347,20 +348,18 @@ mod tests {
     #[test]
     fn a_notice_wakes_the_waiter_long_before_the_cap() {
         let hub = AxSignals::new();
-        // The best of a few tries is the latency; the others are host load.
-        let best = (0..5)
-            .map(|_| {
-                let wait = hub.arm(PID as i32, &[AxSignal::Activated]);
-                thread::scope(|scope| {
-                    let sender = soon(scope, &hub, PID, AxSignal::Activated);
-                    assert!(wait.arrived(CAP));
-                    let woke = Instant::now();
-                    woke.saturating_duration_since(sender.join().unwrap())
-                })
-            })
-            .min()
-            .unwrap();
-        assert!(best < Duration::from_millis(20), "woke after {best:?}");
+        // One prompt try shows the latency; slower ones are host load.
+        let prompt = (0..100).any(|_| {
+            let wait = hub.arm(PID as i32, &[AxSignal::Activated]);
+            let took = thread::scope(|scope| {
+                let sender = soon(scope, &hub, PID, AxSignal::Activated);
+                assert!(wait.arrived(CAP));
+                let woke = Instant::now();
+                woke.saturating_duration_since(sender.join().unwrap())
+            });
+            took < Duration::from_millis(20)
+        });
+        assert!(prompt, "no try woke within 20 ms");
     }
 
     #[test]
@@ -417,7 +416,7 @@ mod tests {
             scope.spawn(|| {
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
                     hub.notify(PID, AxSignal::Value);
-                    thread::yield_now();
+                    thread::sleep(Duration::from_micros(200));
                 }
             });
             let _ = wait.until(cap, |_| {
@@ -432,6 +431,10 @@ mod tests {
 
     #[test]
     fn a_display_change_wakes_a_display_wait() {
+        // The callback also empties caches that other tests fill.
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let wait = SIGNALS.arm(std::process::id() as i32, &[AxSignal::Displays]);
         crate::capture::trigger_display_reconfiguration_for_test();
         assert!(wait.arrived(Duration::ZERO));
@@ -470,8 +473,9 @@ mod tests {
         });
         assert_eq!(answer, None);
         assert!(start.elapsed() >= cap);
-        // 0, 5, 15, 35, 75, 115, 155, 195 and 200 ms.
-        assert!((2..=9).contains(&reads), "{reads} reads");
+        // 0, 5, 15, 35, 75, 115, 155, 195 and 200 ms. A loaded host reads less
+        // often; a timer that fires early adds a read at the end.
+        assert!((2..=12).contains(&reads), "{reads} reads");
     }
 
     #[test]

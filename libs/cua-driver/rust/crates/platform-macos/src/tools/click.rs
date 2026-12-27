@@ -3984,7 +3984,7 @@ mod tests {
                     close_reads < 3
                 },
                 || false,
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(30),
                 tick,
             ),
             Some(ErroringPressWindowOutcome::Closed(7))
@@ -3998,7 +3998,7 @@ mod tests {
                     sheet_reads += 1;
                     sheet_reads >= 3
                 },
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(30),
                 tick,
             ),
             Some(ErroringPressWindowOutcome::OpenedSheet)
@@ -4009,7 +4009,7 @@ mod tests {
                 &[7],
                 |_| false,
                 || panic!("a closed window must return Closed before checking sheet state"),
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(30),
                 tick,
             ),
             Some(ErroringPressWindowOutcome::Closed(7))

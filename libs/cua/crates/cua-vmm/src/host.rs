@@ -153,6 +153,8 @@ fn write_atomic_with_mode(
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
+        #[cfg(not(unix))]
+        let _ = private;
         match opts.open(&tmp) {
             Ok(f) => {
                 created = Some((tmp, f));

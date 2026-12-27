@@ -209,6 +209,22 @@ fn foreign_foreground_error(actual: HWND, detail: &str) -> anyhow::Error {
     .into()
 }
 
+/// Another window of the target took the foreground after `k` of `n` text
+/// units. Only a text with no unit sent may be sent again.
+fn owned_foreground_error(actual: HWND, k: usize, n: usize) -> ForegroundError {
+    let error = if k == 0 {
+        ForegroundError::Refused
+    } else {
+        ForegroundError::Changed
+    };
+    error(format!(
+        "focus moved to another window of the target: {label}; {k} of {n} text units were read \
+         and the remaining {remaining} were not sent.",
+        label = window_label(actual),
+        remaining = n - k,
+    ))
+}
+
 /// `true` iff the given HWND should bypass the PostMessage keyboard
 /// path and route through UIA patterns (or another non-PostMessage
 /// mechanism). See module docs + CUA-543 for the routing rationale.
@@ -995,13 +1011,7 @@ pub fn send_text_synthesized_paced_after_focus(
                     }
                     // Its `Open` can arrive before its `Focus`.
                     if exact && actual != att.foreground {
-                        return Err(ForegroundError::Changed(format!(
-                            "focus moved to another window of the target: {label}; {k} of {n} \
-                             text units were read and the remaining {remaining} were not sent.",
-                            label = window_label(actual),
-                            remaining = n - k,
-                        ))
-                        .into());
+                        return Err(owned_foreground_error(actual, k, n).into());
                     }
                     Ok(())
                 })?;
@@ -2982,7 +2992,18 @@ mod busy_target_activation_tests {
         })
         .await;
         assert_eq!(typed, "a", "{sent:?}");
-        sent.expect_err("typing must stop");
+        let error = sent.expect_err("typing must stop");
+        assert!(
+            matches!(error.downcast_ref(), Some(ForegroundError::Changed(_))),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn an_owned_window_in_front_refuses_only_text_that_was_not_started() {
+        let error = |k| owned_foreground_error(HWND::default(), k, 3);
+        assert!(matches!(error(0), ForegroundError::Refused(_)));
+        assert!(matches!(error(1), ForegroundError::Changed(_)));
     }
 
     /// A target that activated itself while in the background (as WPF does

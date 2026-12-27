@@ -3,14 +3,14 @@
 
 //! One background action, and the user's focus around it.
 
-use cua_driver_core::desktop_state::{spawn_blocking, UndoWatch};
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch, UndoWatch};
 use cua_driver_core::os_backend::Refusal;
 
 use super::refuse::windowserver_connection_refusal;
 use crate::apps;
 use crate::events::{AxSignal, AxWait};
 use crate::focus::key_focus::WindowStack;
-use crate::input::skylight;
+use crate::input::{skylight, strict_timer};
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::{
     Changes, Snapshot as WindowChangeSnapshot, WindowChangeDetector,
@@ -39,24 +39,21 @@ pub(super) async fn run_guarded<T: Send + 'static>(
     action: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> (anyhow::Result<T>, Changes) {
     let mut owned = std::mem::take(windows);
-    let read = spawn_blocking(move || {
-        let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, &mut owned);
-        (snapshot, owned)
+    let turn = spawn_blocking(move || {
+        let (result, before) = act_guarded(suppressed_pid, prior_front, origin, &mut owned, action);
+        (result, before, owned)
     });
-    let snapshot = match read.await {
-        Ok((snapshot, owned)) => {
+    match turn.await {
+        Ok((result, before, owned)) => {
             *windows = owned;
-            snapshot
+            (result, changes_since(before).await)
         }
         Err(error) => {
-            return (
-                Err(anyhow::anyhow!("task error: {error}")),
-                Changes::no_change(),
-            )
+            apps::invalidate_frontmost_pid_cache();
+            let error = anyhow::anyhow!("task error: {error}");
+            (Err(error), Changes::no_change())
         }
-    };
-    let stack = windows.as_deref().map(stacked);
-    run_guarded_with_snapshot(suppressed_pid, prior_front, origin, snapshot, stack, action).await
+    }
 }
 
 /// [`run_guarded`] with a snapshot captured before.
@@ -68,17 +65,51 @@ pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
     stack: Option<WindowStack>,
     action: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> (anyhow::Result<T>, Changes) {
-    let guard = KEY_FOCUS
-        .hold(suppressed_pid, prior_front, origin, stack)
-        .await;
-    let result = spawn_blocking(action)
+    let turn =
+        spawn_blocking(move || hold_focus(suppressed_pid, prior_front, origin, stack, action));
+    let result = turn
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")));
-    guard.finish_async().await;
+    (result, changes_since(snapshot).await)
+}
+
+/// The blocking part of [`run_guarded`], for a caller that is off the runtime already. The result
+/// comes with the windows from before the action, for [`changes_since`].
+pub(super) fn act_guarded<T>(
+    suppressed_pid: Option<i32>,
+    prior_front: Option<i32>,
+    origin: &'static str,
+    windows: &mut OnScreenWindows,
+    action: impl FnOnce() -> anyhow::Result<T>,
+) -> (anyhow::Result<T>, WindowChangeSnapshot) {
+    let before = WindowChangeDetector::snapshot_with_windows(prior_front, windows);
+    let stack = windows.as_deref().map(stacked);
+    let result = hold_focus(suppressed_pid, prior_front, origin, stack, action);
+    (result, before)
+}
+
+/// Run `action` under the key-focus guard. A request that ended while the guard was taken sends
+/// nothing. Blocks.
+pub(super) fn hold_focus<T>(
+    suppressed_pid: Option<i32>,
+    prior_front: Option<i32>,
+    origin: &'static str,
+    stack: Option<WindowStack>,
+    action: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let guard = suppressed_pid
+        .map(|pid| KEY_FOCUS.guard(pid, prior_front, origin, stack.as_ref()))
+        .unwrap_or_default();
+    let result = Dispatch::current().check().and_then(|()| action());
+    guard.finish();
+    result
+}
+
+/// What changed since `before`. The action can have moved the front, so a front read earlier no
+/// longer counts; the detector reads it anew.
+pub(super) async fn changes_since(before: WindowChangeSnapshot) -> Changes {
     apps::invalidate_frontmost_pid_cache();
-    let changes = snapshot.detect_async().await;
-    apps::invalidate_frontmost_pid_cache();
-    (result, changes)
+    before.detect_async().await
 }
 
 /// What the caller already read about a gesture's target, so that
@@ -110,50 +141,41 @@ pub(super) struct BackgroundPixelFocus {
 impl BackgroundPixelFocus {
     /// Remember the user's key window, then make the target active without raising it: Chromium and
     /// remote-HID proxies such as iPhone Mirroring require that. The agent cursor is pinned above
-    /// it again.
-    pub(super) async fn enter(
+    /// it again. Blocks.
+    pub(super) fn enter(
         undo: UndoWatch,
         (pid, wid): (i32, u32),
         prior_front: Option<i32>,
         known: KnownTarget,
         cursor_key: &str,
-        on_screen: OnScreenWindows,
+        on_screen: &OnScreenWindows,
     ) -> Result<Self, Refusal> {
-        let focus = spawn_blocking(move || {
-            let prior_key_wid = prior_front.filter(|prior| *prior != pid).and_then(|prior| {
-                skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
-            });
-            let (without_raise, target_psn) =
-                crate::input::mouse::prepare_background_pixel_click_with_focus(
-                    pid,
-                    wid,
-                    known.front,
-                    known.owner_verified,
-                    known.focused_window,
-                );
-            Self {
-                undo,
+        let prior_key_wid = prior_front.filter(|prior| *prior != pid).and_then(|prior| {
+            skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
+        });
+        let (without_raise, target_psn) =
+            crate::input::mouse::prepare_background_pixel_click_with_focus(
                 pid,
                 wid,
-                prior_front,
-                prior_key_wid,
-                target_psn,
-                without_raise,
-            }
-        })
-        .await
-        .map_err(|error| {
-            Refusal::failed(format!("the background activation task failed: {error}"))
-        })?;
-        if !focus.without_raise && skylight::windowserver_connection_invalid() {
+                known.front,
+                known.owner_verified,
+                known.focused_window,
+            );
+        if !without_raise && skylight::windowserver_connection_invalid() {
             return Err(windowserver_connection_refusal(pid, Some(wid)));
         }
-        if cua_driver_core::desktop_state::Dispatch::draw_cursor()
-            && known.pinned_window != Some(wid)
-        {
+        if Dispatch::draw_cursor() && known.pinned_window != Some(wid) {
             OVERLAY.send(cursor_key, OverlayCommand::PinAbove(wid.into()));
         }
-        Ok(focus)
+        Ok(Self {
+            undo,
+            pid,
+            wid,
+            prior_front,
+            prior_key_wid,
+            target_psn,
+            without_raise,
+        })
     }
 
     /// Hand the user's frontmost app and key window back, off the runtime.
@@ -170,7 +192,7 @@ impl BackgroundPixelFocus {
         // The input is only queued, and nothing reports that the target handled it, so an unchanged
         // front does not rule out an activation a moment later. Restoring at the first shift is no
         // better: the prologue causes one, and the target must handle the input while it is active.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        strict_timer::wait(std::time::Duration::from_millis(50));
         apps::invalidate_frontmost_pid_cache();
         let observed_front = apps::frontmost_pid_fresh();
         let reactivated = observed_front == Some(self.pid)
@@ -239,7 +261,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_guarded_always_invalidates_frontmost_pid_cache() {
+    async fn a_guarded_action_outdates_the_front_read_before_it() {
         let before = crate::apps::frontmost_pid_cache_generation();
         let mut windows = crate::windows::OnScreenWindows::default();
         let (result, _changes) = cua_driver_core::desktop_state::DesktopMode::Foreground
@@ -248,10 +270,19 @@ mod tests {
             })
             .await;
         assert_eq!(result.expect("guarded action ok"), 7);
-        let after = crate::apps::frontmost_pid_cache_generation();
-        assert!(
-            after.wrapping_sub(before) >= 2,
-            "run_guarded must unconditionally invalidate frontmost_pid_cache before and after detect"
-        );
+        assert_ne!(crate::apps::frontmost_pid_cache_generation(), before);
+    }
+
+    #[tokio::test]
+    async fn a_guarded_action_that_panics_is_an_error() {
+        let mut windows = crate::windows::OnScreenWindows::default();
+        let (result, changes) = cua_driver_core::desktop_state::DesktopMode::Foreground
+            .scope(async {
+                let action = || -> anyhow::Result<()> { panic!("the action failed") };
+                super::run_guarded(None, None, "test.press_key", &mut windows, action).await
+            })
+            .await;
+        assert!(result.unwrap_err().to_string().contains("task error"));
+        assert!(!changes.needs_restore());
     }
 }

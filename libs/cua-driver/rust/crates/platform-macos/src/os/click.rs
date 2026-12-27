@@ -15,7 +15,7 @@ use super::{
     cursor::resolve_cursor_key,
     foreground::{Front, Guard},
     gate::Asked,
-    guarded::{run_input, BackgroundPixelFocus, KnownTarget},
+    guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
     native::{event_transport, Native},
     pixel_route::{self, PixelClickRoute},
     px_frame,
@@ -26,12 +26,13 @@ use super::{
 use crate::{
     apps,
     ax::bindings::{AXUIElementRef, Ax},
+    focus::key_focus::FocusGuard,
     input::{
         mouse::{button_named, click_desktop, click_pid, Aim, PidClick},
         skylight::ForegroundTarget,
     },
     key_focus_guard::{protect_with_front_windows, stacked, KEY_FOCUS},
-    window_change_detector::WindowChangeDetector,
+    window_change_detector::{Snapshot, WindowChangeDetector},
     windows::{ActionWindowSnapshot, OnScreenWindows},
 };
 use async_trait::async_trait;
@@ -39,7 +40,7 @@ use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
     call::Call,
-    desktop_state::{spawn_blocking, Dispatch},
+    desktop_state::{spawn_blocking, Dispatch, UndoWatch},
     interactive_input::PointerButton,
     os_backend::{Aimed, Attempt, Click, Clicks, DeliveryOutcome, Input, Perform, Refusal},
 };
@@ -50,7 +51,11 @@ use element::{
 };
 use hit_test::{press_under_point, refuse_menu_at};
 use link::{resolve_live_link_point, PixelElementOrigin};
-use std::{sync::Arc, time::Instant};
+use std::{
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+    sync::Arc,
+    time::Instant,
+};
 
 /// The app to go back to: a target that a failed AX press brought to the front is not it.
 fn effective_prior_front(
@@ -65,15 +70,14 @@ fn effective_prior_front(
 }
 
 /// The front app to assume before a raw pixel click. `None` reads it live, since an earlier press
-/// or activation can have changed it.
+/// can have changed it.
 fn pixel_suppress_known_front(
     hit_test_attempted: bool,
     restore_to: Option<i32>,
     current_front: Option<i32>,
     known_front: Option<Option<i32>>,
-    focus_without_raise: bool,
 ) -> Option<Option<i32>> {
-    if hit_test_attempted || focus_without_raise || restore_to != current_front {
+    if hit_test_attempted || restore_to != current_front {
         None
     } else {
         known_front
@@ -248,8 +252,7 @@ impl Clicks for Native {
             }
             ClickTarget::Pixel(click, facts) => {
                 let (click, facts) = (PixelClick::clone(click), std::mem::take(&mut **facts));
-                self.routed_click(&input, click, facts, &mut aim.steps)
-                    .await
+                self.routed_click(input, click, facts, aim.steps).await
             }
         }
     }
@@ -520,37 +523,66 @@ impl Native {
     /// Mouse events routed to the process.
     async fn routed_click(
         &self,
-        input: &Input<Self, Click>,
+        input: Input<Self, Click>,
         click: PixelClick,
         mut facts: PixelFacts,
-        steps: &mut Steps,
+        mut steps: Steps,
     ) -> Result<DeliveryOutcome, Refusal> {
-        let cursor_key = resolve_cursor_key(&input.call);
-        let button = &input.action.button;
         let (pid, window_id) = (click.pid, click.window());
         let (x, y) = click.aim.screen;
         // The AX hit-test before this presses a popup's own element when AX puts
         // it in this window (Chrome's omnibox rows). A routed event cannot.
         let route_started = Instant::now();
-        let gesture = if button == "left" && input.action.modifiers.is_empty() {
+        let gesture = if input.action.button == "left" && input.action.modifiers.is_empty() {
             pixel_route::PointerGesture::LeftClick
         } else {
             pixel_route::PointerGesture::Other
         };
-        let route = async {
-            if let Some(wid) = window_id.filter(|_| input.call.delivery.is_background()) {
-                facts.snapshot.invalidate_on_screen_if_epoch_changed();
-                let windows = std::mem::take(facts.snapshot.on_screen_mut());
-                *facts.snapshot.on_screen_mut() =
-                    cover::refuse_point_under_own_popup(pid, wid, x, y, windows).await?;
-            }
-            // Background delivery cannot satisfy a toolkit that reads the
-            // hardware pointer; refuse before any activation or dispatch.
-            pixel_route::resolve(pid, window_id, gesture).await
+        let behind = window_id.filter(|_| input.call.delivery.is_background());
+        let uncovered = async {
+            let Some(wid) = behind else { return Ok(()) };
+            facts.snapshot.invalidate_on_screen_if_epoch_changed();
+            let windows = std::mem::take(facts.snapshot.on_screen_mut());
+            *facts.snapshot.on_screen_mut() =
+                cover::refuse_point_under_own_popup(pid, wid, x, y, windows).await?;
+            Ok::<_, Refusal>(())
         };
-        let route = route.await;
+        // Background delivery cannot satisfy a toolkit that reads the
+        // hardware pointer; refuse before any activation or dispatch.
+        // Both only read, so neither waits for the other.
+        let (uncovered, route) =
+            tokio::join!(uncovered, pixel_route::resolve(pid, window_id, gesture));
         steps.add("route_ms", route_started);
+        uncovered?;
         let route = route?;
+
+        // One turn off the runtime: a request that ends meanwhile cannot drop
+        // the click between the activation and the handback.
+        let os = self.clone();
+        let turn = spawn_blocking(move || {
+            let sent = os.deliver_behind(&input, &click, facts, route, &mut steps);
+            (sent, steps)
+        });
+        let (sent, mut steps) = turn.await.map_err(Refusal::task)?;
+        let (sent, watch) = sent?;
+        let watch_started = Instant::now();
+        let changes = changes_since(watch).await;
+        steps.add("watch_detect_ms", watch_started);
+        Ok(changes.after(sent?))
+    }
+
+    /// Activate the window as far as the click needs, click, and hand the user's focus back.
+    /// Blocks. Nothing was sent when there is no snapshot to compare with.
+    fn deliver_behind(
+        &self,
+        input: &Input<Self, Click>,
+        click: &PixelClick,
+        facts: PixelFacts,
+        route: PixelClickRoute,
+        steps: &mut Steps,
+    ) -> Result<(Result<DeliveryOutcome, Refusal>, Snapshot), Refusal> {
+        let (button, count) = (&input.action.button, input.action.count);
+        let (pid, window_id) = (click.pid, click.window());
         // A left click makes its window active inside its app, without raising it. Anything else
         // keeps the target from activating.
         let activates = button == "left" && route == PixelClickRoute::BackgroundPid;
@@ -558,115 +590,86 @@ impl Native {
 
         // A pixel click can open a sheet or activate a tab, so it is watched as an AX press is.
         let prefocus_started = Instant::now();
-        let undo = cua_driver_core::desktop_state::UndoWatch::arm();
+        let undo = UndoWatch::arm();
         let (mut snapshot, failed_press) = (facts.snapshot, facts.failed_press);
-        let read = spawn_blocking(move || {
-            let current_front = snapshot.prior_front();
-            let known_front = snapshot.cached_front_process_pid();
-            let prior_front = effective_prior_front(failed_press.flatten(), current_front, pid);
-            let on_screen = snapshot.on_screen_mut();
-            let watch = if activated.is_some() {
-                WindowChangeDetector::snapshot_allowing_activation_with_windows(
-                    prior_front,
-                    pid,
-                    on_screen,
-                )
-            } else {
-                WindowChangeDetector::snapshot_with_windows(prior_front, on_screen)
-            };
-            // A raw click can open a menu (a popup drawn without AX, a canvas
-            // context menu); keep the user's key focus if it does.
-            let key_focus = (current_front != Some(pid))
-                .then(|| protect_with_front_windows(pid, known_front, on_screen))
-                .flatten();
-            (
-                snapshot,
-                current_front,
-                known_front,
+        let current_front = snapshot.prior_front();
+        let known_front = snapshot.cached_front_process_pid();
+        let prior_front = effective_prior_front(failed_press.flatten(), current_front, pid);
+        let on_screen = snapshot.on_screen_mut();
+        let watch = if activated.is_some() {
+            WindowChangeDetector::snapshot_allowing_activation_with_windows(
                 prior_front,
-                watch,
-                key_focus,
+                pid,
+                on_screen,
             )
-        });
-        let read = read.await;
+        } else {
+            WindowChangeDetector::snapshot_with_windows(prior_front, on_screen)
+        };
+        // A raw click can open a menu (a popup drawn without AX, a canvas
+        // context menu); keep the user's key focus if it does.
+        let key_focus = (current_front != Some(pid))
+            .then(|| protect_with_front_windows(pid, known_front, on_screen))
+            .flatten();
         steps.add("prefocus_ms", prefocus_started);
-        let (mut snapshot, current_front, known_front, prior_front, watch, key_focus) =
-            read.map_err(Refusal::task)?;
 
-        let enter_started = Instant::now();
-        let owner_verified = window_id.is_some_and(|wid| owned_by(&snapshot, pid, wid));
         let mut focus = None;
         if let Some(wid) = activated {
+            let enter_started = Instant::now();
+            Dispatch::current().check()?;
             let known = KnownTarget {
                 front: known_front,
-                owner_verified,
+                owner_verified: owned_by(&snapshot, pid, wid),
                 focused_window: snapshot.cached_focused_window().map(|window| window.own),
                 pinned_window: Dispatch::draw_cursor().then_some(wid),
             };
-            let on_screen = snapshot.on_screen().clone();
-            let target = (pid, wid);
-            let entered = BackgroundPixelFocus::enter(
-                undo,
-                target,
-                prior_front,
-                known,
-                &cursor_key,
-                on_screen,
-            );
-            let entered = entered.await;
+            let key = resolve_cursor_key(&input.call);
+            let windows = snapshot.on_screen();
+            let entered =
+                BackgroundPixelFocus::enter(undo, (pid, wid), prior_front, known, &key, windows);
             steps.add("focus_enter_ms", enter_started);
-            match entered {
-                Ok(entered) => focus = Some(entered),
-                Err(refusal) => {
-                    restore_focus(None, key_focus).await;
-                    return Err(refusal);
-                }
-            }
-        }
-        let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.without_raise);
-        if focus_without_raise {
-            // The activation record outdated what was read before it.
-            snapshot.invalidate_after_mutation();
+            focus = Some(entered?);
         }
         self.pulse(&input.call, click.aim.screen);
 
-        let stack = snapshot.on_screen().as_deref().map(stacked);
-        let suppress_known_front = pixel_suppress_known_front(
-            failed_press.is_some(),
-            prior_front,
-            current_front,
-            known_front,
-            focus_without_raise,
-        );
         let deliver_started = Instant::now();
-        let guard = KEY_FOCUS
-            .hold_with_front(
-                activated.is_none().then_some(pid),
-                prior_front,
-                suppress_known_front,
-                "click.pixel",
-                stack,
-            )
-            .await;
-        let (post, button, count) = (click.clone(), pointer(button), input.action.count);
-        let result = spawn_blocking(move || post.click_behind(route, button, count)).await;
-        guard.finish_async().await;
+        let guard = match activated {
+            Some(_) => FocusGuard::default(),
+            None => {
+                let suppress_known_front = pixel_suppress_known_front(
+                    failed_press.is_some(),
+                    prior_front,
+                    current_front,
+                    known_front,
+                );
+                let stack = snapshot.on_screen().as_deref().map(stacked);
+                KEY_FOCUS.guard_with_front(
+                    pid,
+                    prior_front,
+                    suppress_known_front,
+                    "click.pixel",
+                    stack.as_ref(),
+                )
+            }
+        };
+        // The user's focus goes back even when the click panics.
+        let clicked = catch_unwind(AssertUnwindSafe(|| {
+            click.click_behind(route, pointer(button), count)
+        }));
+        guard.finish();
         steps.add("deliver_ms", deliver_started);
 
-        apps::invalidate_frontmost_pid_cache();
         let restore_started = Instant::now();
-        restore_focus(focus, key_focus).await;
+        let observed_front = focus.and_then(BackgroundPixelFocus::restore_blocking);
+        if let Some(watch) = key_focus {
+            watch.finish_with_observed_front(observed_front);
+        }
         steps.add("focus_restore_ms", restore_started);
-        let watch_started = Instant::now();
-        let changes = watch.detect_async().await;
-        steps.add("watch_detect_ms", watch_started);
-        apps::invalidate_frontmost_pid_cache();
 
-        let target = (pid, window_id);
-        let point = result
-            .map_err(Refusal::task)?
-            .map_err(|error| input_failed(target, false, error))?;
-        Ok(changes.after(self.pixel_clicked(input, &click, point)))
+        let sent = clicked
+            .unwrap_or_else(|panic| resume_unwind(panic))
+            .map(|point| self.pixel_clicked(input, click, point))
+            .map_err(|error| input_failed((pid, window_id), false, error));
+        Ok((sent, watch))
     }
 }
 
@@ -678,24 +681,6 @@ fn owned_by(snapshot: &ActionWindowSnapshot, pid: i32, window: u32) -> bool {
 
 fn pointer(button: &str) -> PointerButton {
     button_named(button).unwrap_or(PointerButton::Left)
-}
-
-/// Hand the user's frontmost app, key window and key focus back after a pixel
-/// click.
-async fn restore_focus(
-    focus: Option<BackgroundPixelFocus>,
-    key_focus: Option<crate::focus::undo::OrderWatch>,
-) {
-    if focus.is_none() && key_focus.is_none() {
-        return;
-    }
-    let _ = spawn_blocking(move || {
-        let observed_front = focus.and_then(BackgroundPixelFocus::restore_blocking);
-        if let Some(watch) = key_focus {
-            watch.finish_with_observed_front(observed_front);
-        }
-    })
-    .await;
 }
 
 impl PixelClick {

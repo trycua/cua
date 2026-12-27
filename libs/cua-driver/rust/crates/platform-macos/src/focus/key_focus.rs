@@ -537,8 +537,14 @@ impl KeyFocus {
         origin: &'static str,
         stack: Option<WindowStack>,
     ) -> FocusGuard {
-        self.hold_with_front(target, prior, prior.map(Some), origin, stack)
-            .await
+        match target.filter(|_| !DesktopMode::foreground() && prior != target) {
+            Some(target) => {
+                spawn_blocking(move || self.guard(target, prior, origin, stack.as_ref()))
+                    .await
+                    .unwrap_or_default()
+            }
+            None => FocusGuard::default(),
+        }
     }
 
     /// [`Self::hold`] for as long as the asynchronous `action` runs, for a
@@ -559,25 +565,6 @@ impl KeyFocus {
         let result = action().await;
         held.finish_async().await;
         result
-    }
-
-    /// [`Self::guard_with_front`] taken off the async runtime.
-    pub async fn hold_with_front(
-        self,
-        target: Option<i32>,
-        restore_to: Option<i32>,
-        known_front: Option<Option<i32>>,
-        origin: &'static str,
-        stack: Option<WindowStack>,
-    ) -> FocusGuard {
-        match target.filter(|_| !DesktopMode::foreground() && restore_to != target) {
-            Some(target) => spawn_blocking(move || {
-                self.guard_with_front(target, restore_to, known_front, origin, stack.as_ref())
-            })
-            .await
-            .unwrap_or_default(),
-            None => FocusGuard::default(),
-        }
     }
 }
 

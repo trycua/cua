@@ -31,6 +31,12 @@ use super::strict_timer;
 const WARP_SETTLE_CAP: Duration = Duration::from_millis(40);
 const WARP_POLL: Duration = Duration::from_millis(2);
 const WARP_TOLERANCE: f64 = 0.5;
+/// Between a warp and each of the two moves after it: WindowServer can drop a
+/// move posted in the same instant as the warp.
+const WARP_MOVE_GAP: Duration = Duration::from_millis(6);
+/// Between wheel notches: the rate at which a trackpad reports. An app that
+/// falls behind adds the queued deltas up, so a shorter gap loses no distance.
+const WHEEL_GAP: Duration = Duration::from_millis(8);
 
 /// The button a tool argument names.
 pub fn button_named(name: &str) -> Option<PointerButton> {
@@ -190,7 +196,7 @@ pub(super) fn mouse_event(
 /// because this transport has no pid addressing.
 ///
 /// `restore_cursor` puts the user's hardware cursor back after the events have
-/// been queued. `before_down` runs after the cursor warp settles, immediately
+/// been queued, unless the desktop is the agent's own. `before_down` runs after the cursor warp settles, immediately
 /// before the first mouse-down; an error from it cancels the click.
 pub fn click_desktop(
     prompt: PromptInput,
@@ -235,7 +241,9 @@ pub(crate) fn click_desktop_with_windows(
     let point = CGPoint::new(x, y);
     let source = agent_event_source()?;
     let cursor = || CGEvent::new(source.clone()).map(|event| event.location());
-    let prior = restore_cursor
+    // On a desktop of its own the agent has no user's pointer to put back.
+    let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
+    let prior = (restore_cursor && !direct)
         .then(cursor)
         .transpose()
         .map_err(|_| anyhow::anyhow!("CGEvent::new failed"))?;
@@ -248,7 +256,7 @@ pub(crate) fn click_desktop_with_windows(
     let _ = warp_cursor(point);
     // An isolated foreground step may need to restore another pointer.
     // A direct HID gesture uses the coordinates stamped on its own events.
-    if !cua_driver_core::desktop_state::DesktopMode::foreground() {
+    if !direct {
         // A synchronous Quartz location read normally observes the warp at once,
         // so the press goes ahead on the first read at the target. A display that
         // updates the location later is polled up to the old 40 ms bound.
@@ -259,7 +267,7 @@ pub(crate) fn click_desktop_with_windows(
             Duration::ZERO,
             || cursor().is_ok_and(|location| cursor_at(location, point)),
             || started.elapsed(),
-            sleep,
+            strict_timer::wait,
         );
     }
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
@@ -304,7 +312,7 @@ pub(crate) fn click_desktop_with_windows(
     // Let AppKit consume the up event before the pointer is restored. The
     // exact foreground guard remains active around this entire helper.
     if let Some(prior) = prior {
-        sleep(Duration::from_millis(40));
+        strict_timer::wait(Duration::from_millis(40));
         let _ = warp_cursor(prior);
     }
     result
@@ -331,7 +339,7 @@ pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     // instant was occasionally dropped (1 of 5 in the VM check). A second
     // move a moment later is harmless when the first one landed.
     for _ in 0..2 {
-        sleep(Duration::from_millis(15));
+        strict_timer::wait(WARP_MOVE_GAP);
         post_pointer_moved(point)?;
     }
     Ok(())
@@ -363,10 +371,10 @@ pub fn scroll_wheel_desktop(
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
     move_cursor_desktop(x, y)?;
-    sleep(Duration::from_millis(40));
+    strict_timer::wait(pacing::mouse_primer_settle());
     for tick in 0..ticks.max(1) {
         if tick != 0 {
-            sleep(Duration::from_millis(30));
+            strict_timer::wait(WHEEL_GAP);
         }
         Dispatch::current().admit()?;
         // AppKit does not reliably consume synthetic LINE-unit events posted
@@ -1208,9 +1216,8 @@ fn global_mouse_event(
 /// POSITIVE `delta_x_per_tick` reveals content to the LEFT; NEGATIVE to the
 /// RIGHT. The direction→delta mapping lives in the `scroll` tool.
 ///
-/// `ticks` discrete wheel events are posted (one per notch), mirroring the
-/// keystroke path's `amount` repetitions, each separated by a short gap so the
-/// renderer animates per-notch instead of coalescing into a single jump.
+/// `ticks` discrete wheel events are posted (one per notch), [`WHEEL_GAP`]
+/// apart, mirroring the keystroke path's `amount` repetitions.
 pub fn scroll_wheel_at(
     pid: i32,
     aim: Aim,
@@ -1240,11 +1247,11 @@ pub fn scroll_wheel_at(
         subtype: 3,
     });
     post_stamped(PostRoute::SkyLightAndPublic, pid, &moved, stamp);
-    sleep(pacing::mouse_primer_settle());
+    strict_timer::wait(pacing::mouse_primer_settle());
 
     for tick in 0..ticks.max(1) {
         if tick != 0 {
-            sleep(Duration::from_millis(30));
+            strict_timer::wait(WHEEL_GAP);
         }
         Dispatch::current().admit()?;
         // wheel_count = 2 → both axes carried (vertical = wheel1/axis-1,
@@ -2040,6 +2047,45 @@ mod tests {
             capture.posted(),
             [Posted::new("MouseMoved", PostRoute::Hid, 0)]
         );
+    }
+
+    /// The gap keeps each move clear of the warp, which can swallow one.
+    #[test]
+    fn a_pointer_move_is_posted_twice_after_its_warp() {
+        let capture = Capture::start(true);
+        let started = Instant::now();
+        move_cursor_desktop(163.0, 159.0).unwrap();
+        assert!(started.elapsed() >= WARP_MOVE_GAP * 2);
+        assert_eq!(capture.warps(), 1);
+        let moved = Posted::new("MouseMoved", PostRoute::Hid, 0);
+        assert_eq!(capture.posted(), [moved.clone(), moved]);
+        assert_eq!(capture.locations(), [(163.0, 159.0); 2]);
+    }
+
+    #[test]
+    fn a_scroll_posts_every_notch_apart() {
+        let capture = Capture::start(true);
+        let started = Instant::now();
+        scroll_wheel_at(1, in_window(), -120, 0, 4).unwrap();
+        assert!(started.elapsed() >= WHEEL_GAP * 3);
+        let posted = capture.posted();
+        assert_eq!(posted.len(), 5, "one move and four notches: {posted:?}");
+        assert_eq!(posted[0].event, "MouseMoved");
+        assert!(posted[1..].iter().all(|post| post.event == "ScrollWheel"));
+    }
+
+    #[tokio::test]
+    async fn only_a_borrowed_desktop_gets_its_pointer_back() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        for (mode, warps) in [(DesktopMode::Background, 2), (DesktopMode::Foreground, 1)] {
+            mode.scope(async {
+                let capture = Capture::start(true);
+                let (allow, left) = (PromptInput::Allow, PointerButton::Left);
+                click_desktop(allow, (5.0, 5.0), left, 1, &[], true, &|| Ok(())).unwrap();
+                assert_eq!(capture.warps(), warps, "{mode:?}");
+            })
+            .await;
+        }
     }
 
     #[test]

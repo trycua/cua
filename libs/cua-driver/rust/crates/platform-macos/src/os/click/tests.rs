@@ -330,16 +330,14 @@ fn a_target_that_stole_the_front_is_not_the_app_to_go_back_to() {
     assert_eq!(effective_prior_front(None, Some(42), 42), Some(42));
     assert_eq!(effective_prior_front(Some(10), None, 42), None);
 
-    let known = |attempted, front, without_raise| {
+    let known = |attempted, front| {
         let front = Some(front);
-        pixel_suppress_known_front(attempted, Some(10), front, Some(front), without_raise)
+        pixel_suppress_known_front(attempted, Some(10), front, Some(front))
     };
-    assert_eq!(known(false, 10, false), Some(Some(10)));
-    // A failed AX press, a target that took the front, or an activation
-    // forces a live read.
-    assert_eq!(known(true, 10, false), None);
-    assert_eq!(known(false, 42, false), None);
-    assert_eq!(known(false, 10, true), None);
+    assert_eq!(known(false, 10), Some(Some(10)));
+    // A failed AX press or a target that took the front forces a live read.
+    assert_eq!(known(true, 10), None);
+    assert_eq!(known(false, 42), None);
 }
 
 #[test]

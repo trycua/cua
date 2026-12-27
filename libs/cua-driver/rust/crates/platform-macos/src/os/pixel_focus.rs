@@ -3,7 +3,13 @@
 
 //! Put the keyboard focus on the widget at a pixel.
 
-use super::{click::link::holds, gate::admit_background, native::Native, px_frame, text};
+use super::{
+    click::link::holds,
+    gate::admit_background,
+    guarded::{hold_focus, run_input},
+    native::Native,
+    px_frame, text,
+};
 use crate::{
     ax::{
         bindings::{kAXErrorSuccess, set_bool_attr_true, AXUIElementRef},
@@ -60,20 +66,25 @@ pub(crate) async fn focus_by_pixel(
         // A self-activation is undone, so that a later one still records the user's app.
         let prior_front = KEY_FOCUS.prior();
         let write_target = element.clone();
-        let guard = KEY_FOCUS
-            .hold(Some(pid), prior_front, "focus_by_pixel.AXFocused", None)
-            .await;
-        let ax_written = spawn_blocking(move || {
+        let write = move || {
             let element = write_target.as_ptr() as AXUIElementRef;
             let err = unsafe { set_bool_attr_true(element, "AXFocused") };
             if err != kAXErrorSuccess {
                 tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
             }
-            err == kAXErrorSuccess
+            Ok(err == kAXErrorSuccess)
+        };
+        let ax_written = run_input(move || {
+            hold_focus(
+                Some(pid),
+                prior_front,
+                "focus_by_pixel.AXFocused",
+                None,
+                write,
+            )
         })
         .await
         .unwrap_or(false);
-        guard.finish_async().await;
         if !foreground {
             if ax_written {
                 await_element_focus(pid, window_id, element, foreground).await;

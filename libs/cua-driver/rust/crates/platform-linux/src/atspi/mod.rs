@@ -136,6 +136,7 @@ impl AtspiNode {
             enabled: self.enabled,
             selected: self.selected,
             range: self.range,
+            focused: self.focused,
             checked: self.checked,
             expanded: self.expanded,
             actions: &self.actions,

@@ -103,8 +103,13 @@ fn tailscale_bins() -> Vec<String> {
 
 /// Asks the local tailnet client who owns `peer`.
 pub fn whois(peer: SocketAddr) -> Option<WhoIs> {
-    for bin in tailscale_bins() {
-        let Ok(out) = std::process::Command::new(&bin)
+    whois_with_bins(&tailscale_bins(), peer)
+}
+
+fn whois_with_bins(bins: &[String], peer: SocketAddr) -> Option<WhoIs> {
+    for bin in bins {
+        let Ok(out) = std::process::Command::new(bin)
+            .env("TAILSCALE_BE_CLI", "1")
             .args(["whois", "--json", &peer.to_string()])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -113,7 +118,16 @@ pub fn whois(peer: SocketAddr) -> Option<WhoIs> {
             continue;
         };
         if out.status.success() {
-            return parse_whois(&String::from_utf8_lossy(&out.stdout));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(who) = parse_whois(&stdout) {
+                return Some(who);
+            }
+            tracing::warn!(
+                bin = %bin,
+                peer = %peer,
+                output = %stdout.trim(),
+                "tailnet identity: tailscale whois returned unparseable output"
+            );
         }
     }
     None
@@ -359,5 +373,31 @@ mod tests {
         assert!(is_tailnet("fd7a:115c:a1e0::1".parse().unwrap()));
         assert!(!is_tailnet("100.128.0.1".parse().unwrap()));
         assert!(!is_tailnet("10.0.0.1".parse().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whois_sets_tailscale_be_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tailscale");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$TAILSCALE_BE_CLI" != "1" ]; then
+    echo "The Tailscale GUI failed to start: Cannot run Tailscale GUI. Another instance is already running."
+    exit 0
+fi
+echo '{"Node":{"Name":"laptop.example.ts.net.","Tags":null},"UserProfile":{"ID":1,"LoginName":"alice@example.com","DisplayName":"Alice"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let peer: SocketAddr = "100.101.1.1:50000".parse().unwrap();
+        let who = whois_with_bins(&[script.to_string_lossy().into_owned()], peer).unwrap();
+        assert_eq!(who.login, "alice@example.com");
+        assert_eq!(who.name, "Alice");
     }
 }

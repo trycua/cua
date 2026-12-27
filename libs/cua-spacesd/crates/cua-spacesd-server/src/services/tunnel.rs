@@ -279,7 +279,9 @@ impl TunnelState {
         self.revocations.load(Ordering::SeqCst)
     }
 
-    /// Refuses a call that began before the last revocation. Checked with
+    /// Refuses a call that began before the last revocation. A start checks
+    /// it as soon as it has the turn, because the session it would replace
+    /// (or, for the exit, report) may be the next owner's, and again with
     /// the lock held that guards what the call is about to add.
     #[allow(clippy::result_large_err)]
     fn not_revoked_since(&self, revocation: u64) -> Result<(), Status> {
@@ -613,6 +615,7 @@ impl TunnelService for TunnelServiceImpl {
             p => p as u16,
         };
         let _turn = self.state.hotspot.turn.lock().await;
+        self.state.not_revoked_since(revocation)?;
         self.state.end_hotspot(None);
         self.state.hotspot.closed().await;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -747,6 +750,7 @@ impl TunnelService for TunnelServiceImpl {
     ) -> Result<GrpcResponse<StartExitResponse>, Status> {
         let revocation = self.state.revocation();
         let _turn = self.state.exit.turn.lock().await;
+        self.state.not_revoked_since(revocation)?;
         if let Some(exit) = self.state.exit.current() {
             return Ok(GrpcResponse::new(StartExitResponse {
                 socks_address: exit.socks_address.to_string(),
@@ -831,6 +835,7 @@ impl TunnelService for TunnelServiceImpl {
             return Err(crate::error::invalid("at most 64 host ports"));
         }
         let _turn = self.state.host_ports.turn.lock().await;
+        self.state.not_revoked_since(revocation)?;
         self.state.end_host_ports(None);
         self.state.host_ports.closed().await;
         let id = format!("hp-{}", crate::util::random_id(9));
@@ -933,6 +938,7 @@ impl TunnelService for TunnelServiceImpl {
             return Err(crate::error::invalid("capability is required"));
         }
         let _turn = self.state.spawn.turn.lock().await;
+        self.state.not_revoked_since(revocation)?;
         self.state.end_spawn(None);
         self.state.spawn.closed().await;
         let dir = super::spawn::choose_dir().map_err(|e| {
@@ -1082,13 +1088,12 @@ impl TunnelService for TunnelServiceImpl {
         )
         .map_err(|m| status(Code::InvalidArgument, ErrorReason::Unspecified, &m))?;
         let slot = spec.slot;
-        let expires = self.state.slots.publish(spec).await.map_err(|e| {
-            status(
-                Code::Unavailable,
-                ErrorReason::Unspecified,
-                format!("cannot serve slot {slot}: {e}"),
-            )
-        })?;
+        let expires = self
+            .state
+            .slots
+            .publish(spec)
+            .await
+            .map_err(|e| publish_failed(slot, &e))?;
         Ok(GrpcResponse::new(PublishShareSlotResponse {
             slot: u32::from(slot),
             expires_at: Some(timestamp(expires)),
@@ -1152,6 +1157,20 @@ impl TunnelService for TunnelServiceImpl {
             cua_proto::env::v1::ListShareSlotsResponse { slots },
         ))
     }
+}
+
+/// The status of a failed publish of `slot`.
+fn publish_failed(slot: u16, error: &std::io::Error) -> Status {
+    let code = match error.kind() {
+        // Revoked meanwhile, as `not_revoked_since` reports it.
+        std::io::ErrorKind::ConnectionAborted => Code::Aborted,
+        _ => Code::Unavailable,
+    };
+    status(
+        code,
+        ErrorReason::Unspecified,
+        format!("cannot serve slot {slot}: {error}"),
+    )
 }
 
 pub(crate) fn refuse(error: crate::auth::TicketError) -> Response {
@@ -1573,15 +1592,16 @@ mod tests {
         assert_eq!(r.skipped[0].port, 70_000);
     }
 
-    #[tokio::test]
-    async fn a_stopped_spawn_channel_frees_its_port() {
-        let (_ctx, s) = service();
+    /// Installs a spawn channel with its files in `dir`; returns its port.
+    async fn install_spawn(
+        s: &TunnelServiceImpl,
+        id: &str,
+        dir: &std::path::Path,
+    ) -> (u16, super::super::spawn::SpawnFiles) {
         let (hub, stop) = (Hub::new(), CancellationToken::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let dir = tempfile::tempdir().unwrap();
-        let files =
-            super::super::spawn::SpawnFiles::write(dir.path(), "capability", "address").unwrap();
+        let files = super::super::spawn::SpawnFiles::write(dir, "capability", "address").unwrap();
         {
             let (hub, stop) = (hub.clone(), stop.clone());
             s.state.spawn.listeners.spawn(async move {
@@ -1592,12 +1612,20 @@ mod tests {
             });
         }
         *s.state.spawn.session.lock().unwrap() = Some(Arc::new(Spawn {
-            id: "sp-1".into(),
+            id: id.into(),
             address: String::new(),
             hub,
             stop,
             files: files.clone(),
         }));
+        (port, files)
+    }
+
+    #[tokio::test]
+    async fn a_stopped_spawn_channel_frees_its_port() {
+        let (_ctx, s) = service();
+        let dir = tempfile::tempdir().unwrap();
+        let (port, files) = install_spawn(&s, "sp-1", dir.path()).await;
         // Another id's stop leaves it (and does not wait for it).
         assert!(!s.state.stop_spawn(Some("sp-2")).await);
         assert!(!is_free(port));
@@ -1678,6 +1706,68 @@ mod tests {
         s.state
             .ctx
             .update_init(|state| assert!(state.proxy_env.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_start_leaves_the_next_owners_sessions() {
+        let (_ctx, s) = service();
+        let [port, socks, out] = free_ports();
+        let turns = (
+            s.state.host_ports.turn.lock().await,
+            s.state.hotspot.turn.lock().await,
+            s.state.exit.turn.lock().await,
+            s.state.spawn.turn.lock().await,
+        );
+        let mut ports = s.start_host_ports(from_host(StartHostPortsRequest::default()));
+        let mut spot = s.start_hotspot(from_host(StartHotspotRequest {
+            socks_port: socks.into(),
+            ..Default::default()
+        }));
+        let mut way_out = s.start_exit(from_host(StartExitRequest::default()));
+        let mut spawn = s.start_spawn(from_host(StartSpawnRequest {
+            capability: "revoked".into(),
+            ..Default::default()
+        }));
+        assert!(futures_util::poll!(&mut ports).is_pending());
+        assert!(futures_util::poll!(&mut spot).is_pending());
+        assert!(futures_util::poll!(&mut way_out).is_pending());
+        assert!(futures_util::poll!(&mut spawn).is_pending());
+        s.state.revoke_all();
+        // The next owner's starts get in first. This test holds the turns,
+        // so they run on another service and their sessions are moved in.
+        let (_next_ctx, next) = service();
+        let new_ports = host_ports(&next, &[port.into()]).await.session_id;
+        let new_spot = hotspot(&next, socks).await.hotspot_id;
+        exit(&next, out).await;
+        *s.state.host_ports.session.lock().unwrap() = next.state.host_ports.current();
+        *s.state.hotspot.session.lock().unwrap() = next.state.hotspot.current();
+        *s.state.exit.session.lock().unwrap() = next.state.exit.current();
+        let dir = tempfile::tempdir().unwrap();
+        let (spawn_port, files) = install_spawn(&s, "sp-next", dir.path()).await;
+        drop(turns);
+        assert_eq!(ports.await.unwrap_err().code(), Code::Aborted);
+        assert_eq!(spot.await.unwrap_err().code(), Code::Aborted);
+        // Not the address of the next owner's exit either.
+        assert_eq!(way_out.await.unwrap_err().code(), Code::Aborted);
+        assert_eq!(spawn.await.unwrap_err().code(), Code::Aborted);
+        assert_eq!(s.state.host_ports.current().unwrap().id, new_ports);
+        assert_eq!(s.state.hotspot.current().unwrap().id, new_spot);
+        assert_eq!(s.state.exit.current().unwrap().socks_address.port(), out);
+        assert_eq!(s.state.spawn.current().unwrap().id, "sp-next");
+        assert!(files.token.exists() && files.address.exists());
+        // Long enough for a cancelled listener to close.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for port in [port, socks, out, spawn_port] {
+            assert!(!is_free(port));
+        }
+    }
+
+    #[test]
+    fn a_revoked_publish_is_aborted() {
+        use std::io::{Error, ErrorKind};
+        let code = |kind| publish_failed(26500, &Error::from(kind)).code();
+        assert_eq!(code(ErrorKind::ConnectionAborted), Code::Aborted);
+        assert_eq!(code(ErrorKind::AddrInUse), Code::Unavailable);
     }
 
     type Client = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
@@ -1791,6 +1881,60 @@ mod tests {
         })
         .await
         .expect("both ends closed in time");
+    }
+
+    #[tokio::test]
+    async fn a_revocation_ends_a_peer_held_by_a_client_that_does_not_read() {
+        use cua_spacesd_socks::Frame;
+        let (_ctx, s) = service();
+        let at = sockets(s.state.clone()).await;
+        let [port] = free_ports();
+        let r = host_ports(&s, &[port.into()]).await;
+        let mut peer = attach(at, &r.ws_path).await.unwrap();
+        let session = s.state.host_ports.current().unwrap();
+        connected(&session.hub).await;
+        let mut clients = Vec::new();
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            clients.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap(),
+            );
+            let open = peer.next().await.unwrap().unwrap().into_data();
+            let Ok(Frame::Open { stream, .. }) = Frame::decode(&open) else {
+                panic!("not an open");
+            };
+            let ok = Frame::OpenOk { stream }.encode();
+            peer.send(ok.into()).await.unwrap();
+            streams.push(stream);
+        }
+        // The first client never reads: its frames fill every buffer on the
+        // way until the hub waits for it and takes nothing more.
+        let data = Frame::Data {
+            stream: streams[0],
+            bytes: vec![0; 256 * 1024],
+        }
+        .encode();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while let Ok(sent) =
+                tokio::time::timeout(Duration::from_secs(1), peer.send(data.clone().into())).await
+            {
+                sent.unwrap();
+            }
+        })
+        .await
+        .expect("the hub stalled in time");
+        assert!(session.hub.is_connected());
+        s.state.revoke_all();
+        // The other client and the peer socket end after the grace.
+        tokio::time::timeout(PEER_END_GRACE + Duration::from_secs(5), async {
+            assert_eq!(clients[1].read(&mut [0u8; 1]).await.unwrap_or(0), 0);
+            while let Some(Ok(_)) = peer.next().await {}
+        })
+        .await
+        .expect("both ends closed in time");
+        assert!(!session.hub.is_connected());
     }
 
     #[tokio::test]

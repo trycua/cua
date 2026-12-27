@@ -295,6 +295,17 @@ struct Slots {
 }
 
 impl Slots {
+    /// Refuses a publish that began before the last revocation.
+    fn not_revoked_since(&self, revocations: u64) -> std::io::Result<()> {
+        if self.revocations == revocations {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "the session that asked for it was revoked",
+        ))
+    }
+
     /// Removes `slot` if it is still served by publish `generation`.
     fn ended(&mut self, slot: u16, generation: u64) {
         if self
@@ -342,6 +353,11 @@ impl ShareSlots {
     pub async fn publish(&self, spec: SlotSpec) -> std::io::Result<SystemTime> {
         let revocations = self.slots.lock().expect("slots").revocations;
         let _turn = self.turn.lock().await;
+        // Before the stop: by now the slot may be the next owner's.
+        self.slots
+            .lock()
+            .expect("slots")
+            .not_revoked_since(revocations)?;
         self.stop(spec.slot).await;
         let listener =
             tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], spec.slot))).await?;
@@ -350,12 +366,7 @@ impl ShareSlots {
         let moved = Arc::new(AtomicU64::new(0));
         let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut slots = self.slots.lock().expect("slots");
-        if slots.revocations != revocations {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "the session that asked for it was revoked",
-            ));
-        }
+        slots.not_revoked_since(revocations)?;
         slots.generation += 1;
         let generation = slots.generation;
         let slot = spec.slot;
@@ -861,6 +872,31 @@ mod tests {
         );
         assert!(slots.served().is_empty());
         assert!(!echoes(slot).await);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_publish_leaves_the_next_owners_slot() {
+        let target = echo().await;
+        let slot = free_port();
+        let slots = ShareSlots::default();
+        let turn = slots.turn.lock().await;
+        let revoked = slots.publish(spec(slot, target));
+        tokio::pin!(revoked);
+        assert!(futures_util::poll!(&mut revoked).is_pending());
+        slots.unpublish_all();
+        // The next owner's publish gets in first. This test holds the turn,
+        // so it is served elsewhere and moved in.
+        let next = ShareSlots::default();
+        next.publish(spec(slot, target)).await.unwrap();
+        let served = next.slots.lock().unwrap().served.remove(&slot).unwrap();
+        slots.slots.lock().unwrap().served.insert(slot, served);
+        drop(turn);
+        assert_eq!(
+            revoked.await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(slots.served().len(), 1);
+        assert!(echoes(slot).await);
     }
 
     #[tokio::test]

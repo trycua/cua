@@ -858,9 +858,10 @@ fn turn_capture_brackets_action_and_preserves_post_action_aliases() {
     // Derive the record from the real shared missing screenshot refusal so the
     // recorder is proven to treat it as refused-before-dispatch (no
     // click marker), not as an unverifiable delivered click.
-    let screenshot_refusal = cache
+    let refused = cache
         .screenshot_context(1, Some(2), None)
-        .expect_err("no screenshot context was published")
+        .expect_err("no screenshot context was published");
+    let screenshot_refusal = crate::protocol::ToolResult::from(refused)
         .structured_content
         .expect("screenshot refusal is structured");
     let refusal_record = crate::action_record::ActionExecutionRecord::from_legacy(

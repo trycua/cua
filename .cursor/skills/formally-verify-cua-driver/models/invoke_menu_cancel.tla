@@ -3,7 +3,7 @@
 ---- MODULE invoke_menu_cancel ----
 \* A background invoke_menu call whose caller goes away (a timeout, or the
 \* client drops the request) while its worker still runs:
-\* run_in_background and run_admitted in platform-macos/src/tools/invoke_menu.rs, and the
+\* run_in_background and run_admitted in platform-macos/src/os/menu.rs, and the
 \* desktop lane in cua-driver-core/src/tool.rs.
 \*
 \* Actors: the call (the dispatch future), its blocking worker, and the next
@@ -76,7 +76,7 @@ CallReturns ==
   /\ UNCHANGED <<worker, cancelled, next, pressedAfterCancel, overlapped>>
 
 \* The next desktop action on this pid takes the lane, then the pid lease
-\* (tool.rs:2498, tools/mod.rs:585), and runs its own input.
+\* (`invoke` in tool.rs, `act.rs` in cua-driver-core/src/engine), and runs its own input.
 NextStarts ==
   /\ next = "waiting" /\ lane = "free" /\ pidLease = "free"
   /\ next' = "running" /\ lane' = "next" /\ pidLease' = "next"

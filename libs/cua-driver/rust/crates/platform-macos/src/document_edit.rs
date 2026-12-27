@@ -36,18 +36,12 @@ pub enum DocumentEdited {
 }
 
 impl DocumentEdited {
-    /// A sentence for the tool result, or nothing when there is nothing to say.
-    pub fn note(self) -> &'static str {
+    pub(crate) fn note(self) -> Option<&'static str> {
         match self {
-            DocumentEdited::NotADocument => "",
-            DocumentEdited::Marked => {
-                " A net-zero key edit (space, backspace) was sent so the document registers the \
-                 change and saves it; an accessibility write alone does not."
-            }
+            DocumentEdited::NotADocument => None,
+            DocumentEdited::Marked => Some("The document is marked as edited."),
             DocumentEdited::NotMarked => {
-                " Warning: the document is not marked edited, so saving or closing it may keep \
-                 the old content. Type the text with key events instead (click the field, then \
-                 type_text), or edit it in the foreground."
+                Some("The document is not marked as edited, so the app may not save this text.")
             }
         }
     }
@@ -156,7 +150,7 @@ unsafe fn send_net_zero_edit(
     }
     let _ = crate::input::ax_actions::focus_element(element as usize);
     let before = copy_string_attr(element, "AXValue");
-    let landed = AxWait::arm(pid, &[AxSignal::Value]);
+    let landed = AxWait::arm(pid, &[AxSignal::ValueChanged]);
     if crate::input::keyboard::press_key(pid, "space", &[]).is_err()
         || crate::input::keyboard::press_key(pid, "delete", &[]).is_err()
     {
@@ -222,28 +216,28 @@ mod tests {
         let cap = Duration::from_millis(30);
 
         // The app announces both changes.
-        let wait = hub.arm(pid, &[AxSignal::Value]);
-        hub.notify(pid as u32, AxSignal::Value);
-        hub.notify(pid as u32, AxSignal::Value);
+        let wait = hub.arm(pid, &[AxSignal::ValueChanged]);
+        hub.notify(pid as u32, AxSignal::ValueChanged);
+        hub.notify(pid as u32, AxSignal::ValueChanged);
         assert!(net_zero_edit_landed(&wait, hour, || true));
 
         // The space is seen, then the backspace.
-        let wait = hub.arm(pid, &[AxSignal::Value]);
+        let wait = hub.arm(pid, &[AxSignal::ValueChanged]);
         let mut reads = [true, false, true].into_iter();
         assert!(net_zero_edit_landed(&wait, hour, || reads.next().unwrap()));
 
         // One notice may be the space alone, and silence proves nothing: the
         // unchanged text counts only at the cap.
         for notices in 0..2 {
-            let wait = hub.arm(pid, &[AxSignal::Value]);
-            (0..notices).for_each(|_| hub.notify(pid as u32, AxSignal::Value));
+            let wait = hub.arm(pid, &[AxSignal::ValueChanged]);
+            (0..notices).for_each(|_| hub.notify(pid as u32, AxSignal::ValueChanged));
             let start = std::time::Instant::now();
             assert!(net_zero_edit_landed(&wait, cap, || true));
             assert!(start.elapsed() >= cap);
         }
 
         // Text that stays moved is not a net-zero edit.
-        let wait = hub.arm(pid, &[AxSignal::Value]);
+        let wait = hub.arm(pid, &[AxSignal::ValueChanged]);
         assert!(!net_zero_edit_landed(&wait, cap, || false));
     }
 }

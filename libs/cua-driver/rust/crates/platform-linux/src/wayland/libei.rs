@@ -51,6 +51,7 @@ use super::text_keys::{
     EVDEV_OFFSET,
 };
 use crate::input::{action::Action, Request};
+use cua_driver_core::drag_path::DragPath;
 
 pub use super::pointer::PointerButton as Button;
 
@@ -1016,7 +1017,6 @@ impl EisState {
                     .unwrap_or_default();
                 route_absolute([((), regions)], *to_x, *to_y)?;
                 let (from_rx, from_ry) = (*from_x as f32, *from_y as f32);
-                let (to_rx, to_ry) = (*to_x as f32, *to_y as f32);
 
                 req.admit(|| {
                     ptr_abs.motion_absolute(from_rx, from_ry);
@@ -1028,14 +1028,12 @@ impl EisState {
                 // Bound the interpolation: run_command executes synchronously in
                 // the worker loop, so a huge step count would block EIS event
                 // processing (incl. Ping) and balloon the unflushed request queue.
-                let n = (*steps).clamp(1, 500);
-                let delay = drag_step_delay(*duration_ms, n);
-                let moving = (1..=n).try_for_each(|s| {
-                    let t = s as f32 / n as f32;
-                    let ix = from_rx + (to_rx - from_rx) * t;
-                    let iy = from_ry + (to_ry - from_ry) * t;
+                let steps = (*steps).clamp(1, 500) as usize;
+                let path = DragPath::new((*from_x, *from_y), (*to_x, *to_y), steps);
+                let delay = path.pause(Duration::from_millis((*duration_ms).min(10_000)));
+                let moving = path.points().try_for_each(|(x, y)| {
                     req.admit(|| {
-                        ptr_abs.motion_absolute(ix, iy);
+                        ptr_abs.motion_absolute(x as f32, y as f32);
                         device.frame(serial, self.event_time_us());
                         self.flush();
                     })?;
@@ -1430,17 +1428,6 @@ fn device_interface<T: reis::Interface>(
         .get(T::NAME)?
         .clone()
         .downcast()
-}
-
-fn drag_step_delay(duration_ms: u64, steps: u32) -> std::time::Duration {
-    let frames = u64::from(steps.clamp(1, 500));
-    std::time::Duration::from_micros(
-        duration_ms
-            .min(10_000)
-            .saturating_mul(1_000)
-            .checked_div(frames)
-            .unwrap_or(0),
-    )
 }
 
 fn flush_to_eis(context: &reis::ei::Context) -> anyhow::Result<()> {
@@ -2114,14 +2101,6 @@ mod tests {
         assert_eq!(worker.event_time_us(), now + 1_000_001);
         assert_eq!(worker.event_time_us(), now + 1_000_002);
         assert_eq!(EisState::default().last_frame.get(), 0);
-    }
-
-    #[test]
-    fn drag_duration_is_distributed_across_motion_frames() {
-        let delay = drag_step_delay(500, 30);
-        assert_eq!(delay, std::time::Duration::from_micros(16_666));
-        assert!(delay.saturating_mul(30) <= std::time::Duration::from_millis(500));
-        assert_eq!(drag_step_delay(0, 30), std::time::Duration::from_millis(0));
     }
 
     #[test]

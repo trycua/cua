@@ -217,12 +217,12 @@ Limits, stated rather than papered over:
 
 | Surface | Background hover |
 |---|---|
-| X11 / XWayland client, XFCE or any EWMH WM | yes (second master pointer); refuses `target_occluded` / `point_outside_window` before sending anything |
+| X11 / XWayland client, XFCE or any EWMH WM | yes (second master pointer); refuses `target_occluded`, or `invalid_arguments` with the reason `point_outside_window`, before sending anything |
 | X11, `hover {scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
-| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `hover {scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
+| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says that no tooltip appeared; repeat as `hover {scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
 | Hyprland with the Cua plugin | yes (agent seat), unchanged |
-| XWayland clients under a compositor | not verified: XWayland masters are driven by the compositor, so `XIWarpPointer` on an added master may not move; treat as `hover_unavailable` unless the reply says `hover_delivered` |
-| Other Wayland compositors (GNOME, KDE, niri, sway) | no per-window hover without moving the compositor's pointer: the reply has `hover_delivered:false`, `code:"hover_unavailable"`; only the drawn agent cursor moved |
+| XWayland clients under a compositor | not verified: XWayland masters are driven by the compositor, so `XIWarpPointer` on an added master may not move; check a fresh `get_window_state` to see whether the app reacted |
+| Other Wayland compositors (GNOME, KDE, niri, sway) | no per-window hover without moving the compositor's pointer: the reply says that only the drawn cursor moved and the app saw no hover |
 | Chromium/Electron, Qt, an app holding a pointer grab (open menu) | not verified yet; read the reply's `popups`/`region_changed_pct` and fall back to [page hover](BROWSER.md) for web content |
 
 ## Native application menus
@@ -342,14 +342,14 @@ backend from compositor capabilities:
   value from the tree or restore the window for a fresh image. Raw input at a window runs only in the
   foreground, with the optional Cua KWin helper's input gate (protocol 2)
   loaded: the input then reaches that window or nothing, and a call whose
-  input was held back because focus left the window fails with
+  input was held back because focus left the window fails with the reason
   `input_interrupted`. Without the gate it refuses with
   `foreground_unavailable`.
 - The optional `cua-compositor` is a separate nested session enabled
   explicitly for controlled automation. GNOME and KDE never switch into it.
 
 **Desktop `type_text` gives the exact text or a refusal.** A refused text sends
-no key at all and returns `code: "foreground_unavailable"`, `effect: "none"` and
+no key at all and returns `code: "foreground_unavailable"`, `effect: "refused"` and
 a detail ending in `nothing was typed`, on libei, niri, wtype and Hyprland alike.
 Enter such text with `set_value`, or `clipboard_write` and then `press_key({key:"v",modifiers:["ctrl"]})`.
 
@@ -483,8 +483,8 @@ An app you have checked yourself can skip that quirk refusal. List its absolute
 executable path, one per line (`#` starts a comment), in
 `$XDG_CONFIG_HOME/cua-driver/hyprland-apps.txt` (`~/.config/cua-driver/` by
 default). Driver matches each entry, symlinks resolved, against the target's
-`/proc/<pid>/exe`. A dispatch admitted this way carries `admission: "user"` and
-says the user qualified the app, not Cua. The list lifts only quirk refusals:
+`/proc/<pid>/exe`. A dispatch admitted this way
+says that the user's list admitted the app and that Cua has not qualified it. The list lifts only quirk refusals:
 XWayland, `client_not_bound` (Chromium, Electron) and the plugin's own checks
 still refuse.
 
@@ -543,8 +543,8 @@ image.
 niri 25.08 or later is recognised when `NIRI_SOCKET` and `WAYLAND_DISPLAY`
 belong to the same niri process; window ids are niri's own. niri has no
 RemoteDesktop or libei, so input is foreground only and the libei/portal
-recovery refuses. Refusals carry `foreground_unavailable` and a `suggestion`
-that names the remedy.
+recovery refuses. Refusals carry `foreground_unavailable`, and their
+text names the remedy.
 
 - Floating windows get window capture, cropped from the output, and
   window-coordinate pointer input from niri's floating geometry. A point under

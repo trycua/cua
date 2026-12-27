@@ -1153,6 +1153,41 @@ impl CaptureService {
         })
     }
 
+    /// Register `png`, an image `encoded` pixels large of a `native` action
+    /// frame, and return the id a later action names it by. The resizer rounds
+    /// each side on its own, so the axes scale independently: a rounded height
+    /// must not skew x.
+    pub fn register(
+        &self,
+        session: Option<&str>,
+        target: CaptureTarget,
+        png: Vec<u8>,
+        encoded: (u32, u32),
+        native: (u32, u32),
+    ) -> Result<String, CaptureStoreError> {
+        let binding = self.session_binding(session)?;
+        let encoded_dimensions = EncodedScreenshotDimensions::new(encoded.0, encoded.1)?;
+        let native_action_dimensions = NativeActionDimensions::new(native.0, native.1)?;
+        let scale = |native: u32, encoded: u32| f64::from(native) / f64::from(encoded);
+        let id = self.publish(CapturePublication {
+            png_bytes: png,
+            target,
+            encoded_dimensions,
+            native_action_dimensions,
+            screenshot_to_action: ScreenshotToActionTransform::new(
+                scale(native.0, encoded.0),
+                0.0,
+                0.0,
+                scale(native.1, encoded.1),
+                0.0,
+                0.0,
+            )?,
+            session_id: binding.session_id().into(),
+            session_generation: binding.session_generation(),
+        })?;
+        Ok(id.to_string())
+    }
+
     pub fn parse_capture_id(&self, value: &str) -> Result<CaptureId, CaptureIdParseError> {
         value.parse()
     }
@@ -1769,6 +1804,28 @@ mod tests {
             service.publish(publication(bytes, target, "session-a", 1)),
             Err(CaptureStoreError::PngDecodeLimitExceeded)
         );
+    }
+
+    /// The resizer rounds a 5x3 window to 3x2, so x and y scale differently.
+    #[test]
+    fn a_registered_image_keeps_its_bytes_and_scales_each_axis_by_itself() {
+        let service = CaptureService::default();
+        let target = CaptureTarget::Window {
+            pid: 8,
+            window_id: 13,
+        };
+        let bytes = png(3, 2, 0x33);
+        let id = service.register(Some("axes"), target, bytes.clone(), (3, 2), (5, 3));
+        let id = service.parse_capture_id(&id.unwrap()).unwrap();
+        let binding = service.session_binding(Some("axes")).unwrap();
+        let capture = service.read_for_perception(id, &binding).unwrap();
+        assert_eq!(capture.png_bytes().as_ref(), bytes);
+        let point = capture.screenshot_to_action().apply(1.0, 1.0);
+        assert_eq!(point, (5.0 / 3.0, 1.5));
+        // No session, no action to come.
+        let anonymous =
+            service.register(None, CaptureTarget::PrimaryDesktop, bytes, (3, 2), (3, 2));
+        assert_eq!(anonymous, Err(CaptureStoreError::InvalidBinding));
     }
 
     #[test]

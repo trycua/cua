@@ -20,7 +20,7 @@ The first stateful call on a connection creates its implicit lifecycle session; 
 
 Each `get_window_state` read replaces the previous snapshot of that window and lists the replaced ids in `invalidated_snapshot_ids`; a token from a replaced snapshot is refused with `stale_element_token`, which names the current snapshots. Window-relative `x, y` coordinates need a screenshot read of that window in the same session first (`screenshot_context_missing` otherwise), so pass one `session` label to the read and the actions of a one-shot `cua-driver call` sequence.
 
-A window action may omit `window_id` only when its `pid` owns exactly one eligible top-level window. With several, the driver sends no input and returns `code: "ambiguous_window_target"`, `effect: "refused"` and the candidates; retry with an exact `window_id` from that result or from `list_windows`. A `pid` with no eligible window returns `window_target_not_found`.
+A window action may omit `window_id` only when its `pid` owns exactly one eligible top-level window. With several, the driver sends no input and returns `code: "ambiguous_window_target"`, `effect: "refused"` and a message that names the candidates; retry with an exact `window_id` from that result or from `list_windows`. A `pid` with no eligible window returns `window_not_found`.
 
 ## Action results
 

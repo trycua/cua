@@ -3,7 +3,7 @@
 
 //! What trajectory recording photographs and walks on Windows.
 
-use crate::tools::backend::Native;
+use crate::os::backend::Native;
 use crate::uia::snapshot::{SnapshotKind, UiaSnapshot};
 use cua_driver_core::image_utils::CapturedImage;
 use cua_driver_core::recording::{
@@ -57,7 +57,7 @@ impl EvidenceSource for Native {
         }
         let hwnd = evidence_window(window_id, pid).ok_or(TARGET_UNAVAILABLE)?;
         match crate::capture::screenshot_window_image_with_occlusion(hwnd) {
-            Ok((_, true)) => Err("background_occluded"),
+            Ok((_, true)) => Err("target_occluded"),
             Ok((image, false)) => Ok(image),
             Err(error) if error.to_string().contains("minimized window") => Err("target_minimized"),
             Err(_) => Err(CAPTURE_FAILED),
@@ -102,7 +102,7 @@ impl EvidenceSource for Native {
             i64::from(pid),
             hwnd,
             element_count,
-            &result.tree_markdown,
+            &result.text,
             &walk.outcome(),
         )
     }

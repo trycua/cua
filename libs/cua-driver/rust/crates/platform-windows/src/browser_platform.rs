@@ -210,7 +210,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             .map(|arg| arg.encode_wide().collect())
             .collect();
         let hold = (!cua_driver_core::desktop_state::DesktopMode::foreground())
-            .then(crate::input::hold_foreground);
+            .then(crate::focus::hold_foreground);
         let program: Vec<u16> = command.get_program().encode_wide().collect();
         let (_, process) = app_launch_token()
             .and_then(|token| {

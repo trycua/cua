@@ -87,7 +87,7 @@ fn type_text_never_writes_past_a_qt_line_edit_validator() {
         "cua-qt-line-edit-validator",
     );
     let user = Fixture::start(GTK_FIXTURE, &["user"], dir.path(), "cua-qt-line-edit-user");
-    let registry = platform_linux::tools::build_registry();
+    let registry = platform_linux::registry::build_registry();
     user.activate();
 
     for (label, field, cleared) in [("int-field", "number", ""), ("spin-field", "spin", "0")] {

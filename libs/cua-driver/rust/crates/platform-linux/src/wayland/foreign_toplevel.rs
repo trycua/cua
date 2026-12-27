@@ -5,7 +5,7 @@
 //! compositors without an IPC of their own.
 
 use super::capture::{capture_output, oriented_output, surface_identity_unproven};
-use super::compositor::{Body, Focused, Listing, WaylandCompositor, FOCUS_CONFIRM_CAP};
+use super::compositor::{Focused, Listing, WaylandCompositor, FOCUS_CONFIRM_CAP};
 use super::compositor_peer::session;
 use super::connection::{exposed, Client, ProtocolUnsupported, RoundTripTimedOut, State};
 use super::cua_compositor::is_inject_mode;
@@ -204,7 +204,7 @@ enum ConfirmOutcome {
 }
 
 /// Live `zwlr_foreign_toplevel_manager_v1` connection held across one
-/// [`crate::interaction::with_target_foreground`] transaction on a generic
+/// [`crate::interaction::ForegroundGuard`] on a generic
 /// wlroots compositor (such as `labwc`) with no dedicated IPC adapter.
 ///
 /// Keeping a single connection alive keeps the server-assigned `protocol_id`s
@@ -433,30 +433,27 @@ impl WaylandCompositor for Adapter {
         }
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         let confirm = || req.deadline(FOCUS_CONFIRM_CAP);
-        let mut session = match ForeignToplevelSession::open(target.pid, target.id, confirm()) {
+        let session = match ForeignToplevelSession::open(target.pid, target.id, confirm()) {
             Ok(Some(session)) => session,
             Ok(None) => return Outcome::NotApplicable,
             Err(error) => return Outcome::Refused(error),
         };
-        crate::interaction::transaction(
-            req,
-            &mut session,
+        crate::interaction::take_focus(
+            session,
             |session| match session.save(confirm())? {
                 SavePlan::AlreadyFocused => Ok(None),
                 SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
             },
             |session, _| session.focus(confirm()),
-            body,
             |session, prior, cleanup| session.restore(prior, cleanup),
         )
-        .map(|()| Focused::Ran)
+        .map(Focused::Held)
         .into()
     }
 

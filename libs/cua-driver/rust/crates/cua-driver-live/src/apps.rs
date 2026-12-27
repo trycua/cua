@@ -168,7 +168,7 @@ impl Driver {
         let result = call(self, "bring_to_front", json!({"pid":pid,"window_id":id})).await?;
         ensure!(!result.is_error, "focus refused: {}", result.text);
         ensure!(
-            os::activation_verified(&structured(&result)?, pid, id).await,
+            os::activation_verified(&structured(&result)?, pid, id),
             "could not verify activation of this window"
         );
         Ok(())

@@ -4,10 +4,8 @@
 //! Parity check for `click` tool text format.
 //!
 //! Drives the daemon and asserts:
-//! - Missing target returns Swift's wording.
-//! - Pixel click against a Chrome window returns
-//!   `"✅ Posted click to pid X."`.
-//! - Element-indexed click returns `"✅ Performed Invoke on [N] ..."`.
+//! - A missing target is refused with the reason.
+//! - Pixel clicks say what was done, where, and in which mode.
 //!
 //! Hard 4-second timeout per call.
 
@@ -121,8 +119,8 @@ fn main() {
     let v_m: serde_json::Value = serde_json::from_str(r_m.trim()).expect("parse");
     let err1 = extract_text(&v_m);
     assert!(
-        err1.contains("Provide element_token or (x, y) to address the click target"),
-        "Expected Swift-style missing-target wording, got: {err1:?}"
+        err1.contains("no element_token and no x/y were given"),
+        "Expected the missing-target wording, got: {err1:?}"
     );
     println!("Missing-target err OK: {err1:?}");
 
@@ -135,11 +133,11 @@ fn main() {
     let text2 = extract_text(&v2);
     println!("Pixel-click resp: {text2:?}");
     assert!(
-        text2.starts_with("✅ Posted click to pid "),
-        "Expected `✅ Posted click to pid X.` Swift format, got: {text2:?}"
+        text2.contains("clicked at (100, 100)") && text2.contains(&format!("of pid {pid}")),
+        "Click text format wrong: {text2:?}"
     );
 
-    // 3. Double-click should produce `Posted double-click`.
+    // 3. A double-click is called one.
     let click2 = format!(
         r#"{{"method":"call","name":"click","args":{{"pid":{pid},"window_id":{wid},"x":100,"y":100,"count":2}}}}"#
     );
@@ -148,11 +146,11 @@ fn main() {
     let text3 = extract_text(&v3);
     println!("Double-click resp: {text3:?}");
     assert!(
-        text3.starts_with("✅ Posted double-click to pid "),
-        "Expected `✅ Posted double-click to pid X.`, got: {text3:?}"
+        text3.contains("double-clicked at (100, 100)"),
+        "Double-click text format wrong: {text3:?}"
     );
 
-    println!("\n✅ PASS: click error wording + click/double-click text format match Swift");
+    println!("\n✅ PASS: click error wording + click/double-click text format verified");
 }
 
 #[cfg(not(target_os = "windows"))]

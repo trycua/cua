@@ -11,7 +11,7 @@
 
 use super::loan::Loan;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -90,6 +90,9 @@ pub(super) struct State {
     /// The thread that expires and restores loans runs.
     pub(super) timer: bool,
     filter: Filter,
+    /// Every normal window on screen, kept current from the last full list by
+    /// the notices since. `None` once a notice did not say which window.
+    listed: Option<HashSet<u64>>,
     /// Starts the native feed for a target.
     feeder: Option<fn(Window)>,
     /// The source whose end is the desktop's. Zero is none.
@@ -132,6 +135,18 @@ impl State {
             _ => view.epoch += 1,
         }
         let epoch = view.epoch;
+        match (event, &mut self.listed) {
+            (Event::Open(w) | Event::Modal(w), Some(listed)) if w.id != 0 => {
+                listed.insert(w.id);
+            }
+            (Event::Close(w), Some(listed)) => {
+                listed.remove(&w.id);
+            }
+            (Event::Open(_) | Event::Modal(_) | Event::WindowList | Event::Disconnected, _) => {
+                self.listed = None;
+            }
+            _ => {}
+        }
         match event {
             Event::Focus(window) => {
                 view.focus = (window != Window::default()).then_some(window);
@@ -1374,7 +1389,26 @@ impl DesktopState {
         for (window, bounds) in windows {
             filter.adopt(window, bounds);
         }
-        self.lock().filter = filter;
+        let mut state = self.lock();
+        (state.filter, state.listed) = (filter, None);
+    }
+
+    /// Keep a full list of the normal windows on screen, read while the view
+    /// was at `windows_epoch`.
+    pub fn list(&self, windows_epoch: u64, windows: impl IntoIterator<Item = u64>) {
+        let mut state = self.lock();
+        if state.view.connected && state.view.windows_epoch == windows_epoch {
+            state.listed = Some(windows.into_iter().collect());
+        }
+    }
+
+    /// That list, while the view still is at `windows_epoch`.
+    pub fn listed(&self, windows_epoch: u64) -> Option<HashSet<u64>> {
+        let state = self.lock();
+        let listed = state.listed.as_ref();
+        listed
+            .filter(|_| state.view.connected && state.view.windows_epoch == windows_epoch)
+            .cloned()
     }
 
     /// A window the caller already works with opens no more.

@@ -9,7 +9,7 @@ use crate::input::Request;
 use crate::routes::Outcome;
 use crate::wayland::capture::surface_identity_unproven;
 use crate::wayland::compositor::{
-    focus_transaction, Body, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
+    focus_pair, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
 };
 use anyhow::Context as _;
 use cua_driver_core::image_utils::CapturedImage;
@@ -51,11 +51,10 @@ impl WaylandCompositor for Adapter {
         Outcome::Done(())
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         let Some(ids) = trusted_window_ids_for_pid(target.pid) else {
             return Outcome::NotApplicable;
@@ -63,7 +62,7 @@ impl WaylandCompositor for Adapter {
         if ids.iter().filter(|&&id| id == target.id).count() != 1 {
             return Outcome::Done(Focused::NotListed);
         }
-        focus_transaction(
+        focus_pair(
             req,
             target,
             |deadline| {
@@ -74,7 +73,6 @@ impl WaylandCompositor for Adapter {
                     .context("foreground_unavailable: the compositor exposes no restorable prior focus, so nothing was focused")
             },
             trusted_focus_window,
-            body,
         )
     }
 

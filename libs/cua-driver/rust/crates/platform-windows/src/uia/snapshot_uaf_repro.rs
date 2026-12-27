@@ -397,9 +397,7 @@ async fn detached_worker_keeps_only_admitted_target_and_geometry() {
 fn recording_metadata_uses_snapshot_without_native_geometry() {
     cua_driver_core::tool::with_runtime_scope("windows-recording-metadata-test".into(), || {
         let hits = Box::leak(Box::new(AtomicUsize::new(0)));
-        let native = crate::tools::backend::Native {
-            state: crate::tools::ToolState::new(None),
-        };
+        let native = crate::os::backend::Native::for_test();
         let cache = &native.state.snapshots;
         cua_driver_core::observations::register_runtime_store(cache);
         let ptr = make_fake(hits);
@@ -474,21 +472,9 @@ fn walker_node(element_index: Option<usize>, element_ptr: usize) -> crate::uia::
         element_index,
         control_type: "Text".to_owned(),
         name: Some("row".to_owned()),
-        value: None,
-        automation_id: None,
-        help_text: None,
-        actions: Vec::new(),
         enabled: Some(true),
-        selected: None,
-        is_password: None,
         element_ptr,
-        center_x: 0,
-        center_y: 0,
-        rect: None,
-        msaa_role: None,
-        depth: 0,
-        parent_element_index: None,
-        in_web_content: false,
+        ..Default::default()
     }
 }
 

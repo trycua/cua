@@ -42,7 +42,7 @@ win.show_all(); term.grab_focus(); Gtk.main()
 #[ignore = "needs an X11 session with a window manager, AT-SPI, xdotool and VTE 2.91"]
 fn background_type_text_into_a_terminal_token_reaches_its_pty() {
     let dir = tempfile::tempdir().unwrap();
-    let registry = platform_linux::tools::build_registry();
+    let registry = platform_linux::registry::build_registry();
     let fixture = Fixture::start(VTE_FIXTURE, &[], dir.path(), "cua-vte-token");
     let state = runtime().block_on(registry.invoke(
         "get_window_state",

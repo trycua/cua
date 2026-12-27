@@ -205,6 +205,37 @@ impl CapturedImage {
         Ok(frame)
     }
 
+    /// Resize a capture to the `frame` its pixels are acted on in, and say how
+    /// much denser it was. A capture that `frame` would distort is refused: a
+    /// point read off it would not be that point on the screen.
+    pub fn fit(self, frame: (u32, u32)) -> Result<(Self, f64)> {
+        let (to_w, to_h) = frame;
+        if to_w == 0 || to_h == 0 {
+            bail!("desktop action frame is empty: {to_w}x{to_h}");
+        }
+        let (w, h) = self.dimensions()?;
+        let (scale, scale_y) = (
+            f64::from(w) / f64::from(to_w),
+            f64::from(h) / f64::from(to_h),
+        );
+        if (scale - scale_y).abs() > 0.01 {
+            bail!(
+                "desktop capture {w}x{h} cannot be mapped uniformly to action frame {to_w}x{to_h} \
+                 (scale {scale:.4}x{scale_y:.4})"
+            );
+        }
+        if (w, h) == frame {
+            return Ok((self, scale));
+        }
+        let rgba = resize_rgba8(&self.into_rgba()?.rgba, w, h, to_w, to_h);
+        let resized = RgbaFrame {
+            width: to_w,
+            height: to_h,
+            rgba,
+        };
+        Ok((Self::Rgba(resized), scale))
+    }
+
     /// Downscale so neither edge exceeds `max_dim` (`0`: no cap) and encode.
     /// Returns the bytes and their dimensions.
     ///

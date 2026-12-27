@@ -1,11 +1,11 @@
 \* SPDX-License-Identifier: MIT
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE foreground_restore ----
-\* One macOS foreground turn: with_foreground_assist and
-\* with_foreground_hid_activation in platform-macos/src/input/skylight.rs. The same
+\* One macOS foreground turn: ForegroundHold, for an assisted or a
+\* global HID delivery, in platform-macos/src/input/skylight.rs. The same
 \* save-front, act, put-it-back shape is in type_text's browser path
-\* (platform-macos/src/tools/type_text.rs, reactivate_application) and the foreground
-\* invoke_menu restore (platform-macos/src/tools/invoke_menu.rs).
+\* (platform-macos/src/os/text.rs, reactivate_application) and the foreground
+\* invoke_menu restore (platform-macos/src/os/menu.rs).
 \* Apps: U (in front before the turn), T (the target), O (another app).
 \*
 \* One switch selects the code:

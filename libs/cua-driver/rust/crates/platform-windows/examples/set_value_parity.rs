@@ -89,7 +89,7 @@ fn main() {
     );
     let e1 = extract_text(&serde_json::from_str(r1.trim()).unwrap());
     assert!(
-        e1.to_lowercase().contains("value") && e1.to_lowercase().contains("required"),
+        e1.contains("'value' must be a string or a number"),
         "Missing-value wording wrong: {e1:?}"
     );
     println!("Missing-value err OK: {e1:?}");

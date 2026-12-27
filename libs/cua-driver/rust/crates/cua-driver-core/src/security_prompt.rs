@@ -37,13 +37,13 @@
 
 use crate::{
     authorization::{ModeBehavior, PermissionMode},
-    os_backend::{DesktopTool, OsBackend, Refusal},
+    os_backend::{Desktop, DesktopTool, Refusal, RefusalCode},
     protocol::ToolResult,
     recording::DispatchClick,
     tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
 };
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{future::Future, sync::Arc};
 
 /// The enforcement adapter that owns this refusal.
@@ -321,19 +321,12 @@ pub fn is_consent_alert(content: Option<&AlertContent>, consent_labels: &[String
 /// The refusal for input aimed at a prompt of `owner` (its process name), in
 /// the authorization refusal shape.
 pub fn refusal(owner: &str) -> Refusal {
-    let message = format!(
-        "That window is a system security or consent prompt ({owner}), so nothing was sent. \
-         Answering it grants or refuses access on the user's behalf: leave it to the user."
-    );
-    let fields = json!({
-        "status": "refused",
-        "refusal": {
-            "code": SECURITY_PROMPT_PROTECTED,
-            "message": message,
-            "owner": owner,
-        },
-    });
-    Refusal::reported(message, fields)
+    Refusal::new(
+        RefusalCode::SecurityPromptProtected,
+        format!(
+            "a system prompt of {owner} asks the user for access, so only the user may answer it"
+        ),
+    )
 }
 
 /// A tool the guard can stop. Only well-formed commands need the display-wide
@@ -355,7 +348,7 @@ pub trait PromptTarget: Tool {
     }
 }
 
-impl<B: OsBackend> PromptTarget for DesktopTool<B> {
+impl<B: Desktop> PromptTarget for DesktopTool<B> {
     async fn invoke_protected(
         &self,
         args: Value,
@@ -460,6 +453,7 @@ impl<T: PromptTarget> Tool for SecurityPromptGuardTool<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn linux_prompt_owners_truncate_strictly_on_non_rdns_comm() {
@@ -711,7 +705,7 @@ mod tests {
         let structured = result.fields();
         assert_eq!(structured["status"], "refused");
         assert_eq!(structured["refusal"]["code"], SECURITY_PROMPT_PROTECTED);
-        assert_eq!(structured["refusal"]["owner"], "SecurityAgent");
+        assert!(result.to_string().contains("SecurityAgent"));
     }
 
     #[tokio::test]

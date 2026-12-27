@@ -95,7 +95,7 @@ pub unsafe fn scroll_into_view_and_recenter(
     // (`scroll_item_into_view`) touches UIA directly, so on a worker thread that
     // never called `CoInitializeEx` it would otherwise fail with
     // `CO_E_NOTINITIALIZED`. Fire-and-forget + idempotent (the crate convention,
-    // see `uia::mod` / `tools::page`): a redundant init just returns S_FALSE /
+    // see `uia::mod`): a redundant init just returns S_FALSE /
     // RPC_E_CHANGED_MODE, which the `let _ =` swallows.
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 

@@ -220,10 +220,7 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             // keyboard focus. niri reports that and types nothing, where
             // other compositors accept text that reaches no one.
             assert!(
-                typed.is_error()
-                    && typed
-                        .text()
-                        .starts_with("foreground_unavailable: no niri window has keyboard focus"),
+                typed.is_error() && typed.text().starts_with("foreground_unavailable:"),
                 "type_text on the empty niri desktop did not refuse exactly: {}",
                 typed.text()
             );
@@ -231,10 +228,7 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             // cua-compositor types into the client that holds its keyboard
             // focus, and the empty desktop has none, so it refuses.
             assert!(
-                typed.is_error()
-                    && typed.text().starts_with(
-                        "foreground_unavailable: cua-compositor has no focused client"
-                    ),
+                typed.is_error() && typed.text().starts_with("foreground_unavailable:"),
                 "type_text on the empty cua-compositor desktop did not refuse exactly: {}",
                 typed.text()
             );

@@ -7,7 +7,7 @@
 mod layered;
 
 #[cfg(target_os = "windows")]
-pub use layered::{CaptureExcluder, CAPTURE_EXCLUSION_METHOD};
+pub use layered::CaptureExcluder;
 
 /// Start the overlay with `config`. It opens nothing until a cursor shows.
 pub fn init(config: cursor_overlay::CursorConfig) {

@@ -474,20 +474,6 @@ impl Dispatch {
         self.on_loan(|loan| (loan.mode, loan.target))
     }
 
-    /// True when an enclosing worker in this dispatch is actively holding a
-    /// validated foreground guard on `target_id` (e.g. an element-focus click
-    /// fallback running inside an already-guarded foreground keyboard call).
-    pub fn has_active_foreground_worker(&self, target_id: u64) -> bool {
-        let holds = |loan: &mut Loan| {
-            loan.busy
-                && loan.phase == Phase::Holding
-                && loan.mode != Mode::Background
-                && loan.target.id == target_id
-        };
-        let owner = self.owner.as_ref();
-        owner.and_then(|owner| owner.with_loan(holds)) == Some(true)
-    }
-
     /// Check cancellation without extending the native input idle deadline.
     /// An activation can race the deadline worker while still Acquiring.
     pub fn check(&self) -> Result<()> {

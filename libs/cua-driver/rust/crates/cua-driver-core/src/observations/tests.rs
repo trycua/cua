@@ -460,8 +460,8 @@ fn retire<S: SnapshotPayload>(
         .invalidated
 }
 
-fn refusal_code(result: ToolResult) -> String {
-    result.structured_content.unwrap()["code"]
+fn refusal_code(refusal: impl Into<ToolResult>) -> String {
+    refusal.into().structured_content.unwrap()["code"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -575,7 +575,11 @@ const fn geometry(width: f64, height: f64, display_scale: f64) -> Option<WindowG
 }
 
 fn captured(scale: f64, geometry: Option<WindowGeometry>) -> FrameUpdate {
-    FrameUpdate::Captured { scale, geometry }
+    FrameUpdate::Captured {
+        scale,
+        native: Some((1800, 1360)),
+        geometry,
+    }
 }
 
 fn rows(len: usize) -> Rows<Payload> {
@@ -602,7 +606,7 @@ fn a_tree_read_keeps_the_image_while_the_window_geometry_holds() {
         let refused = cache
             .screenshot_context(10, Some(20), Some("a"))
             .unwrap_err();
-        refused.structured_content.unwrap()["reason"].clone()
+        ToolResult::from(refused).structured_content.unwrap()["reason"].clone()
     };
     let first = image(2.0);
     for unchanged in [SIZE, geometry(900.4, 679.6, 1.0), SIZE] {
@@ -630,6 +634,34 @@ fn a_tree_read_keeps_the_image_while_the_window_geometry_holds() {
     );
     tree("a", None);
     assert_eq!(reason(), "no_screenshot", "unknown geometry proves nothing");
+}
+
+/// A pixel action needs no capture to learn the size of an image the driver
+/// already took, but only while the window and its display are the same.
+#[test]
+fn a_verified_screenshot_measures_its_window_until_the_geometry_changes() {
+    crate::tool::with_runtime_scope("screenshot-size".into(), || {
+        // Other tests in this process register stores too.
+        const PID: i32 = 987_001;
+        let store = Arc::new(Observations::new());
+        register_runtime_store(&store);
+        let size = |window, now: Option<WindowGeometry>| screenshot_size(PID, window, now.unwrap());
+        let read = |frame| store.record_read(PID, 20, Some("a"), rows(1), frame);
+        assert_eq!(size(20, SIZE), None);
+        read(captured(2.0, SIZE));
+        read(FrameUpdate::Omitted { geometry: SIZE });
+        assert_eq!(size(20, SIZE), Some((1800, 1360)));
+        assert_eq!(size(21, SIZE), None, "another window");
+        for changed in [geometry(901.0, 680.0, 1.0), geometry(900.0, 680.0, 2.0)] {
+            assert_eq!(size(20, changed), None);
+        }
+        read(FrameUpdate::Failed {
+            code: "capture_unavailable".into(),
+            timed_out: false,
+        });
+        assert_eq!(size(20, SIZE), None, "a failed capture measures nothing");
+        retire_runtime_scope("screenshot-size");
+    });
 }
 
 #[test]
@@ -678,7 +710,7 @@ fn retiring_rows_with_captured_frame_reports_recorded_and_frame_captured() {
         Some("a"),
         Rows::Retire,
         FrameUpdate::Failed {
-            code: "px_capture_unavailable".into(),
+            code: "capture_unavailable".into(),
             timed_out: false,
         },
     );
@@ -729,18 +761,21 @@ fn a_failed_capture_retires_the_image_and_says_why() {
         cache.record_read(10, window, Some("a"), rows, failed)
     };
     let refusal = |window| {
-        let refused = cache.screenshot_context(10, window, Some("a")).unwrap_err();
+        let refused: ToolResult = cache
+            .screenshot_context(10, window, Some("a"))
+            .unwrap_err()
+            .into();
         let text = crate::snapshot_test_support::text(&refused);
         assert!(!text.contains("changed size"), "{text}");
         (refused.structured_content.unwrap(), text)
     };
 
-    fail(30, rows(1), "px_capture_unavailable", true);
+    fail(30, rows(1), "capture_unavailable", true);
     let (data, text) = refusal(Some(30));
     assert_eq!(data["code"], "screenshot_context_missing");
     assert_eq!(data["effect"], "refused");
     assert_eq!(data["reason"], "capture_failed");
-    assert_eq!(data["capture_error_code"], "px_capture_unavailable");
+    assert_eq!(data["capture_error_code"], "capture_unavailable");
     assert_eq!(data["capture_timed_out"], true);
     assert!(data.get("hint").is_none());
     for part in ["timed out", "capture_timeout_ms", "screenshot_frame_valid"] {
@@ -764,7 +799,7 @@ fn a_failed_capture_retires_the_image_and_says_why() {
         .record_read(10, 32, Some("a"), rows(1), captured(2.0, SIZE))
         .id
         .unwrap();
-    let update = fail(32, Rows::Keep, "px_capture_unavailable", false);
+    let update = fail(32, Rows::Keep, "capture_unavailable", false);
     assert!(update.id.is_none() && !update.refreshed && update.invalidated.is_empty());
     assert_eq!(refusal(Some(32)).0["reason"], "capture_failed");
     assert_eq!(scale(&cache, 32, "b"), Some(2.0));
@@ -776,9 +811,10 @@ fn a_failed_capture_retires_the_image_and_says_why() {
 fn missing_frame_refusals_say_why() {
     let cache = Observations::new();
     let reason = |cache: &Observations<Payload>, window: u64| {
-        let refused = cache
+        let refused: ToolResult = cache
             .screenshot_context(10, Some(window), Some("a"))
-            .unwrap_err();
+            .unwrap_err()
+            .into();
         let structured = refused.structured_content.clone().unwrap();
         assert_eq!(structured["code"], "screenshot_context_missing");
         let reason = structured["reason"].as_str().unwrap().to_owned();

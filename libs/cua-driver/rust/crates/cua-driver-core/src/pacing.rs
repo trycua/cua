@@ -183,46 +183,6 @@ pub fn await_until<T>(
     )
 }
 
-fn poll_until_held_with(
-    timeout: Duration,
-    poll: Duration,
-    stable: Duration,
-    now: impl Fn() -> Duration,
-    sleep: impl FnMut(Duration),
-    mut ready: impl FnMut() -> bool,
-) -> bool {
-    let mut since = None;
-    poll_until_with(timeout, poll, &now, sleep, || {
-        let t = now();
-        if !ready() {
-            since = None;
-            return None;
-        }
-        let start = *since.get_or_insert(t);
-        (t.saturating_sub(start) >= stable).then_some(())
-    })
-    .is_some()
-}
-
-/// Wait until `ready()` has answered yes for `stable`, asking every `poll`,
-/// blocking, for at most `timeout`. One no starts the stable time over.
-pub fn poll_until_held(
-    timeout: Duration,
-    poll: Duration,
-    stable: Duration,
-    ready: impl FnMut() -> bool,
-) -> bool {
-    let start = Instant::now();
-    poll_until_held_with(
-        timeout,
-        poll,
-        stable,
-        move || start.elapsed(),
-        std::thread::sleep,
-        ready,
-    )
-}
-
 /// Ask `check` after every `poll`, without blocking the runtime, until it
 /// holds or `timeout` runs out: for a change that was only just requested.
 pub async fn poll_after<F: std::future::Future<Output = bool>>(
@@ -456,74 +416,6 @@ mod tests {
         assert_eq!(reads, 2);
         assert_eq!(sleeps, vec![ms(30)]);
         assert_eq!(now.get(), ms(30));
-    }
-
-    #[test]
-    fn a_held_wait_starts_over_when_the_condition_lapses() {
-        let now = Cell::new(Duration::ZERO);
-        let mut reads = 0;
-        let held = poll_until_held_with(
-            ms(5000),
-            ms(1),
-            ms(20),
-            || now.get(),
-            |d| now.set(now.get() + d),
-            || {
-                reads += 1;
-                reads != 4
-            },
-        );
-        // Reads 1..=3 hold at 0..=2 ms, read 4 lapses at 3 ms, and read 5 restarts
-        // the 20 ms hold at 4 ms, finishing on read 25 at 24 ms.
-        assert!(held);
-        assert_eq!(reads, 25);
-        assert_eq!(now.get(), ms(24));
-
-        let now = Cell::new(Duration::ZERO);
-        assert!(!poll_until_held_with(
-            ms(10),
-            ms(1),
-            ms(5000),
-            || now.get(),
-            |d| now.set(now.get() + d),
-            || true,
-        ));
-        assert_eq!(now.get(), ms(10));
-
-        let now = Cell::new(Duration::ZERO);
-        assert!(!poll_until_held_with(
-            ms(10),
-            ms(1),
-            ms(0),
-            || now.get(),
-            |d| now.set(now.get() + d),
-            || false,
-        ));
-        assert_eq!(now.get(), ms(10));
-
-        // A coarse 25 ms oversleep on the first sleep still completes deterministically
-        // once read 2 observes 25 ms elapsed since read 1.
-        let now = Cell::new(Duration::ZERO);
-        let mut reads = 0;
-        let mut sleeps = 0;
-        let held = poll_until_held_with(
-            ms(5000),
-            ms(1),
-            ms(20),
-            || now.get(),
-            |d| {
-                sleeps += 1;
-                let step = if sleeps == 1 { d.max(ms(25)) } else { d };
-                now.set(now.get() + step);
-            },
-            || {
-                reads += 1;
-                reads != 4
-            },
-        );
-        assert!(held);
-        assert_eq!(reads, 2);
-        assert_eq!(now.get(), ms(25));
     }
 
     #[tokio::test(start_paused = true)]

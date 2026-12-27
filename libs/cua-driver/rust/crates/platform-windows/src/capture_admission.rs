@@ -4,8 +4,7 @@
 use std::sync::Arc;
 
 use cua_driver_core::capture_runtime::{
-    CaptureActionRequest, CapturePublication, CaptureService, CaptureTarget,
-    EncodedScreenshotDimensions, NativeActionDimensions, ScreenshotToActionTransform,
+    CaptureActionRequest, CaptureService, CaptureTarget, NativeActionDimensions,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,38 +19,6 @@ impl WindowsCaptureTarget {
             Self::Window { pid, window_id } => CaptureTarget::Window { pid, window_id },
             Self::PrimaryDesktop => CaptureTarget::PrimaryDesktop,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct CaptureGeometry {
-    pub encoded_width: u32,
-    pub encoded_height: u32,
-    pub native_width: u32,
-    pub native_height: u32,
-    pub scale_x: f64,
-    pub scale_y: f64,
-}
-
-impl CaptureGeometry {
-    pub(crate) fn new(
-        encoded_width: u32,
-        encoded_height: u32,
-        native_width: u32,
-        native_height: u32,
-    ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            encoded_width > 0 && encoded_height > 0 && native_width > 0 && native_height > 0,
-            "capture dimensions must be positive"
-        );
-        Ok(Self {
-            encoded_width,
-            encoded_height,
-            native_width,
-            native_height,
-            scale_x: f64::from(native_width) / f64::from(encoded_width),
-            scale_y: f64::from(native_height) / f64::from(encoded_height),
-        })
     }
 }
 
@@ -76,36 +43,8 @@ impl WindowsCaptureBridge {
         Arc::new(Self { service })
     }
 
-    pub(crate) fn publish(
-        &self,
-        call: &cua_driver_core::call::Call,
-        png_bytes: Vec<u8>,
-        target: WindowsCaptureTarget,
-        geometry: CaptureGeometry,
-    ) -> anyhow::Result<Option<String>> {
-        let binding = self.service.session_binding(call.session())?;
-        let encoded_dimensions =
-            EncodedScreenshotDimensions::new(geometry.encoded_width, geometry.encoded_height)?;
-        let native_action_dimensions =
-            NativeActionDimensions::new(geometry.native_width, geometry.native_height)?;
-        let screenshot_to_action = ScreenshotToActionTransform::new(
-            geometry.scale_x,
-            0.0,
-            0.0,
-            geometry.scale_y,
-            0.0,
-            0.0,
-        )?;
-        let capture_id = self.service.publish(CapturePublication {
-            png_bytes,
-            target: target.core(),
-            encoded_dimensions,
-            native_action_dimensions,
-            screenshot_to_action,
-            session_id: binding.session_id().into(),
-            session_generation: binding.session_generation(),
-        })?;
-        Ok(Some(capture_id.to_string()))
+    pub(crate) fn service(&self) -> &CaptureService {
+        &self.service
     }
 
     pub(crate) fn admit_click(
@@ -118,15 +57,15 @@ impl WindowsCaptureBridge {
         if call.capture_id.is_none() {
             return Ok(None);
         }
-        let current_geometry = live_geometry(target)?;
-        self.admit_click_with_geometry(call, target, current_geometry, screenshot_x, screenshot_y)
+        let current = live_size(target)?;
+        self.admit_click_with_size(call, target, current, screenshot_x, screenshot_y)
     }
 
-    fn admit_click_with_geometry(
+    fn admit_click_with_size(
         &self,
         call: &cua_driver_core::call::Call,
         target: WindowsCaptureTarget,
-        current_geometry: CaptureGeometry,
+        (width, height): (u32, u32),
         screenshot_x: f64,
         screenshot_y: f64,
     ) -> anyhow::Result<Option<(f64, f64)>> {
@@ -138,10 +77,7 @@ impl WindowsCaptureBridge {
             capture_id: capture_id.parse()?,
             binding,
             target: target.core(),
-            current_native_action_dimensions: NativeActionDimensions::new(
-                current_geometry.native_width,
-                current_geometry.native_height,
-            )?,
+            current_native_action_dimensions: NativeActionDimensions::new(width, height)?,
             screenshot_x,
             screenshot_y,
         })?;
@@ -149,8 +85,9 @@ impl WindowsCaptureBridge {
     }
 }
 
+/// The size of the target in capture pixels now.
 #[cfg(target_os = "windows")]
-fn live_geometry(target: WindowsCaptureTarget) -> anyhow::Result<CaptureGeometry> {
+fn live_size(target: WindowsCaptureTarget) -> anyhow::Result<(u32, u32)> {
     let png = match target {
         WindowsCaptureTarget::Window { pid, window_id } => {
             use windows::Win32::Foundation::HWND;
@@ -170,12 +107,11 @@ fn live_geometry(target: WindowsCaptureTarget) -> anyhow::Result<CaptureGeometry
         }
         WindowsCaptureTarget::PrimaryDesktop => crate::capture::screenshot_display_bytes()?,
     };
-    let (width, height) = crate::capture::png_dimensions_pub(&png)?;
-    CaptureGeometry::new(width, height, width, height)
+    crate::capture::png_dimensions_pub(&png)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn live_geometry(_target: WindowsCaptureTarget) -> anyhow::Result<CaptureGeometry> {
+fn live_size(_target: WindowsCaptureTarget) -> anyhow::Result<(u32, u32)> {
     anyhow::bail!("live Windows capture validation is unavailable on this platform")
 }
 
@@ -187,7 +123,7 @@ mod tests {
     use cua_driver_core::capture_runtime::{admission_error_code, CaptureService};
     use serde_json::json;
 
-    use super::{round_action_point, CaptureGeometry, WindowsCaptureBridge, WindowsCaptureTarget};
+    use super::{round_action_point, WindowsCaptureBridge, WindowsCaptureTarget};
 
     fn png() -> Vec<u8> {
         cua_driver_core::image_utils::encode_rgba_to_png(&[10, 20, 30, 255], 1, 1).unwrap()
@@ -200,22 +136,10 @@ mod tests {
     }
 
     fn publish(bridge: &WindowsCaptureBridge, target: WindowsCaptureTarget) -> String {
-        bridge
-            .publish(
-                &call(None),
-                png(),
-                target,
-                CaptureGeometry::new(1, 1, 1, 1).unwrap(),
-            )
-            .unwrap()
-            .unwrap()
-    }
-
-    #[test]
-    fn non_uniform_dimensions_preserve_full_affine_scale() {
-        let geometry = CaptureGeometry::new(640, 360, 1280, 1080).unwrap();
-        assert_eq!(geometry.scale_x, 2.0);
-        assert_eq!(geometry.scale_y, 3.0);
+        let call = call(None);
+        let (service, session) = (bridge.service(), call.session());
+        let id = service.register(session, target.core(), png(), (1, 1), (1, 1));
+        id.unwrap()
     }
 
     #[test]
@@ -237,13 +161,13 @@ mod tests {
             },
         );
         let request = call(Some(capture_id));
-        let admission = bridge.admit_click_with_geometry(
+        let admission = bridge.admit_click_with_size(
             &request,
             WindowsCaptureTarget::Window {
                 pid: 7,
                 window_id: 71,
             },
-            CaptureGeometry::new(1, 1, 1, 1).unwrap(),
+            (1, 1),
             0.0,
             0.0,
         );
@@ -264,13 +188,7 @@ mod tests {
         let target = WindowsCaptureTarget::PrimaryDesktop;
         let capture_id = publish(&bridge, target);
         let request = call(Some(capture_id));
-        let admission = bridge.admit_click_with_geometry(
-            &request,
-            target,
-            CaptureGeometry::new(1, 1, 1, 1).unwrap(),
-            5.0,
-            0.0,
-        );
+        let admission = bridge.admit_click_with_size(&request, target, (1, 1), 5.0, 0.0);
         assert_eq!(
             admission_error_code(&admission.unwrap_err()),
             "capture_coordinate_invalid"
@@ -284,13 +202,7 @@ mod tests {
         let capture_id = publish(&bridge, target);
         bridge.service.retire_session_id("capture-test");
         let request = call(Some(capture_id));
-        let admission = bridge.admit_click_with_geometry(
-            &request,
-            target,
-            CaptureGeometry::new(1, 1, 1, 1).unwrap(),
-            0.0,
-            0.0,
-        );
+        let admission = bridge.admit_click_with_size(&request, target, (1, 1), 0.0, 0.0);
         let mut dispatches = 0;
         if admission.is_ok() {
             dispatches += 1;
@@ -303,20 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_publication_without_a_runtime_session_is_an_error() {
-        let bridge = WindowsCaptureBridge::new(Arc::new(CaptureService::default()));
-        let error = bridge
-            .publish(
-                &Call::default(),
-                png(),
-                WindowsCaptureTarget::PrimaryDesktop,
-                CaptureGeometry::new(1, 1, 1, 1).unwrap(),
-            )
-            .unwrap_err();
-        assert_eq!(error.to_string(), "capture binding is invalid");
-    }
-
-    #[test]
     fn cross_session_capture_refuses_before_dispatch() {
         let bridge = WindowsCaptureBridge::new(Arc::new(CaptureService::default()));
         let target = WindowsCaptureTarget::PrimaryDesktop;
@@ -325,13 +223,7 @@ mod tests {
             "capture_id": capture_id,
             "_session_id": "another-session",
         }));
-        let admission = bridge.admit_click_with_geometry(
-            &request,
-            target,
-            CaptureGeometry::new(1, 1, 1, 1).unwrap(),
-            0.0,
-            0.0,
-        );
+        let admission = bridge.admit_click_with_size(&request, target, (1, 1), 0.0, 0.0);
         assert_eq!(
             admission_error_code(&admission.unwrap_err()),
             "capture_generation_mismatch"
@@ -348,13 +240,7 @@ mod tests {
         let capture_id = publish(&bridge, target);
         let request = call(Some(capture_id));
         let mut dispatches = 0;
-        let refusal = bridge.admit_click_with_geometry(
-            &request,
-            target,
-            CaptureGeometry::new(1, 1, 2, 1).unwrap(),
-            0.25,
-            0.25,
-        );
+        let refusal = bridge.admit_click_with_size(&request, target, (2, 1), 0.25, 0.25);
         if refusal.is_ok() {
             dispatches += 1;
         }
@@ -365,13 +251,7 @@ mod tests {
         );
         assert_eq!(
             bridge
-                .admit_click_with_geometry(
-                    &request,
-                    target,
-                    CaptureGeometry::new(1, 1, 1, 1).unwrap(),
-                    0.25,
-                    0.25,
-                )
+                .admit_click_with_size(&request, target, (1, 1), 0.25, 0.25,)
                 .unwrap(),
             Some((0.25, 0.25))
         );

@@ -102,13 +102,11 @@ fn main() {
     let t3 = extract_text(&serde_json::from_str(r3.trim()).unwrap());
     println!("Scroll resp: {t3:?}");
     assert!(
-        t3.starts_with(&format!(
-            "✅ Scrolled pid {pid} down via 2× SB_PAGEDOWN message(s)"
-        )),
-        "Scroll text doesn't match Swift-shape format: {t3:?}"
+        t3.contains("scrolled down by 2 page(s)") && t3.contains(&format!("of pid {pid}")),
+        "Scroll text format wrong: {t3:?}"
     );
 
-    println!("\n✅ PASS: scroll validation + Swift-shape text format verified");
+    println!("\n✅ PASS: scroll validation + text format verified");
 }
 
 #[cfg(not(target_os = "windows"))]

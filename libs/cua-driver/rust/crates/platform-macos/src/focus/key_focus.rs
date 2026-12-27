@@ -37,7 +37,6 @@ use super::{focus_state, FocusState};
 use cua_driver_core::desktop_state::{
     desktop, spawn_blocking, DesktopMode, DesktopState, Event, UndoWatch, Undone, Window,
 };
-use std::future::Future;
 use std::time::{Duration, Instant};
 
 /// How long a guarded target's listener hides the driver's own theft after an
@@ -529,8 +528,21 @@ impl KeyFocus {
         }
     }
 
-    /// Both protections for as long as the asynchronous `action` runs. None
-    /// without a `target`.
+    /// [`Self::guard`] taken off the async runtime. Without a `target` it
+    /// protects nothing.
+    pub async fn hold(
+        self,
+        target: Option<i32>,
+        prior: Option<i32>,
+        origin: &'static str,
+        stack: Option<WindowStack>,
+    ) -> FocusGuard {
+        self.hold_with_front(target, prior, prior.map(Some), origin, stack)
+            .await
+    }
+
+    /// [`Self::hold`] for as long as the asynchronous `action` runs, for a
+    /// client outside this crate.
     pub async fn suppressed<F, Fut, R>(
         self,
         target: Option<i32>,
@@ -541,38 +553,31 @@ impl KeyFocus {
     ) -> R
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = R>,
+        Fut: std::future::Future<Output = R>,
     {
-        self.suppressed_with_front(target, prior, prior.map(Some), origin, stack, action)
-            .await
+        let held = self.hold(target, prior, origin, stack).await;
+        let result = action().await;
+        held.finish_async().await;
+        result
     }
 
-    /// Like [`Self::suppressed`], distinguishing `restore_to` from the caller's
-    /// live `known_front` observation (`None` reads live frontmost).
-    pub async fn suppressed_with_front<F, Fut, R>(
+    /// [`Self::guard_with_front`] taken off the async runtime.
+    pub async fn hold_with_front(
         self,
         target: Option<i32>,
         restore_to: Option<i32>,
         known_front: Option<Option<i32>>,
         origin: &'static str,
         stack: Option<WindowStack>,
-        action: F,
-    ) -> R
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = R>,
-    {
-        let guard = match target.filter(|_| !DesktopMode::foreground() && restore_to != target) {
+    ) -> FocusGuard {
+        match target.filter(|_| !DesktopMode::foreground() && restore_to != target) {
             Some(target) => spawn_blocking(move || {
                 self.guard_with_front(target, restore_to, known_front, origin, stack.as_ref())
             })
             .await
             .unwrap_or_default(),
             None => FocusGuard::default(),
-        };
-        let result = action().await;
-        guard.finish_async().await;
-        result
+        }
     }
 }
 
@@ -1074,22 +1079,27 @@ pub(super) mod tests {
     async fn an_action_is_protected_until_shortly_after_it_ends() {
         let (fake, guard) = desk();
         let undone = || fake.called(&format!("activate {USER} false"));
-        let action = || async { guard.activated(TARGET) };
-        guard
-            .suppressed(Some(TARGET), Some(USER), "test.suppressed", None, action)
+        let held = guard
+            .hold(Some(TARGET), Some(USER), "test.held", None)
             .await;
+        guard.activated(TARGET);
+        held.finish_async().await;
         assert_eq!(undone(), 1);
         guard.activated(TARGET);
         assert_eq!(undone(), 2, "a late answer to the action");
         // Neither the user's own app nor a foreground host is guarded.
-        guard
-            .suppressed(Some(USER), Some(USER), "test.own", None, || async {
-                guard.activated(USER)
-            })
-            .await;
+        let own = guard.hold(Some(USER), Some(USER), "test.own", None).await;
+        guard.activated(USER);
+        own.finish_async().await;
         tokio::time::sleep(ACTIVATION_TAIL * 2).await;
         DesktopMode::Foreground
-            .scope(guard.suppressed(Some(TARGET), Some(USER), "test.direct", None, action))
+            .scope(async {
+                let direct = guard
+                    .hold(Some(TARGET), Some(USER), "test.direct", None)
+                    .await;
+                guard.activated(TARGET);
+                direct.finish_async().await;
+            })
             .await;
         assert_eq!(undone(), 2);
     }

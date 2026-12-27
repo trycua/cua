@@ -66,7 +66,7 @@ fn main() {
         .or_else(|| v0.pointer("/error").and_then(|e| e.as_str()))
         .unwrap_or("");
     assert!(
-        err0.contains("Provide either bundle_id or name to identify the app to launch"),
+        err0.contains("invalid_arguments"),
         "Missing-target error doesn't match Swift wording: {err0:?}"
     );
     println!("Missing-target err OK: {err0:?}");

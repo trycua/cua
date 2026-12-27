@@ -77,32 +77,16 @@ impl AxWindows {
 ///
 /// `spaces_known` says the Space query worked. Without it a window on another
 /// Space looks like an unmapped off-screen window.
-/// When `all_descriptions` is `Some`, it must be the unfiltered
-/// `kCGWindowListExcludeDesktopElements` snapshot (every layer and owner,
-/// including off-screen windows) from the same enumeration so sharing-indicator
-/// detection avoids a second full window-list query. When `None` (for example
-/// on-screen-only enumerations), sharing-indicator detection fetches the full
-/// list on demand if any window is indicator-shaped.
+///
+/// `seen` is every window of the same read. When that was a read of on-screen
+/// windows only (not `complete`), a window shaped like a sharing indicator that
+/// none of `seen` explains is looked up in the full list: AppKit can report
+/// its service's window off screen.
 pub(crate) fn classify(
     windows: &mut Vec<WindowInfo>,
     spaces_known: bool,
-    all_descriptions: Option<&[WindowDescription]>,
-) {
-    classify_with_snapshots(windows, spaces_known, all_descriptions, None);
-}
-
-/// Like [`classify`], also accepting an unfiltered on-screen-only
-/// `kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements`
-/// snapshot from the same enumeration. When `all_descriptions` is `None` and
-/// `on_screen_descriptions` is `Some`, indicator-shaped windows are matched
-/// against the on-screen snapshot first; the full all-windows list is fetched
-/// only if at least one indicator-shaped window remains unmatched (preserving
-/// detection when AppKit's theme-widget service window is reported off-screen).
-pub(crate) fn classify_with_snapshots(
-    windows: &mut Vec<WindowInfo>,
-    spaces_known: bool,
-    all_descriptions: Option<&[WindowDescription]>,
-    on_screen_descriptions: Option<&[WindowDescription]>,
+    seen: &[WindowDescription],
+    complete: bool,
 ) {
     classify_with(
         windows,
@@ -112,8 +96,8 @@ pub(crate) fn classify_with_snapshots(
     );
     mark_sharing_indicators(
         windows,
-        all_descriptions,
-        on_screen_descriptions,
+        seen,
+        complete,
         crate::windows::window_sharing_indicator_ids_in,
         crate::windows::window_sharing_indicator_ids,
     );
@@ -129,31 +113,23 @@ fn apply_sharing_indicators(windows: &mut [WindowInfo], indicators: &HashSet<u32
 
 fn mark_sharing_indicators(
     windows: &mut [WindowInfo],
-    all_descriptions: Option<&[WindowDescription]>,
-    on_screen_descriptions: Option<&[WindowDescription]>,
-    from_descriptions: impl FnOnce(&[WindowDescription]) -> HashSet<u32>,
-    fetch_live: impl FnOnce() -> HashSet<u32>,
+    seen: &[WindowDescription],
+    complete: bool,
+    among: impl FnOnce(&[WindowDescription]) -> HashSet<u32>,
+    read_all: impl FnOnce() -> HashSet<u32>,
 ) {
-    if !windows.iter().any(crate::windows::is_indicator_shaped) {
-        return;
-    }
-    if let Some(descriptions) = all_descriptions {
-        let indicators = from_descriptions(descriptions);
-        apply_sharing_indicators(windows, &indicators);
-        return;
-    }
-    if let Some(descriptions) = on_screen_descriptions {
-        let indicators = from_descriptions(descriptions);
-        apply_sharing_indicators(windows, &indicators);
-        if !windows.iter().any(|window| {
+    let unexplained = |windows: &[WindowInfo]| {
+        windows.iter().any(|window| {
             crate::windows::is_indicator_shaped(window)
                 && window.kind != WindowKind::SharingIndicator
-        }) {
-            return;
-        }
+        })
+    };
+    if unexplained(windows) {
+        apply_sharing_indicators(windows, &among(seen));
     }
-    let indicators = fetch_live();
-    apply_sharing_indicators(windows, &indicators);
+    if !complete && unexplained(windows) {
+        apply_sharing_indicators(windows, &read_all());
+    }
 }
 
 fn classify_with(
@@ -880,114 +856,55 @@ mod tests {
     }
 
     #[test]
-    fn mark_sharing_indicators_reuses_snapshot_or_falls_back_only_when_indicator_shaped() {
-        let mut ordinary = vec![window(1, true, "Main")];
-        mark_sharing_indicators(
-            &mut ordinary,
-            Some(&[]),
-            None,
-            |_| panic!("must not inspect descriptions without indicator-shaped windows"),
-            || panic!("must not fetch live windows without indicator-shaped windows"),
-        );
-        assert_eq!(kinds(&ordinary), [(1, WindowKind::Normal)]);
-
-        let indicator = sized(window(2, true, ""), 10.0, 10.0, 66.0, 20.0);
-        let raw = vec![describe(&indicator)];
-        let mut with_snapshot = vec![window(1, true, "Main"), indicator.clone()];
-        let mut used_snapshot = false;
-        mark_sharing_indicators(
-            &mut with_snapshot,
-            Some(&raw),
-            None,
-            |descriptions| {
-                used_snapshot = true;
-                assert_eq!(descriptions.len(), 1);
-                assert_eq!(descriptions[0].window_id, 2);
-                HashSet::from([2])
-            },
-            || panic!("must not fetch live list when raw descriptions are provided"),
-        );
-        assert!(used_snapshot);
-        assert_eq!(
-            kinds(&with_snapshot),
-            [(1, WindowKind::Normal), (2, WindowKind::SharingIndicator)]
-        );
-
-        let mut without_snapshot = vec![window(1, true, "Main"), indicator];
-        let mut used_live = false;
-        mark_sharing_indicators(
-            &mut without_snapshot,
-            None,
-            None,
-            |_| panic!("must not run snapshot callback when raw descriptions are absent"),
-            || {
-                used_live = true;
-                HashSet::from([2])
-            },
-        );
-        assert!(used_live);
-        assert_eq!(
-            kinds(&without_snapshot),
-            [(1, WindowKind::Normal), (2, WindowKind::SharingIndicator)]
-        );
-    }
-
-    #[test]
-    fn mark_sharing_indicators_checks_on_screen_snapshot_before_live_fallback() {
-        let mut ordinary = vec![window(1, true, "Main")];
-        mark_sharing_indicators(
-            &mut ordinary,
-            None,
-            Some(&[]),
-            |_| panic!("must not inspect on-screen snapshot without indicator-shaped windows"),
-            || panic!("must not fetch live list without indicator-shaped windows"),
-        );
-        assert_eq!(kinds(&ordinary), [(1, WindowKind::Normal)]);
-
-        // Sole indicator-shaped window matched in on-screen snapshot: zero live calls.
-        let ind_a = sized(window(2, true, ""), 10.0, 10.0, 66.0, 20.0);
-        let on_screen = vec![describe(&ind_a)];
-        let mut matched = vec![window(1, true, "Main"), ind_a.clone()];
-        let mut inspected = false;
-        mark_sharing_indicators(
-            &mut matched,
-            None,
-            Some(&on_screen),
-            |descriptions| {
-                inspected = true;
-                assert_eq!(descriptions.len(), 1);
-                HashSet::from([2])
-            },
-            || panic!("must not fetch live list when every indicator-shaped window matched"),
-        );
-        assert!(inspected);
-        assert_eq!(
-            kinds(&matched),
-            [(1, WindowKind::Normal), (2, WindowKind::SharingIndicator)]
-        );
-
-        // One of two indicator-shaped windows remains unmatched: falls back to live fetch.
-        let ind_b = sized(window(3, true, ""), 100.0, 10.0, 66.0, 20.0);
-        let mut partial = vec![window(1, true, "Main"), ind_a, ind_b];
-        let mut live_calls = 0;
-        mark_sharing_indicators(
-            &mut partial,
-            None,
-            Some(&on_screen),
-            |_| HashSet::from([2]),
-            || {
-                live_calls += 1;
-                HashSet::from([3])
-            },
-        );
-        assert_eq!(live_calls, 1);
-        assert_eq!(
-            kinds(&partial),
-            [
-                (1, WindowKind::Normal),
-                (2, WindowKind::SharingIndicator),
-                (3, WindowKind::SharingIndicator),
-            ]
-        );
+    fn an_unexplained_indicator_shape_is_looked_up_in_the_list_and_then_in_all_windows() {
+        let shaped = |id| sized(window(id, true, ""), 10.0, 10.0, 66.0, 20.0);
+        // The windows, whether the list is complete, what each lookup knows,
+        // the lookups made and the indicators found.
+        let ordinary = || vec![window(1, true, "Main")];
+        for (listed, complete, in_list, in_all, lookups, found) in [
+            (ordinary(), false, vec![], vec![], vec![], vec![]),
+            (
+                vec![shaped(2)],
+                false,
+                vec![2],
+                vec![],
+                vec!["list"],
+                vec![2],
+            ),
+            (
+                vec![shaped(2), shaped(3)],
+                false,
+                vec![2],
+                vec![2, 3],
+                vec!["list", "all"],
+                vec![2, 3],
+            ),
+            (vec![shaped(2)], true, vec![], vec![2], vec!["list"], vec![]),
+        ] {
+            let mut windows = listed;
+            let made = std::cell::RefCell::new(Vec::new());
+            let seen: Vec<_> = windows.iter().map(describe).collect();
+            mark_sharing_indicators(
+                &mut windows,
+                &seen,
+                complete,
+                |given| {
+                    assert_eq!(given.len(), seen.len());
+                    made.borrow_mut().push("list");
+                    in_list.into_iter().collect()
+                },
+                || {
+                    made.borrow_mut().push("all");
+                    in_all.into_iter().collect()
+                },
+            );
+            assert_eq!(made.into_inner(), lookups);
+            let marked: Vec<u32> = windows
+                .iter()
+                .filter(|window| window.kind == WindowKind::SharingIndicator)
+                .map(|window| window.window_id)
+                .collect();
+            assert_eq!(marked, found);
+        }
     }
 }

@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! `drag`: hold a button from one point to another.
+
+use super::{
+    backend::Native,
+    blocking, in_front, on_desktop,
+    target::{bitmap_to_screen, cursor_key, Target},
+};
+use crate::focus::{Front, Fronted, Purpose};
+use crate::input::{
+    delivery::{self, Event},
+    inject, mouse,
+};
+use async_trait::async_trait;
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery},
+    desktop_state::spawn_blocking,
+    drag_path::DragPath,
+    os_backend::{Aimed, DeliveryOutcome, Drag, Drags, Input, Perform, Refusal},
+};
+use std::future::Future;
+
+pub(crate) struct Aim {
+    target: Target,
+    /// Both ends on the screen.
+    ends: [(i32, i32); 2],
+    /// Whether the window reads a posted stroke.
+    posted: bool,
+}
+
+#[async_trait]
+impl Perform<Drag> for Native {
+    type Aim = Aim;
+
+    async fn on_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
+        let [from, to] = input.ends(1.0).map(|(x, y)| (x as i32, y as i32));
+        let hwnd = mouse::window_root_at_point(from.0, from.1)?;
+        let [start, end] = [from, to].map(|(x, y)| (f64::from(x), f64::from(y)));
+        let path = DragPath::new(start, end, input.action.steps);
+        let follow = self.trail(&input, [from, to]);
+        let drag = input.action;
+        let stroke = blocking(move || mouse::drag_desktop(hwnd, &path, &drag));
+        tokio::join!(stroke, follow).0??;
+        Ok(on_desktop())
+    }
+
+    async fn aim(&self, input: &Input<Self, Drag>) -> Result<Aim, Refusal> {
+        let background = input.call.delivery.is_background();
+        if background && !input.action.modifiers.is_empty() {
+            return Err(Refusal::background(
+                "background drags carry no modifier keys",
+            ));
+        }
+        let ratio = self.screenshot_scale(input, input.window_id)?;
+        let target = Target::of(input).await?;
+        let hwnd = target.hwnd;
+        let ends = input
+            .ends(ratio)
+            .map(|(x, y)| bitmap_to_screen(hwnd, x as i32, y as i32));
+        let mut aim = Aim {
+            target,
+            ends,
+            posted: true,
+        };
+        if !background {
+            return Ok(aim);
+        }
+        // A WinUI3 content island reads only real system-queue pointer input,
+        // which the pen/touch injector delivers at the cost of click-activating
+        // the frame (8/8 foreground steals); UIA has no drag analogue. A Slider
+        // can still be set with set_value.
+        if delivery::is_winui3_target_window(hwnd) {
+            return Err(delivery::dropped(hwnd, Event::Drag));
+        }
+        aim.posted = delivery::posted_input_reaches(hwnd, Event::Drag);
+        if !aim.posted {
+            return Ok(aim);
+        }
+        // A caption/border drag is handled by the OS's interactive move/resize
+        // modal loop, which only real pointer input can drive: the posted
+        // WM_MOUSEMOVE stream would be discarded.
+        let (x, y) = ends[0];
+        let hit = spawn_blocking(move || mouse::non_client_move_resize_hit(hwnd, x, y));
+        if let Some(region) = hit.await.ok().flatten() {
+            return Err(Refusal::background(format!(
+                "the drag starts on the window's {region}, and only real input moves or resizes a \
+                 window"
+            )));
+        }
+        Ok(aim)
+    }
+
+    async fn show(&self, act: &Aimed<Self, Drag>) {
+        self.pin(&act.input.call, act.aim.target.hwnd);
+        if act.input.call.delivery.is_background() {
+            self.glide(&act.input.call, act.aim.ends[0]);
+        }
+    }
+
+    fn front(&self, act: &Aimed<Self, Drag>) -> Option<Front> {
+        act.aim.target.front(Purpose::Pointer)
+    }
+}
+
+#[async_trait]
+impl Drags for Native {
+    fn drag_ends(&self, act: &Aimed<Self, Drag>) -> [(f64, f64); 2] {
+        act.aim.ends.map(|(x, y)| (x.into(), y.into()))
+    }
+
+    fn follow(
+        &self,
+        act: &Aimed<Self, Drag>,
+        _path: DragPath,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        self.trail(&act.input, act.aim.ends)
+    }
+
+    async fn bg_drag(
+        &self,
+        act: Aimed<Self, Drag>,
+        path: &DragPath,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        let Aimed { input, aim } = act;
+        aim.target.refuse_blocked()?;
+        self.pulse(&input.call, aim.ends[0]);
+        let follow = self.trail(&input, aim.ends);
+        let (hwnd, posted) = (aim.target.hwnd, aim.posted);
+        let (drag, path) = (input.action, *path);
+        let stroke = blocking(move || {
+            if posted {
+                return mouse::post_drag(hwnd, &path, &drag);
+            }
+            // Chromium/WPF/GTK canvas content reads the mouse from the system
+            // input queue, not the per-window queue.
+            inject::inject_drag(hwnd, &path, &drag)
+        });
+        let sent = tokio::join!(stroke, follow).0?;
+        if posted {
+            sent?;
+        } else {
+            sent.map_err(delivery::undelivered)?;
+        }
+        let route = ActionTransport::WindowsTargetedInjection;
+        let (x, y) = aim.ends[0];
+        Ok(DeliveryOutcome::sent(route, ActualDelivery::Unknown).at(x.into(), y.into()))
+    }
+
+    /// Required for WPF Slider thumbs and any framework that polls GetKeyState
+    /// during its drag handler: posted messages don't update it.
+    fn fg_drag(
+        &self,
+        front: &Fronted,
+        act: &Aimed<Self, Drag>,
+        path: &DragPath,
+    ) -> Result<DeliveryOutcome, Refusal> {
+        mouse::drag(front, path, &act.input.action)?;
+        let (x, y) = act.aim.ends[0];
+        Ok(in_front().at(x.into(), y.into()))
+    }
+}
+
+impl Native {
+    /// The agent cursor on the path of the native stroke.
+    fn trail(
+        &self,
+        input: &Input<Self, Drag>,
+        ends: [(i32, i32); 2],
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let cursors = self.state.cursor_registry.clone();
+        let cursor = cursor_key(&input.call);
+        let [from, to] = ends.map(|(x, y)| (x.into(), y.into()));
+        let (ms, steps) = (input.action.duration_ms, input.action.steps);
+        async move { cursors.drag(&cursor, from, to, ms, steps).await }
+    }
+}
+
+#[cfg(test)]
+mod drag_modifier_tests {
+    use cua_driver_core::{os_backend::Operation, tool::Tool};
+    use serde_json::json;
+
+    // A background drag posts mouse messages or injects pen input, neither of
+    // which carries live modifier-key state. The refusal comes before any window
+    // lookup or input, so an unknown pid never reaches the OS.
+    #[tokio::test]
+    async fn background_drag_with_modifiers_is_refused_before_input() {
+        let tool = super::Native::for_test().tool(Operation::Drag);
+        for delivery in [json!(null), json!("background")] {
+            let mut args = json!({
+                "pid": 0x7fff_fff0_i64,
+                "from_x": 10, "from_y": 10, "to_x": 50, "to_y": 10,
+                "modifier": ["ctrl"]
+            });
+            if !delivery.is_null() {
+                args["delivery_mode"] = delivery;
+            }
+            let result = tool.invoke(args).await;
+            assert_eq!(
+                result.is_error,
+                Some(true),
+                "modified background drag was not refused"
+            );
+            let structured = result.structured_content.expect("structured refusal");
+            assert_eq!(structured["code"], "background_unavailable");
+            assert_eq!(structured["effect"], "refused");
+            assert_eq!(structured["escalation"]["recommended"], "foreground");
+        }
+    }
+}

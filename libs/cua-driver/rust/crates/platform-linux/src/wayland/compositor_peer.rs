@@ -118,6 +118,8 @@ pub(super) fn probe_ipc_socket(path: &Path) -> IpcSocketState {
 #[derive(Default)]
 pub(super) struct Session {
     peers: std::collections::HashMap<IpcCompositor, Option<libc::pid_t>>,
+    /// The IPC socket named after niri's peer, or that there is none.
+    pub niri_socket: Option<Option<std::path::PathBuf>>,
     pub kwin: bool,
     pub shell: bool,
     pub kwin_helper: bool,

@@ -36,18 +36,20 @@ pub mod dpi;
 mod events;
 #[cfg(target_os = "windows")]
 mod focus;
-pub mod health_report;
+mod health_report;
+#[cfg(target_os = "windows")]
+mod os;
 pub mod overlay;
 #[cfg(target_os = "windows")]
-pub mod recording_hooks;
-pub mod terminal;
-pub mod tools;
+mod recording_hooks;
+mod registry;
+mod terminal;
 
 // Cross-platform: pure math for MOUSEEVENTF_VIRTUALDESK absolute-coord
 // normalization. Lives outside the Windows-only `input` module so its
 // unit tests run on any host (no Win32 runtime needed) — see issue #1979,
 // where the multi-monitor normalization bug was diagnosable by pure math.
-pub mod virtualdesk;
+mod virtualdesk;
 
 #[cfg(any(target_os = "windows", test))]
 mod keycodes;
@@ -58,10 +60,10 @@ mod keycodes;
 // receiver-side `GET_X_LPARAM` sign-extension contract is a pure-math
 // property we want to pin with cross-platform unit tests (the #1979 audit
 // pass that lives in this commit).
-pub mod lparam;
+mod lparam;
 
 #[cfg(target_os = "windows")]
-pub mod pointer_shape;
+mod pointer_shape;
 
 /// Install the Windows presence pointer-shape backend (UIA hit-test,
 /// `GetCursorInfo` readout, `SetCursorPos` warp) into
@@ -81,15 +83,16 @@ pub fn install_pointer_shape_backend() -> bool {
 #[cfg(any(target_os = "windows", test))]
 mod process_selection;
 
-// Typed foreground input failures; cfg-independent so their tests run on any host.
-#[cfg(any(target_os = "windows", test))]
-mod foreground_error;
-
 // Pure target-aware Chromium classification for hybrid native windows (e.g.
 // Win32/WPF/Office frames embedding CEF/WebView2 children); cfg-independent so
 // its unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]
 mod hybrid_chromium;
+
+// Where text that names no field goes in a window without the focus;
+// cfg-independent so its tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod unfocused_text;
 
 #[cfg(target_os = "windows")]
 pub mod win32;
@@ -126,10 +129,10 @@ mod standard_user_token;
 pub mod standard_user_launch;
 
 #[cfg(target_os = "windows")]
-pub mod uia;
+mod uia;
 
 #[cfg(target_os = "windows")]
-pub mod msaa;
+mod msaa;
 
 #[cfg(target_os = "windows")]
 pub mod input;
@@ -155,7 +158,7 @@ pub mod wgc;
 mod dxgi_duplication;
 
 #[cfg(target_os = "windows")]
-pub mod launch_uwp;
+mod launch_uwp;
 
 #[cfg(any(target_os = "windows", test))]
 struct RetryablePin {
@@ -211,7 +214,7 @@ pub(crate) fn pin_mta_or_warn() {
 }
 
 pub fn register_tools() -> ToolRegistry {
-    tools::build_registry()
+    registry::build_registry(None, false, None, false)
 }
 
 pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
@@ -228,7 +231,7 @@ pub fn register_tools_with_cursor_and_provider(
     if cursor_overlay_enabled {
         overlay::init(cfg);
     }
-    tools::build_registry_with_provider_and_overlay(
+    registry::build_registry(
         provider,
         host_owns_permission_ux,
         host_bundle_id,

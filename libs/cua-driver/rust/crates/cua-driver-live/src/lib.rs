@@ -413,7 +413,7 @@ fn failure_receipt(code: Option<&str>, step: &Value, fallback: &str) -> String {
     if let Some(hint) = failure_hint(code, step) {
         return hint.to_owned();
     }
-    let details = ["phase", "code", "reason", "type_select"]
+    let details = ["phase", "code", "reason"]
         .iter()
         .filter_map(|key| step[*key].as_str())
         .chain(code.filter(|code| step["code"] != *code))
@@ -1191,12 +1191,7 @@ impl Live {
         )
         .await?;
         let data = structured(&result)?;
-        if result.is_error
-            || data["activated"] != true
-            || data["pid"] != view.pid
-            || data["window_id"] != view.window
-            || data["exact_window_effect"]["verified"] != true
-        {
+        if result.is_error || !os::activation_verified(&data, view.pid, view.window) {
             log.fail(format!(
                 "Action {n}: could not verify foreground window. Pointer not moved."
             ));

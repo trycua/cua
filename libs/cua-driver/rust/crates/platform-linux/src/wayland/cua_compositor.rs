@@ -15,6 +15,7 @@ use crate::input::Request;
 use crate::routes::Outcome;
 use crate::x11::WindowInfo;
 use anyhow::Context as _;
+use cua_driver_core::drag_path::DragPath;
 use cua_driver_core::image_utils::CapturedImage;
 use std::time::Duration;
 
@@ -142,17 +143,17 @@ fn inject_drag_desktop_lines(
     steps: u32,
     btn: u32,
 ) -> Vec<String> {
-    let n = steps.clamp(1, MAX_DRAG_STEPS);
+    let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let steps = steps.clamp(1, MAX_DRAG_STEPS) as usize;
+    let path = DragPath::new(exact(from), exact(to), steps);
     let mut lines = vec![
         format!("n {} {}", from.0, from.1),
         format!("p {} {} {btn} 1", from.0, from.1),
     ];
-    lines.extend((1..=n).map(|s| {
-        let t = f64::from(s) / f64::from(n);
-        let x = f64::from(from.0) + (f64::from(to.0) - f64::from(from.0)) * t;
-        let y = f64::from(from.1) + (f64::from(to.1) - f64::from(from.1)) * t;
-        format!("n {} {}", x.round() as i64, y.round() as i64)
-    }));
+    lines.extend(
+        path.points()
+            .map(|(x, y)| format!("n {} {}", x.round() as i64, y.round() as i64)),
+    );
     lines.push(format!("p {} {} {btn} 0", to.0, to.1));
     lines
 }
@@ -683,7 +684,7 @@ fn run_drags(
 ) -> anyhow::Result<()> {
     let paths = drags
         .iter()
-        .map(|d| crate::input::DragPath::new(&d.path))
+        .map(|d| crate::input::Polyline::new(&d.path))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let schedule = drag_schedule(drags);
     let longest = schedule.last().map(|&(due, ..)| due).unwrap_or_default();

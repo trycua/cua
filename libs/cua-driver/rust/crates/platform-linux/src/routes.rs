@@ -8,7 +8,7 @@
 use crate::capture::DisplayCoverage;
 use crate::desktop::{Compositor, Desktop};
 #[cfg(target_os = "linux")]
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::{image_utils::CapturedImage, os_backend::Pointer};
 
 /// What one route made of a call.
 pub(crate) enum Outcome<T> {
@@ -88,19 +88,6 @@ pub(crate) fn first_route<'a, R: Copy + 'a, T>(
 ) -> anyhow::Result<T> {
     try_routes(routes, run)
         .unwrap_or_refuse(|| anyhow::anyhow!("no Linux {capability} route applies to this desktop"))
-}
-
-/// What a cursor readout found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CursorReadout {
-    /// The compositor reported the real pointer.
-    Compositor(i32, i32),
-    /// The X server reported the real pointer.
-    X11(i32, i32),
-    /// Native Wayland lets no client read the real pointer. This is the last
-    /// position this process synthesized, in the desktop frame, or `None`
-    /// before its first move.
-    Unsupported { last_synthetic: Option<(i32, i32)> },
 }
 
 /// Compositor and protocol adapters shared by enumeration and capture.
@@ -190,7 +177,8 @@ pub(crate) enum KeyboardRoute {
 pub(crate) enum CursorReadoutRoute {
     /// The compositor's own pointer, in the desktop frame. Terminal.
     Compositor(Backend),
-    /// [`CursorReadout::Unsupported`]: the last synthesized position.
+    /// [`PointerSource::LastSent`]: native Wayland lets no client read the
+    /// real pointer.
     /// Terminal.
     LastSynthetic,
     /// XQueryPointer on the root window.
@@ -390,7 +378,7 @@ impl Desktop {
 
 #[cfg(target_os = "linux")]
 impl Desktop {
-    pub(crate) fn cursor_position(self) -> anyhow::Result<CursorReadout> {
+    pub(crate) fn cursor_position(self) -> anyhow::Result<Option<Pointer>> {
         cursor_readout_route(self).read()
     }
 }

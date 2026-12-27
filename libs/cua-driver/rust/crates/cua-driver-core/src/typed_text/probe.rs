@@ -6,7 +6,7 @@
 
 /// Why [`probe_and_burst`] did not confirm the text.
 #[derive(Debug, PartialEq, Eq)]
-pub enum ProbeBurstError<E> {
+pub(crate) enum ProbeBurstError<E> {
     /// The target did not take keys before the first one; nothing was sent.
     NotReady,
     /// The first character was sent and never showed.
@@ -34,7 +34,7 @@ pub enum ProbeBurstError<E> {
 /// after its second character or later is reported as
 /// [`ProbeBurstError::BurstUnconfirmed`], and another control may have taken
 /// the end of the text.
-pub fn probe_and_burst<E>(
+pub(crate) fn probe_and_burst<E>(
     text: &str,
     mut can_send: impl FnMut() -> bool,
     mut send: impl FnMut(&str) -> Result<(), E>,

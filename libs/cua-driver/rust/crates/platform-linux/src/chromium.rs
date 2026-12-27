@@ -83,30 +83,6 @@ pub(crate) fn is_chromium_process(pid: u32, window_app_name: Option<&str>) -> bo
     )
 }
 
-/// Cold-start `degraded_reason` when a window's first AT-SPI walk ran out of
-/// its wall-clock `timeout_ms` budget.
-pub(crate) fn cold_start_timeout_reason(
-    is_cold: bool,
-    truncated: bool,
-    truncation_reason: Option<&str>,
-    timeout_ms: u64,
-) -> Option<String> {
-    (is_cold && truncated && truncation_reason == Some("timeout"))
-        .then(|| cua_driver_core::walk_budget::cold_start_timeout_reason("atspi", timeout_ms))
-}
-
-/// User-facing note mirrored into `structured["web_content_pending"]` when a
-/// Chromium or Electron window's AT-SPI wake or initial `DocumentWeb` settle
-/// did not finish before walking.
-pub(crate) fn web_content_pending_note(pending: bool) -> Option<&'static str> {
-    pending.then_some(
-        "This Chromium or Electron window has not finished publishing its web content to \
-         AT-SPI yet, so the tree may hold browser chrome only. The driver requested its \
-         accessibility tree and will retry settling on the next read; retry in a moment or \
-         with a larger timeout_ms.",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,29 +169,5 @@ mod tests {
         assert!(is_chromium_toolkit(" Chromium "));
         assert!(!is_chromium_toolkit("GTK"));
         assert!(!is_chromium_toolkit("Qt"));
-    }
-
-    #[test]
-    fn cold_start_reason_and_web_content_pending_note_fire_only_when_applicable() {
-        let reason = cold_start_timeout_reason(true, true, Some("timeout"), 4_000).unwrap();
-        assert!(reason.starts_with("atspi_cold_start_timeout:"));
-        assert!(reason.contains("4000 ms"));
-
-        assert_eq!(
-            cold_start_timeout_reason(false, true, Some("timeout"), 1_000),
-            None
-        );
-        assert_eq!(cold_start_timeout_reason(true, false, None, 4_000), None);
-        assert_eq!(
-            cold_start_timeout_reason(true, true, Some("node_budget"), 4_000),
-            None
-        );
-        assert_eq!(
-            cold_start_timeout_reason(true, true, Some("app_lookup_timeout"), 4_000),
-            None
-        );
-
-        assert!(web_content_pending_note(true).is_some());
-        assert_eq!(web_content_pending_note(false), None);
     }
 }

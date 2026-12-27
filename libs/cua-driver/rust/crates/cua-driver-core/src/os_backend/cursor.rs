@@ -15,6 +15,22 @@ pub enum CursorCommand {
     Get(String),
 }
 
+/// What a cursor control changed or found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CursorAnswer {
+    Updated {
+        session: String,
+        label: Option<bool>,
+        enabled: Option<bool>,
+    },
+    State {
+        session: String,
+        enabled: bool,
+        label: bool,
+        position: Option<(f64, f64)>,
+    },
+}
+
 impl CursorCommand {
     pub fn set(mut args: Value) -> Result<Self, ToolResult> {
         if args.get("session").is_none() {

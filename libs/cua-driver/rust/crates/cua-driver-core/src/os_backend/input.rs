@@ -4,7 +4,7 @@
 //! Resolve a command once, before the adapter can move the pointer or send
 //! keys. The retained element stays in its native snapshot representation.
 
-use super::{OsBackend, Refusal};
+use super::{Clicks, OsBackend, OsCapabilities, Refusal};
 use crate::{
     call::{Call, Pixels},
     delivery::DeliveryMode,
@@ -16,8 +16,7 @@ use crate::{
     tool_args::{parse_typed_projection, ArgsExt},
 };
 use cua_driver_contract::{
-    ClickButton, DragInput, Platform, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
-    TypeTextInput,
+    ClickButton, DragInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput, TypeTextInput,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -50,7 +49,7 @@ pub struct Input<B: OsBackend, T> {
 
 /// The process a call names, by pid or by the token of an element in it.
 fn target_pid<B: OsBackend>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
-    let pid = if B::PLATFORM == Platform::Macos {
+    let pid = if os.capabilities().token_names_pid {
         os.snapshots().target_pid(args)? as u32
     } else {
         args.require_u32("pid")?
@@ -74,14 +73,15 @@ impl<B: OsBackend, T> Input<B, T> {
         parse: impl FnOnce(bool) -> Result<T, ToolResult>,
     ) -> Result<Self, ToolResult> {
         let call = Call::parse(args);
+        let windows_alone = os.capabilities().windows_without_pid;
         let desktop = args.get("pid").is_none()
-            && if B::PLATFORM == Platform::Linux {
+            && if windows_alone {
                 call.desktop_frame
             } else {
                 call.desktop_scope && args.get("window_id").is_none()
             };
         let action = parse(desktop)?;
-        let pid = if desktop || B::PLATFORM == Platform::Linux && args.get("pid").is_none() {
+        let pid = if desktop || windows_alone && args.get("pid").is_none() {
             0
         } else {
             target_pid(os, args, &call)?
@@ -177,14 +177,13 @@ impl<B: OsBackend> Input<B, String> {
         let pid = target_pid(os, args, &call)?;
         let value = match &args["value"] {
             Value::String(text) => text.clone(),
-            Value::Number(number) if B::PLATFORM == Platform::Linux => number.to_string(),
-            _ if B::PLATFORM == Platform::Linux => {
+            Value::Number(number) => number.to_string(),
+            _ => {
                 return Err(
                     ToolResult::error("set_value: 'value' must be a string or a number.")
                         .with_structured(json!({"code":"invalid_arguments"})),
                 )
             }
-            _ => args.require_str("value")?,
         };
         let input = Self::resolve(os, args, call, value, false, pid)?;
         if input.index().is_none() {
@@ -215,12 +214,10 @@ pub fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
     }))
 }
 
+/// A press at the input's point, held until `to`.
 #[derive(Clone)]
 pub struct Drag {
-    pub call: Call,
-    pub pid: Option<u32>,
-    pub window_id: Option<u64>,
-    pub points: [(f64, f64); 2],
+    pub to: (f64, f64),
     pub button: String,
     pub modifiers: Vec<String>,
     pub duration_ms: u64,
@@ -258,24 +255,33 @@ fn drag_steps(args: &Value) -> usize {
     args.u64_or("steps", 20).clamp(1, 200) as usize
 }
 
-impl Drag {
-    pub(super) fn parse<B: OsBackend>(os: &B, args: &Value) -> Result<Self, ToolResult> {
+impl<B: OsBackend> Input<B, Drag> {
+    /// Both ends, scaled from the caller's pixels.
+    pub fn ends(&self, ratio: f64) -> [(f64, f64); 2] {
+        scale_points([self.point.unwrap_or_default(), self.action.to], ratio)
+    }
+
+    pub(super) fn drag(os: &B, args: &Value) -> Result<Self, ToolResult> {
         let call = Call::parse(args);
         let desktop =
             call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
         let window_id = args.opt_u64("window_id");
-        let (pid, points, button, modifiers) = if desktop {
-            let d = parse_typed_projection::<DragInput>("drag", args)?;
-            (
-                None,
-                [(d.from_x, d.from_y), (d.to_x, d.to_y)],
-                d.button.unwrap_or(ClickButton::Left).as_str().to_owned(),
-                d.modifier.unwrap_or_default(),
-            )
+        let steps = drag_steps(args);
+        let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
+        let (pid, from, action) = if desktop {
+            let drag = parse_typed_projection::<DragInput>("drag", args)?;
+            let action = Drag {
+                to: (drag.to_x, drag.to_y),
+                button: drag.button.unwrap_or(ClickButton::Left).as_str().to_owned(),
+                modifiers: drag.modifier.unwrap_or_default(),
+                duration_ms,
+                steps,
+            };
+            (0, (drag.from_x, drag.from_y), action)
         } else {
             let pid = target_pid(os, args, &call)?;
-            if B::PLATFORM == Platform::Linux && window_id.is_none() {
-                return Err(ToolResult::error("window_id is required on Linux."));
+            if os.capabilities().drag_needs_window && window_id.is_none() {
+                return Err(ToolResult::error("drag requires window_id."));
             }
             let coordinate = |name: &str| {
                 args.opt_f64(name).ok_or_else(|| {
@@ -285,28 +291,24 @@ impl Drag {
                     )
                 })
             };
-            let points = [
-                (coordinate("from_x")?, coordinate("from_y")?),
-                (coordinate("to_x")?, coordinate("to_y")?),
-            ];
-            (
-                Some(pid),
-                points,
-                mouse_button("drag", args)?,
-                args.str_array("modifier"),
-            )
+            let from = (coordinate("from_x")?, coordinate("from_y")?);
+            let action = Drag {
+                to: (coordinate("to_x")?, coordinate("to_y")?),
+                button: mouse_button("drag", args)?,
+                modifiers: args.str_array("modifier"),
+                duration_ms,
+                steps,
+            };
+            (pid, from, action)
         };
-        let steps = drag_steps(args);
-        let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         Ok(Self {
             call,
+            action,
+            desktop,
             pid,
             window_id,
-            points,
-            button,
-            modifiers,
-            duration_ms,
-            steps,
+            element: ResolvedElement::None,
+            point: Some(from),
         })
     }
 }
@@ -409,7 +411,7 @@ impl<B: OsBackend> Input<B, Scroll> {
             };
             return Self::resolve(os, args, call, action, true, 0);
         }
-        if B::PLATFORM == Platform::Windows && desktop_point(args) {
+        if desktop_point(args) {
             return Err(scope_required("scroll"));
         }
         let pid = target_pid(os, args, &call)?;
@@ -431,7 +433,10 @@ impl<B: OsBackend> Input<B, Scroll> {
             false,
             pid,
         )?;
-        if B::PLATFORM == Platform::Linux && input.point.is_some() && input.index().is_some() {
+        if os.capabilities().scroll_takes_one_target
+            && input.point.is_some()
+            && input.index().is_some()
+        {
             return Err(ToolResult::error(
                 "Pass either element_token (ax) or x,y (px) to scroll, not both.",
             ));
@@ -486,11 +491,11 @@ impl FocusClick<'_> {
         call
     }
 
-    pub async fn send<B: OsBackend>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
+    pub async fn send<B: Clicks>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
         let call = self.call(foreground);
         os.admit_pid(self.pid, call.prompt)?;
-        let focus_only = B::PLATFORM == Platform::Macos && !foreground;
-        os.click(Input {
+        let focus_only = os.capabilities().focus_without_press && !foreground;
+        let click = Input {
             call,
             action: Click {
                 button: "left".into(),
@@ -505,8 +510,8 @@ impl FocusClick<'_> {
             window_id: self.window_id,
             element: ResolvedElement::None,
             point: Some(self.point),
-        })
-        .await?;
+        };
+        crate::engine::act::click(os, click).await?;
         if !crate::desktop_state::DesktopMode::foreground() {
             os.settle_focus_click(self.window_id, foreground).await;
         }
@@ -514,88 +519,83 @@ impl FocusClick<'_> {
     }
 }
 
-/// A pointer move without a button press.
+/// A pointer move without a button press. Without a window it moves only the
+/// drawn cursor.
 pub struct Hover {
-    pub call: Call,
-    pub point: (f64, f64),
-    pub desktop: bool,
     pub dwell_ms: Option<u64>,
-    pub window: Option<crate::desktop_state::Window>,
 }
 
-impl Hover {
-    pub(super) fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
-        let point = crate::tool_args::hover_point(args)?;
-        let call = Call::parse(args);
-        let desktop = call.desktop_scope;
-        let window = if !desktop && args.get("window_id").is_some() {
-            let pid = args.require_u32("pid")?;
-            let id = args.require_u64("window_id")?;
-            if platform == Platform::Macos && (pid > i32::MAX as u32 || id > u32::MAX as u64) {
-                return Err(ToolResult::error(
-                    "hover: pid or window_id out of range for macOS",
-                ));
-            }
-            Some(crate::desktop_state::Window { pid, id })
-        } else {
-            None
-        };
-        let macos_foreground_window =
-            platform == Platform::Macos && window.is_some() && call.delivery.is_foreground();
-        if !desktop && !macos_foreground_window && !crate::desktop_state::Dispatch::draw_cursor() {
-            return Err(ToolResult::error("Enable the agent cursor for this session to move its overlay, or choose desktop scope to move the real pointer."));
+impl<B: OsBackend> Input<B, Hover> {
+    pub(super) fn hover(os: &B, args: &Value) -> Result<Self, ToolResult> {
+        let capabilities = os.capabilities();
+        let (call, point, window) = hover_target(args, &capabilities)?;
+        let (pid, window_id) = window.unzip();
+        if let Some(pid) = pid {
+            os.admit_pid(pid, call.prompt)?;
         }
         Ok(Self {
+            action: Hover {
+                dwell_ms: args.opt_u64("dwell_ms"),
+            },
+            desktop: call.desktop_scope,
             call,
-            point,
-            desktop,
-            dwell_ms: args.opt_u64("dwell_ms"),
-            window,
+            pid: pid.unwrap_or_default(),
+            window_id,
+            element: ResolvedElement::None,
+            point: Some(point),
         })
     }
 }
 
+type HoverTarget = (Call, (f64, f64), Option<(u32, u64)>);
+
+fn hover_target(args: &Value, os: &OsCapabilities) -> Result<HoverTarget, ToolResult> {
+    let point = crate::tool_args::hover_point(args)?;
+    let call = Call::parse(args);
+    let window = if !call.desktop_scope && args.get("window_id").is_some() {
+        let window = (args.require_u32("pid")?, args.require_u64("window_id")?);
+        if !os.addresses(window.0, window.1) {
+            return Err(ToolResult::error(
+                "hover: pid or window_id is out of range.",
+            ));
+        }
+        Some(window)
+    } else {
+        None
+    };
+    let real_pointer = os.foreground_hover && window.is_some() && call.delivery.is_foreground();
+    if !call.desktop_scope && !real_pointer && !crate::desktop_state::Dispatch::draw_cursor() {
+        return Err(ToolResult::error("Enable the agent cursor for this session to move its overlay, or choose desktop scope to move the real pointer."));
+    }
+    Ok((call, point, window))
+}
+
 #[test]
 fn real_pointer_control_requires_explicit_desktop_scope() {
-    for platform in [Platform::Macos, Platform::Linux, Platform::Windows] {
-        for scope in [None, Some("window"), Some("desktop")] {
-            let hover = Hover::parse(&json!({"x":0,"y":1,"scope":scope}), platform).unwrap();
-            assert_eq!(hover.desktop, scope == Some("desktop"));
-        }
-        assert!(Hover::parse(&json!({"x":3,"y":5,"pid":9}), platform).is_err());
+    let os = OsCapabilities::LINUX;
+    for scope in [None, Some("window"), Some("desktop")] {
+        let (call, ..) = hover_target(&json!({"x":0,"y":1,"scope":scope}), &os).unwrap();
+        assert_eq!(call.desktop_scope, scope == Some("desktop"));
     }
+    assert!(hover_target(&json!({"x":3,"y":5,"pid":9}), &os).is_err());
 }
 
 #[tokio::test]
-async fn macos_foreground_window_hover_parses_without_agent_cursor() {
+async fn a_foreground_hover_needs_no_agent_cursor_where_the_os_moves_the_pointer() {
     use crate::desktop_state::DesktopMode;
+    let real = OsCapabilities::MACOS;
     DesktopMode::Foreground
         .scope(async {
-            let ok = Hover::parse(
-                &json!({"x": 4, "y": 5, "pid": 1, "window_id": 2, "delivery_mode": "foreground"}),
-                Platform::Macos,
-            )
-            .expect("macOS foreground window hover moves the real pointer");
-            assert!(!ok.desktop);
-            assert!(ok.window.is_some());
-            assert!(ok.call.delivery.is_foreground());
-
-            assert!(Hover::parse(
-                &json!({"x": 4, "y": 5, "delivery_mode": "foreground"}),
-                Platform::Macos,
-            )
-            .is_err());
-            assert!(
-                Hover::parse(&json!({"x": 4, "y": 5, "pid": 1, "window_id": 2}), Platform::Macos)
-                    .is_err()
-            );
-            for other in [Platform::Linux, Platform::Windows] {
-                assert!(Hover::parse(
-                    &json!({"x": 4, "y": 5, "pid": 1, "window_id": 2, "delivery_mode": "foreground"}),
-                    other,
-                )
-                .is_err());
-            }
+            let window = json!({"x": 4, "y": 5, "pid": 1, "window_id": 2});
+            let mut front = window.clone();
+            front["delivery_mode"] = json!("foreground");
+            let (call, _, aimed) = hover_target(&front, &real).unwrap();
+            assert_eq!(aimed, Some((1, 2)));
+            assert!(call.delivery.is_foreground());
+            let bare = json!({"x": 4, "y": 5, "delivery_mode": "foreground"});
+            assert!(hover_target(&bare, &real).is_err());
+            assert!(hover_target(&window, &real).is_err());
+            assert!(hover_target(&front, &OsCapabilities::LINUX).is_err());
         })
         .await;
 }
@@ -626,7 +626,7 @@ impl<B: OsBackend> Input<B, Click> {
         let desktop = desktop_point(args);
         let (pid, button, count) = if desktop {
             if !call.desktop_scope {
-                if B::PLATFORM == Platform::Macos {
+                if os.capabilities().click_names_display {
                     return Err(ToolResult::error("click requires a window target for window pixels. For screen pixels from \
                         get_desktop_state, pass a desktop target with display_id=\"primary\".")
                         .with_structured(json!({"code":"desktop_scope_disabled","scope":args.str_or("scope","window"),"suggestion":"pass target={\"kind\":\"desktop\",\"display_id\":\"primary\"}"})));
@@ -652,7 +652,7 @@ impl<B: OsBackend> Input<B, Click> {
             (pid, mouse_button("click", args)?, args.u64_or("count", 1))
         };
         let action = args.str_or("action", "press");
-        if B::PLATFORM == Platform::Macos
+        if os.capabilities().strict_click_count
             && !desktop
             && (!(1..=3).contains(&count) || count > 1 && (button != "left" || action != "press"))
         {
@@ -703,7 +703,7 @@ fn a_click_needs_an_element_or_a_whole_point() {
 #[test]
 fn click_trains_stop_at_the_advertised_triple_click() {
     let count = &super::Operation::Click
-        .definition(Platform::Linux)
+        .definition(cua_driver_contract::Platform::Linux)
         .input_schema["properties"]["count"];
     assert_eq!(
         (count["minimum"].as_u64(), count["maximum"].as_u64()),

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.5...cua-spacesd-v0.24.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** list agent runs without starting a process ([#10605](https://github.com/trycua/cua/issues/10605)) ([ce8d0dc](https://github.com/trycua/cua/commit/ce8d0dc4dcf1454bd52b59fdef205e8c38a8a8e2)), closes [#10341](https://github.com/trycua/cua/issues/10341)
+
 ## [0.24.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.4...cua-spacesd-v0.24.5) (2026-12-27)
 
 

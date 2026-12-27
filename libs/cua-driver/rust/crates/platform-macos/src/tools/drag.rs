@@ -64,11 +64,18 @@ impl super::backend::Native {
                 vec![(from_x, from_y), (to_x, to_y)],
             )
             .await?;
-            let observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
+            let mut observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
             OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(true));
 
             let dragged = run_input("desktop drag", move || {
                 let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                let prior_cursor = crate::input::mouse::saved_cursor();
+                let last_point = std::rc::Rc::new(std::cell::Cell::new(None));
+                let tracked = last_point.clone();
+                let observe = move |x, y| {
+                    tracked.set(Some((x, y)));
+                    observe(x, y);
+                };
                 let drag = Drag {
                     from: Aim::desktop(from_x, from_y),
                     to: Aim::desktop(to_x, to_y),
@@ -77,7 +84,15 @@ impl super::backend::Native {
                     modifiers: &modifiers,
                     button,
                 };
-                drag_foreground(prompt, 0, drag, observe)
+                let result = drag_foreground(prompt, 0, drag, observe);
+                if let Some(prior) = prior_cursor {
+                    let (lx, ly) = last_point.get().unwrap_or((from_x, from_y));
+                    crate::input::mouse::restore_cursor_if_unmoved(
+                        prior,
+                        core_graphics::geometry::CGPoint::new(lx, ly),
+                    );
+                }
+                result
             })
             .await;
             apps::invalidate_frontmost_pid_cache();
@@ -208,7 +223,7 @@ impl super::backend::Native {
 
         // Dispatch blocking drag synthesis.
         let mods_owned = modifiers.clone();
-        let observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
+        let mut observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
         OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(true));
         let result = KEY_FOCUS
             .suppressed(
@@ -239,12 +254,28 @@ impl super::backend::Native {
                                 pid as libc::pid_t,
                                 wid,
                                 || {
-                                    drag_foreground(prompt, pid, drag, observe)?;
+                                    let prior_cursor = crate::input::mouse::saved_cursor();
+                                    let last_point = std::rc::Rc::new(std::cell::Cell::new(None));
+                                    let tracked = last_point.clone();
+                                    let observe = move |x, y| {
+                                        tracked.set(Some((x, y)));
+                                        observe(x, y);
+                                    };
+                                    let result = drag_foreground(prompt, pid, drag, observe);
                                     // Hold the front until AppKit finishes the
                                     // drop: restoring the previous app while the
                                     // session is still open cancels it.
-                                    await_drag_session_end(pid);
-                                    Ok(())
+                                    if result.is_ok() {
+                                        await_drag_session_end(pid);
+                                    }
+                                    if let Some(prior) = prior_cursor {
+                                        let (lx, ly) = last_point.get().unwrap_or(drag.from.screen);
+                                        crate::input::mouse::restore_cursor_if_unmoved(
+                                            prior,
+                                            core_graphics::geometry::CGPoint::new(lx, ly),
+                                        );
+                                    }
+                                    result
                                 },
                             )
                             .map(|()| BackgroundDrag::Gesture);
@@ -323,7 +354,7 @@ impl super::backend::Native {
                 if cua_driver_core::delivery::brief_foreground_allowed()
                     && delivery_mode.allows_escalation() =>
             {
-                self.brief_foreground_drag(in_front, pid, wid, prior_front)
+                self.brief_foreground_drag(in_front, pid, wid, prior_front, to.screen)
                     .await
             }
             Ok(Ok(BackgroundDrag::SessionOpen)) => {
@@ -366,6 +397,7 @@ impl super::backend::Native {
         pid: i32,
         wid: u32,
         prior_front: Option<i32>,
+        drop_point: (f64, f64),
     ) -> Result<DeliveryOutcome, Refusal> {
         let pointer_before = spawn_blocking(super::cursor_tools::pointer_location)
             .await
@@ -380,11 +412,19 @@ impl super::backend::Native {
         );
         let result = cua_driver_core::os_backend::OsBackend::drag(self, drag).await;
 
-        // The foreground drag leaves the pointer on the drop point (after the
-        // drop has finished, see `await_drag_session_end`); this step promised
-        // to hand it back, so put it where the user left it.
+        // On isolated desktops the inner foreground drag already restores the
+        // pointer unless the user moved it. If the pointer is still sitting at
+        // the drop point (for instance under `--foreground` host mode), restore
+        // it here without yanking back a cursor the user physically moved.
         if let Some((x, y)) = pointer_before {
-            let _ = spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y)).await;
+            let (dx, dy) = drop_point;
+            let _ = spawn_blocking(move || {
+                crate::input::mouse::restore_cursor_if_unmoved(
+                    core_graphics::geometry::CGPoint::new(x, y),
+                    core_graphics::geometry::CGPoint::new(dx, dy),
+                )
+            })
+            .await;
         }
         let pointer_after = spawn_blocking(super::cursor_tools::pointer_location)
             .await

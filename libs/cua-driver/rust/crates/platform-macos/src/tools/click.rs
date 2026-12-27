@@ -959,6 +959,9 @@ impl super::backend::Native {
             // at the global HID tap so WindowServer delivers to the window
             // actually visible at this point. PID-posting here would silently
             // turn the foreground contract back into background delivery.
+            // On isolated desktops, restore the hardware cursor afterwards
+            // unless the user moved it; `--foreground` host mode leaves it at
+            // the target.
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             crate::input::mouse::click_desktop_with_windows(
                 prompt,
@@ -966,7 +969,7 @@ impl super::backend::Native {
                 pointer,
                 count,
                 &modifiers,
-                false,
+                true,
                 &|| Ok(()),
                 windows.as_deref(),
             )
@@ -1798,11 +1801,12 @@ impl PixelPost {
             let prepare = || self.prepare(true).map(|aim| clicked.set(aim.screen));
             let click = || {
                 let modifiers: Vec<&str> = self.modifiers.iter().map(String::as_str).collect();
-                // The pointer stays at the target, as on Windows and X11, so apps
-                // that read the pointer when handling the event see it.
+                // On isolated desktops, restore the hardware cursor after the
+                // target consumes the event unless the user moved it;
+                // `--foreground` host mode leaves the pointer at the target.
                 let unchecked = || Ok(());
                 let point = clicked.get();
-                click_desktop(prompt, point, pointer, count, &modifiers, false, &unchecked)
+                click_desktop(prompt, point, pointer, count, &modifiers, true, &unchecked)
             };
             if self.owner_verified {
                 crate::input::skylight::with_foreground_hid_activation_prepared_verified_owner(

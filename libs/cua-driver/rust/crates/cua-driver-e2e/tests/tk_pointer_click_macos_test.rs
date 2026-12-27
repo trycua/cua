@@ -12,8 +12,10 @@
 //!
 //! * `delivery_mode:"foreground"` activates the exact window, moves the
 //!   hardware pointer to the mapped point, and posts through the HID tap, so
-//!   the fixture's own loopback oracle records exactly one `send` selection
-//!   and the pointer is left at the target (as on Windows and X11).
+//!   the fixture's own loopback oracle records exactly one `send` selection.
+//!   On an isolated desktop the hardware pointer is restored back to its prior
+//!   position after the click (unless the user moved it); `--foreground` host
+//!   mode leaves the pointer on target.
 //! * `delivery_mode:"background"` returns the structured
 //!   `background_unavailable` refusal instead of an unverifiable success, and
 //!   the oracle is unchanged.
@@ -33,13 +35,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cua_driver_testkit::{spawn_in_job, Driver, FixtureJournal, McpDriver};
-use serde_json::{json, Value};
+use serde_json::json;
 
 /// Canvas size and the Send card center from the fixture's `CARDS` table.
 const CANVAS_WIDTH: f64 = 760.0;
 const CANVAS_HEIGHT: f64 = 460.0;
 const SEND_CENTER: (f64, f64) = (394.0, 221.0);
-const SEND_BOUNDS: (f64, f64, f64, f64) = (292.0, 132.0, 496.0, 310.0);
 
 fn fixture_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -151,21 +152,6 @@ fn send_screenshot_point(fixture: &mut TkFixture) -> (f64, f64) {
     (SEND_CENTER.0 * scale, title_bar + SEND_CENTER.1 * scale)
 }
 
-fn window_bounds(fixture: &mut TkFixture) -> Value {
-    let windows = fixture
-        .driver
-        .call("list_windows", json!({ "pid": fixture.pid }));
-    windows.structured()["windows"]
-        .as_array()
-        .and_then(|windows| {
-            windows
-                .iter()
-                .find(|window| window["window_id"].as_u64() == Some(fixture.window_id))
-        })
-        .map(|window| window["bounds"].clone())
-        .expect("fixture window bounds")
-}
-
 fn pointer(fixture: &mut TkFixture) -> (f64, f64) {
     let position = fixture
         .driver
@@ -188,6 +174,7 @@ fn tk_window_pixel_click_foreground_moves_pointer_and_reaches_target() {
         return;
     };
     let (x, y) = send_screenshot_point(&mut fixture);
+    let before = pointer(&mut fixture);
     let click = fixture.driver.call(
         "click",
         json!({
@@ -223,20 +210,12 @@ fn tk_window_pixel_click_foreground_moves_pointer_and_reaches_target() {
         ),
     );
 
-    // The foreground contract leaves the hardware pointer at the target, like
-    // Windows SendInput and X11 XTest. Allow a small title-bar tolerance.
-    let bounds = window_bounds(&mut fixture);
-    let (px, py) = pointer(&mut fixture);
-    let left = bounds["x"].as_f64().unwrap();
-    let bottom = bounds["y"].as_f64().unwrap() + bounds["height"].as_f64().unwrap();
-    let canvas_top = bottom - CANVAS_HEIGHT;
-    let inside_send = px >= left + SEND_BOUNDS.0
-        && px <= left + SEND_BOUNDS.2
-        && py >= canvas_top + SEND_BOUNDS.1 - 4.0
-        && py <= canvas_top + SEND_BOUNDS.3 + 4.0;
+    // On an isolated desktop, the foreground fallback restores the hardware
+    // pointer to its prior position after the target consumes the event.
+    let after = pointer(&mut fixture);
     assert!(
-        inside_send,
-        "hardware pointer ({px},{py}) is not over the Send card; window bounds {bounds}"
+        (after.0 - before.0).abs() <= 2.5 && (after.1 - before.1).abs() <= 2.5,
+        "hardware pointer {after:?} did not return to {before:?} after isolated-desktop click"
     );
 }
 

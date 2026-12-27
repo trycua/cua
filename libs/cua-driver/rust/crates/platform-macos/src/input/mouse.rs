@@ -29,6 +29,12 @@ use super::strict_timer;
 const WARP_SETTLE_CAP: Duration = Duration::from_millis(40);
 const WARP_POLL: Duration = Duration::from_millis(2);
 const WARP_TOLERANCE: f64 = 0.5;
+/// Display-point tolerance for deciding whether the user moved the physical
+/// mouse away from an injected action's target (matching Windows' ±2px check).
+const CURSOR_RESTORE_TOLERANCE: f64 = 2.0;
+/// Delay after a successful desktop click or scroll before restoring the
+/// cursor so AppKit consumes the queued event first.
+const CURSOR_RESTORE_SETTLE: Duration = Duration::from_millis(40);
 
 /// The button a tool argument names.
 pub fn button_named(name: &str) -> Option<PointerButton> {
@@ -188,8 +194,10 @@ pub(super) fn mouse_event(
 /// because this transport has no pid addressing.
 ///
 /// `restore_cursor` puts the user's hardware cursor back after the events have
-/// been queued. `before_down` runs after the cursor warp settles, immediately
-/// before the first mouse-down; an error from it cancels the click.
+/// been queued when running on an isolated desktop, unless the user moved the
+/// physical mouse during the action. It never restores in `--foreground` host
+/// mode. `before_down` runs after the cursor warp settles, immediately before
+/// the first mouse-down; an error from it cancels the click.
 pub fn click_desktop(
     prompt: PromptInput,
     (x, y): (f64, f64),
@@ -232,11 +240,11 @@ pub(crate) fn click_desktop_with_windows(
     }
     let point = CGPoint::new(x, y);
     let source = agent_event_source()?;
-    let cursor = || CGEvent::new(source.clone()).map(|event| event.location());
     let prior = restore_cursor
-        .then(cursor)
-        .transpose()
-        .map_err(|_| anyhow::anyhow!("CGEvent::new failed"))?;
+        .then(|| {
+            cua_driver_core::desktop_state::DesktopMode::prior(|| cursor_location_with(&source))
+        })
+        .flatten();
     // Warp the REAL cursor to the point first (the macOS peer of Linux XTest's
     // pointer warp). A synthetic MouseMoved event does not relocate the hardware
     // cursor, and AppKit hit-tests some clicks against the actual cursor
@@ -255,7 +263,7 @@ pub(crate) fn click_desktop_with_windows(
             WARP_SETTLE_CAP,
             WARP_POLL,
             Duration::ZERO,
-            || cursor().is_ok_and(|location| cursor_at(location, point)),
+            || cursor_location_with(&source).is_some_and(|location| cursor_at(location, point)),
             || started.elapsed(),
             sleep,
         );
@@ -299,13 +307,65 @@ pub(crate) fn click_desktop_with_windows(
         Ok(())
     });
 
-    // Let AppKit consume the up event before the pointer is restored. The
-    // exact foreground guard remains active around this entire helper.
+    // Let AppKit consume the up event before the pointer is restored, yielding
+    // if the user moved the physical mouse during the action. The exact
+    // foreground guard remains active around this entire helper.
     if let Some(prior) = prior {
-        sleep(Duration::from_millis(40));
-        let _ = warp_cursor(prior);
+        if result.is_ok() {
+            sleep(CURSOR_RESTORE_SETTLE);
+        }
+        restore_cursor_if_unmoved(prior, point);
     }
     result
+}
+
+fn cursor_location_with(source: &CGEventSource) -> Option<CGPoint> {
+    #[cfg(test)]
+    if let Some(simulated) = post_sink::cursor_override() {
+        return simulated;
+    }
+    CGEvent::new(source.clone())
+        .map(|event| event.location())
+        .ok()
+}
+
+fn current_cursor_location() -> Option<CGPoint> {
+    #[cfg(test)]
+    if let Some(simulated) = post_sink::cursor_override() {
+        return simulated;
+    }
+    let source = agent_event_source().ok()?;
+    cursor_location_with(&source)
+}
+
+/// Capture the hardware cursor position on an isolated desktop so a
+/// foreground/fallback pointer action can restore it afterwards. Returns
+/// `None` in `--foreground` host mode.
+pub(crate) fn saved_cursor() -> Option<CGPoint> {
+    cua_driver_core::desktop_state::DesktopMode::prior(current_cursor_location)
+}
+
+fn cursor_still_at_injected_point(current: CGPoint, injected: CGPoint) -> bool {
+    current.x.is_finite()
+        && current.y.is_finite()
+        && (current.x - injected.x).abs() <= CURSOR_RESTORE_TOLERANCE
+        && (current.y - injected.y).abs() <= CURSOR_RESTORE_TOLERANCE
+}
+
+/// Restore the hardware cursor to `prior` when it is still near `injected`
+/// (yielding if the user moved the physical mouse) and not already at `prior`.
+pub(crate) fn restore_cursor_if_unmoved(prior: CGPoint, injected: CGPoint) -> bool {
+    let Some(current) = current_cursor_location() else {
+        return false;
+    };
+    if !cursor_still_at_injected_point(current, injected) {
+        return false;
+    }
+    if cursor_at(current, prior) {
+        return false;
+    }
+    let _ = warp_cursor(prior);
+    true
 }
 
 fn cursor_at(location: CGPoint, target: CGPoint) -> bool {
@@ -360,34 +420,44 @@ pub fn scroll_wheel_desktop(
     ticks: usize,
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, x, y)?;
-    move_cursor_desktop(x, y)?;
-    sleep(Duration::from_millis(40));
-    for tick in 0..ticks.max(1) {
-        if tick != 0 {
-            sleep(Duration::from_millis(30));
+    let prior = saved_cursor();
+    let result = (|| {
+        move_cursor_desktop(x, y)?;
+        sleep(CURSOR_RESTORE_SETTLE);
+        for tick in 0..ticks.max(1) {
+            if tick != 0 {
+                sleep(Duration::from_millis(30));
+            }
+            Dispatch::current().admit()?;
+            // AppKit does not reliably consume synthetic LINE-unit events posted
+            // through the global HID queue. pynput's proven macOS desktop path uses
+            // PIXEL units, a null source, and scales each logical wheel notch to ten
+            // pixels. Keep that exact controller convention instead of attaching
+            // synthetic source state unrelated to the physical pointer we warped.
+            let [wheel_y, wheel_x] =
+                [delta_y_per_tick, delta_x_per_tick].map(|delta| (delta / 12).clamp(-100, 100));
+            let event = agent_event(unsafe {
+                CGEventCreateScrollWheelEvent2(
+                    std::ptr::null_mut(),
+                    ScrollEventUnit::PIXEL,
+                    2,
+                    wheel_y,
+                    wheel_x,
+                    0,
+                )
+            })
+            .ok_or_else(|| anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"))?;
+            dispatch_mouse_event(PostRoute::Hid, 0, &event);
         }
-        Dispatch::current().admit()?;
-        // AppKit does not reliably consume synthetic LINE-unit events posted
-        // through the global HID queue. pynput's proven macOS desktop path uses
-        // PIXEL units, a null source, and scales each logical wheel notch to ten
-        // pixels. Keep that exact controller convention instead of attaching
-        // synthetic source state unrelated to the physical pointer we warped.
-        let [wheel_y, wheel_x] =
-            [delta_y_per_tick, delta_x_per_tick].map(|delta| (delta / 12).clamp(-100, 100));
-        let event = agent_event(unsafe {
-            CGEventCreateScrollWheelEvent2(
-                std::ptr::null_mut(),
-                ScrollEventUnit::PIXEL,
-                2,
-                wheel_y,
-                wheel_x,
-                0,
-            )
-        })
-        .ok_or_else(|| anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"))?;
-        dispatch_mouse_event(PostRoute::Hid, 0, &event);
+        Ok(())
+    })();
+    if let Some(prior) = prior {
+        if result.is_ok() {
+            sleep(CURSOR_RESTORE_SETTLE);
+        }
+        restore_cursor_if_unmoved(prior, CGPoint::new(x, y));
     }
-    Ok(())
+    result
 }
 
 /// Own a created event and mark it as the driver's.
@@ -1332,7 +1402,9 @@ mod post_sink {
         /// Target pid argument handed to `dispatch_mouse_event`, parallel to `posted`.
         pids: Vec<i32>,
         /// Hardware cursor warps, which a capture also swallows.
-        warps: usize,
+        warp_points: Vec<(f64, f64)>,
+        /// Optional simulated cursor position (`Some(None)` simulates read failure).
+        simulated_cursor: Option<Option<core_graphics::geometry::CGPoint>>,
         /// Modifier flags carried by each posted event, parallel to `posted`.
         modifiers: Vec<u64>,
         window_routing: Vec<[i64; 4]>,
@@ -1355,12 +1427,29 @@ mod post_sink {
         /// Start capturing on this thread, with the SkyLight SPI reported as
         /// present or absent.
         pub(super) fn start(skylight_available: bool) -> Self {
+            Self::init(skylight_available, None)
+        }
+
+        /// Start capturing on this thread with a simulated hardware cursor
+        /// position (`None` simulates a failed location read).
+        pub(super) fn with_cursor(skylight_available: bool, cursor: Option<(f64, f64)>) -> Self {
+            Self::init(
+                skylight_available,
+                Some(cursor.map(|(x, y)| core_graphics::geometry::CGPoint::new(x, y))),
+            )
+        }
+
+        fn init(
+            skylight_available: bool,
+            simulated_cursor: Option<Option<core_graphics::geometry::CGPoint>>,
+        ) -> Self {
             STATE.with(|state| {
                 *state.borrow_mut() = Some(State {
                     skylight_available,
                     posted: Vec::new(),
                     pids: Vec::new(),
-                    warps: 0,
+                    warp_points: Vec::new(),
+                    simulated_cursor,
                     modifiers: Vec::new(),
                     window_routing: Vec::new(),
                     target_pids: Vec::new(),
@@ -1370,6 +1459,15 @@ mod post_sink {
                 });
             });
             Self
+        }
+
+        pub(super) fn set_cursor(&self, cursor: Option<(f64, f64)>) {
+            STATE.with(|state| {
+                if let Some(state) = state.borrow_mut().as_mut() {
+                    state.simulated_cursor =
+                        Some(cursor.map(|(x, y)| core_graphics::geometry::CGPoint::new(x, y)));
+                }
+            });
         }
 
         /// Shift/control/option/command flags of each posted event. The rest of
@@ -1428,20 +1526,42 @@ mod post_sink {
     }
 
     /// Record a cursor warp when a capture is active; returns whether it did.
-    pub(super) fn record_warp(_point: core_graphics::geometry::CGPoint) -> bool {
+    pub(super) fn record_warp(point: core_graphics::geometry::CGPoint) -> bool {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             let Some(state) = state.as_mut() else {
                 return false;
             };
-            state.warps += 1;
+            state.warp_points.push((point.x, point.y));
+            if state.simulated_cursor.is_some() {
+                state.simulated_cursor = Some(Some(point));
+            }
             true
         })
     }
 
+    pub(super) fn cursor_override() -> Option<Option<core_graphics::geometry::CGPoint>> {
+        STATE.with(|state| state.borrow().as_ref().and_then(|s| s.simulated_cursor))
+    }
+
     impl Capture {
         pub(super) fn warps(&self) -> usize {
-            STATE.with(|state| state.borrow().as_ref().map_or(0, |state| state.warps))
+            STATE.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |state| state.warp_points.len())
+            })
+        }
+
+        pub(super) fn warp_points(&self) -> Vec<(f64, f64)> {
+            STATE.with(|state| {
+                state
+                    .borrow()
+                    .as_ref()
+                    .map(|state| state.warp_points.clone())
+                    .unwrap_or_default()
+            })
         }
     }
 
@@ -2409,6 +2529,200 @@ mod tests {
         assert!(!cursor_at(CGPoint::new(101.0, 200.75), target));
         assert!(!cursor_at(CGPoint::new(100.25, 199.0), target));
         assert!(!cursor_at(CGPoint::new(0.0, 0.0), target));
+    }
+
+    #[test]
+    fn cursor_still_at_injected_point_respects_tolerance_and_finiteness() {
+        let injected = CGPoint::new(-100.0, 200.0);
+        assert!(cursor_still_at_injected_point(injected, injected));
+        assert!(cursor_still_at_injected_point(
+            CGPoint::new(-98.0, 198.0),
+            injected
+        ));
+        assert!(cursor_still_at_injected_point(
+            CGPoint::new(-102.0, 202.0),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(-97.9, 200.0),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(-100.0, 202.1),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(f64::NAN, 200.0),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(-100.0, f64::INFINITY),
+            injected
+        ));
+        assert!(!cursor_still_at_injected_point(
+            CGPoint::new(f64::NEG_INFINITY, 200.0),
+            injected
+        ));
+    }
+
+    #[test]
+    fn restore_cursor_if_unmoved_skips_when_location_is_unavailable() {
+        let capture = Capture::with_cursor(true, None);
+        assert!(!restore_cursor_if_unmoved(
+            CGPoint::new(10.0, 20.0),
+            CGPoint::new(300.0, 400.0)
+        ));
+        assert_eq!(capture.warps(), 0);
+    }
+
+    #[tokio::test]
+    async fn click_desktop_restores_cursor_only_when_isolated_and_unmoved() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        let prior = (10.0, 20.0);
+        let target = (300.0, 400.0);
+
+        // Background mode, cursor remains at target: restores to prior.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                click_desktop(
+                    PromptInput::Allow,
+                    target,
+                    PointerButton::Left,
+                    1,
+                    &[],
+                    true,
+                    &|| Ok(()),
+                )
+                .unwrap();
+                assert_eq!(capture.warp_points(), vec![target, prior]);
+            })
+            .await;
+
+        // Background mode, user moves cursor during before_down: yields.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                click_desktop(
+                    PromptInput::Allow,
+                    target,
+                    PointerButton::Left,
+                    1,
+                    &[],
+                    true,
+                    &|| {
+                        capture.set_cursor(Some((500.0, 600.0)));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(capture.warp_points(), vec![target]);
+            })
+            .await;
+
+        // Foreground host mode: never restores.
+        DesktopMode::Foreground
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                click_desktop(
+                    PromptInput::Allow,
+                    target,
+                    PointerButton::Left,
+                    1,
+                    &[],
+                    true,
+                    &|| Ok(()),
+                )
+                .unwrap();
+                assert_eq!(capture.warp_points(), vec![target]);
+            })
+            .await;
+
+        // Background mode, before_down errors after warping: returns error AND restores.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                let err = click_desktop(
+                    PromptInput::Allow,
+                    target,
+                    PointerButton::Left,
+                    1,
+                    &[],
+                    true,
+                    &|| anyhow::bail!("cancelled"),
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("cancelled"));
+                assert_eq!(capture.warp_points(), vec![target, prior]);
+            })
+            .await;
+
+        // Background mode, prior already at target: no redundant second warp.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(target));
+                click_desktop(
+                    PromptInput::Allow,
+                    target,
+                    PointerButton::Left,
+                    1,
+                    &[],
+                    true,
+                    &|| Ok(()),
+                )
+                .unwrap();
+                assert_eq!(capture.warp_points(), vec![target]);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn scroll_wheel_desktop_restores_cursor_only_when_isolated_and_unmoved() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        let prior = (15.0, 25.0);
+        let target = (250.0, 350.0);
+
+        // Background mode, cursor stays at target: restores to prior.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                scroll_wheel_desktop(PromptInput::Allow, target.0, target.1, -12, 0, 1).unwrap();
+                assert_eq!(capture.warp_points(), vec![target, prior]);
+            })
+            .await;
+
+        // Background mode, cursor unavailable: skips restore.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, None);
+                scroll_wheel_desktop(PromptInput::Allow, target.0, target.1, -12, 0, 1).unwrap();
+                assert_eq!(capture.warp_points(), vec![target]);
+            })
+            .await;
+
+        // Foreground host mode: never restores.
+        DesktopMode::Foreground
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                scroll_wheel_desktop(PromptInput::Allow, target.0, target.1, -12, 0, 1).unwrap();
+                assert_eq!(capture.warp_points(), vec![target]);
+            })
+            .await;
+
+        // Background mode, cursor moved after warp: skips restore.
+        DesktopMode::Background
+            .scope(async {
+                let capture = Capture::with_cursor(true, Some(prior));
+                // Calling restore_cursor_if_unmoved directly after a move verifies the
+                // shared guard used by scroll_wheel_desktop.
+                capture.set_cursor(Some((400.0, 500.0)));
+                assert!(!restore_cursor_if_unmoved(
+                    CGPoint::new(prior.0, prior.1),
+                    CGPoint::new(target.0, target.1)
+                ));
+                assert_eq!(capture.warps(), 0);
+            })
+            .await;
     }
 
     #[test]

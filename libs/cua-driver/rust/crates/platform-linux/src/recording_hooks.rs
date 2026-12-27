@@ -84,7 +84,7 @@ impl EvidenceSource for Native {
             // bounded backoff and a longer budget (see `capture_state_with_retry`).
             crate::atspi::walk_tree_for_recording(pid, window_id, timeout)
         } else {
-            crate::atspi::walk_tree_bounded_within(pid, window_id, None, None, None, timeout)
+            crate::atspi::walk_tree_bounded_within(pid, window_id, None, None, None, timeout, false)
         };
         if result.nodes.is_empty() || result.tree_markdown.trim().is_empty() {
             return None;

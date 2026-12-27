@@ -288,7 +288,7 @@ pub(crate) fn walk_tree_for_recording(
 ) -> AtspiTreeResult {
     let started = std::time::Instant::now();
     if let Ok(Some(walked)) =
-        native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
+        native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout, false)
     {
         if !walked.rows.is_empty() {
             return AtspiTreeResult::from_walked(walked, None, None);
@@ -318,6 +318,7 @@ pub fn walk_tree_bounded(
         max_elements,
         max_depth,
         DEFAULT_WALK_TIMEOUT,
+        false,
     )
 }
 
@@ -348,7 +349,8 @@ fn bridge_retry_tracker(
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
 /// operation: the cold-registry retry loop, the tree walk and the bounds
 /// phase all share `timeout`. A walk that runs out of budget returns the
-/// partial tree with `truncated = true` rather than nothing.
+/// partial tree with `truncated = true` rather than nothing. `urls` asks for
+/// link and document URLs, one call each, which only structured elements show.
 pub fn walk_tree_bounded_within(
     pid: u32,
     xid: u64,
@@ -356,6 +358,7 @@ pub fn walk_tree_bounded_within(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     timeout: std::time::Duration,
+    urls: bool,
 ) -> AtspiTreeResult {
     // Native AT-SPI (most complete). On a COLD launch the Qt6 (and some GTK)
     // AT-SPI bridge registers lazily — the first walk against a freshly
@@ -400,6 +403,7 @@ pub fn walk_tree_bounded_within(
             max_elements,
             max_depth,
             remaining,
+            urls,
         ) {
             Ok(Some(walked)) => {
                 // Only retry a possible cold bridge. Keep partial results
@@ -1339,8 +1343,15 @@ mod budget_tests {
     #[test]
     fn a_kwin_popup_is_withheld_without_retrying() {
         let popup = crate::wayland::kwin_capture::register_popup("unwalked-popup", "main");
-        let tree =
-            walk_tree_bounded_within(u32::MAX, popup, None, None, None, DEFAULT_WALK_TIMEOUT);
+        let tree = walk_tree_bounded_within(
+            u32::MAX,
+            popup,
+            None,
+            None,
+            None,
+            DEFAULT_WALK_TIMEOUT,
+            false,
+        );
         // Retrying would sleep through three backoffs.
         assert!(tree.elapsed_ms < 450);
         assert!(tree

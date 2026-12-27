@@ -3826,7 +3826,7 @@ struct ReadPlan {
     /// WebKitGTK's web process answers for this node.
     web_process: bool,
     child_cap: usize,
-    /// Only a snapshot shows URLs, so only its walk asks for them.
+    /// Only structured elements show URLs, so only their walk asks for them.
     urls: bool,
 }
 
@@ -4551,7 +4551,7 @@ mod node_read_tests {
             assert_eq!(facts.actions, ["click", ""], "{path}");
             assert!(started.elapsed() < CALL_TIMEOUT / 2, "{path} waited");
         }
-        // Only a snapshot shows URLs.
+        // Only structured elements show URLs.
         let input = ReadPlan {
             urls: false,
             ..ONE_BY_ONE
@@ -4683,7 +4683,7 @@ async fn collect_visited_bounded<'a>(
         xid,
         max_elements,
         max_depth,
-        WalkPurpose::Input,
+        WalkPurpose::Rows,
         None,
     )
     .await
@@ -4692,14 +4692,14 @@ async fn collect_visited_bounded<'a>(
 /// What a walk is for, where that changes what it reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WalkPurpose {
-    /// Find the target of an action.
-    Input,
+    /// Find the target of an action, or show the tree as text.
+    Rows,
     /// invoke_menu resolving a path segment by segment. It descends into menus
     /// the other walks keep collapsed, since a toolkit that never marks its
     /// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
     Menu,
-    /// Show the tree to the caller, link and document URLs included.
-    Snapshot,
+    /// Return structured elements, which alone show link and document URLs.
+    Elements,
 }
 
 /// [`collect_visited_bounded`] for a given `purpose`.
@@ -4921,7 +4921,7 @@ async fn collect_visited_bounded_opts<'a>(
             node.web_view.is_some(),
             app_toolkit,
             child_cap,
-            purpose == WalkPurpose::Snapshot,
+            purpose == WalkPurpose::Elements,
         )
     };
 
@@ -6043,7 +6043,7 @@ pub fn walk_tree_bounded(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<WalkedTree>> {
-    walk_tree_bounded_with_timeout(pid, xid, None, max_elements, max_depth, OP_TIMEOUT)
+    walk_tree_bounded_with_timeout(pid, xid, None, max_elements, max_depth, OP_TIMEOUT, false)
 }
 
 /// With a `query`, `max_elements` counts the rows that match it rather than
@@ -6056,6 +6056,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     timeout: Duration,
+    urls: bool,
 ) -> Result<Option<WalkedTree>> {
     runtime().block_on(async {
         // Tree traversal and bounds collection form one snapshot. Keep one
@@ -6077,7 +6078,11 @@ pub(super) fn walk_tree_bounded_with_timeout(
                 xid,
                 max_elements,
                 max_depth,
-                WalkPurpose::Snapshot,
+                if urls {
+                    WalkPurpose::Elements
+                } else {
+                    WalkPurpose::Rows
+                },
                 query,
             )
             .await

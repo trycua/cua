@@ -14,9 +14,9 @@ use cua_driver_core::screen_lock::{
     publish_or_withhold_locked_screenshot, LockScope, ScreenshotPublish,
 };
 use cua_driver_core::{
-    image_utils::capped_dimensions, image_utils::CapturedImage, window_target::describe_candidates,
-    window_target::resolve_pid_window_target, window_target::PidWindowTargetResolution,
-    window_target::WindowTargetCandidate,
+    image_utils::capped_dimensions, image_utils::CapturedImage, window_state_view::TreeFormat,
+    window_target::describe_candidates, window_target::resolve_pid_window_target,
+    window_target::PidWindowTargetResolution, window_target::WindowTargetCandidate,
 };
 use serde_json::{json, Value};
 
@@ -876,6 +876,7 @@ impl super::backend::Native {
         };
         let state = self.state.clone();
         let query = view.key.query.clone();
+        let urls = view.options.tree_format != TreeFormat::Markdown;
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             // Skip the AT-SPI walk on the capture-only path
@@ -888,6 +889,7 @@ impl super::backend::Native {
                     Some(max_elements),
                     max_depth,
                     walk_timeout,
+                    urls,
                 )
             });
             // Same-pid popups (menus, combo lists) and transient dialogs mapped

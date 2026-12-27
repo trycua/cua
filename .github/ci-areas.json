@@ -338,7 +338,6 @@
     "ci-cua-contrib.yml",
     "ci-cua-sandbox-action.yml",
     "ci-jev-use.yml",
-    "ci-public-containerdisk-refs.yml",
     "ci-test-scripts.yml",
     "docs-compile-lanes.yml",
     "docs-driver-first-run-smoke.yml",

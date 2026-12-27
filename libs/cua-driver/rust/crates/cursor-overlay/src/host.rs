@@ -159,6 +159,8 @@ impl Model {
 pub struct OverlayHost {
     model: Mutex<Option<Model>>,
     control: OnceLock<Sender<Control>>,
+    /// A tool asked for the surface, maybe before there was a thread to ask.
+    open_requested: AtomicBool,
     waking: AtomicBool,
     /// The display layout is out of date.
     moved_displays: AtomicBool,
@@ -199,6 +201,7 @@ impl OverlayHost {
         Self {
             model: Mutex::new(None),
             control: OnceLock::new(),
+            open_requested: AtomicBool::new(false),
             waking: AtomicBool::new(false),
             moved_displays: AtomicBool::new(false),
             state: OverlayHostTracker::new(),
@@ -245,6 +248,12 @@ impl OverlayHost {
         }
         // Commands may have come before there was a thread to wake.
         self.wake();
+        // So may a readiness check. The swaps here and in `ensure_ready` are
+        // ordered, so at least one side sees the other; a second `Open` does
+        // nothing.
+        if self.open_requested.swap(false, Ordering::AcqRel) {
+            self.request_open();
+        }
     }
 
     /// Whether this process was started with an overlay.
@@ -259,13 +268,20 @@ impl OverlayHost {
         lock(&self.windows).clear();
     }
 
+    fn request_open(&self) {
+        if let Some(control) = self.control.get() {
+            let _ = control.send(Control::Open);
+        }
+    }
+
     /// Whether the overlay can draw, opening its surface if nothing did yet.
+    /// The host may still be on its way to [`Self::start`], as on macOS where
+    /// the main thread launches AppKit first, so this waits for it.
     pub async fn ensure_ready(&'static self) -> Result<(), OverlayUnavailableReason> {
-        if self.state.state() == OverlayHostState::NotStarted {
-            if let Some(control) = self.control.get() {
-                self.state.mark_starting();
-                let _ = control.send(Control::Open);
-            }
+        if self.state.state() == OverlayHostState::NotStarted && self.configured() {
+            self.state.mark_starting();
+            self.open_requested.swap(true, Ordering::AcqRel);
+            self.request_open();
         }
         self.state
             .wait_ready_async(DEFAULT_OVERLAY_STARTUP_TIMEOUT)
@@ -808,14 +824,20 @@ mod tests {
         }
     }
 
-    fn running(config: CursorConfig) -> (&'static OverlayHost, Arc<Screen>) {
+    /// A host that takes commands and has no thread yet.
+    fn configured(config: CursorConfig) -> &'static OverlayHost {
         let host: &'static OverlayHost = Box::leak(Box::default());
-        let screen = Arc::new(Screen::default());
         *lock(&host.model) = Some(Model {
             cursors: Cursors::new(config.reduced_motion, config.idle_hide_ms),
             config,
             at: Instant::now(),
         });
+        host
+    }
+
+    fn running(config: CursorConfig) -> (&'static OverlayHost, Arc<Screen>) {
+        let host = configured(config);
+        let screen = Arc::new(Screen::default());
         let surface = screen.clone();
         let _ = screen.host.set(host);
         host.start(move || {
@@ -1063,9 +1085,8 @@ mod tests {
         assert!(!off.is_enabled("off"));
         assert!(off.conceal(Duration::ZERO).unwrap().tiles.is_empty());
 
-        let headless: &'static OverlayHost = Box::leak(Box::default());
-        headless.init(CursorConfig::default());
-        assert_eq!(headless.ensure_ready().await, not_enabled, "never started");
+        let absent: &'static OverlayHost = Box::leak(Box::default());
+        assert_eq!(absent.ensure_ready().await, not_enabled, "never set up");
         let headless: &'static OverlayHost = Box::leak(Box::default());
         headless.init(CursorConfig::default());
         headless.start(|| Err(OverlayUnavailableReason::NoDisplay));
@@ -1091,5 +1112,26 @@ mod tests {
         assert_eq!(screen.opened.load(Ordering::Acquire), 1);
         assert_eq!(host.set_enabled("lazy", false).await, Ok(()));
         assert!(!host.is_enabled("lazy"));
+    }
+
+    #[tokio::test]
+    async fn a_readiness_check_before_the_start_opens_the_surface_once_started() {
+        let host = configured(CursorConfig::default());
+        let opened = Arc::new(AtomicU64::new(0));
+        let mut ready = std::pin::pin!(host.ensure_ready());
+        // Polled once, the check has asked and waits for a thread to answer.
+        tokio::select! {
+            biased;
+            early = &mut ready => panic!("answered before the start: {early:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(host.control.get().is_none());
+        let opens = opened.clone();
+        host.start(move || {
+            opens.fetch_add(1, Ordering::AcqRel);
+            Blank::open()
+        });
+        assert_eq!(ready.await, Ok(()));
+        assert_eq!(opened.load(Ordering::Acquire), 1);
     }
 }

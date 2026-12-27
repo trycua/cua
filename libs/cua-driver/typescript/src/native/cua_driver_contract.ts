@@ -2662,11 +2662,11 @@ export type GetDesktopStateInput = {
      */
     session?: string,
     /**
-     * Write the PNG here instead of returning base64.
+     * Write the screenshot here instead of returning base64.
      */
     screenshotOutFile?: string,
     /**
-     * Optional long-edge cap for the returned PNG, in pixels. Pass 0 for
+     * Optional long-edge cap for the returned image, in pixels. Pass 0 for
      * full-size native capture. When omitted, macOS uses the configured
      * default (1366 unless changed via config), while Linux and Windows return
      * the full-size capture. When the cap downsizes the image, desktop-scope
@@ -2676,7 +2676,22 @@ export type GetDesktopStateInput = {
     /**
      * Read only display geometry or pointer position, without capturing pixels.
      */
-    metadataOnly?: DesktopMetadata
+    metadataOnly?: DesktopMetadata,
+    /**
+     * Encoding of the returned screenshot: `png` (default) or `jpeg`. A JPEG
+     * is smaller, drops alpha and mints no `capture_id`; desktop-scope x/y
+     * taken from it still map back to the screen.
+     */
+    screenshotFormat?: string,
+    /**
+     * JPEG quality, 1 to 95, with `screenshot_format: "jpeg"` only. Default 85.
+     */
+    screenshotQuality?: number,
+    /**
+     * Return pixels for display only: no `capture_id`, and the frame that
+     * desktop-scope x/y refer to stays the previous capture's.
+     */
+    displayOnly?: boolean
 }
 
 /**
@@ -2685,7 +2700,10 @@ export type GetDesktopStateInput = {
 export const GetDesktopStateInput = (() => {
     const defaults = () => ({
         maxImageDimension: undefined,
-        metadataOnly: undefined
+        metadataOnly: undefined,
+        screenshotFormat: undefined,
+        screenshotQuality: undefined,
+        displayOnly: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<GetDesktopStateInput, ReturnType<typeof defaults>>(defaults);
@@ -2705,7 +2723,10 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
                 session: FfiConverterOptionalString.read(from),
                 screenshotOutFile: FfiConverterOptionalString.read(from),
                 maxImageDimension: FfiConverterOptionalUInt32.read(from),
-                metadataOnly: FfiConverterOptionalTypeDesktopMetadata.read(from)
+                metadataOnly: FfiConverterOptionalTypeDesktopMetadata.read(from),
+                screenshotFormat: FfiConverterOptionalString.read(from),
+                screenshotQuality: FfiConverterOptionalUInt32.read(from),
+                displayOnly: FfiConverterOptionalBoolean.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -2713,12 +2734,18 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
             FfiConverterOptionalString.write(value.screenshotOutFile, into);
             FfiConverterOptionalUInt32.write(value.maxImageDimension, into);
             FfiConverterOptionalTypeDesktopMetadata.write(value.metadataOnly, into);
+            FfiConverterOptionalString.write(value.screenshotFormat, into);
+            FfiConverterOptionalUInt32.write(value.screenshotQuality, into);
+            FfiConverterOptionalBoolean.write(value.displayOnly, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterOptionalString.allocationSize(value.session) +
              FfiConverterOptionalString.allocationSize(value.screenshotOutFile) +
              FfiConverterOptionalUInt32.allocationSize(value.maxImageDimension) +
-             FfiConverterOptionalTypeDesktopMetadata.allocationSize(value.metadataOnly);
+             FfiConverterOptionalTypeDesktopMetadata.allocationSize(value.metadataOnly) +
+             FfiConverterOptionalString.allocationSize(value.screenshotFormat) +
+             FfiConverterOptionalUInt32.allocationSize(value.screenshotQuality) +
+             FfiConverterOptionalBoolean.allocationSize(value.displayOnly);
 
         }
     };

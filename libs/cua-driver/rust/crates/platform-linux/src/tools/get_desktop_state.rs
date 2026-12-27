@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use cua_driver_core::image_utils::ScreenshotEncoding;
 use cua_driver_core::os_backend::DesktopImage;
 use cua_driver_core::protocol::ToolResult;
 use cursor_overlay::capture_exclusion::AgentOverlayCapture;
@@ -10,7 +11,10 @@ use super::impl_::{
     normalize_desktop_capture_for_action_frame, window_record_json, x11_screen_size,
 };
 
-fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopImage> {
+fn capture_display(
+    max_image_dimension: Option<u32>,
+    encoding: ScreenshotEncoding,
+) -> anyhow::Result<DesktopImage> {
     use crate::routes::Backend;
     let layout = crate::wayland::desktop_layout()?;
     let ((image, coverage), overlay_capture) =
@@ -37,12 +41,17 @@ fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopIm
         None if crate::wayland::is_wayland() => image.dimensions()?,
         None => x11_screen_size()?,
     };
-    let (png, shot_w, shot_h, mut scale_factor) = normalize_desktop_capture_for_action_frame(
+    let (bytes, shot_w, shot_h, mut scale_factor) = normalize_desktop_capture_for_action_frame(
         image,
         screen_w,
         screen_h,
         max_image_dimension.unwrap_or_default(),
+        encoding,
     )?;
+    // Recheck the lock before returning pixels so display-only reads, JPEGs
+    // (which skip publishing), and `screenshot_out_file` writes (which run
+    // before publishing) cannot deliver a frame across a lock transition.
+    crate::interaction::admit_lock(cua_driver_core::screen_lock::LockScope::Capture, None)?;
     // Which pid owns which window is what the agent needs before its
     // first click; without it the first action guesses `pid: 1`.
     let mut windows = crate::wayland::list_windows_dispatch(None);
@@ -71,7 +80,8 @@ fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopIm
     }
     report_coverage(coverage, &mut note, &mut extra);
     Ok(DesktopImage {
-        png,
+        bytes,
+        encoding,
         size: (shot_w, shot_h),
         original: (screen_w, screen_h),
         screen: (screen_w, screen_h),
@@ -87,8 +97,9 @@ impl super::backend::Native {
         &self,
         _session: Option<&str>,
         cap: Option<u32>,
+        encoding: ScreenshotEncoding,
     ) -> Result<DesktopImage, ToolResult> {
-        capture_display(cap).map_err(|e| ToolResult::error(format!("Capture error: {e}")))
+        capture_display(cap, encoding).map_err(|e| ToolResult::error(format!("Capture error: {e}")))
     }
 }
 

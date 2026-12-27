@@ -718,6 +718,7 @@ impl super::backend::Native {
             screenshot_out_file,
             should_capture,
             max_image_dimension,
+            encoding,
             defaults: walk_defaults,
             view,
             ..
@@ -907,7 +908,7 @@ impl super::backend::Native {
             // screenshot_out_file set, write to disk and surface the path instead
             // of embedding base64; otherwise embed base64. Skipped only when
             // include_screenshot:false and no disk path was requested.
-            // Keep the exact delivered PNG for capture publication. The action
+            // Keep the exact delivered bytes for PNG capture publication. The action
             // binding must identify the bytes returned to the caller, including
             // any max-dimension resize, rather than the backend's raw frame.
             let mut screenshot_error = None;
@@ -980,31 +981,40 @@ impl super::backend::Native {
                             let max_pixels = WINDOW_SCREENSHOT_MAX_PIXELS;
                             window_long_edge_cap(raw_w, raw_h, max_dim, max_pixels)
                         };
-                        let (png, w, h) = raw.encode(cap, ScreenshotEncoding::Png)?;
+                        let (bytes, w, h) = raw.encode(cap, encoding)?;
                         // Publish before writing `screenshot_out_file` so a
-                        // concurrent lock transition never writes a stale PNG
+                        // concurrent lock transition never writes a stale image
                         // to disk and keeps the AT-SPI tree intact.
-                        match cua_driver_core::screen_lock::publish_or_withhold_locked_screenshot(|| {
-                            if observation_only {
-                                Ok(None)
-                            } else {
-                                crate::capture_action_frame::publish_window(
-                                    &state_for_capture.capture_service,
-                                    &call,
-                                    &png,
-                                    pid,
-                                    xid,
-                                    (w, h),
-                                    (orig_w, orig_h),
+                        match cua_driver_core::screen_lock::publish_or_withhold_locked_screenshot(
+                            || {
+                                admit_or_publish_window_screenshot(
+                                    observation_only,
+                                    encoding,
+                                    || {
+                                        crate::interaction::admit_lock(
+                                            cua_driver_core::screen_lock::LockScope::Capture,
+                                            None,
+                                        )
+                                    },
+                                    || {
+                                        crate::capture_action_frame::publish_window(
+                                            &state_for_capture.capture_service,
+                                            &call,
+                                            &bytes,
+                                            pid,
+                                            xid,
+                                            (w, h),
+                                            (orig_w, orig_h),
+                                        )
+                                    },
                                 )
-                                .map(Some)
-                            }
-                        })? {
+                            },
+                        )? {
                             cua_driver_core::screen_lock::ScreenshotPublish::Published(capture_id) => {
                                 overlay_capture = report;
                                 let image = WindowImage::encode(
-                                    &png, (w, h), (orig_w, orig_h),
-                                    ScreenshotEncoding::Png, screenshot_out_file,
+                                    &bytes, (w, h), (orig_w, orig_h),
+                                    encoding, screenshot_out_file,
                                 )?;
                                 Some((image, capture_id))
                             }
@@ -1439,6 +1449,22 @@ fn describe_tree_source(
     })
 }
 
+/// Gate a window screenshot against the screen lock before delivery.
+/// Observation-only reads and non-PNG encodings skip the capture registry, so
+/// they run the lock admission check that publishing performs for PNG captures.
+fn admit_or_publish_window_screenshot(
+    observation_only: bool,
+    encoding: ScreenshotEncoding,
+    admit_lock: impl FnOnce() -> anyhow::Result<()>,
+    publish: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Option<String>> {
+    if observation_only || encoding != ScreenshotEncoding::Png {
+        admit_lock().map(|()| None)
+    } else {
+        publish().map(Some)
+    }
+}
+
 /// One-line, model-facing explanation of a partial tree and what to do about
 /// it. Shared by the text header and the structured `degraded_reason`.
 fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
@@ -1673,6 +1699,114 @@ mod display_only_tests {
                 .unwrap()
             );
         }
+    }
+
+    #[test]
+    fn non_published_window_captures_still_check_screen_lock() {
+        use std::cell::Cell;
+
+        use cua_driver_core::image_utils::ScreenshotEncoding::{Jpeg, Png};
+        use cua_driver_core::screen_lock::{
+            admit, publish_or_withhold_locked_screenshot, LockScope, LockState, ScreenshotPublish,
+        };
+
+        let locked_err = || {
+            admit(
+                LockScope::Capture,
+                &LockState::Locked("org.gnome.ScreenSaver active".into()),
+                None,
+            )
+            .unwrap_err()
+        };
+
+        for (observation_only, encoding) in [
+            (true, Png),
+            (true, Jpeg { quality: 80 }),
+            (false, Jpeg { quality: 80 }),
+        ] {
+            let admitted = Cell::new(0);
+            let published = Cell::new(0);
+            let outcome = publish_or_withhold_locked_screenshot(|| {
+                super::admit_or_publish_window_screenshot(
+                    observation_only,
+                    encoding,
+                    || {
+                        admitted.set(admitted.get() + 1);
+                        Ok(())
+                    },
+                    || {
+                        published.set(published.get() + 1);
+                        Ok("cap-1".to_owned())
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(
+                (admitted.get(), published.get()),
+                (1, 0),
+                "observation_only={observation_only}, encoding={encoding:?}"
+            );
+            assert!(matches!(outcome, ScreenshotPublish::Published(None)));
+
+            let withheld = publish_or_withhold_locked_screenshot(|| {
+                super::admit_or_publish_window_screenshot(
+                    observation_only,
+                    encoding,
+                    || Err(locked_err()),
+                    || panic!("non-published capture must not publish"),
+                )
+            })
+            .unwrap();
+            assert!(
+                matches!(withheld, ScreenshotPublish::WithheldLocked(_)),
+                "observation_only={observation_only}, encoding={encoding:?}"
+            );
+        }
+
+        let admitted = Cell::new(0);
+        let published = Cell::new(0);
+        let outcome = publish_or_withhold_locked_screenshot(|| {
+            super::admit_or_publish_window_screenshot(
+                false,
+                Png,
+                || {
+                    admitted.set(admitted.get() + 1);
+                    Ok(())
+                },
+                || {
+                    published.set(published.get() + 1);
+                    Ok("cap-1".to_owned())
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!((admitted.get(), published.get()), (0, 1));
+        assert!(matches!(
+            outcome,
+            ScreenshotPublish::Published(Some(ref id)) if id == "cap-1"
+        ));
+
+        let withheld = publish_or_withhold_locked_screenshot(|| {
+            super::admit_or_publish_window_screenshot(
+                false,
+                Png,
+                || panic!("published PNG delegates lock check to publish"),
+                || Err(locked_err()),
+            )
+        })
+        .unwrap();
+        assert!(matches!(withheld, ScreenshotPublish::WithheldLocked(_)));
+
+        let other = publish_or_withhold_locked_screenshot(|| {
+            super::admit_or_publish_window_screenshot(
+                true,
+                Png,
+                || Err(anyhow::anyhow!("unexpected lock error")),
+                || panic!("observation_only capture must not publish"),
+            )
+        })
+        .unwrap_err();
+        assert!(other.to_string().contains("unexpected lock error"));
     }
 }
 #[cfg(test)]

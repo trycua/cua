@@ -1119,8 +1119,12 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "display_only": {
+            "description": "Return pixels for display only: no `capture_id`, and the frame that\ndesktop-scope x/y refer to stays the previous capture's.",
+            "type": "boolean"
+          },
           "max_image_dimension": {
-            "description": "Optional long-edge cap for the returned PNG, in pixels. Pass 0 for\nfull-size native capture. When omitted, macOS uses the configured\ndefault (1366 unless changed via config), while Linux and Windows return\nthe full-size capture. When the cap downsizes the image, desktop-scope\nx/y taken from it are mapped back automatically.",
+            "description": "Optional long-edge cap for the returned image, in pixels. Pass 0 for\nfull-size native capture. When omitted, macOS uses the configured\ndefault (1366 unless changed via config), while Linux and Windows return\nthe full-size capture. When the cap downsizes the image, desktop-scope\nx/y taken from it are mapped back automatically.",
             "minimum": 0,
             "type": "integer"
           },
@@ -1132,9 +1136,23 @@
             ],
             "type": "string"
           },
-          "screenshot_out_file": {
-            "description": "Write the PNG here instead of returning base64.",
+          "screenshot_format": {
+            "description": "Encoding of the returned screenshot: `png` (default) or `jpeg`. A JPEG\nis smaller, drops alpha and mints no `capture_id`; desktop-scope x/y\ntaken from it still map back to the screen.",
+            "enum": [
+              "png",
+              "jpeg"
+            ],
             "type": "string"
+          },
+          "screenshot_out_file": {
+            "description": "Write the screenshot here instead of returning base64.",
+            "type": "string"
+          },
+          "screenshot_quality": {
+            "description": "JPEG quality, 1 to 95, with `screenshot_format: \"jpeg\"` only. Default 85.",
+            "maximum": 95,
+            "minimum": 1,
+            "type": "integer"
           },
           "session": {
             "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
@@ -1216,7 +1234,10 @@
                 "type": "integer"
               },
               "screenshot_mime_type": {
-                "const": "image/png"
+                "enum": [
+                  "image/png",
+                  "image/jpeg"
+                ]
               },
               "screenshot_width": {
                 "type": "integer"

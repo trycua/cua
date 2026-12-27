@@ -11,29 +11,34 @@
 //! scale. No AX walk, no pid/window_id. This is the capture surface for actions
 //! with a primary-display desktop target and screen-absolute coordinates.
 //!
-//! Mirrors `get_window_state.rs`'s vision ToolResult shape: an `image_png`
+//! Mirrors `get_window_state.rs`'s vision ToolResult shape: a PNG or JPEG image
 //! content part (or a written-out file path), a text summary line, and a
 //! `structuredContent` object.
 
-use cua_driver_core::image_utils::{CapturedImage, ScreenshotEncoding};
+use crate::capture::CapturedDisplay;
+use cua_driver_core::image_utils::ScreenshotEncoding;
 use cua_driver_core::os_backend::DesktopImage;
 use cua_driver_core::protocol::ToolResult;
 
 struct EncodedDesktopImage {
-    png: Vec<u8>,
+    bytes: Vec<u8>,
     size: (u32, u32),
     original: (u32, u32),
 }
 
-/// Resize (when `cap > 0` and either edge exceeds `cap`) and encode a captured
-/// desktop frame as PNG in a single pass.
-fn encode_desktop_image(raw: CapturedImage, cap: u32) -> anyhow::Result<EncodedDesktopImage> {
-    let original = raw.dimensions()?;
-    let (png, width, height) = raw.encode(cap, ScreenshotEncoding::Png)?;
+/// Encode a captured desktop frame in a single pass, resizing it first when
+/// `cap > 0` and an edge still exceeds `cap`: ScreenCaptureKit has already
+/// scaled its frames, a fallback frame is native.
+fn encode_desktop_image(
+    display: CapturedDisplay,
+    cap: u32,
+    encoding: ScreenshotEncoding,
+) -> anyhow::Result<EncodedDesktopImage> {
+    let (bytes, width, height) = display.image.encode(cap, encoding)?;
     Ok(EncodedDesktopImage {
-        png,
+        bytes,
         size: (width, height),
-        original,
+        original: display.native_size,
     })
 }
 
@@ -42,6 +47,7 @@ impl super::backend::Native {
         &self,
         session: Option<&str>,
         cap: Option<u32>,
+        encoding: ScreenshotEncoding,
     ) -> Result<DesktopImage, ToolResult> {
         let cap = cap.unwrap_or_else(|| {
             self.state
@@ -56,15 +62,16 @@ impl super::backend::Native {
             u32::try_from(height)
                 .map_err(|_| ToolResult::error("Desktop screen height is out of range."))?,
         );
-        let (raw, overlay) =
-            crate::capture::screenshot_display_image_excluding_overlay().map_err(capture_failed)?;
+        let (display, overlay) = crate::capture::screenshot_display_image_excluding_overlay(cap)
+            .map_err(capture_failed)?;
         let EncodedDesktopImage {
-            png,
+            bytes,
             size,
             original,
-        } = encode_desktop_image(raw, cap).map_err(capture_failed)?;
+        } = encode_desktop_image(display, cap, encoding).map_err(capture_failed)?;
         Ok(DesktopImage {
-            png,
+            bytes,
+            encoding,
             size,
             original,
             screen,
@@ -242,9 +249,47 @@ mod tests {
         assert!(failed.structured_content.is_none());
     }
 
+    /// A frame ScreenCaptureKit already scaled is encoded as it is, and still
+    /// reports the display's full size, whichever encoding is asked for.
+    #[test]
+    fn a_gpu_scaled_frame_keeps_the_display_size_in_both_encodings() {
+        use cua_driver_core::image_utils::{capped_dimensions, CapturedImage, RgbaFrame};
+        const NATIVE: (u32, u32) = (302, 196);
+        const CAP: u32 = 136;
+        let (width, height) = capped_dimensions(NATIVE.0, NATIVE.1, CAP);
+        let rgba = vec![0x5a; (width * height * 4) as usize];
+        for (encoding, magic) in [
+            (ScreenshotEncoding::Png, &b"\x89PNG"[..]),
+            (
+                ScreenshotEncoding::Jpeg { quality: 85 },
+                &b"\xff\xd8\xff"[..],
+            ),
+        ] {
+            let display = CapturedDisplay {
+                image: CapturedImage::Rgba(RgbaFrame {
+                    width,
+                    height,
+                    rgba: rgba.clone(),
+                }),
+                native_size: NATIVE,
+            };
+            let encoded = encode_desktop_image(display, CAP, encoding).expect("encode");
+            assert_eq!(encoded.size, (width, height));
+            assert_eq!(encoded.original, NATIVE);
+            assert!(encoded.bytes.starts_with(magic));
+        }
+    }
+
     #[test]
     fn single_pass_encode_preserves_dimensions_scaling_and_png_format() {
-        use cua_driver_core::image_utils::RgbaFrame;
+        use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+
+        // A capture that nothing scaled before the encoder.
+        let encode_desktop_image = |image: CapturedImage, cap: u32| {
+            let native_size = image.dimensions()?;
+            let display = CapturedDisplay { image, native_size };
+            encode_desktop_image(display, cap, ScreenshotEncoding::Png)
+        };
 
         const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -296,29 +341,29 @@ mod tests {
             let (expected_png, expected_size, expected_original) = legacy_encode(raw_rgba, cap);
 
             assert!(
-                encoded.png.starts_with(PNG_MAGIC),
+                encoded.bytes.starts_with(PNG_MAGIC),
                 "output must be valid PNG"
             );
             assert_eq!(encoded.original, (width, height));
             assert_eq!(encoded.original, expected_original);
             assert_eq!(encoded.size, expected_size);
             assert_eq!(
-                crate::capture::png_dimensions(&encoded.png).expect("ihdr dimensions"),
+                crate::capture::png_dimensions(&encoded.bytes).expect("ihdr dimensions"),
                 encoded.size
             );
-            assert_eq!(encoded.png, expected_png);
+            assert_eq!(encoded.bytes, expected_png);
 
             // Fallback PNG input preserves exact bytes/dimensions too.
             let initial_png = CapturedImage::Rgba(frame).into_png().expect("seed png");
             let raw_png = CapturedImage::Png(initial_png.clone());
             let from_png = encode_desktop_image(raw_png, cap).expect("png fallback encode");
-            assert!(from_png.png.starts_with(PNG_MAGIC));
+            assert!(from_png.bytes.starts_with(PNG_MAGIC));
             assert_eq!(from_png.original, expected_original);
             assert_eq!(from_png.size, expected_size);
             if cap == 0 || width.max(height) <= cap {
-                assert_eq!(from_png.png, initial_png);
+                assert_eq!(from_png.bytes, initial_png);
             } else {
-                assert_eq!(from_png.png, expected_png);
+                assert_eq!(from_png.bytes, expected_png);
             }
         }
 

@@ -451,11 +451,11 @@ pub struct GetDesktopStateInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
-    /// Write the PNG here instead of returning base64.
+    /// Write the screenshot here instead of returning base64.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub screenshot_out_file: Option<String>,
-    /// Optional long-edge cap for the returned PNG, in pixels. Pass 0 for
+    /// Optional long-edge cap for the returned image, in pixels. Pass 0 for
     /// full-size native capture. When omitted, macOS uses the configured
     /// default (1366 unless changed via config), while Linux and Windows return
     /// the full-size capture. When the cap downsizes the image, desktop-scope
@@ -469,6 +469,36 @@ pub struct GetDesktopStateInput {
     #[uniffi(default = None)]
     #[schemars(with = "DesktopMetadata")]
     pub metadata_only: Option<DesktopMetadata>,
+    /// Encoding of the returned screenshot: `png` (default) or `jpeg`. A JPEG
+    /// is smaller, drops alpha and mints no `capture_id`; desktop-scope x/y
+    /// taken from it still map back to the screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "screenshot_format_schema")]
+    #[uniffi(default = None)]
+    pub screenshot_format: Option<String>,
+    /// JPEG quality, 1 to 95, with `screenshot_format: "jpeg"` only. Default 85.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "screenshot_quality_schema")]
+    #[uniffi(default = None)]
+    pub screenshot_quality: Option<u32>,
+    /// Return pixels for display only: no `capture_id`, and the frame that
+    /// desktop-scope x/y refer to stays the previous capture's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "boolean_schema")]
+    #[uniffi(default = None)]
+    pub display_only: Option<bool>,
+}
+
+fn boolean_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "boolean" })
+}
+
+fn screenshot_format_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "string", "enum": ["png", "jpeg"] })
+}
+
+fn screenshot_quality_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "integer", "minimum": 1, "maximum": 95 })
 }
 
 fn nonnegative_integer_schema(_: &mut SchemaGenerator) -> Schema {
@@ -487,7 +517,11 @@ impl ToolInput for GetDesktopStateInput {
 
     fn validate(&self) -> Result<(), String> {
         if self.metadata_only.is_some()
-            && (self.screenshot_out_file.is_some() || self.max_image_dimension.is_some())
+            && (self.screenshot_out_file.is_some()
+                || self.max_image_dimension.is_some()
+                || self.screenshot_format.is_some()
+                || self.screenshot_quality.is_some()
+                || self.display_only.is_some())
         {
             return Err("metadata_only cannot be combined with screenshot options".into());
         }
@@ -941,6 +975,40 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn desktop_screenshot_options_round_trip_and_exclude_metadata_reads() {
+        let wire = json!({
+            "screenshot_format": "jpeg", "screenshot_quality": 60, "display_only": true
+        });
+        let input: GetDesktopStateInput = serde_json::from_value(wire.clone()).unwrap();
+        input.validate().unwrap();
+        assert_eq!(input.screenshot_format.as_deref(), Some("jpeg"));
+        assert_eq!(input.screenshot_quality, Some(60));
+        assert_eq!(input.display_only, Some(true));
+        assert_eq!(serde_json::to_value(input).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(GetDesktopStateInput::default()).unwrap(),
+            json!({})
+        );
+
+        let schema = GetDesktopStateInput::input_schema();
+        let properties = &schema["properties"];
+        assert_eq!(
+            properties["screenshot_format"]["enum"],
+            json!(["png", "jpeg"])
+        );
+        assert_eq!(properties["screenshot_quality"]["minimum"], 1);
+        assert_eq!(properties["screenshot_quality"]["maximum"], 95);
+        assert_eq!(properties["display_only"]["type"], "boolean");
+
+        for option in ["screenshot_format", "screenshot_quality", "display_only"] {
+            let mut args = json!({"metadata_only": "display"});
+            args[option] = wire[option].clone();
+            let input: GetDesktopStateInput = serde_json::from_value(args).unwrap();
+            assert!(input.validate().is_err(), "{option}");
+        }
+    }
 
     #[test]
     fn typed_click_round_trips_flat_native_wire_and_exact_window_id() {

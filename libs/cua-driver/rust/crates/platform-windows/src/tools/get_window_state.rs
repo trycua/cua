@@ -3,6 +3,7 @@
 
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
+use cua_driver_core::image_utils::ScreenshotEncoding;
 use cua_driver_core::observations::{FrameUpdate, WindowGeometry};
 use cua_driver_core::os_backend::WindowImage;
 
@@ -278,6 +279,7 @@ impl super::backend::Native {
             screenshot_out_file,
             should_capture,
             max_image_dimension,
+            encoding,
             defaults: walk_defaults,
             view,
             ..
@@ -417,18 +419,15 @@ impl super::backend::Native {
                         });
                         // Resize and encode once from the raw pixels instead of
                         // encoding a full-size PNG, decoding it, and re-encoding.
-                        let (png, w, h) = raw.encode(
-                            max_dim,
-                            cua_driver_core::image_utils::ScreenshotEncoding::Png,
-                        )?;
+                        let (bytes, w, h) = raw.encode(max_dim, encoding)?;
                         let image = WindowImage::encode(
-                            &png,
+                            &bytes,
                             (w, h),
                             (native_w, native_h),
-                            cua_driver_core::image_utils::ScreenshotEncoding::Png,
+                            encoding,
                             out_file,
                         )?;
-                        (Some((image, png)), None, source.composited())
+                        (Some((image, bytes)), None, source.composited())
                     }
                     Err(e) => (None, Some(format!("{e}")), false),
                 }
@@ -572,10 +571,11 @@ impl super::backend::Native {
                 }
 
                 update.append(&mut content, &mut structured);
-                if let Some((mut image, png)) = screenshot_opt {
+                if let Some((mut image, bytes)) = screenshot_opt {
                     let (w, h) = image.size;
                     let (native_w, native_h) = image.original;
-                    let capture_id = if !observation_only {
+                    // The capture registry holds PNG captures only.
+                    let capture_id = if encoding == ScreenshotEncoding::Png && !observation_only {
                         if let Some(bridge) = &state.capture_bridge {
                             let geometry = match crate::capture_admission::CaptureGeometry::new(
                                 w, h, native_w, native_h,
@@ -589,7 +589,7 @@ impl super::backend::Native {
                             };
                             match bridge.publish(
                                 &call,
-                                png,
+                                bytes,
                                 crate::capture_admission::WindowsCaptureTarget::Window {
                                     pid,
                                     window_id: hwnd,

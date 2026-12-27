@@ -166,6 +166,17 @@ pub struct ProvidedSpace {
     /// loopback), not on the host's direct address.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub routed: bool,
+    /// The creator's role on this host then: `owner` or `shared` (empty: a
+    /// record from before it was kept).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_by_role: String,
+    /// The key of the create that made it: the same account asking again
+    /// with it gets this Space, not a second one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub create_key: String,
+    /// The network tree it is in (empty: its own).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
 }
 
 impl std::fmt::Debug for ProvidedSpace {
@@ -188,6 +199,9 @@ impl std::fmt::Debug for ProvidedSpace {
             .field("memory_mb", &self.memory_mb)
             .field("disk_gb", &self.disk_gb)
             .field("routed", &self.routed)
+            .field("created_by_role", &self.created_by_role)
+            .field("create_key", &self.create_key)
+            .field("tree", &self.tree)
             .finish()
     }
 }

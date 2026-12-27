@@ -75,6 +75,10 @@ pub struct SpaceCreate {
     /// [`Spaces::cancel_create`] finds the create by it, before its name
     /// or id is known.
     pub create_id: Option<String>,
+    /// Never adopt what already has the name (`on` local only): a taken name
+    /// is refused with "already exists", and nothing under it is touched.
+    /// Every Space made for another account is created this way.
+    pub create_new: bool,
     /// A GPU option of the runtime the Space runs on (see
     /// [`Spaces::gpu_support`]): `paravirtual` for a macOS VM on Lume
     /// ("GPU acceleration"), `virgl` for QEMU, `nvidia` for a container;
@@ -174,6 +178,7 @@ impl std::fmt::Debug for SpaceCreate {
             .field("env_token", &self.env_token.as_ref().map(|_| "<redacted>"))
             .field("progress", &self.progress)
             .field("create_id", &self.create_id)
+            .field("create_new", &self.create_new)
             .field("gpu", &self.gpu)
             .field("durable", &self.durable)
             .field("mounts", &self.mounts)
@@ -262,6 +267,8 @@ struct FailedConnect {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LocalProvision {
+    /// Refuse a taken name ([`SpaceCreate::create_new`]).
+    pub create_new: bool,
     /// Image. Default: the canonical Linux image.
     pub image: Option<String>,
     /// What kind of machine.
@@ -698,6 +705,13 @@ pub fn sanitize_label(value: &str) -> String {
     trimmed[..trimmed.len().min(63)]
         .trim_end_matches('-')
         .to_string()
+}
+
+/// The refusal of a create whose name is taken.
+pub(crate) fn already_exists(name: &str) -> Error {
+    Error::Sandbox(cua_sandbox_core::Error::Runtime(
+        cua_sandbox_core::RuntimeError::AlreadyExists(name.to_string()),
+    ))
 }
 
 pub(crate) fn random_suffix() -> String {
@@ -3785,6 +3799,7 @@ impl Spaces {
         }
         let name = sanitize_label(&opts.name.unwrap_or_else(|| self.fresh_name()));
         let local = LocalProvision {
+            create_new: opts.create_new,
             image: opts.image,
             kind: opts.kind,
             runtime: opts.runtime,
@@ -3842,8 +3857,13 @@ impl Spaces {
         // A name that already has a sandbox keeps the token that sandbox was
         // started with: a new one would be recorded but never reach the
         // guest, and the existing Space would answer UNAUTHENTICATED to its
-        // own record.
-        let existing_token = self.inner.sandboxes.recorded_env_token(&name);
+        // own record. A create that must be new never gets that far.
+        if opts.create_new && self.inner.sandboxes.local_name_taken(&name).await {
+            return Err(already_exists(&name));
+        }
+        let existing_token = (!opts.create_new)
+            .then(|| self.inner.sandboxes.recorded_env_token(&name))
+            .flatten();
         let token = existing_token.unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
         // Until the Space is registered, the create's journal holds its
         // token and what it made: a process that dies mid-create (a daemon
@@ -3851,7 +3871,7 @@ impl Spaces {
         // then recovers it or retains it for manual cleanup; an explicit
         // cancel removes what it made. Only a name nothing used before is
         // this create's to delete.
-        let fresh = !self.inner.sandboxes.local_name_in_use(&name).await;
+        let fresh = opts.create_new || !self.inner.sandboxes.local_name_in_use(&name).await;
         let create_token = fresh.then(|| format!("{:032x}", rand::random::<u128>()));
         crate::creating::set_token(&token);
         crate::creating::record(crate::creating::Made::LocalSandbox {
@@ -3862,6 +3882,7 @@ impl Spaces {
         let timeout = opts.timeout.unwrap_or(Duration::from_secs(600));
         let mut create = CreateOptions::new(ProviderKind::Local, &image).name(&name);
         create.create_id = create_token.clone();
+        create.create_new = opts.create_new;
         create.kind = opts.kind;
         create.runtime = opts.runtime.clone();
         // The catalog knows the guest OS of its images. A Windows disk built
@@ -3949,7 +3970,11 @@ impl Spaces {
             // `fresh` says the name had nothing before this create, so
             // whatever is under it is this attempt's: delete it, whoever
             // chose the name.
-            if let Some(cid) = create_token.as_deref() {
+            let taken = matches!(
+                &e,
+                cua_sandbox_core::Error::Runtime(cua_sandbox_core::RuntimeError::AlreadyExists(_))
+            );
+            if let Some(cid) = create_token.as_deref().filter(|_| !taken) {
                 match self
                     .inner
                     .sandboxes
@@ -4027,6 +4052,19 @@ impl Spaces {
     /// forks a host makes for other machines
     /// (`CreateHostSpaceRequest.fork_source`) all end here.
     pub async fn fork_local(&self, source: &str, name: Option<String>) -> Result<SpaceInfo> {
+        self.fork_local_for(source, name, false).await
+    }
+
+    /// [`Spaces::fork_local`]; with `crosses_accounts` the fork is for
+    /// another account than the source's: it gets none of the source's
+    /// volume mounts, and an engine whose forks keep the source's
+    /// cua-spacesd token is refused (the source's owner could open the fork).
+    pub(crate) async fn fork_local_for(
+        &self,
+        source: &str,
+        name: Option<String>,
+        crosses_accounts: bool,
+    ) -> Result<SpaceInfo> {
         // A local Space's id (`local:<name>`) names its sandbox.
         let source = match SpaceId::parse(source) {
             Ok(SpaceId::Local { name }) => name,
@@ -4038,6 +4076,15 @@ impl Spaces {
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| format!("{source}-{}", random_suffix())),
         );
+        // The token its source answers to (a sandbox wins over a checkpoint).
+        let source_token = self.inner.sandboxes.recorded_env_token(source).or_else(|| {
+            let rec = self.inner.sandboxes.checkpoint_record(source)?;
+            rec.template
+                .extra
+                .get("env_token")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        });
         // A sandbox or checkpoint of that name wins; failing that, the name
         // may be a build's tag (or its key).
         let mut built_from: Option<String> = None;
@@ -4057,10 +4104,17 @@ impl Spaces {
             built_from = Some(source.to_string());
         }
         let token = sandbox.env_token();
+        if crosses_accounts && token.is_some() && token == source_token {
+            let refused = Err(Error::invalid(format!(
+                "{source} belongs to another account and its runtime gives a fork the same \
+                 access token, so it is not forked; create a new Space instead"
+            )));
+            return teardown_on_error(refused, "fork", &name, sandbox.delete()).await;
+        }
         let id = SpaceId::Local { name: name.clone() };
         // A fork mounts what its source does (its guest memory still has the
         // source's mount; the volume is attached to the fork again).
-        if let Ok(mounts) = self.volume_mounts(&format!("local:{source}")) {
+        if !crosses_accounts && let Ok(mounts) = self.volume_mounts(&format!("local:{source}")) {
             self.expect_volumes(&id.to_string(), mounts);
         }
         let credential = Credential {

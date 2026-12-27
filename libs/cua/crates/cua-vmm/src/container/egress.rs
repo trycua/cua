@@ -260,7 +260,11 @@ pub(crate) fn tree_of_from(name: &str, k: Option<&Kept>) -> String {
     let tree = k
         .and_then(|k| k.tree.clone())
         .unwrap_or_else(|| name.to_string());
-    canonical_tree(&tree, |root| kept(root).and_then(|k| k.tree))
+    canonical_tree(&tree, |root| {
+        // The root names a file: only a real container name is looked up.
+        crate::types::validate_name(root).ok()?;
+        kept(root).and_then(|k| k.tree)
+    })
 }
 
 /// The tree `name` belongs to.
@@ -288,6 +292,26 @@ mod canonical_tree_tests {
         // A home made cold has no kept tree: its tree is its id, as before.
         assert_eq!(canonical_tree("local:cold", kept), "local:cold");
         assert_eq!(canonical_tree("not-a-space-id", kept), "not-a-space-id");
+    }
+
+    #[test]
+    fn a_tree_never_names_a_file_outside_the_kept_records() {
+        crate::host::temp_home();
+        let outside = super::dir().parent().unwrap().join("outside.json");
+        std::fs::create_dir_all(super::dir()).unwrap();
+        let kept = super::Kept {
+            tree: Some("theirs".into()),
+            ..Default::default()
+        };
+        std::fs::write(&outside, serde_json::to_vec(&kept).unwrap()).unwrap();
+        let member = super::Kept {
+            tree: Some("local:../outside".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::tree_of_from("member", Some(&member)),
+            "local:../outside"
+        );
     }
 }
 

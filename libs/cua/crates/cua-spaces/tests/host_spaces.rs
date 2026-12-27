@@ -3413,3 +3413,601 @@ async fn a_host_that_predates_sizes_gives_none() {
         .await;
     assert!(r.spaces.is_empty(), "{:?}", r.spaces);
 }
+
+// ---- Accounts sharing one host are kept apart ------------------------------
+
+/// Another editor of the host.
+fn carol() -> HostCaller {
+    HostCaller::from_metadata(Some(r#"{"account":"carol","role":"shared","via":"relay"}"#)).unwrap()
+}
+
+/// A create that needs no relay machine.
+fn routed(name: &str) -> pb::CreateHostSpaceRequest {
+    pb::CreateHostSpaceRequest {
+        image: "linux".into(),
+        routed: true,
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+/// The owner's own Space, made on the machine itself.
+async fn owners_space(f: &Fixture, name: &str) -> String {
+    f.spaces
+        .create(cua_spaces::SpaceCreate {
+            image: Some("linux".into()),
+            on: Some(cua_sandbox_core::placement::On::Local),
+            name: Some(name.into()),
+            wait: Some(true),
+            spacesd: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .ready()
+        .unwrap();
+    f.spaces
+        .sandboxes()
+        .recorded_env_token(name)
+        .expect("it has a token")
+}
+
+/// Refused as already existing, on this side and on the wire.
+#[track_caller]
+fn assert_taken(e: &cua_spaces::Error) {
+    assert!(e.to_string().contains("already exists"), "{e}");
+    assert_eq!(to_status(e).code(), tonic::Code::AlreadyExists, "{e}");
+}
+
+#[track_caller]
+fn assert_denied(e: &cua_spaces::Error) {
+    assert_eq!(e.tag(), "permission_denied", "{e}");
+}
+
+/// A create on the host never takes over what already has its name: not the
+/// owner's Space, not another editor's; its token is not handed out, and a
+/// create that fails never deletes it.
+#[tokio::test]
+async fn a_create_never_takes_over_or_deletes_a_space_of_its_name() {
+    let f = fixture(HostProfile::Spare).await;
+    let token = owners_space(&f, "prod").await;
+    let started = f.rt.started.lock().unwrap().len();
+
+    for name in ["prod", "Prod", " prod "] {
+        let e = f.server.create(&bob(), routed(name)).await.unwrap_err();
+        assert_taken(&e);
+    }
+    // One whose attach would fail and clean up after itself.
+    f.env.state.unadvertise(&["relay_attach"]);
+    let mut attach = f.register("bob-token", "space-bob00021").await;
+    attach.relay_url = "http://127.0.0.1:1".into();
+    let e = f
+        .server
+        .create(
+            &bob(),
+            pb::CreateHostSpaceRequest {
+                image: "linux".into(),
+                name: "prod".into(),
+                attach: Some(attach),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_taken(&e);
+    f.env.state.advertise(&["relay_attach"]);
+    // The owner's creates from another computer adopt nothing either.
+    assert_taken(&f.server.create(&ada(), routed("prod")).await.unwrap_err());
+
+    assert_eq!(f.rt.started.lock().unwrap().len(), started, "none started");
+    assert!(f.rt.deleted.lock().unwrap().is_empty(), "none deleted");
+    assert_eq!(f.rt.running.lock().unwrap().get("prod"), Some(&true));
+    assert_eq!(
+        f.spaces.sandboxes().recorded_env_token("prod"),
+        Some(token.clone())
+    );
+    assert!(provided::load_provided(&f.host_dir()).unwrap().is_empty());
+    // Bob is not its creator now.
+    assert!(f.server.delete(&bob(), "local:prod").await.is_err());
+    assert!(f.server.get(&bob()).await.unwrap().spaces.is_empty());
+
+    // A free name is a new Space, with a token of its own; the next editor
+    // cannot have that one either.
+    let own = f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    assert_eq!(own.local_space, "local:bobs-box");
+    assert_ne!(own.direct_token, token);
+    let e = f
+        .server
+        .create(&carol(), routed("bobs-box"))
+        .await
+        .unwrap_err();
+    assert_taken(&e);
+    assert!(f.rt.deleted.lock().unwrap().is_empty());
+}
+
+/// An instance the runtime has but nothing here recorded is not adopted, and
+/// a checkpoint's name is taken too.
+#[tokio::test]
+async fn a_create_refuses_the_name_of_an_unrecorded_sandbox_or_a_checkpoint() {
+    let f = fixture(HostProfile::Spare).await;
+    f.rt.running.lock().unwrap().insert("stray".into(), true);
+    assert_taken(&f.server.create(&bob(), routed("stray")).await.unwrap_err());
+    owners_space(&f, "prod").await;
+    f.spaces
+        .sandboxes()
+        .checkpoint("prod", "base")
+        .await
+        .unwrap();
+    assert_taken(&f.server.create(&bob(), routed("base")).await.unwrap_err());
+    assert!(f.rt.deleted.lock().unwrap().is_empty());
+    assert_eq!(f.rt.running.lock().unwrap().get("stray"), Some(&true));
+}
+
+/// A failed create still removes what it made itself, and only that.
+#[tokio::test]
+async fn a_failed_create_removes_only_its_own_space() {
+    let f = fixture(HostProfile::Spare).await;
+    owners_space(&f, "prod").await;
+    f.env.state.unadvertise(&["relay_attach"]);
+    let attach = f.register("bob-token", "space-bob00022").await;
+    f.server
+        .create(
+            &bob(),
+            pb::CreateHostSpaceRequest {
+                image: "linux".into(),
+                name: "bobs-box".into(),
+                attach: Some(attach),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(*f.rt.deleted.lock().unwrap(), vec!["bobs-box".to_string()]);
+    assert_eq!(f.rt.running.lock().unwrap().get("prod"), Some(&true));
+}
+
+/// Asked again with the same key by the same account, a create answers with
+/// the Space it made; the key is worth nothing to another account, nor for
+/// another name.
+#[tokio::test]
+async fn a_repeated_create_returns_its_space_to_its_account_only() {
+    let f = fixture(HostProfile::Spare).await;
+    let ask = |name: &str| pb::CreateHostSpaceRequest {
+        create_key: "create-0001".into(),
+        ..routed(name)
+    };
+    let first = f.server.create(&bob(), ask("bobs-box")).await.unwrap();
+    let again = f.server.create(&bob(), ask("bobs-box")).await.unwrap();
+    assert_eq!(again.local_space, first.local_space);
+    assert_eq!(again.direct_token, first.direct_token);
+    assert_eq!(again.direct_port, first.direct_port);
+    assert_eq!(f.rt.started.lock().unwrap().len(), 1);
+    assert_taken(&f.server.create(&bob(), ask("other")).await.unwrap_err());
+    assert_taken(
+        &f.server
+            .create(&bob(), routed("bobs-box"))
+            .await
+            .unwrap_err(),
+    );
+    assert_taken(
+        &f.server
+            .create(&carol(), ask("bobs-box"))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(provided::load_provided(&f.host_dir()).unwrap().len(), 1);
+    // Once it is deleted the key makes a new one.
+    f.server.delete(&bob(), "local:bobs-box").await.unwrap();
+    let new = f.server.create(&bob(), ask("bobs-box")).await.unwrap();
+    assert_ne!(new.direct_token, first.direct_token);
+}
+
+/// Of two creates of one name at once, one makes it and the other is refused
+/// without touching it; and nobody cancels another account's create.
+#[tokio::test]
+async fn a_create_in_flight_holds_its_name_and_only_its_account_cancels_it() {
+    let f = fixture(HostProfile::Spare).await;
+    f.rt.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    let server = f.server.clone();
+    let create = tokio::spawn(async move { server.create(&bob(), routed("busy")).await });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while f.rt.running.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "never started");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_taken(&f.server.create(&carol(), routed("busy")).await.unwrap_err());
+    for what in ["busy", "local:busy"] {
+        let m = f.server.cancel(&carol(), what).await.unwrap();
+        assert!(m.contains("No create"), "{m}");
+    }
+    assert!(f.rt.running.lock().unwrap().contains_key("busy"));
+    let m = f.server.cancel(&bob(), "local:busy").await.unwrap();
+    assert!(m.starts_with("Cancelled"), "{m}");
+    assert_eq!(create.await.unwrap().unwrap_err().tag(), "cancelled");
+    assert!(f.rt.running.lock().unwrap().is_empty());
+}
+
+/// An editor forks its own Spaces and the checkpoints it took, never the
+/// owner's or another editor's; the owner forks any.
+#[tokio::test]
+async fn an_editor_forks_only_what_is_its_own() {
+    let f = fixture(HostProfile::Spare).await;
+    let room = HostSettingsChange {
+        max_spaces: Some(12),
+        ..Default::default()
+    };
+    configure(&f, room).await;
+    owners_space(&f, "prod").await;
+    let sandboxes = f.spaces.sandboxes();
+    sandboxes.checkpoint("prod", "golden").await.unwrap();
+    let adas = f.server.create(&ada(), routed("adas-box")).await.unwrap();
+    let carols = f
+        .server
+        .create(&carol(), routed("carols-box"))
+        .await
+        .unwrap();
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    let snap = |space: &str, name: &str| pb::CreateHostSnapshotRequest {
+        space: space.into(),
+        name: name.into(),
+        pin: false,
+    };
+    f.server
+        .snapshot_create(&carol(), snap(&carols.local_space, "carols"))
+        .await
+        .unwrap();
+    f.server
+        .snapshot_create(&bob(), snap("local:bobs-box", "bobs"))
+        .await
+        .unwrap();
+
+    let fork = |source: &str, name: &str| pb::CreateHostSpaceRequest {
+        image: String::new(),
+        fork_source: source.into(),
+        ..routed(name)
+    };
+    let before: Vec<String> = f.rt.running.lock().unwrap().keys().cloned().collect();
+    for source in [
+        "prod",
+        "local:prod",
+        " local:prod ",
+        "golden",
+        "local:golden",
+        &adas.local_space,
+        &carols.local_space,
+        "carols",
+        "build-0123456789ab",
+        "nothing-here",
+    ] {
+        let e = f
+            .server
+            .create(&bob(), fork(source, "loot"))
+            .await
+            .unwrap_err();
+        assert_denied(&e);
+    }
+    let after: Vec<String> = f.rt.running.lock().unwrap().keys().cloned().collect();
+    assert_eq!(before, after, "nothing was made");
+
+    // Its own.
+    let a = f
+        .server
+        .create(&bob(), fork("local:bobs-box", "bobs-copy"))
+        .await
+        .unwrap();
+    assert_eq!(a.local_space, "local:bobs-copy");
+    let b = f.server.create(&bob(), fork("bobs", "")).await.unwrap();
+    assert!(b.local_space.starts_with("local:bobs-"), "{b:?}");
+    // The owner's.
+    for (source, name) in [("prod", "o1"), ("golden", "o2")] {
+        f.server.create(&ada(), fork(source, name)).await.unwrap();
+    }
+    // A fork takes no name that is taken, either.
+    assert_taken(
+        &f.server
+            .create(&bob(), fork("bobs", "prod"))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(f.rt.running.lock().unwrap().get("prod"), Some(&true));
+}
+
+/// A checkpoint someone else takes later under a name an editor once used is
+/// not that editor's.
+#[tokio::test]
+async fn a_checkpoint_name_used_again_is_not_its_earlier_takers() {
+    let f = fixture(HostProfile::Spare).await;
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    f.server
+        .snapshot_create(
+            &bob(),
+            pb::CreateHostSnapshotRequest {
+                space: "local:bobs-box".into(),
+                name: "base".into(),
+                pin: false,
+            },
+        )
+        .await
+        .unwrap();
+    // The owner removes it on the machine and takes its own.
+    f.spaces
+        .sandboxes()
+        .delete_checkpoint("base")
+        .await
+        .unwrap();
+    owners_space(&f, "prod").await;
+    f.spaces
+        .sandboxes()
+        .checkpoint("prod", "base")
+        .await
+        .unwrap();
+    assert!(
+        f.server
+            .snapshots_list(&bob())
+            .await
+            .unwrap()
+            .snapshots
+            .is_empty()
+    );
+    let e = f
+        .server
+        .create(
+            &bob(),
+            pb::CreateHostSpaceRequest {
+                fork_source: "base".into(),
+                ..routed("loot")
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_denied(&e);
+    let e = f
+        .server
+        .snapshot_delete(
+            &bob(),
+            pb::DeleteHostSnapshotRequest {
+                name: "base".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_denied(&e);
+}
+
+/// A fork for another account than its source's: with a runtime whose forks
+/// keep the source's token it is refused and removed, not handed out.
+#[tokio::test]
+async fn a_fork_across_accounts_never_shares_a_token() {
+    let f = fixture(HostProfile::Spare).await;
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    let e = f
+        .server
+        .create(
+            &ada(),
+            pb::CreateHostSpaceRequest {
+                fork_source: "local:bobs-box".into(),
+                ..routed("adas-copy")
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("same access token"), "{e}");
+    let running = f.rt.running.lock().unwrap().clone();
+    assert!(!running.contains_key("adas-copy"), "{running:?}");
+    assert_eq!(running.get("bobs-box"), Some(&true));
+}
+
+/// An editor creates from registry images only: nothing that names what is on
+/// this host.
+#[tokio::test]
+async fn an_editor_creates_from_registry_images_only() {
+    let f = fixture(HostProfile::Spare).await;
+    owners_space(&f, "prod").await;
+    f.spaces
+        .sandboxes()
+        .checkpoint("prod", "golden")
+        .await
+        .unwrap();
+    let before = f.rt.started.lock().unwrap().len();
+    let ask = |image: &str| pb::CreateHostSpaceRequest {
+        image: image.into(),
+        ..routed("loot")
+    };
+    for image in [
+        "checkpoint:golden",
+        "container:cua-vmm/checkpoint:golden",
+        "docker:cua-vmm/checkpoint:golden",
+        "cua-vmm/checkpoint:golden",
+        "docker.io/cua-vmm/checkpoint:golden",
+        "cua-vmm/build:cua-b-0123",
+        "cua-vmm/prepared:warm-1",
+        "disk:/var/lib/images/a.qcow2",
+        "DISK:/var/lib/images/a.qcow2",
+        "vm:/var/lib/images/a.raw",
+        "local:prod",
+        "lume:prod",
+        "/etc/hosts",
+        "./a.qcow2",
+        "../a.img",
+        "~/a.iso",
+        "file:///etc/hosts",
+        "ghcr.io/x/a.qcow2",
+        "localhost:5000/a:1",
+        "127.0.0.1:5000/a:1",
+        "sha256:0123456789abcdef",
+    ] {
+        let e = f.server.create(&bob(), ask(image)).await.unwrap_err();
+        assert_eq!(e.tag(), "permission_denied", "{image}: {e}");
+    }
+    assert_eq!(f.rt.started.lock().unwrap().len(), before);
+
+    let started = |f: &Fixture| f.rt.started.lock().unwrap().last().unwrap().image.clone();
+    for (n, (image, runs)) in [
+        ("ghcr.io/acme/tool:1", "ghcr.io/acme/tool:1"),
+        ("ubuntu:24.04", "docker.io/library/ubuntu:24.04"),
+        // An image id on this host is not one: it is a name on Docker Hub.
+        ("deadbeef", "docker.io/library/deadbeef"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("bob-{n}");
+        f.server
+            .create(
+                &bob(),
+                pb::CreateHostSpaceRequest {
+                    name: name.clone(),
+                    ..ask(image)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(started(&f).starts_with(runs), "{image}: {}", started(&f));
+        f.server
+            .delete(&bob(), &format!("local:{name}"))
+            .await
+            .unwrap();
+    }
+    // The owner names what this host has.
+    f.server
+        .create(
+            &ada(),
+            pb::CreateHostSpaceRequest {
+                name: "adas".into(),
+                ..ask("container:cua-vmm/checkpoint:golden")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(started(&f), "container:cua-vmm/checkpoint:golden");
+}
+
+/// An editor sees the checkpoints it took, not the owner's or another
+/// editor's, in the list and in the host's status.
+#[tokio::test]
+async fn an_editor_lists_only_the_checkpoints_it_took() {
+    let f = fixture(HostProfile::Spare).await;
+    owners_space(&f, "prod").await;
+    f.spaces
+        .sandboxes()
+        .checkpoint("prod", "golden")
+        .await
+        .unwrap();
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    f.server
+        .snapshot_create(
+            &bob(),
+            pb::CreateHostSnapshotRequest {
+                space: "local:bobs-box".into(),
+                name: "bobs".into(),
+                pin: false,
+            },
+        )
+        .await
+        .unwrap();
+    for (who, want) in [
+        (ada(), vec!["bobs", "golden"]),
+        (bob(), vec!["bobs"]),
+        (carol(), vec![]),
+    ] {
+        let listed = f.server.snapshots_list(&who).await.unwrap();
+        let mut names: Vec<_> = listed.snapshots.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, want, "{}", who.account);
+        let node = f.server.get(&who).await.unwrap().node.expect("status");
+        let mut names: Vec<_> = node.snapshots.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, want, "{}", who.account);
+    }
+}
+
+/// An editor's Space joins the network of its own Spaces only: never a tree
+/// the owner or another editor has members in, however it is named.
+#[tokio::test]
+async fn an_editor_joins_only_its_own_trees() {
+    let f = fixture(HostProfile::Spare).await;
+    let room = HostSettingsChange {
+        max_spaces: Some(12),
+        ..Default::default()
+    };
+    configure(&f, room).await;
+    owners_space(&f, "prod").await;
+    f.server.create(&ada(), routed("adas-box")).await.unwrap();
+    f.server
+        .create(&carol(), routed("carols-box"))
+        .await
+        .unwrap();
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+    let join = |tree: &str, name: &str| pb::CreateHostSpaceRequest {
+        tree: tree.into(),
+        ..routed(name)
+    };
+    let here = cua_vmm::tree::overlay_id();
+    let before = f.rt.started.lock().unwrap().len();
+    for tree in [
+        "local:prod".to_string(),
+        " local:prod ".into(),
+        "local:adas-box".into(),
+        "local:carols-box".into(),
+        "local:not-there".into(),
+        "local:../prod".into(),
+        "prod".into(),
+        "cua-pool-1".into(),
+        format!("{here}/local:prod"),
+        format!("{here}/local:carols-box"),
+        format!("{here}/{here}/local:prod"),
+        "somewhere/local:prod".into(),
+    ] {
+        let e = f
+            .server
+            .create(&bob(), join(&tree, "spy"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.tag(), "permission_denied", "{tree}: {e}");
+    }
+    assert_eq!(f.rt.started.lock().unwrap().len(), before);
+
+    let tree_of = |f: &Fixture| f.rt.started.lock().unwrap().last().unwrap().tree.clone();
+    // Its own Space's, and one of its own computer's.
+    f.server
+        .create(&bob(), join("local:bobs-box", "bobs-child"))
+        .await
+        .unwrap();
+    assert_eq!(tree_of(&f).as_deref(), Some("local:bobs-box"));
+    let away = "00112233445566aa/local:app";
+    f.server
+        .create(&bob(), join(away, "bobs-member"))
+        .await
+        .unwrap();
+    assert_eq!(tree_of(&f).as_deref(), Some(away));
+    f.server
+        .create(&bob(), join("local:bobs-member", "bobs-other"))
+        .await
+        .unwrap();
+    assert_eq!(
+        tree_of(&f).as_deref(),
+        Some(away),
+        "its tree, not a new one"
+    );
+    // Which is bob's now: nobody else joins it, nor finds themselves in it.
+    for who in [carol(), ada()] {
+        let e = f.server.create(&who, join(away, "spy")).await.unwrap_err();
+        assert_denied(&e);
+    }
+    // The owner joins its own.
+    f.server
+        .create(&ada(), join("local:prod", "prod-child"))
+        .await
+        .unwrap();
+    assert_eq!(tree_of(&f).as_deref(), Some("local:prod"));
+    // The network outlives its first Space while others are on it: that name
+    // is not free for another account.
+    f.spaces.delete("local:bobs-box").await.unwrap();
+    assert_taken(
+        &f.server
+            .create(&carol(), routed("bobs-box"))
+            .await
+            .unwrap_err(),
+    );
+    f.server.create(&bob(), routed("bobs-box")).await.unwrap();
+}

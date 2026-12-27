@@ -6,10 +6,12 @@ import hashlib
 import logging
 import os
 import platform
+import re
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
+from typing import Any, Optional
 
 import httpx
 from cua_sandbox._paths import cua_home
@@ -29,8 +31,49 @@ WIMLIB_SHA256 = "2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d26
 WIMLIB_DIR = cua_home() / "cua-sandbox" / "wimlib"
 
 
+_QEMU_ARCH_ALIASES: dict[str, str] = {
+    "arm64": "aarch64",
+    "arm64e": "aarch64",
+    "aarch64": "aarch64",
+    "amd64": "x86_64",
+    "x86-64": "x86_64",
+    "x64": "x86_64",
+    "x86_64": "x86_64",
+}
+
+
+_QEMU_ARCH_RE = re.compile(r"[a-z0-9_]+")
+
+
+def normalize_qemu_arch(arch: str) -> str:
+    """Normalize common CPU architecture aliases to QEMU's ``qemu-system-*`` suffix.
+
+    The result names a binary and is part of a shell command under WSL2, so
+    anything but a plain identifier raises ``ValueError``.
+    """
+    if not isinstance(arch, str):
+        raise ValueError(f"QEMU arch must be a string, got {arch!r}")
+    key = arch.strip().lower()
+    key = _QEMU_ARCH_ALIASES.get(key, key)
+    if not _QEMU_ARCH_RE.fullmatch(key):
+        raise ValueError(
+            f"Invalid QEMU arch {arch!r}: expected a name such as 'aarch64' or 'x86_64'"
+        )
+    return key
+
+
+def optional_qemu_arch(arch: Any) -> Optional[str]:
+    """Normalize *arch*, or return ``None`` when it is unset (``None`` or blank)."""
+    if arch is None or (isinstance(arch, str) and not arch.strip()):
+        return None
+    return normalize_qemu_arch(arch)
+
+
 def qemu_bin(arch: str = "x86_64") -> str:
     """Return the path to qemu-system-{arch}, installing if needed on Windows.
+
+    Common architecture aliases (such as ``arm64`` -> ``aarch64`` and
+    ``amd64`` -> ``x86_64``) are normalized before probing.
 
     Resolution order:
       1. Already on PATH → use it
@@ -39,7 +82,7 @@ def qemu_bin(arch: str = "x86_64") -> str:
       4. Windows only: download portable zip → extract → use it
       5. Raise RuntimeError with install instructions
     """
-    binary = f"qemu-system-{arch}"
+    binary = f"qemu-system-{normalize_qemu_arch(arch)}"
 
     # 1. On PATH
     found = shutil.which(binary)

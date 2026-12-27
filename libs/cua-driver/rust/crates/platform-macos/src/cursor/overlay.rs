@@ -98,18 +98,61 @@ const ORDERED_IN: u64 = 2;
 /// Space switches invalidate confirmed pin checks even when `DesktopState`
 /// window/focus epochs do not advance.
 static SPACE_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Monotonic counter bumped on every explicit [`request_repin`] call so an
-/// in-flight pin resolution started before the request cannot record a stale
-/// confirmed pin afterward.
+/// Monotonic counter bumped on `NSWorkspace` lifecycle notifications
+/// (deactivate, hide, unhide, terminate, session active/resign) that can alter
+/// `frontmost_pid` or the layer-0 stack without emitting an activation or
+/// Space-change notification.
+static WORKSPACE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Set after [`install_activation_repin_observer`] finishes registering every
+/// `NSWorkspace` observer and bumping the startup epochs so pins resolved
+/// during startup cannot be confirmed before observers are active.
+static WORKSPACE_OBSERVERS_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Monotonic counter bumped on every [`request_repin`] call (including when
+/// `Dispatch::draw_cursor()` is false), on global mouse-down events, and on
+/// [`invalidate_confirmed_pin`] so an in-flight pin resolution started before
+/// the transition cannot record a stale confirmed pin afterward.
 static REPIN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded safety TTL for a confirmed overlay pin (matching
+/// `FRONTMOST_PID_CACHE_TTL` and `PRIMED_KEY_WINDOWS_TTL`), so an
+/// already-frontmost target that self-raises under targeted event delivery
+/// without emitting an AX, workspace, or global mouse-down notification is
+/// re-verified on the next command.
+const CONFIRMED_PIN_TTL: Duration = Duration::from_secs(10);
+
+const WORKSPACE_LIFECYCLE_INVALIDATION_NOTIFICATIONS: &[&str] = &[
+    "NSWorkspaceDidDeactivateApplicationNotification",
+    "NSWorkspaceDidHideApplicationNotification",
+    "NSWorkspaceDidUnhideApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceSessionDidBecomeActiveNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
+];
 
 /// Structural/lifecycle epochs that must remain unchanged for a confirmed
 /// overlay pin to stay valid without re-scanning `CGWindowListCopyWindowInfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PinEpochs {
+    target_pid: u32,
+    observer_generation: u64,
     windows_epoch: u64,
     focus_epoch: u64,
     space_epoch: u64,
+    workspace_epoch: u64,
+    repin_epoch: u64,
+    surface_generation: u64,
+    order_epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinEpochSample {
+    desktop_connected: bool,
+    workspace_observers_installed: bool,
+    stacking_observer: Option<(u32, u64)>,
+    windows_epoch: u64,
+    focus_epoch: u64,
+    space_epoch: u64,
+    workspace_epoch: u64,
     repin_epoch: u64,
     surface_generation: u64,
     order_epoch: u64,
@@ -119,37 +162,64 @@ struct PinEpochs {
 struct ConfirmedPin {
     wid: u64,
     epochs: PinEpochs,
+    confirmed_at: Instant,
 }
 
 static CONFIRMED_PIN: Mutex<Option<ConfirmedPin>> = Mutex::new(None);
 
-fn sample_pin_epochs_from(
-    desktop_connected: bool,
-    windows_epoch: u64,
-    focus_epoch: u64,
-    space_epoch: u64,
-    repin_epoch: u64,
+fn sample_pin_epochs_from(sample: PinEpochSample) -> Option<PinEpochs> {
+    if !sample.desktop_connected || !sample.workspace_observers_installed {
+        return None;
+    }
+    let (target_pid, observer_generation) = sample.stacking_observer?;
+    if target_pid == 0 {
+        return None;
+    }
+    Some(PinEpochs {
+        target_pid,
+        observer_generation,
+        windows_epoch: sample.windows_epoch,
+        focus_epoch: sample.focus_epoch,
+        space_epoch: sample.space_epoch,
+        workspace_epoch: sample.workspace_epoch,
+        repin_epoch: sample.repin_epoch,
+        surface_generation: sample.surface_generation,
+        order_epoch: sample.order_epoch,
+    })
+}
+
+fn sample_pin_epochs_for_observer(
+    stacking_observer: Option<(u32, u64)>,
     surface_generation: u64,
     order_epoch: u64,
 ) -> Option<PinEpochs> {
-    desktop_connected.then_some(PinEpochs {
-        windows_epoch,
-        focus_epoch,
-        space_epoch,
-        repin_epoch,
+    let workspace_observers_installed = WORKSPACE_OBSERVERS_INSTALLED.load(Ordering::Acquire);
+    if !workspace_observers_installed || stacking_observer.is_none() {
+        return None;
+    }
+    let snap = cua_driver_core::desktop_state::desktop().snapshot();
+    sample_pin_epochs_from(PinEpochSample {
+        desktop_connected: snap.connected,
+        workspace_observers_installed,
+        stacking_observer,
+        windows_epoch: snap.windows_epoch,
+        focus_epoch: snap.focus_epoch,
+        space_epoch: SPACE_EPOCH.load(Ordering::Acquire),
+        workspace_epoch: WORKSPACE_EPOCH.load(Ordering::Acquire),
+        repin_epoch: REPIN_EPOCH.load(Ordering::Acquire),
         surface_generation,
         order_epoch,
     })
 }
 
-fn sample_pin_epochs(surface_generation: u64, order_epoch: u64) -> Option<PinEpochs> {
-    let snap = cua_driver_core::desktop_state::desktop().snapshot();
-    sample_pin_epochs_from(
-        snap.connected,
-        snap.windows_epoch,
-        snap.focus_epoch,
-        SPACE_EPOCH.load(Ordering::Acquire),
-        REPIN_EPOCH.load(Ordering::Acquire),
+fn sample_pin_epochs_for_pid(
+    target_pid: u32,
+    surface_generation: u64,
+    order_epoch: u64,
+) -> Option<PinEpochs> {
+    let observer_generation = crate::events::active_stacking_observer_generation(target_pid)?;
+    sample_pin_epochs_for_observer(
+        Some((target_pid, observer_generation)),
         surface_generation,
         order_epoch,
     )
@@ -178,53 +248,139 @@ fn clear_confirmed_pin_if(expected: ConfirmedPin) {
     clear_confirmed_pin_if_in(&CONFIRMED_PIN, expected);
 }
 
+fn invalidate_confirmed_pin_in(repin_epoch: &AtomicU64, confirmed: &Mutex<Option<ConfirmedPin>>) {
+    // Advance the epoch before clearing so a concurrent confirmation check
+    // cannot observe the old epoch after the clear.
+    repin_epoch.fetch_add(1, Ordering::AcqRel);
+    clear_confirmed_pin_in(confirmed);
+}
+
+/// Invalidate any confirmed overlay pin without waking the render loop. Safe
+/// to call from `CFRunLoopGetMain()` (no IPC, strict leaf mutex).
+pub(crate) fn invalidate_confirmed_pin() {
+    invalidate_confirmed_pin_in(&REPIN_EPOCH, &CONFIRMED_PIN);
+}
+
+fn expected_epochs_for_target(
+    wid: u64,
+    order: PinOrder,
+    is_promoted: bool,
+    target_pid: Option<u32>,
+    epochs_before: Option<PinEpochs>,
+) -> Option<(u32, PinEpochs)> {
+    // Only confirm direct `PinOrder::Above` pins for the requested window:
+    // `PinOrder::Below` is anchored to an unwatched frontmost application.
+    if wid == 0 || is_promoted {
+        return None;
+    }
+    match order {
+        PinOrder::Above { target_wid, .. } if target_wid == wid => {}
+        PinOrder::Above { .. } | PinOrder::Below { .. } => return None,
+    }
+    let pid = target_pid.filter(|&pid| pid != 0)?;
+    let epochs = epochs_before.filter(|epochs| epochs.target_pid == pid)?;
+    Some((pid, epochs))
+}
+
 fn maybe_confirm_pin_in(
     slot: &Mutex<Option<ConfirmedPin>>,
     wid: u64,
     expected: Option<PinEpochs>,
     current: Option<PinEpochs>,
-    current_surface_gen: u64,
-    current_order_epoch: u64,
     settled_ordered_in: bool,
+    confirmed_at: Instant,
 ) -> bool {
     let Some(epochs) = expected else {
         return false;
     };
-    if wid == 0
-        || !settled_ordered_in
-        || epochs.surface_generation != current_surface_gen
-        || epochs.order_epoch != current_order_epoch
-        || current != Some(epochs)
-    {
+    if wid == 0 || !settled_ordered_in || current != Some(epochs) {
         return false;
     }
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ConfirmedPin { wid, epochs });
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ConfirmedPin {
+        wid,
+        epochs,
+        confirmed_at,
+    });
     true
 }
 
-fn maybe_confirm_pin(
+#[allow(clippy::too_many_arguments)]
+fn update_confirmed_pin_for_action_in(
+    slot: &Mutex<Option<ConfirmedPin>>,
     wid: u64,
-    expected: Option<PinEpochs>,
-    surface_generation: u64,
-    order_epoch: u64,
+    action: &ResolvedPinAction,
+    target_pid: Option<u32>,
+    epochs_before: Option<PinEpochs>,
+    sample_current: impl FnOnce(u32) -> Option<PinEpochs>,
+    settled_ordered_in: bool,
+    confirmed_at: Instant,
+) -> bool {
+    match action {
+        ResolvedPinAction::AlreadyOrdered { order, promoted } => {
+            if let Some((pid, expected)) = expected_epochs_for_target(
+                wid,
+                *order,
+                promoted.is_some(),
+                target_pid,
+                epochs_before,
+            ) {
+                maybe_confirm_pin_in(
+                    slot,
+                    wid,
+                    Some(expected),
+                    sample_current(pid),
+                    settled_ordered_in,
+                    confirmed_at,
+                )
+            } else {
+                clear_confirmed_pin_in(slot);
+                false
+            }
+        }
+        ResolvedPinAction::Order { .. }
+        | ResolvedPinAction::RaiseUnpinned { .. }
+        | ResolvedPinAction::Skip => {
+            clear_confirmed_pin_in(slot);
+            false
+        }
+    }
+}
+
+fn update_confirmed_pin_for_action(
+    wid: u64,
+    action: &ResolvedPinAction,
+    target_pid: Option<u32>,
+    epochs_before: Option<PinEpochs>,
+    confirmed_at: Instant,
 ) {
-    let current = sample_pin_epochs(surface_generation, order_epoch);
-    let _ = maybe_confirm_pin_in(
+    let _ = update_confirmed_pin_for_action_in(
         &CONFIRMED_PIN,
         wid,
-        expected,
-        current,
-        SURFACE_GENERATION.load(Ordering::Acquire),
-        OVERLAY_ORDER_EPOCH.load(Ordering::Acquire),
+        action,
+        target_pid,
+        epochs_before,
+        |pid| {
+            sample_pin_epochs_for_pid(
+                pid,
+                SURFACE_GENERATION.load(Ordering::Acquire),
+                OVERLAY_ORDER_EPOCH.load(Ordering::Acquire),
+            )
+        },
         order_state() == ORDERED_IN,
+        confirmed_at,
     );
 }
 
+fn advance_order_epoch_in(order_epoch: &AtomicU64, confirmed: &Mutex<Option<ConfirmedPin>>) -> u64 {
+    // Advance the epoch before clearing so a concurrent confirmation check
+    // cannot observe the old epoch after the clear.
+    let next = order_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    clear_confirmed_pin_in(confirmed);
+    next
+}
+
 fn advance_order_epoch() -> u64 {
-    clear_confirmed_pin();
-    OVERLAY_ORDER_EPOCH
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1)
+    advance_order_epoch_in(&OVERLAY_ORDER_EPOCH, &CONFIRMED_PIN)
 }
 
 /// Wake the overlay render loop after a CoreGraphics display reconfiguration so
@@ -256,15 +412,32 @@ fn settle_show(request: Option<u64>, ordered: bool) {
     settle_show_in(&OVERLAY_ORDER, request, ordered);
 }
 
+fn request_repin_with(
+    draw_cursor: bool,
+    repin_epoch: &AtomicU64,
+    confirmed: &Mutex<Option<ConfirmedPin>>,
+    ask_repin: impl FnOnce(),
+) {
+    // Always bump `REPIN_EPOCH` and clear `CONFIRMED_PIN` before checking
+    // `draw_cursor`: a `DesktopMode::Foreground` call can raise a window over
+    // an already-visible overlay from another session or an explicit cursor.
+    invalidate_confirmed_pin_in(repin_epoch, confirmed);
+    if !draw_cursor {
+        return;
+    }
+    ask_repin();
+}
+
 /// Re-order the overlay above its pinned window. Call after raising a window
 /// for input: the raise puts it over the normal-level overlay, and a resting
 /// cursor's parked render loop would otherwise leave it covered.
 pub(crate) fn request_repin() {
-    if !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
-        return;
-    }
-    REPIN_EPOCH.fetch_add(1, Ordering::AcqRel);
-    OVERLAY.ask(&OVERLAY.repin);
+    request_repin_with(
+        cua_driver_core::desktop_state::Dispatch::draw_cursor(),
+        &REPIN_EPOCH,
+        &CONFIRMED_PIN,
+        || OVERLAY.ask(&OVERLAY.repin),
+    );
 }
 
 fn on_active_space_changed_in(
@@ -279,6 +452,41 @@ fn on_active_space_changed_in(
 
 fn on_active_space_changed() {
     on_active_space_changed_in(&SPACE_EPOCH, &CONFIRMED_PIN, request_repin);
+}
+
+fn on_workspace_lifecycle_changed_in(
+    workspace_epoch: &AtomicU64,
+    confirmed: &Mutex<Option<ConfirmedPin>>,
+    invalidate_frontmost: impl FnOnce(),
+) {
+    // Invalidate `frontmost_pid_cache` first because
+    // `apps::ensure_frontmost_pid_observer` listens on its own serial
+    // `NSOperationQueue` and may run after this block.
+    invalidate_frontmost();
+    workspace_epoch.fetch_add(1, Ordering::AcqRel);
+    clear_confirmed_pin_in(confirmed);
+}
+
+fn on_workspace_lifecycle_changed() {
+    on_workspace_lifecycle_changed_in(
+        &WORKSPACE_EPOCH,
+        &CONFIRMED_PIN,
+        crate::apps::invalidate_frontmost_pid_cache,
+    );
+}
+
+fn mark_workspace_observers_installed_in(
+    installed: &AtomicBool,
+    space_epoch: &AtomicU64,
+    workspace_epoch: &AtomicU64,
+    repin_epoch: &AtomicU64,
+    confirmed: &Mutex<Option<ConfirmedPin>>,
+) {
+    space_epoch.fetch_add(1, Ordering::AcqRel);
+    workspace_epoch.fetch_add(1, Ordering::AcqRel);
+    repin_epoch.fetch_add(1, Ordering::AcqRel);
+    clear_confirmed_pin_in(confirmed);
+    installed.store(true, Ordering::Release);
 }
 
 /// Re-order the overlay when the active application actually changes.
@@ -306,11 +514,10 @@ fn repin_on_application_activation(activated_pid: i32, own_pid: i32) {
     }
 }
 
-/// Observe `NSWorkspaceDidActivateApplicationNotification` and
-/// `NSWorkspaceActiveSpaceDidChangeNotification` for the process lifetime.
-/// Both blocks run on a private serial background queue, so they need no
-/// running main run loop, and `request_repin` / `on_active_space_changed` are
-/// thread-safe.
+/// Observe `NSWorkspace` activation, Space-change, and lifecycle notifications
+/// (`WORKSPACE_LIFECYCLE_INVALIDATION_NOTIFICATIONS`) for the process
+/// lifetime. All blocks run on a private serial background queue, so they need
+/// no running main run loop, and every handler is thread-safe.
 fn install_activation_repin_observer() {
     use block2::RcBlock;
     use objc2::msg_send;
@@ -319,18 +526,20 @@ fn install_activation_repin_observer() {
         NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
         NSWorkspaceDidActivateApplicationNotification,
     };
-    use objc2_foundation::{NSNotification, NSOperationQueue};
+    use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
 
     let own_pid = std::process::id() as i32;
     let block = RcBlock::new(move |note: NonNull<NSNotification>| {
         // SAFETY: AppKit lends the notification for the duration of the block.
         let note = unsafe { note.as_ref() };
         let Some(info) = (unsafe { note.userInfo() }) else {
+            on_workspace_lifecycle_changed();
             return;
         };
         let app: *mut AnyObject =
             unsafe { msg_send![&*info, objectForKey: NSWorkspaceApplicationKey] };
         if app.is_null() {
+            on_workspace_lifecycle_changed();
             return;
         }
         let pid: i32 = unsafe { msg_send![app, processIdentifier] };
@@ -338,6 +547,9 @@ fn install_activation_repin_observer() {
     });
     let space_block = RcBlock::new(|_note: NonNull<NSNotification>| {
         on_active_space_changed();
+    });
+    let lifecycle_block = RcBlock::new(|_note: NonNull<NSNotification>| {
+        on_workspace_lifecycle_changed();
     });
     unsafe {
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -355,11 +567,31 @@ fn install_activation_repin_observer() {
             Some(&queue),
             &space_block,
         );
+        for &name in WORKSPACE_LIFECYCLE_INVALIDATION_NOTIFICATIONS {
+            let ns_name = NSString::from_str(name);
+            let lifecycle_token = center.addObserverForName_object_queue_usingBlock(
+                Some(&ns_name),
+                None,
+                Some(&queue),
+                &lifecycle_block,
+            );
+            std::mem::forget(lifecycle_token);
+        }
         // Process-lifetime observers: never torn down.
         std::mem::forget(token);
         std::mem::forget(space_token);
         std::mem::forget(queue);
     }
+    // Bump epochs, clear any prior confirmation, and flip installed only after
+    // every observer is registered so transitions during startup cannot leave
+    // a stale confirmation behind.
+    mark_workspace_observers_installed_in(
+        &WORKSPACE_OBSERVERS_INSTALLED,
+        &SPACE_EPOCH,
+        &WORKSPACE_EPOCH,
+        &REPIN_EPOCH,
+        &CONFIRMED_PIN,
+    );
 }
 
 /// Serialises tests that read or clear the process-wide repin request.
@@ -1069,7 +1301,8 @@ enum PinConfirmation {
     /// `pinned_wid` and every current epoch.
     Confirmed,
     /// A pin was confirmed for `pinned_wid` at an earlier epoch and at least
-    /// one window-list, focus, space, repin, surface, or order epoch changed.
+    /// one observer, window-list, focus, space, workspace, repin, surface, or
+    /// order epoch changed.
     EpochChanged,
 }
 
@@ -1078,6 +1311,8 @@ fn classify_pin_confirmation(
     confirmed: Option<ConfirmedPin>,
     pinned_wid: Option<u64>,
     current_epochs: Option<PinEpochs>,
+    now: Instant,
+    ttl: Duration,
 ) -> PinConfirmation {
     if !settled_ordered_in {
         return PinConfirmation::Unconfirmed;
@@ -1089,11 +1324,13 @@ fn classify_pin_confirmation(
     if confirmed.wid != wid {
         return PinConfirmation::Unconfirmed;
     }
-    if confirmed.epochs == current {
-        PinConfirmation::Confirmed
-    } else {
-        PinConfirmation::EpochChanged
+    if confirmed.epochs != current {
+        return PinConfirmation::EpochChanged;
     }
+    if now.saturating_duration_since(confirmed.confirmed_at) >= ttl {
+        return PinConfirmation::Unconfirmed;
+    }
+    PinConfirmation::Confirmed
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2261,12 +2498,23 @@ fn render_loop(
         // app activation / `AXFocusedWindowChanged`) re-check the stack.
         let settled_ordered_in = order_state() == ORDERED_IN;
         let confirmed_pin = load_confirmed_pin();
-        let current_pin_epochs = sample_pin_epochs(surface_generation, order_epoch);
+        let current_pin_epochs = confirmed_pin
+            .filter(|confirmed| Some(confirmed.wid) == pinned_wid)
+            .and_then(|confirmed| {
+                sample_pin_epochs_for_pid(
+                    confirmed.epochs.target_pid,
+                    surface_generation,
+                    order_epoch,
+                )
+            });
+        let pin_now = Instant::now();
         let pin_confirmation = classify_pin_confirmation(
             settled_ordered_in,
             confirmed_pin,
             pinned_wid,
             current_pin_epochs,
+            pin_now,
+            CONFIRMED_PIN_TTL,
         );
         let wanted = should_check_pin(PinCheck {
             had_msg,
@@ -2287,9 +2535,7 @@ fn render_loop(
                 }
             }
             let now_needed = OVERLAY.repin.take() || show_pending || refit || epoch_changed;
-            let due = pin.due(pinned_wid, Instant::now(), REPIN_PERIOD, now_needed, || {
-                true
-            });
+            let due = pin.due(pinned_wid, pin_now, REPIN_PERIOD, now_needed, || true);
             if due && pinned_wid.is_some() {
                 MacZOrderEnforcer {
                     win_ptrs: win_ptrs(&surfaces),
@@ -2501,28 +2747,75 @@ fn remove_raw_hover_monitor(_mtm: objc2_foundation::MainThreadMarker, raw: usize
     }
 }
 
+fn global_pointer_monitor_mask() -> objc2_app_kit::NSEventMask {
+    use objc2_app_kit::NSEventMask;
+
+    NSEventMask::MouseMoved
+        | NSEventMask::LeftMouseDragged
+        | NSEventMask::RightMouseDragged
+        | NSEventMask::OtherMouseDragged
+        | NSEventMask::LeftMouseDown
+        | NSEventMask::RightMouseDown
+        | NSEventMask::OtherMouseDown
+}
+
+fn is_mouse_down_event_type(event_type: objc2_app_kit::NSEventType) -> bool {
+    use objc2_app_kit::NSEventType;
+
+    matches!(
+        event_type,
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    )
+}
+
+fn handle_global_pointer_event(
+    is_mouse_down: bool,
+    x: f64,
+    y: f64,
+    hover: &HoverPointerState,
+    repin_epoch: &AtomicU64,
+    confirmed: &Mutex<Option<ConfirmedPin>>,
+    wake: impl FnOnce(),
+) {
+    if is_mouse_down {
+        // Clicking an already-frontmost, already-focused target window raises
+        // it above the normal-level overlay without emitting AX or workspace
+        // notifications. Invalidate without waking an idle render loop.
+        invalidate_confirmed_pin_in(repin_epoch, confirmed);
+        return;
+    }
+    hover.record_appkit_position(x, y, wake);
+}
+
 fn install_hover_pointer_monitor(mtm: objc2_foundation::MainThreadMarker) -> bool {
     use block2::RcBlock;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSEvent, NSEventMask};
+    use objc2_app_kit::NSEvent;
 
     let installed = HOVER_MONITOR.install_with(
         &HOVER_POINTER,
         || {
-            let mask = NSEventMask::MouseMoved
-                | NSEventMask::LeftMouseDragged
-                | NSEventMask::RightMouseDragged
-                | NSEventMask::OtherMouseDragged;
+            let mask = global_pointer_monitor_mask();
             let block = RcBlock::new(|event: NonNull<NSEvent>| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // SAFETY: AppKit lends `event` for the duration of the block.
                     // Global monitor events have a `nil` window, so
                     // `locationInWindow` returns AppKit screen coordinates with
                     // no WindowServer IPC.
-                    let loc = unsafe { event.as_ref().locationInWindow() };
-                    HOVER_POINTER.record_appkit_position(loc.x, loc.y, || {
-                        let _ = OVERLAY.post(OverlayMsg::Wake);
-                    });
+                    let event_ref = unsafe { event.as_ref() };
+                    let is_mouse_down = is_mouse_down_event_type(unsafe { event_ref.r#type() });
+                    let loc = unsafe { event_ref.locationInWindow() };
+                    handle_global_pointer_event(
+                        is_mouse_down,
+                        loc.x,
+                        loc.y,
+                        &HOVER_POINTER,
+                        &REPIN_EPOCH,
+                        &CONFIRMED_PIN,
+                        || {
+                            let _ = OVERLAY.post(OverlayMsg::Wake);
+                        },
+                    );
                 }));
             });
             // SAFETY: Called on the main thread after `NSApp.finishLaunching`.
@@ -2536,7 +2829,7 @@ fn install_hover_pointer_monitor(mtm: objc2_foundation::MainThreadMarker) -> boo
     );
     if !installed {
         tracing::warn!(
-            "macOS cursor overlay: NSEvent global pointer monitor unavailable;              falling back to cached-source hover polling"
+            "macOS cursor overlay: NSEvent global pointer monitor unavailable; falling back to cached-source hover polling"
         );
     }
     installed
@@ -2995,6 +3288,7 @@ enum ResolvedPinAction {
     /// Every overlay window is already ordered in at the exact target stacking
     /// slot with no intervening non-overlay window; skip AppKit ordering calls.
     AlreadyOrdered {
+        order: PinOrder,
         promoted: Option<CursorKey>,
     },
     RaiseUnpinned {
@@ -3139,7 +3433,7 @@ fn resolve_pin_with_overlay_stack(
             if already_ordered_in
                 && is_already_ordered_for_pin(order, overlay_window_ids, &all_windows) =>
         {
-            ResolvedPinAction::AlreadyOrdered { promoted }
+            ResolvedPinAction::AlreadyOrdered { order, promoted }
         }
         other => other,
     }
@@ -3301,18 +3595,11 @@ struct MainPinApply {
     order_epoch: u64,
     request: Option<u64>,
     promoted_owner: Option<PromotedOwner>,
-    confirm_wid: u64,
-    confirm_epochs: Option<PinEpochs>,
     action: ResolvedPinAction,
     _flight: PinFlightGuard,
 }
 
-fn dispatch_apply_pin_on_main(
-    payload: PinDispatchPayload,
-    action: ResolvedPinAction,
-    confirm_wid: u64,
-    confirm_epochs: Option<PinEpochs>,
-) {
+fn dispatch_apply_pin_on_main(payload: PinDispatchPayload, action: ResolvedPinAction) {
     #[link(name = "System", kind = "framework")]
     extern "C" {
         static _dispatch_main_q: u8;
@@ -3330,8 +3617,6 @@ fn dispatch_apply_pin_on_main(
             order_epoch,
             request,
             promoted_owner,
-            confirm_wid,
-            confirm_epochs,
             action,
             _flight,
         } = *Box::from_raw(ctx as *mut MainPinApply);
@@ -3379,13 +3664,12 @@ fn dispatch_apply_pin_on_main(
                         }
                     }
                 }
+                // WindowServer ordering is asynchronous; never confirm here.
+                // A subsequent verified `AlreadyOrdered` read confirms once the
+                // overlay is actually observed in its target slot.
+                clear_confirmed_pin();
                 record_promoted_owner(promoted_owner.as_ref(), request, promoted);
                 settle_show(request, true);
-                if confirm_wid != 0 {
-                    maybe_confirm_pin(confirm_wid, confirm_epochs, surface_generation, order_epoch);
-                } else {
-                    clear_confirmed_pin();
-                }
             }
             ResolvedPinAction::RaiseUnpinned { promoted } => {
                 clear_confirmed_pin();
@@ -3396,14 +3680,11 @@ fn dispatch_apply_pin_on_main(
                 record_promoted_owner(promoted_owner.as_ref(), request, Some(promoted));
                 settle_show(request, true);
             }
-            ResolvedPinAction::AlreadyOrdered { promoted } => {
+            ResolvedPinAction::AlreadyOrdered { promoted, .. } => {
+                // `run_pin_worker_loop` handles `AlreadyOrdered` inline; settle
+                // defensively without writing confirmation if ever reached.
                 record_promoted_owner(promoted_owner.as_ref(), request, promoted);
                 settle_show(request, true);
-                if confirm_wid != 0 {
-                    maybe_confirm_pin(confirm_wid, confirm_epochs, surface_generation, order_epoch);
-                } else {
-                    clear_confirmed_pin();
-                }
             }
             ResolvedPinAction::Skip => {
                 clear_confirmed_pin();
@@ -3418,8 +3699,6 @@ fn dispatch_apply_pin_on_main(
         order_epoch: payload.order_epoch,
         request: payload.request,
         promoted_owner: payload.promoted_owner,
-        confirm_wid,
-        confirm_epochs,
         action,
         _flight: PinFlightGuard,
     });
@@ -3493,31 +3772,46 @@ fn run_pin_worker_loop() {
             panic_guard.armed = false;
             continue;
         }
-        let epochs_before = sample_pin_epochs(payload.surface_generation, payload.order_epoch);
+        let checked_at = Instant::now();
+        let epochs_before = sample_pin_epochs_for_observer(
+            crate::events::current_stacking_observer(),
+            payload.surface_generation,
+            payload.order_epoch,
+        );
         let already_ordered_in = payload.request.is_none() && order_state() == ORDERED_IN;
+        let mut resolved_target_pid: Option<u32> = None;
         let action = resolve_pin_with_overlay_stack(
             payload.target_wid,
             &payload.fallback_candidates,
             &payload.overlay_window_ids,
             already_ordered_in,
-            crate::windows::visible_windows_without_spaces,
+            || {
+                let windows = crate::windows::visible_windows_without_spaces();
+                resolved_target_pid = windows
+                    .iter()
+                    .find(|w| {
+                        !payload.overlay_window_ids.contains(&w.window_id)
+                            && u64::from(w.window_id) == payload.target_wid
+                            && w.is_on_screen
+                            && w.layer == 0
+                    })
+                    .and_then(|w| u32::try_from(w.pid).ok())
+                    .filter(|&pid| pid > 0);
+                windows
+            },
             crate::apps::frontmost_pid,
         );
         match action {
-            ResolvedPinAction::Order { ref promoted, .. } => {
+            ResolvedPinAction::Order { .. } => {
+                clear_confirmed_pin();
                 if !pin_payload_is_current(payload.surface_generation, payload.order_epoch) {
                     settle_show(payload.request, false);
                     panic_guard.armed = false;
                     continue;
                 }
-                let confirm_wid = if promoted.is_none() {
-                    payload.target_wid
-                } else {
-                    0
-                };
                 // Transfer `in_flight` ownership to `MainPinApply._flight` on `_dispatch_main_q`.
                 panic_guard.armed = false;
-                dispatch_apply_pin_on_main(payload, action, confirm_wid, epochs_before);
+                dispatch_apply_pin_on_main(payload, action);
                 break;
             }
             ResolvedPinAction::RaiseUnpinned { .. } => {
@@ -3529,21 +3823,24 @@ fn run_pin_worker_loop() {
                 }
                 // Transfer `in_flight` ownership to `MainPinApply._flight` on `_dispatch_main_q`.
                 panic_guard.armed = false;
-                dispatch_apply_pin_on_main(payload, action, 0, None);
+                dispatch_apply_pin_on_main(payload, action);
                 break;
             }
-            ResolvedPinAction::AlreadyOrdered { promoted } => {
+            ResolvedPinAction::AlreadyOrdered { ref promoted, .. } => {
                 let target_wid = payload.target_wid;
-                let surface_generation = payload.surface_generation;
-                let order_epoch = payload.order_epoch;
-                let is_promoted = promoted.is_some();
-                record_promoted_owner(payload.promoted_owner.as_ref(), payload.request, promoted);
+                record_promoted_owner(
+                    payload.promoted_owner.as_ref(),
+                    payload.request,
+                    promoted.clone(),
+                );
                 settle_show(payload.request, true);
-                if !is_promoted {
-                    maybe_confirm_pin(target_wid, epochs_before, surface_generation, order_epoch);
-                } else {
-                    clear_confirmed_pin();
-                }
+                update_confirmed_pin_for_action(
+                    target_wid,
+                    &action,
+                    resolved_target_pid,
+                    epochs_before,
+                    checked_at,
+                );
                 panic_guard.armed = false;
             }
             ResolvedPinAction::Skip => {
@@ -5153,7 +5450,16 @@ mod tests {
             || ordered_above.clone(),
             || Some(42),
         );
-        assert_eq!(action, ResolvedPinAction::AlreadyOrdered { promoted: None });
+        assert_eq!(
+            action,
+            ResolvedPinAction::AlreadyOrdered {
+                order: PinOrder::Above {
+                    target_wid: 10,
+                    raise_front: true,
+                },
+                promoted: None,
+            }
+        );
 
         // Initial show (`already_ordered_in == false`) still orders in.
         let initial = resolve_pin_with_overlay_stack(
@@ -5207,7 +5513,13 @@ mod tests {
         let dual_ok = vec![window(10, 42, 10), window(500, 1, 11), window(501, 1, 12)];
         assert_eq!(
             resolve_pin_with_overlay_stack(10, &[], &[500, 501], true, || dual_ok, || Some(42)),
-            ResolvedPinAction::AlreadyOrdered { promoted: None }
+            ResolvedPinAction::AlreadyOrdered {
+                order: PinOrder::Above {
+                    target_wid: 10,
+                    raise_front: true,
+                },
+                promoted: None,
+            }
         );
         let dual_missing = vec![window(10, 42, 10), window(500, 1, 11)];
         assert!(matches!(
@@ -5226,7 +5538,10 @@ mod tests {
         let below_ok = vec![window(500, 1, 19), window(11, 99, 20), window(10, 42, 30)];
         assert_eq!(
             resolve_pin_with_overlay_stack(10, &[], &overlay_ids, true, || below_ok, || Some(99)),
-            ResolvedPinAction::AlreadyOrdered { promoted: None }
+            ResolvedPinAction::AlreadyOrdered {
+                order: PinOrder::Below { anchor_wid: 11 },
+                promoted: None,
+            }
         );
         let below_gap = vec![
             window(500, 1, 18),
@@ -5929,9 +6244,41 @@ mod tests {
 
     #[test]
     fn should_check_pin_skips_confirmed_repeat_and_fires_on_wid_or_epoch_change() {
-        let epochs = sample_pin_epochs_from(true, 10, 20, 3, 4, 5, 6).expect("connected");
-        assert!(sample_pin_epochs_from(false, 10, 20, 3, 4, 5, 6).is_none());
+        let base_sample = PinEpochSample {
+            desktop_connected: true,
+            workspace_observers_installed: true,
+            stacking_observer: Some((100, 7)),
+            windows_epoch: 10,
+            focus_epoch: 20,
+            space_epoch: 3,
+            workspace_epoch: 8,
+            repin_epoch: 4,
+            surface_generation: 5,
+            order_epoch: 6,
+        };
+        let epochs = sample_pin_epochs_from(base_sample).expect("connected with observer");
+        for missing in [
+            PinEpochSample {
+                desktop_connected: false,
+                ..base_sample
+            },
+            PinEpochSample {
+                workspace_observers_installed: false,
+                ..base_sample
+            },
+            PinEpochSample {
+                stacking_observer: None,
+                ..base_sample
+            },
+            PinEpochSample {
+                stacking_observer: Some((0, 7)),
+                ..base_sample
+            },
+        ] {
+            assert!(sample_pin_epochs_from(missing).is_none());
+        }
 
+        let t0 = Instant::now();
         let confirmed_slot = Mutex::new(None);
         // Reject storing when disconnected, wid==0, unsettled, or epochs drifted mid-probe.
         assert!(!maybe_confirm_pin_in(
@@ -5939,58 +6286,61 @@ mod tests {
             42,
             None,
             Some(epochs),
-            5,
-            6,
-            true
+            true,
+            t0,
         ));
         assert!(!maybe_confirm_pin_in(
             &confirmed_slot,
             0,
             Some(epochs),
             Some(epochs),
-            5,
-            6,
-            true
+            true,
+            t0,
         ));
         assert!(!maybe_confirm_pin_in(
             &confirmed_slot,
             42,
             Some(epochs),
             Some(epochs),
-            5,
-            6,
-            false
+            false,
+            t0,
         ));
-        assert!(!maybe_confirm_pin_in(
-            &confirmed_slot,
-            42,
-            Some(epochs),
+        for drifted in [
+            None,
             Some(PinEpochs {
                 windows_epoch: 11,
                 ..epochs
             }),
-            5,
-            6,
-            true
-        ));
-        assert!(!maybe_confirm_pin_in(
-            &confirmed_slot,
-            42,
-            Some(epochs),
-            Some(epochs),
-            99,
-            6,
-            true
-        ));
-        assert!(!maybe_confirm_pin_in(
-            &confirmed_slot,
-            42,
-            Some(epochs),
-            Some(epochs),
-            5,
-            99,
-            true
-        ));
+            Some(PinEpochs {
+                target_pid: 101,
+                ..epochs
+            }),
+            Some(PinEpochs {
+                observer_generation: 8,
+                ..epochs
+            }),
+            Some(PinEpochs {
+                workspace_epoch: 9,
+                ..epochs
+            }),
+            Some(PinEpochs {
+                surface_generation: 99,
+                ..epochs
+            }),
+            Some(PinEpochs {
+                order_epoch: 99,
+                ..epochs
+            }),
+        ] {
+            assert!(!maybe_confirm_pin_in(
+                &confirmed_slot,
+                42,
+                Some(epochs),
+                drifted,
+                true,
+                t0,
+            ));
+        }
         assert!(confirmed_slot.lock().unwrap().is_none());
 
         // Store succeeds when settled and all epochs match.
@@ -5999,16 +6349,29 @@ mod tests {
             42,
             Some(epochs),
             Some(epochs),
-            5,
-            6,
-            true
+            true,
+            t0,
         ));
         let confirmed = *confirmed_slot.lock().unwrap();
-        assert_eq!(confirmed, Some(ConfirmedPin { wid: 42, epochs }));
-
-        // Repeat PinAbove(same_wid) with matching epochs skips repin.
         assert_eq!(
-            classify_pin_confirmation(true, confirmed, Some(42), Some(epochs)),
+            confirmed,
+            Some(ConfirmedPin {
+                wid: 42,
+                epochs,
+                confirmed_at: t0,
+            })
+        );
+
+        // Repeat PinAbove(same_wid) with matching epochs skips repin within TTL.
+        assert_eq!(
+            classify_pin_confirmation(
+                true,
+                confirmed,
+                Some(42),
+                Some(epochs),
+                t0,
+                CONFIRMED_PIN_TTL
+            ),
             PinConfirmation::Confirmed
         );
         assert!(!should_check_pin(PinCheck {
@@ -6070,25 +6433,47 @@ mod tests {
 
         // Unsettled (`SHOW_REQUESTED`), disconnected, unpinned, or mismatched wid fail closed.
         assert_eq!(
-            classify_pin_confirmation(false, confirmed, Some(42), Some(epochs)),
+            classify_pin_confirmation(
+                false,
+                confirmed,
+                Some(42),
+                Some(epochs),
+                t0,
+                CONFIRMED_PIN_TTL
+            ),
             PinConfirmation::Unconfirmed
         );
         assert_eq!(
-            classify_pin_confirmation(true, confirmed, Some(42), None),
+            classify_pin_confirmation(true, confirmed, Some(42), None, t0, CONFIRMED_PIN_TTL),
             PinConfirmation::Unconfirmed
         );
         assert_eq!(
-            classify_pin_confirmation(true, confirmed, None, Some(epochs)),
+            classify_pin_confirmation(true, confirmed, None, Some(epochs), t0, CONFIRMED_PIN_TTL),
             PinConfirmation::Unconfirmed
         );
         assert_eq!(
-            classify_pin_confirmation(true, confirmed, Some(99), Some(epochs)),
+            classify_pin_confirmation(
+                true,
+                confirmed,
+                Some(99),
+                Some(epochs),
+                t0,
+                CONFIRMED_PIN_TTL
+            ),
             PinConfirmation::Unconfirmed
         );
 
         // Every single epoch field bump flips to EpochChanged and triggers immediately,
         // even without a new overlay message.
         for bumped in [
+            PinEpochs {
+                target_pid: 101,
+                ..epochs
+            },
+            PinEpochs {
+                observer_generation: 8,
+                ..epochs
+            },
             PinEpochs {
                 windows_epoch: 11,
                 ..epochs
@@ -6099,6 +6484,10 @@ mod tests {
             },
             PinEpochs {
                 space_epoch: 4,
+                ..epochs
+            },
+            PinEpochs {
+                workspace_epoch: 9,
                 ..epochs
             },
             PinEpochs {
@@ -6114,7 +6503,14 @@ mod tests {
                 ..epochs
             },
         ] {
-            let status = classify_pin_confirmation(true, confirmed, Some(42), Some(bumped));
+            let status = classify_pin_confirmation(
+                true,
+                confirmed,
+                Some(42),
+                Some(bumped),
+                t0,
+                CONFIRMED_PIN_TTL,
+            );
             assert_eq!(status, PinConfirmation::EpochChanged);
             assert!(should_check_pin(PinCheck {
                 had_msg: false,
@@ -6129,13 +6525,18 @@ mod tests {
         }
 
         // Conditional clear leaves a newer confirmation intact and drops a matching stale one.
-        let stale = ConfirmedPin { wid: 42, epochs };
+        let stale = ConfirmedPin {
+            wid: 42,
+            epochs,
+            confirmed_at: t0,
+        };
         let newer = ConfirmedPin {
             wid: 42,
             epochs: PinEpochs {
                 windows_epoch: 12,
                 ..epochs
             },
+            confirmed_at: t0,
         };
         *confirmed_slot.lock().unwrap() = Some(newer);
         clear_confirmed_pin_if_in(&confirmed_slot, stale);
@@ -6153,6 +6554,409 @@ mod tests {
         assert_eq!(space_epoch.load(Ordering::Acquire), 4);
         assert_eq!(*confirmed_slot.lock().unwrap(), None);
         assert_eq!(repins.get(), 1);
+    }
+
+    #[test]
+    fn pin_confirmation_requires_matching_pid_observer_and_above_order() {
+        let epochs = PinEpochs {
+            target_pid: 100,
+            observer_generation: 12,
+            windows_epoch: 1,
+            focus_epoch: 2,
+            space_epoch: 3,
+            workspace_epoch: 4,
+            repin_epoch: 5,
+            surface_generation: 6,
+            order_epoch: 7,
+        };
+        let above_bg = PinOrder::Above {
+            target_wid: 42,
+            raise_front: false,
+        };
+        let above_fg = PinOrder::Above {
+            target_wid: 42,
+            raise_front: true,
+        };
+        let below = PinOrder::Below { anchor_wid: 99 };
+
+        assert_eq!(
+            expected_epochs_for_target(42, above_bg, false, Some(100), Some(epochs)),
+            Some((100, epochs))
+        );
+        assert_eq!(
+            expected_epochs_for_target(42, above_fg, false, Some(100), Some(epochs)),
+            Some((100, epochs))
+        );
+        // Never confirm `PinOrder::Below` (anchored to an unwatched frontmost app).
+        assert_eq!(
+            expected_epochs_for_target(42, below, false, Some(100), Some(epochs)),
+            None
+        );
+        // Never confirm promoted fallback pins, wid==0, or mismatched target_wid.
+        assert_eq!(
+            expected_epochs_for_target(42, above_bg, true, Some(100), Some(epochs)),
+            None
+        );
+        assert_eq!(
+            expected_epochs_for_target(0, above_bg, false, Some(100), Some(epochs)),
+            None
+        );
+        assert_eq!(
+            expected_epochs_for_target(43, above_bg, false, Some(100), Some(epochs)),
+            None
+        );
+        // Never confirm when the active AXObserver watches a different PID or is absent.
+        assert_eq!(
+            expected_epochs_for_target(42, above_bg, false, Some(200), Some(epochs)),
+            None
+        );
+        assert_eq!(
+            expected_epochs_for_target(42, above_bg, false, None, Some(epochs)),
+            None
+        );
+        assert_eq!(
+            expected_epochs_for_target(42, above_bg, false, Some(0), Some(epochs)),
+            None
+        );
+        assert_eq!(
+            expected_epochs_for_target(42, above_bg, false, Some(100), None),
+            None
+        );
+
+        // `resolve_pin_with_overlay_stack` preserves `PinOrder::Below` on `AlreadyOrdered`
+        // so it is rejected from confirmation.
+        let below_stack = vec![window(500, 1, 19), window(11, 99, 20), window(42, 100, 30)];
+        let action =
+            resolve_pin_with_overlay_stack(42, &[], &[500], true, || below_stack, || Some(99));
+        let ResolvedPinAction::AlreadyOrdered { order, promoted } = action else {
+            panic!("expected AlreadyOrdered for Below pin, got {action:?}");
+        };
+        assert_eq!(order, PinOrder::Below { anchor_wid: 11 });
+        assert!(promoted.is_none());
+        assert_eq!(
+            expected_epochs_for_target(42, order, false, Some(100), Some(epochs)),
+            None
+        );
+
+        // Only verified `AlreadyOrdered` with direct `PinOrder::Above` confirms;
+        // async `Order`, `Below`, promoted, `RaiseUnpinned`, and `Skip` clear
+        // without confirming.
+        let t0 = Instant::now();
+        let slot = Mutex::new(None);
+        let prior = ConfirmedPin {
+            wid: 42,
+            epochs,
+            confirmed_at: t0,
+        };
+        for non_confirming in [
+            ResolvedPinAction::Order {
+                order: above_fg,
+                promoted: None,
+            },
+            ResolvedPinAction::Order {
+                order: below,
+                promoted: None,
+            },
+            ResolvedPinAction::AlreadyOrdered {
+                order: below,
+                promoted: None,
+            },
+            ResolvedPinAction::AlreadyOrdered {
+                order: above_bg,
+                promoted: Some("alt".to_owned()),
+            },
+            ResolvedPinAction::RaiseUnpinned {
+                promoted: "alt".to_owned(),
+            },
+            ResolvedPinAction::Skip,
+        ] {
+            *slot.lock().unwrap() = Some(prior);
+            assert!(!update_confirmed_pin_for_action_in(
+                &slot,
+                42,
+                &non_confirming,
+                Some(100),
+                Some(epochs),
+                |_| panic!("must not confirm {non_confirming:?}"),
+                true,
+                t0,
+            ));
+            assert!(slot.lock().unwrap().is_none());
+        }
+        let verified_above = ResolvedPinAction::AlreadyOrdered {
+            order: above_fg,
+            promoted: None,
+        };
+        assert!(update_confirmed_pin_for_action_in(
+            &slot,
+            42,
+            &verified_above,
+            Some(100),
+            Some(epochs),
+            |pid| {
+                assert_eq!(pid, 100);
+                Some(epochs)
+            },
+            true,
+            t0,
+        ));
+        assert_eq!(*slot.lock().unwrap(), Some(prior));
+    }
+
+    #[test]
+    fn workspace_lifecycle_observers_and_startup_install_invalidate_confirmed_pin() {
+        for name in [
+            "NSWorkspaceDidDeactivateApplicationNotification",
+            "NSWorkspaceDidHideApplicationNotification",
+            "NSWorkspaceDidUnhideApplicationNotification",
+            "NSWorkspaceDidTerminateApplicationNotification",
+            "NSWorkspaceSessionDidBecomeActiveNotification",
+            "NSWorkspaceSessionDidResignActiveNotification",
+        ] {
+            assert!(
+                WORKSPACE_LIFECYCLE_INVALIDATION_NOTIFICATIONS.contains(&name),
+                "missing lifecycle notification {name}"
+            );
+        }
+
+        let t0 = Instant::now();
+        let pin = ConfirmedPin {
+            wid: 42,
+            epochs: PinEpochs {
+                target_pid: 100,
+                observer_generation: 1,
+                windows_epoch: 1,
+                focus_epoch: 1,
+                space_epoch: 1,
+                workspace_epoch: 1,
+                repin_epoch: 1,
+                surface_generation: 1,
+                order_epoch: 1,
+            },
+            confirmed_at: t0,
+        };
+        let workspace_epoch = AtomicU64::new(1);
+        let confirmed = Mutex::new(Some(pin));
+        let frontmost_invalidations = std::cell::Cell::new(0usize);
+        on_workspace_lifecycle_changed_in(&workspace_epoch, &confirmed, || {
+            frontmost_invalidations.set(frontmost_invalidations.get() + 1);
+        });
+        assert_eq!(frontmost_invalidations.get(), 1);
+        assert_eq!(workspace_epoch.load(Ordering::Acquire), 2);
+        assert!(confirmed.lock().unwrap().is_none());
+
+        // Startup observer installation bumps all epochs, clears any pre-install
+        // confirmation, and sets the installed flag last.
+        let installed = AtomicBool::new(false);
+        let space_epoch = AtomicU64::new(0);
+        let repin_epoch = AtomicU64::new(0);
+        *confirmed.lock().unwrap() = Some(pin);
+        mark_workspace_observers_installed_in(
+            &installed,
+            &space_epoch,
+            &workspace_epoch,
+            &repin_epoch,
+            &confirmed,
+        );
+        assert!(installed.load(Ordering::Acquire));
+        assert_eq!(space_epoch.load(Ordering::Acquire), 1);
+        assert_eq!(workspace_epoch.load(Ordering::Acquire), 3);
+        assert_eq!(repin_epoch.load(Ordering::Acquire), 1);
+        assert!(confirmed.lock().unwrap().is_none());
+
+        // `advance_order_epoch_in` increments order epoch and clears confirmed pin.
+        let order_epoch = AtomicU64::new(5);
+        *confirmed.lock().unwrap() = Some(pin);
+        assert_eq!(advance_order_epoch_in(&order_epoch, &confirmed), 6);
+        assert_eq!(order_epoch.load(Ordering::Acquire), 6);
+        assert!(confirmed.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn pin_invalidation_handles_foreground_repin_mouse_down_and_ttl() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        use objc2_app_kit::{NSEventMask, NSEventType};
+        use std::cell::Cell;
+
+        let t0 = Instant::now();
+        let epochs = PinEpochs {
+            target_pid: 100,
+            observer_generation: 2,
+            windows_epoch: 10,
+            focus_epoch: 20,
+            space_epoch: 3,
+            workspace_epoch: 4,
+            repin_epoch: 5,
+            surface_generation: 6,
+            order_epoch: 7,
+        };
+        let pin = ConfirmedPin {
+            wid: 42,
+            epochs,
+            confirmed_at: t0,
+        };
+
+        // `request_repin_with` bumps `repin_epoch` and clears `confirmed` even when
+        // `draw_cursor == false` (without asking the render loop to repin).
+        let repin_epoch = AtomicU64::new(5);
+        let confirmed = Mutex::new(Some(pin));
+        let asks = Cell::new(0usize);
+        request_repin_with(false, &repin_epoch, &confirmed, || {
+            asks.set(asks.get() + 1);
+        });
+        assert_eq!(repin_epoch.load(Ordering::Acquire), 6);
+        assert!(confirmed.lock().unwrap().is_none());
+        assert_eq!(asks.get(), 0);
+
+        *confirmed.lock().unwrap() = Some(pin);
+        request_repin_with(true, &repin_epoch, &confirmed, || {
+            asks.set(asks.get() + 1);
+        });
+        assert_eq!(repin_epoch.load(Ordering::Acquire), 7);
+        assert!(confirmed.lock().unwrap().is_none());
+        assert_eq!(asks.get(), 1);
+
+        // Verify the real `request_repin()` under `DesktopMode::Foreground` bumps
+        // `REPIN_EPOCH` without raising `OVERLAY.repin`.
+        {
+            let _serial = REPIN_TEST_LOCK.lock().unwrap();
+            let _ = take_repin_request();
+            let before = REPIN_EPOCH.load(Ordering::Acquire);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(DesktopMode::Foreground.scope(async {
+                assert!(!cua_driver_core::desktop_state::Dispatch::draw_cursor());
+                request_repin();
+            }));
+            assert!(
+                REPIN_EPOCH.load(Ordering::Acquire).wrapping_sub(before) >= 1,
+                "foreground request_repin must advance REPIN_EPOCH"
+            );
+            assert!(!take_repin_request());
+        }
+
+        // Global pointer monitor observes all three mouse-down masks and classifies them.
+        let mask = global_pointer_monitor_mask();
+        for required in [
+            NSEventMask::MouseMoved,
+            NSEventMask::LeftMouseDragged,
+            NSEventMask::RightMouseDragged,
+            NSEventMask::OtherMouseDragged,
+            NSEventMask::LeftMouseDown,
+            NSEventMask::RightMouseDown,
+            NSEventMask::OtherMouseDown,
+        ] {
+            assert!(mask.contains(required), "missing event mask {required:?}");
+        }
+        for down in [
+            NSEventType::LeftMouseDown,
+            NSEventType::RightMouseDown,
+            NSEventType::OtherMouseDown,
+        ] {
+            assert!(is_mouse_down_event_type(down));
+        }
+        for motion in [
+            NSEventType::MouseMoved,
+            NSEventType::LeftMouseDragged,
+            NSEventType::RightMouseDragged,
+            NSEventType::OtherMouseDragged,
+        ] {
+            assert!(!is_mouse_down_event_type(motion));
+        }
+
+        // Mouse-down invalidates confirmed pin and bumps repin_epoch with zero wakes
+        // (both when idle and when wants_hover is true) and does not perturb hover seq.
+        let hover = HoverPointerState::new();
+        hover.set_active(true);
+        let wakes = Cell::new(0usize);
+        for wants_hover in [false, true] {
+            hover.set_wants_hover(wants_hover);
+            *confirmed.lock().unwrap() = Some(pin);
+            let prev_epoch = repin_epoch.load(Ordering::Acquire);
+            let prev_seq = hover.current_seq();
+            handle_global_pointer_event(true, 10.0, 20.0, &hover, &repin_epoch, &confirmed, || {
+                wakes.set(wakes.get() + 1);
+            });
+            assert_eq!(repin_epoch.load(Ordering::Acquire), prev_epoch + 1);
+            assert!(confirmed.lock().unwrap().is_none());
+            assert_eq!(hover.current_seq(), prev_seq);
+            assert_eq!(wakes.get(), 0);
+        }
+        // Motion events preserve confirmed pin and repin_epoch.
+        hover.set_wants_hover(false);
+        *confirmed.lock().unwrap() = Some(pin);
+        let prev_epoch = repin_epoch.load(Ordering::Acquire);
+        handle_global_pointer_event(false, 50.0, 60.0, &hover, &repin_epoch, &confirmed, || {
+            wakes.set(wakes.get() + 1);
+        });
+        assert_eq!(repin_epoch.load(Ordering::Acquire), prev_epoch);
+        assert_eq!(*confirmed.lock().unwrap(), Some(pin));
+        assert_eq!(hover.current_seq(), 1);
+        assert_eq!(wakes.get(), 0);
+
+        // Bounded safety TTL matches `FRONTMOST_PID_CACHE_TTL` (10 s): expires to
+        // `Unconfirmed` (re-checked on next message, no spurious idle scan), while
+        // concurrent epoch changes still report `EpochChanged`.
+        assert_eq!(CONFIRMED_PIN_TTL, Duration::from_secs(10));
+        let before_expiry = t0 + CONFIRMED_PIN_TTL - Duration::from_millis(1);
+        let at_expiry = t0 + CONFIRMED_PIN_TTL;
+        assert_eq!(
+            classify_pin_confirmation(
+                true,
+                Some(pin),
+                Some(42),
+                Some(epochs),
+                before_expiry,
+                CONFIRMED_PIN_TTL,
+            ),
+            PinConfirmation::Confirmed
+        );
+        assert_eq!(
+            classify_pin_confirmation(
+                true,
+                Some(pin),
+                Some(42),
+                Some(epochs),
+                at_expiry,
+                CONFIRMED_PIN_TTL,
+            ),
+            PinConfirmation::Unconfirmed
+        );
+        assert!(should_check_pin(PinCheck {
+            had_msg: true,
+            refit: false,
+            repin_raised: false,
+            ordered_in: true,
+            pinned_wid: Some(42),
+            previous_pinned: Some(42),
+            continuous_tick_needed: false,
+            confirmation: PinConfirmation::Unconfirmed,
+        }));
+        assert!(!should_check_pin(PinCheck {
+            had_msg: false,
+            refit: false,
+            repin_raised: false,
+            ordered_in: true,
+            pinned_wid: Some(42),
+            previous_pinned: Some(42),
+            continuous_tick_needed: false,
+            confirmation: PinConfirmation::Unconfirmed,
+        }));
+        assert_eq!(
+            classify_pin_confirmation(
+                true,
+                Some(pin),
+                Some(42),
+                Some(PinEpochs {
+                    repin_epoch: epochs.repin_epoch + 1,
+                    ..epochs
+                }),
+                at_expiry,
+                CONFIRMED_PIN_TTL,
+            ),
+            PinConfirmation::EpochChanged
+        );
     }
 
     #[test]

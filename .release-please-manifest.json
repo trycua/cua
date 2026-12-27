@@ -3,7 +3,7 @@
   "libs/cua-driver": "0.87.0",
   "libs/lume": "0.11.7",
   "libs/python/cua-sandbox": "0.11.18",
-  "libs/cua": "0.36.0",
+  "libs/cua": "0.36.1",
   "libs/cua-spacesd": "0.25.1",
   "apps/cua-spaces-macos": "0.46.2",
   "libs/cua-bench": "0.4.51"

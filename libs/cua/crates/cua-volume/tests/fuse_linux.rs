@@ -155,8 +155,15 @@ async fn a_space_mounts_its_view_through_the_host() {
     // user; unprivileged it is the caller's own.
     // SAFETY: geteuid never fails.
     let root = unsafe { libc::geteuid() } == 0;
-    let m =
-        cua_volume::fuse::FuseMount::mount_with(remote, &mnt, root, "cua-volume", None).unwrap();
+    let m = if root {
+        // As the helper mounts: on the folder it opened.
+        let mnt = mnt.canonicalize().unwrap();
+        let at = cua_volume::mountpoint::walk(&mnt).unwrap();
+        let at = Arc::new(at.create(None).unwrap());
+        cua_volume::fuse::FuseMount::mount_at(remote, at, "cua-volume", None).unwrap()
+    } else {
+        cua_volume::fuse::FuseMount::mount(remote, &mnt).unwrap()
+    };
     let p = mnt.clone();
     let t0 = std::time::Instant::now();
     tokio::task::spawn_blocking(move || {
@@ -190,4 +197,5 @@ async fn a_space_mounts_its_view_through_the_host() {
         b"written in the Space"
     );
     m.unmount().await.unwrap();
+    assert!(!cua_volume::fuse::is_mounted(&mnt.canonicalize().unwrap()));
 }

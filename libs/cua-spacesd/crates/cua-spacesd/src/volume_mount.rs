@@ -22,14 +22,21 @@
 //!   Binds are recorded in [`BIND_REGISTRY`] so a restarted driver can
 //!   undo what the one before it left.
 //!
+//! The caller of the helper may own folders on the way to a mount point and
+//! change them at any time, so no path is checked and then used: it is
+//! opened once, following no symbolic link, and the checks and the mount are
+//! made on what was opened (see [`cua_volume::mountpoint`]).
+//!
 //! A mount ends on request, on SIGTERM, or when the client goes away.
 
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
+use cua_volume::mountpoint::{self, MountPoint, Walk};
 use cua_volume::remote::RemoteFs;
 use cua_volume::vfs::{FsOps, ROOT};
 use serde::{Deserialize, Serialize};
@@ -116,12 +123,22 @@ pub struct HelperReply {
     pub error: String,
 }
 
-/// Mounts `path` over the listener at `port`, reports on `ready` once
+/// Runs `work` where it may block: on a folder that this process serves
+/// itself, it waits for the runtime.
+async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Mounts on `at` over the listener at `port`, reports on `ready` once
 /// mounted (or with the reason it could not), serves until `stop` resolves
 /// or the client goes away, then unmounts.
 async fn serve_mount(
     port: u16,
-    path: &Path,
+    at: Arc<MountPoint>,
     owner: Option<(u32, u32)>,
     ready: oneshot::Sender<Result<(), String>>,
     stop: impl std::future::Future<Output = ()>,
@@ -137,20 +154,11 @@ async fn serve_mount(
             .getattr(ROOT)
             .await
             .map_err(|e| format!("the client did not answer: {e}"))?;
-        std::fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: geteuid never fails.
-        let root = unsafe { libc::geteuid() } == 0;
-        let mount =
-            // Small writes are gathered: each one would be a round trip
-            // to the host.
-            cua_volume::fuse::FuseMount::mount_with(
-                cua_volume::remote::WriteBack::new(remote.clone()),
-                path,
-                root,
-                "cua-volume",
-                owner,
-            )
-                .map_err(|e| e.to_string())?;
+        // Small writes are gathered: each one would be a round trip to the
+        // host.
+        let files = cua_volume::remote::WriteBack::new(remote.clone());
+        let mount = cua_volume::fuse::FuseMount::mount_at(files, at, "cua-volume", owner)
+            .map_err(|e| e.to_string())?;
         Ok::<_, String>((remote, mount))
     };
     let (remote, mount) = match setup.await {
@@ -197,7 +205,15 @@ pub async fn run(args: VolumeMountArgs) -> i32 {
         (Some(u), Some(g)) => Some((u, g)),
         _ => None,
     };
-    let serve = serve_mount(args.port, &args.path, owner, tx, stop);
+    let path = args.path;
+    let at = match off_runtime(move || mountpoint::walk(&path)?.create(owner)).await {
+        Ok(at) => Arc::new(at),
+        Err(e) => {
+            eprintln!("volume-mount: {e}");
+            return 1;
+        }
+    };
+    let serve = serve_mount(args.port, at, owner, tx, stop);
     tokio::spawn(async move {
         if let Ok(Err(e)) = rx.await {
             eprintln!("volume-mount: {e}");
@@ -212,8 +228,8 @@ pub async fn run(args: VolumeMountArgs) -> i32 {
     }
 }
 
-/// Directories nobody but root may put a volume over, however they are
-/// owned: a bind over them would let a user replace system files.
+/// Directories the helper puts no volume over, however they are owned: a
+/// mount over them would let a user replace system files.
 const PROTECTED: &[&str] = &[
     "/etc",
     "/bin",
@@ -239,67 +255,52 @@ const PROTECTED: &[&str] = &[
 /// mounted data.
 const OPEN_ROOTS: &[&str] = &["/mnt", "/media", "/srv", "/data", "/workspace", "/volumes"];
 
-fn lexical_components_ok(p: &Path) -> bool {
-    use std::path::Component;
-    p.is_absolute()
-        && p.components()
-            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-        // `components` drops a `.` in the middle: look at the text too.
-        && p.to_str()
-            .is_some_and(|t| t.split('/').all(|seg| seg != "." && seg != ".."))
+/// Refuses paths under a system directory, and those that are not plain
+/// absolute paths.
+fn not_a_system_path(target: &Path) -> Result<(), String> {
+    mountpoint::components(target)?;
+    match PROTECTED.iter().find(|p| target.starts_with(p)) {
+        Some(p) => Err(format!("{}: {p} is a system directory", target.display())),
+        None => Ok(()),
+    }
 }
 
-/// Whether `uid` may bind a volume folder at `target`: not over system
-/// directories, and either under one of the usual data roots or in a place
-/// it owns (the nearest existing directory above it, for a target that is
-/// created). `owner` says who owns an existing path.
-fn may_bind_target(
-    uid: u32,
-    target: &Path,
-    owner: impl Fn(&Path) -> Option<u32>,
-) -> Result<(), String> {
-    if !lexical_components_ok(target) || target == Path::new("/") {
-        return Err(format!(
-            "{}: use an absolute path without `.` or `..`",
-            target.display()
-        ));
-    }
-    if let Some(p) = PROTECTED
-        .iter()
-        .find(|p| target == Path::new(p) || target.starts_with(p))
-    {
-        return Err(format!("{}: {p} is a system directory", target.display()));
-    }
-    if uid == 0 || OPEN_ROOTS.iter().any(|r| target.starts_with(r)) {
+/// Whether `uid` may bind a volume folder at `target`: under one of the
+/// usual data roots, or in a place it owns (`nearest`, the deepest folder on
+/// the way that exists, and its owner).
+fn may_bind(uid: u32, target: &Path, nearest: &Path, nearest_uid: u32) -> Result<(), String> {
+    if uid == 0 || nearest_uid == uid || OPEN_ROOTS.iter().any(|r| target.starts_with(r)) {
         return Ok(());
     }
-    let mut nearest = target;
-    loop {
-        if let Some(o) = owner(nearest) {
-            return if o == uid {
-                Ok(())
-            } else {
-                Err(format!(
-                    "{} is owned by uid {o}, not the caller ({uid}); bind under /mnt or a directory you own",
-                    nearest.display()
-                ))
-            };
-        }
-        match nearest.parent() {
-            Some(p) if p != Path::new("/") => nearest = p,
-            _ => {
-                return Err(format!(
-                    "{}: bind under /mnt or a directory you own",
-                    target.display()
-                ));
-            }
-        }
-    }
+    Err(format!(
+        "{} is owned by uid {nearest_uid}, not the caller ({uid}); bind under /mnt or a directory you own",
+        nearest.display()
+    ))
 }
 
-fn owner_of(p: &Path) -> Option<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::symlink_metadata(p).ok().map(|m| m.uid())
+/// Opens `path` for the helper to mount on: a directory that exists and that
+/// `uid` owns, as fusermount requires.
+fn open_mount_point(uid: u32, path: &Path) -> Result<MountPoint, String> {
+    not_a_system_path(path)?;
+    owned_mount_point(uid, path)
+}
+
+fn owned_mount_point(uid: u32, path: &Path) -> Result<MountPoint, String> {
+    let walk = mountpoint::walk(path)?;
+    if !walk.exists() {
+        return Err(format!(
+            "{} does not exist (create it first)",
+            path.display()
+        ));
+    }
+    let owner = walk.nearest_uid()?;
+    if uid != 0 && owner != uid {
+        return Err(format!(
+            "{} is owned by uid {owner}, not the caller ({uid})",
+            path.display()
+        ));
+    }
+    walk.create(None)
 }
 
 fn registry_read() -> Vec<PathBuf> {
@@ -324,112 +325,59 @@ fn registry_write(targets: &[PathBuf]) {
     let _ = std::fs::write(BIND_REGISTRY, body);
 }
 
-fn c_path(p: &Path) -> Result<std::ffi::CString, String> {
-    use std::os::unix::ffi::OsStrExt as _;
-    std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| "a NUL in the path".to_string())
-}
-
-fn errno() -> String {
-    std::io::Error::last_os_error().to_string()
-}
-
-/// Binds `source` at `target` (read-only when asked), creating `target`
-/// (owned by `owner` when given) and recording the bind. Needs root.
-pub fn bind(
-    source: &Path,
+/// Binds the open folder `source` at `target` (read-only when asked) and
+/// records the bind. `target` is opened, `allow` decides on what was opened,
+/// and folders that are missing are created (owned by `owner` when given).
+/// Needs root.
+fn bind(
+    source: &OwnedFd,
     target: &Path,
     read_only: bool,
     owner: Option<(u32, u32)>,
+    allow: impl FnOnce(&Walk) -> Result<(), String>,
 ) -> Result<(), String> {
-    if !source.is_dir() {
-        return Err(format!("{}: not a folder in the volume", source.display()));
-    }
-    if !target.exists() {
-        std::fs::create_dir_all(target).map_err(|e| format!("{}: {e}", target.display()))?;
-        if let Some((u, g)) = owner {
-            let c = c_path(target)?;
-            // SAFETY: a valid NUL-terminated path.
-            unsafe { libc::chown(c.as_ptr(), u, g) };
-        }
-    } else if !target.is_dir() {
-        return Err(format!("{} is not a directory", target.display()));
-    }
     // A second bind at the same place replaces the first.
-    let _ = unbind(target);
-    let (s, t) = (c_path(source)?, c_path(target)?);
-    // SAFETY: valid NUL-terminated paths; null for the unused arguments.
-    let rc = unsafe {
-        libc::mount(
-            s.as_ptr(),
-            t.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND,
-            std::ptr::null(),
-        )
-    };
-    if rc != 0 {
-        return Err(format!(
-            "bind {} at {}: {}",
-            source.display(),
-            target.display(),
-            errno()
-        ));
+    if registry_read().iter().any(|p| p == target) {
+        unbind(target)?;
     }
-    if read_only {
-        // SAFETY: as above.
-        let rc = unsafe {
-            libc::mount(
-                std::ptr::null(),
-                t.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
-                std::ptr::null(),
-            )
-        };
-        if rc != 0 {
-            let e = errno();
-            // SAFETY: a valid path.
-            unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) };
-            return Err(format!("make {} read-only: {e}", target.display()));
-        }
-    }
+    let walk = mountpoint::walk(target)?;
+    allow(&walk)?;
+    let at = walk.create(owner)?;
+    mountpoint::bind(source, &at, read_only)
+        .map_err(|e| format!("bind at {}: {e}", target.display()))?;
     let mut all = registry_read();
-    if !all.iter().any(|p| p == target) {
-        all.push(target.to_path_buf());
-        registry_write(&all);
-    }
+    all.push(target.to_path_buf());
+    registry_write(&all);
     Ok(())
 }
 
 /// Undoes the bind at `target` (lazily, so a busy folder lets go at once);
 /// fine when there is none.
-pub fn unbind(target: &Path) -> Result<(), String> {
-    let t = c_path(target)?;
-    // SAFETY: a valid NUL-terminated path.
-    let rc = unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) };
-    let gone = rc == 0
-        || matches!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EINVAL | libc::ENOENT)
-        );
+fn unbind(target: &Path) -> Result<(), String> {
+    let undone = mountpoint::unmount(target).map_err(|e| format!("unbind {e}"));
     let rest: Vec<PathBuf> = registry_read()
         .into_iter()
         .filter(|p| p != target)
         .collect();
     registry_write(&rest);
-    if gone {
-        Ok(())
-    } else {
-        Err(format!("unbind {}: {}", target.display(), errno()))
-    }
+    undone
 }
 
 /// Undoes every recorded bind.
-pub fn unbind_all() {
+fn unbind_all() {
     for t in registry_read() {
         let _ = unbind(&t);
     }
     registry_write(&[]);
+}
+
+/// Opens the folder `volume-bind` was asked to bind.
+fn open_source(source: &Path) -> Result<OwnedFd, String> {
+    let walk = mountpoint::walk(source)?;
+    if !walk.exists() {
+        return Err(format!("{}: not a folder in the volume", source.display()));
+    }
+    walk.create(None)?.open_below(Path::new(""))
 }
 
 /// `volume-bind`: one bind (or its undoing); returns the exit code.
@@ -447,7 +395,8 @@ pub fn run_bind(args: VolumeBindArgs) -> i32 {
     } else {
         match (&args.target, &args.source) {
             (Some(t), _) if args.unbind => unbind(t),
-            (Some(t), Some(s)) if root => bind(s, t, args.read_only, owner),
+            (Some(t), Some(s)) if root => open_source(s)
+                .and_then(|source| bind(&source, t, args.read_only, owner, |_| Ok(()))),
             (Some(_), Some(_)) => Err("volume-bind must run as root".to_string()),
             _ => Err("--target (and --source) are required".to_string()),
         }
@@ -461,29 +410,41 @@ pub fn run_bind(args: VolumeBindArgs) -> i32 {
     }
 }
 
-/// Whether `uid` may mount on `path`: an existing directory (not a
-/// symlink) the caller owns, as fusermount requires.
-fn may_mount(uid: u32, path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt as _;
-    if !path.is_absolute() {
-        return Err("the mount point must be absolute".into());
-    }
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("{}: {e} (create it first)", path.display()))?;
-    if !meta.is_dir() {
-        return Err(format!("{} is not a directory", path.display()));
-    }
-    if uid != 0 && meta.uid() != uid {
-        return Err(format!(
-            "{} is owned by uid {}, not the caller ({uid})",
-            path.display(),
-            meta.uid()
-        ));
-    }
-    Ok(())
+/// A mount the helper serves.
+struct Mounted {
+    at: Arc<MountPoint>,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
-type Mounts = Arc<Mutex<HashMap<PathBuf, (oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>>;
+type Mounts = Arc<Mutex<HashMap<PathBuf, Mounted>>>;
+
+/// The `bind` request of `uid`: only folders of a volume mounted here, opened
+/// from its mount point.
+async fn bind_request(
+    (uid, gid): (u32, u32),
+    req: HelperRequest,
+    mounts: &Mounts,
+) -> Result<(), String> {
+    not_a_system_path(&req.path)?;
+    let volume = mounts.lock().await.iter().find_map(|(root, m)| {
+        let below = req.source.strip_prefix(root).ok()?;
+        Some((m.at.clone(), below.to_path_buf()))
+    });
+    let Some((volume, below)) = volume else {
+        return Err(format!(
+            "{}: only folders of a mounted volume can be bound",
+            req.source.display()
+        ));
+    };
+    off_runtime(move || {
+        let source = volume.open_below(&below)?;
+        bind(&source, &req.path, req.read_only, Some((uid, gid)), |w| {
+            may_bind(uid, &req.path, w.nearest(), w.nearest_uid()?)
+        })
+    })
+    .await
+}
 
 async fn handle(
     stream: tokio::net::UnixStream,
@@ -505,12 +466,17 @@ async fn handle(
             error: format!("uid {uid} may not use the volume helper"),
         },
         Ok(req) => match req.op.as_str() {
-            "mount" => match may_mount(uid, &req.path) {
+            "mount" => match off_runtime({
+                let path = req.path.clone();
+                move || open_mount_point(uid, &path)
+            })
+            .await
+            {
                 Err(e) => HelperReply {
                     ok: false,
                     error: e,
                 },
-                Ok(()) => {
+                Ok(at) => {
                     let mut m = mounts.lock().await;
                     if m.contains_key(&req.path) {
                         HelperReply {
@@ -521,6 +487,8 @@ async fn handle(
                         let (ready_tx, ready_rx) = oneshot::channel();
                         let (stop_tx, stop_rx) = oneshot::channel::<()>();
                         let (path, port, ms) = (req.path.clone(), req.port, mounts.clone());
+                        let at = Arc::new(at);
+                        let volume = at.clone();
                         let task = tokio::spawn(async move {
                             let stop = async {
                                 let _ = stop_rx.await;
@@ -528,14 +496,19 @@ async fn handle(
                             // The files belong to the caller, whose rights
                             // the kernel then checks.
                             let owner = Some((uid, gid));
-                            if let Err(e) = serve_mount(port, &path, owner, ready_tx, stop).await {
+                            if let Err(e) = serve_mount(port, volume, owner, ready_tx, stop).await {
                                 eprintln!("volume-helper: {}: {e}", path.display());
                             }
                             // Ended on its own (the client left): forget it.
                             ms.lock().await.remove(&path);
                             unbind_all();
                         });
-                        m.insert(req.path.clone(), (stop_tx, task));
+                        let mounted = Mounted {
+                            at,
+                            stop: stop_tx,
+                            task,
+                        };
+                        m.insert(req.path.clone(), mounted);
                         drop(m);
                         match tokio::time::timeout(Duration::from_secs(20), ready_rx).await {
                             Ok(Ok(Ok(()))) => HelperReply {
@@ -554,47 +527,13 @@ async fn handle(
                     }
                 }
             },
-            "bind" => {
-                let sources_ok = {
-                    let m = mounts.lock().await;
-                    lexical_components_ok(&req.source)
-                        && m.keys().any(|root| req.source.starts_with(root))
-                };
-                if !sources_ok {
-                    HelperReply {
-                        ok: false,
-                        error: format!(
-                            "{}: only folders of a mounted volume can be bound",
-                            req.source.display()
-                        ),
-                    }
-                } else if let Err(e) = may_bind_target(uid, &req.path, owner_of) {
-                    HelperReply {
-                        ok: false,
-                        error: e,
-                    }
-                } else {
-                    let (source, path, ro) = (req.source.clone(), req.path.clone(), req.read_only);
-                    match tokio::task::spawn_blocking(move || {
-                        bind(&source, &path, ro, Some((uid, gid)))
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => HelperReply {
-                            ok: true,
-                            ..Default::default()
-                        },
-                        Ok(Err(e)) => HelperReply {
-                            ok: false,
-                            error: e,
-                        },
-                        Err(e) => HelperReply {
-                            ok: false,
-                            error: e.to_string(),
-                        },
-                    }
-                }
-            }
+            "bind" => match bind_request((uid, gid), req, &mounts).await {
+                Ok(()) => HelperReply {
+                    ok: true,
+                    ..Default::default()
+                },
+                Err(error) => HelperReply { ok: false, error },
+            },
             "unbind" => {
                 // Only what a bind of this helper recorded.
                 if registry_read().contains(&req.path) {
@@ -632,7 +571,7 @@ async fn handle(
                 let _ = tokio::task::spawn_blocking(unbind_all).await;
                 let entry = mounts.lock().await.remove(&req.path);
                 match entry {
-                    Some((stop, task)) => {
+                    Some(Mounted { stop, task, .. }) => {
                         let _ = stop.send(());
                         let _ = tokio::time::timeout(Duration::from_secs(15), task).await;
                         HelperReply {
@@ -708,7 +647,7 @@ pub async fn run_helper(args: VolumeHelperArgs) -> i32 {
     // Unmount everything on the way out, binds first.
     unbind_all();
     let all: Vec<_> = mounts.lock().await.drain().collect();
-    for (_, (stop, task)) in all {
+    for (_, Mounted { stop, task, .. }) in all {
         let _ = stop.send(());
         let _ = tokio::time::timeout(Duration::from_secs(15), task).await;
     }
@@ -721,60 +660,176 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bind_targets_are_limited_to_safe_places() {
-        let owned_by = |dirs: &'static [(&'static str, u32)]| {
-            move |p: &Path| {
-                dirs.iter()
-                    .find(|(d, _)| Path::new(d) == p)
-                    .map(|(_, u)| *u)
-            }
-        };
-        let fs = &[("/", 0), ("/home", 0), ("/home/u", 1000), ("/opt", 0)];
-        let own = owned_by(fs);
-        // The usual data roots, whoever owns them.
-        assert!(may_bind_target(1000, Path::new("/mnt/shared"), own).is_ok());
-        assert!(may_bind_target(1000, Path::new("/data/in"), own).is_ok());
-        // A place the caller owns, existing or to be created.
-        assert!(may_bind_target(1000, Path::new("/home/u/work/shared"), own).is_ok());
-        assert!(may_bind_target(1000, Path::new("/home/u"), own).is_ok());
-        // Places it does not own, and system directories, are refused.
-        assert!(may_bind_target(1000, Path::new("/opt/tools"), own)
-            .unwrap_err()
-            .contains("owned by"));
-        assert!(may_bind_target(1000, Path::new("/home/other"), own).is_err());
+    fn no_volume_goes_over_a_system_directory() {
         for bad in [
             "/etc",
+            "/etc/",
+            "//etc",
             "/etc/sudoers.d",
             "/usr/bin",
             "/proc/1",
             "/",
             "/run/cua",
             "/lib/x",
+            "/root/x",
+            "relative",
+            "",
+            "/mnt/../etc",
+            "/mnt/./x",
+            "/mnt/x\n/etc",
+            "/mnt/x\0",
         ] {
-            assert!(may_bind_target(0, Path::new(bad), own).is_err(), "{bad}");
+            assert!(not_a_system_path(Path::new(bad)).is_err(), "{bad:?}");
+            assert!(open_mount_point(0, Path::new(bad)).is_err(), "{bad:?}");
         }
-        for bad in ["relative", "/mnt/../etc", "/mnt/./x"] {
-            assert!(may_bind_target(1000, Path::new(bad), own).is_err(), "{bad}");
+        for good in ["/mnt/shared", "/home/u/Cua Volume", "/volume", "/etcetera"] {
+            assert!(not_a_system_path(Path::new(good)).is_ok(), "{good}");
         }
-        // Root may bind anywhere that is not a system directory.
-        assert!(may_bind_target(0, Path::new("/opt/tools"), own).is_ok());
+    }
+
+    #[test]
+    fn binds_go_under_data_roots_or_in_owned_places() {
+        let may = |uid, target: &str, nearest: &str, owner| {
+            may_bind(uid, Path::new(target), Path::new(nearest), owner)
+        };
+        // The usual data roots, whoever owns them.
+        assert!(may(1000, "/mnt/shared", "/mnt", 0).is_ok());
+        assert!(may(1000, "/data/in", "/data/in", 0).is_ok());
+        // A place the caller owns, existing or to be created.
+        assert!(may(1000, "/home/u", "/home/u", 1000).is_ok());
+        assert!(may(1000, "/home/u/work/shared", "/home/u", 1000).is_ok());
+        // Not one it does not own; root may use any.
+        assert!(may(1000, "/opt/tools", "/opt", 0)
+            .unwrap_err()
+            .contains("owned by"));
+        assert!(may(1000, "/home/other", "/home", 0).is_err());
+        assert!(may(0, "/opt/tools", "/opt", 1000).is_ok());
     }
 
     #[test]
     fn only_the_owner_may_mount_on_a_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        use std::os::unix::fs::MetadataExt as _;
-        let me = std::fs::metadata(dir.path()).unwrap().uid();
-        assert!(may_mount(me, dir.path()).is_ok());
-        assert!(may_mount(me + 1, dir.path())
+        use std::os::unix::fs::{symlink, MetadataExt as _};
+        let keep = tempfile::tempdir().unwrap();
+        let dir = keep.path().canonicalize().unwrap();
+        // SAFETY: geteuid never fails.
+        let me = unsafe { libc::geteuid() };
+        let real = dir.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        assert_eq!(std::fs::metadata(&real).unwrap().uid(), me);
+        assert!(owned_mount_point(me, &real).is_ok());
+        assert!(owned_mount_point(me + 1, &real)
             .unwrap_err()
             .contains("owned by"));
-        assert!(may_mount(me, Path::new("relative")).is_err());
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-        assert!(may_mount(me, &link)
+        assert!(owned_mount_point(me, Path::new("relative")).is_err());
+        assert!(owned_mount_point(me, &real.join("missing"))
             .unwrap_err()
-            .contains("not a directory"));
-        assert!(may_mount(me, &dir.path().join("missing")).is_err());
+            .contains("create it first"));
+        // The caller owns the links, and what the first two lead to.
+        symlink(&real, dir.join("link")).unwrap();
+        symlink("/etc", dir.join("etc")).unwrap();
+        for bad in ["link", "link/sub", "etc", "etc/new"] {
+            assert!(
+                owned_mount_point(me, &dir.join(bad))
+                    .unwrap_err()
+                    .contains("not a directory"),
+                "{bad}"
+            );
+        }
+        let up = dir.join("real/../real");
+        assert!(owned_mount_point(me, &up).is_err());
+    }
+
+    /// Sends one request to the helper, as this process.
+    async fn ask(mounts: &Mounts, request: serde_json::Value) -> HelperReply {
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let served = tokio::spawn(handle(server, None, mounts.clone()));
+        client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).await.unwrap();
+        served.await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Opt-in: mounts for real, so it needs root and `/dev/fuse`
+    /// (CUA_VOLUME_MOUNT_TEST=1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_helper_mounts_and_binds_but_not_through_links() {
+        use cua_volume::{vfs::Vfs, Condition, Context, Drive};
+        use serde_json::json;
+        use std::os::unix::fs::symlink;
+        if std::env::var("CUA_VOLUME_MOUNT_TEST").as_deref() != Ok("1") {
+            eprintln!("skipped: set CUA_VOLUME_MOUNT_TEST=1 and run as root");
+            return;
+        }
+        let keep = tempfile::tempdir().unwrap();
+        let dir = keep.path().canonicalize().unwrap();
+        let home = dir.join("home");
+        let drive = Drive::open_local(&home);
+        let user = drive.session(Context::user());
+        user.write("public/a.md", b"hello".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let cache = home.join("drive/m");
+        let files = Vfs::new(&drive, Context::user(), None, None, &cache).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(cua_volume::remote::serve(stream, files.clone()));
+            }
+        });
+
+        let (volume, victim) = (dir.join("volume"), dir.join("victim"));
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::create_dir_all(victim.join("sub")).unwrap();
+        symlink(&victim, dir.join("link")).unwrap();
+        let mounts: Mounts = Arc::default();
+        for bad in ["link", "link/sub", "volume/../victim"] {
+            let request = json!({"op": "mount", "port": port, "path": dir.join(bad)});
+            assert!(!ask(&mounts, request).await.ok, "{bad}");
+        }
+        let request = json!({"op": "mount", "port": port, "path": volume});
+        let reply = ask(&mounts, request).await;
+        assert!(reply.ok, "{}", reply.error);
+        let read = |path: PathBuf| async move { tokio::fs::read_to_string(path).await.ok() };
+        let hello = Some("hello".to_string());
+        assert_eq!(read(volume.join("public/a.md")).await, hello);
+
+        let bind = |source: &str, target: &str| {
+            let (source, path) = (volume.join(source), dir.join(target));
+            json!({"op": "bind", "source": source, "path": path, "read_only": true})
+        };
+        for (source, target) in [
+            ("public", "link"),
+            ("public", "link/new"),
+            ("public/../..", "bound"),
+            ("missing", "bound"),
+        ] {
+            let reply = ask(&mounts, bind(source, target)).await;
+            assert!(!reply.ok, "{source} at {target}");
+        }
+        assert!(!victim.join("new").exists());
+        // Twice: the second replaces the first.
+        for _ in 0..2 {
+            let reply = ask(&mounts, bind("public", "made/bound")).await;
+            assert!(reply.ok, "{}", reply.error);
+        }
+        let bound = dir.join("made/bound");
+        assert_eq!(read(bound.join("a.md")).await, hello);
+        assert!(tokio::fs::write(bound.join("b.md"), b"x").await.is_err());
+        let reply = ask(&mounts, json!({"op": "unbind", "path": bound})).await;
+        assert!(reply.ok, "{}", reply.error);
+        assert_eq!(read(bound.join("a.md")).await, None);
+
+        // Unmounting takes a bind that is still there with it.
+        assert!(ask(&mounts, bind("public", "made/bound")).await.ok);
+        let reply = ask(&mounts, json!({"op": "unmount", "path": volume})).await;
+        assert!(reply.ok, "{}", reply.error);
+        for path in [&volume, &bound] {
+            assert!(!cua_volume::fuse::is_mounted(path), "{}", path.display());
+        }
     }
 }

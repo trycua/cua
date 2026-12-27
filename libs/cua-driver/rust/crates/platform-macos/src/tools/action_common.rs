@@ -102,7 +102,6 @@ pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
         .elapsed()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64;
-    crate::windows::invalidate_window_description_cache();
     apps::invalidate_frontmost_pid_cache();
     let detect_started = std::time::Instant::now();
     let changes = snapshot.detect_async().await;

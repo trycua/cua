@@ -508,7 +508,6 @@ impl super::backend::Native {
         }
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
         let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
-        let mut allow_cached_window = !fg && !locked_input && point.is_none();
 
         // An arrow, Space or Return on a closed popup button opens its menu,
         // and in a window another app covers that raises the window above the
@@ -579,8 +578,6 @@ impl super::backend::Native {
                     // key scope or run focus_by_pixel; discard any earlier
                     // snapshot before entering it.
                     action_snapshot.invalidate_after_mutation();
-                    allow_cached_window = false;
-                    crate::windows::invalidate_window_description_cache();
                 }
                 let chord_display = super::menu_equivalent::format_chord_display(&modifiers, &key);
                 let dispatch = super::menu_equivalent::try_run_background_menu_equivalent(
@@ -619,8 +616,6 @@ impl super::backend::Native {
                     super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
                         if scope.is_some() {
                             action_snapshot.invalidate_after_mutation();
-                            allow_cached_window = false;
-                            crate::windows::invalidate_window_description_cache();
                             crate::apps::invalidate_frontmost_pid_cache();
                         }
                         *key_scope = scope;
@@ -638,7 +633,6 @@ impl super::backend::Native {
         // caller's explicit last resort and is not gated here.
         if !fg && point.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
             action_snapshot.on_screen_mut().clear();
-            allow_cached_window = false;
             if let Some(wid) = window_id {
                 let chrome = spawn_blocking(move || {
                     super::type_text::is_browser_pid(pid)
@@ -665,14 +659,13 @@ impl super::backend::Native {
                 let action = super::window_keyboard_action(
                     cua_driver_core::background_input::BackgroundAction::GenericKey,
                 );
-                let gate = super::gate_from_snapshot_with_cached_window(
+                let gate = super::gate_from_snapshot(
                     &mut action_snapshot,
                     pid,
                     wid,
                     pre_focus_ptr,
                     action,
                     locked_input,
-                    allow_cached_window,
                 )
                 .await;
                 timings.gate = elapsed_ms(gate_started);

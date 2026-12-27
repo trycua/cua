@@ -224,7 +224,7 @@ fn list_running_apps_from_process_table() -> Vec<AppInfo> {
     // (`list_space_windows` over rcdp reported reality while `list_apps` did
     // not). Only owner pids are read here, so skip the per-window Space queries.
     let front = frontmost_pid().filter(|p| live.contains(p)).or_else(|| {
-        crate::windows::on_screen_descriptions_shared()
+        crate::windows::on_screen_descriptions()
             .iter()
             .filter(|w| w.layer == 0)
             .map(|w| w.pid)
@@ -1102,17 +1102,6 @@ const FRONTMOST_PID_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceSessionDidResignActiveNotification",
 ];
 
-/// Subset of `FRONTMOST_PID_INVALIDATION_NOTIFICATIONS` that can alter window
-/// existence, visibility, or session ownership. Focus activate/deactivate alone
-/// never changes window PID ownership or bounds and therefore only clears
-/// `frontmost_pid_cache`.
-const WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS: &[&str] = &[
-    "NSWorkspaceDidHideApplicationNotification",
-    "NSWorkspaceDidTerminateApplicationNotification",
-    "NSWorkspaceSessionDidBecomeActiveNotification",
-    "NSWorkspaceSessionDidResignActiveNotification",
-];
-
 struct FrontmostPidCache {
     /// Incremented on every notification, explicit invalidation, or live
     /// `None` probe so a concurrent `_SLPSGetFrontProcess` read started before
@@ -1182,12 +1171,9 @@ pub(crate) fn frontmost_pid_cache_generation() -> u64 {
     lock_frontmost_pid_cache(frontmost_pid_cache()).generation
 }
 
-pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
+pub(crate) fn handle_workspace_notification() {
     invalidate_frontmost_pid_cache();
     crate::input::skylight::invalidate_primed_key_windows();
-    if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
-        crate::windows::invalidate_window_description_cache();
-    }
 }
 
 /// Register the process-wide `NSWorkspace` activation, deactivation, hide,
@@ -1214,7 +1200,7 @@ pub(crate) fn ensure_frontmost_pid_observer() -> bool {
         for &name in FRONTMOST_PID_INVALIDATION_NOTIFICATIONS {
             let ns_name = NSString::from_str(name);
             let block = block2::RcBlock::new(move |_note: NonNull<NSNotification>| {
-                handle_workspace_invalidation_notification(name);
+                handle_workspace_notification();
             });
             std::mem::forget(unsafe {
                 workspace_center.addObserverForName_object_queue_usingBlock(

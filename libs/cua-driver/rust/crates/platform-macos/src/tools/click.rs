@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! click tool — matches the Swift reference ClickTool.swift.
+//! `OsBackend::click`, in two paths:
 //!
-//! Two addressing modes:
-//!
-//! * **AX path** (`element_token`): performs AXAction on the cached
-//!   element. Fires via AX RPC — the target app never needs to be frontmost.
-//!   Extra behaviors vs. the naive dispatch:
-//!   - AXTextField / AXTextArea inside web content (AXWebArea): wait for DOM focus
-//!     (event driven, capped at 800 ms by `CUA_DRIVER_WEBKIT_SETTLE_MS`). Native text inputs return without it.
-//!   - AXPopUpButton: appends the list of available options and redirects to set_value.
-//!   - AXMenuButton / AXPopUpButton with no menu in the tree: waits (up to 1 s)
-//!     until the menu the press opens is, so the next snapshot sees it.
-//!   - Advertised-action warning if the element didn't list the requested action.
-//!
-//! * **Pixel path** (`x`, `y`): synthesises CGEvent mouse clicks and posts them to
-//!   the target pid.
+//! * **Element** (`element_token`): one AX action on the retained element. It
+//!   needs neither the pointer nor the front app. A press on a text field in web
+//!   content waits for the page to focus it, a press that opens a menu waits
+//!   until the menu is in the tree, and a link without an `AXPress` is handed to
+//!   the pixel path.
+//! * **Pixel** (`x`, `y`): a mouse event at a point of an admitted window. In the
+//!   background it goes to the target's process and leaves the pointer and the
+//!   user's focus alone; `delivery_mode:"foreground"` fronts the exact window,
+//!   clicks through the HID tap and hands the focus back.
 
 use crate::ax::exact_target::{sheet_target, Host, SheetTarget};
 use crate::ax::snapshot::{ClickTarget, RetainedElement};
@@ -27,8 +22,9 @@ use cua_driver_core::action_record::{
 use cua_driver_core::background_input::BackgroundAction;
 use cua_driver_core::desktop_state::{desktop, spawn_blocking, Dispatch};
 use cua_driver_core::interactive_input::PointerButton;
-use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
+use cua_driver_core::os_backend::{Click, DeliveryOutcome, Input, Refusal};
 use serde_json::json;
+use std::time::{Duration, Instant};
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -50,116 +46,38 @@ use super::action_common::{
 use super::pixel_route::PixelClickRoute;
 use super::ToolState;
 
-/// Threshold above which `click` emits a `warn`-level timing summary.
-/// Fast clicks stay at `debug` level; `ActionResult` enforces a closed output
-/// schema (`additionalProperties: false`), so `timings_ms` is emitted via
-/// structured tracing rather than published.
+/// Clicks slower than this are logged as warnings, the others at debug level.
 const SLOW_CLICK_LOG_MS: u64 = 1_000;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-struct ClickTimings {
-    aim: u64,
-    aim_px_frame: u64,
-    aim_gate: u64,
-    aim_gate_gathers: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aim_px_source: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aim_px_desc_source: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aim_gate_ax_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aim_gate_lock_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aim_gate_stop: Option<&'static str>,
-    overlay: u64,
-    menu_check: u64,
-    hit_test: u64,
-    popup_and_route: u64,
-    prefocus: u64,
-    focus_enter: u64,
-    deliver: u64,
-    focus_restore: u64,
-    watch_detect: u64,
-    total: u64,
+/// How long each step of a click took. `ActionResult` has a closed output
+/// schema, so this goes to the log only.
+struct ClickLog {
+    started: Instant,
+    kind: &'static str,
+    steps: Vec<(&'static str, u64)>,
 }
 
-fn elapsed_ms(started: std::time::Instant) -> u64 {
-    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-}
+impl ClickLog {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            kind: "pixel",
+            steps: Vec::new(),
+        }
+    }
 
-fn should_log_slow_click_timings(timings: &ClickTimings) -> bool {
-    timings.total > SLOW_CLICK_LOG_MS
-}
+    fn step(&mut self, name: &'static str, since: Instant) {
+        self.steps.push((name, since.elapsed().as_millis() as u64));
+    }
 
-fn log_click_timings(
-    pid: i32,
-    window_id: Option<u32>,
-    kind: &str,
-    foreground: bool,
-    ok: bool,
-    timings: &ClickTimings,
-) {
-    if should_log_slow_click_timings(timings) {
-        let timings_json = serde_json::to_string(timings).unwrap_or_default();
-        tracing::warn!(
-            pid,
-            window_id = ?window_id,
-            kind,
-            foreground,
-            ok,
-            aim_ms = timings.aim,
-            aim_px_frame_ms = timings.aim_px_frame,
-            aim_gate_ms = timings.aim_gate,
-            aim_gate_gathers = timings.aim_gate_gathers,
-            aim_px_source = timings.aim_px_source,
-            aim_px_desc_source = timings.aim_px_desc_source,
-            aim_gate_ax_ms = timings.aim_gate_ax_ms,
-            aim_gate_lock_ms = timings.aim_gate_lock_ms,
-            aim_gate_stop = timings.aim_gate_stop,
-            overlay_ms = timings.overlay,
-            menu_check_ms = timings.menu_check,
-            hit_test_ms = timings.hit_test,
-            popup_and_route_ms = timings.popup_and_route,
-            prefocus_ms = timings.prefocus,
-            focus_enter_ms = timings.focus_enter,
-            deliver_ms = timings.deliver,
-            focus_restore_ms = timings.focus_restore,
-            watch_detect_ms = timings.watch_detect,
-            total_ms = timings.total,
-            timings_ms = %timings_json,
-            "click timing summary"
-        );
-    } else if tracing::enabled!(tracing::Level::DEBUG) {
-        let timings_json = serde_json::to_string(timings).unwrap_or_default();
-        tracing::debug!(
-            pid,
-            window_id = ?window_id,
-            kind,
-            foreground,
-            ok,
-            aim_ms = timings.aim,
-            aim_px_frame_ms = timings.aim_px_frame,
-            aim_gate_ms = timings.aim_gate,
-            aim_gate_gathers = timings.aim_gate_gathers,
-            aim_px_source = timings.aim_px_source,
-            aim_px_desc_source = timings.aim_px_desc_source,
-            aim_gate_ax_ms = timings.aim_gate_ax_ms,
-            aim_gate_lock_ms = timings.aim_gate_lock_ms,
-            aim_gate_stop = timings.aim_gate_stop,
-            overlay_ms = timings.overlay,
-            menu_check_ms = timings.menu_check,
-            hit_test_ms = timings.hit_test,
-            popup_and_route_ms = timings.popup_and_route,
-            prefocus_ms = timings.prefocus,
-            focus_enter_ms = timings.focus_enter,
-            deliver_ms = timings.deliver,
-            focus_restore_ms = timings.focus_restore,
-            watch_detect_ms = timings.watch_detect,
-            total_ms = timings.total,
-            timings_ms = %timings_json,
-            "click timing summary"
-        );
+    fn write(self, pid: u32, window_id: Option<u64>, ok: bool) {
+        let total_ms = self.started.elapsed().as_millis() as u64;
+        let Self { kind, steps, .. } = self;
+        if total_ms > SLOW_CLICK_LOG_MS {
+            tracing::warn!(pid, window_id, kind, ok, total_ms, steps_ms = ?steps, "slow click");
+        } else {
+            tracing::debug!(pid, window_id, kind, ok, total_ms, steps_ms = ?steps, "click");
+        }
     }
 }
 
@@ -475,15 +393,15 @@ fn selection_readback_confirms(
     }
 }
 
-const SELECTION_READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-const SELECTION_READBACK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
-const SELECTION_READBACK_STABILITY: std::time::Duration = std::time::Duration::from_millis(250);
+const SELECTION_READBACK_TIMEOUT: Duration = Duration::from_millis(500);
+const SELECTION_READBACK_POLL: Duration = Duration::from_millis(25);
+const SELECTION_READBACK_STABILITY: Duration = Duration::from_millis(250);
 /// How long a delivered click may take to show a selection that holds.
-const SELECTION_CLICK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(950);
+const SELECTION_CLICK_TIMEOUT: Duration = Duration::from_millis(950);
 /// How long a menu-opening press waits for its menu to reach the AX tree.
-const MENU_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+const MENU_OPEN_TIMEOUT: Duration = Duration::from_millis(1000);
 /// The longest one AX read of the menu wait may block an unresponsive app.
-const MENU_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+const MENU_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Whether `ax_action` on `role` opens a menu that belongs to the element: a
 /// SwiftUI `Menu` (AXMenuButton) or an AppKit popup button publishes it beside
@@ -500,9 +418,9 @@ fn opens_menu(ax_action: &str, role: &str) -> bool {
 /// AppKit puts it under the popup button or menu bar item. Each read is
 /// capped at `MENU_READ_TIMEOUT` and none starts after `deadline`, so an app
 /// that stops answering cannot hold the caller past it.
-unsafe fn menu_beside(element: AXUIElementRef, deadline: std::time::Instant) -> bool {
+unsafe fn menu_beside(element: AXUIElementRef, deadline: Instant) -> bool {
     use crate::ax::bindings::AXUIElementSetMessagingTimeout;
-    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    let left = || deadline.saturating_duration_since(Instant::now());
     // Caps `node`'s next read at what is left of the budget; false, and no
     // read, once none is.
     let bound = |node: AXUIElementRef| {
@@ -615,13 +533,13 @@ fn press_window_outcome(
     open_before_press: &[u32],
     mut is_open: impl FnMut(&u32) -> bool,
     mut sheet_blocks_target: impl FnMut() -> bool,
-    timeout: std::time::Duration,
-    poll: std::time::Duration,
+    timeout: Duration,
+    poll: Duration,
 ) -> Option<ErroringPressWindowOutcome> {
     if open_before_press.is_empty() {
         return None;
     }
-    desktop().poll(std::time::Instant::now() + timeout, poll, || {
+    desktop().poll(Instant::now() + timeout, poll, || {
         if let Some(closed) = open_before_press.iter().find(|id| !is_open(id)) {
             return Some(ErroringPressWindowOutcome::Closed(*closed));
         }
@@ -647,7 +565,7 @@ fn replaced_element_title(
     before: &str,
     mut element_gone: impl FnMut() -> bool,
     mut window_title: impl FnMut() -> Option<String>,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Option<String> {
     if err != crate::ax::bindings::kAXErrorAttributeUnsupported {
         return None;
@@ -688,7 +606,7 @@ unsafe fn replaced_by_open(
         before,
         || crate::ax::bindings::element_destroyed(element),
         || copy_string_attr(**window, "AXTitle"),
-        std::time::Duration::from_millis(800),
+        Duration::from_millis(800),
     );
     let _ = AXUIElementSetMessagingTimeout(element, crate::ax::tree::AX_MESSAGING_TIMEOUT_SECONDS);
     now
@@ -702,8 +620,8 @@ fn settled_value(
     wait: &AxWait,
     shows: impl Fn(&str) -> bool,
     mut read: impl FnMut() -> Option<String>,
-    timeout: std::time::Duration,
-    stability: std::time::Duration,
+    timeout: Duration,
+    stability: Duration,
 ) -> Option<String> {
     let settled = wait.until_settled(timeout, stability, || read().filter(|now| shows(now)))?;
     (read().as_deref() == Some(settled.as_str())).then_some(settled)
@@ -761,9 +679,20 @@ fn pixel_suppress_known_front(
 impl super::backend::Native {
     pub(super) async fn deliver_click(
         &self,
-        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Click>,
+        input: Input<Self, Click>,
     ) -> Result<DeliveryOutcome, Refusal> {
-        use cua_driver_core::os_backend::{Click, Input};
+        let mut log = ClickLog::new();
+        let (pid, window_id) = (input.pid, input.window_id);
+        let clicked = self.click_target(input, &mut log).await;
+        log.write(pid, window_id, clicked.is_ok());
+        clicked
+    }
+
+    async fn click_target(
+        &self,
+        input: Input<Self, Click>,
+        log: &mut ClickLog,
+    ) -> Result<DeliveryOutcome, Refusal> {
         let Input {
             call,
             desktop,
@@ -781,16 +710,12 @@ impl super::backend::Native {
                     recorded: _,
                 },
         } = input;
-        let call_started = std::time::Instant::now();
         if desktop {
+            log.kind = "desktop";
             let point = point.expect("desktop click requires a point");
-            let mut timings = ClickTimings::default();
-            let clicked = self
-                .desktop_click(&call, point, &button, count, modifiers, &mut timings)
+            return self
+                .desktop_click(&call, point, &button, count, modifiers, log)
                 .await;
-            timings.total = elapsed_ms(call_started);
-            log_click_timings(0, None, "desktop", true, clicked.is_ok(), &timings);
-            return clicked;
         }
 
         let pid = pid as i32;
@@ -841,37 +766,17 @@ impl super::backend::Native {
             let state = self.state.clone();
             // The worker keeps the desktop lane and the retained element through
             // dispatch and handback, even if the async caller goes away.
-            let element_started = std::time::Instant::now();
+            log.kind = "element";
+            let started = Instant::now();
             let clicked = spawn_blocking(move || click.run(&state))
                 .await
                 .unwrap_or_else(|error| Err(Refusal::task(error)));
-            let (aim, origin, snapshot) = match clicked {
-                Ok(ElementClicked::Link(aim, origin, snapshot)) => (aim, origin, snapshot),
-                done => {
-                    let timings = ClickTimings {
-                        deliver: elapsed_ms(element_started),
-                        total: elapsed_ms(call_started),
-                        ..ClickTimings::default()
-                    };
-                    let done = done.map(|clicked| match clicked {
-                        ElementClicked::Sent(sent) => sent,
-                        ElementClicked::Link(..) => unreachable!("a link is clicked by pixel"),
-                    });
-                    log_click_timings(
-                        pid,
-                        Some(wid),
-                        "element",
-                        foreground,
-                        done.is_ok(),
-                        &timings,
-                    );
-                    return done;
-                }
+            log.step("element", started);
+            let (aim, origin, snapshot) = match clicked? {
+                ElementClicked::Sent(sent) => return Ok(sent),
+                ElementClicked::Link(aim, origin, snapshot) => (aim, origin, *snapshot),
             };
-            let timings = ClickTimings {
-                aim: elapsed_ms(element_started),
-                ..ClickTimings::default()
-            };
+            log.kind = "element_pixel";
             let click = PixelClickRequest {
                 pid,
                 aim,
@@ -885,25 +790,16 @@ impl super::backend::Native {
                 element: Some(origin),
                 snapshot,
             };
-            return self
-                .dispatch_pixel_click(click, "element_pixel", call_started, timings)
-                .await;
+            return self.click_pixel(click, log).await;
         }
 
         let point = point.expect("a click has an element or a point");
-        let aim_started = std::time::Instant::now();
-        let mut timings = ClickTimings::default();
-        let aimed = self.aim_at_pixel(&call, pid, window_id, point, debug_image_out, &mut timings);
-        let (aim, snapshot) = match aimed.await {
-            Ok(aimed) => aimed,
-            Err(refusal) => {
-                timings.aim = elapsed_ms(aim_started);
-                timings.total = elapsed_ms(call_started);
-                log_click_timings(pid, window_id, "pixel", foreground, false, &timings);
-                return Err(refusal);
-            }
-        };
-        timings.aim = elapsed_ms(aim_started);
+        let started = Instant::now();
+        let aimed = self
+            .aim_at_pixel(&call, pid, window_id, point, debug_image_out)
+            .await;
+        log.step("aim", started);
+        let (aim, snapshot) = aimed?;
         let click = PixelClickRequest {
             pid,
             aim,
@@ -917,8 +813,7 @@ impl super::backend::Native {
             element: None,
             snapshot,
         };
-        self.dispatch_pixel_click(click, "pixel", call_started, timings)
-            .await
+        self.click_pixel(click, log).await
     }
 
     /// Click a point of the desktop screenshot, whatever window is there.
@@ -933,7 +828,7 @@ impl super::backend::Native {
         button: &str,
         count: usize,
         modifiers: Vec<String>,
-        timings: &mut ClickTimings,
+        log: &mut ClickLog,
     ) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = match call.capture_id.as_deref() {
             Some(capture_id) => {
@@ -947,11 +842,9 @@ impl super::backend::Native {
         let cursor_key = super::cursor_tools::resolve_cursor_key(call);
         let draws = Dispatch::draw_cursor();
         if draws {
-            let overlay_started = std::time::Instant::now();
             cursors.aim(&cursor_key, x, y);
-            timings.overlay = timings.overlay.saturating_add(elapsed_ms(overlay_started));
         }
-        let deliver_started = std::time::Instant::now();
+        let started = Instant::now();
         let pointer = button_named(button).unwrap_or(PointerButton::Left);
         let prompt = call.prompt;
         let clicked = run_input("desktop-scope click", move || {
@@ -972,7 +865,7 @@ impl super::backend::Native {
             )
         })
         .await;
-        timings.deliver = elapsed_ms(deliver_started);
+        log.step("deliver", started);
         apps::invalidate_frontmost_pid_cache();
         clicked?;
         if draws {
@@ -1003,7 +896,6 @@ impl super::backend::Native {
         window_id: Option<u32>,
         (mut x, mut y): (f64, f64),
         debug_image_out: Option<String>,
-        timings: &mut ClickTimings,
     ) -> Result<(Aim, ActionWindowSnapshot), Refusal> {
         let invalid =
             |message: &'static str| Refusal::other("invalid_arguments", message, json!({}));
@@ -1025,9 +917,9 @@ impl super::backend::Native {
                 .session_config
                 .effective_max_image_dimension(call.session(), &self.state.config.read().unwrap());
             run_input("Not dispatching click: debug_image_out", move || {
-                let png = crate::capture::screenshot_window_bytes(wid)?;
-                let png = crate::capture::resize_png_if_needed(&png, max_dim)?;
-                crate::capture::write_crosshair_png(&png, x, y, &path)
+                let png = crate::capture::screenshot_window_image(wid)?.into_png()?;
+                let png = cua_driver_core::image_utils::resize_png_if_needed(&png, max_dim)?;
+                cua_driver_core::image_utils::write_crosshair_png(&png, x, y, &path)
             })
             .await?;
         }
@@ -1051,341 +943,28 @@ impl super::backend::Native {
                 &super::px_frame::PxFrameError::WindowNotFound { window_id: wid },
             ));
         }
-        if call.delivery.is_foreground() {
-            let px_started = std::time::Instant::now();
-            let resolved = super::px_frame::resolve_or_refuse_with_info_and_source(pid, wid).await;
-            timings.aim_px_frame = elapsed_ms(px_started);
-            timings.aim_px_desc_source = Some("describe_window");
-            let (frame, source, description) = resolved?;
-            timings.aim_px_source = Some(source.as_str());
-            snapshot.seed_window_description(description);
-            if let Some(id) = capture_id {
-                let bindings = &self.state.capture_bindings;
-                (x, y) =
-                    bindings.admit_window_click(id, call, pid, wid, frame.native_size, (x, y))?;
-            }
-            let (screen, local) = frame.to_screen(x, y);
-            return Ok((Aim::in_window(wid, screen, local), snapshot));
+        let (frame, window) = super::px_frame::resolve_or_refuse_with_window(pid, wid).await?;
+        snapshot.seed_window_description(window);
+        if let Some(id) = capture_id {
+            let bindings = &self.state.capture_bindings;
+            (x, y) = bindings.admit_window_click(id, call, pid, wid, frame.native_size, (x, y))?;
         }
-
-        let admit_point = |frame: &super::px_frame::WindowPxFrame| {
-            let (ax_x, ax_y) = if let Some(id) = capture_id {
-                self.state.capture_bindings.admit_window_click(
-                    id,
-                    call,
-                    pid,
-                    wid,
-                    frame.native_size,
-                    (x, y),
-                )?
-            } else {
-                (x, y)
-            };
-            let (screen, local) = frame.to_screen(ax_x, ax_y);
+        let (screen, local) = frame.to_screen(x, y);
+        if !call.delivery.is_foreground() {
             super::px_frame::refuse_outside("click", wid, local, &frame.bounds)?;
-            Ok::<_, Refusal>((screen, local))
-        };
-
-        // Path 1: observer-backed speculative fast path (zero `CGWindowList*`
-        // IPC on hit). Requires a connected observer with `AXMoved`/`AXResized`
-        // registered for `pid`, a fresh observer-backed `layer == 0` on-screen
-        // opaque `WindowDescription`, cached/computed frame dimensions without
-        // capture, and live `AXWindows` + batched `AXPosition`/`AXSize` match
-        // within `0.5 pt` with unchanged epochs, observer generation, and cache
-        // token. Any mismatch invalidates the entry and falls back to Path 2.
-        let snap_before = desktop().snapshot();
-        let candidate = if pid > 0 && snap_before.connected {
-            crate::events::active_geometry_observer_generation(pid as u32).and_then(|obs_gen| {
-                let (desc, token) = crate::windows::observer_backed_cached_window_description(
-                    wid, pid as u32, obs_gen,
-                )?;
-                (desc.window_id == wid
-                    && super::px_frame::cached_dimensions_eligible(&desc, false)
-                    && super::px_frame::valid_window_info(&desc, Some(pid)))
-                .then_some((desc, obs_gen, token))
-            })
-        } else {
-            None
-        };
-
-        let mut prior_px_ms = 0u64;
-        let mut prior_gate_ms = 0u64;
-        let mut fallback_pre: Option<super::PreGatheredAx> = None;
-        let mut prior_gate_err: Option<super::GateRunError> = None;
-        let mut gate_budget_anchor: Option<std::time::Instant> = None;
-
-        if let Some((desc, obs_gen, token)) = candidate {
-            let spec_started = std::time::Instant::now();
-            gate_budget_anchor = Some(spec_started);
-            let spec_desc = desc.clone();
-            let spec_run = super::run_gate_bounded(
-                pid,
-                super::GATE_HARD_DEADLINE,
-                move |cancel, phase, saw_unresponsive| {
-                    use std::sync::atomic::Ordering;
-                    if cancel.load(Ordering::Acquire) {
-                        return SpeculativeRun::Cancelled;
-                    }
-                    phase.store(
-                        crate::ax::exact_target::GATE_PHASE_WINDOWSERVER,
-                        Ordering::Release,
-                    );
-                    let frame_started = std::time::Instant::now();
-                    let frame_res =
-                        super::px_frame::try_resolve_frame_without_capture(wid, &spec_desc);
-                    let frame_ms = elapsed_ms(frame_started);
-                    let Ok(Some((frame, source))) = frame_res else {
-                        return SpeculativeRun::FrameNeedsFallback { frame_ms };
-                    };
-                    if cancel.load(Ordering::Acquire) {
-                        return SpeculativeRun::Cancelled;
-                    }
-                    // Anchor `coop_deadline` to `spec_started` (the same anchor
-                    // as `GATE_HARD_DEADLINE`) so slow frame resolution cannot
-                    // erode the 500 ms cooperative grace window.
-                    let coop_deadline = speculative_coop_deadline(spec_started);
-                    if std::time::Instant::now() >= coop_deadline {
-                        return SpeculativeRun::FrameNeedsFallback { frame_ms };
-                    }
-                    let outcome = crate::ax::exact_target::gather_ax_background_facts_within(
-                        pid,
-                        wid,
-                        None,
-                        false,
-                        false,
-                        Some(coop_deadline),
-                        Some(&cancel),
-                        Some(&phase),
-                        true,
-                    );
-                    if outcome.ax.app_unresponsive {
-                        saw_unresponsive.store(true, Ordering::Release);
-                    }
-                    let after = desktop().snapshot();
-                    let after_obs_gen =
-                        crate::events::active_geometry_observer_generation(pid as u32);
-                    let after_token = crate::windows::window_description_invalidation_token(wid);
-                    SpeculativeRun::Evaluated {
-                        frame_ms,
-                        output: Box::new(SpeculativeWorkerOutput {
-                            frame,
-                            source,
-                            started: spec_started,
-                            outcome,
-                            after_connected: after.connected,
-                            after_epoch: after.epoch,
-                            after_windows_epoch: after.windows_epoch,
-                            after_obs_gen,
-                            after_token,
-                        }),
-                    }
-                },
-            )
-            .await;
-            let spec_wall_ms = elapsed_ms(spec_started);
-            match evaluate_speculative_run(
-                spec_run,
-                &desc.bounds,
-                snap_before.epoch,
-                snap_before.windows_epoch,
-                obs_gen,
-                token,
-                spec_wall_ms,
-            ) {
-                SpeculativeDecision::Accepted {
-                    frame,
-                    source,
-                    pre,
-                    px_ms,
-                    gate_ms,
-                } => {
-                    timings.aim_px_frame = px_ms;
-                    timings.aim_gate = gate_ms;
-                    timings.aim_px_source = Some(source.as_str());
-                    timings.aim_px_desc_source = Some("observer_cache");
-                    snapshot.seed_window_description(desc);
-                    let (screen, local) = admit_point(&frame)?;
-                    let gate_started = std::time::Instant::now();
-                    let mut gate_telemetry = super::GateTelemetry::default();
-                    let gate_res = super::gate_from_snapshot_with_ax(
-                        &mut snapshot,
-                        pid,
-                        wid,
-                        None,
-                        BackgroundAction::WindowPointer,
-                        false,
-                        Some(*pre),
-                        true,
-                        gate_budget_anchor,
-                        &mut gate_telemetry,
-                    )
-                    .await;
-                    timings.aim_gate = timings.aim_gate.saturating_add(elapsed_ms(gate_started));
-                    apply_gate_telemetry(timings, gate_telemetry);
-                    gate_res?;
-                    return Ok((Aim::in_window(wid, screen, local), snapshot));
-                }
-                SpeculativeDecision::Fallback {
-                    px_ms,
-                    gate_ms,
-                    pre,
-                    gate_err,
-                } => {
-                    crate::windows::invalidate_window_description(wid);
-                    prior_px_ms = px_ms;
-                    prior_gate_ms = gate_ms;
-                    fallback_pre = pre.map(|p| *p);
-                    prior_gate_err = gate_err;
-                }
-            }
+            let action = BackgroundAction::WindowPointer;
+            super::gate_from_snapshot(&mut snapshot, pid, wid, None, action, false).await?;
         }
-
-        // Path 2: targeted `describe_window(wid)` (never full
-        // `on_screen_descriptions()`), overlapping with the target-app AX fact
-        // gather only when `pid` is valid, the cache already records `pid` as
-        // owning `wid`, and Path 1 did not already run/fail an AX gather.
-        let anchor_coop_exhausted = gate_budget_anchor
-            .is_some_and(|anchor| std::time::Instant::now() >= speculative_coop_deadline(anchor));
-        let cached_owner_pid =
-            if fallback_pre.is_some() || prior_gate_err.is_some() || anchor_coop_exhausted {
-                None
-            } else {
-                crate::windows::cached_window_description(wid).map(|w| w.pid)
-            };
-        timings.aim_px_desc_source = Some("describe_window");
-        let (aim_res, px_ms, ax_wait_ms) = run_with_optional_pregather(
-            pid,
-            cached_owner_pid,
-            |cancel| {
-                tokio::spawn(async move {
-                    let now = std::time::Instant::now();
-                    let started = gate_budget_anchor.map_or(now, |anchor| anchor.min(now));
-                    let snap = desktop().snapshot();
-                    let coop_deadline = started + super::GATE_COOPERATIVE_BUDGET;
-                    let hard_budget =
-                        (started + super::GATE_HARD_DEADLINE).saturating_duration_since(now);
-                    super::run_gate_bounded_cancellable(
-                        pid,
-                        hard_budget,
-                        cancel,
-                        move |cancel, phase, saw_unresponsive| {
-                            let outcome =
-                                crate::ax::exact_target::gather_ax_background_facts_within(
-                                    pid,
-                                    wid,
-                                    None,
-                                    false,
-                                    false,
-                                    Some(coop_deadline),
-                                    Some(&cancel),
-                                    Some(&phase),
-                                    false,
-                                );
-                            if outcome.ax.app_unresponsive {
-                                saw_unresponsive.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            super::PreGatheredAx {
-                                ax: outcome.ax,
-                                focused_window: outcome.focused_window,
-                                count_competing_keyboard: false,
-                                connected: snap.connected,
-                                epoch: snap.epoch,
-                                windows_epoch: snap.windows_epoch,
-                                started,
-                                ipc_stop: outcome.ipc_stop,
-                                lock_probe_timed_out: outcome.lock_probe_timed_out,
-                                ax_ms: outcome.ax_ms,
-                                lock_ms: outcome.lock_ms,
-                            }
-                        },
-                    )
-                    .await
-                })
-            },
-            super::px_frame::resolve_or_refuse_with_info_and_source(pid, wid),
-            |(frame, source, description)| {
-                timings.aim_px_source = Some(source.as_str());
-                snapshot.seed_window_description(description);
-                let (screen, local) = admit_point(&frame)?;
-                Ok(((screen, local), source))
-            },
-        )
-        .await;
-        timings.aim_px_frame = prior_px_ms.saturating_add(px_ms);
-        timings.aim_gate = prior_gate_ms;
-        let ((screen, local), px_source, ax_res) = aim_res?;
-        if let Some(err) = prior_gate_err {
-            timings.aim_gate_stop = Some(super::gate_run_error_stop(err));
-            return Err(super::gate_run_error_to_refusal(pid, wid, err));
-        }
-        let candidate_pre = match ax_res {
-            Some(Err(err)) => {
-                timings.aim_gate = prior_gate_ms.saturating_add(ax_wait_ms);
-                timings.aim_gate_stop = Some(super::gate_run_error_stop(err));
-                return Err(super::gate_run_error_to_refusal(pid, wid, err));
-            }
-            Some(Ok(pre)) => Some(pre),
-            None => fallback_pre,
-        };
-        let pregathered_ax = candidate_pre.and_then(|pre| {
-            let snap = desktop().snapshot();
-            usable_pregathered_ax(
-                px_source,
-                pre,
-                snap.connected,
-                snap.epoch,
-                snap.windows_epoch,
-            )
-        });
-        let gate_started = std::time::Instant::now();
-        let mut gate_telemetry = super::GateTelemetry::default();
-        let gate_res = super::gate_from_snapshot_with_ax(
-            &mut snapshot,
-            pid,
-            wid,
-            None,
-            BackgroundAction::WindowPointer,
-            false,
-            pregathered_ax,
-            false,
-            gate_budget_anchor,
-            &mut gate_telemetry,
-        )
-        .await;
-        timings.aim_gate = prior_gate_ms
-            .saturating_add(ax_wait_ms)
-            .saturating_add(elapsed_ms(gate_started));
-        apply_gate_telemetry(timings, gate_telemetry);
-        gate_res?;
         Ok((Aim::in_window(wid, screen, local), snapshot))
     }
 
-    /// Execute a resolved window- or screen-point click after coordinate
-    /// translation and exact-target gating.
-    /// Shared by `x, y` pixel clicks and token clicks on `AXLink` nodes that
-    /// advertise no `AXPress`, so both paths use the same background
-    /// focus-without-raise prologue, popup/occlusion refusals, foreground HID
-    /// escalation, focus restoration, and honest unverifiable result contract.
-    async fn dispatch_pixel_click(
-        &self,
-        req: PixelClickRequest,
-        kind: &str,
-        call_started: std::time::Instant,
-        mut timings: ClickTimings,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        let pid = req.pid;
-        let window_id = req.aim.window.map(|(wid, _)| wid);
-        let foreground = req.delivery_mode.is_foreground() && window_id.is_some();
-        let clicked = self.click_pixel(req, &mut timings).await;
-        timings.total = elapsed_ms(call_started);
-        log_click_timings(pid, window_id, kind, foreground, clicked.is_ok(), &timings);
-        clicked
-    }
-
+    /// Click a screen point of an admitted window. `x, y` clicks and token
+    /// clicks on links without an `AXPress` share it, so both keep the user's
+    /// focus, refuse covered points and report only what they can prove.
     async fn click_pixel(
         &self,
         req: PixelClickRequest,
-        timings: &mut ClickTimings,
+        log: &mut ClickLog,
     ) -> Result<DeliveryOutcome, Refusal> {
         let PixelClickRequest {
             pid,
@@ -1413,27 +992,23 @@ impl super::backend::Native {
         // the cursor is already sandwiched correctly while it glides in.
         // Both PX deliveries below (AX hit-test and routed events) share
         // this glide, so the cursor shows whichever one lands the click.
-        let overlay_started = std::time::Instant::now();
         let pinned_window = if let Some(wid) = window_id.filter(|_| draws) {
             OVERLAY.send(&cursor_key, OverlayCommand::PinAbove(wid.into()));
             Some(wid)
         } else {
             None
         };
-        timings.overlay = timings.overlay.saturating_add(elapsed_ms(overlay_started));
 
         let mut under_point = None;
         if let Some(wid) = background_wid {
-            let menu_started = std::time::Instant::now();
+            let started = Instant::now();
             let context = button == "right";
             let checked = refuse_menu_at(&mut snapshot, pid, wid, (x, y), context).await;
-            timings.menu_check = elapsed_ms(menu_started);
+            log.step("menu_check", started);
             under_point = checked?;
         }
         if draws {
-            let overlay_started = std::time::Instant::now();
             cursors.aim(&cursor_key, x, y);
-            timings.overlay = timings.overlay.saturating_add(elapsed_ms(overlay_started));
         }
 
         // A background PX action can still use an accessibility delivery
@@ -1446,11 +1021,11 @@ impl super::backend::Native {
         if let Some(wid) = background_wid
             .filter(|_| should_run_px_hit_test(origin.is_some(), &button, count, &modifiers))
         {
-            let hit_started = std::time::Instant::now();
+            let started = Instant::now();
             let focus_only = action == "focus";
             let pressed =
                 press_under_point(&mut snapshot, pid, wid, (x, y), focus_only, under_point).await;
-            timings.hit_test = elapsed_ms(hit_started);
+            log.step("hit_test", started);
             match pressed {
                 Ok(sent) => {
                     if draws {
@@ -1478,7 +1053,7 @@ impl super::backend::Native {
 
         // The AX hit-test above presses a popup's own element when AX puts
         // it in this window (Chrome's omnibox rows). A routed event cannot.
-        let popup_route_started = std::time::Instant::now();
+        let started = Instant::now();
         if let Some(wid) = background_wid {
             snapshot.invalidate_on_screen_if_epoch_changed();
             let windows = std::mem::take(snapshot.on_screen_mut());
@@ -1487,7 +1062,7 @@ impl super::backend::Native {
             match checked {
                 Ok(windows) => *snapshot.on_screen_mut() = windows,
                 Err(refusal) => {
-                    timings.popup_and_route = elapsed_ms(popup_route_started);
+                    log.step("popup_and_route", started);
                     return Err(refusal);
                 }
             }
@@ -1501,7 +1076,7 @@ impl super::backend::Native {
         };
         let resolved_route =
             super::pixel_route::resolve(pid, fg, window_id, "mouse_click", gesture).await;
-        timings.popup_and_route = elapsed_ms(popup_route_started);
+        log.step("popup_and_route", started);
         let route = resolved_route?;
         let activation_policy = pixel_activation_policy(&button, fg, window_id.is_some(), route);
 
@@ -1509,7 +1084,7 @@ impl super::backend::Native {
         // Safari link that activates a new tab, so it is watched as an AX press is.
         // Run `prior_front()` and `WindowChangeDetector::snapshot_*` off the
         // Tokio async worker because both can issue synchronous WindowServer IPCs.
-        let prefocus_started = std::time::Instant::now();
+        let started = Instant::now();
         let undo = cua_driver_core::desktop_state::UndoWatch::arm();
         let before_press_front = before_press.flatten();
         let prefocus_result = spawn_blocking(move || {
@@ -1538,13 +1113,13 @@ impl super::backend::Native {
             (snapshot, current_front, known_front, prior_front, watch)
         })
         .await;
-        timings.prefocus = elapsed_ms(prefocus_started);
+        log.step("prefocus", started);
         let (mut snapshot, current_front, known_front, prior_front, watch) =
             prefocus_result.map_err(Refusal::task)?;
 
         // A raw click can open a menu (a popup drawn without AX, a canvas
         // context menu); keep the user's key focus if it does.
-        let focus_enter_started = std::time::Instant::now();
+        let started = Instant::now();
         let key_focus = if fg || current_front == Some(pid) {
             None
         } else {
@@ -1578,7 +1153,6 @@ impl super::backend::Native {
         let mut focus = None;
         if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
             if let Some(wid) = window_id {
-                crate::windows::invalidate_window_description_cache();
                 let on_screen = snapshot.on_screen().clone();
                 let entered = BackgroundPixelFocus::enter(
                     undo,
@@ -1591,14 +1165,14 @@ impl super::backend::Native {
                 focus = match entered.await {
                     Ok(focus) => Some(focus),
                     Err(refusal) => {
-                        timings.focus_enter = elapsed_ms(focus_enter_started);
+                        log.step("focus_enter", started);
                         restore_focus(None, key_focus).await;
                         return Err(refusal);
                     }
                 };
             }
         }
-        timings.focus_enter = elapsed_ms(focus_enter_started);
+        log.step("focus_enter", started);
         let focus_without_raise = focus.as_ref().is_some_and(|focus| focus.without_raise);
         if focus_without_raise {
             // Focus-without-raise posted an activation record and slept to let
@@ -1639,7 +1213,7 @@ impl super::backend::Native {
             known_front,
             focus_without_raise,
         );
-        let deliver_started = std::time::Instant::now();
+        let started = Instant::now();
         let result = KEY_FOCUS
             .suppressed_with_front(
                 (activation_policy == PixelActivationPolicy::SuppressTarget).then_some(pid),
@@ -1647,25 +1221,18 @@ impl super::backend::Native {
                 suppress_known_front,
                 "click.pixel",
                 stack,
-                || {
-                    spawn_blocking(move || {
-                        crate::windows::invalidate_window_description_cache();
-                        post.deliver()
-                    })
-                },
+                || spawn_blocking(move || post.deliver()),
             )
             .await;
-        timings.deliver = elapsed_ms(deliver_started);
+        log.step("deliver", started);
 
-        crate::windows::invalidate_window_description_cache();
         apps::invalidate_frontmost_pid_cache();
-        let restore_started = std::time::Instant::now();
+        let started = Instant::now();
         restore_focus(focus, key_focus).await;
-        timings.focus_restore = elapsed_ms(restore_started);
-        crate::windows::invalidate_window_description_cache();
-        let watch_started = std::time::Instant::now();
+        log.step("focus_restore", started);
+        let started = Instant::now();
         let changes = watch.detect_async().await;
-        timings.watch_detect = elapsed_ms(watch_started);
+        log.step("watch_detect", started);
         apps::invalidate_frontmost_pid_cache();
 
         let result = result.map_err(Refusal::task)?;
@@ -1918,7 +1485,6 @@ async fn press_under_point(
     };
     // An AXPress or AXFocused write can make a background app self-activate or
     // open a window, so it is guarded and watched like a token press.
-    crate::windows::invalidate_window_description_cache();
     let prior_front = snapshot.prior_front();
     let watch_page = watches_page_after_press();
     let (pressed, changes) = run_guarded(
@@ -1934,7 +1500,6 @@ async fn press_under_point(
     )
     .await;
     // The attempt may have changed windows or focus.
-    crate::windows::invalidate_window_description_cache();
     snapshot.invalidate_after_mutation();
     let error = match pressed {
         Ok(Some(press)) => return Ok(hit_test_press(press, focus_only, &changes)),
@@ -1995,7 +1560,7 @@ fn dispatch_hit_test_target(
                 }),
                 _ => None,
             };
-            let pressed_at = std::time::Instant::now();
+            let pressed_at = Instant::now();
             if unsafe { perform_action(*item, "AXPress") } != kAXErrorSuccess {
                 return None;
             }
@@ -2084,7 +1649,7 @@ enum ElementClicked {
     Sent(DeliveryOutcome),
     /// A link that has no AXPress: its live point, for the pixel path, with
     /// what was read about the window on the way.
-    Link(Aim, PixelElementOrigin, ActionWindowSnapshot),
+    Link(Aim, PixelElementOrigin, Box<ActionWindowSnapshot>),
 }
 
 /// Refuse a disabled element. The activation settles first when the click just
@@ -2223,7 +1788,7 @@ impl ElementClick {
             snapshot.seed_on_screen(windows);
             let element = self.element;
             let origin = PixelElementOrigin { element, label };
-            return Ok(ElementClicked::Link(aim, origin, snapshot));
+            return Ok(ElementClicked::Link(aim, origin, Box::new(snapshot)));
         }
         if pointer.is_some() && foreground && apps::frontmost_pid() == Some(pid) {
             // Only a refusal ends the click here: activation can enable the
@@ -2304,7 +1869,7 @@ impl ElementClick {
             guard.finish();
         }
         apps::invalidate_frontmost_pid_cache();
-        let acted_at = std::time::Instant::now();
+        let acted_at = Instant::now();
         let changes = snapshot.detect();
         apps::invalidate_frontmost_pid_cache();
         let (outcome, suspicion) = result.map_err(|error| self.error(error, "AX action"))?;
@@ -2481,7 +2046,7 @@ struct AxClickOutcome {
     via_pixel: bool,
     /// The browser window of a background web press, read just before it, and
     /// when it was pressed.
-    page: Option<(crate::ax::web_effect::PageProbe, std::time::Instant)>,
+    page: Option<(crate::ax::web_effect::PageProbe, Instant)>,
 }
 
 impl AxClickOutcome {
@@ -2545,29 +2110,25 @@ fn prime_key_window_for_background_press(
     if crate::input::skylight::is_window_still_activated(pid, click.wid) {
         return Ok(false);
     }
-    let settle = std::time::Duration::from_millis(80);
+    let settle = Duration::from_millis(80);
     Ok(crate::input::skylight::activate_without_raise_settled(pid, click.wid, settle).is_some())
 }
 
 /// Quiet time after an `AXPress` before the driver asks a web field for focus.
 /// An `AXFocused` write made while WebKit is still handling the press fails
 /// or is dropped, so the first request waits this long.
-const FOCUS_REQUEST_GRACE: std::time::Duration = std::time::Duration::from_millis(40);
+const FOCUS_REQUEST_GRACE: Duration = Duration::from_millis(40);
 /// Gap between focus requests when the field still does not report focus.
-const FOCUS_REQUEST_RETRY: std::time::Duration = std::time::Duration::from_millis(60);
+const FOCUS_REQUEST_RETRY: Duration = Duration::from_millis(60);
 /// How many times the driver asks a web field for focus before giving up.
 const FOCUS_REQUEST_ATTEMPTS: u32 = 4;
 /// The least time an enabled settle wait may have left, so the focus requests
 /// above still run when the window watch already used the configured cap.
-const FOCUS_REQUEST_FLOOR: std::time::Duration = std::time::Duration::from_millis(250);
+const FOCUS_REQUEST_FLOOR: Duration = Duration::from_millis(250);
 
 /// Whether the next `AXFocused` request is due. `elapsed` is the time since the
 /// press, `last_attempt` the elapsed time of the previous request. Pure.
-fn focus_request_due(
-    elapsed: std::time::Duration,
-    attempts: u32,
-    last_attempt: Option<std::time::Duration>,
-) -> bool {
+fn focus_request_due(elapsed: Duration, attempts: u32, last_attempt: Option<Duration>) -> bool {
     if attempts >= FOCUS_REQUEST_ATTEMPTS {
         return false;
     }
@@ -2589,28 +2150,24 @@ fn focus_request_due(
 /// reports focus costs no more than `cap` (at least [`FOCUS_REQUEST_FLOOR`]).
 /// `cap` is the time left of `CUA_DRIVER_WEBKIT_SETTLE_MS`; the caller skips
 /// the wait when that knob is `0`.
-fn wait_for_web_focus(pid: i32, element: &RetainedElement, cap: std::time::Duration) {
+fn wait_for_web_focus(pid: i32, element: &RetainedElement, cap: Duration) {
     let cap = cap.max(FOCUS_REQUEST_FLOOR);
     let el = element.as_ptr() as AXUIElementRef;
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let mut attempts = 0u32;
     let mut last_attempt = None;
-    AxWait::arm(pid, &[AxSignal::FocusedElement]).until_held(
-        cap,
-        std::time::Duration::from_millis(8),
-        || {
-            if unsafe { copy_bool_attr(el, "AXFocused") } == Some(true) {
-                return true;
-            }
-            let elapsed = start.elapsed();
-            if focus_request_due(elapsed, attempts, last_attempt) {
-                attempts += 1;
-                last_attempt = Some(elapsed);
-                let _ = crate::input::ax_actions::focus_element(el as usize);
-            }
-            false
-        },
-    );
+    AxWait::arm(pid, &[AxSignal::FocusedElement]).until_held(cap, Duration::from_millis(8), || {
+        if unsafe { copy_bool_attr(el, "AXFocused") } == Some(true) {
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if focus_request_due(elapsed, attempts, last_attempt) {
+            attempts += 1;
+            last_attempt = Some(elapsed);
+            let _ = crate::input::ax_actions::focus_element(el as usize);
+        }
+        false
+    });
 }
 
 /// Whether an AX press on a text input must wait for the page to move DOM
@@ -3047,7 +2604,7 @@ fn perform_ax_click(
         .and_then(|window| crate::ax::web_effect::PageProbe::before_press(pid, role, window));
     // A control that already shows a menu gives the wait nothing to see.
     let menu_wait = watch_page && opens_menu(ax_action, role) && {
-        let deadline = std::time::Instant::now() + MENU_OPEN_TIMEOUT;
+        let deadline = Instant::now() + MENU_OPEN_TIMEOUT;
         unsafe { !menu_beside(element, deadline) }
     };
     // A page scan or menu lookup may have yielded to a newly opened sheet.
@@ -3073,7 +2630,7 @@ fn perform_ax_click(
     }
     Dispatch::current().admit()?;
     let wait = AxWait::arm(pid, &[AxSignal::Value, AxSignal::Title]);
-    let pressed_at = std::time::Instant::now();
+    let pressed_at = Instant::now();
     let err = unsafe { perform_action(element, ax_action) };
     if err != kAXErrorSuccess {
         let before = BeforePress {
@@ -3092,7 +2649,7 @@ fn perform_ax_click(
     // The app publishes the menu after the press returns; wait so a snapshot
     // taken right after this call finds its items.
     let menu_opened = menu_wait.then(|| {
-        let deadline = std::time::Instant::now() + MENU_OPEN_TIMEOUT;
+        let deadline = Instant::now() + MENU_OPEN_TIMEOUT;
         desktop()
             .poll(deadline, SELECTION_READBACK_POLL, || {
                 unsafe { menu_beside(element, deadline) }.then_some(())
@@ -3240,2209 +2797,5 @@ fn validate_click_action(action: &str, element_actions: Option<&[String]>) -> an
 }
 
 #[cfg(test)]
-mod web_focus_settle_tests {
-    use super::{focus_request_due, needs_web_focus_settle};
-    use std::time::Duration;
-
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
-    }
-
-    /// A press on a web textarea leaves focus where it was; the driver has to
-    /// ask for it, but not while WebKit is still handling the press.
-    #[test]
-    fn the_first_focus_request_waits_out_the_press() {
-        assert!(!focus_request_due(ms(0), 0, None));
-        assert!(!focus_request_due(ms(39), 0, None));
-        assert!(focus_request_due(ms(40), 0, None));
-    }
-
-    #[test]
-    fn a_missed_focus_request_is_retried_a_few_times_then_dropped() {
-        assert!(!focus_request_due(ms(80), 1, Some(ms(40))));
-        assert!(focus_request_due(ms(100), 1, Some(ms(40))));
-        assert!(focus_request_due(ms(300), 3, Some(ms(240))));
-        assert!(!focus_request_due(ms(900), 4, Some(ms(240))));
-    }
-
-    #[test]
-    fn a_text_input_in_web_content_waits_for_dom_focus() {
-        assert!(needs_web_focus_settle("AXPress", "AXTextField", || true));
-        assert!(needs_web_focus_settle("AXPress", "AXTextArea", || true));
-    }
-
-    #[test]
-    fn a_native_text_input_does_not_wait() {
-        assert!(!needs_web_focus_settle("AXPress", "AXTextField", || false));
-    }
-
-    #[test]
-    fn only_a_press_on_a_text_input_is_considered() {
-        for (action, role) in [
-            ("AXShowMenu", "AXTextField"),
-            ("AXPress", "AXButton"),
-            ("AXPress", "AXCheckBox"),
-        ] {
-            assert!(!needs_web_focus_settle(action, role, || {
-                panic!("ancestors are not read for {action} on {role}")
-            }));
-        }
-    }
-}
-
-#[cfg(test)]
-mod text_entry_click_tests {
-    use super::is_text_entry_role;
-
-    #[test]
-    fn a_click_on_a_text_entry_role_means_focus() {
-        for role in [
-            "AXTextField",
-            "AXTextArea",
-            "AXSecureTextField",
-            "AXSearchField",
-            "AXComboBox",
-            "AXDateField",
-            "AXTimeField",
-        ] {
-            assert!(is_text_entry_role(role), "{role}");
-        }
-    }
-
-    #[test]
-    fn a_click_on_any_other_role_keeps_its_press() {
-        for role in [
-            "AXButton",
-            "AXStaticText",
-            "AXCheckBox",
-            "AXRow",
-            "AXCell",
-            "",
-        ] {
-            assert!(!is_text_entry_role(role), "{role}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod selection_fallback_tests {
-    use super::{selection_readback_confirms, Aim};
-
-    #[test]
-    fn selection_pixel_uses_container_center_in_both_coordinate_spaces() {
-        let bounds = crate::windows::WindowBounds {
-            x: 100.0,
-            y: 80.0,
-            width: 640.0,
-            height: 480.0,
-        };
-        assert_eq!(
-            Aim::over(7, (360.0, 240.0), &bounds),
-            Aim::in_window(7, (360.0, 240.0), (260.0, 160.0))
-        );
-    }
-
-    #[test]
-    fn plain_click_requires_selected_readback() {
-        assert!(selection_readback_confirms(false, true, false, true));
-        assert!(selection_readback_confirms(true, true, false, true));
-        assert!(!selection_readback_confirms(false, false, false, true));
-    }
-
-    #[test]
-    fn modified_click_requires_a_transition_and_preserves_prior_selection() {
-        assert!(selection_readback_confirms(false, true, true, true));
-        assert!(selection_readback_confirms(true, false, true, true));
-        assert!(!selection_readback_confirms(true, true, true, true));
-        assert!(!selection_readback_confirms(false, true, true, false));
-    }
-}
-
-struct PendingAxGather<T> {
-    handle: Option<tokio::task::JoinHandle<T>>,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl<T> PendingAxGather<T> {
-    fn spawn(
-        enabled: bool,
-        spawn_ax: impl FnOnce(
-            std::sync::Arc<std::sync::atomic::AtomicBool>,
-        ) -> tokio::task::JoinHandle<T>,
-    ) -> Self {
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let handle = enabled.then(|| spawn_ax(std::sync::Arc::clone(&cancel)));
-        Self { handle, cancel }
-    }
-
-    async fn take_result(&mut self) -> Option<T> {
-        let result = self.handle.as_mut()?.await.ok();
-        self.handle = None;
-        result
-    }
-}
-
-impl<T> Drop for PendingAxGather<T> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            // Flip the worker's cancel flag synchronously before aborting the
-            // Tokio task so a blocking worker starts draining immediately.
-            self.cancel
-                .store(true, std::sync::atomic::Ordering::Release);
-            handle.abort();
-        }
-    }
-}
-
-fn should_prespawn_ax_gather(pid: i32, cached_owner_pid: Option<i32>) -> bool {
-    pid > 0 && cached_owner_pid == Some(pid)
-}
-
-fn usable_pregathered_ax(
-    source: super::px_frame::PxFrameSource,
-    pre: super::PreGatheredAx,
-    snap_connected: bool,
-    snap_epoch: u64,
-    snap_windows_epoch: u64,
-) -> Option<super::PreGatheredAx> {
-    (source != super::px_frame::PxFrameSource::Captured
-        && snap_connected == pre.connected
-        && snap_epoch == pre.epoch
-        && snap_windows_epoch == pre.windows_epoch)
-        .then_some(pre)
-}
-
-fn speculative_coop_deadline(spec_started: std::time::Instant) -> std::time::Instant {
-    spec_started + super::GATE_COOPERATIVE_BUDGET
-}
-
-struct SpeculativeWorkerOutput {
-    frame: super::px_frame::WindowPxFrame,
-    source: super::px_frame::PxFrameSource,
-    started: std::time::Instant,
-    outcome: crate::ax::exact_target::AxGatherOutcome,
-    after_connected: bool,
-    after_epoch: u64,
-    after_windows_epoch: u64,
-    after_obs_gen: Option<u64>,
-    after_token: (u64, u64),
-}
-
-enum SpeculativeRun {
-    Cancelled,
-    FrameNeedsFallback {
-        frame_ms: u64,
-    },
-    Evaluated {
-        frame_ms: u64,
-        output: Box<SpeculativeWorkerOutput>,
-    },
-}
-
-enum SpeculativeDecision {
-    Accepted {
-        frame: super::px_frame::WindowPxFrame,
-        source: super::px_frame::PxFrameSource,
-        pre: Box<super::PreGatheredAx>,
-        px_ms: u64,
-        gate_ms: u64,
-    },
-    Fallback {
-        px_ms: u64,
-        gate_ms: u64,
-        pre: Option<Box<super::PreGatheredAx>>,
-        gate_err: Option<super::GateRunError>,
-    },
-}
-
-fn evaluate_speculative_run(
-    run: Result<SpeculativeRun, super::GateRunError>,
-    cached_bounds: &crate::windows::WindowBounds,
-    before_epoch: u64,
-    before_windows_epoch: u64,
-    expected_obs_gen: u64,
-    expected_token: (u64, u64),
-    wall_ms: u64,
-) -> SpeculativeDecision {
-    match run {
-        Ok(SpeculativeRun::Evaluated { frame_ms, output }) => {
-            let px_ms = frame_ms.min(wall_ms);
-            let gate_ms = wall_ms.saturating_sub(px_ms);
-            let out = *output;
-            let still_valid = out.outcome.ax.ax_window_present
-                && out.outcome.ax_target_exact
-                && out.outcome.ax.target_minimized == Some(false)
-                && out.outcome.ax.app_hidden == Some(false)
-                && !out.outcome.ax.app_unresponsive
-                && !out.outcome.ax.screen_locked
-                && !out.outcome.lock_probe_timed_out
-                && out.outcome.ipc_stop.is_none()
-                && out.outcome.target_frame.is_some_and(|frame| {
-                    crate::ax::exact_target::ax_frame_matches_bounds(frame, cached_bounds)
-                })
-                && out.after_connected
-                && out.after_epoch == before_epoch
-                && out.after_windows_epoch == before_windows_epoch
-                && out.after_obs_gen == Some(expected_obs_gen)
-                && out.after_token == expected_token;
-            let pre = Box::new(super::PreGatheredAx {
-                ax: out.outcome.ax,
-                focused_window: out.outcome.focused_window,
-                count_competing_keyboard: false,
-                connected: true,
-                epoch: before_epoch,
-                windows_epoch: before_windows_epoch,
-                started: out.started,
-                ipc_stop: out.outcome.ipc_stop,
-                lock_probe_timed_out: out.outcome.lock_probe_timed_out,
-                ax_ms: out.outcome.ax_ms,
-                lock_ms: out.outcome.lock_ms,
-            });
-            if still_valid {
-                SpeculativeDecision::Accepted {
-                    frame: out.frame,
-                    source: out.source,
-                    pre,
-                    px_ms,
-                    gate_ms,
-                }
-            } else {
-                SpeculativeDecision::Fallback {
-                    px_ms,
-                    gate_ms,
-                    pre: Some(pre),
-                    gate_err: None,
-                }
-            }
-        }
-        Ok(SpeculativeRun::FrameNeedsFallback { frame_ms }) => SpeculativeDecision::Fallback {
-            px_ms: wall_ms.max(frame_ms),
-            gate_ms: 0,
-            pre: None,
-            gate_err: None,
-        },
-        Ok(SpeculativeRun::Cancelled) => SpeculativeDecision::Fallback {
-            px_ms: 0,
-            gate_ms: wall_ms,
-            pre: None,
-            gate_err: None,
-        },
-        Err(err) => SpeculativeDecision::Fallback {
-            px_ms: 0,
-            gate_ms: wall_ms,
-            pre: None,
-            gate_err: Some(err),
-        },
-    }
-}
-
-fn apply_gate_telemetry(timings: &mut ClickTimings, telemetry: super::GateTelemetry) {
-    timings.aim_gate_gathers = telemetry.gathers;
-    timings.aim_gate_ax_ms = telemetry.ax_ms;
-    timings.aim_gate_lock_ms = telemetry.lock_ms;
-    timings.aim_gate_stop = telemetry.stop;
-}
-
-#[allow(clippy::type_complexity)]
-async fn run_with_optional_pregather<Ax, Px, Out, E>(
-    pid: i32,
-    cached_owner_pid: Option<i32>,
-    spawn_ax: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> tokio::task::JoinHandle<Ax>,
-    px_fut: impl std::future::Future<Output = Result<Px, E>>,
-    admit: impl FnOnce(Px) -> Result<(Out, super::px_frame::PxFrameSource), E>,
-) -> (
-    Result<(Out, super::px_frame::PxFrameSource, Option<Ax>), E>,
-    u64,
-    u64,
-)
-where
-    Ax: Send + 'static,
-{
-    let mut pending_ax =
-        PendingAxGather::spawn(should_prespawn_ax_gather(pid, cached_owner_pid), spawn_ax);
-    let px_started = std::time::Instant::now();
-    let px_res = px_fut.await;
-    let px_ms = elapsed_ms(px_started);
-    let px = match px_res {
-        Ok(px) => px,
-        Err(err) => return (Err(err), px_ms, 0),
-    };
-    let (out, source) = match admit(px) {
-        Ok(admitted) => admitted,
-        Err(err) => return (Err(err), px_ms, 0),
-    };
-    let ax_wait_started = std::time::Instant::now();
-    let ax = if source != super::px_frame::PxFrameSource::Captured {
-        pending_ax.take_result().await
-    } else {
-        None
-    };
-    let ax_wait_ms = elapsed_ms(ax_wait_started);
-    (Ok((out, source, ax)), px_ms, ax_wait_ms)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn element_multi_clicks_preserve_the_gesture_unless_ax_open_is_advertised() {
-        let open = ["AXOpen".to_owned()];
-        assert_eq!(element_pointer_gesture("left", 2, &open), None);
-        assert_eq!(
-            element_pointer_gesture("left", 2, &[]),
-            Some("double-click")
-        );
-        assert_eq!(
-            element_pointer_gesture("left", 3, &open),
-            Some("triple-click")
-        );
-        assert_eq!(
-            element_pointer_gesture("middle", 1, &open),
-            Some("middle-click")
-        );
-        assert_eq!(element_pointer_gesture("right", 1, &open), None);
-    }
-
-    /// The pixel focus rung keeps working after unknown AX action names
-    /// started refusing: background pixel typing into Electron depended on it.
-    #[test]
-    fn pixel_click_accepts_the_internal_focus_action() {
-        let pixel = None;
-        let element = Some(&[][..]);
-        assert!(validate_click_action("focus", pixel).is_ok());
-        assert!(validate_click_action("press", pixel).is_ok());
-        assert!(validate_click_action("show_alternate_ui", element).is_ok());
-        assert!(validate_click_action("focus", element).is_err());
-        assert!(validate_click_action("hover", element).is_err());
-        assert!(validate_click_action("hover", pixel).is_err());
-        let paste = ["Name:Paste\nTarget:0x0\nSelector:(null)".to_owned()];
-        assert!(validate_click_action("Paste", Some(&paste[..])).is_ok());
-    }
-
-    fn window(window_id: u32) -> crate::window_change_detector::WindowEvent {
-        crate::window_change_detector::WindowEvent {
-            window_id,
-            pid: 1,
-            app_name: "App".into(),
-            title: String::new(),
-        }
-    }
-
-    fn pressed(
-        verified: bool,
-        suspicion: Option<NoopSuspicion>,
-        changes: &Changes,
-    ) -> DeliveryOutcome {
-        let transport = ActionTransport::MacosAxAction;
-        let sent = DeliveryOutcome::sent(transport, ActualDelivery::Background, "sent");
-        ax_click_outcome(sent, verified, suspicion, changes)
-    }
-
-    fn escalation(sent: &DeliveryOutcome) -> Option<EscalationKind> {
-        sent.record.escalation.as_ref().map(|to| to.kind)
-    }
-
-    /// A suspected no-op names the rung that reaches the control: a pixel for
-    /// an unadvertised action, the foreground for a page that acts only while
-    /// focused (#4243). A window the press opened lifts the suspicion; one the
-    /// previous action opened late does not.
-    #[test]
-    fn a_suspected_noop_escalates_unless_the_press_opened_a_window() {
-        let earlier = Changes {
-            earlier_new_windows: vec![window(7)],
-            ..Changes::no_change()
-        };
-        let opened = Changes {
-            new_windows: vec![window(8)],
-            ..Changes::no_change()
-        };
-        for (suspicion, rung, note) in [
-            (
-                NoopSuspicion::UnadvertisedAction,
-                EscalationKind::RetryWithPixelTarget,
-                "",
-            ),
-            (
-                NoopSuspicion::BackgroundWebUnchanged,
-                EscalationKind::RetryWithForegroundDelivery,
-                BACKGROUND_WEB_NOOP_NOTE,
-            ),
-        ] {
-            for quiet in [&Changes::no_change(), &earlier] {
-                let sent = pressed(false, Some(suspicion), quiet);
-                assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
-                assert_eq!(escalation(&sent), Some(rung));
-                assert_eq!(sent.summary, format!("sent{note}{}", quiet.result_suffix()));
-            }
-            let sent = pressed(false, Some(suspicion), &opened);
-            assert_eq!(sent.record.effect, ActionEffect::Unverifiable);
-            assert_eq!(escalation(&sent), None);
-            assert_eq!(sent.summary, format!("sent{}", opened.result_suffix()));
-
-            let sent = pressed(true, Some(suspicion), &Changes::no_change());
-            assert_eq!(sent.record.effect, ActionEffect::Confirmed);
-            assert!(sent.record.validate().is_ok());
-            assert_eq!(escalation(&sent), None);
-        }
-        let sent = pressed(false, None, &Changes::no_change());
-        assert_eq!(sent.record.effect, ActionEffect::Unverifiable);
-        assert_eq!(escalation(&sent), None);
-    }
-
-    /// #6082: only a press or show-menu on a control that owns its menu waits.
-    #[test]
-    fn only_menu_owning_controls_wait_for_their_menu() {
-        for role in ["AXMenuButton", "AXPopUpButton"] {
-            assert!(opens_menu("AXPress", role), "{role}");
-            assert!(opens_menu("AXShowMenu", role), "{role}");
-            assert!(!opens_menu("AXConfirm", role), "{role}");
-        }
-        assert!(!opens_menu("AXPress", "AXMenuBarItem"));
-        assert!(!opens_menu("AXPress", "AXButton"));
-        assert!(!opens_menu("AXShowMenu", "AXButton"));
-    }
-
-    /// A press the driver confirmed, or one it has no evidence against, never
-    /// reads as a no-op.
-    #[test]
-    fn noop_suspicion_needs_evidence() {
-        let outcome = |unadvertised, verified| AxClickOutcome {
-            unadvertised,
-            verified,
-            ..AxClickOutcome::default()
-        };
-        assert_eq!(outcome(false, false).noop_suspicion(), None);
-        assert_eq!(
-            outcome(true, false).noop_suspicion(),
-            Some(NoopSuspicion::UnadvertisedAction)
-        );
-        assert_eq!(outcome(true, true).noop_suspicion(), None);
-    }
-
-    /// #3835: Finder's toolbar view switcher applies an AXPress and returns
-    /// -25205. Only a radio button or checkbox qualifies for the read-back.
-    #[test]
-    fn toggle_press_is_an_advertised_press_on_a_radio_or_checkbox() {
-        let press = vec!["AXPress".to_owned()];
-        assert!(is_toggle_press("AXPress", "AXRadioButton", &press));
-        assert!(is_toggle_press("AXPress", "AXCheckBox", &press));
-        assert!(
-            !is_toggle_press("AXPress", "AXButton", &press),
-            "a button has no value that shows the press"
-        );
-        assert!(!is_toggle_press("AXPick", "AXRadioButton", &press));
-        assert!(
-            !is_toggle_press("AXPress", "AXRadioButton", &[]),
-            "AXPress not advertised"
-        );
-    }
-
-    /// #7086: a background pixel click on an element that does not advertise
-    /// AXPress (an Excel toolbar group, a Finder list cell) reported "pressed
-    /// the background element via AX" while nothing changed. Whatever the
-    /// toolkit, only an advertised press or a focus is taken by the hit-test.
-    #[test]
-    fn hit_test_acts_only_on_an_advertised_press_or_a_focus() {
-        let press = || vec!["AXPress".to_owned()];
-        let no_press = || vec!["AXShowMenu".to_owned()];
-        let native = || false;
-        assert!(hit_test_acts_on(false, native, press));
-        assert!(hit_test_acts_on(true, native, no_press));
-        assert!(
-            !hit_test_acts_on(false, native, no_press),
-            "a press the element does not advertise"
-        );
-        assert!(!hit_test_acts_on(false, native, Vec::new));
-    }
-
-    /// #5484: an AXPress on web content drops the click's coordinates, so a
-    /// canvas or a caret placement never sees it. The hit-test leaves web
-    /// content to the routed pixel click without reading its actions; a
-    /// focus is still taken.
-    #[test]
-    fn hit_test_leaves_web_content_to_the_pixel_click() {
-        assert!(!hit_test_acts_on(
-            false,
-            || true,
-            || panic!("a web element's actions are not read")
-        ));
-        assert!(hit_test_acts_on(
-            true,
-            || panic!("a focus reads nothing"),
-            Vec::new
-        ));
-    }
-
-    /// Only errors an app returns after acting qualify; errors that mean the
-    /// request never reached the app keep failing (#3835).
-    #[test]
-    fn only_errors_an_app_returns_after_acting_qualify() {
-        assert!(press_error_may_have_acted(-25200));
-        assert!(press_error_may_have_acted(-25205));
-        assert!(press_error_may_have_acted(-25206));
-        for refused in [-25201, -25202, -25204, -25211] {
-            assert!(!press_error_may_have_acted(refused), "{refused}");
-        }
-    }
-
-    #[test]
-    fn only_dispatched_errors_qualify_for_opened_sheet_recovery() {
-        for may_have_opened in [-25200, -25204, -25205, -25206] {
-            assert!(
-                press_error_may_have_opened_sheet(may_have_opened),
-                "{may_have_opened}"
-            );
-        }
-        for never_dispatched in [-25201, -25202, -25211] {
-            assert!(
-                !press_error_may_have_opened_sheet(never_dispatched),
-                "{never_dispatched}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_a_window_open_before_the_press_counts_as_closed_or_sheet_blocked_by_it() {
-        let tick = std::time::Duration::from_millis(1);
-        assert_eq!(
-            press_window_outcome(&[7], |_| false, || false, tick, tick),
-            Some(ErroringPressWindowOutcome::Closed(7))
-        );
-        assert_eq!(
-            press_window_outcome(&[7], |_| true, || true, tick, tick),
-            Some(ErroringPressWindowOutcome::OpenedSheet)
-        );
-        // Already gone before the press: not its doing, and not even polled.
-        let polled = || panic!("a window missing before the press must not be polled");
-        assert_eq!(
-            press_window_outcome(&[], |_| polled(), polled, tick, tick),
-            None
-        );
-    }
-
-    /// #10318: pressing an alert button through a snapshot of the window the
-    /// alert is attached to closes the alert, not that window.
-    #[test]
-    fn a_sheet_button_addressed_through_the_parent_window_closes_its_own_sheet() {
-        let tick = std::time::Duration::from_millis(1);
-        let (parent, alert) = (596, 597);
-        assert_eq!(
-            press_window_outcome(&[alert, parent], |id| *id == parent, || false, tick, tick),
-            Some(ErroringPressWindowOutcome::Closed(alert))
-        );
-        assert_eq!(
-            press_window_outcome(&[alert, parent], |_| true, || false, tick, tick),
-            None,
-            "the alert is still open"
-        );
-    }
-
-    #[test]
-    fn a_window_that_closes_or_opens_a_sheet_late_counts_and_an_unchanged_one_does_not() {
-        let tick = std::time::Duration::from_millis(1);
-        let mut close_reads = 0;
-        assert_eq!(
-            press_window_outcome(
-                &[7],
-                |_| {
-                    close_reads += 1;
-                    close_reads < 3
-                },
-                || false,
-                std::time::Duration::from_secs(30),
-                tick,
-            ),
-            Some(ErroringPressWindowOutcome::Closed(7))
-        );
-        let mut sheet_reads = 0;
-        assert_eq!(
-            press_window_outcome(
-                &[7],
-                |_| true,
-                || {
-                    sheet_reads += 1;
-                    sheet_reads >= 3
-                },
-                std::time::Duration::from_secs(30),
-                tick,
-            ),
-            Some(ErroringPressWindowOutcome::OpenedSheet)
-        );
-        // Closing takes precedence over sheet detection on the same tick.
-        assert_eq!(
-            press_window_outcome(
-                &[7],
-                |_| false,
-                || panic!("a closed window must return Closed before checking sheet state"),
-                std::time::Duration::from_secs(30),
-                tick,
-            ),
-            Some(ErroringPressWindowOutcome::Closed(7))
-        );
-        assert_eq!(
-            press_window_outcome(
-                &[7],
-                |_| true,
-                || false,
-                std::time::Duration::from_millis(5),
-                tick,
-            ),
-            None
-        );
-    }
-
-    /// A checkbox press shows as any state change; a radio press only as the
-    /// radio becoming selected.
-    #[test]
-    fn toggle_press_shows_as_the_value_the_press_produces() {
-        assert!(toggle_press_shows("AXCheckBox", "0", "1"));
-        assert!(toggle_press_shows("AXCheckBox", "1", "0"));
-        assert!(toggle_press_shows("AXCheckBox", "2", "1"), "mixed state");
-        assert!(!toggle_press_shows("AXCheckBox", "1", "1"));
-        assert!(toggle_press_shows("AXRadioButton", "0", "1"));
-        assert!(
-            !toggle_press_shows("AXRadioButton", "1", "0"),
-            "a radio turning off was another radio's press"
-        );
-        assert!(!toggle_press_shows("AXRadioButton", "1", "1"));
-    }
-
-    /// A wait for an app that never sends a notice.
-    fn silent() -> AxWait<'static> {
-        AxWait::arm(0, &[])
-    }
-
-    /// Finder's AXOpen on a folder: -25205, the icon is destroyed and the
-    /// window title moves to the folder. Anything less keeps the error.
-    #[test]
-    fn an_erroring_open_counts_only_when_its_element_is_gone_and_the_window_changed() {
-        use crate::ax::bindings::{
-            kAXErrorAttributeUnsupported, kAXErrorFailure, kAXErrorInvalidUIElement,
-            kAXErrorSuccess,
-        };
-        let ms = std::time::Duration::from_millis;
-        let run = |err, gone_after: usize, after: &str, timeout| {
-            let mut reads = 0;
-            replaced_element_title(
-                &silent(),
-                err,
-                "findme",
-                || {
-                    reads += 1;
-                    reads > gone_after
-                },
-                || Some(after.to_string()),
-                timeout,
-            )
-        };
-        assert_eq!(
-            run(kAXErrorAttributeUnsupported, 3, "old", ms(5_000)),
-            Some("old".to_string())
-        );
-        // The element is still there: a real failure.
-        assert_eq!(
-            run(kAXErrorAttributeUnsupported, usize::MAX, "old", ms(30)),
-            None
-        );
-        // Gone, but the window did not change.
-        assert_eq!(run(kAXErrorAttributeUnsupported, 0, "findme", ms(30)), None);
-        // Other errors, including a stale handle's, are never reinterpreted.
-        for err in [kAXErrorInvalidUIElement, kAXErrorFailure, kAXErrorSuccess] {
-            assert_eq!(
-                replaced_element_title(
-                    &silent(),
-                    err,
-                    "findme",
-                    || panic!("probed after {err}"),
-                    || panic!("probed after {err}"),
-                    ms(30),
-                ),
-                None
-            );
-        }
-    }
-
-    /// An erroring toggle press counts only when the value shows the press
-    /// and a second read agrees on it.
-    #[test]
-    fn erroring_toggle_press_counts_only_when_its_value_settles() {
-        let zero = std::time::Duration::ZERO;
-        let settled = |reads: Vec<Option<&str>>| {
-            let mut reads = reads.into_iter().map(|read| read.map(str::to_owned));
-            let shows = |now: &str| toggle_press_shows("AXRadioButton", "0", now);
-            settled_value(&silent(), shows, || reads.next().flatten(), zero, zero)
-        };
-        assert_eq!(settled(vec![Some("1"), Some("1")]), Some("1".to_owned()));
-        assert_eq!(settled(vec![Some("1"), Some("0")]), None, "flickered back");
-        assert_eq!(settled(vec![Some("1"), None]), None, "second read failed");
-        assert_eq!(settled(vec![Some("0")]), None, "never moved");
-        assert_eq!(settled(vec![None]), None, "unreadable");
-    }
-
-    /// Surface 5: schema must advertise the new `button` field with the three
-    /// canonical values and default to "left". Hermes / Codex / Claude Code
-    /// consumers branch on this enum being present.
-    #[test]
-    fn background_press_needs_the_key_window_only_in_a_native_background_app() {
-        assert!(press_needs_key_window("AXPress", Some(1), 2, || true));
-        assert!(
-            !press_needs_key_window("AXPress", Some(2), 2, || true),
-            "frontmost"
-        );
-        assert!(
-            !press_needs_key_window("AXPress", Some(1), 2, || false),
-            "browser or Electron"
-        );
-        assert!(!press_needs_key_window("AXShowMenu", Some(1), 2, || true));
-    }
-
-    /// Regression for the Swift→Rust port gap: only a raw background left
-    /// click with an exact window may intentionally activate the target
-    /// without raising it. Other background buttons retain strict suppression,
-    /// and the explicit foreground rung owns its separate activation.
-    #[test]
-    fn raw_background_left_click_restores_focus_without_raise_policy() {
-        assert_eq!(
-            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundPid),
-            PixelActivationPolicy::AllowTargetWithoutRaise
-        );
-        assert_eq!(
-            pixel_activation_policy("left", false, false, PixelClickRoute::BackgroundPid),
-            PixelActivationPolicy::SuppressTarget
-        );
-        assert_eq!(
-            pixel_activation_policy("right", false, true, PixelClickRoute::BackgroundPid),
-            PixelActivationPolicy::SuppressTarget
-        );
-        assert_eq!(
-            pixel_activation_policy("middle", false, true, PixelClickRoute::BackgroundPid),
-            PixelActivationPolicy::SuppressTarget
-        );
-        assert_eq!(
-            pixel_activation_policy("left", true, true, PixelClickRoute::ForegroundHid),
-            PixelActivationPolicy::ForegroundAssist
-        );
-        assert_eq!(
-            pixel_activation_policy("left", false, true, PixelClickRoute::BackgroundJavaAwt),
-            PixelActivationPolicy::SuppressTarget,
-            "Java AWT receives background clicks without activate-without-raise"
-        );
-    }
-
-    #[test]
-    fn a_gate_covers_the_pointer_only_when_read_at_once_unchanged_and_visible() {
-        use cua_driver_core::background_input::{
-            BackgroundTargetFacts, ElementAncestry, WindowServerOwnership,
-        };
-        let gate = |retried, app_hidden| super::super::BackgroundGateOutcome {
-            under_lock: false,
-            retried,
-            gathers: if retried { 2 } else { 1 },
-            window: None,
-            focused_window: None,
-            gate_epoch: 12,
-            gate_windows_epoch: 4,
-            facts: BackgroundTargetFacts {
-                window_server: WindowServerOwnership::SamePid,
-                ax_window_present: true,
-                target_minimized: Some(false),
-                app_hidden: Some(app_hidden),
-                competing_keyboard_destinations: 0,
-                element: ElementAncestry::ProvenDescendant,
-                screen_locked: false,
-                locked_on_screen_siblings: None,
-                app_unresponsive: false,
-            },
-            ax_ms: 0,
-            lock_ms: 0,
-            stop: None,
-        };
-        assert!(gate_covers_pointer(&gate(false, false), 42, 10, 12));
-        assert!(!gate_covers_pointer(&gate(false, false), 42, 10, 13));
-        assert!(!gate_covers_pointer(&gate(true, false), 42, 10, 12));
-        assert!(!gate_covers_pointer(&gate(false, true), 42, 10, 12));
-    }
-
-    #[test]
-    fn foreground_hid_click_maps_dead_and_mismatched_windows_to_structured_refusals() {
-        let pid = std::process::id() as libc::pid_t;
-        let start = std::time::Instant::now();
-        let missing = crate::input::skylight::with_foreground_hid_activation_prepared(
-            pid,
-            0,
-            || panic!("must not prepare a click on a closed window"),
-            || panic!("must not dispatch a click to a closed window"),
-        )
-        .unwrap_err();
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(200),
-            "dead window must fail fast without waiting for focus settle"
-        );
-
-        let mismatch: anyhow::Error = crate::input::skylight::check_window_owner_from(
-            42,
-            122,
-            crate::windows::WindowOwner::ForeignPid {
-                owner_pid: 99,
-                owner_app_name: "Browser".into(),
-            },
-        )
-        .unwrap_err()
-        .into();
-
-        let px_missing =
-            pixel_click_error(pid, 0, PixelClickRoute::ForegroundHid, "click", &missing);
-        let px_missing_body = px_missing.fields();
-        assert_eq!(px_missing_body["code"], "window_not_found");
-        assert_eq!(px_missing_body["effect"], "refused");
-        assert_eq!(px_missing_body["dispatched"], false);
-        assert_eq!(px_missing_body["pid"], pid);
-        assert_eq!(px_missing_body["window_id"], 0);
-        assert_eq!(
-            px_missing_body["message"],
-            "window_id 0 is closed, stale, or unknown"
-        );
-
-        let px_mismatch =
-            pixel_click_error(42, 122, PixelClickRoute::ForegroundHid, "click", &mismatch);
-        let px_mismatch_body = px_mismatch.fields();
-        assert_eq!(px_mismatch_body["code"], "window_pid_mismatch");
-        assert_eq!(px_mismatch_body["effect"], "refused");
-        assert_eq!(px_mismatch_body["dispatched"], false);
-        assert_eq!(px_mismatch_body["pid"], 42);
-        assert_eq!(px_mismatch_body["window_id"], 122);
-        assert_eq!(px_mismatch_body["owner_pid"], 99);
-        assert_eq!(px_mismatch_body["owner_app_name"], "Browser");
-
-        let px_other = pixel_click_error(
-            42,
-            7,
-            PixelClickRoute::ForegroundHid,
-            "click",
-            &anyhow::anyhow!("window never focused"),
-        );
-        assert_eq!(px_other.code(), Some("foreground_unavailable"));
-
-        let el_missing = click_refusal(pid, 0, true, &missing).expect("refusal");
-        let el_missing_body = el_missing.fields();
-        assert_eq!(el_missing_body["code"], "window_not_found");
-        assert_eq!(el_missing_body["effect"], "refused");
-        assert_eq!(el_missing_body["dispatched"], false);
-        assert_eq!(el_missing_body["window_id"], 0);
-
-        let el_mismatch = click_refusal(42, 122, true, &mismatch).expect("refusal");
-        let el_mismatch_body = el_mismatch.fields();
-        assert_eq!(el_mismatch_body["code"], "window_pid_mismatch");
-        assert_eq!(el_mismatch_body["owner_pid"], 99);
-        assert_eq!(el_mismatch_body["window_id"], 122);
-
-        assert!(click_refusal(42, 7, true, &anyhow::anyhow!("window never focused")).is_none());
-    }
-
-    #[test]
-    fn a_hit_test_press_says_what_it_acted_on_and_what_changed() {
-        let quiet = Changes::no_change();
-        let pressed = hit_test_press(HitTestPress::Acted, false, &quiet);
-        assert_eq!(
-            pressed.summary,
-            "✅ PX hit-test pressed the background element via AX."
-        );
-        assert_eq!(pressed.record.effect, ActionEffect::Unverifiable);
-
-        let changed = Changes {
-            foreground_changed: true,
-            ..Changes::no_change()
-        };
-        let focused = hit_test_press(HitTestPress::Acted, true, &changed);
-        assert_eq!(
-            focused.summary,
-            format!(
-                "✅ PX hit-test focused the background element via AX.{}",
-                changed.result_suffix()
-            )
-        );
-
-        let popup = HitTestPress::WebPopupItem {
-            role: "AXMenuItem".to_owned(),
-            unchanged: true,
-        };
-        let popup = hit_test_press(popup, false, &quiet);
-        assert_eq!(popup.record.effect, ActionEffect::SuspectedNoop);
-        assert!(popup.summary.ends_with(BACKGROUND_WEB_NOOP_NOTE));
-    }
-
-    #[test]
-    fn effective_prior_front_preserves_user_app_after_target_focus_steal() {
-        assert_eq!(
-            effective_prior_front(Some(10), Some(42), 42),
-            Some(10),
-            "do not overwrite prior frontmost with the target that stole focus"
-        );
-        assert_eq!(effective_prior_front(Some(10), Some(10), 42), Some(10));
-        assert_eq!(
-            effective_prior_front(Some(10), Some(99), 42),
-            Some(99),
-            "preserve a switch to a different app"
-        );
-        assert_eq!(effective_prior_front(Some(42), Some(42), 42), Some(42));
-        assert_eq!(effective_prior_front(None, Some(42), 42), Some(42));
-        assert_eq!(effective_prior_front(Some(10), None, 42), None);
-    }
-
-    #[test]
-    fn pixel_suppress_known_front_drops_cached_front_after_hit_test_fallthrough() {
-        assert_eq!(
-            pixel_suppress_known_front(false, Some(10), Some(10), Some(Some(10)), false),
-            Some(Some(10))
-        );
-        assert_eq!(
-            pixel_suppress_known_front(false, None, None, Some(None), false),
-            Some(None)
-        );
-        // Failed AX hit-test fallthrough forces a live frontmost read even when
-        // restore_to happens to equal current_front.
-        assert_eq!(
-            pixel_suppress_known_front(true, Some(10), Some(10), Some(Some(10)), false),
-            None
-        );
-        // Distinct restore_to (target stole focus) forces a live frontmost read.
-        assert_eq!(
-            pixel_suppress_known_front(true, Some(10), Some(42), Some(Some(42)), false),
-            None
-        );
-        assert_eq!(
-            pixel_suppress_known_front(false, Some(10), Some(42), Some(Some(42)), false),
-            None
-        );
-        // Focus-without-raise mutation also clears known_front.
-        assert_eq!(
-            pixel_suppress_known_front(false, Some(10), Some(10), Some(Some(10)), true),
-            None
-        );
-    }
-
-    #[test]
-    fn link_click_routes_to_pixel_only_for_confirmed_press_without_axpress() {
-        let empty: Vec<String> = vec![];
-        let menu_only = vec!["AXShowMenu".to_owned()];
-        let press = vec!["AXPress".to_owned()];
-        let press_and_menu = vec!["AXShowMenu".to_owned(), "AXPress".to_owned()];
-        let custom = vec!["Name:Open\nTarget:0x0\nSelector:(null)".to_owned()];
-
-        for action in ["press", "click", "AXPress"] {
-            assert!(
-                should_route_link_click_to_pixel(action, "left", "AXLink", &empty, true),
-                "{action} on actionless AXLink"
-            );
-            assert!(
-                should_route_link_click_to_pixel(action, "left", "AXLink", &menu_only, true),
-                "{action} on menu-only AXLink"
-            );
-            assert!(
-                should_route_link_click_to_pixel(action, "left", "AXLink", &custom, true),
-                "{action} on custom-only AXLink"
-            );
-            assert!(
-                !should_route_link_click_to_pixel(action, "left", "AXLink", &press, true),
-                "{action} on pressable AXLink stays on AXPress"
-            );
-            assert!(!should_route_link_click_to_pixel(
-                action,
-                "left",
-                "AXLink",
-                &press_and_menu,
-                true
-            ));
-            assert!(
-                !should_route_link_click_to_pixel(action, "left", "AXLink", &empty, false),
-                "{action} with unconfirmed action read fails closed"
-            );
-            // Right-button press aliases rewrite to show_menu and never route to a left pixel click.
-            let rewritten = resolve_element_click_action("right", action.to_owned());
-            assert_eq!(rewritten, "show_menu", "right + {action}");
-            assert!(!should_route_link_click_to_pixel(
-                &rewritten, "right", "AXLink", &empty, true
-            ));
-            assert!(!should_route_link_click_to_pixel(
-                action, "right", "AXLink", &empty, true
-            ));
-            assert_eq!(
-                resolve_element_click_action("left", action.to_owned()),
-                action
-            );
-        }
-        assert_eq!(resolve_element_click_action("right", "open".into()), "open");
-        assert_eq!(
-            resolve_element_click_action("right", "show_menu".into()),
-            "show_menu"
-        );
-
-        // Middle-click, non-left buttons, non-press actions, and other roles stay on their own paths.
-        for button in ["right", "middle", ""] {
-            assert!(
-                !should_route_link_click_to_pixel("press", button, "AXLink", &empty, true),
-                "button={button} must not reroute to left pixel click"
-            );
-        }
-        for action in ["show_menu", "right_click", "open", "confirm", "pick"] {
-            assert!(
-                !should_route_link_click_to_pixel(action, "left", "AXLink", &empty, true),
-                "{action} must not reroute to left pixel click"
-            );
-        }
-        for role in ["AXButton", "AXStaticText", "AXTextField", "AXGroup"] {
-            assert!(
-                !should_route_link_click_to_pixel("press", "left", role, &empty, true),
-                "{role}"
-            );
-        }
-    }
-
-    #[test]
-    fn element_originated_pixel_clicks_skip_background_ax_hit_test() {
-        let none: Vec<String> = vec![];
-        let cmd = vec!["cmd".to_owned()];
-        assert!(should_run_px_hit_test(false, "left", 1, &none));
-        assert!(!should_run_px_hit_test(true, "left", 1, &none));
-        assert!(!should_run_px_hit_test(false, "right", 1, &none));
-        assert!(!should_run_px_hit_test(false, "left", 2, &none));
-        assert!(!should_run_px_hit_test(false, "left", 1, &cmd));
-    }
-
-    #[test]
-    fn pixel_target_window_prefers_covering_sheet_own_id() {
-        use crate::ax::exact_target::AxWindowId;
-        assert_eq!(pixel_target_window_id(10, None), 10);
-        assert_eq!(pixel_target_window_id(10, Some(AxWindowId::window(10))), 10);
-        // Token read from parent window 10 targeting a link inside attached sheet 20.
-        assert_eq!(
-            pixel_target_window_id(10, Some(AxWindowId::sheet(20, 10))),
-            20
-        );
-        // Token read directly from sheet 20 stays on sheet 20.
-        assert_eq!(
-            pixel_target_window_id(20, Some(AxWindowId::sheet(20, 10))),
-            20
-        );
-        // Nested sheet 30 inside sheet 20 inside window 10.
-        assert_eq!(
-            pixel_target_window_id(10, Some(AxWindowId::nested_sheet(30, 20, 10))),
-            30
-        );
-        assert_eq!(
-            pixel_target_window_id(20, Some(AxWindowId::nested_sheet(30, 20, 10))),
-            30
-        );
-        // Unrelated window or zero id never overrides requested window.
-        assert_eq!(pixel_target_window_id(10, Some(AxWindowId::window(99))), 10);
-        assert_eq!(
-            pixel_target_window_id(10, Some(AxWindowId::sheet(0, 10))),
-            10
-        );
-    }
-
-    #[test]
-    fn a_rectangle_holds_its_origin_but_not_its_far_edges() {
-        let window = [200.0, 120.0, 440.0, 172.0];
-        assert!(holds(window, (350.0, 200.0)));
-        assert!(holds(window, (200.0, 120.0)));
-        // Negative origin on a secondary display.
-        assert!(holds([-1000.0, -200.0, 400.0, 300.0], (-900.0, -50.0)));
-        for outside in [
-            (199.9, 200.0),
-            (640.0, 200.0),
-            (350.0, 119.9),
-            (350.0, 292.0),
-            (f64::NAN, 200.0),
-            (350.0, f64::INFINITY),
-        ] {
-            assert!(!holds(window, outside), "{outside:?}");
-        }
-        assert!(!holds([f64::NAN, 120.0, 440.0, 172.0], (350.0, 200.0)));
-        assert!(!holds([200.0, 120.0, 0.0, 172.0], (200.0, 200.0)));
-    }
-
-    #[test]
-    fn pixel_click_origin_label_message_and_element_refusals_preserve_contracts() {
-        assert_eq!(
-            format_element_origin_label(3, "AXLink", Some("Manage Hide My Email..."), None),
-            "[3] AXLink \"Manage Hide My Email...\""
-        );
-        assert_eq!(
-            format_element_origin_label(3, "AXLink", None, Some("Opens settings")),
-            "[3] AXLink \"Opens settings\""
-        );
-        assert_eq!(
-            format_element_origin_label(3, "AXLink", Some(""), None),
-            "[3] AXLink"
-        );
-
-        let msg = format_pixel_click_message(
-            "click",
-            "to pid 42",
-            Some("[3] AXLink \"Manage Hide My Email...\""),
-            PixelClickRoute::BackgroundPid,
-        );
-        assert!(msg.contains("at [3] AXLink \"Manage Hide My Email...\" center"));
-        assert!(msg.contains("element advertises no AXPress"));
-        assert!(msg.contains("not driver-verified"));
-
-        let raw_msg =
-            format_pixel_click_message("click", "to pid 42", None, PixelClickRoute::BackgroundPid);
-        assert!(!raw_msg.contains("element advertises no AXPress"));
-
-        let sheet_err = anyhow::Error::new(StaleTarget::SheetBlocked).context("wrapped");
-        let sheet = click_refusal(42, 7, true, &sheet_err).expect("sheet refusal");
-        assert_eq!(sheet.fields()["refusal"]["code"], "stale_element_token");
-
-        let id_err = anyhow::Error::new(StaleTarget::IdentityChanged).context("wrapped");
-        let id = click_refusal(42, 7, false, &id_err).expect("identity refusal");
-        assert_eq!(id.fields()["refusal"]["code"], "stale_element_token");
-
-        let disabled_err = anyhow::Error::new(crate::input::ax_actions::ElementDisabled {
-            action: "AXPress".into(),
-        })
-        .context("wrapped");
-        let disabled = click_refusal(42, 7, true, &disabled_err).expect("disabled refusal");
-        assert_eq!(disabled.code(), Some("element_disabled"));
-
-        let hidden_err = anyhow::Error::new(LinkPointRefusal::NotVisible(
-            "click: [3] AXLink is not visible".into(),
-        ))
-        .context("wrapped");
-        let hidden = click_refusal(42, 7, true, &hidden_err).expect("hidden link refusal");
-        assert_eq!(hidden.to_string(), "click: [3] AXLink is not visible");
-
-        let missing_win_err = anyhow::Error::new(LinkPointRefusal::WindowNotFound { window_id: 7 });
-        assert!(click_refusal(42, 7, true, &missing_win_err).is_some());
-
-        assert!(click_refusal(42, 7, false, &anyhow::anyhow!("other")).is_none());
-    }
-
-    #[test]
-    fn resolve_link_point_enforces_scroll_viewport_inside_window_bounds() {
-        #[derive(Clone, Copy)]
-        struct Node {
-            parent: Option<usize>,
-            role: Option<&'static str>,
-            rect: Option<[f64; 4]>,
-        }
-        // Window is [100, 100, 400, 400] (screen x: 100..500, y: 100..500).
-        // Toolbar occupies y: 100..160, footer occupies y: 440..500.
-        // Outer scroll area: [100, 160, 400, 280] (y: 160..440).
-        // Inner scroll area: [120, 200, 200, 180] (x: 120..320, y: 200..380).
-        // WebArea: [100, 160, 400, 240] (y: 160..400).
-        let window_bounds = crate::windows::WindowBounds {
-            x: 100.0,
-            y: 100.0,
-            width: 400.0,
-            height: 400.0,
-        };
-        let tree = [
-            // 0: AXWindow
-            Node {
-                parent: None,
-                role: Some("AXWindow"),
-                rect: Some([100.0, 100.0, 400.0, 400.0]),
-            },
-            // 1: AXScrollArea (outer)
-            Node {
-                parent: Some(0),
-                role: Some("AXScrollArea"),
-                rect: Some([100.0, 160.0, 400.0, 280.0]),
-            },
-            // 2: AXGroup with small rect (must NOT clip — not a scroll/web area)
-            Node {
-                parent: Some(1),
-                role: Some("AXGroup"),
-                rect: Some([100.0, 160.0, 10.0, 10.0]),
-            },
-            // 3: AXStaticText
-            Node {
-                parent: Some(2),
-                role: Some("AXStaticText"),
-                rect: None,
-            },
-            // 4: AXLink under single scroll area
-            Node {
-                parent: Some(3),
-                role: Some("AXLink"),
-                rect: None,
-            },
-            // 5: AXScrollArea (inner)
-            Node {
-                parent: Some(1),
-                role: Some("AXScrollArea"),
-                rect: Some([120.0, 200.0, 200.0, 180.0]),
-            },
-            // 6: AXLink under nested scroll areas
-            Node {
-                parent: Some(5),
-                role: Some("AXLink"),
-                rect: None,
-            },
-            // 7: AXScrollArea without a frame (must be skipped)
-            Node {
-                parent: Some(0),
-                role: Some("AXScrollArea"),
-                rect: None,
-            },
-            // 8: AXLink under frameless scroll area
-            Node {
-                parent: Some(7),
-                role: Some("AXLink"),
-                rect: None,
-            },
-            // 9: AXWebArea
-            Node {
-                parent: Some(0),
-                role: Some("AXWebArea"),
-                rect: Some([100.0, 160.0, 400.0, 240.0]),
-            },
-            // 10: AXLink under AXWebArea
-            Node {
-                parent: Some(9),
-                role: Some("AXLink"),
-                rect: None,
-            },
-            // 11: AXSheet inside outer AXScrollArea (walk must stop at AXSheet)
-            Node {
-                parent: Some(1),
-                role: Some("AXSheet"),
-                rect: None,
-            },
-            // 12: AXLink inside AXSheet
-            Node {
-                parent: Some(11),
-                role: Some("AXLink"),
-                rect: None,
-            },
-            // 13: AXScrollArea that extends beyond outer scroll area (y: 120..460)
-            Node {
-                parent: Some(1),
-                role: Some("AXScrollArea"),
-                rect: Some([100.0, 120.0, 400.0, 340.0]),
-            },
-            // 14: AXLink under inner-wider scroll area (outer clips y=140 and y=450)
-            Node {
-                parent: Some(13),
-                role: Some("AXLink"),
-                rect: None,
-            },
-        ];
-        let resolve = |link: usize, center: Option<(f64, f64)>| {
-            resolve_link_point_with(
-                "[1] AXLink \"Docs\"",
-                7,
-                center,
-                Some(window_bounds.clone()),
-                |pt| {
-                    find_clipping_viewport(
-                        std::iter::successors(tree[link].parent, |&id: &usize| tree[id].parent),
-                        pt,
-                        |&id| tree[id].role.map(str::to_owned),
-                        |&id| tree[id].rect,
-                    )
-                },
-            )
-        };
-
-        let refusal = |link, center| resolve(link, center).expect_err("must refuse").to_string();
-
-        // Visible inside scroll area succeeds and returns both screen and window-local coords.
-        assert_eq!(
-            resolve(4, Some((250.0, 250.0))),
-            Ok(Aim::in_window(7, (250.0, 250.0), (150.0, 150.0)))
-        );
-        // Scrolled behind toolbar (y=130) or footer (y=460) — still inside WindowBounds,
-        // but clipped by enclosing AXScrollArea.
-        for scrolled_out in [
-            (250.0, 130.0),
-            (250.0, 159.9),
-            (250.0, 440.0),
-            (250.0, 460.0),
-        ] {
-            let refused = refusal(4, Some(scrolled_out));
-            assert!(
-                refused.contains("outside enclosing AXScrollArea's 400×280 pt viewport"),
-                "{scrolled_out:?}: {refused}"
-            );
-            assert!(refused.contains("Scroll it into view"), "{refused}");
-        }
-        // Nested scroll areas: visible in both succeeds; outside inner fails; outside outer fails.
-        assert!(resolve(6, Some((200.0, 300.0))).is_ok());
-        assert!(resolve(6, Some((350.0, 300.0))).is_err());
-        assert!(resolve(14, Some((200.0, 140.0))).is_err());
-        assert!(resolve(14, Some((200.0, 450.0))).is_err());
-        // Frameless scroll area is skipped.
-        assert!(resolve(8, Some((250.0, 130.0))).is_ok());
-        // AXWebArea clips scrolled-out links.
-        assert!(resolve(10, Some((250.0, 300.0))).is_ok());
-        assert!(refusal(10, Some((250.0, 420.0))).contains("outside enclosing AXWebArea's"));
-        // Walk stops at AXSheet boundary.
-        assert!(resolve(12, Some((250.0, 130.0))).is_ok());
-        // Missing center, missing window, and outside window bounds refuse cleanly.
-        assert!(refusal(4, None).contains("no resolvable on-screen center"));
-        assert!(refusal(4, Some((f64::NAN, 250.0))).contains("no resolvable on-screen center"));
-        assert_eq!(
-            resolve_link_point_with("[1] AXLink", 7, Some((250.0, 250.0)), None, |_| None),
-            Err(LinkPointRefusal::WindowNotFound { window_id: 7 })
-        );
-        let outside = refusal(4, Some((50.0, 250.0)));
-        assert!(
-            outside.contains("(-50.0, 150.0) pt lies outside window 7's"),
-            "{outside}"
-        );
-    }
-
-    #[test]
-    fn pre_click_snapshot_reuses_single_capture_and_keeps_structured_refusals() {
-        use cua_driver_core::background_input::{
-            decide_background_input, BackgroundInputDecision, BackgroundTargetFacts,
-            ElementAncestry, ExactWindowTarget, WindowServerOwnership,
-        };
-
-        let make_desc = |window_id, pid, layer, title: &str| crate::windows::WindowDescription {
-            window_id,
-            pid,
-            app_name: "App".into(),
-            title: title.into(),
-            bounds: crate::windows::WindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
-            },
-            layer,
-            is_on_screen: true,
-            alpha: 1.0,
-        };
-
-        let mut cache = crate::windows::OnScreenWindows::default();
-        let mut captures = 0usize;
-        let first_slice = cache.get_or_capture_with(|| {
-            captures += 1;
-            vec![make_desc(1, 10, 0, "Front"), make_desc(2, 42, 0, "Target")]
-        });
-        assert!(stacked(first_slice).covered(42, 2));
-        let reused = cache.as_deref().expect("snapshot remains cached");
-        assert!(!stacked(reused).raised(42, 10));
-        assert_eq!(
-            crate::windows::frontmost_visible_layer0_window_id(reused, 10),
-            Some(1)
-        );
-        assert_eq!(captures, 1);
-
-        // Clearing across a sleeping/mutating boundary forces a fresh capture.
-        cache.clear();
-        let refreshed = cache.get_or_capture_with(|| {
-            captures += 1;
-            vec![make_desc(9, 42, 101, ""), make_desc(2, 42, 0, "Target")]
-        });
-        assert_eq!(captures, 2);
-
-        // Structured refusal for same-app popup occlusion from shared snapshot.
-        let popup_refusal =
-            crate::tools::own_popup_refusal(42, 2, 50.0, 50.0, &refreshed[0], Some(2));
-        let popup_body = popup_refusal.fields();
-        assert_eq!(popup_body["code"], "target_occluded");
-        assert_eq!(popup_body["effect"], "refused");
-        assert_eq!(popup_body["covering_window"], 9);
-
-        // Structured refusal for off-Space background target.
-        let off_space_facts = BackgroundTargetFacts {
-            window_server: WindowServerOwnership::SamePid,
-            ax_window_present: false,
-            target_minimized: None,
-            app_hidden: Some(false),
-            competing_keyboard_destinations: 0,
-            element: ElementAncestry::NotAddressed,
-            screen_locked: false,
-            locked_on_screen_siblings: None,
-            app_unresponsive: false,
-        };
-        let BackgroundInputDecision::Refuse(refusal) = decide_background_input(
-            ExactWindowTarget {
-                pid: 42,
-                window_id: 2,
-            },
-            &off_space_facts,
-            BackgroundAction::WindowPointer,
-        ) else {
-            panic!("off-Space target must refuse");
-        };
-        let off_space = crate::tools::background_refusal(42, 2, &refusal);
-        let off_space_body = off_space.fields();
-        assert_eq!(off_space_body["code"], "off_space_or_ax_unresolved");
-        assert_eq!(off_space_body["effect"], "refused");
-
-        // Structured refusal for missing window on px_frame resolution.
-        let px_missing = crate::tools::px_frame::refusal(
-            &crate::tools::px_frame::PxFrameError::WindowNotFound { window_id: 2 },
-        );
-        let px_missing_body = px_missing.fields();
-        assert_eq!(px_missing_body["code"], "px_window_not_found");
-
-        // Structured refusal for missing / foreign-PID foreground targets.
-        let missing_err: anyhow::Error = crate::input::skylight::check_window_owner_from(
-            42,
-            2,
-            crate::windows::WindowOwner::Unknown,
-        )
-        .unwrap_err()
-        .into();
-        let missing =
-            pixel_click_error(42, 2, PixelClickRoute::ForegroundHid, "click", &missing_err);
-        assert_eq!(missing.code(), Some("window_not_found"));
-
-        let mismatch_err: anyhow::Error = crate::input::skylight::check_window_owner_from(
-            42,
-            2,
-            crate::windows::WindowOwner::ForeignPid {
-                owner_pid: 99,
-                owner_app_name: "Other".into(),
-            },
-        )
-        .unwrap_err()
-        .into();
-        let mismatch = pixel_click_error(
-            42,
-            2,
-            PixelClickRoute::ForegroundHid,
-            "click",
-            &mismatch_err,
-        );
-        assert_eq!(mismatch.code(), Some("window_pid_mismatch"));
-    }
-
-    #[test]
-    fn click_timings_serialize_and_gate_slow_warning() {
-        let fast = ClickTimings {
-            aim: 4,
-            aim_px_frame: 3,
-            aim_gate: 2,
-            aim_gate_gathers: 1,
-            aim_px_source: Some("cached"),
-            aim_px_desc_source: None,
-            aim_gate_ax_ms: None,
-            aim_gate_lock_ms: None,
-            aim_gate_stop: None,
-            overlay: 1,
-            menu_check: 2,
-            hit_test: 8,
-            popup_and_route: 3,
-            prefocus: 2,
-            focus_enter: 5,
-            deliver: 6,
-            focus_restore: 51,
-            watch_detect: 1,
-            total: SLOW_CLICK_LOG_MS,
-        };
-        assert!(!should_log_slow_click_timings(&fast));
-        let rendered = serde_json::to_value(fast).expect("serialize click timings");
-        assert_eq!(rendered["aim"], 4);
-        assert_eq!(rendered["aim_px_frame"], 3);
-        assert_eq!(rendered["aim_gate"], 2);
-        assert_eq!(rendered["aim_gate_gathers"], 1);
-        assert_eq!(rendered["aim_px_source"], "cached");
-        assert_eq!(rendered["overlay"], 1);
-        assert_eq!(rendered["popup_and_route"], 3);
-        assert_eq!(rendered["prefocus"], 2);
-        assert_eq!(rendered["focus_enter"], 5);
-        assert_eq!(rendered["deliver"], 6);
-        assert_eq!(rendered["focus_restore"], 51);
-        assert_eq!(rendered["watch_detect"], 1);
-        assert_eq!(rendered["total"], SLOW_CLICK_LOG_MS);
-
-        for (source, expected) in [
-            (super::super::px_frame::PxFrameSource::Cached, "cached"),
-            (super::super::px_frame::PxFrameSource::Computed, "computed"),
-            (super::super::px_frame::PxFrameSource::Captured, "captured"),
-        ] {
-            let v = serde_json::to_value(ClickTimings {
-                aim_px_source: Some(source.as_str()),
-                ..fast
-            })
-            .expect("serialize click timings source");
-            assert_eq!(v["aim_px_source"], expected);
-        }
-
-        let no_source =
-            serde_json::to_value(ClickTimings::default()).expect("serialize default click timings");
-        assert!(no_source.get("aim_px_source").is_none());
-
-        let slow = ClickTimings {
-            total: SLOW_CLICK_LOG_MS + 1,
-            ..fast
-        };
-        assert!(should_log_slow_click_timings(&slow));
-    }
-
-    #[tokio::test]
-    async fn background_aim_skips_ax_prespawn_for_invalid_pid_or_unowned_window() {
-        use super::super::px_frame::PxFrameSource;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        for (pid, cached_owner) in [(0, Some(0)), (-1, Some(-1)), (42, None), (42, Some(99))] {
-            let spawned = Arc::new(AtomicBool::new(false));
-            let spawned_flag = Arc::clone(&spawned);
-            let (res, _, ax_wait) = run_with_optional_pregather::<u32, (), (), &'static str>(
-                pid,
-                cached_owner,
-                move |_| {
-                    spawned_flag.store(true, Ordering::SeqCst);
-                    tokio::spawn(async { 7 })
-                },
-                async { Ok(()) },
-                |()| Ok(((), PxFrameSource::Cached)),
-            )
-            .await;
-            assert!(
-                !spawned.load(Ordering::SeqCst),
-                "pid={pid} owner={cached_owner:?}"
-            );
-            assert_eq!(res, Ok(((), PxFrameSource::Cached, None)));
-            assert_eq!(ax_wait, 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn background_aim_does_not_wait_on_ax_for_px_error_rejection_or_captured_frame() {
-        use super::super::px_frame::PxFrameSource;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-
-        // Case 1: `px_fut` returns Err -> returns immediately without waiting on a blocked
-        // `spawn_blocking` AX gather.
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_guard = ReleaseOnDrop(Some(release_tx));
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_flag = Arc::clone(&finished);
-        let (res, _, _) = tokio::time::timeout(
-            Duration::from_secs(2),
-            run_with_optional_pregather::<u32, (), (), &'static str>(
-                42,
-                Some(42),
-                move |_| {
-                    tokio::task::spawn_blocking(move || {
-                        let _ = started_tx.send(());
-                        let _ = release_rx.recv();
-                        finished_flag.store(true, Ordering::SeqCst);
-                        1
-                    })
-                },
-                async move {
-                    let _ = started_rx.await;
-                    Err("window_not_found")
-                },
-                |()| Ok(((), PxFrameSource::Cached)),
-            ),
-        )
-        .await
-        .expect("px error must not wait for blocked AX task");
-        assert_eq!(res, Err("window_not_found"));
-        assert!(!finished.load(Ordering::SeqCst));
-        drop(release_guard);
-
-        // Case 2: `admit` (`capture_bindings` / `refuse_outside`) returns Err -> does not wait.
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_flag = Arc::clone(&finished);
-        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
-        let (res, _, _) = tokio::time::timeout(
-            Duration::from_secs(2),
-            run_with_optional_pregather::<u32, (), (), &'static str>(
-                42,
-                Some(42),
-                move |_| {
-                    tokio::spawn(async move {
-                        let _ = hold_rx.await;
-                        finished_flag.store(true, Ordering::SeqCst);
-                        2
-                    })
-                },
-                async { Ok(()) },
-                |()| Err("refuse_outside"),
-            ),
-        )
-        .await
-        .expect("admit error must not wait for blocked AX task");
-        assert_eq!(res, Err("refuse_outside"));
-        assert!(!finished.load(Ordering::SeqCst));
-
-        // Case 3: `PxFrameSource::Captured` -> drops AX handle without waiting, returns None.
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_flag = Arc::clone(&finished);
-        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
-        let (res, _, _) = tokio::time::timeout(
-            Duration::from_secs(2),
-            run_with_optional_pregather::<u32, (), &'static str, &'static str>(
-                42,
-                Some(42),
-                move |_| {
-                    tokio::spawn(async move {
-                        let _ = hold_rx.await;
-                        finished_flag.store(true, Ordering::SeqCst);
-                        3
-                    })
-                },
-                async { Ok(()) },
-                |()| Ok(("ok", PxFrameSource::Captured)),
-            ),
-        )
-        .await
-        .expect("captured frame must not wait for blocked AX task");
-        assert_eq!(res, Ok(("ok", PxFrameSource::Captured, None)));
-        assert!(!finished.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn background_aim_awaits_and_validates_pregathered_ax_when_usable() {
-        use super::super::px_frame::PxFrameSource;
-
-        for source in [PxFrameSource::Cached, PxFrameSource::Computed] {
-            let (res, _, _) = run_with_optional_pregather::<u32, (), (), &'static str>(
-                42,
-                Some(42),
-                |_| tokio::spawn(async { 99 }),
-                async { Ok(()) },
-                |()| Ok(((), source)),
-            )
-            .await;
-            assert_eq!(res, Ok(((), source, Some(99))));
-        }
-
-        let make_pre = || super::super::PreGatheredAx {
-            ax: crate::ax::exact_target::AxBackgroundFacts {
-                ax_window_present: true,
-                target_minimized: Some(false),
-                app_hidden: Some(false),
-                competing_keyboard_destinations: 0,
-                element: cua_driver_core::background_input::ElementAncestry::NotAddressed,
-                screen_locked: false,
-                locked_on_screen_siblings: None,
-                app_unresponsive: false,
-            },
-            focused_window: None,
-            count_competing_keyboard: false,
-            connected: true,
-            epoch: 10,
-            windows_epoch: 20,
-            started: std::time::Instant::now(),
-            ipc_stop: None,
-            lock_probe_timed_out: false,
-            ax_ms: 0,
-            lock_ms: 0,
-        };
-        assert!(usable_pregathered_ax(PxFrameSource::Cached, make_pre(), true, 10, 20).is_some());
-        assert!(usable_pregathered_ax(PxFrameSource::Computed, make_pre(), true, 10, 20).is_some());
-        assert!(usable_pregathered_ax(PxFrameSource::Captured, make_pre(), true, 10, 20).is_none());
-        assert!(usable_pregathered_ax(PxFrameSource::Cached, make_pre(), false, 10, 20).is_none());
-        assert!(usable_pregathered_ax(PxFrameSource::Cached, make_pre(), true, 11, 20).is_none());
-        assert!(usable_pregathered_ax(PxFrameSource::Cached, make_pre(), true, 10, 21).is_none());
-    }
-
-    #[tokio::test]
-    async fn pending_ax_gather_aborts_task_when_dropped_mid_await() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        struct MarkDropped(Option<tokio::sync::oneshot::Sender<()>>);
-        impl Drop for MarkDropped {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-
-        let mut done = PendingAxGather::spawn(true, |_| tokio::spawn(async { 7u32 }));
-        assert_eq!(done.take_result().await, Some(7));
-        assert_eq!(done.take_result().await, None);
-
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
-        let completed = Arc::new(AtomicBool::new(false));
-        let completed_flag = Arc::clone(&completed);
-
-        let mut pending = PendingAxGather::spawn(true, |_| {
-            tokio::spawn(async move {
-                let _guard = MarkDropped(Some(dropped_tx));
-                let _ = started_tx.send(());
-                std::future::pending::<()>().await;
-                completed_flag.store(true, Ordering::SeqCst);
-            })
-        });
-
-        started_rx.await.expect("spawned task must start");
-        tokio::select! {
-            biased;
-            _ = pending.take_result() => panic!("pending task cannot complete"),
-            _ = tokio::task::yield_now() => {}
-        }
-        drop(pending);
-
-        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
-            .await
-            .expect("dropping PendingAxGather mid-await must abort task")
-            .expect("abort must drop task guard");
-        assert!(!completed.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn speculative_aim_accepts_only_when_all_guards_and_ax_frame_match() {
-        use super::super::px_frame::{PxFrameSource, WindowPxFrame};
-        use crate::ax::exact_target::{AxBackgroundFacts, AxGatherOutcome};
-        use crate::windows::WindowBounds;
-
-        let bounds = WindowBounds {
-            x: 100.0,
-            y: 200.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        let make_output = || SpeculativeWorkerOutput {
-            frame: WindowPxFrame {
-                bounds: bounds.clone(),
-                scale: 2.0,
-                native_size: (1600, 1200),
-            },
-            source: PxFrameSource::Cached,
-            started: std::time::Instant::now(),
-            outcome: AxGatherOutcome {
-                ax: AxBackgroundFacts {
-                    ax_window_present: true,
-                    target_minimized: Some(false),
-                    app_hidden: Some(false),
-                    competing_keyboard_destinations: 0,
-                    element: cua_driver_core::background_input::ElementAncestry::NotAddressed,
-                    screen_locked: false,
-                    locked_on_screen_siblings: None,
-                    app_unresponsive: false,
-                },
-                focused_window: None,
-                ax_target_exact: true,
-                target_frame: Some([100.5, 199.5, 800.0, 600.0]),
-                ipc_stop: None,
-                lock_probe_timed_out: false,
-                ax_ms: 4,
-                lock_ms: 0,
-            },
-            after_connected: true,
-            after_epoch: 10,
-            after_windows_epoch: 20,
-            after_obs_gen: Some(7),
-            after_token: (3, 9),
-        };
-
-        let accepted = evaluate_speculative_run(
-            Ok(SpeculativeRun::Evaluated {
-                frame_ms: 2,
-                output: Box::new(make_output()),
-            }),
-            &bounds,
-            10,
-            20,
-            7,
-            (3, 9),
-            9,
-        );
-        match accepted {
-            SpeculativeDecision::Accepted {
-                source,
-                px_ms,
-                gate_ms,
-                ..
-            } => {
-                assert_eq!(source, PxFrameSource::Cached);
-                assert_eq!(px_ms, 2);
-                assert_eq!(gate_ms, 7);
-                assert_eq!(px_ms + gate_ms, 9);
-            }
-            SpeculativeDecision::Fallback { .. } => panic!("expected speculative acceptance"),
-        }
-
-        type Mutator = Box<dyn Fn(&mut SpeculativeWorkerOutput)>;
-        let cases: Vec<(&str, Mutator)> = vec![
-            (
-                "frame_mismatch",
-                Box::new(|o| o.outcome.target_frame = Some([102.0, 200.0, 800.0, 600.0])),
-            ),
-            ("frame_missing", Box::new(|o| o.outcome.target_frame = None)),
-            ("epoch_bump", Box::new(|o| o.after_epoch = 11)),
-            (
-                "windows_epoch_bump",
-                Box::new(|o| o.after_windows_epoch = 21),
-            ),
-            ("disconnected", Box::new(|o| o.after_connected = false)),
-            ("obs_gen_change", Box::new(|o| o.after_obs_gen = Some(8))),
-            ("token_change", Box::new(|o| o.after_token = (4, 9))),
-            ("not_exact", Box::new(|o| o.outcome.ax_target_exact = false)),
-            (
-                "minimized_unknown",
-                Box::new(|o| o.outcome.ax.target_minimized = None),
-            ),
-            (
-                "minimized_true",
-                Box::new(|o| o.outcome.ax.target_minimized = Some(true)),
-            ),
-            (
-                "hidden_unknown",
-                Box::new(|o| o.outcome.ax.app_hidden = None),
-            ),
-            (
-                "hidden_true",
-                Box::new(|o| o.outcome.ax.app_hidden = Some(true)),
-            ),
-            (
-                "absent",
-                Box::new(|o| o.outcome.ax.ax_window_present = false),
-            ),
-            (
-                "unresponsive",
-                Box::new(|o| o.outcome.ax.app_unresponsive = true),
-            ),
-            (
-                "screen_locked",
-                Box::new(|o| o.outcome.ax.screen_locked = true),
-            ),
-            (
-                "lock_timeout",
-                Box::new(|o| o.outcome.lock_probe_timed_out = true),
-            ),
-            (
-                "ipc_stop",
-                Box::new(|o| {
-                    o.outcome.ipc_stop = Some(crate::ax::responsiveness::AxIpcStop::Timeout)
-                }),
-            ),
-        ];
-        for (name, mutate) in cases {
-            let mut out = make_output();
-            mutate(&mut out);
-            let decision = evaluate_speculative_run(
-                Ok(SpeculativeRun::Evaluated {
-                    frame_ms: 1,
-                    output: Box::new(out),
-                }),
-                &bounds,
-                10,
-                20,
-                7,
-                (3, 9),
-                5,
-            );
-            assert!(
-                matches!(
-                    decision,
-                    SpeculativeDecision::Fallback {
-                        pre: Some(_),
-                        gate_err: None,
-                        ..
-                    }
-                ),
-                "case {name} must fall back with captured pre-gather"
-            );
-        }
-
-        // FrameNeedsFallback yields no pre-gather; GateRunError preserves error for precedence.
-        assert!(matches!(
-            evaluate_speculative_run(
-                Ok(SpeculativeRun::FrameNeedsFallback { frame_ms: 3 }),
-                &bounds,
-                10,
-                20,
-                7,
-                (3, 9),
-                3,
-            ),
-            SpeculativeDecision::Fallback {
-                px_ms: 3,
-                gate_ms: 0,
-                pre: None,
-                gate_err: None,
-            }
-        ));
-        assert!(matches!(
-            evaluate_speculative_run(
-                Err(super::super::GateRunError::TimedOut {
-                    phase: crate::ax::exact_target::GATE_PHASE_AX,
-                    saw_unresponsive: true,
-                }),
-                &bounds,
-                10,
-                20,
-                7,
-                (3, 9),
-                12,
-            ),
-            SpeculativeDecision::Fallback {
-                gate_ms: 12,
-                gate_err: Some(super::super::GateRunError::TimedOut { .. }),
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn click_timings_new_fields_and_backend_cache_deferral() {
-        use crate::tools::backend::click_defers_window_cache_invalidation;
-        use crate::windows::{
-            cached_window_description, invalidate_window_description_cache,
-            record_window_description_for_test, InvalidateWindowCacheGuard, WindowBounds,
-            WindowDescription, WINDOW_CACHE_TEST_LOCK,
-        };
-
-        let empty = serde_json::to_value(ClickTimings::default()).unwrap();
-        for key in [
-            "aim_px_desc_source",
-            "aim_gate_ax_ms",
-            "aim_gate_lock_ms",
-            "aim_gate_stop",
-        ] {
-            assert!(empty.get(key).is_none(), "{key} omitted when None");
-        }
-        let mut populated = ClickTimings {
-            aim_px_desc_source: Some("observer_cache"),
-            ..ClickTimings::default()
-        };
-        apply_gate_telemetry(
-            &mut populated,
-            super::super::GateTelemetry {
-                gathers: 1,
-                ax_ms: Some(12),
-                lock_ms: Some(0),
-                stop: Some("ax_timeout"),
-            },
-        );
-        let json = serde_json::to_value(populated).unwrap();
-        assert_eq!(json["aim_px_desc_source"], "observer_cache");
-        assert_eq!(json["aim_gate_ax_ms"], 12);
-        assert_eq!(json["aim_gate_lock_ms"], 0);
-        assert_eq!(json["aim_gate_stop"], "ax_timeout");
-
-        // Only background non-desktop non-element pixel clicks defer invalidation.
-        for desktop in [false, true] {
-            for has_element in [false, true] {
-                for foreground in [false, true] {
-                    assert_eq!(
-                        click_defers_window_cache_invalidation(desktop, has_element, foreground),
-                        !desktop && !has_element && !foreground,
-                        "desktop={desktop} has_element={has_element} foreground={foreground}"
-                    );
-                }
-            }
-        }
-
-        let _lock = WINDOW_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        invalidate_window_description_cache();
-        let sample = WindowDescription {
-            window_id: 9123,
-            pid: 42,
-            app_name: "App".into(),
-            title: "Main".into(),
-            bounds: WindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
-            },
-            layer: 0,
-            is_on_screen: true,
-            alpha: 1.0,
-        };
-        record_window_description_for_test(sample.clone());
-        {
-            let _guard = InvalidateWindowCacheGuard::on_drop();
-            assert!(cached_window_description(9123).is_some());
-        }
-        assert!(cached_window_description(9123).is_none());
-
-        record_window_description_for_test(sample.clone());
-        {
-            let _guard = InvalidateWindowCacheGuard::new();
-            assert!(cached_window_description(9123).is_none());
-        }
-
-        // Exercise Native::click directly: background pixel click preserves the
-        // cache across its first await point and flushes on drop/cancellation;
-        // foreground pixel click flushes immediately on entry; early return on
-        // wid = 0 flushes on exit.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let state = std::sync::Arc::new(ToolState::new(false, true, None));
-        let make_input = |window_id: u64, foreground: bool| {
-            let mut call = cua_driver_core::call::Call::parse(&json!({
-                cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG: true,
-            }));
-            if foreground {
-                call.delivery = cua_driver_core::delivery::DeliveryMode::Foreground;
-            }
-            cua_driver_core::os_backend::Input::<crate::tools::backend::Native, _> {
-                call,
-                action: cua_driver_core::os_backend::Click {
-                    button: "left".into(),
-                    count: 1,
-                    modifiers: Vec::new(),
-                    action: "press".into(),
-                    debug_image_out: None,
-                    recorded: None,
-                },
-                desktop: false,
-                pid: 42,
-                window_id: Some(window_id),
-                element: cua_driver_core::element_token::ResolvedElement::None,
-                point: Some((10.0, 10.0)),
-            }
-        };
-        let os = crate::tools::backend::Native { state };
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-
-        // Background pixel click with wid = u32::MAX suspends on spawn_blocking
-        // while keeping unrelated entry 9123 alive; dropping the future flushes it.
-        record_window_description_for_test(sample.clone());
-        let _enter = rt.enter();
-        {
-            use cua_driver_core::os_backend::OsBackend;
-            let mut fut = os.click(make_input(u64::from(u32::MAX), false));
-            assert!(fut.as_mut().poll(&mut cx).is_pending());
-            assert!(cached_window_description(9123).is_some());
-        }
-        assert!(cached_window_description(9123).is_none());
-
-        // Foreground pixel click flushes immediately on the first poll.
-        record_window_description_for_test(sample.clone());
-        {
-            use cua_driver_core::os_backend::OsBackend;
-            let mut fut = os.click(make_input(u64::from(u32::MAX), true));
-            let _ = fut.as_mut().poll(&mut cx);
-            assert!(cached_window_description(9123).is_none());
-        }
-
-        // Early return on wid = 0 flushes on drop.
-        record_window_description_for_test(sample);
-        {
-            use cua_driver_core::os_backend::OsBackend;
-            let res = rt.block_on(os.click(make_input(0, false)));
-            assert!(res.is_err());
-        }
-        assert!(cached_window_description(9123).is_none());
-    }
-
-    #[tokio::test]
-    async fn overlapped_pregather_counts_only_post_px_wait_time() {
-        use super::super::px_frame::PxFrameSource;
-        let (ax_done_tx, ax_done_rx) = tokio::sync::oneshot::channel();
-        let (res, px_ms, ax_wait_ms) = run_with_optional_pregather::<u32, (), (), &'static str>(
-            42,
-            Some(42),
-            move |_| {
-                tokio::spawn(async move {
-                    let _ = ax_done_tx.send(());
-                    55u32
-                })
-            },
-            async move {
-                let _ = ax_done_rx.await;
-                tokio::task::yield_now().await;
-                Ok(())
-            },
-            |()| Ok(((), PxFrameSource::Cached)),
-        )
-        .await;
-        assert_eq!(res, Ok(((), PxFrameSource::Cached, Some(55))));
-        assert!(px_ms <= 500);
-        // AX finished before `px_fut`, so post-px wait is strictly zero (not the
-        // overlapped AX runtime).
-        assert!(ax_wait_ms < 20, "unexpected post-px wait {ax_wait_ms} ms");
-    }
-
-    #[tokio::test]
-    async fn captured_frame_aborts_pregather_and_immediate_gate_succeeds_without_slot_busy() {
-        use super::super::px_frame::PxFrameSource;
-        use super::super::{run_gate_bounded_cancellable_on, run_gate_bounded_on, GateFlights};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{mpsc, Arc};
-        use std::time::{Duration, Instant};
-
-        let spec_started = Instant::now();
-        assert_eq!(
-            speculative_coop_deadline(spec_started),
-            spec_started + super::super::GATE_COOPERATIVE_BUDGET
-        );
-
-        let flights = Arc::new(GateFlights::new());
-        let pid = 5242;
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let observed_cancel: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let observed_cancel_w = Arc::clone(&observed_cancel);
-        let worker_saw_cancel = Arc::new(AtomicBool::new(false));
-        let worker_saw_cancel_w = Arc::clone(&worker_saw_cancel);
-        let flights_pre = Arc::clone(&flights);
-
-        let (res, _, _) = run_with_optional_pregather(
-            pid,
-            Some(pid),
-            move |cancel| {
-                *observed_cancel_w.lock().unwrap() = Some(Arc::clone(&cancel));
-                tokio::spawn(async move {
-                    run_gate_bounded_cancellable_on(
-                        &flights_pre,
-                        pid,
-                        Duration::from_secs(30),
-                        cancel,
-                        move |c, _, _| {
-                            let _ = entered_tx.send(());
-                            let _ = release_rx.recv();
-                            worker_saw_cancel_w.store(c.load(Ordering::Acquire), Ordering::SeqCst);
-                        },
-                    )
-                    .await
-                })
-            },
-            async move {
-                entered_rx.await.expect("pregather acquired gate slot");
-                Ok::<_, &'static str>(())
-            },
-            |()| Ok(("captured", PxFrameSource::Captured)),
-        )
-        .await;
-        assert_eq!(res, Ok(("captured", PxFrameSource::Captured, None)));
-        // `PendingAxGather::drop` must have flipped the cancel flag synchronously
-        // before returning, without waiting for Tokio to poll the aborted task.
-        let shared_cancel = observed_cancel.lock().unwrap().clone().unwrap();
-        assert!(shared_cancel.load(Ordering::Acquire));
-
-        // Immediately running the real gate for the same PID while the cancelled
-        // pre-gather worker still holds the slot waits on `Notify` and succeeds
-        // cleanly once the worker exits (never `GateRunError::Busy` / `slot_busy`).
-        let flights_real = Arc::clone(&flights);
-        let real_gate = tokio::spawn(async move {
-            run_gate_bounded_on(&flights_real, pid, Duration::from_secs(2), |_, _, _| 123u32).await
-        });
-        tokio::task::yield_now().await;
-        let _ = release_tx.send(());
-        assert_eq!(real_gate.await.unwrap(), Ok(123));
-        assert!(worker_saw_cancel.load(Ordering::SeqCst));
-    }
-}
+#[path = "click_tests.rs"]
+mod tests;

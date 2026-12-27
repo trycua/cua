@@ -285,10 +285,12 @@ mod tests {
 
         let legacy_encode = |raw: CapturedImage, cap: u32| {
             let mut png = raw.into_png().expect("legacy into_png");
-            let original = crate::capture::png_dimensions(&png).expect("legacy original dims");
+            let original =
+                cua_driver_core::image_utils::png_dimensions(&png).expect("legacy original dims");
             let size = if cap > 0 && original.0.max(original.1) > cap {
-                png = crate::capture::resize_png_if_needed(&png, cap).expect("legacy resize");
-                crate::capture::png_dimensions(&png).expect("legacy resized dims")
+                png = cua_driver_core::image_utils::resize_png_if_needed(&png, cap)
+                    .expect("legacy resize");
+                cua_driver_core::image_utils::png_dimensions(&png).expect("legacy resized dims")
             } else {
                 original
             };
@@ -319,7 +321,8 @@ mod tests {
             assert_eq!(encoded.original, expected_original);
             assert_eq!(encoded.size, expected_size);
             assert_eq!(
-                crate::capture::png_dimensions(&encoded.bytes).expect("ihdr dimensions"),
+                cua_driver_core::image_utils::png_dimensions(&encoded.bytes)
+                    .expect("ihdr dimensions"),
                 encoded.size
             );
             assert_eq!(encoded.bytes, expected_png);

@@ -431,10 +431,6 @@ mod tests {
 
     #[test]
     fn a_display_change_wakes_a_display_wait() {
-        // The callback also empties caches that other tests fill.
-        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let wait = SIGNALS.arm(std::process::id() as i32, &[AxSignal::Displays]);
         crate::capture::trigger_display_reconfiguration_for_test();
         assert!(wait.arrived(Duration::ZERO));

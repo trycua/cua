@@ -80,7 +80,8 @@ impl super::backend::Native {
                 };
                 drag_foreground_restoring_cursor(prompt, 0, drag, observe, |restoring| {
                     // An open drag-and-drop session follows the pointer.
-                    if let Some(pid) = restoring.then(drag_image_owner).flatten() {
+                    let windows = restoring.then(crate::windows::on_screen_descriptions_shared);
+                    if let Some(pid) = windows.and_then(|windows| drag_image_owner(&windows)) {
                         await_drag_session_end(pid);
                     }
                 })
@@ -537,8 +538,8 @@ fn observe(cursors: Arc<CursorRegistry>, cursor_key: String) -> impl FnMut(f64, 
 }
 
 /// The app showing a drag image, for a drag not addressed to one.
-fn drag_image_owner() -> Option<i32> {
-    crate::windows::on_screen_descriptions_shared()
+fn drag_image_owner(windows: &[crate::windows::WindowDescription]) -> Option<i32> {
+    windows
         .iter()
         .find(|window| window.layer == DRAGGING_WINDOW_LEVEL)
         .map(|window| window.pid)
@@ -550,16 +551,24 @@ fn drag_image_owner() -> Option<i32> {
 fn await_drag_session_end(pid: i32) {
     // The HID release has already had its own 100 ms to drain.
     // Only a visible drag image needs the additional drop settle.
-    if drag_image_windows(pid).is_empty() {
+    if !await_drag_image_gone(|| !drag_image_windows(pid).is_empty()) {
         return;
+    }
+    // AppKit takes the image away as the drop ends, on the thread that then
+    // ends the session.
+    crate::ax::bindings::main_thread_turn(pid, std::time::Duration::from_millis(150));
+}
+
+/// Wait (up to 2 s) while a drag image is `showing`. Returns whether one was.
+fn await_drag_image_gone(mut showing: impl FnMut() -> bool) -> bool {
+    if !showing() {
+        return false;
     }
     let ms = std::time::Duration::from_millis;
     desktop().poll(std::time::Instant::now() + ms(2000), ms(25), || {
-        drag_image_windows(pid).is_empty().then_some(())
+        (!showing()).then_some(())
     });
-    // AppKit takes the image away as the drop ends, on the thread that then
-    // ends the session.
-    crate::ax::bindings::main_thread_turn(pid, ms(150));
+    true
 }
 
 /// Structured record of a brief foreground step, for the agent and the log.
@@ -657,6 +666,43 @@ fn window_id_required(foreground: bool) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_drag_finds_the_app_showing_a_drag_image() {
+        let window = |pid, layer| crate::windows::WindowDescription {
+            window_id: pid as u32,
+            pid,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let normal = [window(1, 0), window(2, 101)];
+        assert_eq!(drag_image_owner(&normal), None);
+        let dragging = [window(1, 0), window(3, DRAGGING_WINDOW_LEVEL)];
+        assert_eq!(drag_image_owner(&dragging), Some(3));
+    }
+
+    #[test]
+    fn a_drag_session_is_awaited_until_its_image_goes_away() {
+        let mut reads = [true, true, true, false].into_iter();
+        assert!(await_drag_image_gone(|| reads.next().unwrap()));
+        assert_eq!(reads.next(), None, "returned while the image was showing");
+
+        let mut reads = 0;
+        assert!(!await_drag_image_gone(|| {
+            reads += 1;
+            false
+        }));
+        assert_eq!(reads, 1);
+    }
     use cua_driver_core::tool::Tool as _;
 
     #[tokio::test]

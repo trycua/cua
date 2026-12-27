@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.6...cua-spacesd-v0.24.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** bind TCP share listeners before returning 201 and use OS ports in tests ([#10640](https://github.com/trycua/cua/issues/10640)) ([e6116e5](https://github.com/trycua/cua/commit/e6116e5853dc3bb9bc670c06e80856a8519e301f)), closes [#6564](https://github.com/trycua/cua/issues/6564)
+
 ## [0.24.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.5...cua-spacesd-v0.24.6) (2026-12-27)
 
 

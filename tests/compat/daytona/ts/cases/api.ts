@@ -26,6 +26,15 @@ testCase('api.create_params', 'mock', async (c) => {
   assert(got.public === true, 'public')
   eq(got.env, { A: '1', B: 'two words' }, 'env')
   assert(got.labels.team === 'x' && got.labels['code-toolbox-language'] === 'python', 'labels')
+  const anyGot = got as any
+  if (anyGot.nodeCount !== undefined) {
+    assert(anyGot.nodeCount === 1 && Array.isArray(anyGot.nodes) && anyGot.nodes.length === 1 && anyGot.nodes[0].id === sb.id, 'single node')
+    const addErr = await c.raises(() => anyGot.nodes.add([{ cpu: 1, memory: 1, disk: 1 }]))
+    assert(
+      !!addErr && addErr.type === 'DaytonaError' && String(addErr.message).includes('topology generation'),
+      `nodes.add ${JSON.stringify(addErr)}`,
+    )
+  }
   return {
     started: started(got),
     autoStop: got.autoStopInterval,

@@ -17,6 +17,7 @@ pub mod args;
 pub mod disk_arch;
 pub mod export;
 pub mod firmware;
+mod golden;
 pub mod img;
 pub mod qmp;
 pub mod snapshot;
@@ -2652,38 +2653,52 @@ pub fn usernet_established(table: &str, host_port: u16, guest_port: u16) -> bool
     })
 }
 
-/// The backing files of qcow2 image `path`, nearest first, read from the
-/// image headers (no `qemu-img`; a missing or non-qcow2 file ends the
-/// chain).
+/// The backing file qcow2 image `path` names (no `qemu-img`: read from its
+/// header). `None`: it names none, or is no qcow2. An error: it cannot be
+/// read, or its header makes no sense.
+fn next_backing(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let mut h = [0u8; 20];
+    match f.read_exact(&mut h) {
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        other => other?,
+    }
+    if h[..4] != *b"QFI\xfb" {
+        return Ok(None);
+    }
+    let off = u64::from_be_bytes(h[8..16].try_into().expect("8 bytes"));
+    let len = u32::from_be_bytes(h[16..20].try_into().expect("4 bytes")) as usize;
+    if off == 0 || len == 0 {
+        return Ok(None);
+    }
+    if len > 4096 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "its backing file name is too long",
+        ));
+    }
+    let mut name = vec![0u8; len];
+    f.seek(SeekFrom::Start(off))?;
+    f.read_exact(&mut name)?;
+    let name =
+        PathBuf::from(String::from_utf8(name).map_err(|e| Error::new(ErrorKind::InvalidData, e))?);
+    Ok(Some(if name.is_absolute() {
+        name
+    } else {
+        path.parent().map(|d| d.join(&name)).unwrap_or(name)
+    }))
+}
+
+/// The backing files of qcow2 image `path`, nearest first (a missing,
+/// unreadable or non-qcow2 file ends the chain). As long as the longest
+/// chain a VM runs on: what is cut off here looks unused.
 pub fn backing_files(path: &Path) -> Vec<PathBuf> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut out = Vec::new();
-    let mut cur = path.to_path_buf();
-    for _ in 0..32 {
-        let Ok(mut f) = std::fs::File::open(&cur) else {
-            break;
-        };
-        let mut h = [0u8; 20];
-        if f.read_exact(&mut h).is_err() || h[..4] != *b"QFI\xfb" {
-            break;
-        }
-        let off = u64::from_be_bytes(h[8..16].try_into().expect("8 bytes"));
-        let len = u32::from_be_bytes(h[16..20].try_into().expect("4 bytes")) as usize;
-        if off == 0 || len == 0 || len > 4096 {
-            break;
-        }
-        let mut name = vec![0u8; len];
-        if f.seek(SeekFrom::Start(off)).is_err() || f.read_exact(&mut name).is_err() {
-            break;
-        }
-        let name = PathBuf::from(String::from_utf8_lossy(&name).into_owned());
-        let next = if name.is_absolute() {
-            name
-        } else {
-            cur.parent().map(|d| d.join(&name)).unwrap_or(name)
-        };
-        out.push(next.clone());
-        cur = next;
+    let mut out: Vec<PathBuf> = Vec::new();
+    while out.len() < disk_image::MAX_CHAIN
+        && let Ok(Some(next)) = next_backing(out.last().map_or(path, PathBuf::as_path))
+    {
+        out.push(next);
     }
     out
 }
@@ -3439,7 +3454,7 @@ impl Runtime for QemuRuntime {
                 .await
                 .map_err(|e| budget.report(e))
             {
-                Ok(snap) => self.adopt_snapshot(&mut st, &snap).await?,
+                Ok((snap, hold)) => self.adopt_snapshot(&mut st, &snap, hold).await?,
                 Err(e) => {
                     tracing::warn!(error = %e, "could not record a golden QEMU snapshot; booting cold")
                 }
@@ -3492,15 +3507,24 @@ impl Runtime for QemuRuntime {
                     return Err(e);
                 }
                 // A golden snapshot this host cannot load (a new QEMU, a
-                // changed CPU): drop it and boot cold from the image.
+                // changed CPU): boot cold from the image, and drop the
+                // snapshot unless other VMs' disks are layered on it. A VM
+                // made earlier has its own disk on it, and keeps both.
+                let Some(backing) = fresh_backing.as_ref() else {
+                    let _ = self.save(&st);
+                    return Err(e);
+                };
                 tracing::warn!(error = %e, golden = %snap.dir.display(), "golden snapshot did not restore; booting cold");
-                self.drop_golden(&snap);
                 st.restore_from = None;
-                let backing = fresh_backing.as_ref().ok_or(e)?;
                 let _ = std::fs::remove_file(&st.disk);
                 let disk = img::create_overlay(backing, &st.disk).await?;
                 if let Some(gb) = spec.disk_size_gb {
                     img::grow_to(&disk, gb).await?;
+                }
+                // This VM no longer uses it, on disk too.
+                self.save(&st)?;
+                if let Err(e) = self.drop_golden(&snap) {
+                    tracing::warn!(error = %e, "the golden snapshot that did not restore stays");
                 }
             }
             if st.restore_from.is_none() && !Self::is_running(&st) {
@@ -3656,6 +3680,9 @@ impl Runtime for QemuRuntime {
             return Err(VmmError::AlreadyExists(new_name.to_string()));
         }
         let (from, to) = (self.dir(member), self.dir(new_name));
+        // A scan for golden snapshots in use must not miss the member while
+        // its directory moves.
+        let hold = self.hold_goldens().await?;
         std::fs::rename(&from, &to)?;
         // The member's QEMU re-opens its images through the alias.
         self.point_alias(member, &to)?;
@@ -3679,6 +3706,7 @@ impl Runtime for QemuRuntime {
             .filter(|v| !v.is_empty())
             .map(str::to_string);
         self.save(&st)?;
+        drop(hold);
         // The Space's token (and hostname): a seeded guest's cua-spacesd
         // follows its token file, so `Init` cannot rotate it; the identity
         // provider rewrites it. The member became a machine of its own when
@@ -3716,6 +3744,9 @@ impl Runtime for QemuRuntime {
         };
         let _owner = self.own(src_name).await;
         let _g = self.lock.lock().await;
+        // The source's disk may be layered on a golden snapshot, and the
+        // fork's will be too.
+        let _hold = self.hold_goldens().await?;
         if self.state_path(new_name).exists() {
             return Err(VmmError::AlreadyExists(new_name.to_string()));
         }
@@ -3880,6 +3911,9 @@ impl Runtime for QemuRuntime {
         validate_name(checkpoint)?;
         let _owner = self.own(name).await;
         let _g = self.lock.lock().await;
+        // The disk may be layered on a golden snapshot, and the checkpoint's
+        // will be too.
+        let _hold = self.hold_goldens().await?;
         let mut st = self.load(name)?;
         if Self::is_running(&st) {
             refuse_tpm(&st, "a live checkpoint")?;

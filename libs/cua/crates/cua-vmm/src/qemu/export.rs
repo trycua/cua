@@ -491,6 +491,7 @@ mod tests {
         assert!(ex.files.iter().any(|f| f.path == base));
 
         let up = format!("{}/../../host-file", layers.display());
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut refused = vec![
             ("abs", Qcow2::overlay(outside.display(), "raw")),
             ("dots", Qcow2::overlay(up, "raw")),

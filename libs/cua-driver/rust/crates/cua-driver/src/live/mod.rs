@@ -1308,7 +1308,7 @@ fn run(grant: Grant, grants: &[String]) -> Result<()> {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),
     };
-    crate::configure_startup_permission_mode(None, false, None, false, grants)?;
+    crate::configure_launch_authorization(grants)?;
     let driver = Driver::new(crate::direct_driver()?, target, grant);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

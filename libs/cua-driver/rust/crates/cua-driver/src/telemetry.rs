@@ -115,13 +115,6 @@ const INSPECTABLE_EVENTS: &[&str] = &[
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UpdateCheckSource {
-    Background,
-    Cli,
-    Mcp,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UpdateCheckOutcome {
     UpToDate,
     Available,
@@ -264,6 +257,68 @@ pub fn status() -> TelemetryStatus {
             .is_some_and(|path| path.exists()),
         current_release_recorded: release_marker_path(current_product_version())
             .is_some_and(|path| path.exists()),
+    }
+}
+
+// ── `cua-driver telemetry` ───────────────────────────────────────────────
+
+pub fn run_set_enabled(enabled: bool) {
+    let verb = if enabled { "enable" } else { "disable" };
+    if let Err(error) = set_enabled(enabled) {
+        eprintln!("cua-driver: failed to {verb} telemetry: {error}");
+        crate::cli::exit(1);
+    }
+    println!(
+        "{}",
+        if enabled {
+            "Telemetry enabled. The retained installation ID will be reused."
+        } else {
+            "Telemetry disabled. The local installation ID was retained; run `cua-driver telemetry reset-id` to erase it."
+        }
+    );
+}
+
+pub fn run_status(json: bool) {
+    let status = status();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).expect("serialize telemetry status")
+        );
+        return;
+    }
+    let enabled = if status.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    println!("Telemetry: {enabled} (source: {})", status.source);
+    println!(
+        "Installation ID: {}",
+        status.installation_id.as_deref().unwrap_or("not created")
+    );
+    println!("Registration recorded: {}", status.registration_recorded);
+    println!(
+        "Current release recorded: {}",
+        status.current_release_recorded
+    );
+}
+
+pub fn run_reset_id() {
+    if let Err(error) = reset_id() {
+        eprintln!("cua-driver: failed to reset telemetry ID: {error}");
+        crate::cli::exit(1);
+    }
+    println!("Telemetry installation ID and event markers erased. The enable/disable preference was retained.");
+}
+
+pub fn run_inspect(event: &str) {
+    match inspect_event(event) {
+        Ok(payload) => println!("{payload:#}"),
+        Err(error) => {
+            eprintln!("cua-driver: {error}");
+            crate::cli::exit(64);
+        }
     }
 }
 
@@ -2133,12 +2188,7 @@ pub(crate) fn capture_bounded(
 
 /// Record an update check in the local daily rollup without spawning a worker
 /// process or issuing a per-check HTTP request.
-pub(crate) fn capture_update_checked(
-    _source: UpdateCheckSource,
-    outcome: UpdateCheckOutcome,
-    _target_version: Option<&str>,
-    _cache_hit: bool,
-) {
+pub(crate) fn capture_update_checked(outcome: UpdateCheckOutcome) {
     record_rollup(Transport::Cli, |counts| {
         counts.update_checks_total = counts.update_checks_total.saturating_add(1);
         match outcome {
@@ -2205,7 +2255,7 @@ pub(crate) fn run_update_event_worker_if_requested() -> bool {
 
 /// Record a finite CLI command in the local daily rollup without spawning a
 /// detached child process or issuing a per-call HTTP request.
-pub(crate) fn record_cli_completed(command: &'static str, exit_code: i32) {
+pub(crate) fn record_cli_completed(command: &str, exit_code: i32) {
     let command = fixed_cli_command(command);
     let is_error = exit_code != 0;
     record_rollup(Transport::Cli, |counts| {
@@ -3943,18 +3993,8 @@ mod tests {
                 SessionEndReason::ProcessExit,
                 None,
             );
-            capture_update_checked(
-                UpdateCheckSource::Cli,
-                UpdateCheckOutcome::Available,
-                Some("1.2.3"),
-                false,
-            );
-            capture_update_checked(
-                UpdateCheckSource::Background,
-                UpdateCheckOutcome::Unavailable,
-                None,
-                false,
-            );
+            capture_update_checked(UpdateCheckOutcome::Available);
+            capture_update_checked(UpdateCheckOutcome::Unavailable);
 
             assert_eq!(PENDING_SENDS.load(Ordering::SeqCst), 0);
             let raw = std::fs::read_to_string(home.join(ROLLUP_FILE_NAME)).unwrap();

@@ -219,7 +219,6 @@ impl DirectTransport {
         let result = crate::serve::invoke_daemon_tool(
             &self.sdk,
             DaemonRequest {
-                method: "call".into(),
                 name: Some(call.name.clone()),
                 args: Some(call.args),
                 session_id: Some(owner.to_owned()),
@@ -229,6 +228,7 @@ impl DirectTransport {
                     ToolObservationOrigin::McpProxy
                 }),
                 client_kind: cli.then_some(cua_driver_core::daemon::DaemonClientKind::Cli),
+                ..DaemonRequest::new("call")
             },
         )
         .await;
@@ -327,7 +327,7 @@ pub async fn run_proxy(
             let path = socket_path.clone();
             let grants = grants.to_vec();
             tokio::task::spawn_blocking(move || {
-                crate::cli::ensure_mcp_daemon(&path, &grants, |_, _, _| {})
+                crate::cli::daemon::ensure_mcp_daemon(&path, &grants, |_, _, _| {})
             })
             .await??;
             check_compatibility(&socket_path).await?;
@@ -586,12 +586,8 @@ async fn run_control_connection(
     control_ready: tokio::sync::oneshot::Sender<()>,
 ) {
     let begin = DaemonRequest {
-        method: "session_begin".into(),
-        name: None,
-        args: None,
         session_id: Some(session_id.clone()),
-        observation_origin: None,
-        client_kind: None,
+        ..DaemonRequest::new("session_begin")
     };
     let line = match serde_json::to_string(&begin) {
         Ok(s) => s + "\n",
@@ -686,12 +682,8 @@ fn fetch_tools_list_from_daemon(
     session_id: &str,
 ) -> anyhow::Result<(serde_json::Value, bool)> {
     let req = DaemonRequest {
-        method: "list".into(),
-        name: None,
-        args: None,
         session_id: Some(session_id.to_owned()),
-        observation_origin: None,
-        client_kind: None,
+        ..DaemonRequest::new("list")
     };
     let resp = send_request(socket_path, &req)?;
     if !resp.ok {
@@ -992,12 +984,11 @@ async fn forward_tool_call(
 ) -> Response {
     cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
     let req = DaemonRequest {
-        method: "call".into(),
         name: Some(name.clone()),
         args: Some(args),
         session_id: Some(session_id.to_owned()),
         observation_origin: daemon_observes_tool_calls.then_some(ToolObservationOrigin::McpProxy),
-        client_kind: None,
+        ..DaemonRequest::new("call")
     };
 
     // The daemon client is sync, so jump to a blocking thread to keep

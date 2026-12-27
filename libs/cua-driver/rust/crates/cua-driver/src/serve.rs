@@ -1396,12 +1396,8 @@ mod peer_authentication_tests {
 
     fn shutdown_request(expected_pid: serde_json::Value) -> DaemonRequest {
         DaemonRequest {
-            method: "shutdown_if_pid".to_owned(),
-            name: None,
             args: Some(serde_json::json!({"expected_pid": expected_pid})),
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
+            ..DaemonRequest::new("shutdown_if_pid")
         }
     }
 
@@ -2674,14 +2670,7 @@ fn stop_daemon(
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    let req = DaemonRequest {
-        method: "shutdown".into(),
-        name: None,
-        args: None,
-        session_id: None,
-        observation_origin: None,
-        client_kind: None,
-    };
+    let req = DaemonRequest::new("shutdown");
     send_request(socket_path, &req)?;
     Ok(StopOutcome::Stopped)
 }
@@ -2808,14 +2797,7 @@ pub(crate) fn wait_for_release(socket_path: &str) {
 pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
     let presence = probe_presence(socket_path);
     if let DaemonPresence::Serving { gate, pid } = presence {
-        let request = DaemonRequest {
-            method: "authorization_status".to_owned(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: Some(ToolObservationOrigin::Direct),
-            client_kind: None,
-        };
+        let request = DaemonRequest::direct("authorization_status", None);
         let response = send_request(socket_path, &request);
         if let Err(error) = &response {
             eprintln!("Cua Driver daemon endpoint exists but is not reachable");
@@ -2983,14 +2965,7 @@ fn report_not_serving(socket_path: &str, presence: DaemonPresence) {
 /// not an MCP tool: the daemon returns only content-free lifecycle metadata
 /// and redacts transport ownership to a short correlation id.
 pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
-    let request = DaemonRequest {
-        method: "sessions_list".to_owned(),
-        name: None,
-        args: None,
-        session_id: None,
-        observation_origin: Some(ToolObservationOrigin::Direct),
-        client_kind: None,
-    };
+    let request = DaemonRequest::direct("sessions_list", None);
     match send_request(socket_path, &request) {
         Ok(response) if response.ok => {
             let result = response
@@ -3053,18 +3028,14 @@ pub fn run_revoke_cmd(
         crate::grant::run_revoke_grant(socket_path, grant, browsers, json_out);
         return;
     }
-    let request = DaemonRequest {
-        method: "revoke_authorization".to_owned(),
-        name: None,
-        args: Some(if all {
+    let request = DaemonRequest::direct(
+        "revoke_authorization",
+        Some(if all {
             serde_json::json!({"all": true})
         } else {
             serde_json::json!({"session": session})
         }),
-        session_id: None,
-        observation_origin: Some(ToolObservationOrigin::Direct),
-        client_kind: None,
-    };
+    );
     match send_request(socket_path, &request) {
         Ok(response) if response.ok => {
             let result = response.result.unwrap_or_default();
@@ -3526,14 +3497,7 @@ mod presence_tests {
             }
         );
 
-        let shutdown = DaemonRequest {
-            method: "shutdown".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
+        let shutdown = DaemonRequest::new("shutdown");
         let socket_for_shutdown = socket.clone();
         tokio::task::spawn_blocking(move || send_request(&socket_for_shutdown, &shutdown))
             .await
@@ -3591,12 +3555,9 @@ mod grant_ipc_tests {
 
     fn req(method: &str, name: Option<&str>, args: Option<serde_json::Value>) -> DaemonRequest {
         DaemonRequest {
-            method: method.to_owned(),
             name: name.map(str::to_owned),
             args,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
+            ..DaemonRequest::new(method)
         }
     }
 
@@ -4169,12 +4130,10 @@ mod gate_tests {
 
     fn call_req(sid: Option<&str>) -> DaemonRequest {
         DaemonRequest {
-            method: "call".into(),
             name: Some("probe".into()),
             args: Some(serde_json::json!({})),
             session_id: sid.map(|s| s.to_owned()),
-            observation_origin: None,
-            client_kind: None,
+            ..DaemonRequest::new("call")
         }
     }
 
@@ -4235,12 +4194,10 @@ mod gate_tests {
 
         let unknown_socket = socket.clone();
         let unknown = DaemonRequest {
-            method: "call".into(),
             name: Some("get_active_window".into()),
             args: Some(serde_json::json!({})),
             session_id: Some(sid.to_owned()),
-            observation_origin: None,
-            client_kind: None,
+            ..DaemonRequest::new("call")
         };
         let response = tokio::task::spawn_blocking(move || send_request(&unknown_socket, &unknown))
             .await
@@ -4271,12 +4228,8 @@ mod gate_tests {
         // 2. End the session (mirrors the control-conn EOF reaper path).
         let socket2 = socket.clone();
         let end = DaemonRequest {
-            method: "session_end".into(),
-            name: None,
-            args: None,
             session_id: Some(sid.to_owned()),
-            observation_origin: None,
-            client_kind: None,
+            ..DaemonRequest::new("session_end")
         };
         let resp = tokio::task::spawn_blocking(move || send_request(&socket2, &end))
             .await
@@ -4312,14 +4265,13 @@ mod gate_tests {
         let socket3b = socket.clone();
         let s3b = sid.to_owned();
         let start = DaemonRequest {
-            method: "call".into(),
             name: Some("start_session".into()),
+
             // The public lifecycle label is caller-declared. The transport
             // session id is cleanup metadata and cannot grant authority.
             args: Some(serde_json::json!({ "session": s3b.clone() })),
             session_id: Some(s3b),
-            observation_origin: None,
-            client_kind: None,
+            ..DaemonRequest::new("call")
         };
         let resp = tokio::task::spawn_blocking(move || send_request(&socket3b, &start))
             .await
@@ -4349,12 +4301,8 @@ mod gate_tests {
         // mirror as well as the runtime-private core tracker.
         let socket3d = socket.clone();
         let revoke_all = DaemonRequest {
-            method: "revoke_authorization".into(),
-            name: None,
             args: Some(serde_json::json!({"all": true})),
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
+            ..DaemonRequest::new("revoke_authorization")
         };
         let resp = tokio::task::spawn_blocking(move || send_request(&socket3d, &revoke_all))
             .await
@@ -4408,14 +4356,7 @@ mod gate_tests {
 
         // Tear down the daemon.
         let socket5 = socket.clone();
-        let shutdown = DaemonRequest {
-            method: "shutdown".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
+        let shutdown = DaemonRequest::new("shutdown");
         let _ = tokio::task::spawn_blocking(move || send_request(&socket5, &shutdown)).await;
         let _ = server.await;
         let _ = std::fs::remove_file(&socket);
@@ -4468,12 +4409,10 @@ mod gate_tests {
         let send = |method: &str, name: Option<&str>, label: Option<&str>, transport: &str| {
             let socket = socket.clone();
             let request = DaemonRequest {
-                method: method.into(),
                 name: name.map(str::to_owned),
                 args: label.map(|label| serde_json::json!({ "session": label })),
                 session_id: Some(transport.to_owned()),
-                observation_origin: None,
-                client_kind: None,
+                ..DaemonRequest::new(method)
             };
             async move {
                 tokio::task::spawn_blocking(move || send_request(&socket, &request))
@@ -4597,12 +4536,10 @@ mod gate_tests {
         let send = |method: &str, name: Option<&str>, label: Option<&str>, transport: &str| {
             let socket = socket.clone();
             let request = DaemonRequest {
-                method: method.into(),
                 name: name.map(str::to_owned),
                 args: label.map(|label| serde_json::json!({ "session": label })),
                 session_id: Some(transport.to_owned()),
-                observation_origin: None,
-                client_kind: None,
+                ..DaemonRequest::new(method)
             };
             async move {
                 tokio::task::spawn_blocking(move || send_request(&socket, &request))
@@ -4743,12 +4680,10 @@ mod permission_gate_tests {
         };
         let request =
             |method: &str, name: Option<&str>, args, session: Option<&str>| DaemonRequest {
-                method: method.into(),
                 name: name.map(str::to_owned),
                 args,
                 session_id: session.map(str::to_owned),
-                observation_origin: None,
-                client_kind: None,
+                ..DaemonRequest::new(method)
             };
         let ended = "pending-ended-session";
         let probe = |session| {
@@ -5010,12 +4945,9 @@ mod permission_gate_tests {
         let mut replies = BufReader::new(stream.try_clone().unwrap());
         let mut send = |method: &str, name: Option<&str>, args: Option<serde_json::Value>| {
             let request = super::DaemonRequest {
-                method: method.into(),
                 name: name.map(str::to_owned),
                 args,
-                session_id: None,
-                observation_origin: None,
-                client_kind: None,
+                ..super::DaemonRequest::new(method)
             };
             let mut line = serde_json::to_string(&request).unwrap();
             line.push('\n');
@@ -5067,17 +4999,7 @@ mod permission_gate_tests {
         drop(replies);
         drop(stream);
         let socket = socket.to_str().unwrap().to_owned();
-        let _ = super::send_request(
-            &socket,
-            &super::DaemonRequest {
-                method: "shutdown".into(),
-                name: None,
-                args: None,
-                session_id: None,
-                observation_origin: None,
-                client_kind: None,
-            },
-        );
+        let _ = super::send_request(&socket, &super::DaemonRequest::new("shutdown"));
         drop(stdin);
         let status = loop {
             if let Some(status) = child.0.try_wait().unwrap() {
@@ -5099,12 +5021,11 @@ mod telemetry_routing_tests {
 
     fn request(origin: Option<ToolObservationOrigin>) -> DaemonRequest {
         DaemonRequest {
-            method: "call".into(),
             name: Some("browser_cdp".into()),
             args: Some(serde_json::json!({})),
             session_id: Some("bounded-session".into()),
             observation_origin: origin,
-            client_kind: None,
+            ..DaemonRequest::new("call")
         }
     }
 

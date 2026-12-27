@@ -26,11 +26,8 @@ use std::io::ErrorKind;
 /// Exit status a shell reports for a process terminated by `SIGPIPE`.
 pub const BROKEN_PIPE_EXIT_CODE: i32 = 128 + 13;
 
-/// Install the broken-pipe hook when argv names a finite command.
-pub fn install_for_finite_command(args: &[String]) {
-    if crate::cli::is_long_lived_transport_command(args) {
-        return;
-    }
+/// Install the broken-pipe hook, for a finite command.
+pub fn install() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let message = info

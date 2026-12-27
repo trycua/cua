@@ -56,7 +56,7 @@ async fn check_for_update(_args: Value) -> ToolResult {
     let state = tokio::task::spawn_blocking(|| crate::version_check::check_update_state(false))
         .await
         .expect("version_check::check_update_state never panics");
-    crate::version_check::capture_update_state(&state, crate::telemetry::UpdateCheckSource::Mcp);
+    crate::version_check::capture_update_state(&state);
 
     let summary = if let Some(err) = &state.error {
         match &state.latest_version {

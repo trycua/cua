@@ -154,10 +154,7 @@ pub struct UpdateState {
 /// Emit the bounded result of an explicit update check. The structured state
 /// remains the source of truth for CLI/MCP output; telemetry receives only a
 /// closed outcome, a strict public release version, and the cache flag.
-pub(crate) fn capture_update_state(
-    state: &UpdateState,
-    source: crate::telemetry::UpdateCheckSource,
-) {
+pub(crate) fn capture_update_state(state: &UpdateState) {
     let outcome = if state.update_available {
         crate::telemetry::UpdateCheckOutcome::Available
     } else if state.latest_version.is_some() {
@@ -165,12 +162,7 @@ pub(crate) fn capture_update_state(
     } else {
         crate::telemetry::UpdateCheckOutcome::Unavailable
     };
-    crate::telemetry::capture_update_checked(
-        source,
-        outcome,
-        state.latest_version.as_deref(),
-        state.cache_hit,
-    );
+    crate::telemetry::capture_update_checked(outcome);
 }
 
 /// Build the canonical install one-liner for the current target.
@@ -517,12 +509,7 @@ fn run_check_and_announce_with_owner<F, W>(
     // Background entry points can be hot-restarted. Record availability only
     // on the freshness-bounded network check, not on every cached banner.
     if capture_telemetry && !cache_hit {
-        crate::telemetry::capture_update_checked(
-            crate::telemetry::UpdateCheckSource::Background,
-            crate::telemetry::UpdateCheckOutcome::Available,
-            Some(&latest),
-            false,
-        );
+        crate::telemetry::capture_update_checked(crate::telemetry::UpdateCheckOutcome::Available);
     }
 
     let banner = format_banner(&latest, current, selected_channel);

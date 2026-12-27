@@ -111,7 +111,7 @@ impl PlatformMainHooks for Platform {
                 eprintln!("cua-driver: could not reopen after the permission guide: {error}");
             }
         }
-        crate::cli::run_permissions_host_request_if_requested()
+        crate::cli::permissions::run_permissions_host_request_if_requested()
     }
 
     fn serve_preflight(no_permissions_gate: bool, no_automation_prompts: bool) -> ServeGate {

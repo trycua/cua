@@ -22,11 +22,20 @@ use cua_driver_core::authorization::{
 use cua_driver_core::browser::BrowserProduct;
 use cua_driver_core::daemon::{
     request_authorization_status, send_request, send_request_with_timeout, DaemonRequest,
-    ToolObservationOrigin,
 };
 use serde_json::{json, Map, Value};
 
-use crate::cli::GrantSubcommand;
+pub enum GrantSubcommand {
+    Status,
+    ExistingProfile {
+        browsers: Vec<String>,
+        ttl: Option<String>,
+    },
+    Revoke {
+        grant: String,
+        browsers: Vec<String>,
+    },
+}
 
 /// Wait long enough for a person to answer macOS Touch ID / password (120s)
 /// plus daemon overhead.
@@ -240,14 +249,7 @@ pub fn run_revoke_grant(socket_path: &str, grant: &str, browsers: &[String], jso
         let names: Vec<&str> = set.iter().filter_map(BrowserProduct::cli_name).collect();
         args.insert("browsers".to_owned(), json!(names));
     }
-    let request = DaemonRequest {
-        method: "revoke_authorization".to_owned(),
-        name: None,
-        args: Some(Value::Object(args)),
-        session_id: None,
-        observation_origin: Some(ToolObservationOrigin::Direct),
-        client_kind: None,
-    };
+    let request = DaemonRequest::direct("revoke_authorization", Some(Value::Object(args)));
     match send_request(socket_path, &request) {
         Ok(response) if response.ok => {
             let result = response.result.unwrap_or_default();
@@ -338,14 +340,10 @@ fn run_grant_existing_profile(
         crate::cli::exit(1);
     }
 
-    let challenge_req = DaemonRequest {
-        method: "grant_challenge".to_owned(),
-        name: None,
-        args: Some(build_grant_args(browsers, ttl_raw, None, None)),
-        session_id: None,
-        observation_origin: Some(ToolObservationOrigin::Direct),
-        client_kind: None,
-    };
+    let challenge_req = DaemonRequest::direct(
+        "grant_challenge",
+        Some(build_grant_args(browsers, ttl_raw, None, None)),
+    );
     let challenge_resp =
         match send_request_with_timeout(socket_path, &challenge_req, GRANT_CHALLENGE_TIMEOUT) {
             Ok(resp) if resp.ok => resp.result.unwrap_or_default(),
@@ -382,19 +380,15 @@ fn run_grant_existing_profile(
     match method {
         "local_authentication" => {
             eprintln!("Waiting for macOS Touch ID or password confirmation...");
-            let auth_req = DaemonRequest {
-                method: "grant_authorization".to_owned(),
-                name: None,
-                args: Some(build_grant_args(
+            let auth_req = DaemonRequest::direct(
+                "grant_authorization",
+                Some(build_grant_args(
                     browsers,
                     ttl_raw,
                     Some(challenge_id),
                     None,
                 )),
-                session_id: None,
-                observation_origin: Some(ToolObservationOrigin::Direct),
-                client_kind: None,
-            };
+            );
             let result =
                 match send_request_with_timeout(socket_path, &auth_req, GRANT_CONFIRM_TIMEOUT) {
                     Ok(resp) if resp.ok => resp.result.unwrap_or_default(),
@@ -467,19 +461,15 @@ fn complete_tty_challenge(
             crate::cli::exit(1);
         }
     }
-    let auth_req = DaemonRequest {
-        method: "grant_authorization".to_owned(),
-        name: None,
-        args: Some(build_grant_args(
+    let auth_req = DaemonRequest::direct(
+        "grant_authorization",
+        Some(build_grant_args(
             browsers,
             ttl_raw,
             Some(challenge_id),
             Some(input.trim()),
         )),
-        session_id: None,
-        observation_origin: Some(ToolObservationOrigin::Direct),
-        client_kind: None,
-    };
+    );
     match send_request_with_timeout(socket_path, &auth_req, GRANT_CHALLENGE_TIMEOUT) {
         Ok(resp) if resp.ok => {
             finish_granted(&resp.result.unwrap_or_default(), json_out);

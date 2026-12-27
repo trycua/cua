@@ -505,10 +505,10 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
     }
 }
 
-/// `cua-driver mcp` without `--pid`. A direct runtime serves the packed
-/// desktop surface unless `--legacy-mcp`, `--text-only` or MCP envelopes ask
-/// for the legacy one. Explicit live permissions and image preferences
-/// require the packed surface.
+/// `cua-driver mcp` without `--pid`. Serves the packed desktop surface unless
+/// `--embedded`, `--legacy-mcp`, `--text-only`, or MCP envelopes ask for the
+/// legacy one. Explicit live permissions and image preferences require the
+/// packed surface.
 fn mcp_command(
     args: &[String],
     socket: Option<String>,
@@ -527,12 +527,8 @@ fn mcp_command(
     let image = image_options(args)?;
     let explicit = has("--live") || foreground || allow_foreground || !image.is_empty();
     if explicit {
-        if socket.is_some() {
-            return Err(if direct {
-                live_refusal("--socket")
-            } else {
-                "--socket selects the legacy tool surface and cannot be used with packed MCP options".into()
-            });
+        if socket.is_some() && direct {
+            return Err(live_refusal("--socket"));
         }
         if let Some(flag) = ["--legacy-mcp", "--text-only", "--embedded"]
             .into_iter()
@@ -2064,9 +2060,481 @@ where
     run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only, grants))
 }
 
+/// Short IPC timeout for stale-daemon version/session inspection and shutdown
+/// requests so MCP startup never hangs behind a wedged daemon.
+const STALE_DAEMON_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Maximum wait for an idle stale daemon to release its socket (or be replaced
+/// by a newer launchd-managed instance) after accepting a shutdown request.
+const STALE_DAEMON_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaleDaemonInfo {
+    driver_version: String,
+    pid: u32,
+    embedded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StaleDaemonDecision {
+    Restart { previous_version: String, pid: u32 },
+    Skip { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleDaemonStop {
+    Stopped,
+    AlreadyReplaced,
+}
+
+#[derive(Debug)]
+enum StaleDaemonRestart {
+    Restarted {
+        previous_version: String,
+    },
+    Skipped {
+        reason: String,
+    },
+    RestartStartFailed {
+        previous_version: String,
+        error: anyhow::Error,
+    },
+}
+
+fn active_session_count_from_value(result: &serde_json::Value) -> anyhow::Result<usize> {
+    let sessions = result
+        .get("sessions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("sessions_list response omitted sessions array"))?;
+    let reported_count = result
+        .get("count")
+        .and_then(serde_json::Value::as_u64)
+        .map(usize::try_from)
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("sessions_list count overflow"))?;
+    Ok(match reported_count {
+        Some(count) => count.max(sessions.len()),
+        None => sessions.len(),
+    })
+}
+
+fn read_daemon_active_session_count(
+    socket_path: &str,
+    timeout: std::time::Duration,
+) -> anyhow::Result<usize> {
+    let response = cua_driver_core::daemon::send_request_with_timeout(
+        socket_path,
+        &cua_driver_core::daemon::DaemonRequest {
+            method: "sessions_list".to_owned(),
+            name: None,
+            args: None,
+            session_id: None,
+            observation_origin: Some(cua_driver_core::daemon::ToolObservationOrigin::Direct),
+            client_kind: None,
+        },
+        timeout,
+    )?;
+    if !response.ok {
+        anyhow::bail!(
+            "{}",
+            response
+                .error
+                .unwrap_or_else(|| "sessions_list request failed".to_owned())
+        );
+    }
+    let result = response
+        .result
+        .ok_or_else(|| anyhow::anyhow!("sessions_list response omitted result"))?;
+    active_session_count_from_value(&result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_stale_daemon_restart(
+    explicit_socket: bool,
+    embedded: bool,
+    can_auto_restart: bool,
+    cli_version: &str,
+    read_metadata: impl FnOnce() -> anyhow::Result<StaleDaemonInfo>,
+    read_active_sessions: impl FnOnce() -> anyhow::Result<usize>,
+    preflight_blocker: impl FnOnce() -> Option<String>,
+) -> StaleDaemonDecision {
+    if explicit_socket {
+        return StaleDaemonDecision::Skip {
+            reason: "explicit --socket was provided; leaving the running daemon untouched"
+                .to_owned(),
+        };
+    }
+    if embedded {
+        return StaleDaemonDecision::Skip {
+            reason: "embedded mode does not auto-restart the host daemon".to_owned(),
+        };
+    }
+    if !can_auto_restart {
+        return StaleDaemonDecision::Skip {
+            reason:
+                "automatic daemon restart is only supported on macOS; restart the daemon manually"
+                    .to_owned(),
+        };
+    }
+    let metadata = match read_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return StaleDaemonDecision::Skip {
+                reason: format!("could not inspect daemon metadata ({error})"),
+            };
+        }
+    };
+    if metadata.embedded {
+        return StaleDaemonDecision::Skip {
+            reason: "running daemon is in embedded mode; leaving it untouched".to_owned(),
+        };
+    }
+    if metadata.pid <= 1 {
+        return StaleDaemonDecision::Skip {
+            reason: format!(
+                "running daemon reported an invalid pid ({}); leaving it untouched",
+                metadata.pid
+            ),
+        };
+    }
+    if !crate::version_check::is_newer(cli_version, &metadata.driver_version) {
+        return StaleDaemonDecision::Skip {
+            reason: format!(
+                "running daemon version {} is not older than CLI version {cli_version}",
+                metadata.driver_version
+            ),
+        };
+    }
+    let active_sessions = match read_active_sessions() {
+        Ok(count) => count,
+        Err(error) => {
+            return StaleDaemonDecision::Skip {
+                reason: format!(
+                    "could not verify active sessions on daemon {} ({error})",
+                    metadata.driver_version
+                ),
+            };
+        }
+    };
+    if active_sessions > 0 {
+        return StaleDaemonDecision::Skip {
+            reason: format!(
+                "daemon version {} has {active_sessions} active session(s); leaving it untouched",
+                metadata.driver_version
+            ),
+        };
+    }
+    if let Some(blocker) = preflight_blocker() {
+        return StaleDaemonDecision::Skip {
+            reason: format!(
+                "cannot auto-restart daemon version {}: {blocker}",
+                metadata.driver_version
+            ),
+        };
+    }
+    StaleDaemonDecision::Restart {
+        previous_version: metadata.driver_version,
+        pid: metadata.pid,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restart_preflight_blocker(grants: &[String]) -> Option<String> {
+    use std::process::{Command as Cmd, Stdio};
+
+    let label = launch_agent_label();
+    let uid = rustix::process::getuid().as_raw();
+    let service = format!("gui/{uid}/{label}");
+    let loaded = Cmd::new("/bin/launchctl")
+        .args(["print", &service])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if loaded {
+        if !grants.is_empty() {
+            return Some(format!(
+                "the {label} LaunchAgent starts the daemon with its own arguments and cannot preserve `--grant` on auto-restart"
+            ));
+        }
+        return None;
+    }
+    let plist_installed = std::env::var_os("HOME").is_some_and(|home| {
+        std::path::PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist"))
+            .is_file()
+    });
+    if plist_installed {
+        return Some(format!(
+            "the {label} LaunchAgent is installed but not loaded"
+        ));
+    }
+    let app_path = crate::bundle::app_bundle_path();
+    if !std::path::Path::new(&app_path).exists() {
+        return Some(format!(
+            "{}.app is not installed at {app_path}",
+            crate::bundle::app_name()
+        ));
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restart_preflight_blocker(_grants: &[String]) -> Option<String> {
+    Some("automatic daemon restart is only supported on macOS".to_owned())
+}
+
+fn send_shutdown_if_pid(
+    socket_path: &str,
+    expected_pid: u32,
+) -> anyhow::Result<cua_driver_core::daemon::DaemonResponse> {
+    cua_driver_core::daemon::send_request_with_timeout(
+        socket_path,
+        &cua_driver_core::daemon::DaemonRequest {
+            method: "shutdown_if_pid".to_owned(),
+            name: None,
+            args: Some(serde_json::json!({"expected_pid": expected_pid})),
+            session_id: None,
+            observation_origin: None,
+            client_kind: None,
+        },
+        STALE_DAEMON_PROBE_TIMEOUT,
+    )
+}
+
+fn send_shutdown(socket_path: &str) -> anyhow::Result<cua_driver_core::daemon::DaemonResponse> {
+    cua_driver_core::daemon::send_request_with_timeout(
+        socket_path,
+        &cua_driver_core::daemon::DaemonRequest {
+            method: "shutdown".to_owned(),
+            name: None,
+            args: None,
+            session_id: None,
+            observation_origin: None,
+            client_kind: None,
+        },
+        STALE_DAEMON_PROBE_TIMEOUT,
+    )
+}
+
+fn daemon_endpoint_released(socket_path: &str, expected_pid: u32) -> Option<StaleDaemonStop> {
+    use cua_driver_core::daemon::DaemonPresence;
+    match cua_driver_core::daemon::probe_presence(socket_path) {
+        DaemonPresence::Serving { pid, .. } if pid == expected_pid => None,
+        DaemonPresence::Serving { .. } => Some(StaleDaemonStop::AlreadyReplaced),
+        DaemonPresence::Starting { .. } => None,
+        DaemonPresence::Absent | DaemonPresence::Stale { .. } => {
+            #[cfg(unix)]
+            {
+                match cua_driver_core::ipc::try_connect_unix(socket_path) {
+                    Ok(_) => None,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        Some(StaleDaemonStop::Stopped)
+                    }
+                    Err(_) => None,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if crate::serve::is_daemon_listening(socket_path) {
+                    None
+                } else {
+                    Some(StaleDaemonStop::Stopped)
+                }
+            }
+        }
+    }
+}
+
+fn wait_for_daemon_stopped_or_replaced(
+    socket_path: &str,
+    expected_pid: u32,
+    timeout: std::time::Duration,
+) -> anyhow::Result<StaleDaemonStop> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(outcome) = daemon_endpoint_released(socket_path, expected_pid) {
+            return Ok(outcome);
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("daemon (pid {expected_pid}) did not release socket within {timeout:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn stop_stale_daemon(
+    socket_path: &str,
+    expected_pid: u32,
+    timeout: std::time::Duration,
+) -> anyhow::Result<StaleDaemonStop> {
+    anyhow::ensure!(
+        expected_pid > 1,
+        "refusing to stop invalid daemon pid {expected_pid}"
+    );
+    match send_shutdown_if_pid(socket_path, expected_pid) {
+        Ok(response) if response.ok => {
+            wait_for_daemon_stopped_or_replaced(socket_path, expected_pid, timeout)
+        }
+        Ok(response) => {
+            let message = response
+                .error
+                .unwrap_or_else(|| "daemon shutdown request failed".to_owned());
+            if message.contains("daemon pid mismatch") {
+                return Ok(StaleDaemonStop::AlreadyReplaced);
+            }
+            if message.contains("Unknown method") {
+                // Older daemons without `shutdown_if_pid`: re-verify the same PID
+                // is still serving before requesting a graceful IPC shutdown.
+                match cua_driver_core::daemon::probe_presence(socket_path) {
+                    cua_driver_core::daemon::DaemonPresence::Serving { pid, .. }
+                        if pid == expected_pid => {}
+                    cua_driver_core::daemon::DaemonPresence::Serving { .. } => {
+                        return Ok(StaleDaemonStop::AlreadyReplaced);
+                    }
+                    _ => {
+                        return wait_for_daemon_stopped_or_replaced(
+                            socket_path,
+                            expected_pid,
+                            timeout,
+                        );
+                    }
+                }
+                let fallback = send_shutdown(socket_path)?;
+                if !fallback.ok {
+                    anyhow::bail!(
+                        "{}",
+                        fallback
+                            .error
+                            .unwrap_or_else(|| "daemon shutdown request failed".to_owned())
+                    );
+                }
+                return wait_for_daemon_stopped_or_replaced(socket_path, expected_pid, timeout);
+            }
+            anyhow::bail!("{message}");
+        }
+        Err(error) => {
+            if let Some(outcome) = daemon_endpoint_released(socket_path, expected_pid) {
+                return Ok(outcome);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn try_restart_stale_daemon(
+    socket_path: &str,
+    explicit_socket: bool,
+    embedded: bool,
+    grants: &[String],
+) -> StaleDaemonRestart {
+    let decision = evaluate_stale_daemon_restart(
+        explicit_socket,
+        embedded,
+        cfg!(target_os = "macos"),
+        env!("CARGO_PKG_VERSION"),
+        || {
+            let response = cua_driver_core::daemon::send_request_with_timeout(
+                socket_path,
+                &cua_driver_core::daemon::DaemonRequest::metadata(),
+                STALE_DAEMON_PROBE_TIMEOUT,
+            )?;
+            let metadata = response.into_metadata()?;
+            Ok(StaleDaemonInfo {
+                driver_version: metadata.driver_version,
+                pid: metadata.pid,
+                embedded: metadata.embedded,
+            })
+        },
+        || read_daemon_active_session_count(socket_path, STALE_DAEMON_PROBE_TIMEOUT),
+        || restart_preflight_blocker(grants),
+    );
+    let (previous_version, pid) = match decision {
+        StaleDaemonDecision::Restart {
+            previous_version,
+            pid,
+        } => (previous_version, pid),
+        StaleDaemonDecision::Skip { reason } => return StaleDaemonRestart::Skipped { reason },
+    };
+    if let Err(error) = stop_stale_daemon(socket_path, pid, STALE_DAEMON_STOP_TIMEOUT) {
+        return StaleDaemonRestart::Skipped {
+            reason: format!(
+                "could not cleanly stop stale daemon version {previous_version} ({error})"
+            ),
+        };
+    }
+    if let Err(error) = ensure_mcp_daemon(socket_path, grants, |_, _, _| {}) {
+        return StaleDaemonRestart::RestartStartFailed {
+            previous_version,
+            error,
+        };
+    }
+    StaleDaemonRestart::Restarted { previous_version }
+}
+
+async fn resolve_packed_mcp_proxy<ProxyFut, RestartFut, LegacyFut>(
+    grant: crate::live::Grant,
+    cli_name: &str,
+    cli_version: &str,
+    mut proxy_once: impl FnMut(crate::live::Grant) -> ProxyFut,
+    probe_and_restart: impl FnOnce() -> RestartFut,
+    run_legacy: impl FnOnce() -> LegacyFut,
+) -> anyhow::Result<()>
+where
+    ProxyFut: std::future::Future<Output = anyhow::Result<crate::live::ProxyOutcome>>,
+    RestartFut: std::future::Future<Output = anyhow::Result<StaleDaemonRestart>>,
+    LegacyFut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    match proxy_once(grant).await? {
+        crate::live::ProxyOutcome::Completed => return Ok(()),
+        crate::live::ProxyOutcome::Unsupported => {}
+    }
+
+    let fallback_reason = match probe_and_restart().await? {
+        StaleDaemonRestart::Restarted { previous_version } => {
+            eprintln!(
+                "{cli_name}: restarted idle stale daemon ({previous_version} < {cli_version}); retrying packed MCP mode."
+            );
+            match proxy_once(grant).await? {
+                crate::live::ProxyOutcome::Completed => return Ok(()),
+                crate::live::ProxyOutcome::Unsupported => format!(
+                    "restarted daemon (was {previous_version}) still lacks packed MCP support; ensure the installed daemon matches CLI version {cli_version}"
+                ),
+            }
+        }
+        StaleDaemonRestart::Skipped { reason } => reason,
+        StaleDaemonRestart::RestartStartFailed {
+            previous_version,
+            error,
+        } => {
+            return Err(error.context(format!(
+                "stopped stale daemon ({previous_version}) to enable packed MCP, but failed to start replacement daemon"
+            )));
+        }
+    };
+
+    anyhow::ensure!(
+        grant == crate::live::Grant::default(),
+        "cannot preserve the live grant on this daemon, please restart it"
+    );
+    eprintln!(
+        "{cli_name}: running daemon does not support packed MCP ({fallback_reason}); falling back to legacy MCP proxy."
+    );
+    run_legacy().await
+}
+
 /// Negotiate the live surface with the daemon so TCC attribution and
 /// ScreenCaptureKit stay inside the signed macOS app. Only a confirmed
-/// unversioned peer uses the old packed stream or registry proxy.
+/// unversioned peer uses the old packed stream or registry proxy. When using
+/// the default global daemon socket on macOS and an idle older daemon lacks
+/// packed support, cleanly restart it once via IPC shutdown before falling
+/// back to the legacy proxy.
 pub fn run_packed_mcp_via_daemon_proxy<F>(
     socket: Option<String>,
     grants: &[String],
@@ -2076,19 +2544,37 @@ pub fn run_packed_mcp_via_daemon_proxy<F>(
 where
     F: FnOnce(McpDaemonStartup, bool, &'static str),
 {
+    let explicit_socket = socket.is_some();
     let socket_path = socket.unwrap_or_else(crate::serve::default_socket_path);
     ensure_mcp_daemon(&socket_path, grants, on_startup)?;
     run_mcp_runtime(async move {
-        match crate::live::proxy(&socket_path, grant).await? {
-            crate::live::ProxyOutcome::Completed => Ok(()),
-            crate::live::ProxyOutcome::Unsupported => {
-                eprintln!(
-                    "{}: running daemon does not support packed_mcp_stream yet; falling back to legacy MCP proxy. Restart the daemon to enable packed mode.",
-                    crate::bundle::cli_name()
-                );
-                crate::proxy::run_proxy(socket_path, false, grants).await
-            }
-        }
+        let proxy_socket = socket_path.clone();
+        let restart_socket = socket_path.clone();
+        let restart_grants = grants.to_vec();
+        let embedded = cua_driver_core::embedded_mode();
+        resolve_packed_mcp_proxy(
+            grant,
+            crate::bundle::cli_name(),
+            env!("CARGO_PKG_VERSION"),
+            move |grant| {
+                let socket_path = proxy_socket.clone();
+                async move { crate::live::proxy(&socket_path, grant).await }
+            },
+            move || async move {
+                tokio::task::spawn_blocking(move || {
+                    try_restart_stale_daemon(
+                        &restart_socket,
+                        explicit_socket,
+                        embedded,
+                        &restart_grants,
+                    )
+                })
+                .await
+                .map_err(anyhow::Error::from)
+            },
+            move || crate::proxy::run_proxy(socket_path, false, grants),
+        )
+        .await
     })
 }
 
@@ -6418,15 +6904,31 @@ mod tests {
                 .unwrap()
                 .is_err());
         }
-        for flag in [
-            "--legacy-mcp",
-            "--text-only",
-            "--embedded",
-            "--socket=/tmp/s",
-        ] {
+        for flag in ["--legacy-mcp", "--text-only", "--embedded"] {
             assert!(parse(&["mcp", flag, "--image-format", "jpeg"]).is_err());
             assert!(parse(&["mcp", flag, "--allow-foreground"]).is_err());
         }
+        let Command::Mcp {
+            socket: Some(socket),
+            live: Some(socket_grant),
+            direct,
+            legacy,
+            ..
+        } = parse(&[
+            "mcp",
+            "--socket=/tmp/s",
+            "--allow-foreground",
+            "--image-format",
+            "jpeg",
+            "--image-quality=75",
+        ])
+        .unwrap()
+        else {
+            panic!("expected packed MCP with explicit --socket");
+        };
+        assert_eq!(socket, "/tmp/s");
+        assert!(!direct && !legacy && socket_grant.allow_foreground && !socket_grant.foreground);
+        assert_eq!(socket_grant.image, grant.image);
         assert!(parse(&["mcp", "--image-quality=1", "--image-quality", "95"]).is_err());
     }
 
@@ -6690,6 +7192,559 @@ mod tests {
         );
         assert!(!launch.contains(&"-a".to_owned()));
         assert!(!launch.contains(&"CuaDriver".to_owned()));
+    }
+
+    #[test]
+    fn active_session_count_fails_closed_on_malformed_or_nonzero_payloads() {
+        assert_eq!(
+            active_session_count_from_value(&serde_json::json!({"sessions": [], "count": 0}))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            active_session_count_from_value(&serde_json::json!({"sessions": []})).unwrap(),
+            0
+        );
+        assert_eq!(
+            active_session_count_from_value(&serde_json::json!({"sessions": [], "count": 2}))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            active_session_count_from_value(&serde_json::json!({
+                "sessions": [{"state": "ending"}],
+                "count": 0
+            }))
+            .unwrap(),
+            1
+        );
+        assert!(active_session_count_from_value(&serde_json::json!({"count": 0})).is_err());
+        assert!(active_session_count_from_value(&serde_json::json!({"sessions": null})).is_err());
+    }
+
+    #[test]
+    fn stale_daemon_restart_decision_skips_explicit_socket_without_probing() {
+        let decision = evaluate_stale_daemon_restart(
+            true,
+            false,
+            true,
+            "0.86.0",
+            || panic!("explicit --socket must not probe metadata"),
+            || panic!("explicit --socket must not probe sessions"),
+            || panic!("explicit --socket must not run restart preflight"),
+        );
+        match decision {
+            StaleDaemonDecision::Skip { reason } => {
+                assert!(reason.contains("explicit --socket"), "{reason}");
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
+
+        let embedded = evaluate_stale_daemon_restart(
+            false,
+            true,
+            true,
+            "0.86.0",
+            || panic!("embedded mode must not probe metadata"),
+            || panic!("embedded mode must not probe sessions"),
+            || panic!("embedded mode must not run restart preflight"),
+        );
+        assert!(matches!(embedded, StaleDaemonDecision::Skip { .. }));
+
+        let unsupported_os = evaluate_stale_daemon_restart(
+            false,
+            false,
+            false,
+            "0.86.0",
+            || panic!("non-macos must not probe metadata"),
+            || panic!("non-macos must not probe sessions"),
+            || panic!("non-macos must not run restart preflight"),
+        );
+        assert!(matches!(unsupported_os, StaleDaemonDecision::Skip { .. }));
+    }
+
+    #[test]
+    fn stale_daemon_restart_decision_covers_version_sessions_embedded_and_blockers() {
+        let old = || {
+            Ok(StaleDaemonInfo {
+                driver_version: "0.79.0".to_owned(),
+                pid: 4242,
+                embedded: false,
+            })
+        };
+
+        assert_eq!(
+            evaluate_stale_daemon_restart(false, false, true, "0.86.0", old, || Ok(0), || None),
+            StaleDaemonDecision::Restart {
+                previous_version: "0.79.0".to_owned(),
+                pid: 4242,
+            }
+        );
+
+        let same_version = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            || {
+                Ok(StaleDaemonInfo {
+                    driver_version: "0.86.0".to_owned(),
+                    pid: 4242,
+                    embedded: false,
+                })
+            },
+            || panic!("same-version daemon should not be queried for sessions"),
+            || None,
+        );
+        assert!(matches!(same_version, StaleDaemonDecision::Skip { .. }));
+
+        let newer_version = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            || {
+                Ok(StaleDaemonInfo {
+                    driver_version: "0.87.0".to_owned(),
+                    pid: 4242,
+                    embedded: false,
+                })
+            },
+            || panic!("newer daemon should not be queried for sessions"),
+            || None,
+        );
+        assert!(matches!(newer_version, StaleDaemonDecision::Skip { .. }));
+
+        let embedded_daemon = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            || {
+                Ok(StaleDaemonInfo {
+                    driver_version: "0.79.0".to_owned(),
+                    pid: 4242,
+                    embedded: true,
+                })
+            },
+            || panic!("embedded daemon should not be queried for sessions"),
+            || None,
+        );
+        assert!(matches!(embedded_daemon, StaleDaemonDecision::Skip { .. }));
+
+        for bad_pid in [0, 1] {
+            let invalid = evaluate_stale_daemon_restart(
+                false,
+                false,
+                true,
+                "0.86.0",
+                || {
+                    Ok(StaleDaemonInfo {
+                        driver_version: "0.79.0".to_owned(),
+                        pid: bad_pid,
+                        embedded: false,
+                    })
+                },
+                || panic!("invalid pid should not be queried for sessions"),
+                || None,
+            );
+            assert!(matches!(invalid, StaleDaemonDecision::Skip { .. }));
+        }
+
+        let meta_err = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            || Err(anyhow::anyhow!("timeout")),
+            || panic!("metadata failure must fail closed before sessions query"),
+            || None,
+        );
+        assert!(matches!(meta_err, StaleDaemonDecision::Skip { .. }));
+
+        let busy = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            old,
+            || Ok(1),
+            || panic!("busy daemon must skip before preflight"),
+        );
+        match busy {
+            StaleDaemonDecision::Skip { reason } => {
+                assert!(reason.contains("1 active session"), "{reason}");
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
+
+        let sessions_err = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            old,
+            || Err(anyhow::anyhow!("Unknown method: sessions_list")),
+            || panic!("sessions_list failure must fail closed"),
+        );
+        assert!(matches!(sessions_err, StaleDaemonDecision::Skip { .. }));
+
+        let blocked = evaluate_stale_daemon_restart(
+            false,
+            false,
+            true,
+            "0.86.0",
+            old,
+            || Ok(0),
+            || Some("LaunchAgent not loaded".to_owned()),
+        );
+        match blocked {
+            StaleDaemonDecision::Skip { reason } => {
+                assert!(reason.contains("LaunchAgent not loaded"), "{reason}");
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_packed_mcp_proxy_retries_once_after_restart_and_falls_back_safely() {
+        use crate::live::{Grant, ProxyOutcome};
+        use std::cell::Cell;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        // 1. Immediate packed success: never restarts or falls back.
+        let attempts = Cell::new(0);
+        rt.block_on(resolve_packed_mcp_proxy(
+            Grant::default(),
+            "cua-driver",
+            "0.86.0",
+            |_| {
+                attempts.set(attempts.get() + 1);
+                async { Ok(ProxyOutcome::Completed) }
+            },
+            || async { panic!("must not restart when packed proxy succeeds") },
+            || async { panic!("must not fall back when packed proxy succeeds") },
+        ))
+        .unwrap();
+        assert_eq!(attempts.get(), 1);
+
+        // 2. Unsupported -> restarted -> retry succeeds (even with non-default live grant).
+        let attempts = Cell::new(0);
+        let grant = Grant {
+            allow_foreground: true,
+            ..Default::default()
+        };
+        rt.block_on(resolve_packed_mcp_proxy(
+            grant,
+            "cua-driver",
+            "0.86.0",
+            |g| {
+                assert_eq!(g, grant);
+                let n = attempts.get();
+                attempts.set(n + 1);
+                async move {
+                    if n == 0 {
+                        Ok(ProxyOutcome::Unsupported)
+                    } else {
+                        Ok(ProxyOutcome::Completed)
+                    }
+                }
+            },
+            || async {
+                Ok(StaleDaemonRestart::Restarted {
+                    previous_version: "0.79.0".to_owned(),
+                })
+            },
+            || async { panic!("must not fall back when retry succeeds") },
+        ))
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+
+        // 3. Unsupported -> restarted -> still unsupported: retries once, then falls back.
+        let attempts = Cell::new(0);
+        let legacy_called = Cell::new(false);
+        rt.block_on(resolve_packed_mcp_proxy(
+            Grant::default(),
+            "cua-driver",
+            "0.86.0",
+            |_| {
+                attempts.set(attempts.get() + 1);
+                async { Ok(ProxyOutcome::Unsupported) }
+            },
+            || async {
+                Ok(StaleDaemonRestart::Restarted {
+                    previous_version: "0.79.0".to_owned(),
+                })
+            },
+            || {
+                legacy_called.set(true);
+                async { Ok(()) }
+            },
+        ))
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert!(legacy_called.get());
+
+        // 4. Non-default live grant refuses silent legacy fallback when restart is skipped.
+        let err = rt
+            .block_on(resolve_packed_mcp_proxy(
+                grant,
+                "cua-driver",
+                "0.86.0",
+                |_| async { Ok(ProxyOutcome::Unsupported) },
+                || async {
+                    Ok(StaleDaemonRestart::Skipped {
+                        reason: "explicit --socket was provided".to_owned(),
+                    })
+                },
+                || async { panic!("must not fall back with non-default live grant") },
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot preserve the live grant"), "{err}");
+
+        // 5. Skipped restart with default grant falls back cleanly without a second packed attempt.
+        let attempts = Cell::new(0);
+        let legacy_called = Cell::new(false);
+        rt.block_on(resolve_packed_mcp_proxy(
+            Grant::default(),
+            "cua-driver",
+            "0.86.0",
+            |_| {
+                attempts.set(attempts.get() + 1);
+                async { Ok(ProxyOutcome::Unsupported) }
+            },
+            || async {
+                Ok(StaleDaemonRestart::Skipped {
+                    reason: "1 active session".to_owned(),
+                })
+            },
+            || {
+                legacy_called.set(true);
+                async { Ok(()) }
+            },
+        ))
+        .unwrap();
+        assert_eq!(attempts.get(), 1);
+        assert!(legacy_called.get());
+
+        // 6. Restart stopped old daemon, replacement start failed: surfaces error without legacy fallback.
+        let err = rt
+            .block_on(resolve_packed_mcp_proxy(
+                Grant::default(),
+                "cua-driver",
+                "0.86.0",
+                |_| async { Ok(ProxyOutcome::Unsupported) },
+                || async {
+                    Ok(StaleDaemonRestart::RestartStartFailed {
+                        previous_version: "0.79.0".to_owned(),
+                        error: anyhow::anyhow!("app bundle missing"),
+                    })
+                },
+                || async { panic!("must not fall back when replacement failed to start") },
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to start replacement daemon"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_socket_skips_stale_daemon_restart_without_touching_socket() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("explicit.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_count = requests.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        if BufReader::new(&stream).read_line(&mut line).is_ok() {
+                            req_count.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let outcome = try_restart_stale_daemon(sock.to_str().unwrap(), true, false, &[]);
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        match outcome {
+            StaleDaemonRestart::Skipped { reason } => {
+                assert!(reason.contains("explicit --socket"), "{reason}");
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_stale_daemon_uses_pid_bound_shutdown_and_handles_mismatch_and_legacy_fallback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+
+        fn spawn_mock(
+            socket_path: &std::path::Path,
+            handler: impl Fn(&str) -> (serde_json::Value, bool) + Send + 'static,
+        ) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+            let listener = UnixListener::bind(socket_path).unwrap();
+            let path = socket_path.to_path_buf();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_ref = seen.clone();
+            let handle = std::thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                    let mut line = String::new();
+                    if BufReader::new(&stream)
+                        .read_line(&mut line)
+                        .is_ok_and(|n| n > 0)
+                    {
+                        seen_ref.lock().unwrap().push(line.trim().to_owned());
+                        let (reply, exit_now) = handler(&line);
+                        let _ = writeln!(stream, "{reply}");
+                        let _ = stream.flush();
+                        if exit_now {
+                            drop(stream);
+                            drop(listener);
+                            let _ = std::fs::remove_file(&path);
+                            return;
+                        }
+                    }
+                }
+            });
+            (seen, handle)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Invalid PIDs fail closed before touching any socket.
+        assert!(
+            stop_stale_daemon("/nonexistent", 0, std::time::Duration::from_millis(50)).is_err()
+        );
+        assert!(
+            stop_stale_daemon("/nonexistent", 1, std::time::Duration::from_millis(50)).is_err()
+        );
+
+        // Matching shutdown_if_pid stops the mock daemon cleanly.
+        let ok_sock = dir.path().join("ok-stop.sock");
+        let (seen, handle) = spawn_mock(&ok_sock, |line| {
+            if line.contains("\"shutdown_if_pid\"") && line.contains("4242") {
+                (
+                    serde_json::json!({"ok": true, "result": {"shutdown": true}}),
+                    true,
+                )
+            } else {
+                (
+                    serde_json::json!({"ok": false, "error": "unexpected"}),
+                    false,
+                )
+            }
+        });
+        let outcome = stop_stale_daemon(
+            ok_sock.to_str().unwrap(),
+            4242,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(outcome, StaleDaemonStop::Stopped);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // PID mismatch means another process already replaced the daemon.
+        let mismatch_sock = dir.path().join("mismatch.sock");
+        let (_seen, handle) = spawn_mock(&mismatch_sock, |_| {
+            (
+                serde_json::json!({
+                    "ok": false,
+                    "error": "daemon pid mismatch (expected 4242, found 9999)",
+                    "exit_code": 1
+                }),
+                true,
+            )
+        });
+        let outcome = stop_stale_daemon(
+            mismatch_sock.to_str().unwrap(),
+            4242,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(outcome, StaleDaemonStop::AlreadyReplaced);
+
+        // Pre-shutdown_if_pid daemon: re-verifies metadata pid and falls back to `shutdown`.
+        let legacy_sock = dir.path().join("legacy-stop.sock");
+        let (seen, handle) = spawn_mock(&legacy_sock, |line| {
+            if line.contains("\"shutdown_if_pid\"") {
+                (
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "Unknown method: shutdown_if_pid",
+                        "exit_code": 65
+                    }),
+                    false,
+                )
+            } else if line.contains("\"metadata\"") {
+                (
+                    serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "driver_version": "0.10.0",
+                            "contract_version": "1",
+                            "tools_list_schema_version": "1",
+                            "capability_version": "1",
+                            "mcp_protocol_version": "2025-06-18",
+                            "pid": 4242,
+                            "embedded": false
+                        }
+                    }),
+                    false,
+                )
+            } else if line.contains("\"shutdown\"") {
+                (
+                    serde_json::json!({"ok": true, "result": {"shutdown": true}}),
+                    true,
+                )
+            } else {
+                (
+                    serde_json::json!({"ok": false, "error": "unexpected"}),
+                    false,
+                )
+            }
+        });
+        let outcome = stop_stale_daemon(
+            legacy_sock.to_str().unwrap(),
+            4242,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(outcome, StaleDaemonStop::Stopped);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].contains("shutdown_if_pid"));
+        assert!(calls[1].contains("metadata"));
+        assert!(calls[2].contains("\"shutdown\""));
     }
 
     fn options_error(values: &[&str]) -> Option<String> {

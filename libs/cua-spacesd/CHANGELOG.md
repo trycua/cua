@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.25.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.1...cua-spacesd-v0.25.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** block post-erasure and mid-erasure HTTP/WS access and state resurrection ([#10703](https://github.com/trycua/cua/issues/10703)) ([718176c](https://github.com/trycua/cua/commit/718176c9a1db94417dd53b164aed631c2048a51b))
+* **cua-relay:** use causal sequence stamps for revocation ordering and add auth_time and structured device error codes ([#10723](https://github.com/trycua/cua/issues/10723)) ([708e58a](https://github.com/trycua/cua/commit/708e58af96572795f7f7c6cf935f978593f48bab))
+* **cua-spacesd:** close share slots on session revocation and serialize async tunnel listener teardown ([#10714](https://github.com/trycua/cua/issues/10714)) ([75b9b8c](https://github.com/trycua/cua/commit/75b9b8ce8235233accb3d6faaa17f30af757607b))
+* **cua-spacesd:** prevent Move overwrite data loss with atomic swap and safe cross-device relocation ([#10711](https://github.com/trycua/cua/issues/10711)) ([6da94fa](https://github.com/trycua/cua/commit/6da94fa0398e814132a2eadbdb5943f855389fba))
+
 ## [0.25.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.0...cua-spacesd-v0.25.1) (2026-12-27)
 
 

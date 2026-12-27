@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::uia::{UiaNode, UiaTreeResult};
 
-use super::impl_::is_chromium_browser_target;
+use cua_driver_core::os_backend::windows_target::is_chromium;
 
 #[cfg(test)]
 mod get_window_state_actions_tests {
@@ -474,12 +474,9 @@ impl super::backend::Native {
         }
         cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
             &mut metadata,
-            app_name
-                .as_deref()
-                .is_some_and(is_chromium_browser_target)
-                .then_some(
-                    cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::NotObservable,
-                ),
+            app_name.as_deref().is_some_and(is_chromium).then_some(
+                cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::NotObservable,
+            ),
         );
         observation.frame = frame;
         observation.geometry = geometry;

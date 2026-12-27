@@ -17,7 +17,7 @@ use crate::permissions::status::{
 
 /// Private argv sentinel shared by the trusted CLI launcher and the public
 /// launch_app refusal.
-pub const PERMISSIONS_HOST_REQUEST_ARG: &str = "__permissions-host-request";
+pub use cua_driver_core::os_backend::PERMISSIONS_HOST_REQUEST_ARG;
 
 /// LaunchServices-hosted permission entrypoint. This is deliberately
 /// not registered as an agent tool or exposed on the daemon socket: the

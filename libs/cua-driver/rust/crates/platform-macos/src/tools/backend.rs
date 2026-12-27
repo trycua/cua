@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::ToolState;
-use crate::os::{front, process, screen, windows};
+use crate::os::{front, launch, process, screen, windows};
 use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
@@ -10,8 +10,8 @@ use cua_driver_core::{
     os_backend::{
         ActivateWindow, Activation, Answer, AppList, AppNames, Click, CursorCommand,
         DeliveryOutcome, Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key,
-        KillFault, Launch, Menu, OsBackend, Pointer, RawDesktop, RawWindowObservation, Refusal,
-        Scroll, Terminated, Text, WindowInventory, WindowRead, WindowScope, WindowTarget,
+        KillFault, Launch, Launched, Menu, OsBackend, Pointer, RawDesktop, RawWindowObservation,
+        Refusal, Scroll, Terminated, Text, WindowInventory, WindowRead, WindowScope, WindowTarget,
     },
     screen_lock::ScreenshotPublish,
 };
@@ -212,9 +212,9 @@ impl OsBackend for Native {
             })
             .collect()
     }
-    async fn launch(&self, launch: Launch) -> Result<Answer, Refusal> {
+    async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
-        super::launch_app::launch(launch).await
+        launch::launch(launch).await
     }
     fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();

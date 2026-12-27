@@ -18,8 +18,11 @@ pub mod live;
 mod stacking;
 pub(crate) use stacking::accessibility;
 
-use super::handback::{self, Borrowed, FocusGuardReport, FocusNative, SavedFocus};
 use super::Request;
+use super::{
+    handback::{self, Borrowed, FocusNative, SavedFocus},
+    FocusGuardReport,
+};
 use anyhow::{anyhow, Result};
 use cua_driver_core::desktop_state::{DesktopMode, Dispatch, Window as DesktopWindow};
 use std::collections::HashSet;

@@ -415,132 +415,61 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
     (standalone, states)
 }
 
-/// Launch an app by bundle ID via NSWorkspace, background only (no focus
-/// steal). Returns the pid on success.
+/// What to open an app with.
+pub(crate) struct OpenRequest {
+    pub(crate) urls: Vec<String>,
+    pub(crate) arguments: Vec<String>,
+    pub(crate) env: std::collections::HashMap<String, String>,
+    pub(crate) new_instance: bool,
+}
+
+impl OpenRequest {
+    /// It asks for nothing but the app.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.urls.is_empty() && !self.configures()
+    }
+
+    fn configures(&self) -> bool {
+        !self.arguments.is_empty() || !self.env.is_empty() || self.new_instance
+    }
+
+    /// Finder shows a folder through a selector of its own, which has to
+    /// activate it.
+    pub(crate) fn opens_folders_in_finder(&self, bundle_id: &str) -> bool {
+        !self.configures()
+            && bundle_id == "com.apple.finder"
+            && !self.urls.is_empty()
+            && (self.urls.iter()).all(|url| std::path::Path::new(url).is_dir())
+    }
+}
+
+/// Launch `app` through NSWorkspace, in the background, and return its pid.
 ///
-/// Replaces a prior `open -g -b` shell-out. The NSWorkspace path:
-///   * honors `activates = false` so LaunchServices doesn't bring the
-///     target frontmost,
-///   * attaches an `aevt/oapp` descriptor for a cold launch or an
-///     `aevt/rapp` descriptor when the target is already running, so the
-///     app's window-creation handler is invoked reliably without relying on
-///     activation,
-///   * returns the actual `NSRunningApplication.processIdentifier`
-///     without needing a separate `list_running_apps` lookup, so we
-///     can't race a same-bundle-id helper that happens to be running.
-pub fn launch_app(bundle_id: &str) -> anyhow::Result<i32> {
-    // Pass the bundle id straight through — `nsworkspace::resolve_application_url`
-    // calls `URLForApplicationWithBundleIdentifier` and uses the resulting
-    // NSURL verbatim. Going via a `path` string and back loses the
-    // alias/cryptex metadata Safari (and other Cryptex-installed apps)
-    // need to relaunch from `/System/Cryptexes/App/...`.
-    let cfg = background_launch_config(Some(bundle_id.to_owned()));
-    nsworkspace::open_application(bundle_id, &cfg)
-        .with_context(|| format!("Failed to launch {bundle_id}"))
-}
-
-/// Launch the app a name resolved to via NSWorkspace. Background-only.
-/// Returns the pid on success.
-pub(crate) fn launch_located(located: AppLocator) -> anyhow::Result<i32> {
-    let (app_ref, bid) = located.app_ref_and_bundle_id();
-    let cfg = background_launch_config(bid);
-    nsworkspace::open_application(&app_ref, &cfg)
-        .with_context(|| format!("Failed to launch '{app_ref}'"))
-}
-
-fn background_launch_config(apple_event_bundle_id: Option<String>) -> nsworkspace::OpenConfig {
-    nsworkspace::OpenConfig {
-        apple_event_bundle_id,
-        ..Default::default()
+/// NSWorkspace names the process it started, so a helper with the same bundle
+/// id cannot be taken for it. An app without URLs gets an `aevt/oapp` event, or
+/// `aevt/rapp` when it already runs, so it opens a window without being
+/// activated. With URLs the hand-off sends its own `aevt/odoc`, and `oapp` on
+/// top of it makes
+/// `openURLs:withApplicationAtURL:` fail for apps in a Cryptex (Safari).
+pub(crate) fn open(app: AppLocator, request: &OpenRequest) -> anyhow::Result<i32> {
+    // A bundle id is passed on as it is: a path would lose the Cryptex
+    // metadata that Safari needs to start.
+    let (app, bundle_id) = app.app_ref_and_bundle_id();
+    let finder = bundle_id.as_deref();
+    if finder.is_some_and(|id| request.opens_folders_in_finder(id)) {
+        return open_finder_folders(&request.urls);
     }
-}
-
-/// Launch a bundle with URL handoff. Mirrors Swift's
-/// `NSWorkspace.open(urls:withApplicationAt:configuration:)` flow.
-///
-/// `additional_args` and `env` are merged into the `OpenConfig`.
-/// `creates_new_instance` corresponds to AppKit's
-/// `createsNewApplicationInstance = true`.
-pub fn launch_with_urls_by_bundle(
-    bundle_id: &str,
-    urls: &[String],
-    additional_args: &[String],
-    env: &std::collections::HashMap<String, String>,
-    creates_new_instance: bool,
-) -> anyhow::Result<i32> {
-    if additional_args.is_empty()
-        && env.is_empty()
-        && !creates_new_instance
-        && finder_folder_handoff(bundle_id, urls)
-    {
-        return open_finder_folders(urls);
-    }
-
-    // Pass the bundle id directly — see `launch_app` rationale above
-    // (Cryptex-installed apps).
-    //
-    // Only attach the `oapp` AppleEvent on the no-URL path. With URLs
-    // present, the URL-handoff path delivers its own `aevt/odoc` to
-    // the target and attaching `oapp` on top causes
-    // openURLs:withApplicationAtURL: to bail with "application not
-    // found" for Cryptex-installed apps (Safari). Verified empirically.
-    let cfg = nsworkspace::OpenConfig {
-        arguments: additional_args.to_vec(),
-        environment: env.clone(),
-        creates_new_instance,
-        apple_event_bundle_id: if urls.is_empty() {
-            Some(bundle_id.to_owned())
-        } else {
-            None
-        },
+    let config = nsworkspace::OpenConfig {
+        arguments: request.arguments.clone(),
+        environment: request.env.clone(),
+        creates_new_instance: request.new_instance,
+        apple_event_bundle_id: bundle_id.filter(|_| request.urls.is_empty()),
     };
-    let launched = if urls.is_empty() {
-        nsworkspace::open_application(bundle_id, &cfg)
-    } else {
-        nsworkspace::open_urls_with_application(urls, bundle_id, &cfg)
+    let launched = match request.urls.as_slice() {
+        [] => nsworkspace::open_application(&app, &config),
+        urls => nsworkspace::open_urls_with_application(urls, &app, &config),
     };
-    launched.with_context(|| format!("Failed to launch {bundle_id}"))
-}
-
-/// Launch the app a name resolved to, with URL handoff. Same contract as
-/// `launch_with_urls_by_bundle`.
-pub(crate) fn launch_with_urls_located(
-    located: AppLocator,
-    urls: &[String],
-    additional_args: &[String],
-    env: &std::collections::HashMap<String, String>,
-    creates_new_instance: bool,
-) -> anyhow::Result<i32> {
-    let (app_ref, bid) = located.app_ref_and_bundle_id();
-    if additional_args.is_empty()
-        && env.is_empty()
-        && !creates_new_instance
-        && bid
-            .as_deref()
-            .is_some_and(|bundle_id| finder_folder_handoff(bundle_id, urls))
-    {
-        return open_finder_folders(urls);
-    }
-    // See `launch_with_urls_by_bundle` — skip `oapp` AppleEvent on
-    // the URL-handoff path.
-    let cfg = nsworkspace::OpenConfig {
-        arguments: additional_args.to_vec(),
-        environment: env.clone(),
-        creates_new_instance,
-        apple_event_bundle_id: if urls.is_empty() { bid } else { None },
-    };
-    let launched = if urls.is_empty() {
-        nsworkspace::open_application(&app_ref, &cfg)
-    } else {
-        nsworkspace::open_urls_with_application(urls, &app_ref, &cfg)
-    };
-    launched.with_context(|| format!("Failed to launch '{app_ref}'"))
-}
-
-pub(crate) fn finder_folder_handoff(bundle_id: &str, urls: &[String]) -> bool {
-    bundle_id == "com.apple.finder"
-        && !urls.is_empty()
-        && urls.iter().all(|url| std::path::Path::new(url).is_dir())
+    launched.with_context(|| format!("Failed to launch '{app}'"))
 }
 
 fn open_finder_folders(urls: &[String]) -> anyhow::Result<i32> {
@@ -733,20 +662,6 @@ fn locate_in(
     }
     names::find(name, roots, &names::preferred_languages())
         .map(|path| AppLocator::Path(path.to_string_lossy().into_owned()))
-}
-
-/// The refusal text for a name [`locate_by_name`] could not resolve.
-pub(crate) fn name_miss_message(name: &str, miss: &NameMiss) -> String {
-    let listed = miss.suggestions.join(", ");
-    if miss.ambiguous {
-        format!(
-            "The name '{name}' matches several installed macOS apps: {listed}. Pass one of these names or a bundle_id."
-        )
-    } else if listed.is_empty() {
-        format!("No installed macOS app found for name '{name}'.")
-    } else {
-        format!("No installed macOS app found for name '{name}'. Closest names: {listed}.")
-    }
 }
 
 /// Read `CFBundleIdentifier` from an `.app` bundle's `Info.plist`.
@@ -1914,8 +1829,8 @@ mod tests {
     }
     use super::{
         all_pids, bundle_root_of_executable, bundles_chromium_runtime,
-        executable_bundles_chromium_runtime, finder_folder_handoff, merge_app_lists, path_of_pid,
-        running_apps_from_processes, AppInfo,
+        executable_bundles_chromium_runtime, merge_app_lists, path_of_pid,
+        running_apps_from_processes, AppInfo, OpenRequest,
     };
     use std::collections::HashSet;
 
@@ -2154,18 +2069,24 @@ mod tests {
     }
 
     #[test]
-    fn finder_folder_handoff_is_narrowly_selected() {
+    fn only_folders_alone_are_opened_by_finder_itself() {
         let folder = std::env::temp_dir().to_string_lossy().into_owned();
-
-        assert!(finder_folder_handoff(
-            "com.apple.finder",
-            std::slice::from_ref(&folder)
-        ));
-        assert!(!finder_folder_handoff("com.apple.TextEdit", &[folder]));
-        assert!(!finder_folder_handoff(
-            "com.apple.finder",
-            &["https://example.com".to_owned()]
-        ));
+        let request = |urls: &[&str], new_instance| OpenRequest {
+            urls: urls.iter().map(|url| url.to_string()).collect(),
+            arguments: Vec::new(),
+            env: Default::default(),
+            new_instance,
+        };
+        let folders = request(&[&folder], false);
+        assert!(folders.opens_folders_in_finder("com.apple.finder"));
+        assert!(!folders.opens_folders_in_finder("com.apple.TextEdit"));
+        for other in [
+            request(&[&folder, "https://example.com"], false),
+            request(&[], false),
+            request(&[&folder], true),
+        ] {
+            assert!(!other.opens_folders_in_finder("com.apple.finder"));
+        }
     }
 
     /// Write a minimal `.app` bundle under `root` and return its executable

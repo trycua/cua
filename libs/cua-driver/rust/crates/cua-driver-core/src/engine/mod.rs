@@ -8,5 +8,6 @@
 
 pub(crate) mod activate;
 pub(crate) mod apps;
+pub(crate) mod launch;
 pub(crate) mod observe;
 pub(crate) mod windows;

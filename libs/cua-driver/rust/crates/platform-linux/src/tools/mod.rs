@@ -27,7 +27,6 @@ pub(crate) mod impl_;
 #[cfg(target_os = "linux")]
 mod invoke_menu;
 #[cfg(target_os = "linux")]
-mod launch_app;
 #[cfg(target_os = "linux")]
 mod list_apps;
 #[cfg(target_os = "linux")]

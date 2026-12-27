@@ -18,7 +18,6 @@ mod get_window_state;
 pub(crate) mod health_report;
 mod hover;
 mod invoke_menu;
-mod launch_app;
 mod menu_equivalent;
 mod menu_raise;
 mod pixel_route;

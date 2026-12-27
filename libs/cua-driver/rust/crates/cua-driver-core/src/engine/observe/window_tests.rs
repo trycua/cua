@@ -98,7 +98,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
     fn applications(&self) -> AppList {
         unimplemented!()
     }
-    async fn launch(&self, _: Launch) -> Result<Answer, Refusal> {
+    async fn launch(&self, _: Launch) -> Result<Launched, Refusal> {
         unimplemented!()
     }
     fn terminate(&self, _: u32) -> Result<Terminated, KillFault> {

@@ -29,7 +29,6 @@ pub(crate) mod impl_;
 #[cfg(target_os = "windows")]
 mod invoke_menu;
 #[cfg(target_os = "windows")]
-mod launch_app;
 #[cfg(target_os = "windows")]
 mod list_apps;
 #[cfg(target_os = "windows")]

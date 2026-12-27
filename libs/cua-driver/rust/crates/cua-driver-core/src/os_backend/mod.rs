@@ -25,9 +25,11 @@ pub use crate::engine::{
         borrow_window, bring_app, bring_window, ActivateFault, Activation, AppFront, DockScan,
         DockedWindow, FrontView, OffScreenWindow, Requested,
     },
-    apps::{
-        launched_process_running, Applications, Launch, WindowFilter, LAUNCH_EXITED,
-        LAUNCH_WITHOUT_WINDOW,
+    apps::{Applications, WindowFilter},
+    launch::{
+        is_protected_host, launched_process_running, owner_of_launch, windows_target, Launch,
+        LaunchDetail, LaunchFault, LaunchOwner, LaunchRoute, LaunchSearch, LaunchStep, Launched,
+        ShellLookupFault, PERMISSIONS_HOST_REQUEST_ARG,
     },
     observe::{
         CapturedFrame, Delivered, FrameFailure, FrameSize, NativeTree, RawFrame, RawTree,
@@ -35,6 +37,7 @@ pub use crate::engine::{
     },
     windows::{menu_refusal, ActivateWindow, FrameReadback, Menu},
 };
+pub use crate::wire::{FocusGuardReport, SameAppWindow};
 pub use effect::{wait_for_effect, with_foreground, FeedSignal, Foreground, SignalToken};
 pub use native::{
     AppList, AppNames, DesktopDetail, Display, Distorted, KillFault, Monitor, Monitors,
@@ -50,7 +53,7 @@ use crate::{
     call::Call,
     clipboard::{register_clipboard_tools, ClipboardBackend},
     delivery::DeliveryMode,
-    engine::{activate, apps, observe, windows},
+    engine::{activate, apps, launch, observe, windows},
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
     screen_lock::ScreenshotPublish,
@@ -109,7 +112,9 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
 
     fn processes(&self) -> &dyn BrowserPlatform;
     fn applications(&self) -> AppList;
-    async fn launch(&self, launch: Launch) -> Result<Answer, Refusal>;
+    /// Start what the call names in the background, and wait for its window
+    /// as long as its kind of app may take.
+    async fn launch(&self, launch: Launch) -> Result<Launched, Refusal>;
     /// End a process at once, and see it end where the OS can tell.
     fn terminate(&self, pid: u32) -> Result<Terminated, KillFault>;
     /// The windows in `scope`. A pid the window system does not report is
@@ -293,11 +298,7 @@ impl<B: OsBackend> DesktopTool<B> {
             }
             ListApps => apps::list(os).await?,
             ListWindows => windows::list(os, WindowFilter::parse(&args)?).await?,
-            Launch => {
-                let launch = apps::Launch::parse(&args)?;
-                crate::desktop_state::desktop().note_activation();
-                os.launch(launch).await?.into()
-            }
+            Launch => launch::launch(os, &args).await?,
             Kill => apps::kill(os, &args).await?,
             Menu => {
                 let menu = windows::Menu::parse(args, |pid| os.default_window(pid))?;

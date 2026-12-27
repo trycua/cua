@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
-    launch_guard::{contains_remote_debugging_flag, REMOTE_DEBUGGING_LAUNCH_REFUSAL},
     os_backend::{OsBackend, Refusal},
     protocol::ToolResult,
     tool::ProtectedResourceScopeError,
@@ -10,70 +9,8 @@ use crate::{
     wire,
 };
 use cua_driver_contract::{AppInfo, Platform};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::HashMap;
-
-pub struct Launch {
-    pub launch_path: Option<String>,
-    pub path: Option<String>,
-    pub name: Option<String>,
-    pub bundle_id: Option<String>,
-    pub aumid: Option<String>,
-    pub urls: Vec<String>,
-    pub additional_arguments: Vec<String>,
-    pub start_minimized: bool,
-    pub creates_new_instance: bool,
-    pub webkit_inspector_port: Option<u16>,
-}
-
-impl Launch {
-    pub(crate) fn parse(args: &Value) -> Result<Self, ToolResult> {
-        let launch = Self {
-            launch_path: args.opt_str("launch_path"),
-            path: args.opt_str("path"),
-            name: args.opt_str("name"),
-            bundle_id: args.opt_str("bundle_id"),
-            aumid: args.opt_str("aumid"),
-            urls: args.str_array("urls"),
-            additional_arguments: args.str_array("additional_arguments"),
-            start_minimized: args.bool_or("start_minimized", false),
-            creates_new_instance: args.bool_or("creates_new_application_instance", false),
-            webkit_inspector_port: args.opt_u64("webkit_inspector_port").map(|v| v as u16),
-        };
-        if launch
-            .launch_path
-            .iter()
-            .chain(&launch.path)
-            .chain(&launch.name)
-            .chain(&launch.additional_arguments)
-            .any(|value| contains_remote_debugging_flag(value))
-        {
-            return Err(ToolResult::error(REMOTE_DEBUGGING_LAUNCH_REFUSAL)
-                .with_structured(json!({ "code": "invalid_arguments" })));
-        }
-        Ok(launch)
-    }
-}
-
-/// Whether a `launch_app` result says the launched process is running. `None`
-/// when the launch could not tell.
-pub fn launched_process_running(structured: &Map<String, Value>) -> Option<bool> {
-    structured
-        .get("launch_state")
-        .and_then(|state| state.get("process_running"))
-        .or_else(|| structured.get("running"))
-        .and_then(Value::as_bool)
-}
-
-/// What a `launch_app` text adds when the process runs but has no window yet.
-/// Launching again would start a second instance.
-pub const LAUNCH_WITHOUT_WINDOW: &str = "No window is ready yet. Call list_windows for this pid; \
-     after a few empty reads check list_apps, since the app may have no windows or use another \
-     pid. Do not launch it again.";
-
-/// What a `launch_app` text adds when the process has already exited (#10334).
-pub const LAUNCH_EXITED: &str = "It may have failed to start, or handed over to a process that \
-     was already running: check list_apps before launching it again.";
 
 pub struct WindowFilter {
     pub pid: Option<u32>,
@@ -265,49 +202,6 @@ mod tests {
             kind: Some("desktop".into()),
             last_used: None,
         }
-    }
-
-    #[test]
-    fn a_launch_result_says_whether_the_process_runs() {
-        for (data, running) in [
-            (json!({"launch_state":{"process_running":true}}), Some(true)),
-            (
-                json!({"launch_state":{"process_running":false,"window_ready":false}}),
-                Some(false),
-            ),
-            (json!({"running":true}), Some(true)),
-            (json!({"running":false}), Some(false)),
-            (json!({"running":null}), None),
-            (json!({"launch_state":{"window_ready":false}}), None),
-            (json!({"pid":4242}), None),
-        ] {
-            assert_eq!(
-                launched_process_running(data.as_object().unwrap()),
-                running,
-                "{data}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_launch_with_debugging_flags_is_refused_with_the_browser_prepare_route() {
-        let Err(refusal) = Launch::parse(
-            &json!({"name":"Chrome","additional_arguments":["--remote-debugging-port=9222"]}),
-        ) else {
-            panic!("remote-debugging flags must be refused");
-        };
-        assert_eq!(refusal.is_error, Some(true));
-        assert_eq!(
-            refusal.structured_content,
-            Some(json!({"code":"invalid_arguments"}))
-        );
-        assert!(matches!(
-            &refusal.content[0],
-            crate::protocol::Content::Text { text, .. }
-                if ["browser_prepare", "existing_profile", "isolated_new", "approve"]
-                    .iter()
-                    .all(|part| text.contains(part))
-        ));
     }
 
     #[test]

@@ -17,7 +17,11 @@ use cua_driver_contract::{AgentOverlayCapture, Platform, WindowKind};
 use serde_json::{json, Value};
 
 mod activate;
+mod focus_guard;
+mod launch;
 pub(crate) use activate::{activate_fault, activation};
+pub use focus_guard::{FocusGuardReport, SameAppWindow};
+pub(crate) use launch::{launch_fault, launch_refused, launched};
 
 fn answer(text: impl Into<String>, facts: Value) -> ToolResult {
     let result = ToolResult::text(text);
@@ -36,7 +40,7 @@ pub(crate) fn frame(frame: &Frame) -> Value {
 }
 
 /// The record of one window, wherever a tool lists it.
-pub fn window(window: &WindowRecord) -> Value {
+pub(crate) fn window(window: &WindowRecord) -> Value {
     let mut record = json!({
         "window_id": window.id.0,
         "pid": window.pid.map(|pid| pid.0),

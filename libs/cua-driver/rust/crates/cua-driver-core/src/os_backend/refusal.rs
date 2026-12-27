@@ -5,7 +5,7 @@
 //! and the evidence. Core turns it into a tool result, so each reason has one
 //! envelope.
 
-use super::{ActivateFault, KillFault};
+use super::{ActivateFault, FocusGuardReport, KillFault, LaunchFault};
 use crate::{
     action_record::ActionExecutionRecord,
     observations::ObservationRefusal,
@@ -28,6 +28,13 @@ pub enum Refusal {
         /// The pid and the window the call named.
         target: (u32, Option<u64>),
         fault: ActivateFault,
+    },
+    /// Nothing was launched, or nothing shows that it was.
+    #[error("{}", crate::wire::launch_fault(.fault).0)]
+    Launch {
+        fault: LaunchFault,
+        /// What the attempt did to the user's focus, where that is watched.
+        focus: Option<FocusGuardReport>,
     },
     /// The display is off and would not wake, so there is nothing to capture.
     #[error("{0}")]
@@ -156,6 +163,7 @@ impl From<Refusal> for ToolResult {
                 let (message, fields) = crate::wire::activate_fault(target, &fault);
                 ToolResult::error(message).with_structured(fields)
             }
+            Refusal::Launch { fault, focus } => crate::wire::launch_refused(&fault, focus.as_ref()),
             Refusal::DisplayAsleep(message) => {
                 let refusal = json!({"code": "display_asleep", "message": message});
                 let fields =

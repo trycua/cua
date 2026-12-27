@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::impl_::ToolState;
-use crate::os::{front, process, screen, windows};
+use crate::os::{front, launch, process, screen, windows};
 use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
@@ -10,8 +10,9 @@ use cua_driver_core::{
     os_backend::{
         ActivateWindow, Activation, Answer, AppList, Click, CursorCommand, DeliveryOutcome,
         Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, KillFault,
-        Launch, Menu, OsBackend, OsCapabilities, Pointer, RawDesktop, RawWindowObservation,
-        Refusal, Scroll, Terminated, Text, WindowInventory, WindowRead, WindowScope, WindowTarget,
+        Launch, Launched, Menu, OsBackend, OsCapabilities, Pointer, RawDesktop,
+        RawWindowObservation, Refusal, Scroll, Terminated, Text, WindowInventory, WindowRead,
+        WindowScope, WindowTarget,
     },
     screen_lock::ScreenshotPublish,
 };
@@ -145,8 +146,8 @@ impl OsBackend for Native {
     fn applications(&self) -> AppList {
         super::list_apps::applications()
     }
-    async fn launch(&self, launch: Launch) -> Result<Answer, Refusal> {
-        super::launch_app::launch(launch).await
+    async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
+        launch::launch(launch).await
     }
     fn terminate(&self, pid: u32) -> Result<Terminated, KillFault> {
         process::terminate(pid)

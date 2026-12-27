@@ -35,9 +35,9 @@ pub(crate) use xtest_drag::send_gtk3_drag;
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
 
+pub use cua_driver_core::os_backend::FocusGuardReport;
 pub use focus_guard::FocusSnapshot;
 pub use foreground::{ForegroundOptions, ForegroundReport};
-pub use handback::FocusGuardReport;
 pub use hover::{
     clamp_dwell as clamp_hover_dwell, send_real_pointer_hover, send_virtual_pointer_hover,
     HoverObservation, HoverPopup, VirtualPointerHover, MPX_HOVER_PATH, REAL_HOVER_PATH,

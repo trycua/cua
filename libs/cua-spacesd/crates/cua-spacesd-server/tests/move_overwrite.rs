@@ -29,11 +29,27 @@ impl Moves {
         moves
     }
 
+    /// Runs `script` in `w`. In the C locale: elsewhere `ls` and `sort` may
+    /// order names by language rules, such as `b` before `P`.
     async fn sh(&self, script: &str) -> String {
         let w = self.t.path("w");
-        let (code, out) = run_sh(&self.c, &format!("mkdir -p '{w}' && cd '{w}' && {script}")).await;
+        let script = format!("export LC_ALL=C && mkdir -p '{w}' && cd '{w}' && {script}");
+        let (code, out) = run_sh(&self.c, &script).await;
         assert_eq!(code, Some(0), "{script}");
         String::from_utf8(out).unwrap()
+    }
+
+    /// Makes `link` lead to the directory `p`.
+    ///
+    /// On Windows this is a junction, which needs no privilege. Git's `ln -s`
+    /// would copy `p` there and still succeed, hence the check that both paths
+    /// name one file.
+    async fn link_to_p(&self) {
+        let script = r#"case "$(uname -s)" in
+            MINGW* | MSYS*) MSYS2_ARG_CONV_EXCL='*' cmd /c 'mklink /J link p' ;;
+            *) ln -s p link ;;
+            esac && test p/child/x -ef link/child/x"#;
+        self.sh(script).await;
     }
 
     /// Every path, then every file's content.
@@ -60,7 +76,7 @@ impl Moves {
 #[tokio::test(flavor = "multi_thread")]
 async fn moving_a_path_onto_itself_keeps_it() {
     let m = Moves::new().await;
-    m.sh("ln -s p link").await;
+    m.link_to_p().await;
     let before = m.tree().await;
     assert_eq!(m.overwrite("a", "a").await.unwrap().size, 1);
     m.overwrite("p/child/x", "link/child/x").await.unwrap();

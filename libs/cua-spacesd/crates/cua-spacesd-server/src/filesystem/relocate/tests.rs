@@ -6,14 +6,15 @@ use super::*;
 use std::collections::BTreeMap;
 use std::fs;
 
-/// Every entry below a directory: relative path to content (files), `/`
-/// (directories) or `-> target` (links).
+/// Every entry below a directory: relative path (with `/` on every platform)
+/// to content (files), `/` (directories) or `-> target` (links).
 fn tree(root: &Path) -> BTreeMap<String, String> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let meta = fs::symlink_metadata(&path).unwrap();
             let name = path.strip_prefix(root).unwrap().display().to_string();
+            let name = name.replace(std::path::MAIN_SEPARATOR, "/");
             if meta.is_dir() {
                 out.insert(name, "/".into());
                 walk(root, &path, out);
@@ -55,6 +56,25 @@ fn fixture() -> tempfile::TempDir {
     tmp
 }
 
+/// Makes `link` lead to the directory `target`.
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// Makes `link` lead to the directory `target`: a junction, which unlike a
+/// symbolic link needs no privilege.
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) {
+    // `mklink` reads a `/` as the start of an option.
+    let native = |path: &Path| path.display().to_string().replace('/', "\\");
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J", &native(link), &native(target)])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 fn replace(from: &Path, to: &Path) -> Result<(), MoveError> {
     move_entry(from, to, true, false)
 }
@@ -77,12 +97,11 @@ fn the_same_path_is_left_alone() {
     assert_eq!(tree(w), before);
 }
 
-#[cfg(unix)]
 #[test]
 fn the_same_path_through_a_linked_parent_is_left_alone() {
     let tmp = fixture();
     let w = tmp.path();
-    std::os::unix::fs::symlink("d", w.join("link")).unwrap();
+    link_dir(&w.join("d"), &w.join("link"));
     let before = tree(w);
     replace(&w.join("d/sub/x"), &w.join("link/sub/x")).unwrap();
     replace(&w.join("link/sub"), &w.join("d/sub")).unwrap();
@@ -150,23 +169,20 @@ fn a_path_and_its_parent_are_refused_untouched() {
     assert_eq!(tree(w), before);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_path_and_its_parent_are_recognized_through_links() {
     let tmp = fixture();
     let w = tmp.path();
-    std::os::unix::fs::symlink("d/sub", w.join("link")).unwrap();
+    link_dir(&w.join("d/sub"), &w.join("link"));
+    let target = fs::read_link(w.join("link")).unwrap();
     let before = tree(w);
     assert_invalid(replace(&w.join("d"), &w.join("link/new")));
     assert_invalid(replace(&w.join("link/x"), &w.join("d")));
     assert_eq!(tree(w), before);
     // The link itself contains nothing: it can be moved and replaced.
     replace(&w.join("link"), &w.join("d/sub/link")).unwrap();
-    assert_eq!(
-        fs::read_link(w.join("d/sub/link")).unwrap(),
-        Path::new("d/sub")
-    );
-    std::os::unix::fs::symlink("d", w.join("parent")).unwrap();
+    assert_eq!(fs::read_link(w.join("d/sub/link")).unwrap(), target);
+    link_dir(&w.join("d"), &w.join("parent"));
     replace(&w.join("d/sub/x"), &w.join("parent")).unwrap();
     assert_eq!(fs::read_to_string(w.join("parent")).unwrap(), "x");
     assert!(w.join("d/sub").is_dir());

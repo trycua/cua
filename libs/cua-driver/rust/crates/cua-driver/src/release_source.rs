@@ -5,40 +5,25 @@
 //! rate-limited GitHub REST API.
 //!
 //! The installer (`https://cua.ai/driver/install.sh`, which delegates to
-//! `_install-rust.sh`) resolves the stable version from a constant it carries,
-//! `CUA_DRIVER_RS_BAKED_VERSION`. The release workflow advances that constant
-//! only after every release asset is public, so it names the newest release a
-//! user can actually install. Update discovery reads the same constant, which
-//! keeps `check-update` and the installer in agreement by construction.
-//!
-//! Source order:
+//! `_install-rust.sh`) installs a stable version it carries as a constant. The
+//! release workflow advances that constant only after every release asset is
+//! public. Update discovery reads the same constant, so it and the installer
+//! agree by construction.
 //!
 //! | channel | order |
 //! |---------|-------|
 //! | stable  | installer's baked version, then the releases API, then the releases feed |
 //! | nightly | releases API, then the releases feed |
 //!
-//! The releases API call carries `GH_TOKEN` / `GITHUB_TOKEN` when one is set
-//! (same precedence as the installer) and only ever to `api.github.com`.
-//! The `releases.atom` feed lives on github.com and is not subject to the REST
-//! API quota, but it only lists the newest ten releases across every product in
-//! the monorepo, so it is a last resort rather than a primary source.
-//!
-//! Failures are classified so callers can tell the user the truth: a REST rate
-//! limit ([`FetchError::RateLimited`], with the reset time) is not a network
-//! failure ([`FetchError::Network`]).
+//! The API call carries `GH_TOKEN` / `GITHUB_TOKEN` when one is set, and only
+//! ever to `api.github.com`. The feed has no API quota but lists only the ten
+//! newest releases of the whole monorepo, so it comes last.
 
 use std::fmt;
 use std::time::Duration;
 
+use crate::clock::{iso8601, unix_now};
 use crate::release_channel::ReleaseChannel;
-
-/// Installer script that carries the baked stable version.
-pub(crate) const INSTALLER_SCRIPT_URL: &str = "https://cua.ai/driver/_install-rust.sh";
-/// REST endpoint listing releases, newest first.
-pub(crate) const RELEASES_API_URL: &str = "https://api.github.com/repos/trycua/cua/releases";
-/// Atom feed of the newest releases. Served from github.com, not the REST API.
-pub(crate) const RELEASES_FEED_URL: &str = "https://github.com/trycua/cua/releases.atom";
 
 /// Pages of 100 releases to walk before giving up. The monorepo interleaves
 /// several products, so the newest `cua-driver-rs-v*` tag is not always on the
@@ -46,142 +31,191 @@ pub(crate) const RELEASES_FEED_URL: &str = "https://github.com/trycua/cua/releas
 const MAX_API_PAGES: usize = 10;
 const API_PAGE_SIZE: usize = 100;
 
-const HTTP_TIMEOUT_SECONDS: u64 = 4;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 
 const BAKED_VERSION_KEY: &str = "CUA_DRIVER_RS_BAKED_VERSION=";
 const WITHDRAWN_VERSIONS_KEY: &str = "CUA_DRIVER_RS_WITHDRAWN_VERSIONS=";
 
+/// Where to look; tests use their own.
+#[derive(Clone, Copy)]
+struct Endpoints<'a> {
+    /// The installer script that carries the baked stable version.
+    installer_script: &'a str,
+    /// Lists releases, newest first.
+    releases_api: &'a str,
+    /// Atom feed of the newest releases, served outside the REST API.
+    releases_feed: &'a str,
+}
+
+const PUBLISHED: Endpoints<'static> = Endpoints {
+    installer_script: "https://cua.ai/driver/_install-rust.sh",
+    releases_api: "https://api.github.com/repos/trycua/cua/releases",
+    releases_feed: "https://github.com/trycua/cua/releases.atom",
+};
+
+/// The latest version in `channel`, without its tag prefix.
+pub(crate) fn latest(channel: ReleaseChannel) -> Result<String, FetchError> {
+    let token = token_from_env();
+    resolve_latest(&UreqClient::new(), PUBLISHED, channel, token.as_deref())
+}
+
+/// `GH_TOKEN` wins over `GITHUB_TOKEN`, matching the GitHub CLI and the
+/// installer. Empty values count as unset.
+fn token_from_env() -> Option<String> {
+    ["GH_TOKEN", "GITHUB_TOKEN"].iter().find_map(|name| {
+        crate::env_vars::var(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
 // ── Errors ───────────────────────────────────────────────────────────────
 
-/// Why a release lookup failed.
+/// Why a release lookup failed. A spent API quota is not a network failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchError {
     /// The GitHub REST API refused the request because its quota is spent.
     RateLimited {
-        /// Quota per hour (`x-ratelimit-limit`), when reported.
+        /// Requests per hour, when reported.
         limit: Option<u64>,
-        /// Unix time at which the quota resets (`x-ratelimit-reset`, or
-        /// `retry-after` converted to an absolute time).
         reset_unix: Option<u64>,
         /// Whether the rejected request carried a token.
         authenticated: bool,
     },
-    /// A transport failure: DNS, connect, TLS or timeout.
+    /// DNS, connect, TLS or timeout.
     Network { host: String, detail: String },
     /// The server answered but the answer was unusable.
     Other(String),
 }
 
 impl FetchError {
-    /// Human-readable description relative to `now` (unix seconds).
-    pub fn describe(&self, now: u64) -> String {
+    fn network(url: &str, detail: String) -> Self {
+        Self::Network {
+            host: host_of(url),
+            detail,
+        }
+    }
+
+    /// The error as text, relative to `now` (unix seconds).
+    fn describe(&self, now: u64) -> String {
         match self {
-            FetchError::RateLimited {
+            Self::RateLimited {
                 limit,
                 reset_unix,
                 authenticated,
             } => {
-                let who = if *authenticated {
-                    "authenticated"
+                let (who, advice) = if *authenticated {
+                    (
+                        "authenticated",
+                        "Wait for the reset, or run the installer directly: \
+                         curl -fsSL https://cua.ai/driver/install.sh | bash",
+                    )
                 } else {
-                    "unauthenticated"
+                    (
+                        "unauthenticated",
+                        "Set GITHUB_TOKEN or GH_TOKEN to use your own quota.",
+                    )
                 };
-                let quota = match limit {
-                    Some(limit) => format!("{limit} requests/hour, {who}"),
-                    None => who.to_owned(),
-                };
-                let reset = match reset_unix {
-                    Some(reset) => format!(
-                        "Resets at {} ({}).",
-                        crate::version_check::iso8601(*reset),
-                        relative_time(*reset, now)
-                    ),
-                    None => "The reset time was not reported.".to_owned(),
-                };
-                let advice = if *authenticated {
-                    "Wait for the reset, or run the installer directly: \
-                     curl -fsSL https://cua.ai/driver/install.sh | bash"
-                } else {
-                    "Set GITHUB_TOKEN or GH_TOKEN to use your own quota."
-                };
+                let quota = limit.map_or_else(
+                    || who.to_owned(),
+                    |limit| format!("{limit} requests/hour, {who}"),
+                );
+                let reset = reset_unix.map_or_else(
+                    || "The reset time was not reported.".to_owned(),
+                    |reset| {
+                        let left = relative_time(reset, now);
+                        format!("Resets at {} ({left}).", iso8601(reset))
+                    },
+                );
                 format!("GitHub API rate limit exceeded ({quota}). {reset} {advice}")
             }
-            FetchError::Network { host, detail } => format!(
+            Self::Network { host, detail } => format!(
                 "Could not reach {host}: {detail}. Check your network, DNS, proxy or TLS \
                  settings and try again."
             ),
-            FetchError::Other(message) => message.clone(),
+            Self::Other(message) => message.clone(),
         }
     }
 }
 
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.describe(crate::version_check::unix_now()))
+        f.write_str(&self.describe(unix_now()))
     }
 }
-
-impl std::error::Error for FetchError {}
 
 fn relative_time(target: u64, now: u64) -> String {
-    if target <= now {
-        return "now".to_owned();
-    }
-    let secs = target - now;
-    if secs < 90 {
-        format!("in {secs} s")
-    } else if secs < 90 * 60 {
-        format!("in {} min", secs.div_ceil(60))
-    } else {
-        let minutes = secs.div_ceil(60);
-        format!("in {} h {} min", minutes / 60, minutes % 60)
+    let seconds = target.saturating_sub(now);
+    let minutes = seconds.div_ceil(60);
+    match seconds {
+        0 => "now".to_owned(),
+        1..90 => format!("in {seconds} s"),
+        90..5400 => format!("in {minutes} min"),
+        _ => format!("in {} h {} min", minutes / 60, minutes % 60),
     }
 }
 
-// ── HTTP seam ────────────────────────────────────────────────────────────
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?']).next().unwrap_or(url).to_owned()
+}
 
-/// A completed HTTP exchange. Any status code is a response, not an error;
-/// only transport failures are `Err`.
+// ── HTTP ─────────────────────────────────────────────────────────────────
+
+/// A completed HTTP exchange, whatever its status.
 #[derive(Debug, Clone)]
-pub(crate) struct HttpResponse {
-    pub status: u16,
+struct HttpResponse {
+    status: u16,
     /// Header names are lowercased.
-    pub headers: Vec<(String, String)>,
-    pub body: String,
+    headers: Vec<(String, String)>,
+    body: String,
 }
 
 impl HttpResponse {
     fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
+        let (_, value) = self.headers.iter().find(|(key, _)| key == name)?;
+        Some(value.trim())
+    }
+
+    fn number(&self, name: &str) -> Option<u64> {
+        self.header(name)?.parse().ok()
+    }
+
+    fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
     }
 }
 
-/// Transport failure detail, host-tagged by the caller.
-pub(crate) type TransportError = String;
+trait HttpClient {
+    /// GET `url`, with `bearer` as its authorization when set. An error is a
+    /// transport failure, never a status.
+    fn get(&self, url: &str, accept: &str, bearer: Option<&str>) -> Result<HttpResponse, String>;
 
-pub(crate) trait HttpClient {
-    /// GET `url`. `bearer` is sent as `Authorization: Bearer ...` when set.
-    fn get(
-        &self,
-        url: &str,
-        accept: &str,
-        bearer: Option<&str>,
-    ) -> Result<HttpResponse, TransportError>;
+    /// The body of a successful, unauthenticated GET.
+    fn text(&self, url: &str, accept: &str) -> Result<String, FetchError> {
+        let response = self
+            .get(url, accept, None)
+            .map_err(|detail| FetchError::network(url, detail))?;
+        if response.is_success() {
+            return Ok(response.body);
+        }
+        Err(FetchError::Other(format!(
+            "{} returned HTTP {}",
+            host_of(url),
+            response.status
+        )))
+    }
 }
 
-/// Production client backed by `ureq`.
-pub(crate) struct UreqClient {
+struct UreqClient {
     agent: ureq::Agent,
 }
 
 impl UreqClient {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(HTTP_TIMEOUT_SECONDS)))
-            // 4xx/5xx are responses we classify ourselves (rate limits above all).
+            .timeout_global(Some(HTTP_TIMEOUT))
+            // The status is classified here, rate limits above all.
             .http_status_as_error(false)
             .build()
             .new_agent();
@@ -190,12 +224,7 @@ impl UreqClient {
 }
 
 impl HttpClient for UreqClient {
-    fn get(
-        &self,
-        url: &str,
-        accept: &str,
-        bearer: Option<&str>,
-    ) -> Result<HttpResponse, TransportError> {
+    fn get(&self, url: &str, accept: &str, bearer: Option<&str>) -> Result<HttpResponse, String> {
         let mut request = self.agent.get(url).header("Accept", accept).header(
             "User-Agent",
             concat!("cua-driver-rs/", env!("CARGO_PKG_VERSION")),
@@ -227,49 +256,28 @@ impl HttpClient for UreqClient {
     }
 }
 
-/// Endpoints, overridable so tests can point at a local server.
-#[derive(Debug, Clone)]
-pub(crate) struct Endpoints {
-    pub installer_script: String,
-    pub releases_api: String,
-    pub releases_feed: String,
-}
-
-impl Default for Endpoints {
-    fn default() -> Self {
-        Self {
-            installer_script: INSTALLER_SCRIPT_URL.to_owned(),
-            releases_api: RELEASES_API_URL.to_owned(),
-            releases_feed: RELEASES_FEED_URL.to_owned(),
-        }
-    }
-}
-
-/// `GH_TOKEN` wins over `GITHUB_TOKEN`, matching the GitHub CLI and the
-/// installer. Empty values count as unset.
-pub(crate) fn token_from_env() -> Option<String> {
-    ["GH_TOKEN", "GITHUB_TOKEN"].iter().find_map(|name| {
-        crate::env_vars::var(name)
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    })
-}
-
 // ── Resolution ───────────────────────────────────────────────────────────
 
-/// Resolve the latest release version for `channel`, bare (no tag prefix).
-pub(crate) fn resolve_latest(
+/// The version one source names, if it lists any.
+type Found = Result<Option<String>, FetchError>;
+
+fn resolve_latest(
     http: &dyn HttpClient,
-    endpoints: &Endpoints,
+    endpoints: Endpoints,
     channel: ReleaseChannel,
     token: Option<&str>,
 ) -> Result<String, FetchError> {
-    let mut errors: Vec<FetchError> = Vec::new();
-    let mut withdrawn: Vec<String> = Vec::new();
+    let mut errors = Vec::new();
+    let mut withdrawn = Vec::new();
+    let mut failed = |source: &str, error: FetchError| {
+        tracing::debug!(target: "cua_driver::release_source", "{source} lookup failed: {error:?}");
+        errors.push(error);
+    };
 
     if channel == ReleaseChannel::Stable {
-        match fetch_installer_pin(http, endpoints) {
-            Ok(pin) => {
+        match http.text(endpoints.installer_script, "text/plain") {
+            Ok(script) => {
+                let pin = parse_installer_pin(&script);
                 withdrawn = pin.withdrawn;
                 // Same rule as the installer: a baked version that is not
                 // withdrawn is the latest stable release.
@@ -277,107 +285,62 @@ pub(crate) fn resolve_latest(
                     return Ok(baked);
                 }
             }
-            Err(error) => {
-                tracing::debug!(target: "cua_driver::release_source",
-                                "installer lookup failed: {error:?}");
-                errors.push(error);
-            }
+            Err(error) => failed("installer", error),
         }
     }
 
-    match fetch_via_api(http, endpoints, channel, token, &withdrawn) {
-        Ok(Some(version)) => return Ok(version),
-        Ok(None) => errors.push(no_match_error(channel)),
-        Err(error) => {
-            tracing::debug!(target: "cua_driver::release_source",
-                            "releases API lookup failed: {error:?}");
-            errors.push(error);
+    let api = || latest_in_api(http, endpoints, channel, token, &withdrawn);
+    let feed = || {
+        let feed = http.text(endpoints.releases_feed, "application/atom+xml")?;
+        Ok(newest(feed_tags(&feed), channel, &withdrawn))
+    };
+    let sources: [(&str, &dyn Fn() -> Found); 2] =
+        [("releases API", &api), ("releases feed", &feed)];
+    for (source, look) in sources {
+        match look() {
+            Ok(Some(version)) => return Ok(version),
+            Ok(None) => failed(
+                source,
+                FetchError::Other(format!(
+                    "no matching {}* release found",
+                    channel.tag_prefix()
+                )),
+            ),
+            Err(error) => failed(source, error),
         }
     }
 
-    match fetch_via_feed(http, endpoints, channel, &withdrawn) {
-        Ok(Some(version)) => return Ok(version),
-        Ok(None) => errors.push(no_match_error(channel)),
-        Err(error) => {
-            tracing::debug!(target: "cua_driver::release_source",
-                            "releases feed lookup failed: {error:?}");
-            errors.push(error);
-        }
-    }
-
-    Err(most_informative(errors, channel))
-}
-
-fn no_match_error(channel: ReleaseChannel) -> FetchError {
-    FetchError::Other(format!(
-        "no matching {}* release found",
-        crate::version_check::tag_prefix(channel)
-    ))
-}
-
-/// Pick the error that explains the failure best: a rate limit beats
-/// everything, a real answer ("no such release") beats a transport failure
-/// elsewhere, and a network error is reported only when nothing was reachable.
-fn most_informative(errors: Vec<FetchError>, channel: ReleaseChannel) -> FetchError {
-    if let Some(limited) = errors
-        .iter()
-        .find(|error| matches!(error, FetchError::RateLimited { .. }))
-    {
-        return limited.clone();
-    }
-    if let Some(other) = errors
-        .iter()
-        .find(|error| matches!(error, FetchError::Other(_)))
-    {
-        return other.clone();
-    }
-    errors
+    // Report the first error that explains the failure best: a network error
+    // only when nothing was reachable.
+    Err(errors
         .into_iter()
-        .next()
-        .unwrap_or_else(|| no_match_error(channel))
+        .min_by_key(|error| match error {
+            FetchError::RateLimited { .. } => 0,
+            FetchError::Other(_) => 1,
+            FetchError::Network { .. } => 2,
+        })
+        .expect("every source failed"))
 }
 
-fn host_of(url: &str) -> String {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split(['/', '?'])
-        .next()
-        .unwrap_or(url)
-        .to_owned()
+/// The newest version of `channel` among release tags of every product.
+fn newest<'a>(
+    tags: impl IntoIterator<Item = &'a str>,
+    channel: ReleaseChannel,
+    withdrawn: &[String],
+) -> Option<String> {
+    tags.into_iter()
+        .filter_map(|tag| tag.strip_prefix(channel.tag_prefix()))
+        .filter(|version| ReleaseChannel::from_version(version) == Some(channel))
+        .filter(|version| !withdrawn.iter().any(|withdrawn| withdrawn == version))
+        .filter_map(|version| semver::Version::parse(version).ok())
+        .max()
+        .map(|version| version.to_string())
 }
-
-fn transport(url: &str, detail: TransportError) -> FetchError {
-    FetchError::Network {
-        host: host_of(url),
-        detail,
-    }
-}
-
-// ── Installer pin ────────────────────────────────────────────────────────
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct InstallerPin {
     baked: Option<String>,
     withdrawn: Vec<String>,
-}
-
-fn fetch_installer_pin(
-    http: &dyn HttpClient,
-    endpoints: &Endpoints,
-) -> Result<InstallerPin, FetchError> {
-    let url = &endpoints.installer_script;
-    let response = http
-        .get(url, "text/plain", None)
-        .map_err(|detail| transport(url, detail))?;
-    if !(200..300).contains(&response.status) {
-        return Err(FetchError::Other(format!(
-            "{} returned HTTP {}",
-            host_of(url),
-            response.status
-        )));
-    }
-    Ok(parse_installer_pin(&response.body))
 }
 
 /// Read the two sentinel assignments out of `_install-rust.sh`:
@@ -386,47 +349,36 @@ fn fetch_installer_pin(
 /// CUA_DRIVER_RS_BAKED_VERSION="0.34.0" # published-installer-version
 /// CUA_DRIVER_RS_WITHDRAWN_VERSIONS="0.28.3" # withdrawn-installer-versions
 /// ```
+///
+/// Only a bare assignment at the start of a line counts, not a comment or an
+/// expansion such as `"${CUA_DRIVER_RS_BAKED_VERSION#v}"`.
 fn parse_installer_pin(script: &str) -> InstallerPin {
+    fn quoted(rest: &str) -> Option<&str> {
+        Some(rest.strip_prefix('"')?.split_once('"')?.0)
+    }
     let mut pin = InstallerPin::default();
     for line in script.lines() {
-        // Only a bare assignment at the start of a line: uses such as
-        // `"${CUA_DRIVER_RS_BAKED_VERSION#v}"` and comments never match.
         if let Some(rest) = line.strip_prefix(BAKED_VERSION_KEY) {
-            pin.baked = quoted_value(rest)
+            pin.baked = quoted(rest)
                 .map(|value| value.trim_start_matches('v').to_owned())
-                .filter(|value| is_plain_release(value));
+                .filter(|value| {
+                    ReleaseChannel::from_version(value) == Some(ReleaseChannel::Stable)
+                });
         } else if let Some(rest) = line.strip_prefix(WITHDRAWN_VERSIONS_KEY) {
-            pin.withdrawn = quoted_value(rest)
-                .map(|value| value.split_whitespace().map(str::to_owned).collect())
-                .unwrap_or_default();
+            let versions = quoted(rest).unwrap_or_default().split_whitespace();
+            pin.withdrawn = versions.map(str::to_owned).collect();
         }
     }
     pin
 }
 
-fn quoted_value(rest: &str) -> Option<&str> {
-    let rest = rest.strip_prefix('"')?;
-    Some(&rest[..rest.find('"')?])
-}
-
-/// Exact `x.y.z` with no pre-release or build suffix.
-fn is_plain_release(value: &str) -> bool {
-    semver::Version::parse(value)
-        .map(|version| version.pre.is_empty() && version.build.is_empty())
-        .unwrap_or(false)
-        && value.split('.').count() == 3
-}
-
-// ── Releases API ─────────────────────────────────────────────────────────
-
-fn fetch_via_api(
+fn latest_in_api(
     http: &dyn HttpClient,
-    endpoints: &Endpoints,
+    endpoints: Endpoints,
     channel: ReleaseChannel,
-    token: Option<&str>,
+    mut token: Option<&str>,
     withdrawn: &[String],
-) -> Result<Option<String>, FetchError> {
-    let mut token = token;
+) -> Found {
     for page in 1..=MAX_API_PAGES {
         let url = format!(
             "{}?per_page={API_PAGE_SIZE}&page={page}",
@@ -435,150 +387,87 @@ fn fetch_via_api(
         let response = api_get(http, &url, &mut token)?;
         let body: serde_json::Value = serde_json::from_str(&response.body)
             .map_err(|error| FetchError::Other(format!("JSON parse error: {error}")))?;
-        let entries = body.as_array().map(Vec::len).unwrap_or(0);
-        if let Some(version) =
-            crate::version_check::pick_latest_release_excluding(&body, channel, withdrawn)
-        {
+        let releases = body.as_array().map_or(&[][..], Vec::as_slice);
+        // Every release is published as a pre-release, so only drafts are out.
+        let tags = releases
+            .iter()
+            .filter(|release| release["draft"] != true)
+            .filter_map(|release| release["tag_name"].as_str());
+        if let Some(version) = newest(tags, channel, withdrawn) {
             return Ok(Some(version));
         }
-        if entries < API_PAGE_SIZE {
+        if releases.len() < API_PAGE_SIZE {
             break;
         }
     }
     Ok(None)
 }
 
-/// GET against the REST API, classifying rate limits. A rejected token (401)
-/// is retried once without it: a stale `GITHUB_TOKEN` in the environment must
-/// not make discovery worse than having none.
+/// GET from the REST API, classifying rate limits. A rejected token (401) is
+/// dropped: a stale `GITHUB_TOKEN` must not be worse than none.
 fn api_get(
     http: &dyn HttpClient,
     url: &str,
     token: &mut Option<&str>,
 ) -> Result<HttpResponse, FetchError> {
-    const ACCEPT: &str = "application/vnd.github+json";
-    let mut response = http
-        .get(url, ACCEPT, *token)
-        .map_err(|detail| transport(url, detail))?;
+    let get = |token| {
+        http.get(url, "application/vnd.github+json", token)
+            .map_err(|detail| FetchError::network(url, detail))
+    };
+    let mut response = get(*token)?;
     if response.status == 401 && token.is_some() {
         tracing::debug!(target: "cua_driver::release_source",
                         "GitHub rejected the token; retrying unauthenticated");
         *token = None;
-        response = http
-            .get(url, ACCEPT, None)
-            .map_err(|detail| transport(url, detail))?;
+        response = get(None)?;
     }
-    if (200..300).contains(&response.status) {
+    if response.is_success() {
         return Ok(response);
     }
-    if let Some(limited) = classify_rate_limit(&response, token.is_some()) {
-        return Err(limited);
-    }
-    Err(FetchError::Other(format!(
-        "GitHub API returned HTTP {}",
-        response.status
-    )))
-}
-
-/// A 429, or a 403 that says the quota is spent (`x-ratelimit-remaining: 0`,
-/// a `retry-after` for secondary limits, or a rate-limit message body).
-fn classify_rate_limit(response: &HttpResponse, authenticated: bool) -> Option<FetchError> {
-    let remaining_zero = response
-        .header("x-ratelimit-remaining")
-        .map(|value| value.trim() == "0")
-        .unwrap_or(false);
-    let retry_after = response
-        .header("retry-after")
-        .and_then(|value| value.trim().parse::<u64>().ok());
-    let limited = match response.status {
-        429 => true,
-        403 => {
-            remaining_zero
+    // A 403 is a rate limit only when it says so: a spent quota, a
+    // `retry-after` for secondary limits, or the message.
+    let retry_after = response.number("retry-after");
+    let limited = response.status == 429
+        || response.status == 403
+            && (response.header("x-ratelimit-remaining") == Some("0")
                 || retry_after.is_some()
-                || response.body.to_ascii_lowercase().contains("rate limit")
+                || response.body.to_ascii_lowercase().contains("rate limit"));
+    Err(if limited {
+        FetchError::RateLimited {
+            limit: response.number("x-ratelimit-limit"),
+            reset_unix: response
+                .number("x-ratelimit-reset")
+                .or_else(|| retry_after.map(|seconds| unix_now() + seconds)),
+            authenticated: token.is_some(),
         }
-        _ => false,
-    };
-    if !limited {
-        return None;
-    }
-    let reset_unix = response
-        .header("x-ratelimit-reset")
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .or_else(|| retry_after.map(|secs| crate::version_check::unix_now() + secs));
-    Some(FetchError::RateLimited {
-        limit: response
-            .header("x-ratelimit-limit")
-            .and_then(|value| value.trim().parse().ok()),
-        reset_unix,
-        authenticated,
+    } else {
+        FetchError::Other(format!("GitHub API returned HTTP {}", response.status))
     })
 }
 
-// ── Releases feed ────────────────────────────────────────────────────────
-
-fn fetch_via_feed(
-    http: &dyn HttpClient,
-    endpoints: &Endpoints,
-    channel: ReleaseChannel,
-    withdrawn: &[String],
-) -> Result<Option<String>, FetchError> {
-    let url = &endpoints.releases_feed;
-    let response = http
-        .get(url, "application/atom+xml", None)
-        .map_err(|detail| transport(url, detail))?;
-    if !(200..300).contains(&response.status) {
-        return Err(FetchError::Other(format!(
-            "{} returned HTTP {}",
-            host_of(url),
-            response.status
-        )));
-    }
-    let releases: Vec<serde_json::Value> = feed_tags(&response.body)
-        .into_iter()
-        .map(|tag| serde_json::json!({ "tag_name": tag, "draft": false }))
-        .collect();
-    Ok(crate::version_check::pick_latest_release_excluding(
-        &serde_json::Value::Array(releases),
-        channel,
-        withdrawn,
-    ))
-}
-
 /// Tag names from `<link ... href=".../releases/tag/<tag>"/>` entries.
-fn feed_tags(feed: &str) -> Vec<String> {
-    const MARKER: &str = "/releases/tag/";
-    let mut tags = Vec::new();
-    let mut rest = feed;
-    while let Some(at) = rest.find(MARKER) {
-        let after = &rest[at + MARKER.len()..];
-        let end = after.find(['"', '\'', '<', '&']).unwrap_or(after.len());
-        let tag = &after[..end];
-        if !tag.is_empty() {
-            tags.push(tag.to_owned());
-        }
-        rest = &after[end..];
-    }
-    tags
+fn feed_tags(feed: &str) -> impl Iterator<Item = &str> {
+    feed.split("/releases/tag/")
+        .skip(1)
+        .filter_map(|rest| rest.split(['"', '\'', '<', '&']).next())
 }
-
-// ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use ReleaseChannel::{Nightly, Stable};
 
     /// Scripted HTTP client. Responses are keyed by URL prefix; every call is
     /// recorded with the bearer token it carried.
     #[derive(Default)]
     struct MockHttp {
-        routes: Vec<(String, Result<HttpResponse, TransportError>)>,
+        routes: Vec<(String, Result<HttpResponse, String>)>,
         calls: RefCell<Vec<(String, Option<String>)>>,
     }
 
     impl MockHttp {
-        fn route(mut self, prefix: &str, response: Result<HttpResponse, TransportError>) -> Self {
+        fn route(mut self, prefix: &str, response: Result<HttpResponse, String>) -> Self {
             self.routes.push((prefix.to_owned(), response));
             self
         }
@@ -598,7 +487,7 @@ mod tests {
             url: &str,
             _accept: &str,
             bearer: Option<&str>,
-        ) -> Result<HttpResponse, TransportError> {
+        ) -> Result<HttpResponse, String> {
             self.calls
                 .borrow_mut()
                 .push((url.to_owned(), bearer.map(str::to_owned)));
@@ -614,15 +503,15 @@ mod tests {
     const API: &str = "https://api.test/repos/trycua/cua/releases";
     const FEED: &str = "https://feed.test/releases.atom";
 
-    fn endpoints() -> Endpoints {
+    fn endpoints() -> Endpoints<'static> {
         Endpoints {
-            installer_script: SCRIPT.to_owned(),
-            releases_api: API.to_owned(),
-            releases_feed: FEED.to_owned(),
+            installer_script: SCRIPT,
+            releases_api: API,
+            releases_feed: FEED,
         }
     }
 
-    fn ok(body: &str) -> Result<HttpResponse, TransportError> {
+    fn ok(body: &str) -> Result<HttpResponse, String> {
         Ok(HttpResponse {
             status: 200,
             headers: vec![],
@@ -630,11 +519,7 @@ mod tests {
         })
     }
 
-    fn status(
-        code: u16,
-        headers: &[(&str, &str)],
-        body: &str,
-    ) -> Result<HttpResponse, TransportError> {
+    fn status(code: u16, headers: &[(&str, &str)], body: &str) -> Result<HttpResponse, String> {
         Ok(HttpResponse {
             status: code,
             headers: headers
@@ -645,7 +530,7 @@ mod tests {
         })
     }
 
-    fn rate_limited() -> Result<HttpResponse, TransportError> {
+    fn rate_limited() -> Result<HttpResponse, String> {
         status(
             403,
             &[
@@ -696,7 +581,7 @@ mod tests {
         let http = MockHttp::default()
             .route(SCRIPT, ok(&installer_script("0.34.0", "0.28.3")))
             .route(API, rate_limited());
-        let latest = resolve_latest(&http, &endpoints(), ReleaseChannel::Stable, None).unwrap();
+        let latest = resolve_latest(&http, endpoints(), Stable, None).unwrap();
         assert_eq!(latest, "0.34.0");
         assert!(http.calls_to(API).is_empty(), "API must not be consulted");
     }
@@ -708,7 +593,7 @@ mod tests {
         let http = MockHttp::default()
             .route(SCRIPT, ok(&installer_script("0.34.0", "")))
             .route(API, ok(&releases_json(&["cua-driver-rs-v0.35.0"])));
-        let latest = resolve_latest(&http, &endpoints(), ReleaseChannel::Stable, None).unwrap();
+        let latest = resolve_latest(&http, endpoints(), Stable, None).unwrap();
         assert_eq!(latest, "0.34.0");
     }
 
@@ -724,7 +609,7 @@ mod tests {
                     "lume-v1.0.0",
                 ])),
             );
-        let latest = resolve_latest(&http, &endpoints(), ReleaseChannel::Stable, None).unwrap();
+        let latest = resolve_latest(&http, endpoints(), Stable, None).unwrap();
         assert_eq!(latest, "0.29.0");
     }
 
@@ -734,7 +619,7 @@ mod tests {
             .route(SCRIPT, Err("connection refused".into()))
             .route(API, rate_limited())
             .route(FEED, Err("connection refused".into()));
-        let error = resolve_latest(&http, &endpoints(), ReleaseChannel::Stable, None).unwrap_err();
+        let error = resolve_latest(&http, endpoints(), Stable, None).unwrap_err();
         assert_eq!(
             error,
             FetchError::RateLimited {
@@ -749,10 +634,7 @@ mod tests {
             message.contains("60 requests/hour, unauthenticated"),
             "{message}"
         );
-        assert!(
-            message.contains(&crate::version_check::iso8601(1_791_298_445)),
-            "{message}"
-        );
+        assert!(message.contains(&iso8601(1_791_298_445)), "{message}");
         assert!(message.contains("in 10 min"), "{message}");
         assert!(message.contains("GITHUB_TOKEN"), "{message}");
         assert!(!message.contains("Could not reach"), "{message}");
@@ -762,8 +644,7 @@ mod tests {
     fn http_429_is_a_rate_limit_too() {
         let http =
             MockHttp::default().route(API, status(429, &[("retry-after", "30")], "slow down"));
-        let error =
-            fetch_via_api(&http, &endpoints(), ReleaseChannel::Nightly, None, &[]).unwrap_err();
+        let error = latest_in_api(&http, endpoints(), Nightly, None, &[]).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -782,8 +663,7 @@ mod tests {
             API,
             status(403, &[("x-ratelimit-remaining", "42")], "forbidden"),
         );
-        let error =
-            fetch_via_api(&http, &endpoints(), ReleaseChannel::Nightly, None, &[]).unwrap_err();
+        let error = latest_in_api(&http, endpoints(), Nightly, None, &[]).unwrap_err();
         assert_eq!(
             error,
             FetchError::Other("GitHub API returned HTTP 403".into())
@@ -796,7 +676,7 @@ mod tests {
             .route(SCRIPT, Err("dns error: no such host".into()))
             .route(API, Err("dns error: no such host".into()))
             .route(FEED, Err("tls handshake failed".into()));
-        let error = resolve_latest(&http, &endpoints(), ReleaseChannel::Stable, None).unwrap_err();
+        let error = resolve_latest(&http, endpoints(), Stable, None).unwrap_err();
         assert!(matches!(error, FetchError::Network { .. }), "{error:?}");
         let message = error.describe(0);
         assert!(message.starts_with("Could not reach "), "{message}");
@@ -809,13 +689,7 @@ mod tests {
         let http = MockHttp::default()
             .route(SCRIPT, ok(&installer_script("0.28.3", "0.28.3")))
             .route(API, ok(&releases_json(&["cua-driver-rs-v0.34.0"])));
-        let latest = resolve_latest(
-            &http,
-            &endpoints(),
-            ReleaseChannel::Stable,
-            Some("ghp_secret"),
-        )
-        .unwrap();
+        let latest = resolve_latest(&http, endpoints(), Stable, Some("ghp_secret")).unwrap();
         assert_eq!(latest, "0.34.0");
         assert_eq!(http.calls_to(API), vec![Some("ghp_secret".to_owned())]);
         assert_eq!(
@@ -825,14 +699,8 @@ mod tests {
         );
 
         let limited = MockHttp::default().route(API, rate_limited());
-        let error = fetch_via_api(
-            &limited,
-            &endpoints(),
-            ReleaseChannel::Nightly,
-            Some("ghp_secret"),
-            &[],
-        )
-        .unwrap_err();
+        let error =
+            latest_in_api(&limited, endpoints(), Nightly, Some("ghp_secret"), &[]).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -856,7 +724,7 @@ mod tests {
                 _url: &str,
                 _accept: &str,
                 bearer: Option<&str>,
-            ) -> Result<HttpResponse, TransportError> {
+            ) -> Result<HttpResponse, String> {
                 *self.0.borrow_mut() += 1;
                 if bearer.is_some() {
                     status(401, &[], "Bad credentials")
@@ -866,14 +734,7 @@ mod tests {
             }
         }
         let http = Flaky(&calls, releases_json(&["cua-driver-rs-v0.34.0"]));
-        let found = fetch_via_api(
-            &http,
-            &endpoints(),
-            ReleaseChannel::Stable,
-            Some("stale"),
-            &[],
-        )
-        .unwrap();
+        let found = latest_in_api(&http, endpoints(), Stable, Some("stale"), &[]).unwrap();
         assert_eq!(found.as_deref(), Some("0.34.0"));
         assert_eq!(*calls.borrow(), 2);
     }
@@ -891,7 +752,7 @@ mod tests {
                     "cua-driver-rs-v0.33.4",
                 ])),
             );
-        let latest = resolve_latest(&http, &endpoints(), ReleaseChannel::Stable, None).unwrap();
+        let latest = resolve_latest(&http, endpoints(), Stable, None).unwrap();
         assert_eq!(latest, "0.34.0");
     }
 
@@ -906,7 +767,7 @@ mod tests {
                     "cua-driver-rs-v0.34.0",
                 ])),
             );
-        let latest = resolve_latest(&http, &endpoints(), ReleaseChannel::Nightly, None).unwrap();
+        let latest = resolve_latest(&http, endpoints(), Nightly, None).unwrap();
         assert_eq!(latest, "0.34.1-nightly.20261006.7");
         assert!(http.calls_to(SCRIPT).is_empty());
     }
@@ -926,8 +787,44 @@ mod tests {
                 &format!("{API}?per_page=100&page=2"),
                 ok(&releases_json(&["cua-driver-rs-v0.20.0"])),
             );
-        let found = fetch_via_api(&http, &endpoints(), ReleaseChannel::Stable, None, &[]).unwrap();
+        let found = latest_in_api(&http, endpoints(), Stable, None, &[]).unwrap();
         assert_eq!(found.as_deref(), Some("0.20.0"));
+    }
+
+    #[test]
+    fn newest_reads_only_published_versions_of_its_channel() {
+        let pick = |tags: &[&str], channel| newest(tags.iter().copied(), channel, &[]);
+        let nightly = "nightly-cua-driver-rs-v0.20.0-nightly.20260812.";
+        let tags = [
+            "cua-driver-v9.9.9",
+            "cua-driver-rs-v0.1.3",
+            "cua-driver-rs-v0.1.10",
+            "cua-driver-rs-v0.2.1-nightly.20260812.42",
+            "cua-driver-rs-v0.2.1+build",
+            &format!("{nightly}42"),
+            &format!("{nightly}7"),
+            "nightly-cua-driver-rs-v9.9.9",
+        ];
+        assert_eq!(pick(&tags, Stable).as_deref(), Some("0.1.10"));
+        assert_eq!(
+            pick(&tags, Nightly).as_deref(),
+            Some("0.20.0-nightly.20260812.42")
+        );
+        assert_eq!(pick(&["cua-driver-v9.9.9"], Stable), None);
+        let withdrawn = ["0.1.10".to_owned()];
+        assert_eq!(newest(tags, Stable, &withdrawn).as_deref(), Some("0.1.3"));
+    }
+
+    #[test]
+    fn the_api_skips_drafts_but_accepts_prereleases() {
+        let body = serde_json::json!([
+            {"tag_name": "cua-driver-rs-v0.2.0", "draft": true, "prerelease": false},
+            {"tag_name": "cua-driver-rs-v0.1.5", "draft": false, "prerelease": true},
+            {"tag_name": "cua-driver-rs-v0.1.4", "draft": false, "prerelease": false},
+        ]);
+        let http = MockHttp::default().route(API, ok(&body.to_string()));
+        let found = latest_in_api(&http, endpoints(), Stable, None, &[]).unwrap();
+        assert_eq!(found.as_deref(), Some("0.1.5"));
     }
 
     #[test]
@@ -970,17 +867,10 @@ mod tests {
              {\"message\":\"API rate limit exceeded for ip\"}",
         );
         let endpoints = Endpoints {
-            releases_api: format!("{base}/repos/trycua/cua/releases"),
+            releases_api: &format!("{base}/repos/trycua/cua/releases"),
             ..endpoints()
         };
-        let error = fetch_via_api(
-            &UreqClient::new(),
-            &endpoints,
-            ReleaseChannel::Nightly,
-            None,
-            &[],
-        )
-        .unwrap_err();
+        let error = latest_in_api(&UreqClient::new(), endpoints, Nightly, None, &[]).unwrap_err();
         assert_eq!(
             error,
             FetchError::RateLimited {
@@ -1000,12 +890,11 @@ mod tests {
             .unwrap()
             .port();
         let endpoints = Endpoints {
-            installer_script: format!("http://127.0.0.1:{port}/_install-rust.sh"),
-            releases_api: format!("http://127.0.0.1:{port}/releases"),
-            releases_feed: format!("http://127.0.0.1:{port}/releases.atom"),
+            installer_script: &format!("http://127.0.0.1:{port}/_install-rust.sh"),
+            releases_api: &format!("http://127.0.0.1:{port}/releases"),
+            releases_feed: &format!("http://127.0.0.1:{port}/releases.atom"),
         };
-        let error = resolve_latest(&UreqClient::new(), &endpoints, ReleaseChannel::Stable, None)
-            .unwrap_err();
+        let error = resolve_latest(&UreqClient::new(), endpoints, Stable, None).unwrap_err();
         assert!(matches!(error, FetchError::Network { .. }), "{error:?}");
         assert!(error.describe(0).starts_with("Could not reach 127.0.0.1:"));
     }

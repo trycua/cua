@@ -268,7 +268,7 @@ impl ApprovalLog {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
-        let line = format!("{} {entry}\n", crate::version_check::iso8601(now));
+        let line = format!("{} {entry}\n", crate::clock::iso8601(now));
         self.file.write_all(line.as_bytes()).map_err(|error| {
             format!(
                 "cannot write the approval log {}: {error}",

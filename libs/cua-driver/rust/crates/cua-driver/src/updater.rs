@@ -110,15 +110,11 @@ fn host_app(path: &std::path::Path) -> Option<String> {
 
 /// Whether this is `cua_driver/bin/<executable>` of an importable package.
 fn in_python_package(executable: &std::path::Path) -> bool {
-    let Some(bin) = executable.parent() else {
-        return false;
-    };
-    let Some(package) = bin.parent() else {
-        return false;
-    };
-    bin.file_name().is_some_and(|name| name == "bin")
-        && package.file_name().is_some_and(|name| name == "cua_driver")
-        && package.join("__init__.py").is_file()
+    executable
+        .parent()
+        .filter(|bin| bin.ends_with("cua_driver/bin"))
+        .and_then(std::path::Path::parent)
+        .is_some_and(|package| package.join("__init__.py").is_file())
 }
 
 /// How long one ownership query may run before the install counts as unmanaged.
@@ -171,40 +167,19 @@ fn pacman_owns_path(
         }
     };
     let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+    cua_driver_core::process::wait_or_kill(&mut child, deadline, Duration::from_millis(10))
+        .is_ok_and(|status| status.is_some_and(|status| status.success()))
 }
 
-/// Canonical install-script URLs. Match what the docs print as the one-liner;
-/// users who run `cua-driver update --apply` and re-run the printed manual
-/// command land at the exact same script. Per-OS gating keeps the unused
-/// constant from triggering `dead_code` on the platform that doesn't use it.
-#[cfg(not(windows))]
-const CANONICAL_INSTALL_SH: &str = "https://cua.ai/driver/install.sh";
-#[cfg(windows)]
-const CANONICAL_INSTALL_PS1: &str = "https://cua.ai/driver/install.ps1";
+/// The installer script the docs name.
+const INSTALL_SCRIPT_URL: &str = if cfg!(windows) {
+    "https://cua.ai/driver/install.ps1"
+} else {
+    "https://cua.ai/driver/install.sh"
+};
 
-/// The env var both scripts honour to pin the target release tag. Set to a
-/// bare version like `"0.2.18"` (no `cua-driver-rs-v` prefix). See
-/// `libs/cua-driver/scripts/_install-rust.sh` + `install.ps1`.
-const VERSION_PIN_ENV: &str = "CUA_DRIVER_RS_VERSION";
-const INSTALL_CHANNEL_ENV: &str = "CUA_DRIVER_INSTALL_CHANNEL";
-const RELEASE_VERSION_ENV: &str = "CUA_DRIVER_RELEASE_VERSION";
-
-/// Invoke the canonical installer pinned to `version`. Returns the
-/// installer's exit status so the caller can produce the right
-/// "succeeded / failed — re-run manually" message.
+/// Install one release: `version` pins it for the canonical installer script.
+/// Returns the script's exit status.
 pub fn run_install_script(version: &str) -> std::io::Result<ExitStatus> {
     run_install_script_with_owner(version, update_owner())
 }
@@ -219,60 +194,37 @@ fn run_install_script_with_owner(
             owner.guidance(),
         ));
     }
-    #[cfg(windows)]
-    {
-        // Match the documented Windows one-liner: `irm <url> | iex`.
-        // -ExecutionPolicy Bypass lets the downloaded script run on
-        // machines with the default restricted policy without requiring
-        // the user to Set-ExecutionPolicy first. -NoProfile keeps any
-        // user profile script from racing the install.
-        let pwsh_cmd = format!("iwr -useb {CANONICAL_INSTALL_PS1} | iex");
-        Command::new("powershell.exe")
-            .env(VERSION_PIN_ENV, version)
-            .env(INSTALL_CHANNEL_ENV, "update_apply")
-            .env(RELEASE_VERSION_ENV, version)
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &pwsh_cmd,
-            ])
-            .status()
-    }
-
-    #[cfg(not(windows))]
-    {
-        // Match the canonical curl-piped-to-bash invocation. install.sh
-        // delegates to the Rust implementation by default.
-        let bash_cmd = format!("curl -fsSL {CANONICAL_INSTALL_SH} | bash");
-        Command::new("bash")
-            .env(VERSION_PIN_ENV, version)
-            .env(INSTALL_CHANNEL_ENV, "update_apply")
-            .env(RELEASE_VERSION_ENV, version)
-            .args(["-c", &bash_cmd])
-            .status()
-    }
+    // On Windows, `Bypass` runs the script under the default execution policy,
+    // and `-NoProfile` keeps the user's profile script out of the install.
+    let (shell, args, script): (_, &[&str], _) = if cfg!(windows) {
+        (
+            "powershell.exe",
+            &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"],
+            format!("iwr -useb {INSTALL_SCRIPT_URL} | iex"),
+        )
+    } else {
+        ("bash", &["-c"], manual_install_one_liner())
+    };
+    Command::new(shell)
+        .env("CUA_DRIVER_RS_VERSION", version)
+        .env("CUA_DRIVER_INSTALL_CHANNEL", "update_apply")
+        .env("CUA_DRIVER_RELEASE_VERSION", version)
+        .args(args)
+        .arg(script)
+        .status()
 }
 
-/// True if the local cua-driver daemon is currently accepting connections
-/// on its default socket / named pipe. Used post-install to decide whether
-/// to print the "restart the daemon to pick up the new binary" hint.
+/// Whether a daemon answers on the default socket.
 pub fn daemon_is_running() -> bool {
     crate::serve::is_daemon_listening(&crate::serve::default_socket_path())
 }
 
-/// The platform-appropriate manual re-install command, used in both the
-/// "available, run --apply" preview and the "apply failed, retry manually"
-/// error message. Kept here so both messages stay in sync.
+/// The documented install command, for messages.
 pub fn manual_install_one_liner() -> String {
-    #[cfg(windows)]
-    {
-        format!("irm {CANONICAL_INSTALL_PS1} | iex")
-    }
-    #[cfg(not(windows))]
-    {
-        format!("curl -fsSL {CANONICAL_INSTALL_SH} | bash")
+    if cfg!(windows) {
+        format!("irm {INSTALL_SCRIPT_URL} | iex")
+    } else {
+        format!("curl -fsSL {INSTALL_SCRIPT_URL} | bash")
     }
 }
 

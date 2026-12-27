@@ -8,12 +8,14 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use crate::clock::unix_now;
+
 use super::rollup::{has_daily_budget_available, reserve_daily_budget};
 use super::store::*;
 use super::{
-    build_payload, current_epoch_secs, current_product_version, event, is_enabled, parse_env_bool,
-    post_success, post_to_posthog, strict_release_version, Transport, ENV_INSTALL_CHANNEL,
-    ENV_LIFECYCLE_WORKER, ENV_RELEASE_VERSION,
+    build_payload, current_product_version, env_flag, event, is_enabled, post_success,
+    post_to_posthog, strict_release_version, Transport, ENV_INSTALL_CHANNEL, ENV_LIFECYCLE_WORKER,
+    ENV_RELEASE_VERSION,
 };
 
 const LIFECYCLE_RETRY_BACKOFF_SECS: u64 = 15 * 60;
@@ -64,7 +66,7 @@ pub(super) fn lifecycle_is_current() -> bool {
 }
 
 pub(super) fn lifecycle_retry_deferred() -> bool {
-    let now = current_epoch_secs();
+    let now = unix_now();
     marker_path(TELEMETRY_RETRY_AFTER_FILE_NAME)
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -74,7 +76,7 @@ pub(super) fn lifecycle_retry_deferred() -> bool {
 }
 
 fn defer_lifecycle_retry(home: &Path) {
-    let retry_after = current_epoch_secs().saturating_add(LIFECYCLE_RETRY_BACKOFF_SECS);
+    let retry_after = unix_now().saturating_add(LIFECYCLE_RETRY_BACKOFF_SECS);
     let _ = std::fs::write(
         home.join(TELEMETRY_RETRY_AFTER_FILE_NAME),
         retry_after.to_string(),
@@ -85,7 +87,7 @@ fn defer_lifecycle_retry(home: &Path) {
 /// process only spawns this worker, so a blackholed telemetry endpoint cannot
 /// delay MCP initialization, daemon startup, or finite CLI commands.
 pub(crate) fn run_lifecycle_worker_if_requested() -> bool {
-    if !parse_env_bool(ENV_LIFECYCLE_WORKER).unwrap_or(false) {
+    if !env_flag(ENV_LIFECYCLE_WORKER).unwrap_or(false) {
         return false;
     }
     if !lifecycle_is_current() {
@@ -112,7 +114,7 @@ pub(super) fn spawn_first_run_registration_worker_with_args<S: AsRef<OsStr>>(
     // concurrent startups never spawn a doomed or duplicate worker.
     let lock = try_lifecycle_lock(&home)?;
     get_or_create_install_id()?;
-    let has_budget = has_daily_budget_available(&home, current_epoch_secs());
+    let has_budget = has_daily_budget_available(&home, unix_now());
     drop(lock);
     if !has_budget {
         return None;
@@ -156,7 +158,7 @@ pub(super) fn capture_install_with_poster(
         eprintln!("{FIRST_RUN_NOTICE}");
     }
     if let Some(identity) = get_or_create_install_id() {
-        capture_install_for_identity_locked(&home, &identity, current_epoch_secs(), &mut post);
+        capture_install_for_identity_locked(&home, &identity, unix_now(), &mut post);
     }
 }
 

@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::clock::unix_now;
+use crate::env_vars::flag as env_flag;
 use cua_driver_core::server::{ToolCompletionObservation, ToolErrorClass};
 use cua_driver_core::session::{
     CaptureModality, CursorOutcomeObservation, SessionDeclaration, SessionEndReason,
@@ -186,15 +188,15 @@ fn effective_enabled() -> (bool, &'static str) {
     }) {
         return (false, "do_not_track");
     }
-    if let Some(value) = parse_env_bool(ENV_TELEMETRY_ENABLED) {
+    if let Some(value) = env_flag(ENV_TELEMETRY_ENABLED) {
         return (value, "environment");
     }
-    if let Some(value) = parse_env_bool(ENV_TELEMETRY_ENABLED_COMPAT) {
+    if let Some(value) = env_flag(ENV_TELEMETRY_ENABLED_COMPAT) {
         return (value, "environment_compat");
     }
     // The switches every Cua program shares: `CUA_TELEMETRY`, then
     // `cua config set telemetry off` / the Spaces app setting.
-    if let Some(value) = parse_env_bool(cua_telemetry::config::ENV_TELEMETRY) {
+    if let Some(value) = env_flag(cua_telemetry::config::ENV_TELEMETRY) {
         return (value, "environment_shared");
     }
     if shared_config_disabled() {
@@ -800,12 +802,12 @@ pub(crate) fn record_cli_completed(command: &str, exit_code: i32) {
 pub(crate) fn is_legacy_worker() -> bool {
     [ENV_CLI_COMPLETION_WORKER, ENV_UPDATE_EVENT_WORKER]
         .into_iter()
-        .any(|name| parse_env_bool(name).unwrap_or(false))
+        .any(|name| env_flag(name).unwrap_or(false))
 }
 
 // An older launcher can still own this invocation's completion.
 pub(crate) fn is_wrapped_cli_child() -> bool {
-    parse_env_bool(ENV_CLI_WRAPPED_CHILD).unwrap_or(false)
+    env_flag(ENV_CLI_WRAPPED_CHILD).unwrap_or(false)
 }
 
 // ── Closed vocabularies ──────────────────────────────────────────────────
@@ -926,7 +928,7 @@ fn record_rollup(transport: Transport, mutate: impl FnOnce(&mut RollupCounts)) {
     let (Some(home), Some(identity)) = (telemetry_home_dir(), get_or_create_install_id()) else {
         return;
     };
-    let now = current_epoch_secs();
+    let now = unix_now();
     let Some((pending, payload)) = claim_summary(&home, &identity, transport, now, mutate) else {
         return;
     };
@@ -969,7 +971,7 @@ fn capture_bounded(event_name: &'static str, properties: Value, transport: Trans
         event_name,
         properties,
         transport,
-        current_epoch_secs(),
+        unix_now(),
         |event_name, payload| {
             dispatch_background_task(move || {
                 if let Err(error) = post_to_posthog(&payload) {
@@ -1012,7 +1014,7 @@ fn build_payload(
         "os_major": os_major(),
         "arch": arch(),
         "is_ci": is_ci(),
-        "is_synthetic": parse_env_bool(ENV_TELEMETRY_SYNTHETIC).unwrap_or(false),
+        "is_synthetic": env_flag(ENV_TELEMETRY_SYNTHETIC).unwrap_or(false),
         "transport": transport.as_str(),
         "process_session_id": process_session_id(),
         "id_persisted": identity.persisted,
@@ -1148,28 +1150,13 @@ fn current_product_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn current_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
 fn process_session_id() -> String {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| uuid::Uuid::new_v4().to_string()).clone()
 }
 
-fn parse_env_bool(name: &str) -> Option<bool> {
-    let value = crate::env_vars::var(name)?;
-    match value.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "no" | "off" => Some(false),
-        "1" | "true" | "yes" | "on" => Some(true),
-        _ => None,
-    }
-}
-
 fn debug_log(args: std::fmt::Arguments<'_>) {
-    if parse_env_bool(ENV_TELEMETRY_DEBUG).unwrap_or(false) {
+    if env_flag(ENV_TELEMETRY_DEBUG).unwrap_or(false) {
         eprintln!("[telemetry] {args}");
     } else {
         tracing::debug!(target: "cua_driver::telemetry", "{args}");

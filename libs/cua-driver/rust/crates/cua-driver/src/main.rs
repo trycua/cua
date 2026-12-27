@@ -23,6 +23,7 @@ mod broken_pipe;
 mod bundle;
 mod check_update_tool;
 mod cli;
+mod clock;
 mod connect;
 mod doctor;
 mod driver_service_http;

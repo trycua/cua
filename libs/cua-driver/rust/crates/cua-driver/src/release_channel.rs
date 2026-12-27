@@ -26,6 +26,17 @@ impl ReleaseChannel {
         }
     }
 
+    /// What precedes the version in this channel's release tags. Other products
+    /// in the monorepo use other prefixes.
+    pub const fn tag_prefix(self) -> &'static str {
+        match self {
+            Self::Stable => "cua-driver-rs-v",
+            Self::Nightly => "nightly-cua-driver-rs-v",
+        }
+    }
+
+    /// The channel that publishes `version`, or `None` for a build that no
+    /// channel does.
     pub fn from_version(version: &str) -> Option<Self> {
         let parsed = semver::Version::parse(version).ok()?;
         if parsed.build.is_empty() && parsed.pre.is_empty() && parsed.to_string() == version {

@@ -73,13 +73,12 @@
 //! home directory proves that client is installed. Never clobbers an existing
 //! `<agent_skills>/cua-driver` link — preserves dev users' hand-rolled symlinks.
 
+use crate::release_channel::ReleaseChannel;
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const SKILL_PACK_NAME: &str = "cua-driver";
-const STABLE_RELEASE_TAG_PREFIX: &str = "cua-driver-rs-v";
-const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v";
 /// Pre-rename name. The skill pack used to install as `cua-driver-rs`
 /// (when the Rust port lived at `libs/cua-driver-rs/`). On install /
 /// uninstall we sweep this name out of every agent skills dir and the
@@ -880,31 +879,13 @@ fn fetch_into(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
 }
 
 fn skill_release_url(version: &str) -> String {
-    let tag_prefix = if is_nightly_version(version) {
-        NIGHTLY_RELEASE_TAG_PREFIX
-    } else {
-        STABLE_RELEASE_TAG_PREFIX
-    };
+    let channel = ReleaseChannel::from_version(version).unwrap_or_default();
     format!(
-        "https://github.com/trycua/cua/releases/download/{tag_prefix}{version}/\
-         {STABLE_RELEASE_TAG_PREFIX}{version}-skills.tar.gz"
+        "https://github.com/trycua/cua/releases/download/{}{version}/\
+         {}{version}-skills.tar.gz",
+        channel.tag_prefix(),
+        ReleaseChannel::Stable.tag_prefix()
     )
-}
-
-fn is_nightly_version(version: &str) -> bool {
-    let Ok(version) = semver::Version::parse(version) else {
-        return false;
-    };
-    if !version.build.is_empty() {
-        return false;
-    }
-    let parts = version.pre.as_str().split('.').collect::<Vec<_>>();
-    matches!(parts.as_slice(), ["nightly", date, run]
-        if date.len() == 8
-            && date.bytes().all(|byte| byte.is_ascii_digit())
-            && !run.is_empty()
-            && !run.starts_with('0')
-            && run.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn http_get_text(url: &str) -> Result<String> {

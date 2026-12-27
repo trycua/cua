@@ -27,6 +27,15 @@ pub(crate) fn var(name: &str) -> Option<String> {
     var_os(name).and_then(|value| value.into_string().ok())
 }
 
+/// A boolean variable, or `None` when it is unset or unrecognized.
+pub(crate) fn flag(name: &str) -> Option<bool> {
+    match var(name)?.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Some(false),
+        "1" | "true" | "yes" | "on" => Some(true),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 pub(crate) use overrides::Overrides;
 
@@ -118,5 +127,28 @@ mod overrides {
             assert_eq!(super::var(name), None);
         }
         assert_eq!(get(name), None);
+    }
+
+    #[test]
+    fn flags_ignore_case_and_whitespace_and_nothing_else() {
+        let name = "CUA_DRIVER_ENV_VARS_TEST_FLAG";
+        let mut env = Overrides::new();
+        for (value, flag) in [
+            ("TRUE", Some(true)),
+            (" 1 ", Some(true)),
+            ("Yes", Some(true)),
+            ("on", Some(true)),
+            ("0", Some(false)),
+            ("Off", Some(false)),
+            ("no", Some(false)),
+            ("false", Some(false)),
+            ("", None),
+            ("2", None),
+        ] {
+            env.set(name, value);
+            assert_eq!(super::flag(name), flag, "{value:?}");
+        }
+        env.unset(name);
+        assert_eq!(super::flag(name), None);
     }
 }

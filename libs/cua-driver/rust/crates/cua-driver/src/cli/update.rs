@@ -7,7 +7,7 @@ use super::{exit, print_json, usage};
 use crate::release_channel::{self, ReleaseChannel};
 use crate::telemetry::{UpdateApplyOutcome, UpdateCheckOutcome, UpdateFailureClass};
 use crate::version_check::UpdateState;
-use crate::{telemetry, updater, version_check};
+use crate::{release_source, telemetry, updater, version_check};
 use serde_json::json;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -16,10 +16,7 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// canonical installer script (see [`crate::updater`]).
 pub(super) fn run(apply: bool, json: bool) {
     if let Some(owner) = updater::update_owner() {
-        return report(
-            version_check::check_update_state_with_owner(false, Some(owner)),
-            json,
-        );
+        return report(UpdateState::managed_by(&owner), json);
     }
     if apply && crate::bundle::is_local_installation() {
         eprintln!(
@@ -57,7 +54,7 @@ pub(super) fn run(apply: bool, json: bool) {
         }
     };
 
-    let latest = version_check::fetch_latest_version().unwrap_or_else(|error| {
+    let latest = release_source::latest(selected).unwrap_or_else(|error| {
         telemetry::capture_update_checked(UpdateCheckOutcome::Unavailable);
         applied(
             None,
@@ -72,8 +69,7 @@ pub(super) fn run(apply: bool, json: bool) {
     });
     // Keep the cache in step with what the user is told.
     version_check::record_latest(selected, &latest);
-    let current = ReleaseChannel::from_version(CURRENT);
-    if !version_check::update_is_available(&latest, CURRENT, current, selected) {
+    if !version_check::update_is_available(&latest, CURRENT, selected) {
         telemetry::capture_update_checked(UpdateCheckOutcome::UpToDate);
         applied(
             Some(&latest),

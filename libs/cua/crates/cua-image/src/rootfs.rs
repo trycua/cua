@@ -2,7 +2,8 @@
 //! tar as a single-layer OCI image, and unpack OCI layers (with whiteouts)
 //! into a directory.
 
-use std::io::{BufReader, Read, Write};
+use std::ffi::OsStr;
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::Compression;
@@ -16,6 +17,11 @@ use crate::layout::PackedImage;
 use crate::manifest::{Descriptor, image_config};
 use crate::media_types::{OCI_LAYER_GZIP, is_container_layer};
 use crate::registry::RegistryClient;
+
+/// The whiteout that empties its directory.
+const OPAQUE: &str = ".wh..wh..opq";
+/// In an unpacked rootfs: every layer was applied.
+const COMPLETE: &str = ".complete";
 
 /// Container config applied to a packed rootfs.
 #[derive(Clone, Debug, Default)]
@@ -101,66 +107,163 @@ pub fn pack_dir(dir: &Path, arch: &str, cfg: &RootfsConfig, out_dir: &Path) -> R
     img
 }
 
-fn safe_join(root: &Path, rel: &Path) -> Option<PathBuf> {
-    let mut out = root.to_path_buf();
-    for c in rel.components() {
-        match c {
-            Component::Normal(p) => out.push(p),
-            Component::CurDir => {}
-            _ => return None, // absolute, `..`, prefixes: refuse
+fn refused(path: &Path, why: &str) -> ImageError {
+    ImageError::Registry(format!(
+        "refused image layer entry \"{}\": {why}",
+        path.display().to_string().escape_debug()
+    ))
+}
+
+/// `r`, with something that is not there as `None`.
+fn present<T>(r: std::io::Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The names in `path`, a path of a layer. One that is absolute or has a
+/// `..` is refused.
+fn names(path: &Path) -> Result<Vec<&OsStr>> {
+    path.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| match c {
+            Component::Normal(n) => Ok(n),
+            _ => Err(refused(path, "it escapes the rootfs")),
+        })
+        .collect()
+}
+
+/// The directory `names` below `root`, for entry `path`. Every one on the way
+/// must be a directory of the rootfs itself: a symlink, which may lead to any
+/// directory of this host, is refused and never followed. Missing ones are
+/// made, or with `make` off, end the walk with `None`.
+fn directory(root: &Path, names: &[&OsStr], path: &Path, make: bool) -> Result<Option<PathBuf>> {
+    let mut dir = root.to_path_buf();
+    for name in names {
+        dir.push(name);
+        match present(std::fs::symlink_metadata(&dir))? {
+            Some(m) if m.is_dir() => {}
+            Some(_) => {
+                return Err(refused(
+                    path,
+                    "it is below a symlink or a file, not a directory",
+                ));
+            }
+            None if make => std::fs::create_dir(&dir)?,
+            None => return Ok(None),
         }
     }
-    Some(out)
+    Ok(Some(dir))
+}
+
+/// Removes `path` itself, with all below it: a symlink goes, never what it
+/// leads to. Its parent must come from [`directory`].
+fn remove(path: &Path) -> Result<()> {
+    let removed = match present(std::fs::symlink_metadata(path))? {
+        None => return Ok(()),
+        Some(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Some(_) => std::fs::remove_file(path).or_else(|e| match cfg!(windows) {
+            // A symlink to a directory.
+            true => std::fs::remove_dir(path),
+            false => Err(e),
+        }),
+    };
+    present(removed).map(|_| ())
 }
 
 /// Apply one OCI layer onto `root`, honouring whiteouts (`.wh.<name>` deletes
 /// `<name>`, `.wh..wh..opq` empties the directory).
+///
+/// A layer is untrusted, and `root` is a directory of this host. So no
+/// symlink in `root` is ever followed: an entry, whiteout or hard link that
+/// goes through one is an error, and one in an entry's place is replaced.
 pub fn apply_layer(layer: impl Read, root: &Path) -> Result<()> {
+    std::fs::create_dir_all(root)?;
     let mut archive = tar::Archive::new(layer);
     archive.set_preserve_permissions(true);
     archive.set_overwrite(true);
     archive.set_unpack_xattrs(false);
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() {
             continue;
+        }
+        let path = entry.path()?.into_owned();
+        let names = names(&path)?;
+        let Some((leaf, parents)) = names.split_last() else {
+            continue; // The root itself.
         };
-        let parent = path.parent().unwrap_or(Path::new(""));
-        if name == ".wh..wh..opq" {
-            if let Some(dir) = safe_join(root, parent)
-                && let Ok(rd) = std::fs::read_dir(&dir)
-            {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    let _ = if p.is_dir() && !p.is_symlink() {
-                        std::fs::remove_dir_all(&p)
-                    } else {
-                        std::fs::remove_file(&p)
-                    };
+        if leaf.as_encoded_bytes() == OPAQUE.as_bytes() {
+            if let Some(dir) = directory(root, parents, &path, false)? {
+                for e in std::fs::read_dir(&dir)? {
+                    remove(&e?.path())?;
                 }
             }
             continue;
         }
-        if let Some(target) = name.strip_prefix(".wh.") {
-            if let Some(p) = safe_join(root, &parent.join(target)) {
-                let _ = if p.is_dir() && !p.is_symlink() {
-                    std::fs::remove_dir_all(&p)
-                } else {
-                    std::fs::remove_file(&p)
-                };
+        // AUFS bookkeeping (`.wh..wh.plnk/`), not files of the image.
+        if names
+            .iter()
+            .any(|n| n.as_encoded_bytes().starts_with(b".wh..wh."))
+        {
+            continue;
+        }
+        if leaf.as_encoded_bytes().starts_with(b".wh.") {
+            let gone = leaf.to_str().and_then(|n| n.strip_prefix(".wh."));
+            // One name: not empty, `.`, `..` or (on Windows) a path.
+            let gone = gone
+                .filter(|n| {
+                    Path::new(n)
+                        .components()
+                        .eq([Component::Normal(n.as_ref())])
+                })
+                .ok_or_else(|| refused(&path, "a whiteout of no file"))?;
+            if let Some(dir) = directory(root, parents, &path, false)? {
+                remove(&dir.join(gone))?;
             }
             continue;
         }
-        if safe_join(root, &path).is_none() {
-            return Err(ImageError::Registry(format!(
-                "layer entry escapes rootfs: {}",
-                path.display()
-            )));
+        // Found before anything is made or removed.
+        let link = match kind.is_hard_link() {
+            true => Some(link_target(&entry, root, &path)?),
+            false => None,
+        };
+        let dest = directory(root, parents, &path, true)?
+            .expect("made where missing")
+            .join(leaf);
+        // A directory over a directory keeps what is in it. (Before ustar, a
+        // trailing slash said "directory".)
+        let is_dir = kind.is_dir() || entry.path_bytes().ends_with(b"/");
+        if !is_dir || !std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
+            remove(&dest)?;
         }
-        entry.unpack_in(root)?;
+        match link {
+            Some(target) => std::fs::hard_link(target, &dest)?,
+            None => {
+                entry.unpack(&dest)?;
+            }
+        }
     }
     Ok(())
+}
+
+/// The file of the rootfs that hard link `entry`, at `path`, names.
+fn link_target(entry: &tar::Entry<'_, impl Read>, root: &Path, path: &Path) -> Result<PathBuf> {
+    let no_file = || refused(path, "a hard link to no file of the image");
+    let to = entry.link_name()?.ok_or_else(no_file)?;
+    let names = names(&to).map_err(|_| no_file())?;
+    let (leaf, parents) = names.split_last().ok_or_else(no_file)?;
+    let target = directory(root, parents, path, false)?
+        .ok_or_else(no_file)?
+        .join(leaf);
+    match present(std::fs::symlink_metadata(&target))? {
+        // `hard_link` links a symlink itself on Unix only.
+        Some(m) if !m.is_dir() && (cfg!(unix) || !m.is_symlink()) => Ok(target),
+        _ => Err(no_file()),
+    }
 }
 
 /// Unpack a list of (possibly gzip or zstd compressed) layer files, bottom first.
@@ -193,8 +296,8 @@ pub async fn pull(
 ) -> Result<PathBuf> {
     let (pinned, manifest, digest) = client.resolve_platform(reference, arch).await?;
     let dest = cache.rootfs_dir(&digest)?;
-    if dest.join(".complete").exists() {
-        cua_vmm::disk::mark_used(&dest);
+    if is_file(&dest.join(COMPLETE)) {
+        mark_used(&dest)?;
         return Ok(dest);
     }
     // Layers plus the unpacked tree (about twice the compressed size).
@@ -225,10 +328,33 @@ pub async fn pull(
     tokio::task::spawn_blocking(move || unpack_layers(&files, &d))
         .await
         .map_err(|e| ImageError::Registry(e.to_string()))??;
-    std::fs::write(dest.join(".complete"), &digest)?;
+    mark_used(&dest)?;
+    write_marker(&dest.join(COMPLETE), digest.as_bytes())?;
     cache.record_ref(reference, &digest)?;
-    cua_vmm::disk::mark_used(&dest);
     Ok(dest)
+}
+
+/// Whether `path` is a file itself, not a symlink to one.
+fn is_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Writes a file of the cache's own into an unpacked rootfs, in place of what
+/// the image has there: written through a symlink, it would overwrite a file
+/// of this host.
+fn write_marker(path: &Path, data: &[u8]) -> Result<()> {
+    remove(path)?;
+    Ok(std::fs::File::create_new(path)?.write_all(data)?)
+}
+
+/// [`cua_vmm::disk::mark_used`] for unpacked rootfs `dir`.
+fn mark_used(dir: &Path) -> Result<()> {
+    let marker = dir.join(cua_vmm::disk::LAST_USED);
+    if !is_file(&marker) {
+        write_marker(&marker, b"")?;
+    }
+    cua_vmm::disk::mark_used(dir);
+    Ok(())
 }
 
 /// The run config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`) in an
@@ -589,6 +715,232 @@ mod tests {
         let bytes = b.into_inner().unwrap();
         assert!(apply_layer(&bytes[..], &d.path().join("r")).is_err());
         assert!(!d.path().join("escape").exists());
+    }
+
+    /// One entry: its path, type, link target and contents, as given (the
+    /// builder would refuse some of them).
+    type Raw<'a> = (&'a str, tar::EntryType, &'a str, &'a [u8]);
+
+    fn raw_layer(entries: &[Raw]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, kind, to, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(*kind);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o755);
+            let g = h.as_gnu_mut().unwrap();
+            g.name[..path.len()].copy_from_slice(path.as_bytes());
+            g.linkname[..to.len()].copy_from_slice(to.as_bytes());
+            h.set_cksum();
+            b.append(&h, *data).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    const FILE: tar::EntryType = tar::EntryType::Regular;
+    const DIR: tar::EntryType = tar::EntryType::Directory;
+    #[cfg(unix)]
+    const SYMLINK: tar::EntryType = tar::EntryType::Symlink;
+    const HARDLINK: tar::EntryType = tar::EntryType::Link;
+
+    /// A host directory with `secret` and `sub/secret`, beside an empty
+    /// rootfs. Short paths: a tar header holds 100 bytes.
+    #[cfg(unix)]
+    struct Host(tempfile::TempDir);
+
+    #[cfg(unix)]
+    impl Host {
+        fn new() -> Self {
+            let d = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            std::fs::create_dir_all(d.path().join("host/sub")).unwrap();
+            for f in ["host/secret", "host/sub/secret"] {
+                std::fs::write(d.path().join(f), b"secret").unwrap();
+            }
+            Self(d)
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.0.path().join("host")
+        }
+
+        fn root(&self) -> PathBuf {
+            self.0.path().join("root")
+        }
+
+        /// Its two files are there, whole, and nothing else.
+        #[track_caller]
+        fn untouched(&self, what: &str) {
+            use std::os::unix::fs::MetadataExt;
+            for (dir, want) in [("", vec!["secret", "sub"]), ("sub", vec!["secret"])] {
+                let dir = self.dir().join(dir);
+                let mut got: Vec<_> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                got.sort();
+                assert_eq!(got, want, "{what}");
+                let secret = dir.join("secret");
+                assert_eq!(std::fs::read(&secret).unwrap(), b"secret", "{what}");
+                assert_eq!(secret.metadata().unwrap().nlink(), 1, "{what}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_entry_goes_through_a_symlink() {
+        for (path, kind, to) in [
+            ("link/.wh..wh..opq", FILE, ""),
+            ("link/.wh.secret", FILE, ""),
+            ("link/.wh.sub", FILE, ""),
+            ("link/sub/.wh..wh..opq", FILE, ""),
+            ("link/sub/.wh.secret", FILE, ""),
+            ("./link/./.wh.secret", FILE, ""),
+            ("link/pwn", FILE, ""),
+            ("link/secret", FILE, ""),
+            ("link/sub/pwn", FILE, ""),
+            ("link/pwn", DIR, ""),
+            ("link/pwn/deeper", DIR, ""),
+            ("link/pwn", SYMLINK, "x"),
+            ("link/pwn", HARDLINK, "own"),
+            ("stolen", HARDLINK, "link/secret"),
+        ] {
+            // The symlink in the same layer, or in one below; to the host
+            // directory by an absolute path or a relative one.
+            for split in [false, true] {
+                for relative in [false, true] {
+                    let h = Host::new();
+                    let dir = h.dir().display().to_string();
+                    let entries = [
+                        ("own", FILE, "", &b"own"[..]),
+                        (
+                            "link",
+                            SYMLINK,
+                            if relative { "../host" } else { &dir },
+                            b"",
+                        ),
+                        (path, kind, to, b""),
+                    ];
+                    let what = format!("{path} {kind:?} split={split} relative={relative}");
+                    let r = if split {
+                        apply_layer(&raw_layer(&entries[..2])[..], &h.root()).unwrap();
+                        apply_layer(&raw_layer(&entries[2..])[..], &h.root())
+                    } else {
+                        apply_layer(&raw_layer(&entries)[..], &h.root())
+                    };
+                    let e = r.expect_err(&what).to_string();
+                    assert!(e.contains("refused image layer entry"), "{what}: {e}");
+                    h.untouched(&what);
+                }
+            }
+        }
+    }
+
+    /// What takes a symlink's place, or removes it, leaves its target alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_replaced_and_removed_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        for (path, kind) in [
+            ("link", FILE),
+            ("link", DIR),
+            ("link/", DIR),
+            (".wh.link", FILE),
+            (".wh..wh..opq", FILE),
+        ] {
+            for to in ["../host", "../host/secret"] {
+                let h = Host::new();
+                std::fs::set_permissions(h.dir(), PermissionsExt::from_mode(0o700)).unwrap();
+                let layer = raw_layer(&[("link", SYMLINK, to, b""), (path, kind, "", b"")]);
+                apply_layer(&layer[..], &h.root()).unwrap();
+                let link = h.root().join("link");
+                assert!(!link.is_symlink(), "{path}");
+                assert_eq!(link.exists(), !path.starts_with(".wh."), "{path}");
+                assert_eq!(link.is_dir(), kind == DIR, "{path}");
+                h.untouched(path);
+                assert_eq!(mode(&h.dir()), 0o700, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_whiteout_removes_only_what_it_names() {
+        // `.` is the directory itself, `..` the one above.
+        for path in [
+            "d/.wh.", "d/.wh..", "d/.wh...", ".wh...", "../.wh.x", "/.wh.x",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("root");
+            std::fs::write(d.path().join("x"), b"x").unwrap();
+            apply_layer(&layer(&[("d/", None), ("d/f", Some(b"f"))])[..], &root).unwrap();
+            let r = apply_layer(&raw_layer(&[(path, FILE, "", b"")])[..], &root);
+            assert!(r.is_err(), "{path}");
+            assert!(root.join("d/f").exists(), "{path}");
+            assert!(d.path().join("x").exists(), "{path}");
+        }
+        // Nothing to remove, and AUFS bookkeeping.
+        let d = tempfile::tempdir().unwrap();
+        for path in [
+            "no/such/.wh.f",
+            "no/.wh..wh..opq",
+            ".wh..wh.plnk",
+            ".wh..wh.orph/f",
+        ] {
+            apply_layer(&raw_layer(&[(path, FILE, "", b"")])[..], d.path()).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn hard_links_stay_in_the_rootfs() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        std::fs::write(d.path().join("secret"), b"secret").unwrap();
+        let secret = d.path().join("secret").display().to_string();
+        let long = secret.len() > 100;
+        for to in [
+            "../secret",
+            "none",
+            "d",
+            "",
+            if long { "/x" } else { &secret },
+        ] {
+            let bytes = raw_layer(&[("d/", DIR, "", b""), ("l", HARDLINK, to, b"")]);
+            assert!(apply_layer(&bytes[..], &root).is_err(), "{to}");
+            assert!(!root.join("l").exists(), "{to}");
+        }
+        let bytes = raw_layer(&[
+            ("d/f", FILE, "", b"f"),
+            ("d/l", HARDLINK, "./d/f", b""),
+            // Over a file, and over a directory with something in it.
+            ("e/g", FILE, "", b"g"),
+            ("e", HARDLINK, "d/f", b""),
+        ]);
+        apply_layer(&bytes[..], &root).unwrap();
+        assert_eq!(std::fs::read(root.join("d/l")).unwrap(), b"f");
+        assert_eq!(std::fs::read(root.join("e")).unwrap(), b"f");
+    }
+
+    /// The cache's own files in a rootfs are never written through a symlink
+    /// the image put there.
+    #[cfg(unix)]
+    #[test]
+    fn markers_are_not_written_through_a_symlink() {
+        let used = cua_vmm::disk::LAST_USED;
+        for to in ["../host/secret", "../host/new"] {
+            let h = Host::new();
+            let bytes = raw_layer(&[(COMPLETE, SYMLINK, to, b""), (used, SYMLINK, to, b"")]);
+            apply_layer(&bytes[..], &h.root()).unwrap();
+            assert!(!is_file(&h.root().join(COMPLETE)));
+            let before = std::fs::metadata(h.dir().join("secret")).unwrap();
+            mark_used(&h.root()).unwrap();
+            write_marker(&h.root().join(COMPLETE), b"sha256:0").unwrap();
+            h.untouched(to);
+            let after = std::fs::metadata(h.dir().join("secret")).unwrap();
+            assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            assert!(is_file(&h.root().join(COMPLETE)) && is_file(&h.root().join(used)));
+        }
     }
 
     #[test]

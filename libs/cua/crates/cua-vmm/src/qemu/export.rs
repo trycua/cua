@@ -74,7 +74,7 @@ fn paths_in(v: &serde_json::Value, out: &mut BTreeSet<PathBuf>) {
 }
 
 /// Whether `p` starts with the qcow2 magic.
-fn is_qcow2(p: &Path) -> bool {
+pub(super) fn is_qcow2(p: &Path) -> bool {
     use std::io::Read as _;
     let mut m = [0u8; 4];
     std::fs::File::open(p)
@@ -210,6 +210,8 @@ impl QemuRuntime {
     ) -> Result<()> {
         validate_name(name)?;
         let _g = self.lock.lock().await;
+        // Until its state is saved, nothing says the copied files are used.
+        let _hold = self.hold_goldens().await?;
         if self.state_path(name).exists() {
             return Err(VmmError::AlreadyExists(name.to_string()));
         }
@@ -370,8 +372,9 @@ impl QemuRuntime {
         self.check_drives(st)
     }
 
-    /// Removes `_imported/<digest>` directories no state names any more.
-    pub(crate) fn gc_imported(&self, states: &[QemuState]) {
+    /// Removes `_imported/<digest>` directories no state names any more:
+    /// `states` are all there are, `used` every disk their chains lead to.
+    pub(super) fn gc_imported(&self, states: &[QemuState], used: &BTreeSet<PathBuf>) {
         let root = self.cfg.root.join(IMPORTED);
         let Ok(rd) = std::fs::read_dir(&root) else {
             return;
@@ -388,8 +391,14 @@ impl QemuRuntime {
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .is_none_or(|age| age < IMPORT_GRACE);
-            let needle = p.display().to_string();
-            if young || named.iter().any(|s| s.contains(&needle)) {
+            // As the states' JSON spells it (a Windows path is escaped).
+            let needle = serde_json::json!(p.display().to_string()).to_string();
+            let needle = needle.trim_matches('"');
+            let real = super::golden::resolved(&p);
+            if young
+                || named.iter().any(|s| s.contains(needle))
+                || used.iter().any(|d| d.starts_with(&real))
+            {
                 continue;
             }
             tracing::debug!(dir = %p.display(), "removing an unused imported checkpoint");
@@ -874,13 +883,13 @@ mod tests {
         let ten_min_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         let f = std::fs::File::open(&dest).unwrap();
         f.set_modified(ten_min_ago).unwrap();
-        b.gc_imported(&b.all_states().unwrap());
+        b.gc_layers(&b.lock_goldens().unwrap().unwrap()).unwrap();
         assert!(dest.exists());
         b.delete("child").await.unwrap();
         b.delete_checkpoint("ck2").await.unwrap();
         let f = std::fs::File::open(&dest).unwrap();
         f.set_modified(ten_min_ago).unwrap();
-        b.gc_imported(&b.all_states().unwrap());
+        b.gc_layers(&b.lock_goldens().unwrap().unwrap()).unwrap();
         assert!(!dest.exists());
     }
 }

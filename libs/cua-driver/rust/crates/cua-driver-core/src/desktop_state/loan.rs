@@ -25,7 +25,7 @@ const MAPPING_GUARD: Duration = Duration::from_millis(900);
 // This observation owns no input lane. Its budget starts at the prior event.
 const HANDOFF_GRACE: Duration = Duration::from_millis(100);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-const VALIDATE_LIMIT: Duration = Duration::from_millis(50);
+pub const VALIDATE_LIMIT: Duration = Duration::from_millis(50);
 
 /// What a protected action did with the user's focus. Direct foreground
 /// actions never need a loan.

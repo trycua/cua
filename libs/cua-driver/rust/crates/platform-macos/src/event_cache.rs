@@ -52,11 +52,20 @@ impl<T: Clone> EventCache<T> {
         }
     }
 
+    /// The kept value when it is still fresher than `ttl`, without running a
+    /// probe.
+    pub(crate) fn peek(&self, ttl: Duration) -> Option<T> {
+        self.held()
+            .value
+            .clone()
+            .filter(|(_, read)| read.elapsed() < ttl)
+            .map(|(value, _)| value)
+    }
+
     /// The kept value, unless it is `ttl` old, else a new read.
     pub(crate) fn get(&self, ttl: Duration, probe: impl FnOnce() -> Option<T>) -> Option<T> {
-        let kept = self.held().value.clone();
-        match kept.filter(|(_, read)| read.elapsed() < ttl) {
-            Some((value, _)) => Some(value),
+        match self.peek(ttl) {
+            Some(value) => Some(value),
             None => self.refresh(probe),
         }
     }

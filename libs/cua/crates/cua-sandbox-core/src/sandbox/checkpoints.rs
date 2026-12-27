@@ -147,7 +147,7 @@ impl Sandboxes {
         pin: bool,
     ) -> Result<CheckpointRecord> {
         let path = self.checkpoint_path(checkpoint)?;
-        let template = self
+        let mut template = self
             .forkable(name)?
             .ok_or_else(|| Error::NotFound(name.into()))?;
         if path.exists() || self.inner.state.load(checkpoint).is_some() {
@@ -156,6 +156,12 @@ impl Sandboxes {
             )));
         }
         let rt = self.local()?;
+        // Its forks start with these settings, even once the source is gone.
+        if let Some(n) = self.network_to_fork(&template, name, false).await? {
+            template
+                .extra
+                .insert(crate::state::NETWORK_KEY.into(), serde_json::to_value(n)?);
+        }
         let shared = rt.checkpoint_shared(name, checkpoint).await;
         // Checkpointing a running VM (e.g. Lume) can suspend and restart it
         // behind new gateway ports, or leave it stopped if the restart fails:
@@ -408,9 +414,46 @@ impl Sandboxes {
         Ok(deleted)
     }
 
+    /// The network settings a fork of `source` starts with: those recorded in
+    /// its `template`, else, for a sandbox, those the engine keeps beside it.
+    /// Not for a checkpoint: its source may have changed since, or be gone.
+    /// `None` when the engine copies them to its forks; an error when it does
+    /// not and they are not known.
+    async fn network_to_fork(
+        &self,
+        template: &LocalState,
+        source: &str,
+        from_checkpoint: bool,
+    ) -> Result<Option<cua_vmm::network::NetworkSettings>> {
+        if let Some(n) = template.network_settings()? {
+            return Ok(Some(n));
+        }
+        let rt = self.local()?;
+        let kept = if from_checkpoint {
+            None
+        } else {
+            rt.kept_network(&template.runtime_type, source).await?
+        };
+        if kept.is_none() && !rt.copies_network_to_forks(&template.runtime_type) {
+            return Err(Error::InvalidArgument(if from_checkpoint {
+                format!(
+                    "checkpoint {source} does not say which network settings it was taken with \
+                     (an earlier Cua made it), so it is not forked: the fork could be less \
+                     protected. Take a new checkpoint of {} and fork that",
+                    template.name
+                )
+            } else {
+                format!("the network settings of {source} are not known, so it is not forked")
+            }));
+        }
+        Ok(kept)
+    }
+
     /// Starts `new_name`, a copy of sandbox `source` (running or stopped)
     /// or of checkpoint `source`, and waits for it as its source's create
-    /// did. A sandbox of that name wins over a checkpoint of that name.
+    /// did. A sandbox of that name wins over a checkpoint of that name. The
+    /// fork has its source's network settings; when they cannot be read, or
+    /// are not known and the engine does not copy them, nothing is forked.
     pub async fn fork(&self, source: &str, new_name: &str) -> Result<Sandbox> {
         valid_name(new_name)?;
         if self.inner.state.load(new_name).is_some() || self.local_name_in_use(new_name).await {
@@ -429,6 +472,9 @@ impl Sandboxes {
                 }
             },
         };
+        let network = self
+            .network_to_fork(&template, source, from_checkpoint)
+            .await?;
         let rt = self.local()?;
         let started = Instant::now();
         let runtime_type = template.runtime_type.clone();
@@ -512,12 +558,17 @@ impl Sandboxes {
             container_runtime: None,
             kind: None,
             runtime: None,
-            restrict_network: false,
+            restrict_network: network
+                .as_ref()
+                .is_some_and(|n| n.preset == cua_vmm::network::NetworkPreset::None),
             // A fork restores the source's memory: headless or not as it was.
             headless: false,
             spacesd: None,
-            egress: Default::default(),
-            network: None,
+            egress: network
+                .as_ref()
+                .map(|n| n.custom.split_domains().0)
+                .unwrap_or_default(),
+            network: network.clone(),
             tree: None,
             gpu: None,
             probes: probes
@@ -562,6 +613,10 @@ impl Sandboxes {
         l.extra.remove("env_token");
         if let Some(t) = &token {
             l.extra.insert("env_token".into(), Value::String(t.clone()));
+        }
+        if let Some(n) = &network {
+            l.extra
+                .insert(crate::state::NETWORK_KEY.into(), serde_json::to_value(n)?);
         }
         l.extra
             .insert("forked_from".into(), Value::String(source.to_string()));

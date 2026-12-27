@@ -131,6 +131,87 @@ pub const STOP_REASON: &str = "stop_reason";
 /// another create's state file.
 pub const CREATE_ID_KEY: &str = "create_id";
 
+/// State-file key: the sandbox's network settings
+/// ([`cua_vmm::network::NetworkSettings`]). Checkpoints copy the state, so a
+/// fork starts with the settings of what it was made from.
+pub const NETWORK_KEY: &str = "network_settings";
+
+/// [`cua_vmm::network::NetworkSettings`] read strictly: a field this build
+/// does not know, or a missing `preset` or `custom_base` (every record has
+/// both), is an error. A default in their place could be more open than what
+/// was chosen.
+#[derive(Deserialize)]
+#[serde(remote = "cua_vmm::network::NetworkSettings", deny_unknown_fields)]
+struct StrictSettings {
+    preset: cua_vmm::network::NetworkPreset,
+    #[serde(default)]
+    localhost_ports: Vec<u16>,
+    #[serde(default)]
+    all_localhost_ports: bool,
+    #[serde(default, with = "StrictLists")]
+    custom: cua_vmm::egress::EgressPolicy,
+    custom_base: cua_vmm::network::NetworkPreset,
+    #[serde(default)]
+    widened_by: Option<String>,
+    #[serde(default)]
+    via: Option<cua_vmm::network::EgressVia>,
+}
+
+/// The lists of [`StrictSettings`].
+#[derive(Deserialize)]
+#[serde(remote = "cua_vmm::egress::EgressPolicy", deny_unknown_fields)]
+struct StrictLists {
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
+}
+
+/// Whether `s` can be kept for a fork: it is valid, and `unprotected` has no
+/// rules and no exit (an engine without a gateway would drop them silently).
+pub(crate) fn check_network_settings(
+    s: &cua_vmm::network::NetworkSettings,
+) -> std::result::Result<(), String> {
+    s.validate().map_err(|e| e.0)?;
+    if s.preset == cua_vmm::network::NetworkPreset::Unprotected
+        && (!s.custom.is_empty() || s.via.is_some())
+    {
+        return Err(
+            "no protection takes no allow or deny list and no exit; pick another preset".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Reads kept network settings. Anything but complete, valid settings that
+/// this build understands in full is an error, never the default
+/// (`internet`).
+pub fn parse_network_settings(
+    v: &Value,
+) -> std::result::Result<cua_vmm::network::NetworkSettings, String> {
+    let s = StrictSettings::deserialize(v).map_err(|e| e.to_string())?;
+    check_network_settings(&s)?;
+    Ok(s)
+}
+
+impl LocalState {
+    /// The network settings recorded with the sandbox; `None` for a state
+    /// file written before they were. A record that cannot be read is an
+    /// error, never the default.
+    pub fn network_settings(&self) -> Result<Option<cua_vmm::network::NetworkSettings>> {
+        self.extra
+            .get(NETWORK_KEY)
+            .map(parse_network_settings)
+            .transpose()
+            .map_err(|e| {
+                Error::InvalidArgument(format!(
+                    "the network settings recorded for {} cannot be read ({e})",
+                    self.name
+                ))
+            })
+    }
+}
+
 /// `datetime.now(timezone.utc).isoformat()`.
 pub fn python_utc_now() -> String {
     let s = humantime::format_rfc3339_micros(SystemTime::now()).to_string();
@@ -479,5 +560,77 @@ impl StateStore {
             .collect();
         out.sort_by(|a, b| a.name().cmp(b.name()));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cua_vmm::egress::EgressPolicy;
+    use cua_vmm::network::{EgressVia, NetworkPreset, NetworkSettings};
+    use serde_json::json;
+
+    #[test]
+    fn complete_network_settings_read_back() {
+        let custom = NetworkSettings {
+            preset: NetworkPreset::Custom,
+            custom: EgressPolicy {
+                allow: vec!["*.example.com".into()],
+                deny: vec!["10.0.0.0/8".into()],
+            },
+            custom_base: NetworkPreset::None,
+            widened_by: Some("user@2026-10-26T12:00:00Z".into()),
+            via: Some(EgressVia::ThisMachine),
+            ..Default::default()
+        };
+        let localhost = NetworkSettings {
+            preset: NetworkPreset::Localhost,
+            localhost_ports: vec![5432],
+            ..Default::default()
+        };
+        for s in [
+            NetworkSettings::none(),
+            NetworkSettings::internet(),
+            NetworkSettings::preset(NetworkPreset::Unprotected),
+            localhost,
+            custom,
+        ] {
+            let v = serde_json::to_value(&s).unwrap();
+            assert_eq!(parse_network_settings(&v), Ok(s), "{v}");
+        }
+    }
+
+    #[test]
+    fn network_settings_not_understood_in_full_are_an_error() {
+        for (bad, why) in [
+            (
+                json!({"preset": "internet", "custom_base": "internet", "seal": true}),
+                "unknown field `seal`",
+            ),
+            (
+                json!({"preset": "custom", "custom_base": "internet",
+                       "custom": {"deny": ["10.0.0.0/8"], "deny_ports": [22]}}),
+                "unknown field `deny_ports`",
+            ),
+            (json!({"preset": "none"}), "missing field `custom_base`"),
+            (json!({"custom_base": "none"}), "missing field `preset`"),
+            (
+                json!({"preset": "unprotected", "custom_base": "internet",
+                       "custom": {"deny": ["10.0.0.0/8"]}}),
+                "no protection takes no",
+            ),
+            (
+                json!({"preset": "unprotected", "custom_base": "internet",
+                       "via": "this-computer"}),
+                "no protection takes no",
+            ),
+            (
+                json!({"preset": "localhost", "custom_base": "internet"}),
+                "needs the ports",
+            ),
+        ] {
+            let e = parse_network_settings(&bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 }

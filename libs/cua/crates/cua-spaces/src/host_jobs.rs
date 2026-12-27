@@ -557,7 +557,7 @@ impl SpacesExecutor {
                     socks_port: 0,
                     set_system_proxy: false,
                     bypass: vec![],
-                    dialer: js::loopback_dialer(ports.clone()),
+                    dialer: Some(js::loopback_dialer(ports.clone())),
                 })
                 .await
                 .map_err(|e| format!("the job's Space cannot reach its services: {e}"))?;

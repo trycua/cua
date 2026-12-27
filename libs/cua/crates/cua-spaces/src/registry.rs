@@ -424,8 +424,22 @@ impl Registry {
 
     /// What is kept about every Space ([`SpaceMeta`]), by canonical id.
     pub fn all_meta(&self) -> BTreeMap<String, SpaceMeta> {
+        self.saved_meta().unwrap_or_default()
+    }
+
+    /// [`Self::all_meta`], or why it can't be read: for a caller that must
+    /// not take a damaged file for Spaces with nothing set.
+    fn saved_meta(&self) -> Result<BTreeMap<String, SpaceMeta>> {
         let _g = self.lock.lock().expect("registry lock");
         self.read_meta()
+    }
+
+    /// The network settings saved for one Space (any accepted spelling of
+    /// its id), or why they can't be read.
+    #[cfg(feature = "spaces-hotspot")]
+    pub(crate) fn saved_network(&self, id: &str) -> Result<crate::network::NetworkSettings> {
+        let meta = self.saved_meta()?.remove(&crate::id::canonical_id(id));
+        Ok(crate::network::settings_of(meta.as_ref()))
     }
 
     /// What is kept about one Space (any accepted spelling of its id).
@@ -440,7 +454,7 @@ impl Registry {
         let id = crate::id::canonical_id(id);
         let _g = self.lock.lock().expect("registry lock");
         let _file = self.exclusive()?;
-        let mut all = self.read_meta();
+        let mut all = self.read_meta()?;
         let mut m = all.remove(&id).unwrap_or_default();
         change(&mut m);
         if m != SpaceMeta::default() {
@@ -457,7 +471,7 @@ impl Registry {
     ) -> Result<R> {
         let _g = self.lock.lock().expect("registry lock");
         let _file = self.exclusive()?;
-        let mut all = self.read_meta();
+        let mut all = self.read_meta()?;
         let out = change(&mut all);
         all.retain(|_, m| *m != SpaceMeta::default());
         self.write_meta(&all)?;
@@ -491,7 +505,7 @@ impl Registry {
         let (from, to) = (crate::id::canonical_id(from), crate::id::canonical_id(to));
         let _g = self.lock.lock().expect("registry lock");
         let _file = self.exclusive()?;
-        let mut all = self.read_meta();
+        let mut all = self.read_meta()?;
         let Some(source) = all.get(&from).cloned() else {
             return Ok(false);
         };
@@ -516,11 +530,19 @@ impl Registry {
         Ok(true)
     }
 
-    fn read_meta(&self) -> BTreeMap<String, SpaceMeta> {
-        std::fs::read(self.meta_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// Fails on a file that can't be read, so a change never replaces every
+    /// Space's record (its network rules too) with an empty one.
+    fn read_meta(&self) -> Result<BTreeMap<String, SpaceMeta>> {
+        match std::fs::read(self.meta_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                Error::invalid(format!(
+                    "{} is not a list of Space records ({e}); fix or remove it",
+                    self.meta_path().display()
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn write_meta(&self, all: &BTreeMap<String, SpaceMeta>) -> Result<()> {
@@ -684,7 +706,7 @@ impl Registry {
                 // given one, and its folder moved, when the experiment is
                 // on and it is used.)
                 if cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure {
-                    let mut meta = self.read_meta();
+                    let mut meta = self.read_meta()?;
                     let m = meta.entry(space.id.clone()).or_default();
                     m.uid = new_uid();
                     m.volume_legacy = false;
@@ -751,6 +773,7 @@ impl Registry {
         let mut spaces = self.read_spaces()?;
         let before = spaces.len();
         spaces.retain(|s| s.id != id);
+        let mut meta = self.read_meta()?;
         let mut creds = self.read_credentials()?;
         let had_cred = creds.remove(id).is_some();
         if had_cred {
@@ -758,7 +781,6 @@ impl Registry {
         }
         // Its labels go with it (a Space later made under the same name
         // starts clean).
-        let mut meta = self.read_meta();
         if meta.remove(id).is_some() {
             self.write_meta(&meta)?;
         }

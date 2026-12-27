@@ -25,7 +25,10 @@
 //!
 //! The hotspot (`hotspot_start`) is the same thing started by hand for one
 //! run: "This computer" as the exit, until `hotspot_stop`. A hotspot started
-//! by hand wins over a Space's saved exit until it stops.
+//! by hand wins over a Space's saved exit until it stops. It reads the saved
+//! rules for each connection ([`this_machine_saved`]), because the process
+//! that serves it (the app, an MCP server) is often not the one that changes
+//! them.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -207,6 +210,20 @@ pub fn this_machine(policy: impl Into<LiveExitPolicy>) -> Dialer {
             let addrs = policy.admit(&host, port).await?;
             // The checked addresses, not a second lookup: a name can't
             // answer differently between the check and the dial.
+            let s = tokio::net::TcpStream::connect(&addrs[..]).await?;
+            Ok(boxed(s))
+        })
+    })
+}
+
+/// Dials from this computer under the network rules saved for Space `key`,
+/// read for each connection: a change holds for the next one, whichever
+/// process made it. Rules that can't be read or compiled refuse it.
+pub fn this_machine_saved(spaces: crate::Spaces, key: String) -> Dialer {
+    Arc::new(move |host: String, port: u16| {
+        let (spaces, key) = (spaces.clone(), key.clone());
+        Box::pin(async move {
+            let addrs = spaces.admit_saved(&key, &host, port).await?;
             let s = tokio::net::TcpStream::connect(&addrs[..]).await?;
             Ok(boxed(s))
         })
@@ -656,6 +673,42 @@ fn via_word_public(v: &EgressVia) -> String {
 }
 
 impl crate::Spaces {
+    /// The network settings saved for Space `key`, or why they can't be
+    /// read. Off the async threads: the registry may be waiting for another
+    /// process.
+    pub(crate) async fn saved_network(&self, key: &str) -> Result<NetworkSettings> {
+        let (spaces, key) = (self.clone(), key.to_string());
+        tokio::task::spawn_blocking(move || spaces.inner.registry.saved_network(&key))
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?
+    }
+
+    /// [`ExitPolicy::admit`] under the rules saved for Space `key` when it
+    /// answers, as [`LiveExitPolicy::admit`] does.
+    async fn admit_saved(
+        &self,
+        key: &str,
+        host: &str,
+        port: u16,
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        let refused = |e: Error| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{host}: this Space's network rules can't be applied ({e})"),
+            )
+        };
+        let mut settings = self.saved_network(key).await.map_err(refused)?;
+        loop {
+            let policy = ExitPolicy::of(&settings).map_err(refused)?;
+            let addrs = policy.admit(host, port).await?;
+            let now = self.saved_network(key).await.map_err(refused)?;
+            if now == settings {
+                return Ok(addrs);
+            }
+            settings = now;
+        }
+    }
+
     /// A Space's exit changed (or might have): start, change or stop it in
     /// the background.
     pub(crate) fn exit_changed(&self, key: &str) {
@@ -855,7 +908,7 @@ impl crate::Spaces {
             socks_port: 0,
             set_system_proxy: true,
             bypass: bypass.clone(),
-            dialer,
+            dialer: Some(dialer),
         };
         let (hotspot_owner, note) = if !space.supports("hotspot") {
             // Fail closed: its direct internet stays shut, and nothing
@@ -1005,6 +1058,8 @@ impl crate::Spaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_ports::tests::{Guest, open, send, within};
+    use cua_hotspot::Frame;
 
     #[test]
     fn names_match_exactly_or_by_suffix() {
@@ -1367,6 +1422,212 @@ mod tests {
         assert!(start.await.unwrap().is_err());
         assert!(old.load().deny_all);
         assert!(t.run().await.is_none());
+    }
+
+    /// Saves `settings` for `guest`'s Space the way another process does:
+    /// through a registry of its own on the same files.
+    fn save_elsewhere(guest: &Guest, settings: NetworkSettings) {
+        let home = guest.spaces.registry().meta_path();
+        crate::registry::Registry::new(home.parent().unwrap())
+            .update_meta(&guest.key, |m| m.network = Some(settings))
+            .unwrap();
+    }
+
+    /// Internet only, and this computer's loopback (this test's server).
+    fn with_loopback() -> NetworkSettings {
+        let mut s = NetworkSettings::internet();
+        s.preset = cua_vmm::network::NetworkPreset::Custom;
+        s.custom_base = cua_vmm::network::NetworkPreset::Internet;
+        s.custom.allow = vec!["127.0.0.1".into()];
+        s
+    }
+
+    fn refused(frame: Frame) -> String {
+        match frame {
+            Frame::OpenErr { reason, .. } => reason,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_rules_reach_a_hotspot_started_by_hand() {
+        let mut guest = Guest::start().await;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        save_elsewhere(&guest, with_loopback());
+        guest
+            .spaces
+            .hotspot_start(&guest.key, HotspotOptions::default())
+            .await
+            .unwrap();
+        let mut ws = guest.socket().await;
+        assert_eq!(open(&mut ws, 1, port).await, Frame::OpenOk { stream: 1 });
+        let (mut served, _) = within(server.accept()).await.unwrap();
+
+        // No reconcile runs here: the change itself is enough.
+        save_elsewhere(&guest, NetworkSettings::internet());
+        refused(open(&mut ws, 2, port).await);
+        save_elsewhere(&guest, NetworkSettings::none());
+        refused(open(&mut ws, 3, port).await);
+
+        // The open connection stays.
+        let bytes = b"ping".to_vec();
+        send(&mut ws, Frame::Data { stream: 1, bytes }).await;
+        let mut got = [0u8; 4];
+        within(served.read_exact(&mut got)).await.unwrap();
+        assert_eq!(&got, b"ping");
+
+        save_elsewhere(&guest, with_loopback());
+        assert_eq!(open(&mut ws, 4, port).await, Frame::OpenOk { stream: 4 });
+    }
+
+    #[tokio::test]
+    async fn a_network_change_on_the_same_spaces_reaches_a_hotspot_started_by_hand() {
+        let mut guest = Guest::start().await;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (spaces, key) = (guest.spaces.clone(), guest.key.clone());
+        spaces
+            .set_network(&key, &with_loopback(), false, false)
+            .await
+            .unwrap();
+        spaces
+            .hotspot_start(&key, Default::default())
+            .await
+            .unwrap();
+        let mut ws = guest.socket().await;
+        assert_eq!(open(&mut ws, 1, port).await, Frame::OpenOk { stream: 1 });
+        spaces
+            .set_network(&key, &NetworkSettings::internet(), false, false)
+            .await
+            .unwrap();
+        refused(open(&mut ws, 2, port).await);
+    }
+
+    #[tokio::test]
+    async fn a_hotspot_started_by_hand_fails_closed_without_rules_it_can_trust() {
+        let mut guest = Guest::start().await;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        save_elsewhere(&guest, with_loopback());
+        let (spaces, key) = (guest.spaces.clone(), guest.key.clone());
+        spaces
+            .hotspot_start(&key, Default::default())
+            .await
+            .unwrap();
+        let mut ws = guest.socket().await;
+        assert_eq!(open(&mut ws, 1, port).await, Frame::OpenOk { stream: 1 });
+
+        // Rules that don't compile (localhost without ports).
+        let broken = NetworkSettings::preset(cua_vmm::network::NetworkPreset::Localhost);
+        save_elsewhere(&guest, broken.clone());
+        let why = refused(open(&mut ws, 2, port).await);
+        assert!(why.contains("can't be applied"), "{why}");
+        // Not even what Internet only would let through.
+        let e = spaces.admit_saved(&key, "1.1.1.1", 443).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // A damaged record, and one that can't be read at all.
+        let path = spaces.registry().meta_path();
+        let good = std::fs::read(&path).unwrap();
+        for bytes in [&b"{ damaged"[..], b""] {
+            std::fs::write(&path, bytes).unwrap();
+            refused(open(&mut ws, 3, port).await);
+            let e = spaces.admit_saved(&key, "1.1.1.1", 443).await.unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+            // Nothing written meanwhile turns it into a record without rules.
+            assert!(
+                spaces
+                    .registry()
+                    .update_meta("local:b", |m| m.depth = 1)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        refused(open(&mut ws, 4, port).await);
+        std::fs::remove_dir(&path).unwrap();
+
+        // Fixed.
+        std::fs::write(&path, &good).unwrap();
+        save_elsewhere(&guest, with_loopback());
+        assert_eq!(open(&mut ws, 5, port).await, Frame::OpenOk { stream: 5 });
+    }
+
+    #[tokio::test]
+    async fn a_hotspot_without_rules_it_can_trust_is_not_started() {
+        let t = Running::start().await;
+        let policy = t.serve("hs-1").await;
+        let owner = t.owner().await;
+        t.save(NetworkSettings {
+            preset: cua_vmm::network::NetworkPreset::Localhost,
+            ..through_here()
+        });
+        assert!(
+            t.spaces
+                .hotspot_start(KEY, Default::default())
+                .await
+                .is_err()
+        );
+        std::fs::write(t.spaces.registry().meta_path(), "{ damaged").unwrap();
+        let e = t.spaces.hotspot_start(KEY, Default::default()).await;
+        assert!(e.unwrap_err().to_string().contains("space-meta.json"));
+        // The exit it would have replaced is as it was.
+        assert_eq!(t.owner().await, owner);
+        assert!(!policy.load().deny_all);
+        assert!(t.run().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_exit_and_a_hotspot_started_by_hand_take_each_others_place() {
+        let mut guest = Guest::start().await;
+        let (spaces, key) = (guest.spaces.clone(), guest.key.clone());
+        let owner = async || {
+            let map = spaces.inner.hotspots.lock().await;
+            map.get(&key).map(|h| h.owner())
+        };
+        let run = async || spaces.inner.exits.runs.lock().await.get(&key).cloned();
+        save_elsewhere(&guest, through_here());
+        spaces.reconcile_exit(&key).await.unwrap();
+        let exit = run().await.unwrap();
+        assert_eq!((exit.hotspot_owner, &exit.note), (owner().await, &None));
+        let _exit_socket = guest.socket().await;
+
+        // By hand: the exit is closed, and a reconcile leaves it at that.
+        spaces
+            .hotspot_start(&key, Default::default())
+            .await
+            .unwrap();
+        let mut ws = guest.socket().await;
+        let manual = owner().await;
+        assert!(manual.is_some() && manual != exit.hotspot_owner);
+        assert!(exit.policy.load().deny_all);
+        assert!(run().await.is_none());
+        save_elsewhere(
+            &guest,
+            NetworkSettings {
+                via: Some(EgressVia::ThisMachine),
+                ..with_loopback()
+            },
+        );
+        spaces.reconcile_exit(&key).await.unwrap();
+        assert_eq!(owner().await, manual);
+        assert!(run().await.is_none());
+        assert!(
+            exit.policy.load().deny_all,
+            "the new rules are not the old exit's"
+        );
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        assert_eq!(open(&mut ws, 1, port).await, Frame::OpenOk { stream: 1 });
+
+        // Stopped: the saved exit comes back, on a hotspot of its own.
+        spaces.hotspot_stop(Some(&key)).await.unwrap();
+        spaces.reconcile_exit(&key).await.unwrap();
+        let again = run().await.unwrap();
+        assert_eq!(again.hotspot_owner, owner().await);
+        assert!(again.hotspot_owner.is_some() && again.hotspot_owner != manual);
     }
 
     #[tokio::test]

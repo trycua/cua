@@ -218,7 +218,7 @@ mod tests {
 
     fn node_with_role(index: usize, role: &str) -> AtspiNode {
         AtspiNode {
-            numeric_control: None,
+            range: None,
             element_index: Some(index),
             role: role.into(),
             name: None,

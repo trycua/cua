@@ -15,9 +15,6 @@
 //! `perform_action`, `set_value`, and `get_element_bounds` index into that same
 //! ordered set.
 
-mod numeric;
-pub use numeric::NumericControl;
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -1052,7 +1049,7 @@ mod editable_text_value_tests {
 /// A node discovered during the pre-order walk, with its proxy retained so the
 /// per-index operations can act on it without re-walking the tree.
 struct Visited<'a> {
-    numeric_control: Option<NumericControl>,
+    range: Option<(f64, f64)>,
     depth: usize,
     role: String,
     /// Display text: the accessible `name`, or — for editable/text widgets that
@@ -1307,6 +1304,33 @@ async fn node_properties(acc: &AccessibleProxy<'_>) -> Result<NodeProperties> {
         child_count: Some(child_count.ok_or_else(|| anyhow!("no ChildCount"))),
         description,
     })
+}
+
+/// The Value roles whose minimum and maximum a snapshot reports.
+fn has_range(role: &str) -> bool {
+    matches!(role, "slider" | "spin button" | "spin box")
+}
+
+/// The current value and, when `wants_range`, the bounds that contain it.
+async fn read_value(
+    acc: &AccessibleProxy<'_>,
+    wants_range: bool,
+) -> Option<(f64, Option<(f64, f64)>)> {
+    let value = interface_of::<ValueProxy<'_>>(acc).await?;
+    if !wants_range {
+        return Some((call(value.current_value()).await?.ok()?, None));
+    }
+    let (current, min, max) = tokio::join!(
+        call(value.current_value()),
+        call(value.minimum_value()),
+        call(value.maximum_value())
+    );
+    let current = current?.ok()?;
+    let range = min.and_then(Result::ok).zip(max.and_then(Result::ok));
+    Some((
+        current,
+        range.filter(|&(min, max)| (min..=max).contains(&current)),
+    ))
 }
 
 /// [`identity_ref`] when it needs no round-trip; `None` when the owner of a
@@ -3851,7 +3875,7 @@ struct NodeFacts<'a> {
     child_count: usize,
     actions: Vec<String>,
     value: Option<String>,
-    numeric_control: Option<NumericControl>,
+    range: Option<(f64, f64)>,
     document_uri: Option<String>,
     description: String,
 }
@@ -4004,15 +4028,8 @@ async fn read_node<'a>(
     };
     let value = async {
         if has_value {
-            let value = interface_of::<ValueProxy<'_>>(&acc).await?;
-            let numeric = async {
-                numeric::supported_role(&role_lower).then_some(())?;
-                numeric::observe(&value).await.ok()
-            };
-            let (current, numeric) = tokio::join!(call(value.current_value()), numeric);
-            let current = current?.ok()?;
-            let numeric = numeric.filter(|bounds| bounds.valid(current));
-            Some((Some(format_value(current)), numeric))
+            let (current, range) = read_value(&acc, has_range(&role_lower)).await?;
+            Some((Some(format_value(current)), range))
         } else if role_lower == "combo box"
             && !has_editable
             && ifaces.contains(Interface::Selection)
@@ -4080,7 +4097,7 @@ async fn read_node<'a>(
         document_uri,
         description
     );
-    let (value, numeric_control) = value.unwrap_or_default();
+    let (value, range) = value.unwrap_or_default();
 
     // Text content becomes the value of an editable widget or terminal, and
     // the display name of an unnamed text widget (see `promote_text_content`).
@@ -4112,7 +4129,7 @@ async fn read_node<'a>(
         child_count,
         actions,
         value,
-        numeric_control,
+        range,
         document_uri,
         description,
     }))
@@ -4794,7 +4811,7 @@ async fn collect_visited_bounded_opts<'a>(
             child_count,
             actions,
             value,
-            numeric_control,
+            range,
             document_uri,
             description,
         } = match ahead.take(next.key).await {
@@ -4965,7 +4982,7 @@ async fn collect_visited_bounded_opts<'a>(
         // A query read counts the rows of this window that match it instead,
         // once the node is in `visited` (below).
         visited.push(Visited {
-            numeric_control,
+            range,
             depth,
             role,
             name,
@@ -5276,7 +5293,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 description_parts.push(OFFSCREEN_NOTE.to_owned());
             }
             nodes.push(AtspiNode {
-                numeric_control: v.numeric_control,
+                range: v.range,
                 element_index: Some(idx),
                 role: v.role.clone(),
                 name: if name.trim().is_empty() {

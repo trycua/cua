@@ -33,12 +33,10 @@ def summary_failures(row, expected_n=None):
     failed = row.get("failed")
     failed_count = max(0, int(failed)) if failed is not None else 0
     n = row.get("n")
-    n_req = row.get("n_req")
-    if n_req is None:
-        n_req = expected_n
     short_count = 0
-    if n_req is not None:
-        req = max(0, int(n_req))
+    req_vals = [max(0, int(v)) for v in (row.get("n_req"), expected_n) if v is not None]
+    if req_vals:
+        req = max(req_vals)
         short_count = req if n is None else max(0, req - int(n))
     return max(failed_count, short_count)
 
@@ -54,7 +52,7 @@ def pool_failures(rows, pool_size=16):
             unscoped.append(row)
         else:
             by_mode.setdefault(mode, []).append(row)
-    total = sum(summary_failures(row) for row in unscoped)
+    total = sum(summary_failures(row, expected_n=half) for row in unscoped)
     if by_mode or not unscoped:
         for mode in ("serial", "batch"):
             mode_rows = by_mode.get(mode)
@@ -78,7 +76,7 @@ def build_guard(desktop, serial, batch, keep, rollout, pool, idle, n_roll, pool_
     p_rows = _parse_json_lines(pool)
     p_batch = next(
         (r for r in reversed(p_rows) if r.get("mode") == "batch"),
-        p_rows[-1] if p_rows else {},
+        p_rows[-1] if p_rows and p_rows[-1].get("mode") is None else {},
     )
     keep_fail = summary_failures(k, expected_n=n_roll)
     pool_fail = pool_failures(p_rows, pool_size=pool_size)

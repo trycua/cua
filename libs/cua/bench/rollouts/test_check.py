@@ -72,6 +72,9 @@ def test_summary_and_pool_failure_counting():
     assert summary_failures({}, expected_n=4) == 4
     assert summary_failures(None, expected_n=4) == 4
     assert summary_failures({"n": 2}, expected_n=4) == 2
+    assert summary_failures({"n": 0, "n_req": 0, "failed": 0}, expected_n=32) == 32
+    assert summary_failures({"n": 4, "n_req": 4, "failed": 0}, expected_n=10) == 6
+    assert summary_failures({"n": 30, "n_req": 40, "failed": 0}, expected_n=32) == 10
 
     ok_pool = [
         {"mode": "serial", "n": 8, "n_req": 8, "p50": 40.0},
@@ -87,6 +90,34 @@ def test_summary_and_pool_failure_counting():
     assert pool_failures([ok_pool[0]], pool_size=16) == 8
     assert pool_failures([], pool_size=16) == 16
     assert pool_failures([{"n": 5, "n_req": 8}], pool_size=16) == 3
+    assert pool_failures([{"p50": 50.0}], pool_size=16) == 8
+    assert pool_failures([{}], pool_size=16) == 8
+    assert pool_failures([{"n": 0, "n_req": 0, "failed": 0}], pool_size=16) == 8
+
+
+def test_build_guard_serial_only_pool_and_short_n_req():
+    desktop = json.dumps({"p50": 3000.0, "n": 3, "n_req": 3, "failed": 0})
+    serial = json.dumps({"p50": 200.0, "n": 10, "n_req": 10, "failed": 0})
+    batch = json.dumps({"wall_ms": 1800.0, "n": 16, "n_req": 16, "failed": 0})
+    rollout = json.dumps({"steps_per_sec": 350.0, "errors": 0})
+    keep_short = json.dumps({"n": 0, "n_req": 0, "failed": 0})
+    pool_serial_only = json.dumps({"mode": "serial", "n": 8, "n_req": 8, "p50": 25.0})
+    g = build_guard(desktop, serial, batch, keep_short, rollout, pool_serial_only, "0", n_roll=32)
+    assert g["pool_claim_batch_p50_ms"] is None
+    assert g["pool_claim_failures"] == 8
+    assert g["keep_create_failures"] == 32
+    assert g["create_failures"] == 40
+    errs = check(g)
+    assert any("pool_claim_batch_p50_ms missing" in e for e in errs), errs
+    assert any("32 rollout (--keep) creates failed" in e for e in errs), errs
+    assert any("8 pool claims failed" in e for e in errs), errs
+
+    pool_unscoped = json.dumps({"n": 8, "n_req": 8, "p50": 55.0})
+    g_unscoped = build_guard(
+        desktop, serial, batch, json.dumps({"n": 4, "n_req": 4}), rollout, pool_unscoped, "0", n_roll=4
+    )
+    assert g_unscoped["pool_claim_batch_p50_ms"] == 55.0
+    assert g_unscoped["pool_claim_failures"] == 0
 
 
 def test_build_guard_counts_keep_and_pool_short_fills():

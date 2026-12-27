@@ -23,10 +23,24 @@ export CUA_HOME=${CUA_HOME:-$(mktemp -d)}
 ulimit -n 65536 2>/dev/null || true
 # Foreground in the background: on a Mac with the Cua Spaces app installed a
 # bare `daemon start` hands off to the app's bundled daemon, not this build.
-"$CUA" daemon start --foreground >"$OUT/daemon.log" 2>&1 &
-for _ in $(seq 1 100); do "$CUA" daemon status >/dev/null 2>&1 && break; sleep 0.2; done
+daemon_started=0
+daemon_ready=0
+cleanup() {
+  if [ "$daemon_ready" -eq 1 ]; then
+    "$RB" delete --prefix g- --conc 16 >/dev/null 2>&1 || true
+  fi
+  if [ "$daemon_started" -eq 1 ]; then
+    "$CUA" daemon stop >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+if ! "$CUA" daemon status >/dev/null 2>&1; then
+  daemon_started=1
+  "$CUA" daemon start --foreground >"$OUT/daemon.log" 2>&1 &
+  for _ in $(seq 1 100); do "$CUA" daemon status >/dev/null 2>&1 && break; sleep 0.2; done
+fi
 "$CUA" daemon status >/dev/null
-trap '"$RB" delete --prefix g- --conc 16 >/dev/null 2>&1 || true; "$CUA" daemon stop >/dev/null 2>&1 || true' EXIT
+daemon_ready=1
 K=(--image "$IMAGE" --kind container --runtime "$RUNTIME" --cpus 1 --memory-mb 1024)
 r_all() { "$RB" "$@" 2>>"$OUT/stderr.log" | tee -a "$OUT/raw.jsonl" | grep '"summary":true'; }
 r() { r_all "$@" | tail -1; }

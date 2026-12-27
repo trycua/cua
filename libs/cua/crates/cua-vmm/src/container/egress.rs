@@ -381,17 +381,17 @@ impl Drop for SubnetLease {
     }
 }
 
-/// Parses an IPv4 CIDR string (`address/prefix`, clearing host bits). IPv6
-/// CIDRs and malformed strings (including bare addresses without `/`) return
-/// `None`.
+/// Parses a non-default IPv4 CIDR string (`address/prefix` with `prefix > 0`,
+/// clearing host bits). IPv6 CIDRs, `/0` routes, and malformed strings
+/// (including bare addresses without `/`) return `None`.
 fn parse_ipv4_cidr(raw: &str) -> Option<Net> {
     let trimmed = raw.trim();
     if !trimmed.contains('/') {
         return None;
     }
     match Net::parse(trimmed).ok()? {
-        net @ Net::V4(..) => Some(net),
-        Net::V6(..) => None,
+        net @ Net::V4(_, p) if p > 0 => Some(net),
+        _ => None,
     }
 }
 
@@ -407,10 +407,12 @@ fn collect_network_subnets(networks: &[bollard::models::Network]) -> Vec<Net> {
         .collect()
 }
 
-/// Parses active, non-default IPv4 routes from Linux's `/proc/net/route`.
+/// Parses active, directly-attached on-link IPv4 routes (prefix >= 8) from
+/// Linux's `/proc/net/route`.
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_net_route(contents: &str) -> Vec<Net> {
     const RTF_UP: u32 = 0x1;
+    const RTF_GATEWAY: u32 = 0x2;
     let mut out = Vec::new();
     for line in contents.lines().skip(1) {
         let mut cols = line.split_whitespace();
@@ -432,13 +434,18 @@ fn parse_proc_net_route(contents: &str) -> Vec<Net> {
         ) else {
             continue;
         };
-        if flags & RTF_UP == 0 {
+        // Skip inactive routes and gateway routes so only directly-attached
+        // on-link routes hard-exclude subnets (matching Moby's SCOPE_LINK
+        // filter for moby/moby#42598).
+        if flags & RTF_UP == 0 || flags & RTF_GATEWAY != 0 {
             continue;
         }
         let mask = u32::from_be_bytes(raw_mask.to_ne_bytes());
         let prefix = mask.leading_ones();
-        // Skip the default route (0.0.0.0/0) and non-contiguous masks.
-        if prefix == 0 || prefix + mask.trailing_zeros() != 32 {
+        // Skip default, split-default (such as OpenVPN/WireGuard 0.0.0.0/1 and
+        // 128.0.0.0/1 on tun/wg with RTF_UP only), super-broad routes (< /8),
+        // and non-contiguous masks.
+        if prefix < 8 || prefix + mask.trailing_zeros() != 32 {
             continue;
         }
         let dest = u32::from_be_bytes(raw_dest.to_ne_bytes()) & mask;
@@ -1570,6 +1577,7 @@ impl ContainerRuntime {
                     drop(lease);
                     // Another start made this same tree network first.
                     if self.docker.inspect_network(&net, None).await.is_ok() {
+                        note_made(&net);
                         return Ok(net);
                     }
                     if is_subnet_overlap_error(&e) && attempt + 1 < max_attempts {
@@ -3565,6 +3573,10 @@ mod tests {
                     ..Default::default()
                 },
                 bollard::models::IpamConfig {
+                    subnet: Some("0.0.0.0/0".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
                     subnet: Some("172.20.3.0/33".into()),
                     ..Default::default()
                 },
@@ -3591,26 +3603,47 @@ mod tests {
         let table = format!(
             "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
              eth0\t{zero}\t{gw}\t0003\t0\t0\t100\t{zero}\t0\t0\t0\n\
+             tun0\t{zero}\t{zero}\t0001\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             tun0\t{hi}\t{zero}\t0001\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             wg0\t{zero}\t{gw}\t0003\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             wg0\t{hi}\t{gw}\t0003\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             tun0\t{net172_7}\t{zero}\t0001\t0\t0\t0\t{m7}\t0\t0\t0\n\
+             eth0\t{net172_21}\t{gw}\t0003\t0\t0\t0\t{m16}\t0\t0\t0\n\
              eth0\t{net172}\t{zero}\t0001\t0\t0\t0\t{m16}\t0\t0\t0\n\
+             br0\t{net172_21}\t{zero}\t0001\t0\t0\t0\t{m24}\t0\t0\t0\n\
              eth1\t{net10}\t{zero}\t0000\t0\t0\t0\t{m24}\t0\t0\t0\n\
              wg0\t{net10b}\t{zero}\t0001\t0\t0\t0\t{m24}\t0\t0\t0\n\
              bad0\t{net10b}\t{zero}\t0001\t0\t0\t0\t{badm}\t0\t0\t0\n\
              short\t0000\n",
             zero = hex([0, 0, 0, 0]),
+            hi = hex([128, 0, 0, 0]),
             gw = hex([10, 0, 0, 1]),
+            m1 = hex([128, 0, 0, 0]),
+            m7 = hex([254, 0, 0, 0]),
+            net172_7 = hex([172, 0, 0, 0]),
             net172 = hex([172, 20, 0, 0]),
+            net172_21 = hex([172, 21, 0, 0]),
             m16 = hex([255, 255, 0, 0]),
             net10 = hex([10, 1, 0, 0]),
             net10b = hex([10, 2, 0, 0]),
             m24 = hex([255, 255, 255, 0]),
             badm = hex([255, 0, 255, 0]),
         );
+        let routes = parse_proc_net_route(&table);
         assert_eq!(
-            parse_proc_net_route(&table),
+            routes,
             vec![
                 Net::parse("172.20.0.0/16").unwrap(),
+                Net::parse("172.21.0.0/24").unwrap(),
                 Net::parse("10.2.0.0/24").unwrap(),
             ]
+        );
+        // Split-default and RTF_GATEWAY routes (including 172.21.0.0/16) do not
+        // block allocation, while on-link 172.20.0.0/16 and 172.21.0.0/24 still
+        // exclude slots 0..=256.
+        assert_eq!(
+            select_tree_subnet_index(&routes, TREE_SUBNET_POOLS, TREE_SUBNET_PREFIX, 0),
+            Some((257, Net::parse("172.21.1.0/24").unwrap()))
         );
     }
 
@@ -4096,6 +4129,7 @@ mod tests {
                 .unwrap();
             assert_eq!(got, expected);
             assert_eq!(posts.load(Ordering::SeqCst), 1);
+            assert!(recently_made(&expected));
             server.await.unwrap();
         }
     }

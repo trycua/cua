@@ -1153,26 +1153,53 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_directory_that_failed_keeps_its_parents_for_the_retry() {
-        use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let (outer, inner) = (home.path().join("a"), home.path().join("a/b"));
         std::fs::create_dir_all(&inner).unwrap();
         let store = LedgerStore::new(home.path().join("ledgers"));
-        let l = ledger("i", &[], &[outer.clone(), inner.clone()], 0);
-        let chmod =
-            |mode| std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(mode)).unwrap();
-        chmod(0o500);
+        // rmdir refuses a path that ends in ".", for root too.
+        let l = ledger("i", &[], &[outer.clone(), inner.join(".")], 0);
         let report = store
             .wipe_and_forget(&l, home.path(), &FakeHost::new())
             .unwrap();
-        chmod(0o700);
-        assert_eq!(report.failed.created_dirs, [inner, outer.clone()]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.failed.created_dirs, [inner.clone(), outer.clone()]);
         let rest = store.read("i").unwrap().unwrap();
+        assert_eq!(rest.directories, [inner.clone(), outer.clone()]);
+        std::fs::remove_dir(&inner).unwrap();
         let report = store
             .wipe_and_forget(&rest, home.path(), &FakeHost::new())
             .unwrap();
         assert!(report.complete(), "{:?}", report.errors);
         assert!(!outer.exists());
+        assert!(store.read("i").unwrap().is_none());
+    }
+
+    /// A lookup that fails says nothing about whether the path is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_looked_at_stays_in_the_ledger() {
+        let home = tempfile::tempdir().unwrap();
+        // Longer than any file name may be: lstat fails, for root too.
+        let long = "x".repeat(300);
+        let path = home.path().join(&long);
+        let mut l = ledger("i", &[path.join("f")], std::slice::from_ref(&path), 0);
+        l.firefox_items.push(FirefoxItemRef {
+            profile: home.path().to_path_buf(),
+            store: Path::new("storage/default")
+                .join(&long)
+                .join("ls/data.sqlite"),
+            key: "k".into(),
+            write_id: "w".into(),
+            digest: "d".into(),
+        });
+        std::fs::create_dir_all(home.path().join("storage/default")).unwrap();
+        let report = wipe(&l, home.path(), &FakeHost::new());
+        assert_eq!(report.errors.len(), 3, "{:?}", report.errors);
+        assert!(report.refused.is_empty(), "{:?}", report.refused);
+        assert_eq!(report.failed.files, l.files);
+        assert_eq!(report.failed.created_dirs, l.directories);
+        assert_eq!(report.failed.firefox_items, l.firefox_items);
     }
 
     #[test]

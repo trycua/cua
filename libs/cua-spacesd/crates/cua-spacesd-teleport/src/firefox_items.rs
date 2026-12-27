@@ -1550,7 +1550,21 @@ mod tests {
         import_and_undo_under("BEGIN; SELECT count(*) FROM data", 2);
     }
 
-    #[cfg(unix)]
+    /// Makes every write of `path` fail, even for root, while it can still be
+    /// read: directories sit on the names of the temp files that
+    /// [`write_private_atomic`] would rename over it. The names are numbered
+    /// per process; the range is more than all tests here use together.
+    fn block_writes(path: &Path) -> Vec<PathBuf> {
+        let pid = std::process::id();
+        (0..2000)
+            .map(|seq| {
+                let tmp = path.with_extension(format!("tmp-{pid}-{seq}"));
+                std::fs::create_dir(&tmp).unwrap();
+                tmp
+            })
+            .collect()
+    }
+
     #[test]
     fn an_import_that_cannot_save_the_undo_log_ledgers_nothing() {
         let s = Space::new();
@@ -1558,13 +1572,11 @@ mod tests {
         s.user_saves("{mine}", "https://mine.example", "me", "own");
         let (doc, rows) = (s.doc(), s.rows());
         let mut record = ImportRecord::default();
-        chmod(&s.profile(), 0o500);
-        let storage = install_local_storage(&s.profile(), &items, &mut record);
+        block_writes(&s.profile().join(UNDO_LOG));
+        assert!(UndoLog::load(&s.profile()).is_ok(), "only saving fails");
+        install_local_storage(&s.profile(), &items, &mut record).unwrap_err();
         let logins = [login("https://github.com", "octo", "gh")];
-        let logins = install_logins(&s.profile(), &logins, &mut record);
-        chmod(&s.profile(), 0o700);
-        storage.unwrap_err();
-        logins.unwrap_err();
+        install_logins(&s.profile(), &logins, &mut record).unwrap_err();
         assert!(record.is_empty());
         undo_partial(&s, &record);
         assert_eq!(s.rows(), rows);
@@ -1584,17 +1596,15 @@ mod tests {
         assert!(record.is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_new_database_goes_when_the_undo_log_cannot_be_saved() {
         let s = Space::new();
         let storage = s.profile().join("storage");
         std::fs::create_dir(&storage).unwrap();
         let mut record = ImportRecord::default();
-        chmod(&s.profile(), 0o500);
-        let result = install_local_storage(&s.profile(), &[stored("k", "v")], &mut record);
-        chmod(&s.profile(), 0o700);
-        result.unwrap_err();
+        block_writes(&s.profile().join(UNDO_LOG));
+        assert!(UndoLog::load(&s.profile()).is_ok(), "only saving fails");
+        install_local_storage(&s.profile(), &[stored("k", "v")], &mut record).unwrap_err();
         assert!(!s.db().exists());
         assert!(record.firefox_items.is_empty());
         undo_partial(&s, &record);
@@ -1700,46 +1710,52 @@ mod tests {
         assert_eq!(left, ["key4.db", LOGINS]);
     }
 
-    #[cfg(unix)]
-    fn chmod(path: &Path, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn a_logins_file_without_read_permission_fails_the_import_and_is_left_alone() {
+    fn a_logins_path_that_is_not_a_file_fails_the_import_and_is_left_alone() {
         let s = Space::new();
-        s.user_saves("{mine}", "https://mine.example", "me", "own");
         let path = s.profile().join(LOGINS);
-        let before = std::fs::read(&path).unwrap();
-        chmod(&path, 0);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("mine"), b"own").unwrap();
         let mut record = ImportRecord::default();
         let logins = [login("https://github.com", "octo", "gh")];
-        install_logins(&s.profile(), &logins, &mut record).unwrap_err();
+        let e = install_logins(&s.profile(), &logins, &mut record).unwrap_err();
+        assert!(e.to_string().contains("not a regular file"), "{e}");
         assert!(record.is_empty());
-        chmod(&path, 0o600);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!s.profile().join(UNDO_LOG).exists());
+        assert_eq!(std::fs::read(path.join("mine")).unwrap(), b"own");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failed_wipe_keeps_the_ledger_and_a_retry_completes_it() {
+        type Block = fn(&Space) -> Vec<PathBuf>;
+        // Each makes one write fail; how many of the two items that keeps.
+        let cases: [(&str, Block, usize); 3] = [
+            // Fails both stores, after their items are already out.
+            ("undo log", |s| block_writes(&s.profile().join(UNDO_LOG)), 2),
+            ("logins", |s| block_writes(&s.profile().join(LOGINS)), 1),
+            (
+                "database journal",
+                |s| {
+                    let journal = s.db().with_extension("sqlite-journal");
+                    std::fs::create_dir(&journal).unwrap();
+                    vec![journal]
+                },
+                1,
+            ),
+        ];
         let logins = [login("https://github.com", "octo", "gh")];
-        // A profile directory that cannot be written (0500) or entered (0),
-        // and a read-only database.
-        for (is_db, mode) in [(false, 0o500), (false, 0), (true, 0o400)] {
+        for (name, block, items) in cases {
             let s = Space::new();
             s.deliver("a", &logins, &[stored("token", "t")]);
-            let target = if is_db { s.db() } else { s.profile() };
-            let was = std::fs::metadata(&target).unwrap().permissions();
-            chmod(&target, mode);
+            let blockers = block(&s);
             let report = s.wipe("a");
-            let kept = s.ledgers.read("a").unwrap();
-            std::fs::set_permissions(&target, was).unwrap();
-            assert!(!report.complete(), "mode {mode:o}");
-            assert!(!report.errors.is_empty());
-            assert!(!kept.expect("ledger kept").firefox_items.is_empty());
+            assert!(!report.complete(), "{name}");
+            assert_eq!(report.errors.len(), items, "{name}: {:?}", report.errors);
+            let kept = s.ledgers.read("a").unwrap().expect("ledger kept");
+            assert_eq!(kept.firefox_items.len(), items, "{name}");
+            for blocker in blockers {
+                std::fs::remove_dir(blocker).unwrap();
+            }
 
             s.wipe_completely("a");
             assert!(!s.profile().join(LOGINS).exists());

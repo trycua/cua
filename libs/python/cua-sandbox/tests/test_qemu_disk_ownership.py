@@ -18,6 +18,7 @@ from cua_sandbox.image import Image
 from cua_sandbox.runtime import docker as docker_runtime
 from cua_sandbox.runtime import native as native_module
 from cua_sandbox.runtime import qemu
+from cua_sandbox.runtime._qemu_process import QemuProcesses
 from cua_sandbox.runtime.base import RuntimeInfo
 from cua_sandbox.runtime.native import NativeRuntime
 from cua_sandbox.runtime.qemu import (
@@ -26,10 +27,12 @@ from cua_sandbox.runtime.qemu import (
     QEMUWSL2Runtime,
 )
 
+from ._disks import FakeProcesses
+
 
 @pytest.fixture(autouse=True)
 def launches(monkeypatch, tmp_path):
-    """No QEMU, pkill, wsl or qemu-img: record commands and answer with success.
+    """No QEMU, signals, wsl or qemu-img: record commands and answer with success.
 
     Set ``launches.returncode`` to make the QEMU launch itself fail.
     """
@@ -38,11 +41,27 @@ def launches(monkeypatch, tmp_path):
         returncode = 0
 
     calls = Launches()
+    host = FakeProcesses(tmp_path / "wsl-home")
 
     def run(cmd, *args, **kwargs):
         calls.append(cmd)
-        launching = any("-daemonize" in str(part) for part in cmd)
-        return subprocess.CompletedProcess(cmd, calls.returncode if launching else 0, "", "")
+        in_wsl = cmd[:2] == ["wsl", "--exec"]
+        inner = cmd[2:] if in_wsl else cmd
+        code, out, err = 0, "", ""
+        if "-daemonize" in inner:
+            code = calls.returncode
+            if code == 0:
+                host.launch(inner)
+        elif in_wsl:
+            try:
+                out = host.wsl(inner)
+            except RuntimeError as exc:
+                code, err = 1, str(exc)
+        return subprocess.CompletedProcess(cmd, code, out, err)
+
+    def signal(self, pid, force):
+        calls.append(["kill", str(pid)])
+        host.signal(pid)
 
     async def ready(self, info, timeout=120):
         return True
@@ -53,6 +72,8 @@ def launches(monkeypatch, tmp_path):
 
     monkeypatch.setenv("CUA_SANDBOX_LEGACY_QEMU", "1")
     monkeypatch.setattr(qemu.subprocess, "run", run)
+    monkeypatch.setattr(QemuProcesses, "_command", lambda self, pid: host.commands.get(pid))
+    monkeypatch.setattr(QemuProcesses, "_signal", signal)
     # Always take the daemonize branch, whatever the host is.
     monkeypatch.setattr(qemu._plat, "system", lambda: "Linux")
     monkeypatch.setattr(QEMUBaremetalRuntime, "_qemu_bin", lambda self: "qemu-system-x86_64")
@@ -213,7 +234,8 @@ class _FakePopen:
 
 
 def _stop_commands(calls: list) -> list:
-    return [c for c in calls if any("pkill" in str(p) or "taskkill" in str(p) for p in c)]
+    assert not any("pkill" in str(p) or "taskkill" in str(p) for c in calls for p in c)
+    return [c for c in calls if "kill" in c]
 
 
 def _enable_popen_mode(monkeypatch) -> None:
@@ -309,11 +331,13 @@ async def test_popen_is_ready_failure_terminates_and_removes_overlay(
 async def test_daemonize_run_exception_removes_overlay_without_pkill(
     runtime, monkeypatch, launches, tmp_path, exc
 ):
+    real_run = qemu.subprocess.run
+
     def fail_run(cmd, *args, **kwargs):
-        launches.append(cmd)
-        if any("-daemonize" in str(part) for part in cmd):
+        if "-daemonize" in cmd:
+            launches.append(cmd)
             raise exc
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr(qemu.subprocess, "run", fail_run)
 
@@ -1641,12 +1665,14 @@ def _patch_windows_uefi(monkeypatch, tmp_path: Path, runtime, *, with_template: 
 
     copied: list[str] = []
 
-    def fake_wsl(cmd: str, timeout: float = 30) -> str:
-        if cmd.startswith("cp "):
-            dest = Path(cmd.split("'", 2)[1])
-            dest.write_bytes(b"ovmf-vars-template")
-            copied.append(str(dest))
-        return ""
+    real_wsl = QEMUWSL2Runtime._wsl
+
+    def fake_wsl(args: list[str], timeout: float = 30) -> str:
+        if args[0] == "cp":
+            Path(args[-1]).write_bytes(b"ovmf-vars-template")
+            copied.append(args[-1])
+            return ""
+        return real_wsl(args, timeout)
 
     monkeypatch.setattr(
         qemu,
@@ -1934,11 +1960,10 @@ async def test_ephemeral_windows_efivars_removed_on_failed_start(
             monkeypatch.setattr(shutil, "copy2", partial_copy)
         else:
 
-            def partial_wsl(cmd: str, timeout: float = 30) -> str:
-                if cmd.startswith("cp "):
-                    Path(cmd.split("'", 2)[1]).write_bytes(b"partial")
-                    raise RuntimeError("cp interrupted")
-                return ""
+            def partial_wsl(args: list[str], timeout: float = 30) -> str:
+                assert args[0] == "cp"
+                Path(args[-1]).write_bytes(b"partial")
+                raise RuntimeError("cp interrupted")
 
             monkeypatch.setattr(QEMUWSL2Runtime, "_wsl", staticmethod(partial_wsl))
         expected = OSError if isinstance(runtime, QEMUBaremetalRuntime) else RuntimeError

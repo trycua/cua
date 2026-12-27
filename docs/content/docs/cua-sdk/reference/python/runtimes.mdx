@@ -353,7 +353,7 @@ QEMUBaremetalRuntime(
 Bare-metal QEMU: launches qemu-system-* directly on the host.
 
 Requires: - qemu-system-x86_64 (or qemu-system-aarch64) on PATH
-- A disk image (qcow2/vhdx/raw) with computer-server pre-installed,
+- A disk image (self-contained qcow2, or raw) with computer-server pre-installed,
   provided via Image.from_file('/path/to/disk.qcow2')
 
 `use_sdk=False` keeps the legacy in-process launcher, which boots

@@ -946,8 +946,12 @@ def from_file(
 
 Create an image from a local disk, ISO file, or URL.
 
-Supported formats: qcow2, vhdx, raw, img, iso.
-URLs (http/https) are downloaded automatically. Zip files are extracted.
+Supported formats: self-contained qcow2, raw (.raw, .img) and iso. The
+format is read from the header, and an image that names other files
+(a backing file, VMDK, VHD, VHDX and so on) is refused; convert it with
+`qemu-img convert -O qcow2` first, if you trust it.
+URLs (http/https) are downloaded automatically. A zip file has to hold
+exactly one disk image.
 For ISOs, the runtime will create a qcow2 disk and attach the ISO
 as a CD-ROM for installation/boot.
 

@@ -24,6 +24,8 @@ from cua_sandbox.runtime.qemu import (
 )
 from cua_sandbox.sandbox import _auto_runtime
 
+from ._disks import qcow2
+
 sandbox_module = importlib.import_module("cua_sandbox.sandbox")
 
 
@@ -479,7 +481,9 @@ class TestBaremetalArgv:
         def run(cmd, *_a, **_k):
             if "convert" in cmd:
                 self.converted.append(cmd)
-                Path(cmd[-1]).write_bytes(b"qcow2 vars")
+                Path(cmd[-1]).write_bytes(qcow2())
+            elif "create" in cmd:
+                Path(cmd[-2]).write_bytes(qcow2())
             elif "-daemonize" in cmd:
                 launched.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -511,7 +515,7 @@ class TestBaremetalArgv:
             monkeypatch.setattr("platform.machine", lambda: machine)
             monkeypatch.setattr(compat, "_has_kvm", lambda: kvm)
             disk = tmp_path / f"disk{suffix}"
-            disk.write_bytes(b"disk")
+            disk.write_bytes(qcow2() if suffix == ".qcow2" else b"disk")
             image = Image.from_file(str(disk), os_type=os_type)
             rt = QEMUBaremetalRuntime(arch=arch)
             await rt.start(image, "vm", ephemeral=False, **opts)
@@ -630,9 +634,12 @@ class TestBaremetalArgv:
         assert any(arg.endswith("disk.qcow2,format=qcow2,if=virtio") for arg in cmd)
         assert not any("pflash" in arg or "virtio-gpu" in arg for arg in cmd)
 
-    async def test_x86_64_iso_keeps_cdrom(self, argv):
+    async def test_x86_64_iso_is_a_raw_cdrom(self, argv):
         cmd = await argv("start", "Linux", "x86_64", "x86_64", suffix=".iso")
-        assert self._value(cmd, "-cdrom").endswith("disk.iso")
+        # -cdrom would let QEMU guess the format.
+        assert "-cdrom" not in cmd
+        [cd] = [arg for arg in cmd if "media=cdrom" in arg]
+        assert "disk.iso," in cd and "format=raw" in cd and "readonly=on" in cd
         assert self._value(cmd, "-boot") == "d"
 
     @pytest.mark.parametrize(

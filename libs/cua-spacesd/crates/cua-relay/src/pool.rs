@@ -88,7 +88,7 @@ async fn on_disk<T: Send + 'static>(
     mut a: tokio::sync::OwnedMutexGuard<Account>,
     f: impl FnOnce(&mut Account) -> T + Send + 'static,
 ) -> (tokio::sync::OwnedMutexGuard<Account>, T) {
-    match tokio::task::spawn_blocking(move || {
+    match crate::erasure::spawn_blocking(move || {
         let out = f(&mut a);
         (a, out)
     })
@@ -747,7 +747,7 @@ impl PoolState {
                 d.join(&hex::encode(ctx.finish().as_ref())[..32])
             });
             let storage = self.storage.clone();
-            tokio::task::spawn_blocking(move || Account::open(dir, TTL_DEFAULT, storage))
+            crate::erasure::spawn_blocking(move || Account::open(dir, TTL_DEFAULT, storage))
                 .await
                 .map_err(|e| e.to_string())?
                 .map(|a| Arc::new(tokio::sync::Mutex::new(a)))
@@ -987,7 +987,7 @@ async fn lease(
     };
     let relay2 = relay.clone();
     let account = who.account.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::erasure::spawn_blocking(move || {
         let mut a = pool.blocking_lock();
         let now = Instant::now();
         a.contenders.insert(device.clone(), (me.clone(), now));
@@ -1138,7 +1138,7 @@ async fn append(
         Err(r) => return r,
     };
     let devices = enrolled_devices(&relay, &who.account);
-    tokio::task::spawn_blocking(move || append_now(&pool, &device, &devices, body))
+    crate::erasure::spawn_blocking(move || append_now(&pool, &device, &devices, body))
         .await
         .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
 }
@@ -1355,7 +1355,7 @@ async fn put_snapshot(
         return error(StatusCode::BAD_REQUEST, "invalid", "data is not base64");
     };
     let devices = enrolled_devices(&relay, &who.account);
-    tokio::task::spawn_blocking(move || {
+    crate::erasure::spawn_blocking(move || {
         let mut a = pool.blocking_lock();
         let holder_ok = a.lease.holder.as_ref().is_some_and(|h| h.device == device);
         if body.epoch != a.lease.epoch || !holder_ok {

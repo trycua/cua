@@ -55,7 +55,7 @@
 //! credential changes its store first and then drops the nodes that used it:
 //! a join either sees the change or is dropped by it. An account erasure
 //! changes several stores, so it keeps the account out of the mesh for as long
-//! as it runs ([`MeshState::begin_erase`]); from then on `grants` refuses the
+//! as it runs ([`Relay::begin_erase`]); from then on `grants` refuses the
 //! account tokens issued before it.
 //!
 //! **Lock order** (outermost first; skipping some is fine, going back is not):
@@ -67,8 +67,8 @@
 //! 5. `conns`
 //! 6. one leaf at a time: a connection's `allowed`, `joining`, `pending`,
 //!    `denied`, `pair_seen`, and the locks inside the directory, the device
-//!    store (its audit log too) and `grants`, which never call back into the
-//!    mesh.
+//!    store (its audit log too), `grants` and [`crate::erasure`], which never
+//!    call back into the mesh.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
@@ -207,17 +207,7 @@ struct Joining {
     ticket: Option<JoinTicket>,
 }
 
-/// Who is joining, and whose account is being erased.
-#[derive(Default)]
-struct Joins {
-    /// Account clients being connected, by ticket: `(account, user)`. Erasing
-    /// an account withdraws its tickets.
-    tickets: HashMap<u64, (String, String)>,
-    /// Accounts being erased, with how many erasures of each are running.
-    erasing: HashMap<String, usize>,
-}
-
-/// An account client's entry in [`Joins::tickets`] until it is live.
+/// An account client's entry in [`MeshState::joining`] until it is live.
 struct JoinTicket {
     mesh: Arc<MeshState>,
     id: u64,
@@ -226,68 +216,33 @@ struct JoinTicket {
 }
 
 impl JoinTicket {
-    fn new(mesh: &Arc<MeshState>, who: &Identity) -> Result<Self, Refusal> {
+    fn new(mesh: &Arc<MeshState>, who: &Identity) -> Self {
         let id = mesh.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut joins = mesh.joining.lock().expect("joining");
-        if joins.erasing.contains_key(&who.account) || joins.erasing.contains_key(&who.user) {
-            return Err(Refusal::ERASED);
-        }
-        joins
-            .tickets
+        mesh.joining
+            .lock()
+            .expect("joining")
             .insert(id, (who.account.clone(), who.user.clone()));
-        Ok(Self {
+        Self {
             mesh: mesh.clone(),
             id,
             issued_at: who.issued_at,
-        })
+        }
     }
 
-    /// Whether no erasure of its account withdrew it or is running.
+    /// Whether no erasure of its account withdrew it.
     fn is_valid(&self) -> bool {
-        let joins = self.mesh.joining.lock().expect("joining");
-        joins.tickets.get(&self.id).is_some_and(|(account, user)| {
-            !joins.erasing.contains_key(account) && !joins.erasing.contains_key(user)
-        })
+        self.mesh
+            .joining
+            .lock()
+            .expect("joining")
+            .contains_key(&self.id)
     }
 }
 
 impl Drop for JoinTicket {
     fn drop(&mut self) {
-        self.mesh
-            .joining
-            .lock()
-            .expect("joining")
-            .tickets
-            .remove(&self.id);
+        self.mesh.joining.lock().expect("joining").remove(&self.id);
     }
-}
-
-/// Keeps an account out of the mesh while it is erased
-/// ([`MeshState::begin_erase`]).
-#[must_use = "the account may join again once this is dropped"]
-pub struct EraseGuard {
-    mesh: Arc<MeshState>,
-    account: String,
-}
-
-impl Drop for EraseGuard {
-    fn drop(&mut self) {
-        let mut joins = self.mesh.joining.lock().expect("joining");
-        if let Some(running) = joins.erasing.get_mut(&self.account) {
-            *running -= 1;
-            if *running == 0 {
-                joins.erasing.remove(&self.account);
-            }
-        }
-    }
-}
-
-/// Whether an account token of `user` in `account`, issued at `issued_at`, is
-/// from before either was erased.
-fn erased_since(relay: &Relay, account: &str, user: &str, issued_at: Option<u64>) -> bool {
-    [account, user]
-        .into_iter()
-        .any(|id| relay.grants.erased_since(id, issued_at))
 }
 
 /// Why a node may not join: an HTTP answer before the upgrade, a close frame
@@ -351,7 +306,7 @@ impl Refusal {
     const ERASED: Self = Self::new(
         StatusCode::UNAUTHORIZED,
         proto::CLOSE_ERASED,
-        "the account was erased",
+        crate::erasure::ERASED,
     );
     const OTHER_OWNER: Self = Self::new(
         StatusCode::CONFLICT,
@@ -541,7 +496,7 @@ pub struct MeshState {
     pairs: Mutex<BTreeSet<(String, PublicKey)>>,
     conns: Mutex<HashMap<PublicKey, Conn>>,
     pending: Mutex<HashMap<String, PendingPair>>,
-    joining: Mutex<Joins>,
+    joining: Mutex<HashMap<u64, (String, String)>>,
     /// Held while the registry is encoded and written, so an older snapshot
     /// never lands on disk after a newer one (an erased account's).
     writing: Mutex<()>,
@@ -682,32 +637,6 @@ impl MeshState {
             .collect()
     }
 
-    /// Keeps `account` out of the mesh until the guard is dropped: its
-    /// clients and machines are refused, whatever they authenticated with.
-    /// Whoever erases an account holds it from before the first store changes
-    /// until the last one has.
-    pub fn begin_erase(self: &Arc<Self>, account: &str) -> EraseGuard {
-        *self
-            .joining
-            .lock()
-            .expect("joining")
-            .erasing
-            .entry(account.to_owned())
-            .or_default() += 1;
-        EraseGuard {
-            mesh: self.clone(),
-            account: account.to_owned(),
-        }
-    }
-
-    fn is_erasing(&self, account: &str) -> bool {
-        self.joining
-            .lock()
-            .expect("joining")
-            .erasing
-            .contains_key(account)
-    }
-
     /// Account deletion: forgets `account`'s nodes (its client devices and
     /// the machines it registered), their pairings (those of `machines`
     /// too), connections, pending pairs and activity, then rewrites the
@@ -733,7 +662,6 @@ impl MeshState {
             self.joining
                 .lock()
                 .expect("joining")
-                .tickets
                 .retain(|_, (a, user)| a != account && user != account);
             nodes.retain(|key, n| {
                 let mine = mine(&n.owner);
@@ -1917,21 +1845,29 @@ impl MachineUsage {
             // list, approved team device), and only as that peer's own
             // account: a machine cannot charge anyone else.
             let is_peer = allowed.read().expect("allowed").contains(&entry.peer);
-            let who = is_peer
-                .then(|| {
-                    mesh.nodes
-                        .lock()
-                        .expect("nodes")
-                        .get(&entry.peer)
-                        .and_then(Node::identity)
-                })
-                .flatten()
-                .filter(|who| who.user == entry.user);
-            let Some(who) = who else {
+            let node = || {
+                mesh.nodes
+                    .lock()
+                    .expect("nodes")
+                    .get(&entry.peer)
+                    .and_then(Node::identity)
+                    .filter(|who| who.user == entry.user)
+            };
+            let Some(who) = is_peer.then(node).flatten() else {
                 rejected += 1;
                 seen.remove(&entry.peer);
                 continue;
             };
+            // Nothing is metered for an account while it is erased, nor after:
+            // its node is gone by then, so it is looked up again. What the
+            // peer had open closes.
+            let hold = relay.erasures.try_hold_sync(&[&who.account, &who.user]);
+            let still = hold.is_some()
+                && node().is_some_and(|now| now.account == who.account && now.user == who.user);
+            if !still {
+                seen.remove(&entry.peer);
+                continue;
+            }
             let open = entry.open.min(MAX_OPEN_PER_PEER) as usize;
             let p = self.peers.entry(entry.peer).or_insert_with(|| MeteredPeer {
                 user: who.user.clone(),
@@ -2074,7 +2010,7 @@ async fn authenticate(relay: &Relay, headers: &HeaderMap) -> Result<Joining, Res
         }
         let record = bearer(headers, header::AUTHORIZATION.as_str())
             .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX))
-            .and_then(|t| relay.directory.machine_for_token(t));
+            .and_then(|t| relay.machine_for_token(t));
         return match record {
             Some(r) if r.id == id => Ok(Joining {
                 owner: Owner::Machine {
@@ -2094,17 +2030,13 @@ async fn authenticate(relay: &Relay, headers: &HeaderMap) -> Result<Joining, Res
     // A client device.
     match (account_token(headers), &relay.config.oidc) {
         (Some(token), Some(oidc)) => {
-            let who = oidc.validate(token).await.map_err(|e| {
+            let who = relay.account_for_token(oidc, token).await.map_err(|e| {
                 refuse(
                     StatusCode::UNAUTHORIZED,
                     &format!("invalid account token: {e}"),
                 )
             })?;
-            let refused = |r: Refusal| refuse(r.status, r.reason);
-            let ticket = JoinTicket::new(&relay.mesh, &who).map_err(refused)?;
-            if erased_since(relay, &who.account, &who.user, who.issued_at) {
-                return Err(refused(Refusal::ERASED));
-            }
+            let ticket = JoinTicket::new(&relay.mesh, &who);
             let gate =
                 crate::device_api::gate(relay, crate::device_api::session_header(headers), &who)
                     .map_err(|m| refuse(StatusCode::FORBIDDEN, &m))?;
@@ -2208,7 +2140,7 @@ fn check_join(
     match &joining.owner {
         Owner::Machine { id, registrant } if is_account(registrant) => {
             let account = registrant.strip_prefix("account:");
-            if account.is_some_and(|a| relay.mesh.is_erasing(a)) {
+            if account.is_some_and(|a| relay.erasures.is_erasing(a)) {
                 return Err(Refusal::ERASED);
             }
             let record = relay.directory.get(id).filter(|r| {
@@ -2255,7 +2187,10 @@ fn check_join(
             // In this order: an erasure leaves its mark in `grants` before it
             // lets go of the account.
             let erased = joining.ticket.as_ref().is_none_or(|ticket| {
-                !ticket.is_valid() || erased_since(relay, account, user, ticket.issued_at)
+                !ticket.is_valid()
+                    || relay.erasures.is_erasing(account)
+                    || relay.erasures.is_erasing(user)
+                    || relay.erased_since(account, user, ticket.issued_at)
             });
             if erased {
                 return Err(Refusal::ERASED);
@@ -3394,6 +3329,67 @@ mod tests {
         }
         recompute(&relay);
         assert!(machines[1].1.read().unwrap().contains(&ada.node_key));
+    }
+
+    /// A report about a peer whose account is being erased meters nothing and
+    /// closes what the peer had open. The other peers' sessions go on.
+    #[cfg(feature = "hosted")]
+    #[tokio::test]
+    async fn a_usage_report_does_not_bring_an_erased_account_back() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+        let account = |user: &str| Owner::Account {
+            user: user.into(),
+            account: format!("{user}-account"),
+            email: Some(format!("{user}@example.com")),
+            name: None,
+            device: None,
+        };
+        let ada = node(NodeKind::Client, account("ada"));
+        let bob = node(NodeKind::Client, account("bob"));
+        let machine = SecretKey::generate().public();
+        let allowed = RwLock::new(HashSet::from([ada.node_key, bob.node_key]));
+        for n in [&ada, &bob] {
+            mesh.nodes.lock().unwrap().insert(n.node_key, n.clone());
+        }
+        let mut usage = MachineUsage {
+            mesh: mesh.clone(),
+            machine: "machine-0".into(),
+            peers: HashMap::new(),
+            warned: false,
+        };
+        let report = || {
+            [(&ada, "ada"), (&bob, "bob")]
+                .map(|(n, user)| proto::PeerUsage {
+                    peer: n.node_key,
+                    user: user.into(),
+                    open: 1,
+                    live: true,
+                })
+                .to_vec()
+        };
+        let metered = || -> Vec<String> {
+            let rows = relay.meter.all();
+            rows.into_iter().map(|r| r.user).collect()
+        };
+        usage.apply(&relay, &allowed, &machine, report());
+        assert_eq!(metered(), ["ada", "bob"]);
+
+        // Either id keeps it out.
+        for id in ["bob", "bob-account"] {
+            let erasing = relay.begin_erase(id);
+            erasing.requests_done().await;
+            relay.meter.erase_user("bob").await.unwrap();
+            usage.apply(&relay, &allowed, &machine, report());
+            assert_eq!(metered(), ["ada"], "{id}");
+            assert_eq!(usage.streams(), 1, "{id}");
+            // No report is left holding it.
+            erasing.requests_done().await;
+        }
+        // Erased: its node is gone, though the machine still names it.
+        mesh.erase_account("bob-account", &[]).unwrap();
+        usage.apply(&relay, &allowed, &machine, report());
+        assert_eq!(metered(), ["ada"]);
     }
 
     fn machine_record(

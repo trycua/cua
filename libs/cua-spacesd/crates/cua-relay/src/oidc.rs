@@ -394,23 +394,27 @@ impl OidcValidator {
             .find_map(|k| DecodingKey::from_jwk(k).ok())
     }
 
-    /// Validates an account token.
+    /// Validates an account token. A request handler asks
+    /// `Relay::account_for_token`, which also knows about erased accounts.
     pub async fn validate(&self, token: &str) -> Result<Identity, TokenError> {
         self.validate_inner(token)
             .await
-            .map_err(|(reason, message)| {
-                let facts = crate::auth_log::TokenFacts::from_token(
-                    token,
-                    reason,
-                    &self.config.issuer,
-                    &self.config.audiences,
-                );
-                TokenError {
-                    reason,
-                    message,
-                    facts,
-                }
-            })
+            .map_err(|(reason, message)| self.refusal(token, reason, message))
+    }
+
+    /// Why `token` is refused, with what is safe to log about it.
+    pub(crate) fn refusal(&self, token: &str, reason: Reason, message: String) -> TokenError {
+        let facts = crate::auth_log::TokenFacts::from_token(
+            token,
+            reason,
+            &self.config.issuer,
+            &self.config.audiences,
+        );
+        TokenError {
+            reason,
+            message,
+            facts,
+        }
     }
 
     async fn validate_inner(&self, token: &str) -> Result<Identity, (Reason, String)> {

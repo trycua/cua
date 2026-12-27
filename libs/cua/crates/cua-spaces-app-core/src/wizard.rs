@@ -6455,7 +6455,7 @@ mod tests {
                     &["docker"],
                     &[(
                         "firecracker",
-                        "Firecracker microVMs are not set up; missing: debugfs (e2fsprogs)",
+                        "Firecracker microVMs are not set up; missing: mkfs.ext4 (e2fsprogs)",
                     )],
                 ),
                 SpaceOs::Linux,

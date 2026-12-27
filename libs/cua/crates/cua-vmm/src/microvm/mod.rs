@@ -40,7 +40,7 @@
 //! id, clock and entropy; the guest address is the same in every VM, each
 //! in its own network namespace, so there is no lease to renew.
 //!
-//! Layout under `~/.cua/vmm/microvm`: `bases/<digest>/rootfs.{ext4,sqfs}`,
+//! Layout under `~/.cua/vmm/microvm`: `bases/<digest>/rootfs{-v2.ext4,.sqfs}`,
 //! `kernel/`, `initrd/<init-hash>.cpio`, `templates/scratch-<n>g.ext4`,
 //! `golden/<key>/`, `checkpoints/<name>/` and `instances/<name>/`.
 // Off Linux/macOS only the parts the rest of cua names are used.
@@ -48,7 +48,9 @@
 
 pub mod agent;
 pub mod assets;
+mod ext4;
 pub mod fcapi;
+mod layers;
 pub mod qmp;
 pub mod rootfs;
 pub mod vz;
@@ -283,7 +285,7 @@ pub struct VmState {
     pub name: String,
     pub kind: EntryKind,
     pub image: String,
-    /// The rootfs (`bases/<base>/rootfs.{sqfs,ext4}`).
+    /// The rootfs (`bases/<base>/`, see [`BaseFormat`]).
     pub base: String,
     #[serde(default)]
     pub base_format: BaseFormat,
@@ -928,7 +930,15 @@ pub enum BaseFormat {
     /// An ext4 image on virtio-pmem, mapped with DAX: every VM reads the
     /// host's page cache, so shared files (a browser) cost memory once per
     /// host. The default.
+    ///
+    /// Version 2: written by [`ext4`] from the merged layers.
+    #[serde(rename = "ext4_dax_v2")]
     Ext4Dax,
+    /// An ext4 image an older cua made with external tools. No new VM gets
+    /// one; a VM or snapshot that started on one keeps that exact file, whose
+    /// block layout its guest kernel remembers.
+    #[serde(rename = "ext4_dax")]
+    Ext4DaxV1,
 }
 
 impl BaseFormat {
@@ -943,14 +953,16 @@ impl BaseFormat {
     fn file(self) -> &'static str {
         match self {
             BaseFormat::Squashfs => "rootfs.sqfs",
-            BaseFormat::Ext4Dax => "rootfs.ext4",
+            BaseFormat::Ext4Dax => "rootfs-v2.ext4",
+            BaseFormat::Ext4DaxV1 => "rootfs.ext4",
         }
     }
 
     fn marker(self) -> &'static str {
         match self {
             BaseFormat::Squashfs => ".complete",
-            BaseFormat::Ext4Dax => ".complete-ext4",
+            BaseFormat::Ext4Dax => ".complete-ext4-v2",
+            BaseFormat::Ext4DaxV1 => ".complete-ext4",
         }
     }
 
@@ -959,7 +971,7 @@ impl BaseFormat {
     fn link(self) -> &'static str {
         match self {
             BaseFormat::Squashfs => "base.sqfs",
-            BaseFormat::Ext4Dax => "base.img",
+            BaseFormat::Ext4Dax | BaseFormat::Ext4DaxV1 => "base.img",
         }
     }
 }
@@ -1340,9 +1352,9 @@ impl MicroVmRuntime {
             .sum();
         crate::disk::ensure_space(
             &dir,
-            // The in-process squashfs writer also keeps the merged tarball.
+            // The in-process squashfs writer also keeps the files' contents.
             total.saturating_mul(match format {
-                BaseFormat::Ext4Dax => 6,
+                BaseFormat::Ext4Dax | BaseFormat::Ext4DaxV1 => 4,
                 BaseFormat::Squashfs if self.cfg.vmm != Vmm::Firecracker => 5,
                 BaseFormat::Squashfs => 2,
             }),
@@ -1360,6 +1372,9 @@ impl MicroVmRuntime {
             BaseFormat::Squashfs if native => rootfs::build_squashfs_native(&files, &out),
             BaseFormat::Squashfs => rootfs::build_squashfs(&files, &out),
             BaseFormat::Ext4Dax => rootfs::build_ext4(&files, &out),
+            BaseFormat::Ext4DaxV1 => Err(VmmError::other(
+                "this ext4 rootfs format is no longer built",
+            )),
         })
         .await
         .map_err(|e| VmmError::other(e.to_string()))??;
@@ -2074,14 +2089,14 @@ impl MicroVmRuntime {
 
     fn vm_config(&self, st: &VmState, kernel: &Path, initrd: &Path) -> serde_json::Value {
         let mut c = self.vm_config_blocks(st, kernel, initrd);
-        if st.base_format == BaseFormat::Ext4Dax {
+        if st.base_format != BaseFormat::Squashfs {
             // The image on virtio-pmem (DAX in the guest); the scratch
             // disk is then the only block device.
             c["drives"] = json!([
                 {"drive_id": "scratch", "path_on_host": "scratch.ext4", "is_root_device": false, "is_read_only": false},
             ]);
             c["pmem"] = json!([
-                {"id": "base", "path_on_host": BaseFormat::Ext4Dax.link(), "root_device": false, "read_only": true},
+                {"id": "base", "path_on_host": st.base_format.link(), "root_device": false, "read_only": true},
             ]);
         }
         c
@@ -4631,6 +4646,38 @@ mod tests {
         rt.reap_standbys().await;
         assert!(matches!(rt.load("sb-1"), Err(VmmError::NotFound(_))));
         assert!(rt.load("plain").is_ok());
+    }
+
+    /// A rootfs an older cua built is not used for a new VM, while a VM or
+    /// snapshot recorded on one still finds that exact file.
+    #[test]
+    fn an_older_ext4_rootfs_is_rebuilt_for_new_vms() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: d.path().to_path_buf(),
+            ..Default::default()
+        });
+        let dir = rt.base_dir("abc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = BaseMeta {
+            reference: "img".into(),
+            run: run(),
+            pinned: vec![],
+            spacesd: None,
+        };
+        std::fs::write(dir.join("image.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        std::fs::write(dir.join(".complete-ext4"), "sha256:abc").unwrap();
+        assert!(rt.built_base("img", BaseFormat::Ext4Dax, None).is_none());
+        std::fs::write(dir.join(BaseFormat::Ext4Dax.marker()), "sha256:abc").unwrap();
+        assert!(rt.built_base("img", BaseFormat::Ext4Dax, None).is_some());
+
+        let recorded: BaseFormat = serde_json::from_str("\"ext4_dax\"").unwrap();
+        assert_eq!(recorded.file(), "rootfs.ext4");
+        assert_ne!(BaseFormat::Ext4Dax.file(), recorded.file());
+        assert_eq!(
+            serde_json::to_string(&BaseFormat::Ext4Dax).unwrap(),
+            "\"ext4_dax_v2\""
+        );
     }
 
     #[test]

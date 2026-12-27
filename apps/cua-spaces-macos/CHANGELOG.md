@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.9](https://github.com/trycua/cua/compare/cua-spaces-v0.46.8...cua-spaces-v0.46.9) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-byoc:** serialize state.json with OS file lock, atomic host promotion, and fail-closed autosweep ([#10736](https://github.com/trycua/cua/issues/10736)) ([be32a95](https://github.com/trycua/cua/commit/be32a9538c5cfef7f87fc6f56dd00d599f62c1b6))
+
 ## [0.46.8](https://github.com/trycua/cua/compare/cua-spaces-v0.46.7...cua-spaces-v0.46.8) (2026-12-27)
 
 

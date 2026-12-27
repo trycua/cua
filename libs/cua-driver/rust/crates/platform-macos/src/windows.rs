@@ -3563,7 +3563,7 @@ pub(crate) fn new_menu_windows(pid: i32, before: &[u32]) -> Option<usize> {
 }
 
 /// `Some(true)` once no menu window of `pid` outside `before` is on screen
-/// (polled for up to 400 ms), `Some(false)` when one still is, `None` when
+/// (within 400 ms), `Some(false)` when one still is, `None` when
 /// that could not be read.
 pub(crate) fn wait_for_new_menus_closed(pid: i32, before: &[u32]) -> Option<bool> {
     poll_until_no_menu(
@@ -3577,12 +3577,14 @@ fn poll_until_no_menu(
     timeout: std::time::Duration,
 ) -> Option<bool> {
     let poll = std::time::Duration::from_millis(40);
-    cua_driver_core::pacing::poll_until(timeout, poll, || match open_menus() {
-        Some(0) => Some(Some(true)),
-        Some(_) => None,
-        None => Some(None),
-    })
-    .unwrap_or(Some(false))
+    let deadline = std::time::Instant::now() + timeout;
+    cua_driver_core::desktop_state::desktop()
+        .poll(deadline, poll, || match open_menus() {
+            Some(0) => Some(Some(true)),
+            Some(_) => None,
+            None => Some(None),
+        })
+        .unwrap_or(Some(false))
 }
 
 #[cfg(test)]

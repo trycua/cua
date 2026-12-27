@@ -638,6 +638,17 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindo
     unsafe { super::exact_target::owning_window_id(*copy_element_attr(*app, "AXFocusedWindow")?) }
 }
 
+/// Wait, for at most `within`, until `pid`'s main thread has turned its run
+/// loop: it answers accessibility requests there, between other work, so what
+/// it was handling when asked is done once it answers. This orders the caller
+/// after work the app already started, such as an activation it announced or an
+/// action it performed; input still on its way to the app is not covered.
+pub(crate) fn main_thread_turn(pid: i32, within: std::time::Duration) {
+    if let Some(app) = Ax::app_within(pid, within.as_secs_f32()) {
+        let _ = unsafe { copy_bool_attr(*app, "AXFrontmost") };
+    }
+}
+
 /// Put `pid`'s focused window (else its main window) back on top of the
 /// window order through the app's own `AXRaise`.
 ///

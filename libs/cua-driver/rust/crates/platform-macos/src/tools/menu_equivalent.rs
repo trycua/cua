@@ -10,7 +10,7 @@
 //! menu item through accessibility instead, or refuse when macOS keeps the item
 //! disabled in the background.
 
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -219,11 +219,8 @@ unsafe fn search(
 
 /// Keys may follow only a plain `background_unavailable`: not while a menu
 /// the menu route opened may still be open and would take them.
-pub(super) fn menu_allows_key_fallback(result: &ToolResult) -> bool {
-    let data = result.structured_content.as_ref();
-    result.is_error == Some(true)
-        && data.and_then(|v| v["code"].as_str()) == Some("background_unavailable")
-        && data.and_then(|v| v["menu_may_be_open"].as_bool()) != Some(true)
+fn allows_key_fallback(refusal: &Refusal) -> bool {
+    refusal.code() == Some("background_unavailable") && refusal.fields()["menu_may_be_open"] != true
 }
 
 /// How `try_run_background_menu_equivalent` should handle a parsed Command
@@ -285,46 +282,43 @@ fn allows_disabled_menu_key_fallback(
 /// The result of a background combo whose menu route answered `result`, or
 /// `None` when the combo goes out as keys.
 fn menu_route_result(
-    mut result: ToolResult,
+    result: Result<DeliveryOutcome, Refusal>,
     allow_disabled_key_fallback: bool,
     focused: Option<&str>,
-) -> Option<ToolResult> {
-    let unavailable = menu_allows_key_fallback(&result);
+) -> Option<Result<DeliveryOutcome, Refusal>> {
+    let mut refusal = match result {
+        Ok(sent) => return Some(Ok(sent)),
+        Err(refusal) => refusal,
+    };
+    let unavailable = allows_key_fallback(&refusal);
     if unavailable && allow_disabled_key_fallback {
         return None;
     }
-    if let Some(focused) = focused.filter(|_| result.is_error == Some(true)) {
-        note_focus(&mut result, focused);
-    }
-    if !unavailable {
-        return Some(result);
-    }
-    if let Some(structured) = result.structured_content.as_mut() {
-        structured["escalation"] = serde_json::json!({
-            "recommended": "foreground",
-            "reason": "macOS keeps this menu item disabled while the app is in the background, \
-                       and background key events never reach a native app's menus.",
-            "requires": ["window_id"]
-        });
-    }
-    Some(result)
-}
-
-fn note_focus(result: &mut ToolResult, focused: &str) {
-    let note = format!(" Before the menu command, the call wrote the keyboard focus to {focused}.");
-    if let Some(cua_driver_core::protocol::Content::Text { text, .. }) = result.content.first_mut()
-    {
-        text.push_str(&note);
-    }
-    if let Some(message) = result
-        .structured_content
-        .as_mut()
-        .and_then(|structured| structured.pointer_mut("/refusal/message"))
-    {
-        if let Some(text) = message.as_str() {
-            *message = format!("{text}{note}").into();
+    if let Some(focused) = focused {
+        let note = |text: &str| {
+            format!(
+                "{text} Before the menu command, the call wrote the keyboard focus to {focused}."
+            )
+        };
+        let mut copy = refusal.fields()["refusal"].clone();
+        refusal = refusal.reworded(note);
+        if let Some(message) = copy["message"].as_str().map(note) {
+            copy["message"] = message.into();
+            refusal = refusal.with("refusal", copy);
         }
     }
+    if unavailable {
+        refusal = refusal.with(
+            "escalation",
+            serde_json::json!({
+                "recommended": "foreground",
+                "reason": "macOS keeps this menu item disabled while the app is in the \
+                           background, and background key events never reach a native app's menus.",
+                "requires": ["window_id"]
+            }),
+        );
+    }
+    Some(Err(refusal))
 }
 
 /// Format a modifier list and base key for menu-equivalent result summaries
@@ -371,7 +365,7 @@ pub(super) enum BackgroundMenuDispatch {
     /// key-window scope the route acquired, if any.
     FallThrough(Option<crate::input::skylight::WindowKeyScope>),
     /// The menu route ran the item or refused; send no keys.
-    Handled(ToolResult),
+    Handled(Result<DeliveryOutcome, Refusal>),
 }
 
 pub(super) struct BackgroundMenuTarget<'a> {
@@ -392,13 +386,10 @@ pub(super) struct BackgroundMenuTarget<'a> {
 /// keeps the item disabled. No key events are sent on this route.
 ///
 /// `focus_ax` focuses an AX element target and refuses when it cannot.
-pub(super) async fn try_run_background_menu_equivalent<F>(
+pub(super) async fn try_run_background_menu_equivalent(
     target: BackgroundMenuTarget<'_>,
-    focus_ax: F,
-) -> BackgroundMenuDispatch
-where
-    F: FnOnce(usize) -> Result<(), ToolResult> + Send + 'static,
-{
+    focus_ax: impl FnOnce(usize) -> Result<(), Refusal> + Send + 'static,
+) -> BackgroundMenuDispatch {
     let Some(combo) = Combo::parse(target.modifiers, target.key) else {
         return BackgroundMenuDispatch::FallThrough(None);
     };
@@ -429,16 +420,20 @@ where
         return BackgroundMenuDispatch::FallThrough(None);
     };
     if let Some((focused_sheet, main_window)) = blocked_by_sheet {
-        return BackgroundMenuDispatch::Handled(
-            super::invoke_menu::refuse_blocked_by_sheet(pid, wid, focused_sheet, main_window).await,
-        );
+        return BackgroundMenuDispatch::Handled(Err(super::invoke_menu::refuse_blocked_by_sheet(
+            pid,
+            wid,
+            focused_sheet,
+            main_window,
+        )
+        .await));
     }
 
     // The menu command acts on the app's key window. Make the addressed window
     // key first, confirmed, or refuse: never act on another window (CUA-1767).
     let key_scope = match super::acquire_key_scope(pid, Some(wid), false).await {
         Ok(scope) => scope,
-        Err(refusal) => return BackgroundMenuDispatch::Handled(refusal),
+        Err(refusal) => return BackgroundMenuDispatch::Handled(Err(refusal)),
     };
 
     // The menu command acts on the focused element. A pixel target, or an
@@ -466,7 +461,7 @@ where
             ),
         );
         if let Err(refusal) = gate.await {
-            return BackgroundMenuDispatch::Handled(refusal);
+            return BackgroundMenuDispatch::Handled(Err(refusal));
         }
 
         let click = cua_driver_core::os_backend::FocusClick {
@@ -483,16 +478,16 @@ where
         match focus_result {
             Ok(true) => {}
             Ok(false) => focused = None,
-            Err(error) => return BackgroundMenuDispatch::Handled(error),
+            Err(error) => return BackgroundMenuDispatch::Handled(Err(error)),
         }
     } else if let Some(ptr) = element_ptr {
         match tokio::task::spawn_blocking(move || focus_ax(ptr)).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => return BackgroundMenuDispatch::Handled(error),
+            Ok(Err(error)) => return BackgroundMenuDispatch::Handled(Err(error)),
             Err(error) => {
-                return BackgroundMenuDispatch::Handled(ToolResult::error(format!(
+                return BackgroundMenuDispatch::Handled(Err(Refusal::failed(format!(
                     "focus task failed: {error}"
-                )));
+                ))));
             }
         }
     }
@@ -509,7 +504,7 @@ where
     // a disabled item's shortcut as keys (e.g. a panel's own key equivalent);
     // re-read live status so a sheet that closed during menu inspection fails
     // closed. Target-safety refusals survive unchanged.
-    let fallback_to_keys = menu_allows_key_fallback(&menu_result)
+    let fallback_to_keys = menu_result.as_ref().is_err_and(allows_key_fallback)
         && tokio::task::spawn_blocking(move || {
             let vcl = crate::input::pointer_toolkit::detect(pid)
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl);
@@ -544,51 +539,54 @@ mod tests {
             "background_unavailable",
             "automation_consent_required",
         ] {
-            let result =
-                ToolResult::error("refused").with_structured(serde_json::json!({ "code": code }));
+            let refused = Refusal::other(code, "refused", serde_json::json!({}));
             assert_eq!(
-                menu_allows_key_fallback(&result),
+                allows_key_fallback(&refused),
                 code == "background_unavailable"
             );
+            // A menu the route opened may still be open: keys would land in it.
+            assert!(!allows_key_fallback(
+                &refused.with("menu_may_be_open", true)
+            ));
         }
-        assert!(!menu_allows_key_fallback(&ToolResult::error("unknown")));
-        assert!(!menu_allows_key_fallback(&ToolResult::text("done")));
-        // A menu the route opened may still be open: keys would land in it.
-        let open = ToolResult::error("refused").with_structured(serde_json::json!({
-            "code": "background_unavailable",
-            "menu_may_be_open": true
-        }));
-        assert!(!menu_allows_key_fallback(&open));
+        assert!(!allows_key_fallback(&Refusal::failed("unknown")));
+    }
+
+    fn unavailable() -> Refusal {
+        Refusal::other(
+            "background_unavailable",
+            "disabled",
+            serde_json::json!({
+                "effect": "refused",
+                "refusal": { "code": "background_unavailable", "message": "disabled" },
+            }),
+        )
+    }
+
+    fn done() -> Result<DeliveryOutcome, Refusal> {
+        Ok(DeliveryOutcome::sent(
+            cua_driver_core::action_record::ActionTransport::MacosAxAction,
+            cua_driver_core::action_record::ActualDelivery::Background,
+            "done",
+        ))
     }
 
     #[test]
     fn a_disabled_menu_item_is_refused_unless_the_app_takes_its_shortcut_as_keys() {
-        let unavailable = || {
-            ToolResult::error("disabled").with_structured(serde_json::json!({
-                "status": "refused",
-                "code": "background_unavailable",
-                "effect": "refused",
-            }))
-        };
-        let refused = menu_route_result(unavailable(), false, None).expect("a native app refuses");
-        assert_eq!(refused.is_error, Some(true));
-        let structured = refused.structured_content.expect("structured refusal");
-        assert_eq!(structured["code"], "background_unavailable");
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["escalation"]["recommended"], "foreground");
+        let route = |refusal| menu_route_result(Err(refusal), true, None);
+        let refused = menu_route_result(Err(unavailable()), false, None)
+            .expect("a native app refuses")
+            .unwrap_err();
+        assert_eq!(refused.code(), Some("background_unavailable"));
+        assert_eq!(refused.fields()["effect"], "refused");
+        assert_eq!(refused.fields()["escalation"]["recommended"], "foreground");
         assert!(
-            menu_route_result(unavailable(), true, None).is_none(),
+            route(unavailable()).is_none(),
             "LibreOffice takes the shortcut as keys"
         );
-        let unbound = ToolResult::error("refused")
-            .with_structured(serde_json::json!({ "code": "window_not_key" }));
-        assert!(menu_route_result(unbound, true, None).is_some());
-        assert!(menu_route_result(ToolResult::text("done"), true, None).is_some());
-        let open_menu = ToolResult::error("refused").with_structured(serde_json::json!({
-            "code": "background_unavailable",
-            "menu_may_be_open": true,
-        }));
-        assert!(menu_route_result(open_menu, true, None).is_some());
+        assert!(route(unavailable().with("code", "window_not_key")).is_some());
+        assert!(route(unavailable().with("menu_may_be_open", true)).is_some());
+        assert!(menu_route_result(done(), true, None).is_some());
     }
 
     #[test]
@@ -662,38 +660,26 @@ mod tests {
 
     #[test]
     fn a_disabled_menu_refusal_names_the_element_the_call_focused() {
-        let text = |result: ToolResult| match &result.content[0] {
-            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
-            _ => panic!("a text reply"),
-        };
-        let unavailable = || {
-            ToolResult::error("disabled").with_structured(serde_json::json!({
-                "code": "background_unavailable",
-                "refusal": { "code": "background_unavailable", "message": "disabled" },
-            }))
-        };
         let note = " Before the menu command, the call wrote the keyboard focus to element [3].";
-        let refused =
-            menu_route_result(unavailable(), false, Some("element [3]")).expect("refused");
-        let message = refused.structured_content.as_ref().expect("structured")["refusal"]
-            ["message"]
-            .as_str()
-            .expect("message")
-            .to_owned();
-        let focused = text(refused);
-        assert!(focused.ends_with(note), "{focused}");
-        assert_eq!(message, focused, "the text and the refusal message match");
-        let unfocused = text(menu_route_result(unavailable(), false, None).expect("refused"));
-        assert_eq!(unfocused, "disabled");
-        let consent = ToolResult::error("no consent").with_structured(serde_json::json!({
-            "code": "automation_consent_required",
-        }));
-        let consent = text(menu_route_result(consent, true, Some("element [3]")).expect("refused"));
-        assert!(consent.ends_with(note), "{consent}");
-        let done = text(
-            menu_route_result(ToolResult::text("done"), true, Some("element [3]")).expect("done"),
+        let route = |refusal, focused| {
+            menu_route_result(Err(refusal), false, focused)
+                .expect("refused")
+                .unwrap_err()
+        };
+        let focused = route(unavailable(), Some("element [3]"));
+        assert_eq!(focused.to_string(), format!("disabled{note}"));
+        assert_eq!(
+            focused.fields()["refusal"]["message"],
+            focused.to_string(),
+            "the text and the refusal message match"
         );
-        assert_eq!(done, "done");
+        assert_eq!(route(unavailable(), None).to_string(), "disabled");
+        let consent = unavailable().with("code", "automation_consent_required");
+        assert!(route(consent, Some("element [3]"))
+            .to_string()
+            .ends_with(note));
+        let done = menu_route_result(done(), true, Some("element [3]")).expect("done");
+        assert_eq!(done.unwrap().summary, "done");
     }
 
     #[test]

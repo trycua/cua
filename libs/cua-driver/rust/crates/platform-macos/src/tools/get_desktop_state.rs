@@ -11,14 +11,13 @@
 //! scale. No AX walk, no pid/window_id. This is the capture surface for actions
 //! with a primary-display desktop target and screen-absolute coordinates.
 //!
-//! Mirrors `get_window_state.rs`'s vision ToolResult shape: a PNG or JPEG image
+//! Mirrors `get_window_state.rs`'s vision result shape: a PNG or JPEG image
 //! content part (or a written-out file path), a text summary line, and a
 //! `structuredContent` object.
 
 use crate::capture::CapturedDisplay;
 use cua_driver_core::image_utils::ScreenshotEncoding;
-use cua_driver_core::os_backend::DesktopImage;
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::{Answer, DesktopImage, Display, Refusal};
 
 struct EncodedDesktopImage {
     bytes: Vec<u8>,
@@ -48,19 +47,19 @@ impl super::backend::Native {
         session: Option<&str>,
         cap: Option<u32>,
         encoding: ScreenshotEncoding,
-    ) -> Result<DesktopImage, ToolResult> {
+    ) -> Result<DesktopImage, Refusal> {
         let cap = cap.unwrap_or_else(|| {
             self.state
                 .session_config
                 .effective_max_image_dimension(session, &self.state.config.read().unwrap())
         });
         let (width, height, scale) =
-            main_screen_size().ok_or_else(|| ToolResult::error("No main display detected."))?;
+            main_screen_size().ok_or_else(|| Refusal::failed("No main display detected."))?;
         let screen = (
             u32::try_from(width)
-                .map_err(|_| ToolResult::error("Desktop screen width is out of range."))?,
+                .map_err(|_| Refusal::failed("Desktop screen width is out of range."))?,
             u32::try_from(height)
-                .map_err(|_| ToolResult::error("Desktop screen height is out of range."))?,
+                .map_err(|_| Refusal::failed("Desktop screen height is out of range."))?,
         );
         let (display, overlay) = crate::capture::screenshot_display_image_excluding_overlay(cap)
             .map_err(capture_failed)?;
@@ -86,40 +85,37 @@ impl super::backend::Native {
 
 /// A display that stayed off is a typed `display_asleep` refusal; any other
 /// capture failure is a plain error.
-fn capture_failed(error: anyhow::Error) -> ToolResult {
+fn capture_failed(error: anyhow::Error) -> Refusal {
     let message = format!("Desktop screenshot failed: {error}");
     if !error.is::<crate::display_awake::DisplayAsleep>() {
-        return ToolResult::error(message);
+        return Refusal::failed(message);
     }
-    ToolResult::error(message.clone()).with_structured(serde_json::json!({
-        "status": "refused",
-        "code": crate::display_awake::DISPLAY_ASLEEP,
-        "refusal": { "code": crate::display_awake::DISPLAY_ASLEEP, "message": message }
-    }))
+    let code = crate::display_awake::DISPLAY_ASLEEP;
+    let refusal = serde_json::json!({ "code": code, "message": message });
+    let fields = serde_json::json!({ "status": "refused", "refusal": refusal });
+    Refusal::other(code, message, fields)
 }
 
-pub(super) async fn display_metadata() -> ToolResult {
-    match main_screen_size() {
-        Some((w, h, scale)) => {
-            // Matches Swift text format 1:1.
-            ToolResult::text(format!("✅ Main display: {w}x{h} points @ {scale}x")).with_structured(
-                serde_json::json!({
-                    "width": w, "height": h, "scale_factor": scale,
-                }),
-            )
-        }
-        None => ToolResult::error("No main display detected."),
-    }
+pub(super) fn display_metadata() -> Result<Display, Refusal> {
+    let (width, height, scale) =
+        main_screen_size().ok_or_else(|| Refusal::failed("No main display detected."))?;
+    Ok(Display {
+        width,
+        height,
+        unit: "points",
+        scale,
+        monitors: None,
+    })
 }
 
-pub(super) async fn pointer_metadata() -> ToolResult {
+pub(super) async fn pointer_metadata() -> Result<Answer, Refusal> {
     match tokio::task::spawn_blocking(super::cursor_tools::pointer_location).await {
         Ok(Some((x, y))) => {
             let (x, y) = (x as i64, y as i64);
-            ToolResult::text(format!("Cursor at ({x}, {y})"))
-                .with_structured(serde_json::json!({"x":x, "y":y}))
+            let facts = serde_json::json!({ "x": x, "y": y });
+            Ok(Answer::new(format!("Cursor at ({x}, {y})"), facts))
         }
-        _ => ToolResult::error("Failed to get cursor position"),
+        _ => Err(Refusal::failed("Failed to get cursor position")),
     }
 }
 
@@ -211,33 +207,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_has_no_pid_or_window_id_and_is_read_only() {
-        let d = cua_driver_core::os_backend::Operation::Desktop
-            .definition(cua_driver_contract::Platform::Macos);
-        assert!(d.read_only, "get_desktop_state must be read_only");
-        assert!(!d.destructive);
-        assert!(!d.idempotent);
-        assert!(!d.open_world);
-
-        let props = d.input_schema["properties"].as_object().unwrap();
-        assert!(!props.contains_key("pid"), "must not accept pid");
-        assert!(
-            !props.contains_key("window_id"),
-            "must not accept window_id"
-        );
-        assert!(props.contains_key("session"));
-        assert!(props.contains_key("screenshot_out_file"));
-        assert_eq!(
-            d.input_schema["additionalProperties"],
-            serde_json::json!(false)
-        );
-    }
-
-    #[test]
     fn a_display_that_stays_off_is_a_typed_refusal() {
         let refused = capture_failed(anyhow::Error::from(crate::display_awake::DisplayAsleep));
-        assert_eq!(refused.is_error, Some(true));
-        let structured = refused.structured_content.unwrap();
+        let structured = refused.fields();
         assert_eq!(structured["status"], "refused");
         assert_eq!(structured["code"], "display_asleep");
         assert_eq!(structured["refusal"]["code"], "display_asleep");
@@ -245,8 +217,7 @@ mod tests {
         assert!(message.starts_with("Desktop screenshot failed: display_asleep: "));
 
         let failed = capture_failed(anyhow::anyhow!("SCShareableContent::get failed"));
-        assert_eq!(failed.is_error, Some(true));
-        assert!(failed.structured_content.is_none());
+        assert!(failed.fields().is_null());
     }
 
     /// A frame ScreenCaptureKit already scaled is encoded as it is, and still

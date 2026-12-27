@@ -3,13 +3,21 @@
 
 //! Capture and observation have different lifetimes. A preview must never
 //! publish a screenshot transform or replace an actionable tree revision.
+//!
+//! A window read has two halves. [`OsBackend::observe`] returns what native
+//! code saw, as a [`RawWindowObservation`]. Core then encodes, registers and
+//! saves the image, records the read, and writes the response, in that order,
+//! once for every platform.
 
-use super::OsBackend;
+use super::{OsBackend, Refusal, WindowTarget};
 use crate::{
+    accessibility::{Node, Projection},
+    background_input::refusal_codes,
     call::Call,
-    image_utils::ScreenshotEncoding,
-    observations::{FrameUpdate, Observations, Rows, SnapshotPayload, SnapshotUpdate},
+    image_utils::{CapturedImage, ScreenshotEncoding},
+    observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
     protocol::{Content, ToolResult},
+    screen_lock::{self, ScreenshotPublish},
     tool_args::{desktop_state_input, ArgsExt},
     tool_schema,
     walk_defaults::{self, WalkDefaults, WalkLimits},
@@ -18,6 +26,10 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_contract::{AgentOverlayCapture, DesktopMetadata, Platform};
 use serde_json::{json, Value};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 fn output_path(platform: Platform, path: String) -> String {
     if platform != Platform::Windows {
@@ -147,52 +159,443 @@ impl WindowRead {
     }
 }
 
-impl WindowView {
-    pub fn snapshot<S: SnapshotPayload>(
-        &self,
-        store: &Observations<S>,
-        (pid, window_id): (i32, u64),
-        session: Option<&str>,
-        rows: impl Into<Rows<S>>,
-        frame: FrameUpdate,
-    ) -> SnapshotUpdate {
-        if self.observation_only {
-            return SnapshotUpdate::default();
+/// What native code read of one window.
+pub struct RawWindowObservation<S> {
+    pub window: WindowTarget,
+    /// What the walk did to the rows element tokens name.
+    pub rows: Rows<S>,
+    /// The walked tree; `None` when the call asked for a screenshot only.
+    pub tree: Option<RawTree>,
+    pub frame: RawFrame,
+    /// What pixels of this read, or of the last screenshot, are measured
+    /// against.
+    pub geometry: Option<WindowGeometry>,
+    /// The object of fields only this platform has.
+    pub metadata: Value,
+    /// Text parts that end the response.
+    pub notes: Vec<String>,
+    /// The error of a read whose walk never returned. An image still makes
+    /// the read worth delivering, so this counts only without one.
+    pub unanswered: Option<String>,
+    /// Adds the fields that depend on whether the image was delivered.
+    pub report: Option<Report>,
+}
+
+pub type Report = Box<dyn FnOnce(&mut Value, Delivered) + Send>;
+
+/// How the image of a read fared.
+#[derive(Clone, Copy, Debug)]
+pub struct Delivered {
+    pub image: Option<FrameSize>,
+    /// Time spent encoding and saving it.
+    pub encode: Duration,
+}
+
+impl<S> RawWindowObservation<S> {
+    /// A read that found nothing yet: no tree, no image, no fields.
+    pub fn new(window: WindowTarget) -> Self {
+        Self {
+            window,
+            rows: Rows::Keep,
+            tree: None,
+            frame: RawFrame::NotRequested,
+            geometry: None,
+            metadata: json!({}),
+            notes: Vec::new(),
+            unanswered: None,
+            report: None,
         }
-        store.record_read(pid, window_id, session, rows.into(), frame)
+    }
+}
+
+/// The tree one walk produced.
+pub struct RawTree {
+    pub nodes: Box<dyn NativeTree>,
+    pub markdown: String,
+    /// The text between `elements=N` on the first line and the tree: the rest
+    /// of that line, warnings, and a blank line.
+    pub preamble: String,
+    /// Whether every row of the window is in the tree.
+    pub complete: bool,
+    /// A text part directly after the tree.
+    pub note: Option<String>,
+}
+
+/// The rows of a walk, with the native handles they borrow from.
+pub trait NativeTree: Send + 'static {
+    /// The rows in walk order.
+    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_>;
+
+    /// Map screen frames into the delivered image and drop rows that are not
+    /// the window's. `fields` is the response being written.
+    fn place(
+        &mut self,
+        _rows: &mut Projection<'_>,
+        _markdown: &mut String,
+        _image: Option<FrameSize>,
+        _fields: &mut Value,
+    ) {
     }
 
-    pub fn finish<S: SnapshotPayload>(
-        self,
-        store: &Observations<S>,
-        (pid, window_id): (i32, u64),
-        mut content: Vec<Content>,
-        mut structured: Value,
-        focus_probe: Option<&dyn Fn() -> Option<String>>,
-        missing: Option<String>,
-    ) -> ToolResult {
+    /// Describe the focused row. Called only for a `since` read that found no
+    /// change.
+    fn focused(&self) -> Option<String> {
+        None
+    }
+}
+
+pub enum RawFrame {
+    NotRequested,
+    Captured(CapturedFrame),
+    Failed(FrameFailure),
+}
+
+/// The window's pixels before core resizes and encodes them.
+pub struct CapturedFrame {
+    pub image: CapturedImage,
+    /// The window's own size in capture pixels. The image is smaller when the
+    /// OS already scaled it.
+    pub original: (u32, u32),
+    /// The long edge the image is resized to; 0 for none.
+    pub max_dimension: u32,
+    /// Whether the image was matched to the window's rectangle.
+    pub valid: bool,
+    pub overlay: Option<AgentOverlayCapture>,
+    /// The object of fields that hold only when the image is delivered.
+    pub metadata: Value,
+}
+
+/// Why a requested image is missing from a read that still returns a tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameFailure {
+    /// What a later pixel action is told.
+    pub code: Cow<'static, str>,
+    pub timed_out: bool,
+    /// Published as `screenshot_error`.
+    pub error: Value,
+    /// A text part for callers that read no structured content.
+    pub note: Option<String>,
+}
+
+/// The size of an image as delivered and as captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSize {
+    pub delivered: (u32, u32),
+    pub original: (u32, u32),
+}
+
+impl FrameSize {
+    pub fn capture_scale(self) -> f64 {
+        crate::element_frame::capture_scale(self.delivered, self.original)
+    }
+    pub fn delivered_scale(self) -> f64 {
+        crate::element_frame::delivered_scale(self.delivered, self.original)
+    }
+}
+
+pub(super) async fn window<B: OsBackend>(
+    os: &B,
+    read: WindowRead,
+) -> Result<ToolResult, ToolResult> {
+    let raw = os.observe(&read).await?;
+    let os = os.clone();
+    let done = crate::desktop_state::spawn_blocking(move || finish(&os, read, raw)).await;
+    Ok(done.map_err(Refusal::task)??)
+}
+
+/// Encode, register and save the image. A failure either stands in for the
+/// image or ends the call, as the platform decides.
+fn deliver<B: OsBackend>(
+    os: &B,
+    read: &mut WindowRead,
+    window: WindowTarget,
+    frame: CapturedFrame,
+) -> Result<Result<WindowImage, FrameFailure>, Refusal> {
+    let encoding = read.encoding;
+    let encoded = frame.image.encode(frame.max_dimension, encoding);
+    let (bytes, width, height) = match encoded {
+        Ok(encoded) => encoded,
+        Err(error) => return os.undelivered(window, error).map(Err),
+    };
+    let size = FrameSize {
+        delivered: (width, height),
+        original: frame.original,
+    };
+    let session = read.call.session();
+    let ended = session.is_some_and(crate::session::is_session_ended);
+    // The registry holds PNGs that actions may name, so not a JPEG, a preview
+    // or the read of a session that is gone.
+    let actionable = encoding == ScreenshotEncoding::Png && !read.view.observation_only && !ended;
+    let (content, unsaved, png) = match read.screenshot_out_file.take() {
+        Some(path) => {
+            let png = actionable.then(|| bytes.clone());
+            (None, Some((path, bytes)), png)
+        }
+        None => {
+            let content = image_content(&bytes, encoding);
+            (Some(content), None, actionable.then_some(bytes))
+        }
+    };
+    // Before any byte reaches the disk: the screen can lock at any moment.
+    let capture_id = match os.publish_window(&read.call, window, png, size)? {
+        ScreenshotPublish::Published(capture_id) => capture_id,
+        ScreenshotPublish::WithheldLocked(error) => {
+            return Ok(Err(FrameFailure {
+                code: refusal_codes::SCREEN_LOCKED.into(),
+                timed_out: false,
+                error: screen_lock::window_screenshot_error_payload(window.window.0, &error),
+                note: None,
+            }));
+        }
+    };
+    let file = match unsaved {
+        Some((path, bytes)) => match std::fs::write(&path, bytes) {
+            Ok(()) => Some(path),
+            Err(error) => return os.undelivered(window, error.into()).map(Err),
+        },
+        None => None,
+    };
+    Ok(Ok(WindowImage {
+        size,
+        encoding,
+        content,
+        file,
+        capture_id,
+        valid: frame.valid,
+        overlay: frame.overlay,
+        metadata: frame.metadata,
+    }))
+}
+
+/// Record one read and write its response.
+fn finish<B: OsBackend>(
+    os: &B,
+    mut read: WindowRead,
+    raw: RawWindowObservation<B::Snapshot>,
+) -> Result<ToolResult, Refusal> {
+    let window = raw.window;
+    let (pid, window_id) = window.key();
+    let started = Instant::now();
+    let (mut image, failure) = match raw.frame {
+        RawFrame::NotRequested => (None, None),
+        RawFrame::Failed(failure) => (None, Some(failure)),
+        RawFrame::Captured(frame) => match deliver(os, &mut read, window, frame)? {
+            Ok(image) => (Some(image), None),
+            Err(failure) => (None, Some(failure)),
+        },
+    };
+    let delivered = Delivered {
+        image: image.as_ref().map(|image| image.size),
+        encode: started.elapsed(),
+    };
+    let WindowRead { call, view, .. } = read;
+
+    let update = if view.observation_only {
+        SnapshotUpdate::default()
+    } else {
+        let frame = FrameUpdate::of_read(
+            delivered.image.map(FrameSize::capture_scale),
+            failure.as_ref().map(|f| (f.code.as_ref(), f.timed_out)),
+            raw.geometry,
+        );
+        os.snapshots()
+            .record_read(pid, window_id, call.session(), raw.rows, frame)
+    };
+    if let Some(message) = raw.unanswered.filter(|_| image.is_none()) {
+        return Err(Refusal::failed(message));
+    }
+
+    let missing = if raw.tree.is_none() && image.is_none() {
+        nothing_read(B::PLATFORM, window_id, failure.as_ref())
+    } else {
+        None
+    };
+    let mut structured = json!({"window_id": window_id, "pid": pid});
+    let mut parts = ResponseParts {
+        platform: B::PLATFORM,
+        window,
+        content: Vec::new(),
+        structured: &mut structured,
+    };
+    let query = view.key.query.as_deref();
+    let nodes = parts.tree(
+        raw.tree,
+        update.id,
+        query,
+        image.as_mut(),
+        missing.is_some(),
+    );
+    parts.frame(update, image, failure, &view);
+    parts
+        .content
+        .extend(raw.notes.into_iter().map(Content::text));
+    let mut content = parts.content;
+    merge(&mut structured, raw.metadata);
+    if let Some(report) = raw.report {
+        report(&mut structured, delivered);
+    }
+
+    // The macOS error has never described a frame it does not have.
+    if missing.is_none() || B::PLATFORM != Platform::Macos {
         crate::element_frame::publish_window_coordinate_frame(&mut structured);
-        if self.display_only {
+        if view.display_only {
             window_state_view::mark_display_only(&mut structured);
         }
-        if let Some(reason) = missing {
-            return ToolResult::error(reason).with_structured(structured);
+    }
+    if let Some(reason) = missing {
+        return Ok(ToolResult::error(reason).with_structured(structured));
+    }
+    if !view.observation_only {
+        let focused = || nodes.as_ref()?.focused();
+        window_state_view::apply(
+            os.snapshots(),
+            &view.options,
+            &ViewContext {
+                pid,
+                window_id,
+                key: view.key,
+                focus_probe: Some(&focused),
+            },
+            &mut content,
+            &mut structured,
+        );
+    }
+    Ok(response(content, structured))
+}
+
+/// The error of a read that has neither a tree nor an image. Windows reports
+/// the failed capture as an ordinary response.
+fn nothing_read(
+    platform: Platform,
+    window_id: u64,
+    failure: Option<&FrameFailure>,
+) -> Option<String> {
+    match platform {
+        Platform::Windows => None,
+        Platform::Macos => {
+            Some("No content produced (neither AX tree nor screenshot succeeded)".to_owned())
         }
-        if !self.observation_only {
-            window_state_view::apply(
-                store,
-                &self.options,
-                &ViewContext {
-                    pid,
-                    window_id,
-                    key: self.key,
-                    focus_probe,
-                },
-                &mut content,
-                &mut structured,
-            );
+        Platform::Linux => {
+            let reason = failure
+                .and_then(|f| f.error["reason"].as_str())
+                .map_or_else(
+                    || " and no screenshot was returned".to_owned(),
+                    |error| format!(" and no screenshot could be captured ({error})"),
+                );
+            Some(format!(
+                "No content produced for window_id {window_id}: the accessibility tree was \
+                 skipped (include_accessibility_tree:false){reason}."
+            ))
         }
-        response(content, structured)
+    }
+}
+
+fn merge(into: &mut Value, fields: Value) {
+    if let (Some(into), Value::Object(fields)) = (into.as_object_mut(), fields) {
+        into.extend(fields);
+    }
+}
+
+/// A response being written. macOS puts the image before the text, the others
+/// after it; hosts rely on both.
+struct ResponseParts<'a> {
+    platform: Platform,
+    window: WindowTarget,
+    content: Vec<Content>,
+    structured: &'a mut Value,
+}
+
+impl ResponseParts<'_> {
+    /// Write the tree and the text part that names the window. The rows are
+    /// returned for the focus probe.
+    fn tree(
+        &mut self,
+        tree: Option<RawTree>,
+        snapshot: Option<u32>,
+        query: Option<&str>,
+        mut image: Option<&mut WindowImage>,
+        nothing_read: bool,
+    ) -> Option<Box<dyn NativeTree>> {
+        let (pid, window_id) = self.window.key();
+        let mut summary = format!("window_id={window_id} pid={pid}");
+        let size = image.as_ref().map(|image| image.size);
+        if self.platform == Platform::Macos {
+            self.content
+                .extend(image.as_mut().and_then(|image| image.content.take()));
+            if let Some(FrameSize {
+                delivered: (w, h), ..
+            }) = size
+            {
+                summary.push_str(&format!(" size={w}x{h}"));
+            }
+        }
+        let Some(mut tree) = tree else {
+            // macOS names the window and publishes an empty tree for a
+            // screenshot-only read too.
+            if self.platform == Platform::Macos && !nothing_read {
+                let mut rows = Projection::new([], snapshot, query, "");
+                rows.observations = None;
+                rows.publish(self.structured, self.platform, String::new(), false);
+                self.content.push(Content::text(summary));
+            }
+            return None;
+        };
+        let mut markdown = tree.markdown;
+        let mut rows = Projection::new(tree.nodes.rows(), snapshot, query, &markdown);
+        tree.nodes
+            .place(&mut rows, &mut markdown, size, self.structured);
+        summary.push_str(&format!(" elements={}{}", rows.total, tree.preamble));
+        summary.push_str(&markdown);
+        self.content.push(Content::text(summary));
+        self.content.extend(tree.note.map(Content::text));
+        rows.publish(self.structured, self.platform, markdown, tree.complete);
+        Some(tree.nodes)
+    }
+
+    /// Write what the read did to earlier snapshots, and its image or why
+    /// there is none.
+    fn frame(
+        &mut self,
+        update: SnapshotUpdate,
+        image: Option<WindowImage>,
+        failure: Option<FrameFailure>,
+        view: &WindowView,
+    ) {
+        let mut failure_note = None;
+        if let Some(failure) = failure {
+            if self.platform != Platform::Windows {
+                self.structured["screenshot_frame_valid"] = json!(false);
+            }
+            self.structured["screenshot_error"] = failure.error;
+            failure_note = failure.note.map(Content::text);
+        }
+        if self.platform == Platform::Macos {
+            self.content.extend(failure_note.take());
+        }
+        update.append(&mut self.content, self.structured);
+        self.content.extend(failure_note);
+        let Some(mut image) = image else { return };
+        if self.platform != Platform::Macos {
+            let (pid, window_id) = self.window.key();
+            if let Some(content) = image.content.take() {
+                self.content.push(content);
+            } else if let Some(path) = &image.file {
+                let (w, h) = image.size.delivered;
+                self.content.push(Content::text(format!(
+                    "window_id={window_id} pid={pid} size={w}x{h} screenshot written to {path}"
+                )));
+            }
+        }
+        if let Some(report) = image.overlay.take() {
+            self.structured["agent_overlay_capture"] = json!(report);
+            let mut note = String::new();
+            append_summary_note(&mut note, &report);
+            let note = note.trim_start_matches("; ");
+            if !note.is_empty() {
+                self.content.push(Content::text(note));
+            }
+        }
+        image.publish(self.structured, view);
     }
 }
 
@@ -231,8 +634,8 @@ pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolRes
     let encoding = screenshot_encoding("get_desktop_state", &args);
     let input = desktop_state_input(args)?;
     match input.metadata_only {
-        Some(DesktopMetadata::Display) => return Ok(os.display_info().await),
-        Some(DesktopMetadata::Pointer) => return Ok(os.pointer_location().await),
+        Some(DesktopMetadata::Display) => return Ok(os.display_info().await?.into()),
+        Some(DesktopMetadata::Pointer) => return Ok(os.pointer_location().await?.into()),
         None => {}
     }
     let encoding = encoding?;
@@ -271,15 +674,15 @@ fn desktop_response(
     image: DesktopImage,
     file: Option<String>,
     observation_only: bool,
-    publish: impl FnOnce(Vec<u8>, (u32, u32), (u32, u32)) -> Result<Option<String>, ToolResult>,
-) -> Result<ToolResult, ToolResult> {
+    publish: impl FnOnce(Vec<u8>, (u32, u32), (u32, u32)) -> Result<Option<String>, Refusal>,
+) -> Result<ToolResult, Refusal> {
     let (w, h) = image.size;
     let (sw, sh) = image.screen;
     let mut content = Vec::with_capacity(2);
     let mut data = image.extra;
     if let Some(path) = &file {
         std::fs::write(path, &image.bytes)
-            .map_err(|e| ToolResult::error(format!("Desktop screenshot failed: {e}")))?;
+            .map_err(|e| Refusal::failed(format!("Desktop screenshot failed: {e}")))?;
         data["screenshot_file_path"] = json!(path);
     } else {
         content.push(image_content(&image.bytes, image.encoding));
@@ -358,91 +761,46 @@ pub fn append_summary_note(summary: &mut String, report: &AgentOverlayCapture) {
     }
 }
 
-/// Write the image once, or embed it. Both paths use the same geometry
-/// and snapshot transform. Native code may also retain the original bytes
-/// for capture-bound input.
-pub struct WindowImage {
-    pub size: (u32, u32),
-    pub original: (u32, u32),
-    file: Option<String>,
-    image: Option<Content>,
+/// An encoded image, written to a file or held as a content part.
+struct WindowImage {
+    size: FrameSize,
     encoding: ScreenshotEncoding,
+    content: Option<Content>,
+    file: Option<String>,
+    capture_id: Option<String>,
+    valid: bool,
+    overlay: Option<AgentOverlayCapture>,
+    metadata: Value,
 }
 
 impl WindowImage {
-    pub fn encode(
-        bytes: &[u8],
-        size: (u32, u32),
-        original: (u32, u32),
-        encoding: ScreenshotEncoding,
-        file: Option<String>,
-    ) -> std::io::Result<Self> {
-        let image = if let Some(path) = &file {
-            std::fs::write(path, bytes)?;
-            None
-        } else {
-            Some(image_content(bytes, encoding))
-        };
-        Ok(Self {
-            size,
+    fn publish(self, structured: &mut Value, view: &WindowView) {
+        let FrameSize {
+            delivered: (w, h),
             original,
-            encoding,
-            file,
-            image,
-        })
-    }
-
-    pub fn capture_scale(&self) -> f64 {
-        crate::element_frame::capture_scale(self.size, self.original)
-    }
-    pub fn delivered_scale(&self) -> f64 {
-        crate::element_frame::delivered_scale(self.size, self.original)
-    }
-
-    pub fn take_content(&mut self) -> Option<Content> {
-        self.image.take()
-    }
-
-    pub fn append(&mut self, content: &mut Vec<Content>, pid: u32, window_id: u64) {
-        if let Some(image) = self.take_content() {
-            content.push(image);
-        } else if let Some(fp) = &self.file {
-            let (w, h) = self.size;
-            content.push(Content::text(format!(
-                "window_id={window_id} pid={pid} size={w}x{h} screenshot written to {fp}"
-            )));
-        }
-    }
-
-    pub fn publish(
-        self,
-        structured: &mut Value,
-        view: &WindowView,
-        frame_valid: bool,
-        capture_id: Option<String>,
-    ) {
-        let (w, h) = self.size;
+        } = self.size;
         structured["screenshot_width"] = json!(w);
         structured["screenshot_height"] = json!(h);
-        structured["screenshot_frame_valid"] = json!(frame_valid);
+        structured["screenshot_frame_valid"] = json!(self.valid);
         structured["screenshot_mime_type"] = json!(self.encoding.mime_type());
-        crate::element_frame::publish_frame_dimensions(structured, self.size, self.original);
+        crate::element_frame::publish_frame_dimensions(structured, (w, h), original);
         if !view.observation_only {
             crate::element_frame::publish_coordinate_space(structured, w, h);
         }
-        if let Some(id) = capture_id {
+        if let Some(id) = self.capture_id {
             structured["capture_id"] = Value::String(id);
         }
         if let Some(path) = self.file {
             structured["screenshot_file_path"] = Value::String(path);
         }
+        merge(structured, self.metadata);
     }
 }
 
 /// A screenshot-only refresh retains the current tree. A replacement
 /// reports exactly the revisions that lost their element tokens.
 impl SnapshotUpdate {
-    pub fn append(self, content: &mut Vec<Content>, structured: &mut Value) {
+    fn append(self, content: &mut Vec<Content>, structured: &mut Value) {
         use crate::element_token::format_snapshot_id;
         if let Some(id) = self.id.filter(|_| self.refreshed) {
             let sid = format_snapshot_id(id);
@@ -466,9 +824,12 @@ impl SnapshotUpdate {
 }
 
 #[cfg(test)]
+mod window_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observations::WindowGeometry;
+    use crate::observations::Observations;
     use crate::snapshot_test_support::Payload;
 
     /// Read a window with a screenshot, read it again without one, then resolve
@@ -493,8 +854,7 @@ mod tests {
                 let geometry = Some(WindowGeometry::new(size, display_scale));
                 let frame = FrameUpdate::of_read(scale, None, geometry);
                 let rows = Rows::Replace(Payload(vec![1]));
-                read.view
-                    .snapshot(&store, (1, 2), read.call.session(), rows, frame);
+                store.record_read(1, 2, read.call.session(), rows, frame);
             };
             let resolve = || store.screenshot_scale(1, Some(2), &click);
             for changed in [((900., 600.), 1.), ((800., 600.), 2.)] {
@@ -615,50 +975,32 @@ mod tests {
     }
 
     #[test]
-    fn file_and_inline_captures_share_one_transform_and_one_payload() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("shot.png");
+    fn a_window_read_refuses_options_that_do_not_go_together() {
         let limits = WalkLimits {
             max_elements: 20,
             max_depth: None,
         };
         for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
-            let args = json!({"pid":1,"window_id":2,"include_accessibility_tree":false,"include_screenshot":false});
+            let mut args = json!({
+                "pid": 1, "window_id": 2,
+                "include_accessibility_tree": false, "include_screenshot": false,
+            });
             assert!(WindowRead::parse(&args, platform, limits).is_err());
-            for file in [false, true] {
-                let mut args = args.clone();
-                if file {
-                    args["screenshot_out_file"] = json!(path);
-                } else {
-                    args["include_screenshot"] = json!(true);
-                }
-                let read = WindowRead::parse(&args, platform, limits).unwrap();
-                assert!(read.should_capture);
-                let mut shot = WindowImage::encode(
-                    b"png",
-                    (80, 60),
-                    (160, 120),
-                    read.encoding,
-                    read.screenshot_out_file,
-                )
-                .unwrap();
-                assert_eq!((shot.capture_scale(), shot.delivered_scale()), (2., 0.5));
-                if file {
-                    assert!(shot.take_content().is_none());
-                    assert_eq!(std::fs::read(&path).unwrap(), b"png");
-                } else {
-                    assert!(
-                        matches!(shot.take_content(),Some(Content::Image{data,..}) if data=="cG5n")
-                    );
-                    assert!(shot.take_content().is_none());
-                }
-                let mut metadata = json!({});
-                shot.publish(&mut metadata, &read.view, true, Some("capture".into()));
-                assert_eq!(metadata["screenshot_width"], 80);
-                assert_eq!(metadata["screenshot_height"], 60);
-                assert_eq!(metadata["capture_id"], "capture");
-                assert_eq!(metadata.get("screenshot_file_path").is_some(), file);
-            }
+            args["screenshot_out_file"] = json!("shot.png");
+            let read = WindowRead::parse(&args, platform, limits).unwrap();
+            assert!(read.should_capture);
+            // Only the macOS capture has a deadline to get wrong.
+            args["capture_timeout_ms"] = json!(499);
+            let parsed = WindowRead::parse(&args, platform, limits);
+            let refused = parsed
+                .err()
+                .map(|r| r.structured_content.unwrap()["code"].clone());
+            let expected = (platform == Platform::Macos).then(|| json!("invalid_arguments"));
+            assert_eq!(refused, expected, "{platform:?}");
+            args["display_only"] = json!(true);
+            args["include_accessibility_tree"] = json!(true);
+            args["capture_timeout_ms"] = json!(500);
+            assert!(WindowRead::parse(&args, platform, limits).is_err());
         }
     }
 }

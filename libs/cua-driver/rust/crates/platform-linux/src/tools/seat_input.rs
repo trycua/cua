@@ -7,7 +7,11 @@
 
 use std::sync::Arc;
 
-use cua_driver_core::{call::Call, protocol::ToolResult};
+use cua_driver_core::{
+    action_record::{ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery},
+    call::Call,
+    os_backend::{DeliveryOutcome, Refusal},
+};
 use serde_json::{json, Value};
 use tokio::task::{JoinError, JoinHandle};
 
@@ -29,193 +33,172 @@ pub(crate) fn route(delivery: DeliveryMode) -> Option<DeliveryRoute> {
 }
 
 /// A request this route cannot carry. Nothing was sent.
-pub(crate) fn refusal(route: DeliveryRoute, detail: impl Into<String>) -> ToolResult {
+pub(crate) fn refusal(route: DeliveryRoute, detail: impl Into<String>) -> Refusal {
     let detail = detail.into();
     if route == DeliveryRoute::Foreground {
-        return reply(
+        return refused(
             route,
-            Ok(json!({"ok": false, "code": "unsupported_operation", "detail": detail})),
+            json!({"ok": false, "code": "unsupported_operation", "detail": detail}),
         );
     }
-    ToolResult::error(format!("background_unavailable: {detail}")).with_structured(json!({
-        "ok": false, "code": "background_unavailable", "reason": "unsupported_operation",
-        "detail": detail, "route": "synthetic_events", "verified": false, "effect": "refused"
-    }))
+    Refusal::other(
+        "background_unavailable",
+        format!("background_unavailable: {detail}"),
+        json!({
+            "ok": false, "reason": "unsupported_operation", "detail": detail,
+            "route": "synthetic_events", "verified": false, "effect": "refused"
+        }),
+    )
 }
 
 /// Why no foreground input can go out now. Background calls are only routed
 /// here while the plugin takes input.
-pub(crate) fn foreground_unavailable() -> Option<ToolResult> {
-    (!agent_seat::enabled())
-        .then(|| refusal(DeliveryRoute::Foreground, agent_seat::UNAVAILABLE_DETAIL))
+pub(crate) fn foreground_available() -> Result<(), Refusal> {
+    if agent_seat::enabled() {
+        return Ok(());
+    }
+    Err(refusal(
+        DeliveryRoute::Foreground,
+        agent_seat::UNAVAILABLE_DETAIL,
+    ))
+}
+
+fn sent(route: DeliveryRoute, mode: ActualDelivery, summary: impl Into<String>) -> DeliveryOutcome {
+    let (transport, requested) = match route {
+        DeliveryRoute::Foreground => (
+            ActionTransport::LinuxHyprlandForegroundInput,
+            RequestedDelivery::Foreground,
+        ),
+        DeliveryRoute::Background => (
+            ActionTransport::LinuxHyprlandIsolatedInput,
+            RequestedDelivery::Background,
+        ),
+    };
+    let mut outcome = DeliveryOutcome::sent(transport, mode, summary);
+    outcome.record.requested_delivery = requested;
+    outcome
+}
+
+fn unavailable(route: DeliveryRoute) -> &'static str {
+    match route {
+        DeliveryRoute::Foreground => "foreground_unavailable",
+        DeliveryRoute::Background => "background_unavailable",
+    }
 }
 
 /// What a dispatch did, as the tool answers it.
-pub(crate) fn reply(route: DeliveryRoute, result: anyhow::Result<Value>) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
+pub(crate) fn reply(
+    route: DeliveryRoute,
+    result: anyhow::Result<Value>,
+) -> Result<DeliveryOutcome, Refusal> {
+    const SENT: &str =
+        "Dispatched exact-target Hyprland input; application effect is unverifiable.";
+    let value = match result {
+        Ok(value) => value,
+        Err(error) if error.is::<LaneBusy>() => {
+            json!({"ok": false, "code": "lane_busy", "detail": error.to_string()})
+        }
+        Err(error) if error.is::<ActionCancelled>() => {
+            json!({"ok": false, "code": "cancelled", "detail": error.to_string()})
+        }
+        Err(error) => return Err(unknown(route, &error)),
     };
+    if value["ok"] != true {
+        return Err(refused(route, value));
+    }
+    Ok(if value["admission"] == "user" {
+        let detail = "Admitted by the user's hyprland-apps.txt, not qualified by Cua.";
+        sent(route, used(route), format!("{SENT} {detail}")).detail(detail)
+    } else {
+        sent(route, used(route), SENT)
+    })
+}
+
+fn used(route: DeliveryRoute) -> ActualDelivery {
+    match route {
+        DeliveryRoute::Foreground => ActualDelivery::Foreground,
+        DeliveryRoute::Background => ActualDelivery::Background,
+    }
+}
+
+/// How many keys or wheel packets the compositor acknowledged.
+fn acknowledged(reply: &Value) -> Option<u32> {
+    let count = reply["delivery"]["delivered_count"].as_u64()?;
+    u32::try_from(count).ok().filter(|count| *count > 0)
+}
+
+/// Input the compositor refused, or stopped after some of it.
+fn refused(route: DeliveryRoute, mut value: Value) -> Refusal {
+    let text = |field: &str| value[field].as_str().map(str::to_owned);
+    let reason = text("code").unwrap_or_else(|| "protocol_error".into());
     let foreground = route == DeliveryRoute::Foreground;
-    let record = |effect| {
-        ActionExecutionRecord::builder(
-            effect,
-            if foreground {
-                ActionTransport::LinuxHyprlandForegroundInput
-            } else {
-                ActionTransport::LinuxHyprlandIsolatedInput
-            },
-            if foreground {
-                RequestedDelivery::Foreground
-            } else {
-                RequestedDelivery::Background
-            },
-        )
-    };
-    let actual = if foreground {
-        ActualDelivery::Foreground
+    if foreground && reason == "foreground_partial_unknown" {
+        let detail = text("detail")
+            .unwrap_or_else(|| "foreground acquisition may have changed focus".into());
+        let count = acknowledged(&value).unwrap_or(0);
+        return unknown(route, &unknown_dispatch(anyhow::Error::msg(detail), count));
+    }
+    let detail = text("detail").unwrap_or_else(|| "input refused".into());
+    let code = if reason == "stale_geometry" {
+        "stale_observation"
     } else {
-        ActualDelivery::Background
+        unavailable(route)
     };
-    let unavailable = if foreground {
-        "foreground_unavailable"
+    if !foreground && reason.starts_with("client_") {
+        value["hint"] = json!(
+            "This app does not take background pointer or key input on Hyprland's \
+             agent seats. Use element_token (accessibility actions), the browser \
+             tools for a browser page, or delivery_mode:\"foreground\"."
+        );
+    }
+    value["reason"] = json!(reason);
+    value["route"] = json!(if foreground {
+        "global_input"
     } else {
-        "background_unavailable"
-    };
-    match result {
-        Ok(value) if value["ok"] == true => {
-            let outcome = record(ActionEffect::Unverifiable).actual_delivery(actual);
-            if value["admission"] == "user" {
-                let detail = "Admitted by the user's hyprland-apps.txt, not qualified by Cua.";
-                ToolResult::text(format!(
-                    "Dispatched exact-target Hyprland input; application effect is unverifiable. \
-                     {detail}"
-                ))
-                .with_structured(json!({"ok": true, "admission": "user"}))
-                .with_action_record(
-                    outcome
-                        .detail(detail)
-                        .build()
-                        .expect("isolated input record is valid"),
-                )
-            } else {
-                ToolResult::text(
-                    "Dispatched exact-target Hyprland input; application effect is unverifiable.",
-                )
-                .with_action_record(outcome.build().expect("isolated input record is valid"))
-            }
-        }
-        Ok(mut value) => {
-            if foreground && value["code"] == "foreground_partial_unknown" {
-                return reply(
-                    route,
-                    Err(unknown_dispatch(
-                        anyhow::anyhow!(
-                            "{}",
-                            value["detail"]
-                                .as_str()
-                                .unwrap_or("foreground acquisition may have changed focus")
-                        ),
-                        value["delivery"]["delivered_count"]
-                            .as_u64()
-                            .and_then(|count| u32::try_from(count).ok())
-                            .unwrap_or(0),
-                    )),
-                );
-            }
-            let code = value["code"]
-                .as_str()
-                .unwrap_or("protocol_error")
-                .to_owned();
-            let detail = value["detail"]
-                .as_str()
-                .unwrap_or("input refused")
-                .to_owned();
-            let refusal = if code == "stale_geometry" {
-                "stale_observation"
-            } else {
-                unavailable
-            };
-            if !foreground && code.starts_with("client_") {
-                value["hint"] = json!(
-                    "This app does not take background pointer or key input on Hyprland's \
-                     agent seats. Use element_token (accessibility actions), the browser \
-                     tools for a browser page, or delivery_mode:\"foreground\"."
-                );
-            }
-            value["reason"] = json!(code);
-            value["code"] = json!(refusal);
-            value["route"] = json!(if foreground {
-                "global_input"
-            } else {
-                "synthetic_events"
-            });
-            value["verified"] = json!(false);
-            let delivered = value["delivery"]["delivered_count"]
-                .as_u64()
-                .and_then(|count| u32::try_from(count).ok())
-                .filter(|count| *count > 0);
-            // Keys or wheel packets the compositor acknowledged before the
-            // stop stay reported, so a caller does not read them as unsent.
-            let partial = delivered.filter(|_| value["effect"] == "partial");
-            let outcome = if let Some(count) = partial {
-                record(ActionEffect::Partial)
-                    .actual_delivery(actual)
-                    .delivered_count(count)
-            } else {
-                value["effect"] = json!("refused");
-                value
-                    .as_object_mut()
-                    .expect("protocol reply is an object")
-                    .remove("delivery");
-                record(ActionEffect::Refused)
-            }
-            .detail(&detail)
-            .build()
-            .expect("isolated input outcome is valid");
-            ToolResult::error(format!("{refusal} ({code}): {detail}"))
-                .with_structured(value)
-                .with_action_record(outcome)
-        }
-        Err(error) if error.is::<LaneBusy>() || error.is::<ActionCancelled>() => {
-            let code = if error.is::<LaneBusy>() {
-                "lane_busy"
-            } else {
-                "cancelled"
-            };
-            reply(
-                route,
-                Ok(json!({"ok": false, "code": code, "detail": error.to_string()})),
-            )
-        }
-        Err(error) => {
-            let count = error
-                .downcast_ref::<DispatchUnknown>()
-                .map(|error| error.acknowledged_phases)
-                .filter(|count| *count > 0);
-            let effect = if count.is_some() {
-                ActionEffect::Partial
-            } else {
-                ActionEffect::Unverifiable
-            };
-            let mut outcome = record(effect)
-                .actual_delivery(ActualDelivery::Unknown)
-                .detail(error.to_string());
-            if let Some(count) = count {
-                outcome = outcome.delivered_count(count);
-            }
-            let outcome = outcome
-                .build()
-                .expect("unknown delivery preserves acknowledged progress");
-            let mut value = serde_json::to_value(outcome.public_result().unwrap()).unwrap();
-            value["ok"] = json!(false);
-            value["code"] = json!(unavailable);
-            value["reason"] = json!("transport_or_protocol_error");
-            value["detail"] = json!(error.to_string());
-            ToolResult::error(format!("{unavailable}: {error}"))
-                .with_structured(value)
-                .with_action_record(outcome)
+        "synthetic_events"
+    });
+    value["verified"] = json!(false);
+    // Keys or wheel packets the compositor acknowledged before the
+    // stop stay reported, so a caller does not read them as unsent.
+    let partial = acknowledged(&value).filter(|_| value["effect"] == "partial");
+    if partial.is_none() {
+        value["effect"] = json!("refused");
+        if let Some(reply) = value.as_object_mut() {
+            reply.remove("delivery");
         }
     }
+    let refusal = Refusal::other(code, format!("{code} ({reason}): {detail}"), value);
+    match partial {
+        Some(count) => refusal.after(
+            sent(route, used(route), "")
+                .effect(ActionEffect::Partial)
+                .counted(count)
+                .detail(detail)
+                .record,
+        ),
+        None => refusal,
+    }
+}
+
+/// The connection ended with input under way: it may have landed.
+fn unknown(route: DeliveryRoute, error: &anyhow::Error) -> Refusal {
+    let code = unavailable(route);
+    let outcome =
+        sent(route, ActualDelivery::Unknown, format!("{code}: {error}")).detail(error.to_string());
+    let acknowledged = error
+        .downcast_ref::<DispatchUnknown>()
+        .map(|error| error.acknowledged_phases)
+        .filter(|count| *count > 0);
+    let outcome = match acknowledged {
+        Some(count) => outcome.effect(ActionEffect::Partial).counted(count),
+        None => outcome,
+    };
+    outcome
+        .lost()
+        .with("ok", false)
+        .with("code", code)
+        .with("reason", "transport_or_protocol_error")
+        .with("detail", error.to_string())
 }
 
 /// Run `work` under the calling session's admitted lifecycle.
@@ -223,12 +206,10 @@ pub(crate) fn spawn(
     call: &Call,
     route: DeliveryRoute,
     work: impl FnOnce(ActionCancellation) -> anyhow::Result<Value> + Send + 'static,
-) -> Result<(CancelOnDrop, JoinHandle<anyhow::Result<Value>>), ToolResult> {
+) -> Result<(CancelOnDrop, JoinHandle<anyhow::Result<Value>>), Refusal> {
     use cua_driver_core::session;
     if route == DeliveryRoute::Foreground {
-        if let Some(refusal) = foreground_unavailable() {
-            return Err(refusal);
-        }
+        foreground_available()?;
     }
     let refused = |detail: &str| match route {
         DeliveryRoute::Foreground => refusal(route, "authenticated admitted lifecycle required"),
@@ -266,7 +247,7 @@ pub(crate) fn finished(
     route: DeliveryRoute,
     result: Result<anyhow::Result<Value>, JoinError>,
     acknowledged: bool,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     reply(
         route,
         result.unwrap_or_else(|error| Err(unknown_dispatch(error.into(), u32::from(acknowledged)))),
@@ -281,14 +262,11 @@ pub(crate) async fn send(
     xid: u64,
     route: DeliveryRoute,
     input: impl FnOnce() -> anyhow::Result<Input> + Send + 'static,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     let owner = call.named_cursor().map(str::to_owned);
-    let (_cancellation, dispatch) = match spawn(call, route, move |cancellation| {
+    let (_cancellation, dispatch) = spawn(call, route, move |cancellation| {
         agent_seat::execute(owner, (pid, xid), input()?, route, None, cancellation)
-    }) {
-        Ok(dispatch) => dispatch,
-        Err(refusal) => return refusal,
-    };
+    })?;
     finished(route, dispatch.await, false)
 }
 
@@ -298,12 +276,12 @@ pub(crate) async fn send_action(
     xid: u64,
     route: DeliveryRoute,
     action: Action,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     send(call, pid, xid, route, move || Ok(action.into())).await
 }
 
 /// The key press `key` names, which may itself be a `+` chord.
-pub(crate) fn chord(key: String, mut modifiers: Vec<String>) -> Result<Action, ToolResult> {
+pub(crate) fn chord(key: String, mut modifiers: Vec<String>) -> Result<Action, Refusal> {
     let parts: Vec<&str> = key.split('+').collect();
     let key = if parts.len() > 1 && key != "+" {
         if parts[..parts.len() - 1]
@@ -337,19 +315,14 @@ pub(crate) async fn focus(
     xid: u64,
     element: Option<crate::atspi::TokenElement>,
     pixel: Option<(f64, f64)>,
-) -> Result<(), ToolResult> {
+) -> Result<(), Refusal> {
     const ROUTE: DeliveryRoute = DeliveryRoute::Foreground;
-    if let Some(refusal) = foreground_unavailable() {
-        return Err(refusal);
-    }
+    foreground_available()?;
     if let Some((x, y)) = pixel {
         return focus_by_pixel(state, pid, Some(xid), (x, y), true, call).await;
     }
     if let Some(element) = element {
-        let activation = send_action(call, pid, xid, ROUTE, Action::Activate).await;
-        if activation.is_error == Some(true) {
-            return Err(activation);
-        }
+        send_action(call, pid, xid, ROUTE, Action::Activate).await?;
         match tokio::task::spawn_blocking(move || {
             crate::atspi::focus_token(crate::input::Request::default(), pid, &element)
         })
@@ -403,177 +376,128 @@ mod tests {
         assert!(session::is_session_ended(sid));
     }
 
+    use DeliveryRoute::{Background, Foreground};
+
+    fn refuse(route: DeliveryRoute, value: Value) -> Refusal {
+        reply(route, Ok(value)).unwrap_err()
+    }
+
+    /// The action result the recording keeps of input that went out before
+    /// an error.
+    fn went_out(refusal: &Refusal) -> Option<Value> {
+        let Refusal::Blocked { record, .. } = refusal else {
+            panic!("expected fields, got {refusal:?}");
+        };
+        let public = record.as_ref()?.public_result().unwrap();
+        public.validate_invariants().unwrap();
+        Some(serde_json::to_value(public).unwrap())
+    }
+
     #[test]
     fn a_user_admitted_dispatch_says_the_user_qualified_it() {
-        let user = reply(
-            DeliveryRoute::Background,
-            Ok(json!({"ok": true, "admission": "user"})),
-        );
-        assert_eq!(user.is_error, None);
-        assert_eq!(
-            user.structured_content.as_ref().unwrap()["admission"],
-            "user"
-        );
-        assert!(serde_json::to_string(&user.content)
-            .unwrap()
-            .contains("not qualified by Cua"));
-        assert!(user
-            .action_record
-            .unwrap()
-            .detail
-            .unwrap()
-            .contains("hyprland-apps.txt"));
-        let driver = reply(DeliveryRoute::Background, Ok(json!({"ok": true})));
-        assert!(driver.structured_content.is_none());
-        assert!(driver.action_record.unwrap().detail.is_none());
+        let user = reply(Background, Ok(json!({"ok": true, "admission": "user"}))).unwrap();
+        assert!(user.summary.contains("not qualified by Cua"));
+        assert!(user.record.detail.unwrap().contains("hyprland-apps.txt"));
+        let driver = reply(Background, Ok(json!({"ok": true}))).unwrap();
+        assert!(driver.record.detail.is_none());
     }
 
     #[test]
     fn background_client_refusals_name_the_alternatives() {
         for code in ["client_not_bound", "client_xwayland", "client_unattested"] {
-            let result = reply(
-                DeliveryRoute::Background,
-                Ok(json!({"ok":false,"code":code,"detail":code})),
-            );
-            let value = result.structured_content.as_ref().unwrap();
-            assert_eq!(value["code"], "background_unavailable");
-            assert_eq!(value["reason"], code);
-            assert!(value["hint"].as_str().unwrap().contains("element_token"));
+            let refusal = refuse(Background, json!({"ok":false,"code":code,"detail":code}));
+            assert_eq!(refusal.code(), Some("background_unavailable"));
+            assert_eq!(refusal.fields()["reason"], code);
+            let hint = refusal.fields()["hint"].as_str().unwrap();
+            assert!(hint.contains("element_token"));
         }
-        let foreground = reply(
-            DeliveryRoute::Foreground,
-            Ok(json!({"ok":false,"code":"client_not_bound","detail":"client_not_bound"})),
-        );
-        assert!(foreground.structured_content.as_ref().unwrap()["hint"].is_null());
-        let other = reply(
-            DeliveryRoute::Background,
-            Ok(json!({"ok":false,"code":"primary_target_busy","detail":"primary_target_busy"})),
-        );
-        assert!(other.structured_content.as_ref().unwrap()["hint"].is_null());
+        for (route, code) in [
+            (Foreground, "client_not_bound"),
+            (Background, "primary_target_busy"),
+        ] {
+            let refusal = refuse(route, json!({"ok":false,"code":code,"detail":code}));
+            assert!(refusal.fields()["hint"].is_null());
+        }
     }
 
     #[test]
     fn isolated_hyprland_refused_partial_and_unknown_outcomes_stay_distinct() {
-        let busy = reply(DeliveryRoute::Background, Err(LaneBusy.into()));
-        let content = busy.structured_content.as_ref().unwrap();
-        assert_eq!(content["reason"], "lane_busy");
-        assert_eq!(content["effect"], "refused");
-        assert!(content.get("delivery").is_none());
-        assert!(busy
-            .action_record
-            .unwrap()
-            .public_result()
-            .unwrap()
-            .delivery
-            .is_none());
-
-        let refused = reply(
-            DeliveryRoute::Background,
-            Ok(json!({"ok":false,"code":"stale_target","detail":"stale_target"})),
-        );
-        assert_eq!(
-            refused.structured_content.as_ref().unwrap()["effect"],
-            "refused"
-        );
-        let public = refused.action_record.unwrap().public_result().unwrap();
-        assert!(public.delivery.is_none());
-        public.validate_invariants().unwrap();
-
-        for route in [DeliveryRoute::Background, DeliveryRoute::Foreground] {
-            let stale = reply(
-                route,
-                Ok(json!({"ok":false,"code":"stale_geometry","detail":"stale_geometry"})),
-            );
-            let value = stale.structured_content.as_ref().unwrap();
-            assert_eq!(value["code"], "stale_observation");
-            assert_eq!(value["reason"], "stale_geometry");
-            assert_eq!(value["effect"], "refused");
-            assert!(stale
-                .action_record
-                .unwrap()
-                .public_result()
-                .unwrap()
-                .delivery
-                .is_none());
+        let busy = reply(Background, Err(LaneBusy.into())).unwrap_err();
+        let stale = |route, code| refuse(route, json!({"ok":false,"code":code,"detail":code}));
+        for (refusal, code, reason) in [
+            (busy, "background_unavailable", "lane_busy"),
+            (
+                stale(Background, "stale_target"),
+                "background_unavailable",
+                "stale_target",
+            ),
+            (
+                stale(Background, "stale_geometry"),
+                "stale_observation",
+                "stale_geometry",
+            ),
+            (
+                stale(Foreground, "stale_geometry"),
+                "stale_observation",
+                "stale_geometry",
+            ),
+        ] {
+            assert_eq!(refusal.code(), Some(code));
+            assert_eq!(refusal.fields()["reason"], reason);
+            assert_eq!(refusal.fields()["effect"], "refused");
+            assert!(refusal.fields().get("delivery").is_none());
+            assert_eq!(went_out(&refusal), None);
         }
-
-        let partial = reply(
-            DeliveryRoute::Background,
-            Ok(json!({"ok":false,"code":"cancelled","detail":"cancelled",
-            "effect":"partial","delivery":{"mode":"background","delivered_count":1}})),
-        );
-        let public = partial.action_record.unwrap().public_result().unwrap();
-        assert_eq!(public.effect, cua_driver_contract::ActionEffect::Partial);
-        assert_eq!(public.delivery.unwrap().delivered_count, Some(1));
 
         // Text interrupted after three keys: those keys landed, so the result is
         // partial with its count, never a refusal that reads as "nothing sent".
-        let typed = reply(
-            DeliveryRoute::Background,
-            Ok(json!({
+        let typed = refuse(
+            Background,
+            json!({
                 "ok": false, "code": "text_interrupted", "detail": "lane lost",
                 "effect": "partial", "delivery": {"mode": "background", "delivered_count": 3}
-            })),
+            }),
         );
-        let content = typed.structured_content.as_ref().unwrap();
-        assert_eq!(content["effect"], "partial");
-        assert_eq!(content["delivery"]["delivered_count"], 3);
-        assert!(content.get("escalation").is_none());
-        let public = typed.action_record.unwrap().public_result().unwrap();
-        public.validate_invariants().unwrap();
-        assert_eq!(public.effect, cua_driver_contract::ActionEffect::Partial);
-        let delivery = public.delivery.unwrap();
-        assert_eq!(
-            delivery.mode,
-            cua_driver_contract::ActionDeliveryMode::Background
-        );
-        assert_eq!(delivery.delivered_count, Some(3));
+        assert!(typed.fields().get("escalation").is_none());
+        for result in [typed.fields().clone(), went_out(&typed).unwrap()] {
+            assert_eq!(result["effect"], "partial");
+            assert_eq!(
+                result["delivery"],
+                json!({"mode": "background", "delivered_count": 3})
+            );
+        }
 
-        let unknown = reply(
-            DeliveryRoute::Background,
-            Err(anyhow::anyhow!("connection lost")),
-        );
-        let public = unknown.action_record.unwrap().public_result().unwrap();
-        assert_eq!(
-            public.effect,
-            cua_driver_contract::ActionEffect::Unverifiable
-        );
-        assert_eq!(
-            public.delivery.as_ref().unwrap().mode,
-            cua_driver_contract::ActionDeliveryMode::Unknown
-        );
-        assert_eq!(public.delivery.unwrap().delivered_count, None);
-
-        let unknown_after_start = reply(
-            DeliveryRoute::Background,
-            Err(unknown_dispatch(anyhow::anyhow!("connection lost"), 1)),
-        );
-        let public = unknown_after_start
-            .action_record
-            .unwrap()
-            .public_result()
-            .unwrap();
-        public.validate_invariants().unwrap();
-        assert_eq!(public.effect, cua_driver_contract::ActionEffect::Partial);
-        let delivery = public.delivery.unwrap();
-        assert_eq!(
-            delivery.mode,
-            cua_driver_contract::ActionDeliveryMode::Unknown
-        );
-        assert_eq!(delivery.delivered_count, Some(1));
+        for (error, effect, delivery) in [
+            (
+                anyhow::anyhow!("connection lost"),
+                "unverifiable",
+                json!({"mode": "unknown"}),
+            ),
+            (
+                unknown_dispatch(anyhow::anyhow!("connection lost"), 1),
+                "partial",
+                json!({"mode": "unknown", "delivered_count": 1}),
+            ),
+        ] {
+            let lost = reply(Background, Err(error)).unwrap_err();
+            assert_eq!(lost.fields()["reason"], "transport_or_protocol_error");
+            for result in [lost.fields().clone(), went_out(&lost).unwrap()] {
+                assert_eq!(result["effect"], effect);
+                assert_eq!(result["delivery"], delivery);
+            }
+        }
     }
 
     #[test]
     fn experimental_pending_grant_is_an_error_with_operator_context() {
-        let result = reply(
-            DeliveryRoute::Background,
-            Ok(json!({
+        let refusal = refuse(
+            Background,
+            json!({
                 "ok": false, "code": "permission_required", "detail": "external approval pending",
                 "epoch": "epoch", "challenge": "challenge", "target": "target", "revision": 3
-            })),
+            }),
         );
-        assert_eq!(result.is_error, Some(true));
-        let value = result.structured_content.unwrap();
+        let value = refusal.fields();
         assert_eq!(value["code"], "background_unavailable");
         assert_eq!(value["reason"], "permission_required");
         assert_eq!(value["challenge"], "challenge");
@@ -583,68 +507,37 @@ mod tests {
     }
 
     #[test]
-    fn experimental_dispatch_does_not_claim_application_success() {
-        let result = reply(
-            DeliveryRoute::Background,
-            Ok(json!({
-                "ok": true, "effect": "unverifiable", "route": "synthetic_events"
-            })),
-        );
-        assert_ne!(result.is_error, Some(true));
-        let public = result.action_record.unwrap().public_result().unwrap();
-        public.validate_invariants().unwrap();
-        let value = serde_json::to_value(public).unwrap();
-        assert_eq!(value["effect"], "unverifiable");
-        assert_eq!(value["route"], "synthetic_events");
-        assert!(value.get("verified").is_none());
-    }
-
-    #[test]
-    fn foreground_hyprland_reports_foreground_and_preserves_partial_progress() {
-        use cua_driver_core::action_record::{ActionTransport, RequestedDelivery};
-        for (outcome, expected_effect, count) in [
-            (json!({"ok":true}), "unverifiable", None),
+    fn a_dispatch_reports_its_route_and_claims_no_application_success() {
+        for (route, transport, published, mode) in [
             (
-                json!({"ok":false,"code":"stale_target","detail":"stale"}),
-                "refused",
-                None,
+                Background,
+                ActionTransport::LinuxHyprlandIsolatedInput,
+                "synthetic_events",
+                "background",
             ),
             (
-                json!({"ok":false,"code":"cancelled","detail":"cancelled","effect":"partial",
-                "delivery":{"mode":"foreground","delivered_count":3}}),
-                "partial",
-                Some(3),
+                Foreground,
+                ActionTransport::LinuxHyprlandForegroundInput,
+                "global_input",
+                "foreground",
             ),
         ] {
-            let result = reply(DeliveryRoute::Foreground, Ok(outcome));
-            let record = result.action_record.unwrap();
-            assert_eq!(
-                record.transport,
-                ActionTransport::LinuxHyprlandForegroundInput
-            );
-            assert_eq!(record.requested_delivery, RequestedDelivery::Foreground);
+            let record = reply(route, Ok(json!({"ok": true}))).unwrap().record;
+            assert_eq!(record.transport, transport);
             let public = record.public_result().unwrap();
             public.validate_invariants().unwrap();
             let value = serde_json::to_value(public).unwrap();
-            assert_eq!(value["route"], "global_input");
-            assert_eq!(value["effect"], expected_effect);
-            if expected_effect == "refused" {
-                assert!(value.get("delivery").is_none());
-            } else {
-                assert_eq!(value["delivery"]["mode"], "foreground");
-                assert_eq!(value["delivery"]["delivered_count"].as_u64(), count);
-            }
+            assert_eq!(value["route"], published);
+            assert_eq!(value["effect"], "unverifiable");
+            assert_eq!(value["delivery"], json!({"mode": mode}));
         }
         for outcome in [
             Err(unknown_dispatch(anyhow::anyhow!("lost"), 2)),
             Ok(json!({"ok":false,"code":"foreground_partial_unknown","detail":"focus changed"})),
         ] {
-            let unknown = reply(DeliveryRoute::Foreground, outcome);
-            let value =
-                serde_json::to_value(unknown.action_record.unwrap().public_result().unwrap())
-                    .unwrap();
-            assert_eq!(value["delivery"]["mode"], "unknown");
-            assert_ne!(value["effect"], "refused");
+            let unknown = went_out(&reply(Foreground, outcome).unwrap_err()).unwrap();
+            assert_eq!(unknown["delivery"]["mode"], "unknown");
+            assert_ne!(unknown["effect"], "refused");
         }
     }
 

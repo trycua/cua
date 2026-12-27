@@ -2,25 +2,17 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_core::{
-    action_record::ActionEffect,
-    action_record::ActionEvidence,
-    action_record::ActionExecutionRecord,
-    action_record::ActionTransport,
-    action_record::ActualDelivery,
-    action_record::EvidenceKind,
-    action_record::RequestedDelivery,
-    desktop_state::{spawn_blocking, DesktopMode},
-    os_backend::menu_refusal as refusal,
-    protocol::{Content, ToolResult},
+    action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
+    desktop_state::{desktop, spawn_blocking, DesktopMode},
+    os_backend::{menu_refusal as refusal, DeliveryOutcome, Refusal},
 };
 
-use cua_driver_core::pacing::{poll_until, poll_until_held};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::menu_equivalent::{
@@ -33,6 +25,8 @@ use crate::ax::bindings::{
 };
 use crate::ax::exact_target::{owning_window_id_with_timeout, AxWindowId};
 use crate::ax::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
+use crate::events::AxWait;
+use crate::input::skylight::ACTIVATION_SIGNALS;
 const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `element` with the walker's messaging timeout, so an app that stops
@@ -204,15 +198,62 @@ unsafe fn resolve_prefix(
     Ok(bounded(current))
 }
 
-/// Close the menu a failed path opened from the menu bar item `top` with
+/// Longest a pressed menu item may take to open or close its menu.
+const MENU_SETTLE: Duration = Duration::from_millis(80);
+/// Longest gap between two looks at the menus when no menu event arrives.
+const MENU_TICK: Duration = Duration::from_millis(20);
+
+/// Wait until a hop's menu is on screen and its next item is `ready`, on the
+/// app's menu events. `before` holds the menu windows from before the press.
+/// AppKit validates a menu's items before it shows the menu, so an item that is
+/// still missing or disabled gets the rest of [`MENU_SETTLE`].
+fn settle_opened_menu(pid: i32, before: &[u32], mut ready: impl FnMut() -> bool) {
+    desktop().poll(Instant::now() + MENU_SETTLE, MENU_TICK, || {
+        let opened = crate::windows::new_menu_windows(pid, before).is_some_and(|open| open > 0);
+        (opened && ready()).then_some(())
+    });
+}
+
+/// What the last menu press of a path can still do to the menus on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuPress {
+    /// Its menu was given time to open.
+    Settled,
+    /// It opens a menu and reported an error, but can still open it.
+    MayOpen,
+    /// It chose the final item, which closes the menus.
+    Closing,
+}
+
+impl MenuPress {
+    /// Whether `open` menu windows are what this press leads to.
+    fn led_to(self, open: usize) -> bool {
+        match self {
+            Self::Settled => true,
+            Self::MayOpen => open > 0,
+            Self::Closing => open == 0,
+        }
+    }
+}
+
+/// Close the menu a path opened from the menu bar item `top` with
 /// AXCancel on that item's menu (which also ends its submenus), and read the
 /// result back from WindowServer's window list. Menu windows in
 /// `menus_before` were on screen before this call and do not count.
-unsafe fn close_opened_menu(app: &Ax, pid: i32, top: &str, menus_before: &[u32]) -> Option<bool> {
-    // An action that reported an error can still open its menu a moment
-    // later; give it the same settle time as a hop before looking.
-    std::thread::sleep(Duration::from_millis(80));
-    if crate::windows::new_menu_windows(pid, menus_before)? == 0 {
+unsafe fn close_opened_menu(
+    app: &Ax,
+    pid: i32,
+    top: &str,
+    menus_before: &[u32],
+    last: MenuPress,
+) -> Option<bool> {
+    let open = || crate::windows::new_menu_windows(pid, menus_before);
+    // A cancel sent before a late menu opens closes nothing, and one sent while
+    // the chosen item still closes the menu could abort the choice.
+    desktop().poll(Instant::now() + MENU_SETTLE, MENU_TICK, || {
+        open().is_none_or(|open| last.led_to(open)).then_some(())
+    });
+    if open()? == 0 {
         return Some(true);
     }
     let Ok(item) = resolve_prefix(app, std::slice::from_ref(&top.to_owned()), None) else {
@@ -250,6 +291,7 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
     // Whether this call pressed a menu item (a press that reports an error
     // can still open its menu), so a failure must close what it opened.
     let mut pressed = false;
+    let mut last = MenuPress::Settled;
     // Unreadable now counts every menu window later as this call's, which can
     // only make the closed claim more cautious.
     let menus_before = crate::windows::menu_window_ids(pid).unwrap_or_default();
@@ -264,14 +306,25 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
                     format!("invoke_menu: path segment {depth} has no usable native menu action")
                 })?;
             pressed = true;
+            let hop = depth + 1 != path.len();
+            last = if hop {
+                MenuPress::MayOpen
+            } else {
+                MenuPress::Closing
+            };
+            let open = hop.then(|| crate::windows::menu_window_ids(pid).unwrap_or_default());
             let error = perform_action(*target, action);
             if error != kAXErrorSuccess {
                 return Err(format!(
                     "invoke_menu: native action for path segment {depth} failed with AX error {error}"
                 ));
             }
-            if depth + 1 != path.len() {
-                std::thread::sleep(Duration::from_millis(80));
+            if let Some(open) = open {
+                settle_opened_menu(pid, &open, || {
+                    resolve_prefix(&app, &path[..=depth + 1], None)
+                        .is_ok_and(|next| copy_bool_attr(*next, "AXEnabled") != Some(false))
+                });
+                last = MenuPress::Settled;
             }
         }
         Ok(())
@@ -284,7 +337,7 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
         if !pressed {
             return error;
         }
-        let closed = close_opened_menu(&app, pid, &path[0], &menus_before);
+        let closed = close_opened_menu(&app, pid, &path[0], &menus_before, last);
         failure_after_press(error, &path[0], closed)
     })
 }
@@ -337,19 +390,16 @@ fn focus_ax_window(pid: i32, window_id: u32) -> Result<(), String> {
 /// only the requested AX window, then require an exact focused-window readback
 /// before menu resolution proceeds.
 fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
+    let wait = AxWait::arm(pid, ACTIVATION_SIGNALS);
     if !crate::input::skylight::make_exact_window_key(pid, window_id) {
         if !app_is_front(pid, window_id) && !crate::apps::activate_pid(pid) {
             return Err("invoke_menu: target application could not be activated".into());
         }
         // Both views of the front app must have followed the activation.
-        poll_until(
-            Duration::from_millis(120),
-            Duration::from_millis(10),
-            || {
-                (app_is_front(pid, window_id) && crate::apps::frontmost_pid_fresh() == Some(pid))
-                    .then_some(())
-            },
-        );
+        wait.until(Duration::from_millis(120), |_| {
+            (app_is_front(pid, window_id) && crate::apps::frontmost_pid_fresh() == Some(pid))
+                .then_some(())
+        });
     }
 
     // An embedded driver targeting its own window must raise it on AppKit's
@@ -366,15 +416,17 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
 
     // AXFocusedWindow can lead AppKit's native `isKeyWindow` state while the
     // WindowServer activation is still settling. Menu validation observes the
-    // latter. Require the exact app/window pair to remain stable briefly so a
-    // loaded desktop cannot expose a transiently disabled contextual item.
+    // latter. Require the exact app/window pair after the app announced its
+    // activation or key window, or to remain stable briefly when it announced
+    // nothing, so a loaded desktop cannot expose a transiently disabled
+    // contextual item.
     let ms = Duration::from_millis;
     let ready = || {
         app_is_front(pid, window_id)
             && crate::ax::bindings::focused_window_id_of_pid(pid)
                 .is_some_and(|window| window.own == window_id)
     };
-    if !poll_until_held(ms(800), ms(20), ms(120), ready) {
+    if !wait.until_held(ms(800), ms(120), ready) {
         return Err(format!(
             "invoke_menu: target window {window_id} did not become stably key and frontmost"
         ));
@@ -408,7 +460,7 @@ fn restores_prior_window(
 
 /// The item could not be invoked with its app in the background. Activating
 /// the app would take the user's front window, so refuse and name the route.
-fn background_unavailable(reason: String) -> ToolResult {
+fn background_unavailable(reason: String) -> Refusal {
     let message = format!(
         "{reason}. invoke_menu does not activate a background app: macOS keeps this menu item \
          unavailable while the app is behind the user's window. If the user allows it, call \
@@ -425,7 +477,7 @@ fn save_failure(
     message: &str,
     app_name: &str,
     refusal: &crate::apple_events::ScriptRefusal,
-) -> ToolResult {
+) -> Refusal {
     if refusal.code == "automation_consent_required" {
         return structured_refusal(refusal.code, format!("{preface}{}", refusal.reason));
     }
@@ -447,27 +499,27 @@ fn save_failure(
          document's state (the window's edited mark or the file on disk) before saving again.",
         refusal.code, refusal.reason
     );
-    ToolResult::error(text).with_structured(serde_json::json!({
-        "status": "indeterminate",
-        "code": "save_indeterminate",
-        "effect": "indeterminate",
-        "retryable": false,
-        "escalation": {
-            "recommended": "get_window_state",
-            "reason": format!(
-                "{sent}; read the document's state before deciding whether to save again."
-            )
-        }
-    }))
+    Refusal::other(
+        "save_indeterminate",
+        text,
+        serde_json::json!({
+            "status": "indeterminate",
+            "effect": "indeterminate",
+            "retryable": false,
+            "escalation": {
+                "recommended": "get_window_state",
+                "reason": format!(
+                    "{sent}; read the document's state before deciding whether to save again."
+                )
+            }
+        }),
+    )
 }
 
-fn structured_refusal(code: &str, message: String) -> ToolResult {
-    ToolResult::error(message.clone()).with_structured(serde_json::json!({
-        "status": "refused",
-        "code": code,
-        "effect": "refused",
-        "refusal": { "code": code, "message": message }
-    }))
+fn structured_refusal(code: &'static str, message: String) -> Refusal {
+    let refusal = serde_json::json!({ "code": code, "message": message });
+    let fields = serde_json::json!({"status": "refused", "effect": "refused", "refusal": refusal});
+    Refusal::other(code, message, fields)
 }
 
 /// Why a background menu item could not be pressed.
@@ -705,7 +757,7 @@ pub(super) async fn refuse_blocked_by_sheet(
     requested: u32,
     focused_sheet: u32,
     main: u32,
-) -> ToolResult {
+) -> Refusal {
     let context = MenuContext {
         focused: Some(AxWindowId::sheet(focused_sheet, main)),
         main: Some(main),
@@ -713,7 +765,7 @@ pub(super) async fn refuse_blocked_by_sheet(
     refuse_unbound_window(pid, requested, context).await
 }
 
-async fn refuse_unbound_window(pid: i32, requested: u32, context: MenuContext) -> ToolResult {
+async fn refuse_unbound_window(pid: i32, requested: u32, context: MenuContext) -> Refusal {
     let off_space = spawn_blocking(move || {
         crate::windows::window_on_current_space_by_id(requested) == Some(false)
     })
@@ -726,12 +778,7 @@ async fn refuse_unbound_window(pid: i32, requested: u32, context: MenuContext) -
 /// Foreground delivery takes the same route for that window (see
 /// [`takes_foreground_route`]), so the refusal names the Space and
 /// `bring_to_front` instead of advising `foreground`.
-fn unbound_menu_window(
-    pid: i32,
-    requested: u32,
-    context: MenuContext,
-    off_space: bool,
-) -> ToolResult {
+fn unbound_menu_window(pid: i32, requested: u32, context: MenuContext, off_space: bool) -> Refusal {
     let focused = context.focused.map(|window| window.own);
     let (main, confirmed) = (context.main, context.confirmed());
     let mut reason = format!(
@@ -767,25 +814,21 @@ fn window_not_key(
     reason: String,
     advice: Option<&'static str>,
     key: Option<u32>,
-) -> ToolResult {
+) -> Refusal {
     let refusal = cua_driver_core::background_input::BackgroundRefusal {
         code: super::WINDOW_NOT_KEY,
         reason,
         advice,
     };
-    let mut result = super::background_refusal_result(pid, requested, &refusal);
-    if let (Some(key), Some(data)) = (
-        key.filter(|key| *key != requested),
-        result.structured_content.as_mut(),
-    ) {
-        data["key_window_id"] = serde_json::json!(key);
-        result.content.push(Content::text(format!(
-            "The app's key window is {key}. For an app-wide command, retry in the background with \
-             window_id {key}; use delivery_mode:\"foreground\" only for a command about the \
-             requested window's own document."
-        )));
-    }
-    result
+    let refused = super::background_refusal(pid, requested, &refusal);
+    let Some(key) = key.filter(|key| *key != requested) else {
+        return refused;
+    };
+    refused.with("key_window_id", key).note(format!(
+        "The app's key window is {key}. For an app-wide command, retry in the background with \
+         window_id {key}; use delivery_mode:\"foreground\" only for a command about the \
+         requested window's own document."
+    ))
 }
 
 /// One menu command for a background app, on the blocking pool.
@@ -796,6 +839,8 @@ struct BackgroundMenu<'a> {
     path: &'a mut [String],
     shortcut: Option<&'a Combo>,
     admission: &'a PressAdmission,
+    /// The last press on a menu level or the item in an opened menu.
+    last: MenuPress,
 }
 
 impl BackgroundMenu<'_> {
@@ -871,12 +916,13 @@ impl BackgroundMenu<'_> {
             // The press closes the menu; a disabled item or a failure leaves it
             // open on the user's screen.
             *menu_left_open =
-                close_opened_menu(&self.app, pid, &self.path[0], &before) != Some(true);
+                close_opened_menu(&self.app, pid, &self.path[0], &before, self.last) != Some(true);
         }
         if primed.is_some() {
             // The app still believes it is active; tell it otherwise so it does
             // not draw or route input as the front app behind the user's window.
-            std::thread::sleep(ENABLE_POLL);
+            // It must have handled the press first, which needs it active.
+            crate::ax::bindings::main_thread_turn(pid, ENABLE_POLL);
             defocus_if_still_background(pid, window_id);
         }
         result
@@ -964,9 +1010,11 @@ impl BackgroundMenu<'_> {
             // that still opens a menu, so a same-titled command that took
             // its place is never pressed, and only for the requested window.
             let mut opened = false;
+            let open = crate::windows::menu_window_ids(self.pid).unwrap_or_default();
             if is_menu {
                 let action = choose_action(&copy_action_names(*level), false);
                 self.require_context()?;
+                self.last = MenuPress::MayOpen;
                 opened = self.admission.admit(|| {
                     action.is_some_and(|action| perform_action(*level, action) == kAXErrorSuccess)
                 })?;
@@ -979,7 +1027,11 @@ impl BackgroundMenu<'_> {
                     "invoke_menu: path segment {depth} could not be opened in the background"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(80));
+            settle_opened_menu(self.pid, &open, || {
+                resolve_prefix(&self.app, &self.path[..=depth + 1], None)
+                    .is_ok_and(|next| copy_bool_attr(*next, "AXEnabled") != Some(false))
+            });
+            self.last = MenuPress::Settled;
         }
         let item = self.resolve()?;
         wait_until_enabled(*item);
@@ -989,13 +1041,16 @@ impl BackgroundMenu<'_> {
             return Ok(false);
         }
         self.check_shortcut(&item)?;
+        self.last = MenuPress::Closing;
         self.press(&item)?;
         Ok(true)
     }
 }
 
 unsafe fn wait_until_enabled(item: AXUIElementRef) {
-    poll_until(ENABLE_WAIT, ENABLE_POLL, || {
+    // An item that enables sends no notice of its own. The menu and window
+    // events that come with it wake the read; ENABLE_POLL covers the rest.
+    desktop().poll(Instant::now() + ENABLE_WAIT, ENABLE_POLL, || {
         (copy_bool_attr(item, "AXEnabled") != Some(false)).then_some(())
     });
 }
@@ -1075,6 +1130,7 @@ fn press_in_background(
             path,
             shortcut,
             admission,
+            last: MenuPress::Settled,
         };
         unsafe { menu.run(menu_left_open) }
     });
@@ -1088,7 +1144,7 @@ fn press_in_background(
         if posted {
             // The key records include the activation record; tell the app
             // it is not active, as the enablement path does.
-            std::thread::sleep(ENABLE_POLL);
+            crate::ax::bindings::main_thread_turn(pid, ENABLE_POLL);
             defocus_if_still_background(pid, window_id);
         }
     }
@@ -1112,7 +1168,7 @@ pub(super) async fn run_in_background(
     mut path: Vec<String>,
     request: MenuRequest,
     make_key: bool,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     let document = spawn_blocking(move || document_path_of_window(pid, window_id))
         .await
         .ok()
@@ -1139,11 +1195,11 @@ pub(super) async fn run_in_background(
     });
     let (outcome, menu_left_open, path) = match worker.await {
         Ok(done) => done,
-        Err(error) => return task_failed(error),
+        Err(error) => return Err(task_failed(error)),
     };
     let command = path.join(" > ");
     let preface = request.preface(&command);
-    let mut result = match (outcome, document) {
+    let result = match (outcome, document) {
         (Ok(PressedItem { is_save: true, .. }), Some(file)) => {
             let saved = file.clone();
             let written = spawn_blocking(move || {
@@ -1199,25 +1255,30 @@ pub(super) async fn run_in_background(
             Some(file),
         ) => save_by_script(pid, file, &preface, &command, &message).await,
         (Err(BackgroundPressError::Disabled { message, .. }), _) => {
-            background_unavailable(format!("{preface}{message}"))
+            Err(background_unavailable(format!("{preface}{message}")))
         }
         (Err(BackgroundPressError::UnboundWindow(context)), _) => {
-            refuse_unbound_window(pid, window_id, context).await
+            Err(refuse_unbound_window(pid, window_id, context).await)
         }
         (Err(BackgroundPressError::KeyNotConfirmed { .. }), _)
             if crate::input::skylight::windowserver_connection_invalid() =>
         {
-            super::windowserver_connection_refusal(pid, Some(window_id))
+            Err(super::windowserver_connection_refusal(pid, Some(window_id)))
         }
-        (Err(BackgroundPressError::KeyNotConfirmed { reason, key }), _) => {
-            window_not_key(pid, window_id, reason, Some("foreground"), key)
-        }
-        (Err(BackgroundPressError::Other(error)), _) => refusal(error),
+        (Err(BackgroundPressError::KeyNotConfirmed { reason, key }), _) => Err(window_not_key(
+            pid,
+            window_id,
+            reason,
+            Some("foreground"),
+            key,
+        )),
+        (Err(BackgroundPressError::Other(error)), _) => Err(refusal(error)),
     };
     if menu_left_open {
-        warn_menu_may_be_open(&mut result, &path[0]);
+        warn_menu_may_be_open(result, &path[0])
+    } else {
+        result
     }
-    result
 }
 
 /// Save `file` through its app's scripting interface: the app keeps its Save
@@ -1228,7 +1289,7 @@ async fn save_by_script(
     preface: &str,
     command: &str,
     message: &str,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     let app = crate::apps::get_app_name_for_pid(pid).unwrap_or_else(|| "the app".into());
     let (save_app, save_file) = (app.clone(), file.clone());
     let saved = spawn_blocking(move || {
@@ -1238,8 +1299,8 @@ async fn save_by_script(
     .await;
     let saved = match saved {
         Ok(Ok(saved)) => saved,
-        Ok(Err(refusal)) => return save_failure(preface, message, &app, &refusal),
-        Err(error) => return task_failed(error),
+        Ok(Err(refusal)) => return Err(save_failure(preface, message, &app, &refusal)),
+        Err(error) => return Err(task_failed(error)),
     };
     let file = file.display();
     let on_disk = if saved.file_written {
@@ -1268,24 +1329,23 @@ fn open_menu_warning(top: &str) -> String {
     )
 }
 
-/// Mark `result` of a call whose opened menu could not be confirmed closed,
-/// whatever it reports otherwise: the menu may still take the next input.
-/// The warning leads the first text block, which a successful action's
-/// public result carries as its summary; a refusal also gets
-/// `menu_may_be_open`, which `press_key` reads before falling back to keys.
-fn warn_menu_may_be_open(result: &mut ToolResult, top: &str) {
+/// Mark the result of a call whose opened menu could not be confirmed closed,
+/// whatever it reports otherwise: the menu may still take the next input. The
+/// warning leads the summary; a refusal also gets `menu_may_be_open`, which
+/// `press_key` reads before falling back to keys.
+fn warn_menu_may_be_open(
+    result: Result<DeliveryOutcome, Refusal>,
+    top: &str,
+) -> Result<DeliveryOutcome, Refusal> {
     let warning = open_menu_warning(top);
-    match result.content.first_mut() {
-        Some(Content::Text { text, .. }) => *text = format!("{warning} {text}"),
-        _ => result.content.insert(0, Content::text(warning)),
-    }
-    if result.action_record.is_none() {
-        let data = result
-            .structured_content
-            .get_or_insert_with(|| serde_json::json!({}));
-        if data.is_object() {
-            data["menu_may_be_open"] = serde_json::json!(true);
+    match result {
+        Ok(mut outcome) => {
+            outcome.summary = format!("{warning} {}", outcome.summary);
+            Ok(outcome)
         }
+        Err(refusal) => Err(refusal
+            .reworded(|detail| format!("{warning} {detail}"))
+            .with("menu_may_be_open", true)),
     }
 }
 
@@ -1294,42 +1354,28 @@ fn background_success(
     effect: ActionEffect,
     transport: ActionTransport,
     detail: &str,
-) -> ToolResult {
-    let delivery = (RequestedDelivery::Background, ActualDelivery::Background);
-    dispatched(text, delivery, effect, transport, detail)
-}
-
-fn dispatched(
-    text: String,
-    (requested, actual): (RequestedDelivery, ActualDelivery),
-    effect: ActionEffect,
-    transport: ActionTransport,
-    detail: &str,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     // A confirmed result rests on a readback of the effect (the file on disk
     // or the app's own saved state), not on the AX return code.
-    let kind = if matches!(effect, ActionEffect::Confirmed) {
+    let kind = if effect == ActionEffect::Confirmed {
         EvidenceKind::ValueReadback
     } else {
         EvidenceKind::NativeApiResult
     };
-    ToolResult::text(text).with_action_record(
-        ActionExecutionRecord::builder(effect, transport, requested)
-            .actual_delivery(actual)
-            .evidence(ActionEvidence {
-                kind,
-                detail: detail.into(),
-            })
-            .build()
-            .expect("invoke_menu record is valid"),
+    Ok(
+        DeliveryOutcome::sent(transport, ActualDelivery::Background, text)
+            .effect(effect)
+            .evidence(kind, detail),
     )
 }
 
-fn task_failed(error: tokio::task::JoinError) -> ToolResult {
+fn task_failed(error: tokio::task::JoinError) -> Refusal {
     refusal(format!("invoke_menu: blocking task failed: {error}"))
 }
 
-pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult {
+pub(super) async fn menu(
+    menu: cua_driver_core::os_backend::Menu,
+) -> Result<DeliveryOutcome, Refusal> {
     let cua_driver_core::os_backend::Menu {
         pid,
         window_id,
@@ -1338,19 +1384,16 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
         ..
     } = menu;
     let Ok(pid) = i32::try_from(pid) else {
-        return refusal("invoke_menu: pid is out of range".into());
+        return Err(refusal("invoke_menu: pid is out of range"));
     };
-    if let Err(refusal) = crate::security_prompt::refuse_pid(prompt, pid) {
-        return refusal;
-    }
+    crate::security_prompt::refuse_pid(prompt, pid)?;
     let Ok(window_id) = u32::try_from(window_id) else {
-        return refusal("invoke_menu: window_id is out of range".into());
+        return Err(refusal("invoke_menu: window_id is out of range"));
     };
     if crate::windows::describe_window(window_id).is_none_or(|w| w.pid != pid) {
-        return refusal(
-            "invoke_menu: window_id does not belong to pid; call list_windows for a current pair"
-                .into(),
-        );
+        return Err(refusal(
+            "invoke_menu: window_id does not belong to pid; call list_windows for a current pair",
+        ));
     }
 
     // A background target: invoke the item without activating the app or
@@ -1372,15 +1415,19 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
         }
     }
     match spawn_blocking(move || invoke_in_foreground(pid, window_id, &path)).await {
-        Ok(Ok(())) => dispatched(
-            "Resolved the live native menu path and dispatched its final accessibility action; verify the command's semantic effect from fresh state.".into(),
-            (RequestedDelivery::Foreground, ActualDelivery::Foreground),
-            ActionEffect::Unverifiable,
+        Ok(Ok(())) => Ok(DeliveryOutcome::sent(
             ActionTransport::MacosAxAction,
+            ActualDelivery::Foreground,
+            "Resolved the live native menu path and dispatched its final \
+                accessibility action; verify the command's semantic effect from fresh \
+                state.",
+        )
+        .evidence(
+            EvidenceKind::NativeApiResult,
             "Every menu hop resolved uniquely and AX accepted the final action",
-        ),
-        Ok(Err(error)) => refusal(error),
-        Err(error) => task_failed(error),
+        )),
+        Ok(Err(error)) => Err(refusal(error)),
+        Err(error) => Err(task_failed(error)),
     }
 }
 
@@ -1411,6 +1458,17 @@ fn invoke_in_foreground(pid: i32, window_id: u32, path: &[String]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_is_cancelled_only_after_the_last_press_could_not_change_it_any_more() {
+        for open in [0, 2] {
+            assert!(MenuPress::Settled.led_to(open));
+        }
+        assert!(!MenuPress::MayOpen.led_to(0), "it can still open");
+        assert!(MenuPress::MayOpen.led_to(1));
+        assert!(!MenuPress::Closing.led_to(1), "the choice still closes it");
+        assert!(MenuPress::Closing.led_to(0));
+    }
 
     /// Issue #4635: a frontmost app's window on another Space must not be
     /// raised (that switches the user's Space), so its menu goes through the
@@ -1454,7 +1512,7 @@ mod tests {
     #[test]
     fn a_window_refused_under_its_sheet_names_the_sheet_for_a_background_retry() {
         let result = unbound_menu_window(42, 91, context(sheet(102, 91), Some(91)), false);
-        let data = result.structured_content.unwrap();
+        let data = result.fields();
         assert_eq!(data["code"], "window_not_key");
         assert_eq!(data["window_id"], 91);
         assert_eq!(data["key_window_id"], 102);
@@ -1604,8 +1662,7 @@ mod tests {
     #[test]
     fn unbound_menu_refuses_before_dispatch_with_the_exact_target() {
         let result = unbound_menu_window(42, 7, context(window(8), None), false);
-        assert_eq!(result.is_error, Some(true));
-        let data = result.structured_content.unwrap();
+        let data = result.fields();
         assert_eq!(data["code"], "window_not_key");
         assert_eq!(data["effect"], "refused");
         assert_eq!(data["pid"], 42);
@@ -1622,7 +1679,7 @@ mod tests {
     #[test]
     fn unbound_menu_names_blocking_attached_sheet_only_when_verified() {
         let blocked = unbound_menu_window(42, 91, context(sheet(102, 91), Some(91)), false);
-        let data = blocked.structured_content.as_ref().unwrap();
+        let data = blocked.fields();
         assert_eq!(data["code"], "window_not_key");
         assert_eq!(data["key_window_id"], 102);
         let reason = data["reason"].as_str().unwrap();
@@ -1633,7 +1690,7 @@ mod tests {
         );
 
         let unrelated = unbound_menu_window(42, 102, context(window(102), Some(91)), false);
-        let data = unrelated.structured_content.as_ref().unwrap();
+        let data = unrelated.fields();
         assert_eq!(data["code"], "window_not_key");
         assert!(data.get("key_window_id").is_none());
         assert!(!data["reason"].as_str().unwrap().contains("attached sheet"));
@@ -1642,49 +1699,39 @@ mod tests {
     #[test]
     fn unbound_menu_names_the_key_window_for_a_background_retry() {
         let result = unbound_menu_window(42, 7, context(window(8), Some(8)), false);
-        let data = result.structured_content.as_ref().unwrap();
+        let data = result.fields();
         assert_eq!(data["code"], "window_not_key");
         assert_eq!(data["key_window_id"], 8);
-        let text: String = result
-            .content
-            .iter()
-            .filter_map(|content| serde_json::to_value(content).ok())
-            .filter_map(|value| value["text"].as_str().map(str::to_owned))
-            .collect();
+        let text =
+            serde_json::to_string(&cua_driver_core::protocol::ToolResult::from(result).content)
+                .unwrap();
         assert!(text.contains("retry in the background with window_id 8"));
     }
 
     #[test]
     fn a_menu_left_open_is_flagged_on_every_result() {
-        let leads_with_warning = |result: &ToolResult, rest: &str| {
-            let first = serde_json::to_value(&result.content[0]).unwrap();
-            let text = first["text"].as_str().unwrap();
+        let leads_with_warning = |text: &str, rest: &str| {
             assert!(text.starts_with("The Window menu this call opened may still be open"));
             assert!(text.contains(rest), "{text}");
         };
-        for mut result in [
+        for refused in [
             background_unavailable("invoke_menu: path segment 2 is disabled".into()),
-            refusal("invoke_menu: failed".into()),
+            refusal("invoke_menu: failed"),
         ] {
-            warn_menu_may_be_open(&mut result, "Window");
-            assert_eq!(
-                result.structured_content.as_ref().unwrap()["menu_may_be_open"],
-                true
-            );
-            leads_with_warning(&result, "invoke_menu:");
+            let refused = warn_menu_may_be_open(Err(refused), "Window").unwrap_err();
+            assert_eq!(refused.fields()["menu_may_be_open"], true);
+            leads_with_warning(&refused.to_string(), "invoke_menu:");
         }
-        // A success: the public result is rebuilt from the action record and
-        // carries only the first text block, so the outcome and the warning
-        // share it.
-        let mut saved = background_success(
+        // The public result carries only the first text block, so the outcome
+        // and the warning share it.
+        let saved = background_success(
             "Saved the document.".into(),
             ActionEffect::Confirmed,
             ActionTransport::MacosAppleEvent,
             "The app's scripting interface reported the document saved",
         );
-        warn_menu_may_be_open(&mut saved, "Window");
-        assert_eq!(saved.content.len(), 1);
-        leads_with_warning(&saved, "Saved the document.");
+        let saved = warn_menu_may_be_open(saved, "Window").unwrap();
+        leads_with_warning(&saved.summary, "Saved the document.");
     }
 
     #[test]
@@ -1692,11 +1739,7 @@ mod tests {
         // The requested window is the focused one but was not confirmed key:
         // retrying with the same id would not help.
         let result = unbound_menu_window(42, 8, context(window(8), Some(8)), false);
-        assert!(result
-            .structured_content
-            .unwrap()
-            .get("key_window_id")
-            .is_none());
+        assert!(result.fields().get("key_window_id").is_none());
     }
 
     /// Issue #4635: an off-Space window whose sibling holds the menu context
@@ -1705,8 +1748,7 @@ mod tests {
     #[test]
     fn an_unbound_off_space_window_is_refused_with_the_space_named() {
         let result = unbound_menu_window(42, 7, context(window(8), Some(8)), true);
-        assert_eq!(result.is_error, Some(true));
-        let data = result.structured_content.unwrap();
+        let data = result.fields();
         assert_eq!(data["code"], "window_not_key");
         assert_eq!(data["window_id"], 7);
         assert!(data.get("escalation").is_none());
@@ -1730,17 +1772,14 @@ mod tests {
                 &refusal,
             )
         };
-        let text = |result: &ToolResult| match &result.content[0] {
-            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
-            _ => panic!("a text reply"),
-        };
         for code in ["save_unconfirmed", "automation_timeout"] {
             let result = failure(code);
-            let reply = text(&result);
-            assert_eq!(result.is_error, Some(true));
-            assert!(!text(&result).contains("invoke_menu does not activate a background app"));
-            assert!(text(&result).contains("outcome is unknown"));
-            let data = result.structured_content.expect("structured result");
+            let reply = result.to_string();
+            assert!(!result
+                .to_string()
+                .contains("invoke_menu does not activate a background app"));
+            assert!(result.to_string().contains("outcome is unknown"));
+            let data = result.fields();
             assert_ne!(data["code"], "background_unavailable", "{code}");
             assert_eq!(data["effect"], "indeterminate");
             assert_eq!(data["retryable"], false);
@@ -1756,15 +1795,15 @@ mod tests {
         }
         for code in ["automation_failed", "automation_denied"] {
             let result = failure(code);
-            assert!(text(&result).contains("invoke_menu does not activate a background app"));
-            let data = result.structured_content.expect("structured refusal");
+            assert!(result
+                .to_string()
+                .contains("invoke_menu does not activate a background app"));
+            let data = result.fields();
             assert_eq!(data["code"], "background_unavailable", "{code}");
             assert_eq!(data["effect"], "refused");
         }
-        let consent = failure("automation_consent_required")
-            .structured_content
-            .expect("structured refusal");
-        assert_eq!(consent["code"], "automation_consent_required");
+        let consent = failure("automation_consent_required");
+        assert_eq!(consent.code(), Some("automation_consent_required"));
     }
 
     #[test]
@@ -1792,10 +1831,6 @@ mod tests {
                 &refusal,
             )
         };
-        let text = |result: &ToolResult| match &result.content[0] {
-            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
-            _ => panic!("a text reply"),
-        };
         for (before, after, refused) in [
             (NeedsConsent, NeedsConsent, true),
             (NeedsConsent, Denied, true),
@@ -1806,8 +1841,8 @@ mod tests {
             (Unknown(-50), NeedsConsent, false),
         ] {
             let result = timed_out(before, after);
-            let reply = text(&result);
-            let data = result.structured_content.expect("structured result");
+            let reply = result.to_string();
+            let data = result.fields();
             let case = format!("{before:?} then {after:?}");
             assert_eq!(
                 reply.contains("invoke_menu does not activate a background app"),
@@ -1824,7 +1859,7 @@ mod tests {
                 assert!(!reply.contains("prompt may be waiting"), "{case}: {reply}");
             }
         }
-        let declined = text(&timed_out(NeedsConsent, Denied));
+        let declined = timed_out(NeedsConsent, Denied).to_string();
         assert!(
             declined.contains("the user declined Automation for TextEdit"),
             "{declined}"
@@ -1833,7 +1868,7 @@ mod tests {
             !declined.contains("still has no Automation permission"),
             "{declined}"
         );
-        let pending = text(&timed_out(NeedsConsent, NeedsConsent));
+        let pending = timed_out(NeedsConsent, NeedsConsent).to_string();
         assert!(
             pending.contains("consent prompt may be waiting"),
             "{pending}"
@@ -1843,8 +1878,7 @@ mod tests {
     #[test]
     fn a_background_menu_refusal_names_the_code_and_the_route() {
         let result = background_unavailable("invoke_menu: path segment 1 is disabled".into());
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.expect("structured refusal");
+        let structured = result.fields();
         assert_eq!(structured["code"], "background_unavailable");
         let message = structured["refusal"]["message"].as_str().unwrap();
         assert!(message.contains("does not activate a background app"));
@@ -1853,8 +1887,7 @@ mod tests {
         assert!(message.contains("A background hotkey does not help"));
         let reason = "hotkey cmd+s: Grant TextEdit access in System Settings > Privacy & Security > Automation";
         let result = structured_refusal("automation_consent_required", reason.into());
-        assert_eq!(result.is_error, Some(true));
-        let data = result.structured_content.unwrap();
+        let data = result.fields();
         assert_eq!(data["code"], "automation_consent_required");
         assert_eq!(data["effect"], "refused");
         assert_eq!(data["refusal"]["code"], "automation_consent_required");

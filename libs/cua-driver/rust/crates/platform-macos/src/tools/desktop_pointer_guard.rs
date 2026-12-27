@@ -6,7 +6,7 @@
 use crate::windows::{on_screen_descriptions, WindowDescription};
 use cua_driver_core::{
     desktop_pointer::{self, WindowUnderPoint},
-    protocol::ToolResult,
+    os_backend::Refusal,
 };
 
 /// Topmost ordinary (layer 0, on-screen) window containing the desktop point
@@ -44,31 +44,15 @@ fn window_under_point(
     })
 }
 
+/// [`desktop_pointer::check`] with the captured all-layer on-screen window
+/// list, so the caller can reuse it immediately for prompt protection with no
+/// intervening sleep, warp, or event dispatch.
 pub(crate) async fn check(
     tool: &'static str,
     call: &cua_driver_core::call::Call,
     points: Vec<(f64, f64)>,
-) -> Option<ToolResult> {
+) -> Result<Option<Vec<WindowDescription>>, Refusal> {
     desktop_pointer::check(
-        tool,
-        points,
-        call.delivery,
-        crate::apps::frontmost_pid,
-        on_screen_descriptions,
-        |windows, point| window_under_point(windows, point),
-    )
-    .await
-}
-
-/// Like [`check`], returning the captured all-layer on-screen window list when
-/// admitted so the caller can reuse it immediately for prompt protection with
-/// no intervening sleep, warp, or event dispatch.
-pub(crate) async fn check_keeping_windows(
-    tool: &'static str,
-    call: &cua_driver_core::call::Call,
-    points: Vec<(f64, f64)>,
-) -> Result<Option<Vec<WindowDescription>>, ToolResult> {
-    desktop_pointer::check_keeping_windows(
         tool,
         points,
         call.delivery,

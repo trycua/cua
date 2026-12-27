@@ -7,6 +7,7 @@
 
 use crate::{
     background_input::refusal_codes,
+    os_backend::Refusal,
     protocol::ToolResult,
     tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
 };
@@ -115,30 +116,9 @@ pub fn scope_for_args(args: &Value) -> LockScope {
     }
 }
 
-fn screen_locked_result(message: String) -> ToolResult {
-    let hint = "The Linux session screen is locked, so nothing was sent. Unlock the session and \
-                retry; do not retry with foreground delivery while locked.";
-    let structured = json!({
-        "code": SCREEN_LOCKED_CODE,
-        "effect": "refused",
-        "reason": message,
-        "detail": message,
-        "hint": hint,
-    });
-    ToolResult::error(message).with_structured(structured)
-}
-
-fn lock_unknown_result(message: String) -> ToolResult {
-    let hint = "The Linux session's lock state could not be confirmed unlocked, so nothing was \
-                sent. Confirm the session is unlocked and retry.";
-    let structured = json!({
-        "code": "foreground_unavailable",
-        "effect": "none",
-        "reason": message,
-        "detail": message,
-        "hint": hint,
-    });
-    ToolResult::error(message).with_structured(structured)
+fn lock_refusal(code: &'static str, effect: &str, message: &str, hint: &str) -> Refusal {
+    let evidence = json!({"effect": effect, "reason": message, "detail": message, "hint": hint});
+    Refusal::other(code, message.to_owned(), evidence)
 }
 
 fn is_screen_locked_message(text: &str) -> bool {
@@ -220,32 +200,32 @@ pub fn publish_or_withhold_locked_screenshot<T>(
     }
 }
 
-/// Convert a lock-refusal error string into a structured [`ToolResult`], or
-/// return `None` if `text` is not a screen-lock refusal.
-pub fn refusal_from_message(text: &str) -> Option<ToolResult> {
+/// The refusal a lock-refusal error string stands for, or `None` if `text` is
+/// not one.
+pub fn refusal_from_message(text: &str) -> Option<Refusal> {
     if is_screen_locked_message(text) {
-        return Some(screen_locked_result(text.to_owned()));
+        return Some(lock_refusal(
+            SCREEN_LOCKED_CODE,
+            "refused",
+            text,
+            "The Linux session screen is locked, so nothing was sent. Unlock the session and \
+             retry; do not retry with foreground delivery while locked.",
+        ));
     }
-    if text.starts_with(LOCK_UNKNOWN_PREFIX) {
-        return Some(lock_unknown_result(text.to_owned()));
-    }
-    None
+    text.starts_with(LOCK_UNKNOWN_PREFIX).then(|| {
+        lock_refusal(
+            "foreground_unavailable",
+            "none",
+            text,
+            "The Linux session's lock state could not be confirmed unlocked, so nothing was \
+             sent. Confirm the session is unlocked and retry.",
+        )
+    })
 }
 
-/// Convert a lock-refusal `anyhow::Error` into a structured [`ToolResult`].
-pub fn refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
-    refusal_from_message(&error.to_string())
-}
-
-fn check_admission(
-    scope: LockScope,
-    locked: &LockState,
-    focused: Option<bool>,
-) -> Option<ToolResult> {
-    let Err(error) = admit(scope, locked, focused) else {
-        return None;
-    };
-    Some(refusal_from_error(&error).unwrap_or_else(|| ToolResult::error(error.to_string())))
+/// The refusal a lock error stands for; any other error keeps its message.
+pub fn refusal_from_error(error: anyhow::Error) -> Refusal {
+    refusal_from_message(&error.to_string()).unwrap_or(Refusal::Failed(error))
 }
 
 /// Guard isolated input at tool entry, including nested script calls. `probe`
@@ -316,8 +296,8 @@ impl<T: Tool> Tool for ScreenLockGuardTool<T> {
                 .unwrap_or_else(|error| {
                     LockState::Unknown(format!("lock check task failed: {error}"))
                 });
-            if let Some(refusal) = check_admission(scope, &locked, None) {
-                return refusal;
+            if let Err(error) = admit(scope, &locked, None) {
+                return refusal_from_error(error).into();
             }
         }
         self.inner.invoke_recorded(args, click).await
@@ -406,18 +386,14 @@ mod tests {
     #[test]
     fn refusal_from_message_matches_only_lock_refusals() {
         let locked = refusal_from_message("screen_locked: active").unwrap();
-        assert_eq!(locked.is_error, Some(true));
-        let structured = locked.structured_content.unwrap();
+        let structured = locked.fields();
         assert_eq!(structured["code"], "screen_locked");
         assert_eq!(structured["effect"], "refused");
 
         let unknown =
             refusal_from_message("foreground_unavailable: the lock state is unknown (timeout)")
                 .unwrap();
-        assert_eq!(
-            unknown.structured_content.unwrap()["code"],
-            "foreground_unavailable"
-        );
+        assert_eq!(unknown.code(), Some("foreground_unavailable"));
 
         assert!(refusal_from_message("screen_locked_other: nope").is_none());
         assert!(refusal_from_message("foreground_unavailable: window lost focus").is_none());

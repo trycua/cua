@@ -504,15 +504,14 @@ pub(crate) fn prepare_background_pixel_click_with_focus(
             // current front process made the user's key window resign key, and
             // re-activating that process afterwards did not make the window key
             // again, so the user's typing was dropped until they clicked it.
-            let psn = super::skylight::activate_without_raise_with_psn(pid, wid);
-            let activated = psn.is_some();
-            // Match Swift's settle interval so AppKit updates its active/key-window
-            // routing before the mouseMoved + primer + target stream arrives.
-            if activated {
-                target_psn = psn;
-                sleep(Duration::from_millis(50));
-            }
-            activated
+            // AppKit updates its active/key-window routing before the mouseMoved
+            // + primer + target stream arrives.
+            target_psn = super::skylight::activate_without_raise_settled(
+                pid,
+                wid,
+                Duration::from_millis(50),
+            );
+            target_psn.is_some()
         },
     );
     (activated, target_psn)

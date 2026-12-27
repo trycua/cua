@@ -3,7 +3,10 @@
 
 use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::{
+    action_record::{ActionTransport, ActualDelivery},
+    os_backend::{DeliveryOutcome, Refusal},
+};
 use serde_json::json;
 
 #[cfg(test)]
@@ -11,7 +14,10 @@ use super::impl_::ToolState;
 use super::impl_::{bitmap_to_screen, pin_overlay_above, resolve_cursor_key, screenshot_scale};
 
 impl super::backend::Native {
-    pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
+    pub(super) async fn deliver_drag(
+        &self,
+        drag: cua_driver_core::os_backend::Drag,
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Drag {
             call,
             pid,
@@ -32,7 +38,7 @@ impl super::backend::Native {
                 (from_x as i32, from_y as i32, to_x as i32, to_y as i32);
             let hwnd = match crate::input::mouse::window_root_at_point(from_x, from_y) {
                 Ok(hwnd) => hwnd,
-                Err(error) => return ToolResult::error(error.to_string()),
+                Err(error) => return Err(Refusal::failed(error.to_string())),
             };
             let native_drag = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
@@ -57,43 +63,34 @@ impl super::backend::Native {
             );
             let (native_drag, ()) = tokio::join!(native_drag, visual_drag);
             return match native_drag {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y}) (scope:desktop)."
-                ))
-                .with_structured(json!({
-                    "scope": "desktop", "path": "SendInput",
-                    "from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y},
-                    "effect": "unverifiable"
-                })),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("desktop drag task failed: {error}")),
+                Ok(Ok(())) => Ok(DeliveryOutcome::untargeted(
+                    ActionTransport::WindowsSendInput,
+                    format!(
+                        "Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y}) (scope:desktop)."
+                    ),
+                )),
+                Ok(Err(error)) => Err(Refusal::failed(error.to_string())),
+                Err(error) => Err(Refusal::failed(format!(
+                    "desktop drag task failed: {error}"
+                ))),
             };
         };
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
-            return ToolResult::error(
+            return Err(Refusal::other(
+                "background_unavailable",
                 "drag modifiers require delivery_mode:\"foreground\" on Windows; posted \
                  messages and pen injection cannot carry live modifier-key state",
-            )
-            .with_structured(json!({
-                "code": "background_unavailable",
-                "effect": "refused",
-                "escalation": {
+                json!({"effect": "refused", "escalation": {
                     "recommended": "foreground",
                     "reason": "Windows modifier drags require SendInput so the target observes live modifier state"
-                }
-            }));
+                }}),
+            ));
         }
 
-        let ratio = match screenshot_scale(&self.state, &call, pid, window_id) {
-            Ok(scale) => scale,
-            Err(refusal) => return refusal,
-        };
+        let ratio = screenshot_scale(&self.state, &call, pid, window_id)?;
         let [(from_x, from_y), (to_x, to_y)] =
             cua_driver_core::os_backend::scale_points(points, ratio);
-        let hwnd = match super::impl_::input_window(pid, window_id).await {
-            Ok(hwnd) => hwnd,
-            Err(error) => return error,
-        };
+        let hwnd = super::impl_::input_window(pid, window_id).await?;
         // Compute screen-coord endpoints. Same correction as the click
         // tools — bitmap pixels are anchored to the DWM-frame top-left,
         // not the client area top-left (see `bitmap_to_screen` doc).
@@ -116,10 +113,10 @@ impl super::backend::Native {
                     .await
                     .unwrap_or(false);
             if is_winui3 {
-                return crate::input::delivery::background_unavailable_error(
+                return Err(crate::input::delivery::background_unavailable_error(
                     hwnd,
                     EventKind::MouseMove,
-                );
+                ));
             }
         }
 
@@ -139,7 +136,7 @@ impl super::backend::Native {
                 .cursor_registry
                 .aim(&cursor_key, sx_from as f64, sy_from as f64);
             if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
-                return refusal;
+                return Err(refusal);
             }
             self.state
                 .cursor_registry
@@ -164,17 +161,21 @@ impl super::backend::Native {
             );
             let (inj, ()) = tokio::join!(inj, visual_drag);
             return match inj {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent drag via synthetic-pen injection on pid {pid} \
+                Ok(Ok(())) => Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsTargetedInjection,
+                    ActualDelivery::Unknown,
+                    format!(
+                        "✅ Sent drag via synthetic-pen injection on pid {pid} \
                          from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                          (delivery_mode:background, PostMessage would have been dropped)."
+                    ),
                 )),
-                Ok(Err(e)) => crate::input::delivery::background_injection_error(
+                Ok(Err(e)) => Err(crate::input::delivery::background_injection_error(
                     hwnd,
                     EventKind::MouseMove,
                     &e,
-                ),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                )),
+                Err(e) => Err(Refusal::task(e)),
             };
         }
         // delivery_mode:"foreground" — SendInput-based drag. Required for WPF
@@ -214,13 +215,17 @@ impl super::backend::Native {
                 format!(" ({} button)", button)
             };
             return match send_result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent drag{button_suffix} via SendInput on pid {pid} \
+                Ok(Ok(())) => Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsSendInput,
+                    delivery,
+                    format!(
+                        "✅ Sent drag{button_suffix} via SendInput on pid {pid} \
                      from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                      in {duration_ms}ms / {steps} steps (delivery_mode:foreground)."
+                    ),
                 )),
-                Ok(Err(e)) => foreground_input_error(e, hwnd),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                Ok(Err(e)) => Err(foreground_input_error(e, hwnd)),
+                Err(e) => Err(Refusal::task(e)),
             };
         }
 
@@ -239,14 +244,16 @@ impl super::backend::Native {
         .ok()
         .flatten();
         if let Some(region) = nc_hit {
-            return crate::input::delivery::background_unavailable_error_with_cause(
-                hwnd,
-                EventKind::MouseMove,
-                format!(
-                    "the drag starts on the window's {region} (WM_NCHITTEST), and moving \
+            return Err(
+                crate::input::delivery::background_unavailable_error_with_cause(
+                    hwnd,
+                    EventKind::MouseMove,
+                    format!(
+                        "the drag starts on the window's {region} (WM_NCHITTEST), and moving \
                      or resizing a top-level window requires the OS interactive \
                      move/resize loop, which posted mouse messages cannot drive. \
                      Re-issue the same drag with delivery_mode:\"foreground\"."
+                    ),
                 ),
             );
         }
@@ -264,7 +271,7 @@ impl super::backend::Native {
             .cursor_registry
             .aim(&cursor_key, sx_from as f64, sy_from as f64);
         if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
-            return refusal;
+            return Err(refusal);
         }
         self.state
             .cursor_registry
@@ -303,16 +310,20 @@ impl super::backend::Native {
                 } else {
                     format!(" ({} button)", button)
                 };
-                ToolResult::text(format!(
-                    "✅ Posted drag{button_suffix} to pid {pid} \
+                Ok(DeliveryOutcome::sent(
+                    ActionTransport::WindowsTargetedInjection,
+                    ActualDelivery::Unknown,
+                    format!(
+                        "✅ Posted drag{button_suffix} to pid {pid} \
                      from window-pixel ({}, {}) → ({}, {}), \
                      screen ({sx_from}, {sy_from}) → ({sx_to}, {sy_to}) \
                      in {duration_ms}ms / {steps} steps.",
-                    from_x as i32, from_y as i32, to_x as i32, to_y as i32,
+                        from_x as i32, from_y as i32, to_x as i32, to_y as i32,
+                    ),
                 ))
             }
-            Ok(Err(e)) => ToolResult::error(e.to_string()),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+            Ok(Err(e)) => Err(Refusal::failed(e.to_string())),
+            Err(e) => Err(Refusal::task(e)),
         }
     }
 }

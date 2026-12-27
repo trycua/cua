@@ -20,7 +20,7 @@
 //! (`unrestricted` mode lifts the refusal).
 
 use cua_driver_core::{
-    protocol::ToolResult,
+    os_backend::Refusal,
     security_prompt::{self, AlertContent, PromptInput, PromptOwner},
 };
 
@@ -34,13 +34,13 @@ pub struct PromptProtected {
 }
 
 impl PromptProtected {
-    pub fn result(&self) -> ToolResult {
+    pub fn result(&self) -> Refusal {
         security_prompt::refusal(&self.owner)
     }
 }
 
 /// The refusal carried by a primitive's error, if that is why it failed.
-pub fn tool_result(error: &anyhow::Error) -> Option<ToolResult> {
+pub fn refusal(error: &anyhow::Error) -> Option<Refusal> {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<PromptProtected>())
@@ -50,7 +50,7 @@ pub fn tool_result(error: &anyhow::Error) -> Option<ToolResult> {
 /// Refuse input addressed to a window or element of `pid` when `pid` draws
 /// prompts. A UserNotificationCenter target is refused whenever one of its
 /// on-screen alerts asks for consent.
-pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), ToolResult> {
+pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), Refusal> {
     if input == PromptInput::Allow {
         return Ok(());
     }
@@ -546,14 +546,14 @@ mod tests {
             owner: "SecurityAgent".to_owned(),
         })
         .context("desktop click failed");
-        let result = tool_result(&error).expect("the refusal survives context");
-        let structured = result.structured_content.unwrap();
+        let result = refusal(&error).expect("the refusal survives context");
+        let structured = result.fields();
         assert_eq!(
             structured["refusal"]["code"],
             security_prompt::SECURITY_PROMPT_PROTECTED
         );
         assert_eq!(structured["refusal"]["owner"], "SecurityAgent");
-        assert!(tool_result(&anyhow::anyhow!("other failure")).is_none());
+        assert!(refusal(&anyhow::anyhow!("other failure")).is_none());
     }
 
     #[test]

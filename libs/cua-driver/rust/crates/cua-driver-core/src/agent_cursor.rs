@@ -265,7 +265,7 @@ pub enum OverlayUnavailableReason {
 }
 
 impl OverlayUnavailableReason {
-    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::protocol::ToolResult {
+    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::os_backend::Refusal {
         use cua_driver_contract::Platform::{Linux, Macos, Windows};
         use OverlayUnavailableReason::*;
         let (facility, system) = match platform {
@@ -450,9 +450,9 @@ pub fn cursor_overlay_unavailable(
     facility: &str,
     reason: OverlayUnavailableReason,
     message: impl Into<String>,
-) -> crate::protocol::ToolResult {
+) -> crate::os_backend::Refusal {
     let message = message.into();
-    crate::protocol::ToolResult::error(message.clone()).with_structured(serde_json::json!({
+    let fields = serde_json::json!({
         "status": "refused",
         "refusal": {
             "code": OVERLAY_FACILITY_UNAVAILABLE_CODE,
@@ -460,7 +460,8 @@ pub fn cursor_overlay_unavailable(
             "reason": reason.as_str(),
             "message": message,
         }
-    }))
+    });
+    crate::os_backend::Refusal::reported(message, fields)
 }
 
 #[cfg(test)]
@@ -633,8 +634,7 @@ mod tests {
             OverlayUnavailableReason::NoDisplay,
             "no active display",
         );
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.as_ref().unwrap();
+        let structured = result.fields().clone();
         assert_eq!(structured["status"], "refused");
         assert_eq!(
             structured["refusal"]["code"],
@@ -643,7 +643,8 @@ mod tests {
         assert_eq!(structured["refusal"]["facility"], "windows_cursor_overlay");
         assert_eq!(structured["refusal"]["reason"], "no_display");
         assert_eq!(structured["refusal"]["message"], "no active display");
-        assert!(cua_driver_contract::is_refusal_envelope(structured));
+        assert!(cua_driver_contract::is_refusal_envelope(&structured));
+        let result = crate::protocol::ToolResult::from(result);
         for tool in ["set_agent_cursor", "get_agent_cursor_state"] {
             let wire = serde_json::to_value(&result).unwrap();
             let checked = crate::mcp_result::conforming_tool_result(tool, wire);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::{protocol::ToolResult, tool::ToolDef};
+use cua_driver_core::{os_backend::Answer, tool::ToolDef};
 use serde_json::{json, Value};
 
 // ── check_permissions ─────────────────────────────────────────────────────────
@@ -18,7 +18,7 @@ pub(super) fn def() -> ToolDef {
     }
 }
 
-pub(super) async fn check_permissions(_args: Value) -> ToolResult {
+pub(super) async fn check_permissions(_args: Value) -> Answer {
     // Check X11 connectivity (required for window enumeration and input injection).
     let x11_ok = tokio::task::spawn_blocking(|| {
         x11rb::rust_connection::RustConnection::connect(None).is_ok()
@@ -67,8 +67,15 @@ pub(super) async fn check_permissions(_args: Value) -> ToolResult {
             "❌ requires X11"
         }
     );
-    ToolResult::text(status_text)
-        .with_structured(json!({ "x11": x11_ok, "wayland": wayland_display.is_some(), "wayland_enabled": wayland_enabled, "atspi": atspi_ok, "dbus_session_bus_address": dbus_address, "xsend_event": x11_ok }))
+    let facts = json!({
+        "x11": x11_ok,
+        "wayland": wayland_display.is_some(),
+        "wayland_enabled": wayland_enabled,
+        "atspi": atspi_ok,
+        "dbus_session_bus_address": dbus_address,
+        "xsend_event": x11_ok,
+    });
+    Answer::new(status_text, facts)
 }
 
 /// The `Wayland:` line for this session's `WAYLAND_DISPLAY`, where `enabled`
@@ -113,8 +120,7 @@ mod tests {
     async fn wayland_enabled_reports_the_route_the_session_takes() {
         const CHILD: &str = "CUA_TEST_CHECK_PERMISSIONS_WAYLAND";
         if let Ok(expected) = std::env::var(CHILD) {
-            let result = check_permissions(json!({})).await;
-            let state = result.structured_content.unwrap();
+            let state = check_permissions(json!({})).await.facts;
             assert_eq!(state["wayland_enabled"].to_string(), expected, "{state:?}");
             return;
         }

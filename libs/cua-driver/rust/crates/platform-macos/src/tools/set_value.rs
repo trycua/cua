@@ -14,31 +14,35 @@
 //! * **Everything else**: Write `AXValue` directly (sliders, steppers, search
 //!   fields whose `AXConfirm` is the commit, web inputs).
 
+use std::cell::RefCell;
+
 use cua_driver_contract::ActionCommit;
 use cua_driver_core::action_record::{
-    ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
-    EvidenceKind, RequestedDelivery,
+    ActionTransport, ActualDelivery, EscalationKind, EvidenceKind,
 };
 use cua_driver_core::desktop_state::DesktopMode;
-use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
+use cua_driver_core::typed_text::{probe_and_burst, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT};
+use serde_json::json;
 
 use crate::ax::bindings::{
     copy_action_names, copy_bool_attr, copy_number_attr, copy_string_attr, copy_url_attr,
     kAXErrorSuccess, perform_action, set_number_attr, set_range_attr, set_string_attr,
     AXUIElementRef, Ax,
 };
+use crate::events::{AxSignal, AxWait};
 use crate::key_focus_guard::KEY_FOCUS;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::pacing::{poll_until, poll_until_held};
 
 use super::action_common::run_guarded;
-use super::popup::{select_popup_option, PopupMenuWouldRaise};
+use super::popup::select_popup_option;
+use super::type_text::post_unicode_keys;
 
 impl super::backend::Native {
     pub(super) async fn deliver_set_value(
         &self,
         input: cua_driver_core::os_backend::Input<Self, String>,
-    ) -> ToolResult {
+    ) -> Result<DeliveryOutcome, Refusal> {
         let cua_driver_core::os_backend::Input {
             call,
             action: value,
@@ -57,7 +61,7 @@ impl super::backend::Native {
             unreachable!("set_value validates element_token")
         };
         let Ok(window_id) = u32::try_from(window_id) else {
-            return ToolResult::error("window_id is out of range for macOS.");
+            return Err(Refusal::failed("window_id is out of range for macOS."));
         };
         let element_ptr = element_guard.as_ptr();
 
@@ -68,16 +72,12 @@ impl super::backend::Native {
         let direct = DesktopMode::foreground();
         if !direct {
             let action = cua_driver_core::background_input::BackgroundAction::AxSemantic;
-            let gate =
-                super::gate_background_window_action(pid, window_id, Some(element_ptr), action);
-            if let Err(refusal) = gate.await {
-                return refusal;
-            }
+            super::gate_background_window_action(pid, window_id, Some(element_ptr), action).await?;
         }
         if let Some(refusal) =
             super::refuse_if_disabled(pid, window_id, &element_guard, "set_value", direct).await
         {
-            return refusal;
+            return Err(refusal);
         }
 
         // A file's name as Finder lists it takes an AXValue write and reads it
@@ -110,7 +110,7 @@ impl super::backend::Native {
         .flatten();
         match name_target {
             Some(NameTarget::Refuse(reason)) => {
-                return file_name_needs_rename(pid, window_id, reason)
+                return Err(file_name_needs_rename(pid, window_id, reason))
             }
             Some(NameTarget::FinderItem(path)) => {
                 let new_name = value.clone();
@@ -154,7 +154,7 @@ impl super::backend::Native {
         // the write may take it once focused.
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
-        let plan = match resolve_write_plan(
+        let plan = resolve_write_plan(
             pid,
             window_id,
             element_guard.clone(),
@@ -162,16 +162,11 @@ impl super::backend::Native {
             ax_echo_surface,
             host,
         )
-        .await
-        {
-            Ok(planned) => planned,
-            Err(refusal) => return refusal,
-        };
+        .await?;
 
         // Writes on popups and sliders can cause reflex activations in
         // Chromium-based apps, so they run guarded.
         let undone_before = KEY_FOCUS.undone();
-        let requested = value.clone();
         let mut windows = crate::windows::OnScreenWindows::default();
         let (result, changes) = run_guarded(
             Some(pid),
@@ -179,10 +174,7 @@ impl super::backend::Native {
             "set_value.AXValue",
             &mut windows,
             move || {
-                let _key_scope = match take_key_window(pid, window_id, &plan) {
-                    Ok(scope) => scope,
-                    Err(refusal) => return Ok(Err(refusal)),
-                };
+                let _key_scope = take_key_window(pid, window_id, &plan)?;
                 set_value_blocking(
                     element_guard.as_ptr(),
                     element_index,
@@ -192,61 +184,42 @@ impl super::backend::Native {
                     plan,
                     webkit_field,
                 )
-                .map(Ok)
             },
         )
         .await;
         let disturbance = disturbance_note(undone_before, KEY_FOCUS.undone());
 
-        match result {
-            Ok(Err(refusal)) => refusal,
-            Ok(Ok(outcome)) if outcome.not_applied && !ax_echo_surface => {
-                let vcl = crate::input::pointer_toolkit::detect(pid)
-                    == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl);
-                not_applied_result(element_index, vcl)
-            }
-            Ok(Ok(mut outcome)) => {
-                apply_surface_trust(&mut outcome, ax_echo_surface);
-                apply_verification_label(&mut outcome);
-                let committed = outcome.committed;
-                let mut msg = outcome.detail;
-                let verified = outcome.verified.unwrap_or(false);
-                let mut structured = serde_json::json!({
-                    "path": outcome.path,
-                    "verified": verified,
-                    "effect": if verified { "confirmed" } else { "unverifiable" },
-                });
-                if let Some(edited) = outcome.document_edited {
-                    structured["document_key_edit_sent"] = serde_json::json!(edited);
-                }
-                if let Some(committed) = committed {
-                    structured["committed"] = serde_json::json!(committed.as_wire());
-                }
-                if let Some(delivered) = outcome.delivered {
-                    structured["delivered_chars"] = serde_json::json!(delivered);
-                }
-                if outcome.type_select {
-                    structured["popup_route"] = serde_json::json!("type_select");
-                }
-                if let Some((note, report)) = disturbance {
-                    msg.push_str(note);
-                    structured["user_disturbance"] = report;
-                }
-                if ax_echo_surface {
-                    structured["escalation"] = serde_json::json!({
-                        "recommended": "px",
-                        "reason": "AXValue read-back is not trusted for web content. Verify \
-                                   through the renderer; use browser tools for a tab or \
-                                   manipulate the control through its pixel action."
-                    });
-                }
-                changes.result(msg, structured)
-            }
-            Err(e) => match e.downcast_ref::<PopupMenuWouldRaise>() {
-                Some(refused) => refused.refusal(pid, window_id, &requested),
-                None => ToolResult::error(format!("set_value failed: {e}")),
-            },
+        let mut outcome = result.map_err(|error| {
+            error
+                .downcast::<Refusal>()
+                .unwrap_or_else(|error| Refusal::failed(format!("set_value failed: {error}")))
+        })?;
+        if outcome.not_applied && !ax_echo_surface {
+            let vcl = crate::input::pointer_toolkit::detect(pid)
+                == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl);
+            return Err(not_applied(element_index, vcl));
         }
+        apply_surface_trust(&mut outcome, ax_echo_surface);
+        apply_verification_label(&mut outcome);
+        let transport = match outcome.typed {
+            Some(_) => super::event_transport(call.delivery),
+            None => ActionTransport::MacosAxValue,
+        };
+        let mut sent = DeliveryOutcome::sent(transport, call.delivery, outcome.detail);
+        sent.summary.push_str(disturbance);
+        sent.record.committed = outcome.committed;
+        sent.record.delivered_count = outcome.typed;
+        if outcome.verified == Some(true) {
+            sent = sent.verified(EvidenceKind::AccessibilityReadback, "");
+        }
+        if ax_echo_surface {
+            sent = sent.escalate(
+                EscalationKind::RetryWithPixelTarget,
+                "AXValue read-back is not trusted for web content. Verify through the renderer; \
+                 use browser tools for a tab or manipulate the control through its pixel action.",
+            );
+        }
+        Ok(changes.after(sent))
     }
 }
 
@@ -265,34 +238,28 @@ async fn calc_set_value(
     element_guard: crate::ax::snapshot::RetainedElement,
     target: super::calc_cell::CalcTarget,
     value: String,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     use super::calc_cell::CalcTarget;
     let (address, text) = match &target {
         CalcTarget::NameBox => match super::calc_cell::cell_address(&value) {
             Some(address) => (address, None),
             None => {
-                return ToolResult::error(format!(
+                return Err(Refusal::failed(format!(
                     "set_value on the Name Box takes one cell address such as H9; got {value:?}."
-                ))
+                )))
             }
         },
         CalcTarget::Cell { address } => {
             if !super::calc_cell::single_entry(&value) {
-                return ToolResult::error(CALC_MULTI_ENTRY);
+                return Err(Refusal::failed(CALC_MULTI_ENTRY));
             }
             (address.clone(), Some(value.clone()))
         }
     };
     if !DesktopMode::foreground() {
-        let gate = super::gate_background_window_action(pid, window_id, None, retype_action());
-        if let Err(refusal) = gate.await {
-            return refusal;
-        }
+        super::gate_background_window_action(pid, window_id, None, retype_action()).await?;
     }
-    let _key_scope = match super::acquire_key_scope(pid, Some(window_id), false).await {
-        Ok(scope) => scope,
-        Err(refusal) => return refusal,
-    };
+    let _key_scope = super::acquire_key_scope(pid, Some(window_id), false).await?;
     let typed_address = address.clone();
     let mut windows = crate::windows::OnScreenWindows::default();
     let (result, changes) = run_guarded(
@@ -303,27 +270,24 @@ async fn calc_set_value(
         move || {
             super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
             Ok(text.map(|text| unsafe {
-                super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)
+                super::calc_cell::read_back(pid, element_guard.as_ptr() as AXUIElementRef, &text)
             }))
         },
     )
     .await;
-    let shown = match result {
-        Ok(shown) => shown,
-        Err(error) => {
-            let message = format!(
-                "set_value on Calc {address} did not complete: {error}. Read the window before \
-                 retrying."
-            );
-            return ToolResult::error(&message).with_structured(serde_json::json!({
-                "code": "delivery_failed",
-                "message": message,
-                "path": "keys",
-                "cell": address,
-                "effect": "unverifiable",
-            }));
-        }
-    };
+    let shown = result.map_err(|error| {
+        let message = format!(
+            "set_value on Calc {address} did not complete: {error}. Read the window before \
+             retrying."
+        );
+        let fields = json!({
+            "message": message,
+            "path": "keys",
+            "cell": address,
+            "effect": "unverifiable",
+        });
+        Refusal::other("delivery_failed", message, fields)
+    })?;
     let (verified, detail) = match (&target, &shown) {
         (CalcTarget::NameBox, _) => (true, format!("✅ Went to {address} through the Name Box.")),
         (CalcTarget::Cell { .. }, Some(Some(shown))) => {
@@ -337,52 +301,19 @@ async fn calc_set_value(
             ),
         ),
     };
-    let mut structured = serde_json::json!({
-        "path": "keys",
-        "cell": address,
-        "verified": verified,
-        "effect": if verified { "confirmed" } else { "unverifiable" },
-    });
-    if let Some(Some(shown)) = shown {
-        structured["cell_value"] = serde_json::json!(shown);
-    }
-    changes
-        .result(detail, structured)
-        .with_action_record(calc_cell_record(verified))
-}
-
-/// The record of a background write, confirmed by the read-back `detail` when
-/// `verified`.
-fn background_record(
-    verified: bool,
-    transport: ActionTransport,
-    kind: EvidenceKind,
-    detail: &str,
-) -> ActionExecutionRecord {
-    let effect = if verified {
-        ActionEffect::Confirmed
-    } else {
-        ActionEffect::Unverifiable
-    };
-    let mut record =
-        ActionExecutionRecord::builder(effect, transport, RequestedDelivery::Background)
-            .actual_delivery(ActualDelivery::Background);
-    if verified {
-        record = record.evidence(ActionEvidence {
-            kind,
-            detail: detail.into(),
-        });
-    }
-    record.build().expect("set_value record is valid")
-}
-
-fn calc_cell_record(verified: bool) -> ActionExecutionRecord {
-    background_record(
-        verified,
+    let sent = DeliveryOutcome::sent(
         ActionTransport::MacosCgEventPid,
-        EvidenceKind::AccessibilityReadback,
-        "the Name Box shows the address and the cell reads the value",
-    )
+        ActualDelivery::Background,
+        detail,
+    );
+    Ok(changes.after(if verified {
+        sent.verified(
+            EvidenceKind::AccessibilityReadback,
+            "the Name Box shows the address and the cell reads the value",
+        )
+    } else {
+        sent
+    }))
 }
 
 /// What the caller is told when the app raised its window over the user's, or
@@ -392,13 +323,11 @@ fn calc_cell_record(verified: bool) -> ActionExecutionRecord {
 fn disturbance_note(
     before: cua_driver_core::desktop_state::Undone,
     after: cua_driver_core::desktop_state::Undone,
-) -> Option<(&'static str, serde_json::Value)> {
+) -> &'static str {
     let raised = after.raises > before.raises;
     let activated = after.activations > before.activations;
-    if !raised && !activated {
-        return None;
-    }
-    let note = match (raised, activated) {
+    match (raised, activated) {
+        (false, false) => "",
         (true, false) => {
             " Note: the app brought its window above the user's window during this call; \
              Cua Driver put the user's window back on top."
@@ -407,19 +336,11 @@ fn disturbance_note(
             " Note: the app made itself the active app during this call; Cua Driver made the \
              user's app active again."
         }
-        _ => {
+        (true, true) => {
             " Note: the app came to the front during this call; Cua Driver put the user's \
              window back on top and made their app active again."
         }
-    };
-    Some((
-        note,
-        serde_json::json!({
-            "window_raised": raised,
-            "app_activated": activated,
-            "restored": true,
-        }),
-    ))
+    }
 }
 
 // ── File name cells ──────────────────────────────────────────────────────────
@@ -476,16 +397,6 @@ enum NameTarget {
     Refuse(&'static str),
 }
 
-/// A rename read back from disk: the new name is listed, the old one gone.
-fn rename_record() -> ActionExecutionRecord {
-    background_record(
-        true,
-        ActionTransport::MacosAppleEvent,
-        EvidenceKind::ValueReadback,
-        "The folder on disk lists the new name and not the old one",
-    )
-}
-
 fn finder_rename_result(
     pid: i32,
     window_id: u32,
@@ -495,34 +406,39 @@ fn finder_rename_result(
         Result<std::path::PathBuf, crate::apple_events::ScriptRefusal>,
         tokio::task::JoinError,
     >,
-) -> ToolResult {
+) -> Result<DeliveryOutcome, Refusal> {
     let old_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    match renamed {
-        Ok(Ok(new_path)) => ToolResult::text(format!(
+    let renamed = renamed
+        .map_err(|error| Refusal::failed(format!("set_value rename task failed: {error}")))?;
+    let refusal = match renamed {
+        Ok(new_path) => {
+            return Ok(DeliveryOutcome::sent(
+                ActionTransport::MacosAppleEvent,
+                ActualDelivery::Background,
+                format!(
             "✅ Renamed \"{old_name}\" to \"{new_name}\" through Finder's scripting interface, \
              with Finder left in the background (not activated). Verified on disk: {} exists \
              and the old name is gone. Take a fresh get_window_state before addressing the \
              item again.",
             new_path.display()
-        ))
-        .with_structured(serde_json::json!({
-            "path": "apple_events",
-            "verified": true,
-            "effect": "confirmed",
-            "renamed_from": path.display().to_string(),
-            "renamed_to": new_path.display().to_string(),
-        }))
-        .with_action_record(rename_record()),
-        Ok(Err(refusal)) => {
-            let code = if refusal.code == "automation_consent_required" {
-                refusal.code
-            } else {
-                FILE_NAME_NEEDS_RENAME
-            };
-            let (effect, message) = match refusal.code {
+        ),
+            )
+            .verified(
+                EvidenceKind::ValueReadback,
+                "The folder on disk lists the new name and not the old one",
+            ))
+        }
+        Err(refusal) => refusal,
+    };
+    let code = if refusal.code == "automation_consent_required" {
+        refusal.code
+    } else {
+        FILE_NAME_NEEDS_RENAME
+    };
+    let (effect, message) = match refusal.code {
                 "automation_timeout" | "rename_unconfirmed" => (
                     "indeterminate",
                     format!(
@@ -541,18 +457,18 @@ fn finder_rename_result(
                     ),
                 ),
             };
-            ToolResult::error(message).with_structured(serde_json::json!({
-                "code": code,
-                "effect": effect,
-                "path": "apple_events",
-                "pid": pid,
-                "window_id": window_id,
-                "reason": refusal.reason,
-                "cause": refusal.code,
-            }))
-        }
-        Err(error) => ToolResult::error(format!("set_value rename task failed: {error}")),
-    }
+    Err(Refusal::other(
+        code,
+        message,
+        json!({
+            "effect": effect,
+            "path": "apple_events",
+            "pid": pid,
+            "window_id": window_id,
+            "reason": refusal.reason,
+            "cause": refusal.code,
+        }),
+    ))
 }
 
 const LIST_RENAME_ROUTE: &str = "This is a file's name as the list shows it. Writing its AXValue \
@@ -572,18 +488,18 @@ const GET_INFO_RENAME_ROUTE: &str = "This is the Name & Extension field of Finde
     confirmation in a dialog first. Then check the new name in a fresh listing of the folder; \
     this window's title changes with it.";
 
-fn file_name_needs_rename(pid: i32, window_id: u32, reason: &str) -> ToolResult {
-    ToolResult::error(format!(
-        "set_value refused ({FILE_NAME_NEEDS_RENAME}): {reason}"
-    ))
-    .with_structured(serde_json::json!({
-        "code": FILE_NAME_NEEDS_RENAME,
-        "effect": "refused",
-        "path": "ax",
-        "pid": pid,
-        "window_id": window_id,
-        "reason": reason,
-    }))
+fn file_name_needs_rename(pid: i32, window_id: u32, reason: &str) -> Refusal {
+    Refusal::other(
+        FILE_NAME_NEEDS_RENAME,
+        format!("set_value refused ({FILE_NAME_NEEDS_RENAME}): {reason}"),
+        json!({
+            "effect": "refused",
+            "path": "ax",
+            "pid": pid,
+            "window_id": window_id,
+            "reason": reason,
+        }),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -654,7 +570,9 @@ const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
 /// How long focus must hold to count before [`FOCUS_SETTLE`] is over. One read
 /// can precede AppKit putting the remembered first responder back.
 const FOCUS_HOLD: std::time::Duration = std::time::Duration::from_millis(15);
-const READ_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+/// How long the written value must hold once the edit is known to have ended.
+/// A binding can put the old value back a run loop turn or two later.
+const COMMIT_HOLD: std::time::Duration = std::time::Duration::from_millis(30);
 
 pub(super) fn is_binding_target_role(role: &str, subrole: &str) -> bool {
     role == "AXTextField" && !matches!(subrole, "AXSearchField" | "AXSecureTextField")
@@ -702,7 +620,7 @@ async fn resolve_write_plan(
     value: &str,
     ax_echo_surface: bool,
     host: TextFieldHost,
-) -> Result<WritePlan, ToolResult> {
+) -> Result<WritePlan, Refusal> {
     let element_ptr = element_guard.as_ptr();
     if ax_echo_surface {
         return Ok(WritePlan::Unprovable(
@@ -752,7 +670,7 @@ fn take_key_window(
     pid: i32,
     window_id: u32,
     plan: &WritePlan,
-) -> Result<Option<crate::input::skylight::WindowKeyScope>, ToolResult> {
+) -> Result<Option<crate::input::skylight::WindowKeyScope>, Refusal> {
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
         return Ok(None);
     }
@@ -773,15 +691,21 @@ fn take_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
     let focused = || crate::input::ax_actions::is_element_focused(pid, element_ptr);
     focused()
         || (0..2).any(|_| {
+            let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
             let _ = crate::input::ax_actions::focus_element(element_ptr);
-            focus_settled(FOCUS_SETTLE, focused)
+            focus_settled(&wait, FOCUS_SETTLE, focused)
         })
 }
 
-/// Whether the field has focus: as soon as it held for [`FOCUS_HOLD`], or by
-/// one last read once `timeout` is over.
-fn focus_settled(timeout: std::time::Duration, mut focused: impl FnMut() -> bool) -> bool {
-    poll_until_held(timeout, READ_POLL, FOCUS_HOLD, &mut focused) || focused()
+/// Whether the field has focus: as soon as the app announced a focus change
+/// and it still held, once it held for [`FOCUS_HOLD`], or by one last read
+/// when `timeout` is over.
+fn focus_settled(
+    wait: &AxWait,
+    timeout: std::time::Duration,
+    mut focused: impl FnMut() -> bool,
+) -> bool {
+    wait.until_held(timeout, FOCUS_HOLD, &mut focused) || focused()
 }
 
 /// True only when the app's focused element is readable and is another
@@ -792,7 +716,7 @@ fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
     focused.is_some() && focused != element
 }
 
-/// How long one typed character may take to show in the field.
+/// How long one key press may take to show in the field.
 const KEY_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Whether the old text must be deleted before `value` is typed over it:
@@ -809,9 +733,15 @@ fn needs_clear_first(current: &str, value: &str) -> bool {
     }
 }
 
-/// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`].
-fn await_value(element: AXUIElementRef, expected: &str) -> bool {
-    poll_until(KEY_CONFIRM_TIMEOUT, READ_POLL, || {
+/// Whether the field shows `expected` within `cap`. `wait` was armed for its
+/// value before the keys went out.
+fn await_value(
+    wait: &AxWait,
+    element: AXUIElementRef,
+    expected: &str,
+    cap: std::time::Duration,
+) -> bool {
+    wait.until(cap, |_| {
         (unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected)).then_some(())
     })
     .is_some()
@@ -839,12 +769,13 @@ impl std::error::Error for NoKeyLanded {}
 /// takes the whole window: nothing tells a slow app from a field that never
 /// sees the key, and the late key would be added to the AXValue fallback.
 fn first_key_never_landed(
+    wait: &AxWait,
     timeout: std::time::Duration,
     baseline: &str,
     mut read: impl FnMut() -> Option<String>,
 ) -> bool {
     let mut last = None;
-    let changed = poll_until(timeout, READ_POLL, || {
+    let changed = wait.until(timeout, |_| {
         last = read();
         last.as_deref()
             .is_some_and(|value| value != baseline)
@@ -853,14 +784,12 @@ fn first_key_never_landed(
     changed.is_none() && last.as_deref() == Some(baseline)
 }
 
-/// Type `value` into the focused, empty field one character at a time. Each
-/// character goes out only while the field still takes the keys (checked
-/// without refocusing) and only after the field shows everything typed before
-/// it. Starting empty, each key changes the value, so a key the app has not
-/// handled yet is never taken as delivered, and neither a field that
-/// auto-advances nor a slow app can pass text to another control. Stops with
-/// an error naming how much went out.
-fn type_confirmed(
+/// Type a non-empty `value` over the selected text of the focused field: one
+/// key that proves the field takes them, then the rest at once (see
+/// [`probe_and_burst`]). Focus is checked before each of the two, without
+/// refocusing. Fails with [`NoKeyLanded`] when the field never saw the first
+/// key, and otherwise with an error naming how much went out.
+fn type_over_selection(
     pid: i32,
     element: AXUIElementRef,
     element_ptr: usize,
@@ -869,30 +798,51 @@ fn type_confirmed(
     baseline: &str,
 ) -> anyhow::Result<()> {
     let total = value.chars().count();
-    let mut typed = String::with_capacity(value.len());
-    for (sent, ch) in value.chars().enumerate() {
-        if !keys_reach(pid, element_ptr, window_id) {
-            anyhow::bail!(
-                "the field stopped holding keyboard focus after {sent} of {total} character(s), \
-                 so typing stopped; it may hold part of the text"
-            );
+    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
+    let wait = RefCell::new(AxWait::arm(pid, &[AxSignal::Value]));
+    let typed = probe_and_burst(
+        value,
+        || keys_reach(pid, element_ptr, window_id),
+        |keys| {
+            wait.replace(AxWait::arm(pid, &[AxSignal::Value]));
+            post_unicode_keys(pid, Some(window_id), &bundle_id, false, keys, 0, || true).map(drop)
+        },
+        |shown| {
+            let cap = if shown.chars().nth(1).is_none() {
+                KEY_CONFIRM_TIMEOUT
+            } else {
+                DELIVERY_DRAIN_TIMEOUT
+            };
+            await_value(&wait.borrow(), element, shown, cap)
+        },
+    );
+    let read = || unsafe { copy_string_attr(element, "AXValue") };
+    match typed {
+        Ok(()) => Ok(()),
+        Err(ProbeBurstError::Send(error)) => Err(error),
+        Err(ProbeBurstError::NotReady) => anyhow::bail!(
+            "the field stopped holding keyboard focus before typing, so none of the {total} \
+             character(s) was sent"
+        ),
+        Err(ProbeBurstError::FirstKeyUnlanded)
+            if first_key_never_landed(&wait.borrow(), KEY_CONFIRM_TIMEOUT, baseline, read) =>
+        {
+            Err(NoKeyLanded.into())
         }
-        let mut key = [0u8; 4];
-        crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
-        typed.push(ch);
-        if !await_value(element, &typed) {
-            let read = || unsafe { copy_string_attr(element, "AXValue") };
-            if sent == 0 && first_key_never_landed(KEY_CONFIRM_TIMEOUT, baseline, read) {
-                return Err(NoKeyLanded.into());
-            }
-            anyhow::bail!(
-                "the field did not show character {} of {total} in time, so typing stopped; it \
-                 may hold part of the text",
-                sent + 1
-            );
-        }
+        Err(ProbeBurstError::FirstKeyUnlanded) => anyhow::bail!(
+            "the field did not show character 1 of {total} in time, so typing stopped; it may \
+             hold part of the text"
+        ),
+        Err(ProbeBurstError::LostAfterFirst) => anyhow::bail!(
+            "the field stopped holding keyboard focus after 1 of {total} character(s), so typing \
+             stopped; it may hold part of the text"
+        ),
+        Err(ProbeBurstError::BurstUnconfirmed) => anyhow::bail!(
+            "all {total} character(s) were sent, but the field did not show the whole text in \
+             time; it may hold part of the text, and if it moved the focus while typing another \
+             control may hold the rest. Read the window again before typing more"
+        ),
     }
-    Ok(())
 }
 
 /// Whether pid-routed keys would reach `element_ptr` now: it holds keyboard
@@ -902,9 +852,44 @@ fn keys_reach(pid: i32, element_ptr: usize, window_id: u32) -> bool {
         && !crate::input::skylight::sibling_window_focused(pid, window_id)
 }
 
-/// After a dispatched gesture and a settle, whether the field still holds
+/// The end of an edit session, watched from before the gesture that ends it.
+struct EditEnd {
+    wait: AxWait<'static>,
+    /// The field held keyboard focus, so focus leaving it ends the edit.
+    held_focus: bool,
+}
+
+impl EditEnd {
+    fn watch(pid: i32, held_focus: bool) -> Self {
+        Self {
+            wait: AxWait::arm(pid, &[AxSignal::FocusedElement, AxSignal::Value]),
+            held_focus,
+        }
+    }
+
+    /// Whether the field still holds the requested value after the gesture
+    /// (`matches`); `None` when its value could not be read. The answer comes
+    /// once the value held for [`COMMIT_HOLD`] after focus moved off the field.
+    /// An edit not seen to end, or a value that differs, is read last after
+    /// [`COMMIT_SETTLE`].
+    fn value_survived(
+        &self,
+        moved_off: impl Fn() -> bool,
+        mut matches: impl FnMut() -> Option<bool>,
+    ) -> Option<bool> {
+        self.wait
+            .until_unbroken(COMMIT_SETTLE, COMMIT_HOLD, || {
+                (self.held_focus && matches() == Some(true) && moved_off()).then_some(true)
+            })
+            .or_else(matches)
+    }
+}
+
+/// After a dispatched gesture and its settle, whether the field still holds
 /// `requested`; `None` when its value could not be read.
 fn settled_value_survived(
+    end: &EditEnd,
+    pid: i32,
     element: AXUIElementRef,
     requested: &str,
     numeric: bool,
@@ -913,9 +898,13 @@ fn settled_value_survived(
     if !dispatched {
         return Some(false);
     }
-    std::thread::sleep(COMMIT_SETTLE);
-    let after = unsafe { copy_string_attr(element, "AXValue") }?;
-    Some(value_equal(&after, requested, numeric))
+    end.value_survived(
+        || focus_moved_off(pid, element as usize),
+        || {
+            let after = unsafe { copy_string_attr(element, "AXValue") }?;
+            Some(value_equal(&after, requested, numeric))
+        },
+    )
 }
 
 fn commit_written_value(
@@ -938,15 +927,20 @@ fn commit_written_value(
         ),
         WritePlan::Retype(_) => unreachable!("the retype route does not write AXValue"),
         WritePlan::ValueThenConfirm => {
+            let focused = crate::input::ax_actions::is_element_focused(pid, element as usize);
+            let end = EditEnd::watch(pid, focused);
             let dispatched = unsafe { perform_action(element, "AXConfirm") } == kAXErrorSuccess;
-            let survived = settled_value_survived(element, requested, numeric, dispatched);
+            let survived =
+                settled_value_survived(&end, pid, element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, "AXConfirm")
         }
         WritePlan::ValueThenKey(key) => {
             let focused = take_keyboard_focus(pid, element as usize)
                 && keys_reach(pid, element as usize, window_id);
+            let end = EditEnd::watch(pid, focused);
             let dispatched = focused && crate::input::keyboard::press_key(pid, key, &[]).is_ok();
-            let survived = settled_value_survived(element, requested, numeric, dispatched);
+            let survived =
+                settled_value_survived(&end, pid, element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, key)
         }
     }
@@ -1008,14 +1002,9 @@ struct SetValueOutcome {
     /// The read-back still showed the old value after a short settle: the app
     /// took the accessibility write but did not apply it.
     not_applied: bool,
-    /// The document's edited mark after the write; `None` outside a
-    /// document or when the value did not move.
-    document_edited: Option<bool>,
     committed: Option<ActionCommit>,
-    path: &'static str,
-    delivered: Option<usize>,
-    /// The popup item was typed into the closed popup.
-    type_select: bool,
+    /// How many characters went out as key events, when the value was typed.
+    typed: Option<u32>,
 }
 
 impl SetValueOutcome {
@@ -1023,7 +1012,6 @@ impl SetValueOutcome {
     fn sent(detail: String) -> Self {
         Self {
             detail,
-            path: "ax",
             ..Self::default()
         }
     }
@@ -1067,7 +1055,6 @@ fn set_value_blocking(
         let choice = select_popup_option(element, element_index, pid, window_id, value)?;
         Ok(SetValueOutcome {
             verified: Some(choice.verified),
-            type_select: choice.type_select,
             ..SetValueOutcome::sent(choice.detail)
         })
     } else if let WritePlan::Retype(end) = plan {
@@ -1102,6 +1089,7 @@ fn set_value_blocking(
             copy_string_attr(element, "AXValue")
         };
         let before = read();
+        let wait = AxWait::arm(pid, &[AxSignal::Value]);
         // Numeric controls (AXSlider / AXStepper) reject a CFString with
         // -25201 and need a CFNumber; a Chromium text input reports success
         // for a CFNumber write and empties itself. So the value goes as a
@@ -1155,13 +1143,11 @@ fn set_value_blocking(
                 return seen;
             }
             let started = std::time::Instant::now();
-            loop {
-                std::thread::sleep(REREAD_POLL);
+            wait.until(REREAD_SETTLE, |_| {
                 let seen = read_back();
-                if reread_settled(seen.1, seen.2, started.elapsed()) {
-                    return seen;
-                }
-            }
+                reread_settled(seen.1, seen.2, started.elapsed()).then_some(seen)
+            })
+            .unwrap_or_else(read_back)
         };
         let mut seen = settle(read_back());
         // WebKit form fields ignore an AXValue write while they are not
@@ -1212,7 +1198,6 @@ fn set_value_blocking(
         Ok(SetValueOutcome {
             verified,
             not_applied: !secure && write_not_applied(verified, changed),
-            document_edited: document.structured(),
             committed,
             ..SetValueOutcome::sent(format!(
                 "✅ Set AXValue on [{element_index}] {role}{retried}.{suffix}{commit_detail}{}",
@@ -1249,23 +1234,25 @@ fn honest_verdict(
     }
 }
 
-const REREAD_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+/// How long an unchanged value may take to move before the write counts as not
+/// applied.
+const REREAD_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Whether the read-back `waited` after a write that had not moved the value
 /// is final. The requested value is at once. Any other change may be a step
 /// on the way there, so it counts after 100 ms; an unchanged value counts as
-/// not applied after 300 ms.
+/// not applied after [`REREAD_SETTLE`].
 fn reread_settled(
     verified: Option<bool>,
     changed: Option<bool>,
     waited: std::time::Duration,
 ) -> bool {
     let limit = if write_not_applied(verified, changed) {
-        300
+        REREAD_SETTLE
     } else {
-        100
+        std::time::Duration::from_millis(100)
     };
-    verified == Some(true) || waited >= std::time::Duration::from_millis(limit)
+    verified == Some(true) || waited >= limit
 }
 
 /// The read-back did not match and the value did not move: the app accepted
@@ -1276,7 +1263,7 @@ fn write_not_applied(verified: Option<bool>, changed: Option<bool>) -> bool {
 
 /// The refusal for a write the app did not apply. Nothing changed, so a
 /// script must stop here instead of carrying on as if it had.
-fn not_applied_result(element_index: usize, vcl: bool) -> ToolResult {
+fn not_applied(element_index: usize, vcl: bool) -> Refusal {
     let route = if vcl {
         "LibreOffice ignores accessibility value writes and background pointer input, \
          but takes keys posted to its window: pass window_id, go to the cell with the \
@@ -1287,17 +1274,15 @@ fn not_applied_result(element_index: usize, vcl: bool) -> ToolResult {
          keyboard shortcut. If that needs the window in front, bring_to_front only if the \
          user allows it."
     };
-    ToolResult::error(format!(
-        "set_value did not take: element [{element_index}] still shows its old value after \
-         the write. The app accepted the accessibility write but did not apply it, so nothing \
-         changed. {route}"
-    ))
-    .with_structured(serde_json::json!({
-        "code": "write_not_applied",
-        "path": "ax",
-        "verified": false,
-        "effect": "not_applied",
-    }))
+    Refusal::other(
+        "write_not_applied",
+        format!(
+            "set_value did not take: element [{element_index}] still shows its old value after \
+             the write. The app accepted the accessibility write but did not apply it, so \
+             nothing changed. {route}"
+        ),
+        json!({"path": "ax", "verified": false, "effect": "not_applied"}),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1333,7 +1318,7 @@ fn retype_blocking(
              AXValue clear, so typing would append to its current value"
         );
     }
-    // Typing over the selection, each key's read-back differs from the state
+    // Typing over the selection, the first key's read-back differs from the state
     // before it except when the old text already reads as the first typed
     // character (old "a", new "ab"): then a key still queued in the app would
     // pass as handled. Only that case, and an empty new value, delete the old
@@ -1352,8 +1337,9 @@ fn retype_blocking(
                  nothing was sent"
             );
         }
+        let wait = AxWait::arm(pid, &[AxSignal::Value]);
         crate::input::keyboard::press_key(pid, "delete", &[])?;
-        if !await_value(element, "") {
+        if !await_value(&wait, element, "", KEY_CONFIRM_TIMEOUT) {
             anyhow::bail!(
                 "[{element_index}] {role} did not clear its old text after Delete, so nothing \
                  was typed"
@@ -1363,15 +1349,16 @@ fn retype_blocking(
     }
 
     if !value.is_empty() {
-        type_confirmed(pid, element, element_ptr, window_id, value, baseline)?;
+        type_over_selection(pid, element, element_ptr, window_id, value, baseline)?;
     }
     let delivered = value.chars().count();
 
     // A field that auto-advanced or lost focus while typing would pass the
     // end key to another control, so the key goes only to this field.
-    let dispatched = keys_reach(pid, element_ptr, window_id)
-        && crate::input::keyboard::press_key(pid, end, &[]).is_ok();
-    let survived = settled_value_survived(element, value, false, dispatched);
+    let holds_focus = keys_reach(pid, element_ptr, window_id);
+    let edit = EditEnd::watch(pid, holds_focus);
+    let dispatched = holds_focus && crate::input::keyboard::press_key(pid, end, &[]).is_ok();
+    let survived = settled_value_survived(&edit, pid, element, value, false, dispatched);
     let edit_ended = dispatched && focus_moved_off(pid, element_ptr);
     let (committed, commit_detail) = judge_commit(dispatched, survived, edit_ended, end);
 
@@ -1385,8 +1372,7 @@ fn retype_blocking(
     Ok(SetValueOutcome {
         verified,
         committed,
-        path: "key_events",
-        delivered: Some(delivered),
+        typed: Some(delivered as u32),
         ..SetValueOutcome::sent(format!(
             "{gesture} through the app's own editing pipeline.{commit_detail}"
         ))
@@ -1510,14 +1496,15 @@ fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
-        classify_write, commit_written_value, file_name_needs_rename, first_key_never_landed,
-        focus_settled, honest_verdict, is_file_name_cell, is_get_info_name_field, judge_commit,
-        keystrokes_for_host, needs_clear_first, not_applied_result, refused_keystroke_plan,
-        text_field_host, write_not_applied, write_plan, SetValueOutcome, TextFieldHost, WritePlan,
-        GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
+        apply_surface_trust, apply_verification_label, blank_ax_value_terminal, classify_write,
+        commit_written_value, file_name_needs_rename, first_key_never_landed, focus_settled,
+        honest_verdict, is_file_name_cell, is_get_info_name_field, judge_commit,
+        keystrokes_for_host, needs_clear_first, not_applied, refused_keystroke_plan,
+        text_field_host, write_not_applied, write_plan, AxWait, EditEnd, SetValueOutcome,
+        TextFieldHost, WritePlan, COMMIT_HOLD, COMMIT_SETTLE, GET_INFO_RENAME_ROUTE,
+        LIST_RENAME_ROUTE,
     };
-    use cua_driver_contract::ActionCommit;
+    use cua_driver_contract::{ActionCommit, ActionEffect};
     use std::time::Duration;
 
     #[test]
@@ -1528,86 +1515,56 @@ mod tests {
     }
 
     #[test]
-    fn a_finder_rename_publishes_a_confirmed_system_api_record() {
-        let record = super::rename_record();
-        assert!(record.validate().is_ok());
-        let text = |result: &cua_driver_core::protocol::ToolResult| match &result.content[0] {
-            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
-            _ => String::new(),
+    fn a_finder_rename_reports_what_the_disk_shows() {
+        let rename = |renamed| {
+            let path = std::path::Path::new("/tmp/a.txt");
+            super::finder_rename_result(7, 42, path, "b.txt", Ok(renamed))
         };
-        let path = std::path::Path::new("/tmp/a.txt");
-        let ok = super::finder_rename_result(7, 42, path, "b.txt", Ok(Ok("/tmp/b.txt".into())));
-        assert_eq!(ok.is_error, None);
-        assert!(ok.action_record.is_some());
-        let refused = super::finder_rename_result(
-            7,
-            42,
-            path,
-            "b.txt",
-            Ok(Err(crate::apple_events::ScriptRefusal {
-                code: "automation_denied",
-                reason: "off".into(),
-            })),
-        );
-        assert_eq!(refused.is_error, Some(true));
-        assert!(text(&refused).contains("keeps its name"));
-        let data = refused.structured_content.unwrap();
-        assert_eq!(data["code"], "file_name_needs_rename");
-        assert_eq!(data["effect"], "refused");
-        assert_eq!(data["cause"], "automation_denied");
-        let refused = super::finder_rename_result(
-            7,
-            42,
-            path,
-            "b.txt",
-            Ok(Err(crate::apple_events::ScriptRefusal {
-                code: "automation_consent_required",
-                reason: "Grant Finder access in System Settings > Privacy & Security > Automation"
-                    .into(),
-            })),
-        );
-        assert_eq!(refused.is_error, Some(true));
-        let data = refused.structured_content.unwrap();
-        assert_eq!(data["code"], "automation_consent_required");
-        assert_eq!(data["cause"], "automation_consent_required");
-        assert_eq!(data["effect"], "refused");
-        assert_eq!(
-            data["reason"],
-            "Grant Finder access in System Settings > Privacy & Security > Automation"
-        );
-        for (code, reason) in [
-            ("automation_timeout", "the app did not answer within 30 s"),
+        let sent = rename(Ok("/tmp/b.txt".into())).unwrap();
+        assert!(sent.record.validate().is_ok());
+        assert_eq!(sent.record.effect, ActionEffect::Confirmed);
+
+        for (cause, code, effect) in [
+            ("automation_denied", "file_name_needs_rename", "refused"),
+            (
+                "automation_consent_required",
+                "automation_consent_required",
+                "refused",
+            ),
+            (
+                "automation_timeout",
+                "file_name_needs_rename",
+                "indeterminate",
+            ),
             (
                 "rename_unconfirmed",
-                "Finder accepted the rename, but /tmp does not list \"b.txt\"",
+                "file_name_needs_rename",
+                "indeterminate",
             ),
         ] {
-            let unsure = super::finder_rename_result(
-                7,
-                42,
-                path,
-                "b.txt",
-                Ok(Err(crate::apple_events::ScriptRefusal {
-                    code,
-                    reason: reason.into(),
-                })),
+            let refused = rename(Err(crate::apple_events::ScriptRefusal {
+                code: cause,
+                reason: "why".into(),
+            }))
+            .unwrap_err();
+            assert_eq!(
+                refused.fields(),
+                &serde_json::json!({
+                    "code": code,
+                    "effect": effect,
+                    "path": "apple_events",
+                    "pid": 7,
+                    "window_id": 42,
+                    "reason": "why",
+                    "cause": cause,
+                })
             );
-            let unsure_text = text(&unsure);
-            assert!(
-                unsure_text.contains("may have reached Finder"),
-                "{unsure_text}"
-            );
-            assert!(!unsure_text.contains("keeps its name"), "{unsure_text}");
-            assert!(!unsure_text.contains("refused"), "{unsure_text}");
-            assert!(!unsure_text.contains("did not complete"), "{unsure_text}");
-            assert!(unsure_text.contains("get_window_state"), "{unsure_text}");
-            assert_eq!(unsure.is_error, Some(true));
-            let data = unsure.structured_content.unwrap();
-            assert_eq!(data["effect"], "indeterminate");
-            assert_eq!(data["code"], "file_name_needs_rename");
-            assert_eq!(data["cause"], code);
-            assert_eq!(data["reason"], reason);
-            assert_eq!(data["path"], "apple_events");
+            // Only a rename that surely did not happen may say so.
+            let text = refused.to_string();
+            let unsure = effect == "indeterminate";
+            assert_eq!(text.contains("may have reached Finder"), unsure, "{text}");
+            assert_eq!(text.contains("keeps its name"), !unsure, "{text}");
+            assert_eq!(text.contains("refused"), !unsure, "{text}");
         }
     }
 
@@ -1672,8 +1629,8 @@ mod tests {
 
     #[test]
     fn get_info_refusal_names_the_foreground_route() {
-        let result = file_name_needs_rename(7, 42, GET_INFO_RENAME_ROUTE);
-        let data = result.structured_content.unwrap();
+        let refusal = file_name_needs_rename(7, 42, GET_INFO_RENAME_ROUTE);
+        let data = refusal.fields();
         assert_eq!(data["code"], "file_name_needs_rename");
         let reason = data["reason"].as_str().unwrap();
         for needed in [
@@ -1744,9 +1701,8 @@ mod tests {
         // Unreadable before or after: cannot tell.
         let (verified, changed) = classify_write(None, Some("x"), "y", false);
         assert!(!write_not_applied(verified, changed));
-        let refusal = not_applied_result(4, true);
-        assert_eq!(refusal.is_error, Some(true));
-        let data = refusal.structured_content.unwrap();
+        let refusal = not_applied(4, true);
+        let data = refusal.fields();
         assert_eq!(data["code"], "write_not_applied");
         assert_eq!(data["effect"], "not_applied");
     }
@@ -1767,9 +1723,8 @@ mod tests {
 
     #[test]
     fn file_name_refusal_names_the_rename_route() {
-        let result = file_name_needs_rename(7, 42, LIST_RENAME_ROUTE);
-        assert_eq!(result.is_error, Some(true));
-        let data = result.structured_content.unwrap();
+        let refusal = file_name_needs_rename(7, 42, LIST_RENAME_ROUTE);
+        let data = refusal.fields();
         assert_eq!(data["code"], "file_name_needs_rename");
         assert_eq!(data["effect"], "refused");
         assert_eq!(
@@ -1966,15 +1921,58 @@ mod tests {
         assert!(!needs_clear_first("", ""));
     }
 
+    /// A wait for an app that never sends a notice.
+    fn silent() -> AxWait<'static> {
+        AxWait::arm(0, &[])
+    }
+
+    #[test]
+    fn a_value_that_holds_after_focus_moved_off_ends_the_commit_wait() {
+        let end = |held_focus| EditEnd {
+            wait: silent(),
+            held_focus,
+        };
+        let took = |held, moved: bool, value: Option<bool>| {
+            let start = std::time::Instant::now();
+            assert_eq!(end(held).value_survived(|| moved, || value), value);
+            start.elapsed()
+        };
+        assert!(took(true, true, Some(true)) >= COMMIT_HOLD);
+        // Nothing shows that the edit ended, or the value differs: the whole
+        // settle, then the last read.
+        for (held, moved, value) in [
+            (true, false, Some(true)),
+            (false, true, Some(true)),
+            (true, true, Some(false)),
+            (true, true, None),
+        ] {
+            assert!(took(held, moved, value) >= COMMIT_SETTLE);
+        }
+    }
+
+    #[test]
+    fn a_value_put_back_after_focus_moved_off_did_not_survive() {
+        let start = std::time::Instant::now();
+        let end = EditEnd {
+            wait: silent(),
+            held_focus: true,
+        };
+        let reverts = COMMIT_HOLD / 2;
+        assert_eq!(
+            end.value_survived(|| true, || Some(start.elapsed() < reverts)),
+            Some(false)
+        );
+    }
+
     #[test]
     fn focus_that_holds_ends_the_wait_and_a_clobbered_read_does_not() {
         // A wait that did not end early would run for an hour.
         let hour = Duration::from_secs(3600);
-        assert!(focus_settled(hour, || true));
+        assert!(focus_settled(&silent(), hour, || true));
 
         // Focus reads true once, is clobbered, then lands for good.
         let mut reads = 0;
-        assert!(focus_settled(hour, || {
+        assert!(focus_settled(&silent(), hour, || {
             reads += 1;
             reads == 1 || reads > 3
         }));
@@ -1983,8 +1981,8 @@ mod tests {
 
     #[test]
     fn focus_at_the_deadline_counts_and_no_focus_fails() {
-        assert!(focus_settled(Duration::ZERO, || true));
-        assert!(!focus_settled(Duration::ZERO, || false));
+        assert!(focus_settled(&silent(), Duration::ZERO, || true));
+        assert!(!focus_settled(&silent(), Duration::ZERO, || false));
     }
 
     #[test]
@@ -1993,15 +1991,17 @@ mod tests {
         let hour = Duration::from_secs(3600);
         // An unreadable value is not a change.
         let mut reads = [text("old"), None, text("a")].into_iter();
-        assert!(!first_key_never_landed(hour, "old", || reads
+        assert!(!first_key_never_landed(&silent(), hour, "old", || reads
             .next()
             .unwrap()));
 
         let window = Duration::from_millis(20);
         let start = std::time::Instant::now();
-        assert!(first_key_never_landed(window, "old", || text("old")));
+        assert!(first_key_never_landed(&silent(), window, "old", || text(
+            "old"
+        )));
         assert!(start.elapsed() >= window);
-        assert!(!first_key_never_landed(window, "old", || None));
+        assert!(!first_key_never_landed(&silent(), window, "old", || None));
     }
 
     #[test]
@@ -2047,13 +2047,6 @@ mod tests {
             refused_keystroke_plan(&WritePlan::ValueThenKey("tab"), &["AXConfirm".to_owned()]),
             None
         );
-    }
-
-    #[test]
-    fn a_calc_cell_write_publishes_a_background_key_record() {
-        use cua_driver_core::action_record::ActionEffect;
-        assert_eq!(calc_cell_record(true).effect, ActionEffect::Confirmed);
-        assert_eq!(calc_cell_record(false).effect, ActionEffect::Unverifiable);
     }
 
     #[test]
@@ -2162,31 +2155,22 @@ mod tests {
     #[test]
     fn a_raise_put_back_during_the_call_is_reported() {
         use cua_driver_core::desktop_state::Undone;
-        let before = Undone {
-            raises: 4,
-            activations: 2,
-        };
-        assert!(super::disturbance_note(before, before).is_none());
-        let (note, report) = super::disturbance_note(
-            before,
-            Undone {
-                raises: 5,
-                activations: 2,
-            },
-        )
-        .expect("raise reported");
-        assert!(note.contains("above the user's window"), "{note}");
-        assert_eq!(report["window_raised"], true);
-        assert_eq!(report["app_activated"], false);
-        assert_eq!(report["restored"], true);
-        let (_, report) = super::disturbance_note(
-            before,
-            Undone {
+        let note = |raises, activations| {
+            let before = Undone {
                 raises: 4,
-                activations: 3,
-            },
-        )
-        .expect("activation reported");
-        assert_eq!(report["app_activated"], true);
+                activations: 2,
+            };
+            super::disturbance_note(
+                before,
+                Undone {
+                    raises,
+                    activations,
+                },
+            )
+        };
+        assert_eq!(note(4, 2), "");
+        assert!(note(5, 2).contains("above the user's window"));
+        assert!(note(4, 3).contains("made itself the active app"));
+        assert!(note(5, 3).contains("came to the front"));
     }
 }

@@ -11,12 +11,13 @@
 //! Symbols are resolved at first use. When one is missing its function reports
 //! failure, and event posts fall back to the public `CGEvent::post_to_pid`.
 
+use crate::ax::bindings::main_thread_turn;
+use crate::events::{AxSignal, AxWait};
 use crate::focus::front::Turn;
 use crate::focus::held_app::ActivationLease;
 use crate::key_focus_guard::KEY_FOCUS;
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, Window, Worker};
-use cua_driver_core::pacing::poll_until;
 use libc::pid_t;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -710,10 +711,20 @@ fn prime_is_confirmed(settled: bool, read_ax_frontmost: impl FnOnce() -> Option<
     settled || read_ax_frontmost() == Some(true)
 }
 
-/// Settle time between the key-window records. Without it the app can drop
-/// the focus record while it is still handling the defocus (measured on
-/// LibreOffice 26.8: about half the switches failed without a pause).
+/// Longest pause after a key-window record. The next record waits until the
+/// app announced that it took this one: an app still handling the defocus can
+/// drop the focus record. An app that announces nothing gets the whole pause
+/// (measured on LibreOffice 26.8: about half the switches failed without one).
 const KEY_RECORD_SETTLE: Duration = Duration::from_millis(120);
+
+/// Wait until the app has handled the record whose effect `taken` was armed
+/// for, at most [`KEY_RECORD_SETTLE`].
+fn await_record_taken(pid: pid_t, taken: &AxWait) {
+    if taken.arrived(KEY_RECORD_SETTLE) {
+        // The notice goes out from inside the app's handler; let it finish.
+        main_thread_turn(pid, KEY_RECORD_SETTLE);
+    }
+}
 
 /// Move key status inside `pid` from `current` to `target` without activating
 /// the app, raising a window or touching the pointer. Every record goes to
@@ -747,12 +758,18 @@ fn post_window_key_records_with_prime_token(
         return (false, None);
     };
     let mut ok = true;
+    // Key-window notices of the defocus can still trail in after it, so then
+    // only the activation itself shows that the focus record was taken.
+    let mut focus_shown_by = ACTIVATION_SIGNALS;
     if let Some(current) = defocused(current, target) {
+        let taken = AxWait::arm(pid, &[AxSignal::Deactivated]);
         ok &= post_records_to_psn(&psn, &[app_activation_record(current, false)]);
-        std::thread::sleep(KEY_RECORD_SETTLE);
+        await_record_taken(pid, &taken);
+        focus_shown_by = &[AxSignal::Activated];
     }
+    let taken = AxWait::arm(pid, focus_shown_by);
     ok &= post_records_to_psn(&psn, &[app_activation_record(target, true)]);
-    std::thread::sleep(KEY_RECORD_SETTLE);
+    await_record_taken(pid, &taken);
     let primed = ok && post_records_to_psn(&psn, &make_key_window_records(target));
     crate::apps::invalidate_frontmost_pid_cache();
     let valid_token = if primed {
@@ -836,16 +853,14 @@ fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
         invalidate_primed_key_windows_for_pid(pid);
         return false;
     }
-    let dismissed = poll_until(
-        Duration::from_millis(1500),
-        Duration::from_millis(50),
-        || {
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let dismissed = desktop()
+        .poll(deadline, Duration::from_millis(50), || {
             crate::windows::describe_window(blocker)
                 .is_none_or(|info| !info.is_on_screen)
                 .then_some(())
-        },
-    )
-    .is_some();
+        })
+        .is_some();
     invalidate_primed_key_windows_for_pid(pid);
     dismissed
 }
@@ -1979,6 +1994,63 @@ pub(crate) fn activate_without_raise_with_psn(pid: pid_t, wid: u32) -> Option<Wi
     ok.then_some(psn).flatten().map(WindowPsn)
 }
 
+/// What an app announces when it took an application-activated record.
+pub(crate) const ACTIVATION_SIGNALS: &[AxSignal] = &[AxSignal::Activated, AxSignal::KeyWindow];
+
+/// The window the last [`activate_without_raise_settled`] activated, for as
+/// long as nothing moved focus since (see [`PrimedKeyWindows`], whose fence it
+/// shares). It is no key-window prime: no make-key records went out for it.
+static ACTIVATED_WINDOW: Mutex<Option<(pid_t, u32, PrimeToken, Instant)>> = Mutex::new(None);
+
+fn activated_window() -> std::sync::MutexGuard<'static, Option<(pid_t, u32, PrimeToken, Instant)>> {
+    ACTIVATED_WINDOW.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `pid` still is as active on `wid` as a confirmed
+/// [`activate_without_raise_settled`] or key-window prime left it, so another
+/// focus record would change nothing. Accessibility alone cannot tell: it also
+/// names a focused window for an active app that has no key window.
+pub(crate) fn is_window_still_activated(pid: pid_t, wid: u32) -> bool {
+    let last = *activated_window();
+    let still = |(active_pid, active_wid, token, at): (pid_t, u32, PrimeToken, Instant)| {
+        (active_pid, active_wid) == (pid, wid)
+            && at.elapsed() < PRIMED_KEY_WINDOWS_TTL
+            && capture_prime_token(pid) == Some(token)
+    };
+    last.is_some_and(still) || is_window_already_primed(pid, wid)
+}
+
+/// Whether `pid` counts itself active (its `NSApp.isActive`) with `wid` as its
+/// focused window.
+fn counts_itself_active_on(pid: pid_t, wid: u32) -> bool {
+    ax_frontmost_of_pid(pid) == Some(true)
+        && crate::ax::bindings::focused_window_id_of_pid(pid)
+            .is_some_and(|window| window.own == wid)
+}
+
+/// [`activate_without_raise_with_psn`], then wait until the app has taken the
+/// activation: it announced it, or became active on `wid`. An app that shows
+/// neither gets the whole `cap`.
+pub(crate) fn activate_without_raise_settled(
+    pid: pid_t,
+    wid: u32,
+    cap: Duration,
+) -> Option<WindowPsn> {
+    // An app that was active on the window before shows nothing by still being so.
+    let was_active = counts_itself_active_on(pid, wid);
+    let taken = AxWait::arm(pid, ACTIVATION_SIGNALS);
+    let psn = activate_without_raise_with_psn(pid, wid)?;
+    let settled = taken.until(cap, |noticed| {
+        (noticed > 0 || (!was_active && counts_itself_active_on(pid, wid))).then_some(())
+    });
+    if settled.is_some() {
+        main_thread_turn(pid, cap);
+        *activated_window() =
+            capture_prime_token(pid).map(|token| (pid, wid, token, Instant::now()));
+    }
+    Some(psn)
+}
+
 /// Undo [`post_window_key_records`] for an app that was never frontmost: post
 /// only the defocus record (0x0d, 0x8a=2) for `wid` to `pid`, so the app
 /// stops believing it is active. The user's front app receives nothing.
@@ -2534,7 +2606,7 @@ impl std::fmt::Display for ForegroundTargetError {
 impl std::error::Error for ForegroundTargetError {}
 
 impl ForegroundTargetError {
-    pub(crate) fn to_tool_result(&self) -> cua_driver_core::protocol::ToolResult {
+    pub(crate) fn refusal(&self) -> cua_driver_core::os_backend::Refusal {
         let message = self.to_string();
         let structured = match self {
             Self::WindowNotFound { pid, window_id } => serde_json::json!({
@@ -2561,22 +2633,22 @@ impl ForegroundTargetError {
                 "message": message,
             }),
         };
-        cua_driver_core::protocol::ToolResult::error(format!(
-            "{message}; call list_windows for a current pid and window_id"
-        ))
-        .with_structured(structured)
+        cua_driver_core::os_backend::Refusal::reported(
+            format!("{message}; call list_windows for a current pid and window_id"),
+            structured,
+        )
     }
 }
 
 /// Extract the structured refusal when `error` carries a
 /// [`ForegroundTargetError`].
-pub(crate) fn foreground_target_tool_result(
+pub(crate) fn foreground_target_refusal(
     error: &anyhow::Error,
-) -> Option<cua_driver_core::protocol::ToolResult> {
+) -> Option<cua_driver_core::os_backend::Refusal> {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<ForegroundTargetError>())
-        .map(ForegroundTargetError::to_tool_result)
+        .map(ForegroundTargetError::refusal)
 }
 
 pub(crate) fn check_window_owner_from(
@@ -3005,10 +3077,8 @@ mod tests {
             start.elapsed() < Duration::from_millis(200),
             "closed window must fail fast without waiting for focus settle"
         );
-        let structured = foreground_target_tool_result(&err)
-            .expect("typed ForegroundTargetError")
-            .structured_content
-            .unwrap();
+        let structured = foreground_target_refusal(&err).expect("typed ForegroundTargetError");
+        let structured = structured.fields();
         assert_eq!(structured["code"], "window_not_found");
         assert_eq!(structured["pid"], 42);
         assert_eq!(structured["window_id"], 122);
@@ -3028,10 +3098,8 @@ mod tests {
             || panic!("action must not run for a foreign window"),
         )
         .unwrap_err();
-        let foreign = foreground_target_tool_result(&foreign_err)
-            .expect("typed ForegroundTargetError")
-            .structured_content
-            .unwrap();
+        let foreign = foreground_target_refusal(&foreign_err).expect("typed ForegroundTargetError");
+        let foreign = foreign.fields();
         assert_eq!(foreign["code"], "window_pid_mismatch");
         assert_eq!(foreign["pid"], 42);
         assert_eq!(foreign["window_id"], 122);

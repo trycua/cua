@@ -509,6 +509,13 @@ impl super::backend::Native {
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
         let mut action_snapshot = crate::windows::ActionWindowSnapshot::default();
         let mut allow_cached_window = !fg && !locked_input && point.is_none();
+        if !fg {
+            // The reads below must not see the focus from before a click that
+            // was just sent.
+            crate::input::order::FAST_CLICK
+                .passed(crate::input::order::SETTLE)
+                .await;
+        }
 
         // An arrow, Space or Return on a closed popup button opens its menu,
         // and in a window another app covers that raises the window above the

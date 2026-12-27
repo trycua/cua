@@ -449,7 +449,7 @@ fn format_pixel_click_message(
 
 /// Roles whose click means "put the caret here" rather than "activate". AppKit
 /// advertises no `AXPress` on any of them.
-fn is_text_entry_role(role: &str) -> bool {
+pub(crate) fn is_text_entry_role(role: &str) -> bool {
     matches!(
         role,
         "AXTextField"
@@ -1086,6 +1086,12 @@ impl super::backend::Native {
             Ok::<_, Refusal>((screen, local))
         };
 
+        // Both paths below read facts ahead of the gate, so the distance to the
+        // last click has to pass first.
+        crate::input::order::FAST_CLICK
+            .passed(crate::input::order::SETTLE)
+            .await;
+
         // Path 1: observer-backed speculative fast path (zero `CGWindowList*`
         // IPC on hit). Requires a connected observer with `AXMoved`/`AXResized`
         // registered for `pid`, a fresh observer-backed `layer == 0` on-screen
@@ -1620,11 +1626,14 @@ impl super::backend::Native {
             _ => "click",
         };
         let origin_label = origin.as_ref().map(|origin| origin.label.clone());
+        let pointer = button_named(&button).unwrap_or(PointerButton::Left);
+        // Keys that follow wait for the field this click focuses.
+        let noted = pointer == PointerButton::Left && route != PixelClickRoute::ForegroundHid;
         let post = PixelPost {
             pid,
             aim,
             route,
-            pointer: button_named(&button).unwrap_or(PointerButton::Left),
+            pointer,
             count,
             modifiers,
             prompt,
@@ -1676,6 +1685,9 @@ impl super::backend::Native {
         if (x, y) != aim.screen {
             let cursors = &self.state.cursor_registry;
             cursors.update_position(&cursor_key, x, y);
+        }
+        if let Some(wid) = window_id.filter(|_| noted) {
+            crate::input::order::note_click(pid, wid, (x, y));
         }
         let target = if route == PixelClickRoute::ForegroundHid {
             format!("at screen-point ({x:.0},{y:.0}) for pid {pid}")

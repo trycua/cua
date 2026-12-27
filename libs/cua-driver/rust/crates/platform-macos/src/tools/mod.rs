@@ -10,7 +10,7 @@ mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
 mod check_permissions;
-mod click;
+pub(crate) mod click;
 mod clipboard;
 mod cursor_tools;
 pub(crate) mod desktop_pointer_guard;
@@ -1241,6 +1241,7 @@ fn decide_background_window(
     locked_input: bool,
     initial_window: Option<crate::windows::WindowDescription>,
 ) -> Result<BackgroundGateOutcome, BackgroundGateRefusal> {
+    crate::input::order::FAST_CLICK.settle();
     decide_background_window_with_ax(
         pid,
         window_id,
@@ -2041,9 +2042,13 @@ fn key_scope_with_hints(
                 scope.hold_activation(lease);
             }
             timings.key_scope_enter_ms = duration_ms(enter_started);
+            crate::input::order::await_field(pid, window_id);
             Ok((Some(scope), timings))
         }
-        _ => Ok((None, timings)),
+        _ => {
+            crate::input::order::await_field(pid, window_id);
+            Ok((None, timings))
+        }
     }
 }
 
@@ -2076,6 +2081,10 @@ pub(crate) async fn acquire_key_scope_with_hints(
     Refusal,
 > {
     let Some(wid) = window_id.filter(|_| !foreground) else {
+        let _ = cua_driver_core::desktop_state::spawn_blocking(move || {
+            crate::input::order::await_field(pid, window_id)
+        })
+        .await;
         return Ok((None, KeyScopeTimings::default()));
     };
     match cua_driver_core::desktop_state::spawn_blocking(move || {
@@ -2351,6 +2360,10 @@ async fn gate_background_window_inner(
     budget_anchor: Option<std::time::Instant>,
     telemetry: Option<&mut GateTelemetry>,
 ) -> Result<Result<BackgroundGateOutcome, BackgroundGateRefusal>, Refusal> {
+    // Before the budget starts, so the wait does not count against it.
+    crate::input::order::FAST_CLICK
+        .passed(crate::input::order::SETTLE)
+        .await;
     let needs_competing_keyboard = action_counts_competing_keyboard(action);
     let initial_ax = initial_ax
         .filter(|pre| !locked_input && pre.count_competing_keyboard == needs_competing_keyboard);

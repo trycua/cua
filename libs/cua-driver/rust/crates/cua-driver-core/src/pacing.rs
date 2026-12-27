@@ -62,6 +62,18 @@ macro_rules! once {
     };
 }
 
+/// The gap [`MOUSE_PRIMER_ENV`] or [`CLICK_GAP_ENV`] asks for when the target is
+/// confirmed ready: the host's own value if it set one, otherwise none.
+pub fn confirmed_mouse_gap(name: &str) -> Duration {
+    confirmed_mouse_gap_from_raw(std::env::var(name).ok().as_deref())
+}
+
+fn confirmed_mouse_gap_from_raw(raw: Option<&str>) -> Duration {
+    parse_ms(raw).map_or(Duration::ZERO, |gap| {
+        gap.clamp(MIN_MOUSE_GAP, MAX_MOUSE_GAP)
+    })
+}
+
 // Keep independent caches. A protected click and a foreground click can
 // run in either order in the same host. Explicit host timings win in both.
 fn mouse_timing(
@@ -202,6 +214,20 @@ fn poll_until_held_with(
         (t.saturating_sub(start) >= stable).then_some(())
     })
     .is_some()
+}
+
+/// Host opt-out: `CUA_DRIVER_INPUT_PACING=fixed` keeps the fixed gaps between
+/// the events of a gesture, as if no state could ever be confirmed.
+pub const FIXED_WAITS_ENV: &str = "CUA_DRIVER_INPUT_PACING";
+
+fn fixed_waits_from_raw(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| value.trim().eq_ignore_ascii_case("fixed"))
+}
+
+/// Whether the host asked for the fixed waits (see [`FIXED_WAITS_ENV`]).
+pub fn fixed_waits() -> bool {
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| fixed_waits_from_raw(std::env::var(FIXED_WAITS_ENV).ok().as_deref()))
 }
 
 /// Wait until `ready()` has answered yes for `stable`, asking every `poll`,
@@ -571,6 +597,22 @@ mod tests {
             MAX_WEBKIT_SETTLE_CAP
         );
         assert_eq!(webkit_settle_cap_from_raw(Some("x")), ms(800));
+    }
+
+    #[test]
+    fn a_confirmed_target_needs_no_gap_unless_the_host_set_one() {
+        assert_eq!(confirmed_mouse_gap_from_raw(None), Duration::ZERO);
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("x")), Duration::ZERO);
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("20")), ms(20));
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("9999")), MAX_MOUSE_GAP);
+    }
+
+    #[test]
+    fn only_the_word_fixed_asks_for_the_fixed_waits() {
+        assert!(fixed_waits_from_raw(Some(" Fixed\n")));
+        for raw in [None, Some(""), Some("0"), Some("fast")] {
+            assert!(!fixed_waits_from_raw(raw), "{raw:?}");
+        }
     }
 
     /// Fake clock: `sleep` advances it, `ready` flips at `ready_at`.

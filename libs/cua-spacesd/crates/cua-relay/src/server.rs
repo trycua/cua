@@ -3169,10 +3169,12 @@ async fn authorize_account_client(
         },
         _ => None,
     };
-    // Its owner's account is being erased, or was since the lookup: the same
-    // answers as for an id nobody registered, also to who does not sign in.
-    let owner_erased = !record.owner.id.is_empty() && !relay.hold_owner(&record);
-    if owner_erased {
+    // Nobody registered it, or its owner's account is being erased, or was
+    // since the lookup: the same answers for each. An erasure removes the
+    // record before it disconnects the computer, so one without a record may
+    // still be connected.
+    let absent = record.owner.id.is_empty() || !relay.hold_owner(&record);
+    if absent {
         if relay.config.push.is_none() {
             return Err(refuse(
                 headers,
@@ -3531,9 +3533,9 @@ async fn authorize_account_client(
             ));
         }
     };
-    // A ticket gets this far for an id nobody registered too. The computer may
-    // still be connected, but nothing is forwarded to it any more.
-    if owner_erased {
+    // A ticket gets this far for an absent computer too. It may still be
+    // connected, but nothing is forwarded to it any more.
+    if absent {
         return Err(refuse_offline(headers, id));
     }
     let headers = request.headers_mut();
@@ -3637,7 +3639,8 @@ fn thread_grant(
             "relay:{space} is not shared with your account, so its thread is not either"
         ))
     };
-    let Some(record) = relay.directory.get(space) else {
+    // The Space's owner need not be the computer's: theirs is held too.
+    let Some(record) = relay.machine_record(space) else {
         return not_shared();
     };
     if record.host.as_deref() != Some(host) {
@@ -5068,8 +5071,28 @@ mod tests {
     }
 
     fn idle_machine(id: &str, registrant: Registrant) -> Arc<Machine> {
+        machine_over(tokio::io::duplex(64).0, id, registrant)
+    }
+
+    /// Connects a computer of `owner`, and returns the streams that reach it.
+    fn connect(relay: &Relay, id: &str, owner: &str) -> tokio::sync::mpsc::Receiver<yamux::Stream> {
         use tokio_util::compat::TokioAsyncReadCompatExt as _;
-        let (a, _b) = tokio::io::duplex(64);
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (tx, reached) = tokio::sync::mpsc::channel(16);
+        mux::spawn(
+            theirs.compat(),
+            yamux::Mode::Server,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        let machine = machine_over(ours, id, Registrant::Account(owner.into()));
+        relay.machines.lock().unwrap().insert(id.into(), machine);
+        reached
+    }
+
+    fn machine_over(a: tokio::io::DuplexStream, id: &str, registrant: Registrant) -> Arc<Machine> {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let (handle, driver) = mux::spawn(
             a.compat(),
@@ -5134,6 +5157,138 @@ mod tests {
         machine.clients.lock().unwrap().remove("bob");
         drop(erasing);
         assert!(relay.hold_recent_client(&machine, &who).is_none());
+    }
+
+    const COMPUTER: &str = "machine-0001";
+    const SPACE: &str = "space-0001";
+
+    /// Ada's computer, shared with bob when `computer_shared`, provides
+    /// carol's Space, always shared with him. Also returns his token.
+    async fn a_shared_computer(computer_shared: bool) -> (Relay, String) {
+        let issuer = crate::oidc::testing::FakeIssuer::new("https://auth.test/realms/cua");
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(cua_push::PushHub::new(
+            cua_push::Registry::open(dir.path().join("push.json")).unwrap(),
+            Arc::new(cua_push::MockProvider::new()),
+        ));
+        let relay = Relay::new(RelayConfig {
+            oidc: Some(Arc::new(OidcValidator::with_jwks(
+                crate::oidc::OidcConfig::new("https://auth.test/realms/cua"),
+                issuer.jwks(),
+            ))),
+            device_enrollment: false,
+            push: Some(crate::push_api::PushConfig::new(hub)),
+            ..RelayConfig::default()
+        });
+        let bob = ["bob".to_owned()];
+        let allow = computer_shared.then_some(&bob[..]);
+        for (owner, id, allow) in [("ada", COMPUTER, allow), ("carol", SPACE, Some(&bob[..]))] {
+            relay
+                .register_machine(&person(owner), id, None, allow, true)
+                .await
+                .unwrap();
+        }
+        relay
+            .directory
+            .set_host(SPACE, Some(COMPUTER))
+            .await
+            .unwrap();
+        (relay, issuer.token("bob", None, "cua-relay", 600))
+    }
+
+    fn ask(path: &str) -> http::request::Builder {
+        axum::http::Request::builder().uri(format!("/m/{COMPUTER}{path}"))
+    }
+
+    /// Bob's call for the thread of carol's Space.
+    fn ask_thread(token: &str) -> http::request::Builder {
+        ask(THREAD_GRANT_PATHS[0])
+            .method("POST")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(THREAD_SPACE_HEADER, SPACE)
+    }
+
+    /// The relay's answer, or `None` when the request reached the computer
+    /// (which never answers).
+    async fn refusal(
+        relay: &Relay,
+        reached: &mut tokio::sync::mpsc::Receiver<yamux::Stream>,
+        request: http::request::Builder,
+    ) -> Option<StatusCode> {
+        use tower::ServiceExt as _;
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                stream = reached.recv() => {
+                    assert!(stream.is_some(), "the computer disconnected");
+                    None
+                }
+                answer = relay.router().oneshot(request) => Some(answer.unwrap().status()),
+            }
+        })
+        .await
+        .expect("neither refused nor forwarded")
+    }
+
+    /// An erasure removes a computer's record before it disconnects it.
+    #[tokio::test]
+    async fn a_connected_computer_without_a_record_is_not_reached() {
+        use base64::Engine as _;
+        let claims = serde_json::json!({
+            "s": "viewer", "r": "sess", "p": "bob", "n": "abc",
+            "e": (assertion::now_secs() + 600) * 1000,
+        });
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let ticket = format!("/media?ticket=v1.{claims}.c2ln");
+        for (removed, erasing) in [(true, false), (true, true), (false, true)] {
+            let what = format!("removed: {removed}, erasing: {erasing}");
+            // Not shared with bob for the thread call: his role on the
+            // computer would answer it before the Space's does.
+            let (shared, _) = a_shared_computer(true).await;
+            let (relay, bob) = a_shared_computer(false).await;
+            let mut at_shared = connect(&shared, COMPUTER, "ada");
+            let mut at_relay = connect(&relay, COMPUTER, "ada");
+            for path in ["/media?sig=abc", &ticket] {
+                let reached = refusal(&shared, &mut at_shared, ask(path)).await;
+                assert_eq!(reached, None, "{path}");
+            }
+            let reached = refusal(&relay, &mut at_relay, ask_thread(&bob)).await;
+            assert_eq!(reached, None, "thread");
+            let audited = relay.audit_kinds("ada");
+
+            let _erasing = erasing.then(|| (shared.begin_erase("ada"), relay.begin_erase("ada")));
+            if removed {
+                shared.directory.remove(COMPUTER).await.unwrap();
+                relay.directory.remove(COMPUTER).await.unwrap();
+            }
+            for path in ["/media?sig=abc", &ticket] {
+                let refused = refusal(&shared, &mut at_shared, ask(path)).await;
+                assert_eq!(refused, Some(StatusCode::BAD_GATEWAY), "{what}: {path}");
+            }
+            let refused = refusal(&relay, &mut at_relay, ask_thread(&bob)).await;
+            assert_eq!(refused, Some(StatusCode::FORBIDDEN), "{what}: thread");
+            for relay in [&shared, &relay] {
+                assert!(relay.machine(COMPUTER).is_some(), "{what}: disconnected");
+                assert!(relay.audit_kinds("").is_empty(), "{what}: audit log");
+            }
+            assert_eq!(relay.audit_kinds("ada"), audited, "{what}: audit log");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_space_whose_owner_is_erased_grants_no_thread() {
+        let (relay, bob) = a_shared_computer(false).await;
+        let mut reached = connect(&relay, COMPUTER, "ada");
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, None);
+        let erasing = relay.begin_erase("carol");
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, Some(StatusCode::FORBIDDEN));
+        // An erasure that gave up lets go of the Space.
+        drop(erasing);
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, None);
     }
 
     /// The upgrade outlives the request that presented the machine token.

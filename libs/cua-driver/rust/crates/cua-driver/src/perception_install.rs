@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
+use crate::cli::args::PerceptionCommand;
 use cua_driver_core::perception_client::{
     PerceptionClient, PerceptionClientResolver, PerceptionWorkerConfig,
 };
@@ -50,8 +51,6 @@ const RECORD: &str = ".install.json";
 
 const MAX_CATALOG_BYTES: u64 = 64 * 1024;
 
-const USAGE: &str = "usage: cua-driver perception install [<version>] | install --local <archive-or-dir> | status [--json] | remove";
-
 /// The release target of a bundle this build can run. The worker is its own
 /// process, so a GNU build of the Driver on Windows runs the MSVC worker.
 fn target() -> String {
@@ -65,62 +64,41 @@ fn target() -> String {
     format!("{}-{system}", std::env::consts::ARCH)
 }
 
-#[derive(Debug, PartialEq)]
-enum Command {
-    Install(Source),
-    Status { json: bool },
-    Remove,
-}
-
-#[derive(Debug, PartialEq)]
 enum Source {
     Release(String),
     Local(PathBuf),
 }
 
-fn parse_args(args: &[String]) -> Result<Command> {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    Ok(match args.as_slice() {
-        ["install"] => Command::Install(Source::Release(DEFAULT_VERSION.to_owned())),
-        ["install", "--local", path] => Command::Install(Source::Local(path.into())),
-        ["install", version] if Version::parse(version).is_ok() => {
-            Command::Install(Source::Release((*version).to_owned()))
-        }
-        ["status"] => Command::Status { json: false },
-        ["status", "--json"] => Command::Status { json: true },
-        ["remove"] => Command::Remove,
-        _ => bail!("{USAGE}"),
-    })
-}
-
-pub(crate) fn run(args: &[String]) {
-    let command = parse_args(args).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        crate::cli::exit(64);
-    });
-    if let Err(error) = Store::for_user().and_then(|store| execute(&store, &command)) {
+pub(crate) fn run(command: PerceptionCommand) {
+    if let Err(error) = Store::for_user().and_then(|store| execute(&store, command)) {
         eprintln!("cua-driver perception: {error:#}");
         crate::cli::exit(1);
     }
 }
 
-fn execute(store: &Store, command: &Command) -> Result<()> {
+fn execute(store: &Store, command: PerceptionCommand) -> Result<()> {
     match command {
-        Command::Install(source) => {
-            let bundle = store.install(source)?;
+        PerceptionCommand::Parse { .. } => unreachable!("perception_cli parses images"),
+        PerceptionCommand::Install { version, local } => {
+            let source = match (local, version) {
+                (Some(path), _) => Source::Local(path),
+                (None, Some(version)) => Source::Release(version.to_string()),
+                (None, None) => Source::Release(DEFAULT_VERSION.to_owned()),
+            };
+            let bundle = store.install(&source)?;
             println!("Installed {}", bundle.describe());
         }
-        Command::Status { json } => {
+        PerceptionCommand::Status { json } => {
             let cli = crate::bundle::cli_name();
             match store.installed()? {
-                Some(bundle) if *json => println!("{:#}", bundle.status()),
-                None if *json => println!("{:#}", json!({ "installed": false })),
+                Some(bundle) if json => println!("{:#}", bundle.status()),
+                None if json => println!("{:#}", json!({ "installed": false })),
                 Some(bundle) => println!("{}", bundle.describe()),
                 None => println!("{ID} is not installed. Run `{cli} perception install`."),
             }
         }
-        Command::Remove if store.remove()? => println!("Removed {ID}."),
-        Command::Remove => println!("{ID} is not installed."),
+        PerceptionCommand::Remove if store.remove()? => println!("Removed {ID}."),
+        PerceptionCommand::Remove => println!("{ID} is not installed."),
     }
     Ok(())
 }
@@ -832,24 +810,5 @@ mod tests {
         assert!(driver_satisfies(">=0.28.2", "0.86.0").unwrap());
         assert!(driver_satisfies(">=0.28.2", "0.86.0-nightly.1").unwrap());
         assert!(!driver_satisfies(">=0.87.0", "0.86.0").unwrap());
-    }
-
-    #[test]
-    fn arguments_name_one_command() {
-        let parse = |args: &[&str]| {
-            parse_args(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
-        };
-        let release = |version: &str| Command::Install(Source::Release(version.to_owned()));
-        assert_eq!(parse(&["install"]).unwrap(), release(DEFAULT_VERSION));
-        assert_eq!(parse(&["install", "1.2.3"]).unwrap(), release("1.2.3"));
-        for invalid in [
-            &["install", "bundle.tar.gz"][..],
-            &["install", "--local"],
-            &["install", "--catalog", "x"],
-            &["status", "--bogus"],
-            &["remove", "cua-perception"],
-        ] {
-            parse(invalid).unwrap_err();
-        }
     }
 }

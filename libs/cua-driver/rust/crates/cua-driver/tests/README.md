@@ -27,5 +27,5 @@ crates.
 
 ```bash
 cargo test -p cua-driver --tests
-cargo test -p cua-driver --test protocol_handshake_test
+cargo test -p cua-driver --test protocol_schema_test
 ```

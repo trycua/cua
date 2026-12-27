@@ -3,7 +3,7 @@
 Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS, Windows, and Linux apps without stealing focus.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
-stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.
+stdio profile, legacy compatibility, and bundled skill resources.
 
 ## Optional visual perception (frozen: no new work)
 
@@ -243,8 +243,7 @@ The MCP process then sends every tool that accepts `include_screenshot` a
 `false` value and replaces any image the driver still returns (for example
 from `get_desktop_state`) with a text note. Text, `snapshot_id`, and
 `element_token` values are unchanged, so the model works from the
-accessibility tree. `--text-only` cannot be combined with
-`CUA_DRIVER_MCP_ENVELOPES=1`.
+accessibility tree.
 
 If the daemon stops or restarts, the standard stdio proxy keeps the MCP
 connection open. The next tool list or tool call reconnects using the same
@@ -270,8 +269,7 @@ Directly spawning a raw `cua-driver serve` outside `CuaDriver.app` without embed
 
 The canonical skill source is `rust/Skills/cua-driver`. It is published as one
 cross-platform ClawHub skill at `@cua/driver`; the bundle includes the
-macOS, Windows, and Linux documents. Direct installs through `cua-driver skills
-install` still keep only the host OS document unless `--all-platforms` is used.
+macOS, Windows, and Linux documents.
 
 ClawHub releases have their own explicit license boundary. The repository stays
 under MIT, while every skill copy published through ClawHub is distributed

@@ -20,12 +20,6 @@ metadata:
       - name: CUA_DRIVER_RS_ENABLE_WAYLAND
         required: false
         description: Native Wayland is on by default on Hyprland, GNOME, KDE, Sway, niri and the Cua compositors. Set to 0 to turn it off, or to 1 to turn it on for any compositor.
-      - name: CUA_DRIVER_RS_MCP_HTTP_PORT
-        required: false
-        description: Optional port for the local MCP HTTP endpoint.
-      - name: CUA_DRIVER_RS_MCP_HTTP_TOKEN
-        required: false
-        description: Required host-generated bearer token when the local MCP HTTP endpoint is enabled.
     homepage: https://cua.ai/docs/cua-driver
 ---
 
@@ -60,7 +54,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 | Goal                                      | Tool or command                                                                                       | Read when needed                                      |
 | ----------------------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | Check installation and capabilities       | `cua-driver --version`, `status`, `doctor`, `describe <tool>`; MCP `tools/list`                       | [Runtime](RUNTIME.md)                                 |
-| Install, update, or grant macOS permissions | `update --apply`, `permissions status`; MDM, authorized VNC approval, or ask the user               | [macOS](MACOS.md#install-and-approve-permissions)     |
+| Install, update, or grant macOS permissions | the installer, `permissions status`; MDM, authorized VNC approval, or ask the user                   | [macOS](MACOS.md#install-and-approve-permissions)     |
 | Find or open the requested app            | `list_apps`, `list_windows`, `launch_app`                                                             | Current platform guide below                          |
 | View a local file in the GUI              | `launch_app({bundle_id, urls:["file:///…"]})` opens it in that app                                    | Current platform guide below                          |
 | Observe one window                        | `get_window_state({pid, window_id, query})`                                                           | [Workflow](WORKFLOW.md)                               |

@@ -1202,7 +1202,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskClass {
         | "list_sessions"
         | "get_agent_cursor_state"
         | "get_recording_state"
-        | "check_for_update"
         | "health_report"
         | "probe" => RiskClass::R0,
 

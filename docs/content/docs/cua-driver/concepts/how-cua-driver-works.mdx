@@ -174,10 +174,8 @@ name and a cursor badge; the label is not a credential. One-shot
 share one screen, keyboard, and focus, and native input is admitted one action
 at a time.
 
-The optional HTTP MCP listener is off unless `CUA_DRIVER_RS_MCP_HTTP_PORT` is
-set, and then requires `CUA_DRIVER_RS_MCP_HTTP_TOKEN` (32 to 4096 characters,
-sent as a bearer token). Windows named pipes accept only the daemon owner's
-user.
+The daemon's socket or named pipe accepts only the daemon owner's user. Cua
+Driver opens no network port.
 
 ## Permissions sit below every transport
 

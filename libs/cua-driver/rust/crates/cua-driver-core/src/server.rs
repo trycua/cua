@@ -11,6 +11,7 @@ use crate::authorization::authorize_tool_call;
 use crate::driver_surface::DriverSurface;
 use crate::mcp_result::{conforming_tool_result, tool_error_result};
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
+use crate::session::SessionTransport;
 use crate::tool::ToolRegistry;
 
 /// Runtime contract consumed by protocol adapters such as MCP.
@@ -95,23 +96,21 @@ impl ToolProvider for DriverSurface {
     }
 }
 
-/// Receives privacy-bounded observations from the stdio MCP transport.
+/// Receives privacy-bounded observations of MCP and daemon requests.
 ///
 /// The observer never receives tool arguments, text/image content, response
-/// bodies, arbitrary MCP metadata, or raw errors. HTTP dispatch reuses the
-/// bounded tool timer directly; HTTP session-start telemetry remains deferred
-/// until the transport has explicit session semantics.
-pub trait StdioObserver: Send + Sync + 'static {
+/// bodies, arbitrary MCP metadata, or raw errors.
+pub trait ServerObserver: Send + Sync + 'static {
     fn on_session_started(&self, metadata: InitializeMetadata);
-    fn on_tool_completed(&self, outcome: ToolCompletionObservation);
+    fn on_tool_completed(&self, outcome: ToolCompletionObservation, transport: SessionTransport);
 }
 
-static STDIO_OBSERVER: OnceLock<Arc<dyn StdioObserver>> = OnceLock::new();
+static SERVER_OBSERVER: OnceLock<Arc<dyn ServerObserver>> = OnceLock::new();
 
-/// Register the process-wide stdio observer. Registration is intentionally
+/// Register the process-wide server observer. Registration is intentionally
 /// one-shot so a second subsystem cannot replace the privacy policy at runtime.
-pub fn set_stdio_observer(observer: Arc<dyn StdioObserver>) -> bool {
-    STDIO_OBSERVER.set(observer).is_ok()
+pub fn set_server_observer(observer: Arc<dyn ServerObserver>) -> bool {
+    SERVER_OBSERVER.set(observer).is_ok()
 }
 
 /// Coarse duration buckets used by tool-completion observations.
@@ -491,14 +490,18 @@ impl ToolObservationTimer {
     }
 }
 
-/// Notify the registered observer about a proxy-path initialize request.
-pub fn observe_proxy_session_started(metadata: InitializeMetadata) {
-    notify_session_started(metadata);
+/// Tell the registered observer about an MCP `initialize` request.
+pub fn observe_session_started(metadata: InitializeMetadata) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_session_started(metadata);
+    }
 }
 
-/// Notify the registered observer about a proxy-path tool result.
-pub fn observe_proxy_tool_completed(outcome: ToolCompletionObservation) {
-    notify_tool_completed(outcome);
+/// Tell the registered observer about one tool result served over `transport`.
+pub fn observe_tool_completed(outcome: ToolCompletionObservation, transport: SessionTransport) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_tool_completed(outcome, transport);
+    }
 }
 
 /// Build a completion timer from a `tools/call` request while extracting only
@@ -539,18 +542,6 @@ pub fn tool_observation_timer(
         valid_params,
         path,
     ))
-}
-
-fn notify_session_started(metadata: InitializeMetadata) {
-    if let Some(observer) = STDIO_OBSERVER.get() {
-        observer.on_session_started(metadata);
-    }
-}
-
-fn notify_tool_completed(outcome: ToolCompletionObservation) {
-    if let Some(observer) = STDIO_OBSERVER.get() {
-        observer.on_tool_completed(outcome);
-    }
 }
 
 const MAX_TOOL_NAME_CHARS: usize = 64;
@@ -757,9 +748,7 @@ fn size_bucket(size: usize) -> OutputSizeBucket {
 }
 
 /// Dispatch one MCP JSON-RPC request against the registry (initialize /
-/// tools/list / tools/call). Shared by the stdio loop above and the
-/// daemon's HTTP transport (`cua-driver`'s `mcp_http`) so both speak the
-/// exact same MCP semantics.
+/// tools/list / tools/call).
 pub async fn handle_request(
     req: Request,
     id: serde_json::Value,

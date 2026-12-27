@@ -24,7 +24,7 @@ Keep platform-specific behavior inside the matching `platform-<os>` crate.
 
 The [internal protocol](scripts/daemon-lanes/protocol.md) pairs one ordered
 JSON command and event stream with a read-only local frame ring. See the
-[TLA+ model](crates/cua-driver/models/daemon_lanes.md) for the concurrency
+[TLA+ model](crates/cua-driver-live/models/daemon_lanes.md) for the concurrency
 properties and the [Linux replay](scripts/daemon-lanes/README.md) for the
 performance comparison and reproduction steps.
 

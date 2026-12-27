@@ -914,7 +914,7 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
 /// - `browser.state`, `browser.prepare`, `browser.cdp`
-/// - `driver.update_check`, `driver.probe`
+/// - `driver.probe`
 ///
 /// Tools with no entry get `[]` — that's fine, it just means
 /// downstream consumers fall back to matching by tool name for them.
@@ -994,7 +994,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "browser_cdp" => &["browser.cdp"],
 
         // ── driver self-service ──────────────────────────────────────
-        "check_for_update" => &["driver.update_check"],
         "probe" => &["driver.probe"],
 
         // ── unsupported_platform stub & anything else ────────────────
@@ -7664,7 +7663,6 @@ mod capability_tests {
         "stop_recording",
         "get_recording_state",
         // misc
-        "check_for_update",
         "probe",
         // Browser binding and CDP
         "get_browser_state",
@@ -7745,7 +7743,6 @@ mod capability_tests {
         "browser.prepare",
         "browser.cdp",
         // driver self
-        "driver.update_check",
         "driver.guide",
         "driver.probe",
     ];

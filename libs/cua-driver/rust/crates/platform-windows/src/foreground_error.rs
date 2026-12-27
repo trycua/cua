@@ -12,7 +12,7 @@ pub(crate) enum ForegroundError {
     /// Nothing was sent.
     #[error("foreground_unavailable: {0}")]
     Refused(String),
-    /// Input was sent, and a window the target did not open is in front now.
+    /// Input was sent, and another window is in front now.
     #[error("foreground_changed: {0}")]
     Changed(String),
     /// The input was inserted, but the target was not seen to read it.

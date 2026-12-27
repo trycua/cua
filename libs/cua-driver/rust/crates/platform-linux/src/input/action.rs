@@ -16,7 +16,7 @@
 //! ends before the next desktop action starts.
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -98,6 +98,11 @@ impl Action {
         .ok_or_else(out_of_time)
     }
 
+    /// Whether a press is held, with the fenced sockets open for its release.
+    pub(super) fn is_holding(&self) -> bool {
+        lock(&self.phase).holding
+    }
+
     /// The releases are out: shut the fenced sockets if the caller left.
     pub(super) fn end_hold(&self) {
         let mut phase = lock(&self.phase);
@@ -119,7 +124,20 @@ impl Action {
         let mut phase = lock(&self.phase);
         phase.abandoned = true;
         phase.shut_abandoned();
+        let mut holding = phase.holding;
         drop(phase);
+        // A press under way finishes its write, unless the server has stopped
+        // reading: that write could block for good, so its socket is shut.
+        while holding && matches!(self.sending.try_lock(), Err(TryLockError::WouldBlock)) {
+            let mut phase = lock(&self.phase);
+            if !phase.fenced.iter().all(is_writable) {
+                phase.holding = false;
+                phase.shut_abandoned();
+            }
+            holding = phase.holding;
+            drop(phase);
+            std::thread::sleep(Duration::from_micros(100));
+        }
         drop(lock(&self.sending));
     }
 
@@ -152,6 +170,15 @@ fn out_of_time() -> anyhow::Error {
         "{}: the call ran out of time, so no further input was sent",
         super::foreground::CODE_TIMEOUT
     )
+}
+
+fn is_writable(socket: &OwnedFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut poll, 1, 0) != 0 }
 }
 
 fn shut_down(socket: &OwnedFd) {
@@ -480,6 +507,12 @@ mod tests {
 
     #[test]
     fn abandon_shuts_a_fenced_socket_without_waiting_for_a_wedged_send() {
+        for hold in [false, true] {
+            abandon_a_wedged_send(hold);
+        }
+    }
+
+    fn abandon_a_wedged_send(hold: bool) {
         use std::io::Write;
         let (mut socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let action = Action::new(Duration::from_secs(60));
@@ -488,14 +521,19 @@ mod tests {
         let worker = {
             let action = action.clone();
             std::thread::spawn(move || {
-                action.admit(|| {
+                let send = || {
                     started.send(()).unwrap();
                     loop {
                         if let Err(error) = socket.write_all(&[0; 65536]) {
                             return error;
                         }
                     }
-                })
+                };
+                if hold {
+                    action.admit_hold(send)
+                } else {
+                    action.admit(send)
+                }
             })
         };
         sending.recv().unwrap();

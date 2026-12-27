@@ -3258,7 +3258,8 @@ type Posting = (Window, EventMask, [u8; 32]);
 /// XSendEvent presses and the releases they still owe. Unlike XTest, a
 /// repeated release reaches the target, so an abandoned call cannot send one
 /// again to be sure. Its connection stays open from the first press until
-/// this drops, and each release goes out once, there.
+/// this drops, and each release goes out once, there. Only a server that has
+/// stopped reading gets them on a fresh connection instead.
 struct Posted<'a> {
     req: Request<'a>,
     conn: &'a RustConnection,
@@ -3283,10 +3284,13 @@ impl<'a> Posted<'a> {
         releases: impl IntoIterator<Item = Posting>,
         send: impl FnOnce() -> Result<T, x11rb::errors::ConnectionError>,
     ) -> Result<T> {
-        let sent = self.req.send_hold(send)?;
-        self.held = true;
-        self.owed.extend(releases);
-        Ok(sent)
+        let (held, owed) = (&mut self.held, &mut self.owed);
+        self.req.send_hold(|| {
+            // Before the send, which can fail with some presses delivered.
+            *held = true;
+            owed.extend(releases);
+            send()
+        })
     }
 
     /// Queue every owed release, latest first, for the caller to flush.
@@ -3305,12 +3309,30 @@ impl Drop for Posted<'_> {
         if !self.held {
             return;
         }
-        if !self.owed.is_empty() || self.req.abandoned().is_some() {
-            if let Err(error) = self.release() {
-                tracing::warn!("releasing the input of a failed call failed: {error:#}");
+        let abandoned = self.req.abandoned();
+        match abandoned.filter(|action| !action.is_holding()) {
+            // The server stopped reading during a press, so abandoning shut
+            // this connection with the releases unsent.
+            Some(action) => {
+                let owed = std::mem::take(&mut self.owed);
+                let release = move |conn: &RustConnection| {
+                    for (window, mask, event) in owed.into_iter().rev() {
+                        conn.send_event(false, window, mask, event)?;
+                    }
+                    Ok(())
+                };
+                if let Err(error) = send_abandoned(action, release) {
+                    tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
+                }
             }
-            // Shutting the connection discards what the server has not read.
-            settle_synthetic_events(self.conn);
+            None if !self.owed.is_empty() || self.req.abandoned().is_some() => {
+                if let Err(error) = self.release() {
+                    tracing::warn!("releasing the input of a failed call failed: {error:#}");
+                }
+                // Shutting the connection discards what the server has not read.
+                settle_synthetic_events(self.conn);
+            }
+            None => {}
         }
         if let Some(action) = self.req.action {
             action.end_hold();
@@ -4867,6 +4889,20 @@ mod admission_tests {
             }
         }
         assert_eq!(releases, presses, "every admitted press needs its release");
+    }
+
+    #[test]
+    fn a_background_press_that_fails_to_send_ends_its_hold() {
+        let (_server, display) = private_display();
+        let _display = crate::test_env::x11_display(&display);
+        let action = action::Action::new(Duration::from_secs(60));
+        let req = Request::new(&action);
+        let (conn, _) = connect_x11_for_input(req).unwrap();
+        let mut posted = Posted::new(req, &conn);
+        let failed = || Err::<(), _>(x11rb::errors::ConnectionError::UnknownError);
+        posted.press([], failed).unwrap_err();
+        drop(posted);
+        assert!(!action.is_holding());
     }
 
     #[test]

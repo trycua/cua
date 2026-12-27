@@ -511,6 +511,11 @@ impl ServerContext {
             .send_modify(|count| *count += 1);
     }
 
+    /// Current session revocation count (see [`Self::session_revocations`]).
+    pub(crate) fn session_revocation(&self) -> u64 {
+        *self.inner.session_revocations.borrow()
+    }
+
     /// Changes whenever sessions must be revoked: the tunnel service stops
     /// forwards and the hotspot, the volume unmounts.
     pub fn session_revocations(&self) -> tokio::sync::watch::Receiver<u64> {

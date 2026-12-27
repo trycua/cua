@@ -140,14 +140,7 @@ pub unsafe fn element_window_id(element: AXUIElementRef) -> Option<AxWindowId> {
     element_window_id_within(element, None, None).ok().flatten()
 }
 
-/// Like [`element_window_id`], clamping every AX IPC to `deadline` (when set)
-/// and respecting `cancel`. Returns `Err(AxIpcStop)` when cancelled, when the
-/// deadline expires, or when an IPC times out instead of collapsing to `None`.
-///
-/// # Safety
-///
-/// `element` must be a valid `AXUIElementRef` for the duration of the call.
-pub(crate) unsafe fn element_window_id_within(
+unsafe fn element_window_id_within(
     element: AXUIElementRef,
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
@@ -165,37 +158,15 @@ pub(crate) unsafe fn element_window_id_within(
         if cancelled_or_expired(cancel, deadline, Instant::now()) {
             return Err(AxIpcStop::Timeout);
         }
-        let applied_children = check_and_clamp_element(*window, deadline, cancel)?;
-        let children_started = Instant::now();
-        let children = match copy_children_checked(*window) {
-            Ok(children) => children,
-            Err(error) => {
-                if let Some(stop) = classify_ipc_error(
-                    error,
-                    children_started.elapsed(),
-                    applied_children,
-                    deadline,
-                    Instant::now(),
-                ) {
-                    return Err(stop);
-                }
-                if cancelled_or_expired(cancel, deadline, Instant::now()) {
-                    return Err(AxIpcStop::Timeout);
-                }
-                Vec::new()
-            }
-        };
+        let _ = check_and_clamp_element(*window, deadline, cancel)?;
         let mut has_sheet = false;
-        for child in children {
+        for child in copy_children(*window) {
             let _reset_child = deadline.map(|_| ElementTimeoutReset::new(&child));
             let _ = check_and_clamp_element(*child, deadline, cancel)?;
             if is_sheet(&child) {
                 has_sheet = true;
                 break;
             }
-        }
-        if !has_sheet && cancelled_or_expired(cancel, deadline, Instant::now()) {
-            return Err(AxIpcStop::Timeout);
         }
         if has_sheet {
             window_id = nearest_window_ancestor_within(element, deadline, cancel)?.or(window_id);
@@ -256,9 +227,6 @@ unsafe fn nearest_window_ancestor_within(
         }
         let _ = check_and_clamp_element(*node, deadline, cancel)?;
         current = parent_of(&node);
-        if current.is_none() && cancelled_or_expired(cancel, deadline, Instant::now()) {
-            return Err(AxIpcStop::Timeout);
-        }
     }
     Ok(None)
 }

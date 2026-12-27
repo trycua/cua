@@ -26,7 +26,8 @@ name: "CD: Images on cua-spacesd release"
 # Why workflow_run: cd-cua-spacesd.yml publishes the release with
 # GITHUB_TOKEN, and events made with GITHUB_TOKEN (release: published) start
 # no workflows. workflow_run of the tag-pushed run fires once its assets are
-# attached, which is what cd-image-linux (spacesd_source=release) downloads.
+# attached, which is what cd-image-linux, cd-image-omarchy and
+# cd-image-windows (spacesd_source=release) download.
 #
 # Why the pins job uses the release GitHub App (RELEASE_APP_ID /
 # RELEASE_APP_PRIVATE_KEY, as release-please.yml): a PR opened with
@@ -134,6 +135,8 @@ jobs:
     with:
       publish: true
       series: edge
+      spacesd_source: release
+      spacesd_version: ${{ needs.resolve.outputs.version }}
 
   windows:
     needs: resolve
@@ -144,6 +147,8 @@ jobs:
       packages: write
     with:
       stage: publish
+      spacesd_source: release
+      spacesd_version: ${{ needs.resolve.outputs.version }}
 
   # Builds cua-spacesd from this checkout (main at the release); its promote
   # job opens the bench catalog PR itself.

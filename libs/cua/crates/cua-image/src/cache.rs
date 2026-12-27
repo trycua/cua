@@ -4,6 +4,7 @@
 //! ~/.cua/images/
 //!   blobs/sha256/<hex>                 verified registry blobs (layers, configs)
 //!   disks/<manifest-hex>/disk.qcow2    extracted containerDisk disks
+//!   disks/<manifest-hex>/admission.json the check that admitted the disk
 //!   rootfs/<manifest-hex>/             unpacked rootfs trees
 //!   refs/<registry>/<repo>/<tag>.json  last resolved digest per tag (informational)
 //! ```

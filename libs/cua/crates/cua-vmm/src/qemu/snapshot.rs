@@ -65,6 +65,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{Boot, QemuRuntime, QemuState, QmpClient, img};
+use crate::disk_image::AdmittedDisk;
 use crate::error::{Result, VmmError};
 use crate::host;
 use crate::types::*;
@@ -426,7 +427,7 @@ impl QemuRuntime {
         &self,
         st: &QemuState,
         spec: &StartSpec,
-        backing: &Path,
+        backing: &AdmittedDisk,
         key: &str,
     ) -> Result<MemorySnapshot> {
         let dir = self.golden_root().join(key);
@@ -496,7 +497,7 @@ impl QemuRuntime {
         &self,
         st: &QemuState,
         spec: &StartSpec,
-        backing: &Path,
+        backing: &AdmittedDisk,
         target: &Path,
     ) -> Result<()> {
         let root = self.golden_root();
@@ -536,9 +537,9 @@ impl QemuRuntime {
             ..st.clone()
         };
         let res: Result<()> = async {
-            img::create_overlay(backing, &tpl.disk).await?;
+            let disk = img::create_overlay(backing, &tpl.disk).await?;
             if let Some(gb) = spec.disk_size_gb {
-                img::grow_to(&tpl.disk, gb).await?;
+                img::grow_to(&disk, gb).await?;
             }
             let ssh = crate::cloudinit::managed_ssh(&tmp)
                 .await
@@ -751,7 +752,7 @@ impl QemuRuntime {
     ) -> Result<()> {
         let dir = self.dir(&st.name);
         let _ = std::fs::remove_file(&st.disk);
-        img::create_overlay(&snap.disk(), &st.disk).await?;
+        img::create_overlay(&self.admitted_disk(&snap.disk())?, &st.disk).await?;
         if let super::Firmware::UefiPflash { vars, .. } = &st.firmware {
             let golden = snap.dir.join("efivars.qcow2");
             if golden.exists() {
@@ -1159,7 +1160,7 @@ impl QemuRuntime {
             ..ck.clone()
         };
         let res: Result<()> = async {
-            img::create_overlay(&snap.disk(), &helper.disk).await?;
+            img::create_overlay(&self.admitted_disk(&snap.disk())?, &helper.disk).await?;
             if let Some(seed) = seed.filter(|p| p.is_file()) {
                 let p = tmp.join("seed.iso");
                 copy_file(seed, &p)?;
@@ -1464,6 +1465,8 @@ mod tests {
         )
         .unwrap();
         let backing = d.path().join("base.qcow2");
+        crate::disk_image::testing::Qcow2::default().write(&backing);
+        let backing = AdmittedDisk::admit(&backing).unwrap();
         let err = r
             .golden(&st, &spec, &backing, "k1")
             .await

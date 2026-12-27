@@ -1724,8 +1724,14 @@ impl LumeRuntime {
                     "needed to convert Linux disks for Lume (`brew install qemu`)",
                 )
             })?;
-            let (s, d) = (src.display().to_string(), raw.display().to_string());
-            host::run(&qemu_img, &["convert", "-q", "-O", "raw", &s, &d]).await?;
+            let src = crate::disk_image::AdmittedDisk::admit(src)?;
+            let (s, d) = (src.path().display().to_string(), raw.display().to_string());
+            let fmt = src.format().as_str();
+            host::run(
+                &qemu_img,
+                &["convert", "-q", "-f", fmt, "-O", "raw", &s, &d],
+            )
+            .await?;
             if let Some(gb) = spec.disk_size_gb {
                 host::run(
                     &qemu_img,

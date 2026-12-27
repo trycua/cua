@@ -33,6 +33,7 @@ pub mod container;
 pub mod containerization;
 pub mod density;
 pub mod disk;
+pub mod disk_image;
 pub mod egress;
 pub mod elf;
 pub mod error;

@@ -880,6 +880,7 @@ async fn failed_start_child() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut st = tpm_state("vm", &dir);
     st.arch = Arch::host();
+    crate::disk_image::testing::Qcow2::default().write(&st.disk);
     runtime.save(&st).unwrap();
     let mut spec = StartSpec::new("vm", ImageSource::Existing);
     spec.os = GuestOs::Windows;

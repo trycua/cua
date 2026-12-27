@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::auto::QemuPackageManager;
+use crate::disk_image::{self, AdmittedDisk};
 use crate::error::{Result, VmmError};
 use crate::exec::{GuestExec, SshExec};
 use crate::host;
@@ -844,12 +845,56 @@ impl QemuRuntime {
         Ok(accel.to_string())
     }
 
+    /// The chain of `disk`, admitted: one of this runtime's, or an image.
+    /// Checked before a QEMU tool opens it, also when an earlier version of
+    /// cua (which did not check images) made the VM.
+    fn disk_chain(&self, disk: &Path, within: Option<&[PathBuf]>) -> Result<Vec<AdmittedDisk>> {
+        disk_image::managed_chain(
+            disk,
+            &disk_image::ManagedDirs {
+                root: &self.cfg.root,
+                imported: &self.cfg.root.join(export::IMPORTED),
+                within,
+            },
+        )
+    }
+
+    /// `disk` (a VM's, a checkpoint's, a base's) with its whole backing
+    /// chain checked.
+    pub fn admitted_disk(&self, disk: &Path) -> Result<AdmittedDisk> {
+        Ok(self.disk_chain(disk, None)?.swap_remove(0))
+    }
+
+    /// Checks the disks `st` is about to run with, against the formats its
+    /// state names.
+    fn check_drives(&self, st: &QemuState) -> Result<()> {
+        let mut drives = vec![(&st.disk, &st.disk_format)];
+        if let Firmware::UefiPflash {
+            vars, vars_format, ..
+        } = &st.firmware
+        {
+            drives.push((vars, vars_format));
+        }
+        for (path, format) in drives {
+            let disk = self.admitted_disk(path)?;
+            if disk.format().as_str() != format {
+                return Err(VmmError::Refused(format!(
+                    "disk image {} is refused: it is {}, but '{}' records it as {format}",
+                    path.display(),
+                    disk.format().as_str(),
+                    st.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn resolve_source(
         &self,
         image: &ImageSource,
         arch: Arch,
         creds: Option<&RegistryCredentials>,
-    ) -> Result<PathBuf> {
+    ) -> Result<AdmittedDisk> {
         match image {
             ImageSource::Disk { path } => {
                 if !path.exists() {
@@ -858,13 +903,14 @@ impl QemuRuntime {
                         path.display()
                     )));
                 }
-                Ok(path.clone())
+                AdmittedDisk::admit(path)
             }
             ImageSource::Oci { reference } => match &self.cfg.resolver {
                 // Credentials only for the image's own registry.
                 Some(r) => {
                     let creds = creds.filter(|c| c.applies_to(registry_of(reference)));
-                    r.resolve_with_credentials(reference, arch, creds).await
+                    let disk = r.resolve_with_credentials(reference, arch, creds).await?;
+                    AdmittedDisk::admit(&disk)
                 }
                 None => Err(VmmError::invalid(format!(
                     "cannot boot OCI reference '{reference}' under QEMU without a DiskResolver \
@@ -971,7 +1017,7 @@ impl QemuRuntime {
     async fn create_instance(
         &self,
         name: &str,
-        backing: Option<&Path>,
+        backing: Option<&AdmittedDisk>,
         install_iso: Option<PathBuf>,
         spec_like: &StartSpec,
         source: Option<String>,
@@ -1001,12 +1047,12 @@ impl QemuRuntime {
         let arch = spec_like.effective_arch();
         let disk = dir.join("disk.qcow2");
         let res: Result<QemuState> = async {
-            match backing {
+            let made = match backing {
                 Some(b) => img::create_overlay(b, &disk).await?,
                 None => img::create_blank(&disk, spec_like.disk_size_gb.unwrap_or(32)).await?,
-            }
+            };
             if let Some(gb) = spec_like.disk_size_gb {
-                img::grow_to(&disk, gb).await?;
+                img::grow_to(&made, gb).await?;
             }
             let (os, want) = boot_hints(backing, arch, spec_like).await;
             let firmware = self.setup_firmware(&dir, arch, os, want).await?;
@@ -1113,6 +1159,7 @@ impl QemuRuntime {
         boot: Boot,
         persist: bool,
     ) -> Result<()> {
+        self.check_drives(st)?;
         windows_arm_host(st.os, st.arch, Arch::host(), host::HostOs::current())?;
         let floored;
         let spec = if guest_memory_mb(st.os, st.arch, spec.memory_mb) > spec.memory_mb {
@@ -1971,7 +2018,11 @@ impl QemuRuntime {
         std::fs::create_dir_all(&layers)?;
         let layer = layers.join(format!("{}-{}.qcow2", st.name, unique_suffix()));
         std::fs::rename(&st.disk, &layer)?;
-        if let Err(e) = img::create_overlay(&layer, &st.disk).await {
+        let made = match self.admitted_disk(&layer) {
+            Ok(l) => img::create_overlay(&l, &st.disk).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = made {
             // Put the disk back so the instance is not left without one.
             let _ = std::fs::rename(&layer, &st.disk);
             return Err(e);
@@ -2561,7 +2612,7 @@ impl Budget {
 /// containerDisk boots without per-image flags: a GPT with an ESP and no BIOS
 /// boot partition needs UEFI, and Microsoft partitions mean a Windows guest.
 async fn boot_hints(
-    backing: Option<&Path>,
+    backing: Option<&AdmittedDisk>,
     arch: Arch,
     spec: &StartSpec,
 ) -> (GuestOs, Option<BootFirmware>) {
@@ -2575,11 +2626,11 @@ async fn boot_hints(
     match img::partition_layout(disk).await {
         Ok(Some(layout)) => {
             if layout.windows && os == GuestOs::Linux {
-                tracing::info!(disk = %disk.display(), "Windows partitions found; booting as a Windows guest");
+                tracing::info!(disk = %disk.path().display(), "Windows partitions found; booting as a Windows guest");
                 os = GuestOs::Windows;
             }
             if want.is_none() && layout.efi_only() {
-                tracing::info!(disk = %disk.display(), "GPT disk without a BIOS boot partition; booting UEFI");
+                tracing::info!(disk = %disk.path().display(), "GPT disk without a BIOS boot partition; booting UEFI");
                 want = Some(BootFirmware::Efi);
             }
         }
@@ -3186,18 +3237,18 @@ impl Runtime for QemuRuntime {
         }
         let arch = Arch::host();
         let src = self.resolve_source(image, arch, None).await?;
-        let fmt = img::info(&src, true).await?.format;
         let source = match image {
             ImageSource::Oci { reference } => Some(reference.clone()),
-            _ => Some(src.display().to_string()),
+            ImageSource::Disk { path } => Some(path.display().to_string()),
+            ImageSource::Existing => None,
         };
         let st = QemuState {
             name: base_name.into(),
             kind: EntryKind::Base,
             arch,
             os: GuestOs::Linux,
-            disk: std::fs::canonicalize(&src)?,
-            disk_format: fmt,
+            disk: src.path().to_path_buf(),
+            disk_format: src.format().as_str().into(),
             install_iso: None,
             seed_iso: None,
             firmware: Firmware::Bios,
@@ -3317,7 +3368,10 @@ impl Runtime for QemuRuntime {
                                 .extension()
                                 .is_some_and(|e| e.eq_ignore_ascii_case("iso")) =>
                         {
-                            (None, Some(path.clone()))
+                            (
+                                None,
+                                Some(AdmittedDisk::admit_iso(path)?.path().to_path_buf()),
+                            )
                         }
                         other => (
                             Some(
@@ -3337,7 +3391,7 @@ impl Runtime for QemuRuntime {
                         ImageSource::Existing => None,
                     };
                     let st = self
-                        .create_instance(&spec.name, backing.as_deref(), iso, spec, source)
+                        .create_instance(&spec.name, backing.as_ref(), iso, spec, source)
                         .await?;
                     (st, backing)
                 }
@@ -3374,8 +3428,8 @@ impl Runtime for QemuRuntime {
         }
         // A new VM of a configuration with a golden snapshot restores it
         // (recording it first if needed) instead of booting.
-        if let Some(backing) = fresh_backing.as_deref()
-            && let Some(key) = self.golden_key(&st, spec, backing).await
+        if let Some(backing) = fresh_backing.as_ref()
+            && let Some(key) = self.golden_key(&st, spec, backing.path()).await
         {
             crate::progress::report(crate::progress::Progress::phase(
                 crate::progress::Phase::Booting,
@@ -3419,7 +3473,7 @@ impl Runtime for QemuRuntime {
             // Always seed a Linux guest (see `seed_for_spec`).
             self.write_seed(&mut st, spec).await?;
             if let Some(gb) = spec.disk_size_gb {
-                img::grow_to(&st.disk, gb).await?;
+                img::grow_to(&self.admitted_disk(&st.disk)?, gb).await?;
             }
             crate::progress::report(crate::progress::Progress::phase(
                 crate::progress::Phase::Booting,
@@ -3442,11 +3496,11 @@ impl Runtime for QemuRuntime {
                 tracing::warn!(error = %e, golden = %snap.dir.display(), "golden snapshot did not restore; booting cold");
                 self.drop_golden(&snap);
                 st.restore_from = None;
-                let backing = fresh_backing.as_deref().ok_or(e)?;
+                let backing = fresh_backing.as_ref().ok_or(e)?;
                 let _ = std::fs::remove_file(&st.disk);
-                img::create_overlay(backing, &st.disk).await?;
+                let disk = img::create_overlay(backing, &st.disk).await?;
                 if let Some(gb) = spec.disk_size_gb {
-                    img::grow_to(&st.disk, gb).await?;
+                    img::grow_to(&disk, gb).await?;
                 }
             }
             if st.restore_from.is_none() && !Self::is_running(&st) {
@@ -3561,7 +3615,8 @@ impl Runtime for QemuRuntime {
             return Err(VmmError::invalid("a VM needs at least 256 MiB of memory"));
         }
         if let Some(gb) = shape.disk_gb {
-            let have = img::info(&st.disk, true).await?.virtual_size;
+            let disk = self.admitted_disk(&st.disk)?;
+            let have = img::info(&disk, true).await?.virtual_size;
             if u64::from(gb) * 1024 * 1024 * 1024 < have {
                 return Err(VmmError::invalid(format!(
                     "a disk only grows: it is {} GiB, not {gb}",
@@ -3682,7 +3737,11 @@ impl Runtime for QemuRuntime {
             }
             let (snap, firmware, ssh) = self.save_memory(&src, &dir.join("snapshot"), true).await?;
             let disk = dir.join("disk.qcow2");
-            if let Err(e) = img::create_overlay(&snap.disk(), &disk).await {
+            let made = match self.admitted_disk(&snap.disk()) {
+                Ok(d) => img::create_overlay(&d, &disk).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = made {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(e);
             }
@@ -3733,7 +3792,8 @@ impl Runtime for QemuRuntime {
                 )?;
                 let layers = self.layers_dir();
                 let layer = layers.join(format!("{src_name}-{snap}-{}.qcow2", unique_suffix()));
-                img::convert(&src.disk, &layer, false, Some(snap)).await?;
+                let disk = self.admitted_disk(&src.disk)?;
+                img::convert(&disk, &layer, false, Some(snap)).await?;
                 layer
             }
             (None, EntryKind::Base | EntryKind::Checkpoint) => src.disk.clone(),
@@ -3743,6 +3803,7 @@ impl Runtime for QemuRuntime {
                 layer
             }
         };
+        let backing = self.admitted_disk(&backing)?;
         let disk = dir.join("disk.qcow2");
         match (snapshot, src.kind) {
             // Every fork of a fork source starts with the same empty overlay
@@ -3757,7 +3818,9 @@ impl Runtime for QemuRuntime {
                 std::fs::create_dir_all(&dir)?;
                 std::fs::copy(&template, &disk)?;
             }
-            _ => img::create_overlay(&backing, &disk).await?,
+            _ => {
+                img::create_overlay(&backing, &disk).await?;
+            }
         }
         // A checkpoint's key may go with it; the fork keeps its own copy.
         let ssh = match &src.ssh {
@@ -4139,8 +4202,7 @@ impl Runtime for QemuRuntime {
             if Self::is_running(&st) {
                 self.qmp(vm).await?.delvm(snap).await?;
             } else {
-                let d = st.disk.display().to_string();
-                host::run(img::qemu_img()?, &["snapshot", "-d", snap, &d]).await?;
+                img::delete_snapshot(&self.admitted_disk(&st.disk)?, snap).await?;
             }
             st.snapshots.retain(|s| s != snap);
             return self.save(&st);
@@ -5828,7 +5890,13 @@ mod tests {
         std::fs::write(&backing, b"not really a disk").unwrap();
         let spec = StartSpec::new("o1", ImageSource::disk(&backing));
         let overlay = r
-            .create_instance("o1", Some(&backing), None, &spec, None)
+            .create_instance(
+                "o1",
+                Some(&AdmittedDisk::admit(&backing).unwrap()),
+                None,
+                &spec,
+                None,
+            )
             .await
             .err();
         let blank = r.create_instance("b1", None, None, &spec, None).await.err();

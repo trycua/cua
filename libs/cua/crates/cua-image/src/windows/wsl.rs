@@ -179,11 +179,17 @@ pub fn qemu_command(plan: &InstallPlan, stage: &str) -> String {
         "-device ahci,id=ahci".into(),
         "-device ide-hd,drive=disk0,bus=ahci.0,bootindex=1".into(),
         // The Windows ISO first: a blank disk first leaves OVMF in the EFI shell.
-        format!("-drive file={stage}/windows.iso,if=none,media=cdrom,readonly=on,id=cd0"),
+        format!(
+            "-drive file={stage}/windows.iso,format=raw,if=none,media=cdrom,readonly=on,id=cd0"
+        ),
         "-device ide-cd,drive=cd0,bus=ahci.1,bootindex=0".into(),
-        format!("-drive file={stage}/unattend.iso,if=none,media=cdrom,readonly=on,id=cd1"),
+        format!(
+            "-drive file={stage}/unattend.iso,format=raw,if=none,media=cdrom,readonly=on,id=cd1"
+        ),
         "-device ide-cd,drive=cd1,bus=ahci.2".into(),
-        format!("-drive file={stage}/virtio-win.iso,if=none,media=cdrom,readonly=on,id=cd2"),
+        format!(
+            "-drive file={stage}/virtio-win.iso,format=raw,if=none,media=cdrom,readonly=on,id=cd2"
+        ),
         "-device ide-cd,drive=cd2,bus=ahci.3".into(),
         "-display none".into(),
         format!("-qmp tcp:0.0.0.0:{QMP_PORT},server,nowait"),
@@ -196,6 +202,12 @@ pub fn qemu_command(plan: &InstallPlan, stage: &str) -> String {
         "-rtc base=localtime".into(),
     ];
     args.join(" ")
+}
+
+/// Copies the installed disk from `stage` to `out` and drops the stage. The
+/// guest wrote that disk, so its format is given, never probed.
+fn copy_back_script(stage: &str, out: &str) -> String {
+    format!("set -e; qemu-img convert -f qcow2 -O qcow2 {stage}/disk.qcow2 '{out}'; rm -rf {stage}")
 }
 
 async fn qmp(cmd: &str) -> bool {
@@ -316,10 +328,7 @@ impl<W: Wsl + 'static> Installer for WslInstaller<W> {
         let _ = tokio::time::timeout(Duration::from_secs(60), vm).await;
         result?;
         let out = plan.work_dir.join("installed.qcow2");
-        let copy = format!(
-            "set -e; qemu-img convert -O qcow2 {stage}/disk.qcow2 '{}'; rm -rf {stage}",
-            to(&out)
-        );
+        let copy = copy_back_script(&stage, &to(&out));
         let (code, _) = self.wsl.sh(&copy, Duration::from_secs(1800)).await?;
         if code != 0 || !out.exists() {
             return Err(ImageError::Build {
@@ -465,6 +474,15 @@ mod tests {
         assert!(!c.contains("/mnt/"), "{c}");
         assert!(c.contains("hostfwd=tcp:0.0.0.0:18000-:3211"));
         assert!(c.contains("-m 6144 -smp 4"));
+    }
+
+    #[test]
+    fn the_installed_disk_is_read_as_qcow2_never_probed() {
+        assert_eq!(
+            copy_back_script("$HOME/cua-build/n", "/mnt/c/w/installed.qcow2"),
+            "set -e; qemu-img convert -f qcow2 -O qcow2 $HOME/cua-build/n/disk.qcow2 \
+             '/mnt/c/w/installed.qcow2'; rm -rf $HOME/cua-build/n"
+        );
     }
 
     #[tokio::test]

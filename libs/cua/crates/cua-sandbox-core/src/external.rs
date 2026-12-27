@@ -1485,6 +1485,17 @@ impl LocalRuntime for WithExternal {
         }
     }
 
+    async fn kept_network(
+        &self,
+        runtime_type: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+        match self.by_type(runtime_type) {
+            Some(rt) => rt.kept_network(runtime_type, name).await,
+            None => self.inner.kept_network(runtime_type, name).await,
+        }
+    }
+
     async fn suspend(&self, name: &str) -> RuntimeResult<()> {
         match self.owner(name).await {
             Some(rt) => rt.suspend(name).await,

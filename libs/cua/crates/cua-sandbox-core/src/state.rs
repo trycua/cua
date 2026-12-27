@@ -131,6 +131,43 @@ pub const STOP_REASON: &str = "stop_reason";
 /// another create's state file.
 pub const CREATE_ID_KEY: &str = "create_id";
 
+/// State-file key: the sandbox's network settings
+/// ([`cua_vmm::network::NetworkSettings`]). Checkpoints copy the state, so a
+/// fork starts with the settings of what it was made from.
+pub const NETWORK_KEY: &str = "network_settings";
+
+/// Reads kept network settings. Anything but complete, valid settings is an
+/// error: a record without a preset must not read as the default (`internet`).
+pub fn parse_network_settings(
+    v: &Value,
+) -> std::result::Result<cua_vmm::network::NetworkSettings, String> {
+    if v.get("preset").is_none() {
+        return Err("no network preset".into());
+    }
+    let s: cua_vmm::network::NetworkSettings =
+        serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+    s.validate().map_err(|e| e.0)?;
+    Ok(s)
+}
+
+impl LocalState {
+    /// The network settings recorded with the sandbox; `None` for a state
+    /// file written before they were. A record that cannot be read is an
+    /// error, never the default.
+    pub fn network_settings(&self) -> Result<Option<cua_vmm::network::NetworkSettings>> {
+        self.extra
+            .get(NETWORK_KEY)
+            .map(parse_network_settings)
+            .transpose()
+            .map_err(|e| {
+                Error::InvalidArgument(format!(
+                    "the network settings recorded for {} cannot be read ({e})",
+                    self.name
+                ))
+            })
+    }
+}
+
 /// `datetime.now(timezone.utc).isoformat()`.
 pub fn python_utc_now() -> String {
     let s = humantime::format_rfc3339_micros(SystemTime::now()).to_string();

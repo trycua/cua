@@ -1535,6 +1535,10 @@ impl Sandboxes {
             .unwrap_or(ENV_PORT);
         let mut extra = Map::new();
         extra.insert("services".into(), serde_json::to_value(services)?);
+        extra.insert(
+            crate::state::NETWORK_KEY.into(),
+            serde_json::to_value(o.effective_network())?,
+        );
         let preserved_create_id = if only_if_absent {
             None
         } else {
@@ -2463,7 +2467,17 @@ impl Sandboxes {
     ) -> Result<cua_vmm::egress::Enforcement> {
         policy.parse().map_err(|e| Error::InvalidArgument(e.0))?;
         match self.kind_of(name)? {
-            (ProviderKind::Local, _) => Ok(self.local()?.set_egress(name, policy).await?),
+            (ProviderKind::Local, _) => {
+                let how = self.local()?.set_egress(name, policy).await?;
+                // The lists are its network settings' own lists too.
+                if let Some(SandboxState::Local(l)) = self.inner.state.load(name)
+                    && let Ok(Some(s)) = l.network_settings()
+                {
+                    let s = cua_vmm::network::NetworkSettings::with_lists(Some(s), policy);
+                    self.record_network(name, &s)?;
+                }
+                Ok(how)
+            }
             (kind, _) => Err(Error::Unsupported {
                 provider: kind,
                 op: EGRESS_LOCAL_ONLY.into(),
@@ -2482,12 +2496,30 @@ impl Sandboxes {
             .validate()
             .map_err(|e| Error::InvalidArgument(e.0))?;
         match self.kind_of(name)? {
-            (ProviderKind::Local, _) => Ok(self.local()?.set_network(name, settings).await?),
+            (ProviderKind::Local, _) => {
+                let applied = self.local()?.set_network(name, settings).await?;
+                self.record_network(name, settings)?;
+                Ok(applied)
+            }
             (kind, _) => Err(Error::Unsupported {
                 provider: kind,
                 op: "network settings (they are kept by the machine a sandbox runs on)".into(),
             }),
         }
+    }
+
+    /// Keeps `settings` in sandbox `name`'s state file, for its forks.
+    fn record_network(
+        &self,
+        name: &str,
+        settings: &cua_vmm::network::NetworkSettings,
+    ) -> Result<()> {
+        let mut fields = Map::new();
+        fields.insert(
+            crate::state::NETWORK_KEY.into(),
+            serde_json::to_value(settings)?,
+        );
+        self.inner.state.update(name, fields)
     }
 
     /// What sandbox `name` tried to reach and its network rules refused,

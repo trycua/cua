@@ -619,7 +619,8 @@ pub trait LocalRuntime: Send + Sync {
     }
 
     /// Starts an instance [`LocalRuntime::fork`] made, with `spec`'s
-    /// environment (its token), ports and probes. Default: resume it.
+    /// environment (its token), network settings (its source's), ports and
+    /// probes. Default: resume it.
     async fn start_fork(
         &self,
         runtime_type: &str,
@@ -770,6 +771,19 @@ pub trait LocalRuntime: Send + Sync {
             backend: self.backend(),
             op: "changing network settings (this runtime keeps none)".into(),
         })
+    }
+
+    /// The network settings an engine that does not give them to its forks
+    /// keeps beside instance `name`: what a sandbox recorded before its
+    /// state file held them is forked with. `None`: none kept, or the engine
+    /// copies them itself. Settings that cannot be read are an error.
+    async fn kept_network(
+        &self,
+        runtime_type: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+        let _ = (runtime_type, name);
+        Ok(None)
     }
 
     /// Builds `spec` (image layers on the container image `spec.from`)

@@ -2579,6 +2579,52 @@ impl VmmLocal {
     }
 }
 
+/// What starting a fork asks its engine for.
+fn fork_start_spec(spec: &LocalStartSpec) -> StartSpec {
+    let mut s = StartSpec::new(&spec.name, ImageSource::Existing)
+        .cpus(spec.cpus.max(1))
+        .memory_mb(spec.memory_mb.max(256))
+        .ready_timeout(spec.ready_timeout);
+    for p in &spec.ports {
+        s = s.port(*p);
+    }
+    for pr in &spec.probes {
+        s = s.probe(match &pr.http_path {
+            Some(path) => cua_vmm::Probe::http(pr.port, path.clone()),
+            None => cua_vmm::Probe::tcp(pr.port),
+        });
+    }
+    s.env = spec.env.clone();
+    s.forkable = spec.forkable;
+    s.keep_files = spec.keep_files;
+    s.restrict_network = spec.restrict_network;
+    s.egress = spec.egress.clone();
+    s.network = spec.network.clone();
+    s
+}
+
+/// The settings Lume VM `name` runs with (`<root>/<name>/network.json`);
+/// `None` when it has none, an error when they cannot be read.
+fn lume_kept_network(
+    root: &std::path::Path,
+    name: &str,
+) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+    let unreadable = |e: String| {
+        RuntimeError::Other(format!(
+            "the network settings of {name} cannot be read ({e})"
+        ))
+    };
+    let bytes = match std::fs::read(root.join(name).join("network.json")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(e.to_string())),
+    };
+    let v = serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    cua_sandbox_core::state::parse_network_settings(&v)
+        .map(Some)
+        .map_err(unreadable)
+}
+
 #[async_trait]
 impl LocalRuntime for VmmLocal {
     fn backend(&self) -> String {
@@ -2907,6 +2953,19 @@ impl LocalRuntime for VmmLocal {
         rt.set_network(name, settings).await.map_err(rt_err)
     }
 
+    /// Lume clones a VM without its network settings; the other engines
+    /// copy theirs to a fork.
+    async fn kept_network(
+        &self,
+        runtime_type: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+        if Self::backend_of(runtime_type) != Some(BackendKind::Lume) {
+            return Ok(None);
+        }
+        lume_kept_network(&cua_vmm::lume::LumeConfig::default().root, name)
+    }
+
     async fn suspend(&self, name: &str) -> RuntimeResult<()> {
         let (_, rt) = self.owner(name).await?;
         rt.suspend(name).await.map_err(rt_err)
@@ -3064,22 +3123,13 @@ impl LocalRuntime for VmmLocal {
             Some(kind) => self.runtime(kind).await.map_err(rt_err)?,
             None => self.owner(&spec.name).await?.1,
         };
-        let mut s = StartSpec::new(&spec.name, ImageSource::Existing)
-            .cpus(spec.cpus.max(1))
-            .memory_mb(spec.memory_mb.max(256))
-            .ready_timeout(spec.ready_timeout);
-        for p in &spec.ports {
-            s = s.port(*p);
+        let s = fork_start_spec(spec);
+        if s.network.is_none() && rt.kind() == BackendKind::Lume {
+            tracing::warn!(
+                fork = %spec.name,
+                "its source has no recorded network settings; it starts with the default ones"
+            );
         }
-        for pr in &spec.probes {
-            s = s.probe(match &pr.http_path {
-                Some(path) => cua_vmm::Probe::http(pr.port, path.clone()),
-                None => cua_vmm::Probe::tcp(pr.port),
-            });
-        }
-        s.env = spec.env.clone();
-        s.forkable = spec.forkable;
-        s.keep_files = spec.keep_files;
         let inst = rt.start(&s).await.map_err(rt_err)?;
         Ok(LocalInstance {
             backend: runtime_label(&inst),
@@ -4848,6 +4898,60 @@ mod tests {
         };
         assert!(m.contains("try again"), "{m}");
         assert_eq!(code(unpinned), tonic::Code::Aborted);
+    }
+
+    /// An engine that does not copy its network settings to a fork (Lume)
+    /// takes them from the start spec: without them it would start `none`
+    /// as `internet`.
+    #[test]
+    fn a_fork_starts_with_the_network_settings_it_is_given() {
+        use cua_vmm::egress::EgressPolicy;
+        use cua_vmm::network::{NetworkPreset, NetworkSettings, spec_settings};
+        let deny = EgressPolicy {
+            deny: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        for settings in [
+            NetworkSettings::none(),
+            NetworkSettings::internet(),
+            NetworkSettings {
+                preset: NetworkPreset::Custom,
+                custom: deny.clone(),
+                ..Default::default()
+            },
+        ] {
+            let mut o = cua_sandbox_core::CreateOptions::new(
+                cua_sandbox_core::ProviderKind::Local,
+                "macos",
+            );
+            o.network_settings = Some(settings.clone());
+            o.egress = settings.custom.clone();
+            let spec = cua_sandbox_core::Sandboxes::local_start_spec(&o, "f", None);
+            let s = fork_start_spec(&spec);
+            assert_eq!(spec_settings(&s), settings);
+            assert_eq!(s.egress, settings.custom);
+            assert_eq!(s.restrict_network, settings.preset == NetworkPreset::None);
+        }
+    }
+
+    #[test]
+    fn a_lume_vms_kept_network_settings_are_read_or_refused() {
+        use cua_vmm::network::NetworkSettings;
+        let root = tempfile::tempdir().unwrap();
+        assert!(lume_kept_network(root.path(), "vm").unwrap().is_none());
+        let dir = root.path().join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("network.json");
+        std::fs::write(&file, serde_json::to_vec(&NetworkSettings::none()).unwrap()).unwrap();
+        assert_eq!(
+            lume_kept_network(root.path(), "vm").unwrap(),
+            Some(NetworkSettings::none())
+        );
+        // Never the default (`internet`) for a file that does not say.
+        for bad in ["{}", "", "{\"preset\":\"no\"}"] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(lume_kept_network(root.path(), "vm").is_err(), "{bad:?}");
+        }
     }
 
     #[test]

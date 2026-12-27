@@ -665,7 +665,7 @@ impl Vfs {
     /// The child `name` of folder `parent`.
     pub async fn lookup(&self, parent: u64, name: &str) -> Result<Attr> {
         let p = self.dir_node(parent)?;
-        if is_internal_name(name) || name.contains('/') {
+        if check_name(name).is_err() {
             return Err(Error::NotFound(name.to_string()));
         }
         let file_key = format!("{}{name}", p.key);
@@ -1924,6 +1924,11 @@ mod tests {
             ] {
                 assert_eq!(e.tag(), "invalid_argument", "{bad}");
             }
+            assert_eq!(
+                v.lookup(public, bad).await.unwrap_err().tag(),
+                "not_found",
+                "{bad}"
+            );
         }
         assert_eq!(fs::read(&outside).unwrap(), b"safe");
         assert!(local.join("public/._mine").is_file());

@@ -17,8 +17,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._paths import cua_home, guard_write, patched_or
-from cua_sandbox._qemu_args import validate_sandbox_name, wsl_to_win
+from cua_sandbox._qemu_args import wsl_to_win
 from cua_sandbox.disk_image import (
     QCOW2,
     AdmittedDisk,

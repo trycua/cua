@@ -19,7 +19,7 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Optional
 
-from cua_sandbox._qemu_args import validate_sandbox_name
+from cua_sandbox._names import validate_sandbox_name
 
 logger = logging.getLogger(__name__)
 

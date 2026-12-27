@@ -79,6 +79,7 @@ except ImportError:
 
 from cua_sandbox import _placement, _refs
 from cua_sandbox._ended import CloudEnded
+from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._refs import AmbiguousSandbox  # noqa: F401 - re-exported
 from cua_sandbox._sdk import (  # noqa: F401 - InvalidPlacement is re-exported
     ENV_SERVICE,
@@ -399,27 +400,62 @@ class _ConnectResult:
             await self._instance.disconnect()
 
 
+def _is_cua_sandbox_container(name: str, labels: dict) -> bool:
+    """Whether a container's labels say this cua home created it as the
+    sandbox ``name``.
+
+    Every release labels its sandboxes ``cua.sandbox=true`` and
+    ``cua.sandbox.name=<name>``. The SDK (cua-vmm) adds ``ai.cua.kind``, which
+    tells sandboxes from build containers and sidecars, and ``ai.cua.home``.
+    """
+    from cua_sandbox._paths import home_tag
+
+    return (
+        labels.get("cua.sandbox") == "true"
+        # Claiming a warm-pool member renames its container; labels stay.
+        and (labels.get("cua.sandbox.name") == name or "ai.cua.pool" in labels)
+        and labels.get("ai.cua.kind", "sandbox") == "sandbox"
+        and "cua.sandbox.sidecar-of" not in labels
+        and labels.get("ai.cua.home", home_tag()) == home_tag()
+    )
+
+
 def _remove_orphan_container(name: str) -> bool:
     """Remove a container left behind by a launch that never wrote state.
 
     A local launch that times out during the readiness probe leaves a running
     container and no state file, which put it beyond the reach of
-    ``Sandbox.delete``. Returns whether a container was actually removed.
+    ``Sandbox.delete``. Returns whether a container was actually removed, and
+    raises ``ValueError`` when ``name`` is a container cua did not create.
     """
+    import json
     import subprocess
 
     try:
-        exists = subprocess.run(
-            ["docker", "inspect", "--type", "container", name],
-            capture_output=True,
+        found = subprocess.run(
+            ["docker", "inspect", "--type", "container", name], capture_output=True, text=True
         )
-        if exists.returncode != 0:
-            return False
-        removed = subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        return removed.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        # Docker missing or unusable — no orphan we can claim to have removed.
+        # Docker missing or unusable: no orphan we can claim to have removed.
         return False
+    if found.returncode != 0:
+        return False
+    container = json.loads(found.stdout)[0]
+    # `docker inspect` also takes an id or an id prefix: only a name counts.
+    if container["Name"].lstrip("/") != name:
+        return False
+    if not _is_cua_sandbox_container(name, container["Config"].get("Labels") or {}):
+        raise ValueError(
+            f"Refusing to delete container {name!r}: it has no labels of a sandbox from this cua "
+            f"home. If you do want it gone, run `docker rm -f {name}`"
+        )
+    # By id, so a container that takes the name in the meantime is safe.
+    removed = subprocess.run(
+        ["docker", "rm", "-f", container["Id"]], capture_output=True, text=True
+    )
+    if removed.returncode != 0:
+        raise RuntimeError(f"docker rm failed for sandbox {name!r}: {removed.stderr.strip()}")
+    return True
 
 
 def _baremetal_qemu_arch(image: Image, arch: Optional[str] = None) -> Optional[str]:
@@ -1355,7 +1391,11 @@ class Sandbox:
         results: list[SandboxInfo] = []
         seen: set[str] = set()
         for record in sdk_records:
-            state = sandbox_state.load(record.name) or {}
+            try:
+                state = sandbox_state.load(record.name) or {}
+            except ValueError:
+                # Not a name cua gives out, so there is no record of it.
+                state = {}
             host = state.get("host")
             api_port = state.get("api_port")
             results.append(
@@ -1610,10 +1650,19 @@ class Sandbox:
     @classmethod
     async def _delete_local(cls, name: str) -> None:
         from cua_sandbox import sandbox_state
+        from cua_sandbox.runtime import hyperv, tart
         from cua_sandbox.runtime.native import is_native_state
 
+        validate_sandbox_name(name)
         state = sandbox_state.load(name)
         runtime_type = state.get("runtime_type") if state else None
+        if runtime_type is None:
+            # Ephemeral sandboxes have no state file; these runtimes keep
+            # their own ownership records, which outlive a crash.
+            if tart.owner_record(name):
+                runtime_type = "tart"
+            elif hyperv.owner_record(name):
+                runtime_type = "hyperv"
         if is_native_state(state) or runtime_type in ("docker", "qemu-docker", "lume"):
             from cua_sandbox._sdk import local_runtime
 
@@ -1628,6 +1677,10 @@ class Sandbox:
             from cua_sandbox.runtime.android_emulator import AndroidEmulatorRuntime
 
             await AndroidEmulatorRuntime().stop(name)
+        elif runtime_type == "tart":
+            await tart.TartRuntime().remove(name)
+        elif runtime_type == "hyperv":
+            await hyperv.HyperVRuntime().stop(name)
         elif runtime_type is not None:
             raise ValueError(f"Cannot delete sandbox '{name}': unknown runtime '{runtime_type}'")
         elif not _remove_orphan_container(name):
@@ -1753,7 +1806,7 @@ class Sandbox:
                 image, cpu=cpu, memory_mb=memory_mb, server_port=server_port, engine=engine
             )
         if image and runtime:
-            sb_name = name or _random_name()
+            sb_name = validate_sandbox_name(name or _random_name())
             # Forward the sizing knobs the caller gave Sandbox.create/ephemeral so a
             # local VM honours cpu= and memory_mb=.
             start_opts: dict = {}

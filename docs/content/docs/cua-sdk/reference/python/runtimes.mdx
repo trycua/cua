@@ -617,6 +617,8 @@ async def stop(name: str) -> None
 
 Stop the VM, remove it, and delete the ephemeral session disk.
 
+Raises `RuntimeError` for a VM that Cua did not create.
+
 #### HyperVRuntime.is_ready
 
 ```python
@@ -650,6 +652,10 @@ Apple Virtualization.framework runtime via Tart CLI.
 
 Uses VNC (host-side, random port) for screenshots and SSH for shell commands.
 
+`start()` always creates a new VM and refuses a name that is taken.
+`stop()` deletes an ephemeral VM and only stops a persistent one. The VM
+is persistent when either this runtime or the sandbox is not ephemeral.
+
 | Attribute | Type | Description |
 | --- | --- | --- |
 | `ephemeral` | `bool` |  |
@@ -682,6 +688,20 @@ Wait until SSH is reachable.
 ```python
 async def stop(name: str) -> None
 ```
+
+Stop the VM, and delete it when it is ephemeral.
+
+Raises `RuntimeError` for a VM that Cua did not create.
+
+#### TartRuntime.remove
+
+```python
+async def remove(name: str) -> None
+```
+
+Stop and delete the VM, ephemeral or not.
+
+Raises `RuntimeError` for a VM that Cua did not create.
 
 ### AndroidEmulatorRuntime
 

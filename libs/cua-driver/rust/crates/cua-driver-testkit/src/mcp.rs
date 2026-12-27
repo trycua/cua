@@ -3,11 +3,13 @@
 
 //! MCP transport: one long-lived `cua-driver` server over stdio JSON-RPC.
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -26,11 +28,14 @@ use crate::CALL_TIMEOUT;
 ///
 /// [`reaper`]: McpDriver::reaper
 pub struct McpDriver {
+    child: Option<Child>,
+    exit_status: Option<ExitStatus>,
     reaper: ChildReaper,
     _daemon: Option<TestDaemon>,
     socket: String,
     stdin: ChildStdin,
     rx: Receiver<String>,
+    stderr: StderrTail,
     next_id: u32,
     recording_dir: Option<PathBuf>,
     recording_state_timeout_ms: Option<u64>,
@@ -59,6 +64,143 @@ const MACOS_RECORDED_CALL_TIMEOUT: Duration = Duration::from_secs(CALL_TIMEOUT.a
 // `browser_prepare` waits up to 30 s for a browser it launches and then
 // connects to it, which can pass the base ceiling on a loaded runner.
 const BROWSER_PREPARE_CALL_TIMEOUT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() * 3);
+const STDERR_TAIL_LIMIT: usize = 16 * 1024;
+const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const FIND_WINDOW_TIMEOUT: Duration = Duration::from_secs(12);
+const FIND_WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+struct StderrState {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+struct StderrTail {
+    shared: Arc<(Mutex<StderrState>, Condvar)>,
+}
+
+impl StderrTail {
+    #[cfg(all(test, unix))]
+    fn empty() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(StderrState {
+                    bytes: VecDeque::new(),
+                    truncated: false,
+                    eof: true,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn spawn<R: Read + Send + 'static>(reader: R, tee_to_stderr: bool) -> Self {
+        Self::spawn_with_limit(reader, STDERR_TAIL_LIMIT, tee_to_stderr)
+    }
+
+    fn spawn_with_limit<R: Read + Send + 'static>(
+        mut reader: R,
+        limit: usize,
+        tee_to_stderr: bool,
+    ) -> Self {
+        let shared = Arc::new((
+            Mutex::new(StderrState {
+                bytes: VecDeque::new(),
+                truncated: false,
+                eof: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        {
+                            let (lock, _) = &*worker_shared;
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            push_tail_bytes(&mut state, chunk, limit);
+                        }
+                        if tee_to_stderr {
+                            let _ = std::io::stderr().write_all(chunk);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let (lock, cvar) = &*worker_shared;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.eof = true;
+            cvar.notify_all();
+        });
+        Self { shared }
+    }
+
+    fn snapshot(&self, wait_for_eof: Duration) -> (String, bool) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.eof && !wait_for_eof.is_zero() {
+            let deadline = Instant::now() + wait_for_eof;
+            while !state.eof {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, result) = cvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                if result.timed_out() {
+                    break;
+                }
+            }
+        }
+        let truncated = state.truncated;
+        let bytes: Vec<u8> = state.bytes.iter().copied().collect();
+        drop(state);
+        (decode_tail_utf8(&bytes, truncated), truncated)
+    }
+}
+
+fn push_tail_bytes(state: &mut StderrState, chunk: &[u8], limit: usize) {
+    if limit == 0 {
+        if !chunk.is_empty() {
+            state.truncated = true;
+        }
+        return;
+    }
+    if chunk.len() >= limit {
+        if !state.bytes.is_empty() || chunk.len() > limit {
+            state.truncated = true;
+        }
+        state.bytes.clear();
+        state.bytes.extend(&chunk[chunk.len() - limit..]);
+        return;
+    }
+    let overflow = (state.bytes.len() + chunk.len()).saturating_sub(limit);
+    if overflow > 0 {
+        state.truncated = true;
+        state.bytes.drain(..overflow);
+    }
+    state.bytes.extend(chunk);
+}
+
+fn decode_tail_utf8(bytes: &[u8], truncated: bool) -> String {
+    let mut start = 0;
+    if truncated {
+        // Dropping bytes from the front can split a multi-byte UTF-8 sequence.
+        while start < bytes.len() && start < 3 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes[start..]).trim().to_owned()
+}
 
 fn call_timeout(recording_started: bool, tool: &str, is_macos: bool) -> Duration {
     if tool == "browser_prepare" {
@@ -93,6 +235,8 @@ impl McpDriver {
     /// Returns `None` (with a skip message) if the binary isn't built — the
     /// caller's test should early-return so an un-built binary skips, not fails.
     /// `CUA_TEST_REQUIRE_DRIVER_BIN=1` makes a missing binary panic instead.
+    /// Panics with exit status and captured stderr if the child exits or fails
+    /// to answer `initialize`.
     pub fn spawn() -> Option<Self> {
         Self::spawn_internal(&[], &[], None, false, true)
     }
@@ -245,15 +389,19 @@ impl McpDriver {
         } else {
             None
         };
+        let socket = daemon
+            .as_ref()
+            .map(|daemon| daemon.socket.clone())
+            .or_else(|| {
+                args.windows(2)
+                    .find(|pair| pair[0] == "--socket")
+                    .map(|pair| pair[1].to_owned())
+            })?;
+        let tee_stderr = std::env::var_os("CUA_TEST_DRIVER_STDERR").is_some();
         let mut cmd = Command::new(&bin);
-        let stderr = if std::env::var_os("CUA_TEST_DRIVER_STDERR").is_some() {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
-        };
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(stderr)
+            .stderr(Stdio::piped())
             // Product telemetry is default-on, but behavior harnesses should
             // remain deterministic and must not send CI traffic to PostHog.
             // A test that exercises telemetry can explicitly override this
@@ -273,7 +421,7 @@ impl McpDriver {
             .ok()?;
         let stdin = driver.stdin.take().unwrap();
         let stdout = driver.stdout.take().unwrap();
-        reaper.push(driver);
+        let stderr = StderrTail::spawn(driver.stderr.take().unwrap(), tee_stderr);
 
         let (tx, rx) = channel::<String>();
         std::thread::spawn(move || {
@@ -292,20 +440,15 @@ impl McpDriver {
             }
         });
 
-        let socket = daemon
-            .as_ref()
-            .map(|daemon| daemon.socket.clone())
-            .or_else(|| {
-                args.windows(2)
-                    .find(|pair| pair[0] == "--socket")
-                    .map(|pair| pair[1].to_owned())
-            })?;
         let mut d = McpDriver {
+            child: Some(driver),
+            exit_status: None,
             reaper,
             _daemon: daemon,
             socket,
             stdin,
             rx,
+            stderr,
             next_id: 2,
             recording_dir: None,
             recording_state_timeout_ms: None,
@@ -350,10 +493,86 @@ impl McpDriver {
     }
 
     fn initialize(&mut self) {
+        self.initialize_with_timeout(CALL_TIMEOUT);
+    }
+
+    fn initialize_with_timeout(&mut self, timeout: Duration) {
         self.send(serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
         }));
-        let _ = self.rx.recv_timeout(CALL_TIMEOUT);
+        match self.rx.recv_timeout(timeout) {
+            Ok(line) => {
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    if value.get("error").is_some_and(|error| !error.is_null()) {
+                        panic!("MCP initialize returned error: {line}");
+                    }
+                }
+            }
+            Err(error) => {
+                let message = self.recv_error_message("initialize", timeout, error);
+                panic!("MCP {message}");
+            }
+        }
+    }
+
+    fn wait_exit_status(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        if self.exit_status.is_some() {
+            return self.exit_status;
+        }
+        let child = self.child.as_mut()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.exit_status = Some(status);
+                    return Some(status);
+                }
+                Ok(None) => {
+                    let remaining = deadline.checked_duration_since(Instant::now())?;
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn recv_error_message(
+        &mut self,
+        operation: &str,
+        timeout: Duration,
+        error: RecvTimeoutError,
+    ) -> String {
+        let (base, (stderr_tail, truncated)) = match error {
+            RecvTimeoutError::Timeout => (
+                timeout_error_message(operation, timeout),
+                self.stderr.snapshot(Duration::ZERO),
+            ),
+            RecvTimeoutError::Disconnected => {
+                let status = self.wait_exit_status(EXIT_DRAIN_TIMEOUT);
+                let base = match status {
+                    Some(status) => format!("driver exited ({status}) during {operation}"),
+                    None => format!(
+                        "driver transport disconnected during {operation} (process still running)"
+                    ),
+                };
+                let stderr_wait = if status.is_some() {
+                    EXIT_DRAIN_TIMEOUT
+                } else {
+                    Duration::from_millis(50)
+                };
+                (base, self.stderr.snapshot(stderr_wait))
+            }
+        };
+        if stderr_tail.is_empty() {
+            base
+        } else if truncated {
+            format!("{base}; stderr (last {STDERR_TAIL_LIMIT} bytes): {stderr_tail}")
+        } else {
+            format!("{base}; stderr: {stderr_tail}")
+        }
     }
 
     fn send(&mut self, req: Value) {
@@ -568,12 +787,33 @@ impl McpDriver {
     }
 
     /// Poll `list_windows` until a window of `pid` whose title contains
-    /// `title_substr` appears (up to ~12s). Returns `(window_id, title)`.
+    /// `title_substr` appears (up to ~12s). Returns `(window_id, title)`, or
+    /// `None` if enumeration succeeded without matching before the deadline.
+    /// Panics immediately if `list_windows` returns a tool or transport error.
     /// Replaces the per-file `find_harness_window` helper.
     pub fn find_window(&mut self, pid: i64, title_substr: &str) -> Option<(u64, String)> {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        self.find_window_within(pid, title_substr, FIND_WINDOW_TIMEOUT)
+    }
+
+    fn find_window_within(
+        &mut self,
+        pid: i64,
+        title_substr: &str,
+        timeout: Duration,
+    ) -> Option<(u64, String)> {
+        let deadline = Instant::now() + timeout;
         loop {
             let r = self.call("list_windows", serde_json::json!({ "pid": pid }));
+            if r.is_error() {
+                let detail = if r.text().is_empty() {
+                    r.raw.to_string()
+                } else {
+                    r.text().to_owned()
+                };
+                panic!(
+                    "list_windows failed while waiting for window of pid {pid} matching {title_substr:?}: {detail}"
+                );
+            }
             if let Some(wins) = r.structured()["windows"].as_array() {
                 for w in wins {
                     if w["pid"].as_i64() != Some(pid) {
@@ -588,19 +828,24 @@ impl McpDriver {
                     }
                 }
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(remaining.min(FIND_WINDOW_POLL_INTERVAL));
         }
     }
 
     /// Raw JSON-RPC response envelope, for the rare assertion needing it.
     pub fn call_raw(&mut self, tool: &str, args: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
         let recording = matches!(self.behavior_video, BehaviorVideo::Recording(_));
         let timeout = call_timeout(recording, tool, cfg!(target_os = "macos"));
+        self.call_raw_with_timeout(tool, args, timeout)
+    }
+
+    fn call_raw_with_timeout(&mut self, tool: &str, args: Value, timeout: Duration) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
         let args = crate::driver::with_full_window_state(tool, args);
         let request = serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
@@ -610,8 +855,8 @@ impl McpDriver {
         let response = match self.rx.recv_timeout(timeout) {
             Ok(line) => serde_json::from_str(&line)
                 .unwrap_or_else(|_| serde_json::json!({ "error": format!("bad json: {line}") })),
-            Err(_) => serde_json::json!({
-                "error": timeout_error_message(tool, timeout)
+            Err(error) => serde_json::json!({
+                "error": self.recv_error_message(tool, timeout, error)
             }),
         };
         if let Some(dir) = &self.recording_dir {
@@ -675,7 +920,16 @@ fn daemon_socket_is_reachable(socket: &str) -> bool {
 
 impl Drop for McpDriver {
     fn drop(&mut self) {
-        let _ = self.stop_e2e_recording();
+        struct ReapOnDrop<'a>(&'a mut McpDriver);
+        impl Drop for ReapOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(child) = self.0.child.take() {
+                    self.0.reaper.push(child);
+                }
+            }
+        }
+        let guard = ReapOnDrop(self);
+        let _ = guard.0.stop_e2e_recording();
     }
 }
 
@@ -805,19 +1059,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut command = Command::new("sh");
         command
-            .args(["-c", "read line; sleep 1"])
+            .args(["-c", "read line; sleep 5"])
             .stdin(Stdio::piped());
         let mut child = spawn_in_job(&mut command).unwrap();
         let stdin = child.stdin.take().unwrap();
-        let mut reaper = ChildReaper::new();
-        reaper.push(child);
+        let reaper = ChildReaper::new();
         let (tx, rx) = channel();
         let mut driver = McpDriver {
+            child: Some(child),
+            exit_status: None,
             reaper,
             _daemon: None,
             socket: String::new(),
             stdin,
             rx,
+            stderr: StderrTail::empty(),
             next_id: 2,
             recording_dir: Some(dir.path().to_owned()),
             recording_state_timeout_ms: None,
@@ -833,8 +1089,13 @@ mod tests {
         )
         .unwrap();
         driver.call_raw("get_window_state", serde_json::json!({"pid": 42}));
+        let response = driver.call_raw_with_timeout(
+            "click",
+            serde_json::json!({"element_token": "fresh"}),
+            Duration::from_millis(20),
+        );
         drop(tx);
-        let response = driver.call_raw("click", serde_json::json!({"element_token": "fresh"}));
+        let disconnected = driver.call_raw("click", serde_json::json!({"element_token": "eof"}));
         let text = std::fs::read_to_string(dir.path().join("tool-calls.jsonl")).unwrap();
         let rows: Vec<Value> = text
             .lines()
@@ -846,6 +1107,10 @@ mod tests {
         );
         assert_eq!(rows[1]["response"], response);
         assert!(response["error"].as_str().unwrap().contains("TIMEOUT"));
+        assert_eq!(rows[2]["response"], disconnected);
+        let disconnect_err = disconnected["error"].as_str().unwrap();
+        assert!(disconnect_err.contains("disconnected"), "{disconnect_err}");
+        assert!(!disconnect_err.contains("TIMEOUT"), "{disconnect_err}");
         assert!(!text.contains("c2VjcmV0"));
         assert_eq!(
             rows[0]["response"]["result"]["content"][0]["data"]["bytes"],
@@ -861,6 +1126,209 @@ mod tests {
             7
         );
         driver.recording_dir = None;
+    }
+
+    #[cfg(unix)]
+    fn spawn_stub_driver(script: &str, env: &[(&str, &str)]) -> super::McpDriver {
+        super::McpDriver::spawn_internal_with_binary(
+            std::path::PathBuf::from("/bin/sh"),
+            env,
+            &["-c", script, "stub", "--socket", "stub.sock"],
+            None,
+            false,
+            false,
+        )
+        .expect("spawn stub MCP driver")
+    }
+
+    #[cfg(unix)]
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(text) = payload.downcast_ref::<String>() {
+            text.clone()
+        } else if let Some(text) = payload.downcast_ref::<&str>() {
+            (*text).to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialize_fails_fast_with_stderr_when_driver_exits_early() {
+        let started = std::time::Instant::now();
+        let outcome = std::panic::catch_unwind(|| {
+            let _ = spawn_stub_driver(
+                "printf 'incompatible daemon: client 0.87.0 != daemon 0.86.0\\n' >&2; exit 1",
+                &[],
+            );
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "initialize wait took too long: {:?}",
+            started.elapsed()
+        );
+        let message = panic_message(outcome.expect_err("expected initialize to panic"));
+        assert!(message.contains("initialize"), "{message}");
+        assert!(message.contains("exit"), "{message}");
+        assert!(message.contains('1'), "{message}");
+        assert!(
+            message.contains("incompatible daemon: client 0.87.0 != daemon 0.86.0"),
+            "{message}"
+        );
+        assert!(!message.contains("TIMEOUT"), "{message}");
+        assert!(!message.contains("window not found"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_raw_and_find_window_fail_fast_with_stderr_on_disconnect() {
+        let script = "\
+IFS= read -r _
+printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\\n'
+IFS= read -r _
+printf 'incompatible daemon: client 0.87.0 != daemon 0.86.0\\n' >&2
+exit 1";
+
+        let mut driver = spawn_stub_driver(script, &[]);
+        let started = std::time::Instant::now();
+        let response = driver.call_raw("list_windows", serde_json::json!({ "pid": 1 }));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "call_raw took too long on dead transport: {:?}",
+            started.elapsed()
+        );
+        let error = response["error"].as_str().expect("error string");
+        assert!(error.contains("driver exited"), "{error}");
+        assert!(error.contains('1'), "{error}");
+        assert!(error.contains("list_windows"), "{error}");
+        assert!(
+            error.contains("incompatible daemon: client 0.87.0 != daemon 0.86.0"),
+            "{error}"
+        );
+        assert!(!error.contains("TIMEOUT"), "{error}");
+
+        let mut driver = spawn_stub_driver(script, &[]);
+        let started = std::time::Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            driver.find_window(1, "CuaTestHarness AppKit")
+        }));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "find_window must not poll 12s on dead transport: {:?}",
+            started.elapsed()
+        );
+        let message = panic_message(outcome.expect_err("expected find_window to panic"));
+        assert!(
+            message.contains("incompatible daemon: client 0.87.0 != daemon 0.86.0"),
+            "{message}"
+        );
+        assert!(!message.contains("TIMEOUT"), "{message}");
+        assert!(!message.contains("window not found"), "{message}");
+
+        let tool_error_script = "\
+IFS= read -r _
+printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\\n'
+IFS= read -r _
+printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"permission denied\"}]}}\\n'
+sleep 5";
+        let mut driver = spawn_stub_driver(tool_error_script, &[]);
+        let started = std::time::Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            driver.find_window(1, "CuaTestHarness AppKit")
+        }));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "find_window must not poll 12s on tool error: {:?}",
+            started.elapsed()
+        );
+        let message = panic_message(outcome.expect_err("expected find_window to panic"));
+        assert!(message.contains("permission denied"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_window_polls_empty_list_until_deadline_or_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let count_path = dir.path().join("polls.txt");
+        let count_str = count_path.to_str().unwrap();
+        let empty_script = "\
+IFS= read -r _
+printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\\n'
+while IFS= read -r _; do
+    printf 'x' >> \"$COUNT_FILE\"
+    printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"structuredContent\":{\"windows\":[]}}}\\n'
+done";
+        let mut driver = spawn_stub_driver(empty_script, &[("COUNT_FILE", count_str)]);
+        let started = std::time::Instant::now();
+        let found = driver.find_window_within(42, "NeverAppears", Duration::from_millis(400));
+        assert_eq!(found, None);
+        assert!(
+            started.elapsed() >= Duration::from_millis(350),
+            "find_window returned before deadline: {:?}",
+            started.elapsed()
+        );
+        let polls = std::fs::read(&count_path).unwrap().len();
+        assert!(polls >= 2, "expected repeated polling, got {polls} poll(s)");
+
+        let appear_script = "\
+IFS= read -r _
+printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\\n'
+IFS= read -r _
+printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"structuredContent\":{\"windows\":[]}}}\\n'
+IFS= read -r _
+printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"structuredContent\":{\"windows\":[{\"pid\":42,\"window_id\":7,\"title\":\"Ready Window\"}]}}}\\n'";
+        let mut driver = spawn_stub_driver(appear_script, &[]);
+        let found = driver.find_window_within(42, "Ready", Duration::from_secs(2));
+        assert_eq!(found, Some((7, "Ready Window".to_owned())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_stderr_capture_drains_large_output_without_deadlock() {
+        let script = "\
+IFS= read -r _
+printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\\n'
+IFS= read -r _
+head -c 131072 /dev/zero | tr '\\0' 'x' >&2
+printf '\\nTAIL_SENTINEL_3843\\n' >&2
+exit 1";
+        let mut driver = spawn_stub_driver(script, &[]);
+        let started = std::time::Instant::now();
+        let response = driver.call_raw("list_windows", serde_json::json!({ "pid": 1 }));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "large stderr output stalled drain: {:?}",
+            started.elapsed()
+        );
+        let error = response["error"].as_str().expect("error string");
+        assert!(error.contains("TAIL_SENTINEL_3843"), "{error}");
+        assert!(
+            error.contains(&super::STDERR_TAIL_LIMIT.to_string()),
+            "{error}"
+        );
+        assert!(!error.contains("TIMEOUT"), "{error}");
+        assert!(
+            error.len() <= super::STDERR_TAIL_LIMIT + 512,
+            "stderr tail was not bounded: len={}",
+            error.len()
+        );
+    }
+
+    #[test]
+    fn stderr_tail_truncates_cleanly_at_utf8_boundary() {
+        let mut state = super::StderrState {
+            bytes: std::collections::VecDeque::new(),
+            truncated: false,
+            eof: true,
+        };
+        // Each CJK char is 3 UTF-8 bytes; limit 5 keeps one trailing continuation
+        // byte from the first character plus the remaining 4 bytes ("中a").
+        super::push_tail_bytes(&mut state, "中中a".as_bytes(), 5);
+        assert!(state.truncated);
+        let bytes: Vec<u8> = state.bytes.iter().copied().collect();
+        let decoded = super::decode_tail_utf8(&bytes, state.truncated);
+        assert_eq!(decoded, "中a");
+        assert!(!decoded.contains('\u{FFFD}'));
     }
 
     #[test]

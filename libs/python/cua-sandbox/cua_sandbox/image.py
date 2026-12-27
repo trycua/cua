@@ -76,64 +76,109 @@ def _image_cache() -> Path:
     return patched_or(_IMAGE_CACHE, _IMAGE_CACHE_DEFAULT, "cua-sandbox", "image-cache")
 
 
+#: The only names a downloaded disk gets in the cache. An architecture named by
+#: the URL or the archive is kept, because the QEMU runtime reads it from there.
+_CACHED_DISK_NAMES = tuple(
+    f"disk{arch}{ext}" for arch in ("", "-x86_64", "-aarch64") for ext in (".qcow2", ".raw", ".iso")
+)
+
+
 def _download_image(url: str) -> str:
     """Download an image URL to the local cache, extract if zipped.
 
-    Returns the path to the final disk image (qcow2, img, etc.).
-    Skips download if the file already exists in the cache.
+    Returns the path of the disk in the cache (``disk.qcow2``, ``disk.raw`` or
+    ``disk.iso``), admitted by its header before it gets there. Nothing in the
+    path comes from the URL or the archive.
     """
     import hashlib
+    import os
+    import tempfile
     import urllib.request
+    from urllib.parse import unquote, urlsplit
 
-    _image_cache().mkdir(parents=True, exist_ok=True)
+    from cua_sandbox.disk_image import QCOW2, admit, admit_iso
+    from cua_sandbox.runtime.compat import _arch_hint_from_text
 
-    # Determine filename from URL
-    url_filename = url.rsplit("/", 1)[-1].split("?")[0]
-    # Use hash prefix to avoid collisions
-    url_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
-    download_path = _image_cache() / f"{url_hash}_{url_filename}"
+    cache = _image_cache()
+    entry = cache / hashlib.sha256(url.encode()).hexdigest()
+    for name in _CACHED_DISK_NAMES:
+        cached = entry / name
+        if cached.exists():
+            admit(cached)
+            logger.info(f"Using cached image: {cached}")
+            return str(cached)
 
-    # Check if we already have the extracted result
-    if download_path.suffix.lower() == ".zip":
-        # Look for an already-extracted disk image
-        extracted = _find_disk_image(_image_cache() / url_hash)
-        if extracted:
-            logger.info(f"Using cached image: {extracted}")
-            return str(extracted)
+    source_name = unquote(urlsplit(url).path).rsplit("/", 1)[-1]
+    is_iso = source_name.lower().endswith(".iso")
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache, prefix="download-") as tmp:
+        disk = Path(tmp) / "download"
+        logger.info(f"Downloading {url}")
+        urllib.request.urlretrieve(url, str(disk))
+        if source_name.lower().endswith(".zip"):
+            archive, disk = disk, Path(tmp) / "disk"
+            source_name = _extract_disk(archive, disk)
+        admitted = admit_iso(disk) if is_iso else admit(disk)
+        ext = ".iso" if is_iso else ".qcow2" if admitted.format == QCOW2 else ".raw"
+        arch = _arch_hint_from_text(source_name)
+        target = entry / f"disk{f'-{arch}' if arch else ''}{ext}"
+        entry.mkdir(parents=True, exist_ok=True)
+        os.replace(disk, target)
+    logger.info(f"Downloaded disk image: {target}")
+    return str(target)
 
-    if not download_path.exists():
-        logger.info(f"Downloading {url} → {download_path}")
-        urllib.request.urlretrieve(url, str(download_path))
-        logger.info(f"Download complete: {download_path}")
 
-    # Extract zip files
-    if download_path.suffix.lower() == ".zip":
-        import zipfile
+def _extract_disk(archive: Path, dest: Path) -> str:
+    """Extract the one disk image in zip ``archive`` to the file ``dest``, and
+    return its name in the archive (for information only, never as a path).
 
-        extract_dir = _image_cache() / url_hash
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        logger.info(f"Extracting {download_path} → {extract_dir}")
-        with zipfile.ZipFile(download_path) as zf:
-            zf.extractall(extract_dir)
-        # Find the disk image inside
-        disk = _find_disk_image(extract_dir)
-        if not disk:
+    An archive with a member that would leave the directory it is unpacked in,
+    or that is not a plain file, is refused as a whole.
+    """
+    import shutil
+    import zipfile
+
+    with zipfile.ZipFile(archive) as zf:
+        disks = []
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            _check_zip_member(member)
+            name = member.filename.rsplit("/", 1)[-1]
+            # macOS adds "._name" files with the metadata of "name".
+            if name.lower().endswith((".qcow2", ".img", ".raw")) and not name.startswith("._"):
+                disks.append(member)
+        if not disks:
             raise FileNotFoundError(
-                f"No disk image found in {download_path}. "
-                f"Contents: {[f.name for f in extract_dir.rglob('*') if f.is_file()]}"
+                "No disk image (.qcow2, .img or .raw) found in the archive. "
+                f"Contents: {zf.namelist()[:20]}"
             )
-        logger.info(f"Extracted disk image: {disk}")
-        return str(disk)
+        if len(disks) > 1:
+            raise ValueError(
+                f"The archive has {len(disks)} disk images, expected one: "
+                f"{[m.filename for m in disks[:20]]}"
+            )
+        with zf.open(disks[0]) as src, open(dest, "xb") as dst:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        return disks[0].filename
 
-    return str(download_path)
 
+def _check_zip_member(member: Any) -> None:
+    import stat
 
-def _find_disk_image(directory: Path) -> Optional[Path]:
-    """Find a disk image file in a directory."""
-    for ext in (".qcow2", ".img", ".raw", ".vhdx", ".vmdk"):
-        for f in directory.rglob(f"*{ext}"):
-            return f
-    return None
+    # ``filename`` is cut at a NUL and has the host's separators replaced.
+    name = member.orig_filename
+    mode = member.external_attr >> 16
+    if (
+        not name
+        or name.startswith("/")
+        or name[1:2] == ":"
+        or "\\" in name
+        or "\0" in name
+        or ".." in name.split("/")
+        or stat.S_IFMT(mode) not in (0, stat.S_IFREG)
+    ):
+        raise ValueError(f"Unsafe archive member {name!r}")
 
 
 _INSTALL_OS_MAP: Dict[str, Tuple[str, ...]] = {
@@ -206,7 +251,7 @@ class Image:
     _ports: Tuple[int, ...] = ()
     _files: Tuple[Tuple[str, str], ...] = ()  # (src, dst)
     _registry: Optional[str] = None  # OCI registry reference
-    _disk_path: Optional[str] = None  # local disk file path (qcow2, vhdx, raw)
+    _disk_path: Optional[str] = None  # local disk file path (qcow2, raw, iso)
     _agent_type: Optional[str] = None  # e.g. "osworld" for OSWorld Flask server
     # Private-registry credentials (RegistrySecret); never serialized.
     _secret: Optional[Any] = field(default=None, compare=False, repr=False)
@@ -340,8 +385,12 @@ class Image:
     ) -> Image:
         """Create an image from a local disk, ISO file, or URL.
 
-        Supported formats: qcow2, vhdx, raw, img, iso.
-        URLs (http/https) are downloaded automatically. Zip files are extracted.
+        Supported formats: self-contained qcow2, raw (.raw, .img) and iso. The
+        format is read from the header, and an image that names other files
+        (a backing file, VMDK, VHD, VHDX and so on) is refused; convert it with
+        ``qemu-img convert -O qcow2`` first, if you trust it.
+        URLs (http/https) are downloaded automatically. A zip file has to hold
+        exactly one disk image.
         For ISOs, the runtime will create a qcow2 disk and attach the ISO
         as a CD-ROM for installation/boot.
 

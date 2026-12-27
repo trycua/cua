@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::foreground_error::foreground_input_error;
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{desktop, spawn_blocking};
 use cua_driver_core::{action_record::ActionTransport, protocol::ToolResult};
 use serde_json::json;
 
@@ -336,17 +336,20 @@ fn prepare_dialog_button(
             LPARAM(1),
         )?
     };
-    let end = Instant::now() + Duration::from_millis(150);
-    while Instant::now() < end {
+    let ms = Duration::from_millis;
+    // The feed reports the focus change. `Some(false)` ends a wait that can no
+    // longer succeed.
+    let selected = desktop().await_fact(Instant::now() + ms(150), ms(5), ms(20), || {
         if !eligible() {
-            break;
+            return Some(false);
         }
-        if gui_thread_active_and_focus(dialog) == Some((dialog, button)) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    anyhow::bail!("the dialog did not select the requested button")
+        (gui_thread_active_and_focus(dialog) == Some((dialog, button))).then_some(true)
+    });
+    anyhow::ensure!(
+        selected == Some(true),
+        "the dialog did not select the requested button"
+    );
+    Ok(())
 }
 
 fn needs_dialog_focus(owner: u64, state: Option<(u64, u64)>) -> bool {

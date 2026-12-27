@@ -21,8 +21,8 @@ use serde_json::{json, Value};
 /// sleep.
 pub(crate) const READBACK_SETTLE_BUDGET: Duration = Duration::from_millis(200);
 
-/// Delay between consecutive read-back probes while waiting for an async
-/// AT-SPI write to appear.
+/// Delay between consecutive read-back probes of an element whose AT-SPI
+/// signals cannot be watched.
 pub(crate) const READBACK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Maximum characters included in a human-facing read-back snippet.

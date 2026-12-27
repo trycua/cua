@@ -19,7 +19,9 @@
 
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, Walk};
 use cua_driver_core::accessibility::{Frame, Node};
+use cua_driver_core::desktop_state::{desktop, DesktopState};
 use cua_driver_core::walk_budget::WalkBudget;
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, TRUE};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
@@ -298,34 +300,44 @@ fn usable_menu_segment(nodes: &[UiaNode], path: &[String], depth: usize) -> Resu
     Ok(index)
 }
 
+/// How long an opened menu gets to show the next segment.
+const MENU_HOP: Duration = Duration::from_millis(80);
+/// Pause between two reads of a menu that announced nothing. Menus drawn inside
+/// their window (WPF, WinUI) raise no window event when they open.
+const MENU_RETRY: Duration = Duration::from_millis(20);
+
+/// Read until `read` succeeds: at once, on every change of the desktop, each
+/// `retry` without one, and once more when `deadline` has come. The last miss
+/// is the answer then.
+fn read_until_usable<T>(
+    desktop: &DesktopState,
+    deadline: Instant,
+    retry: Duration,
+    mut read: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut miss = String::new();
+    let found = desktop.await_fact(deadline, retry, retry, || {
+        read().map_err(|error| miss = error).ok()
+    });
+    found.ok_or(miss)
+}
+
 /// Resolve and invoke an exact application menu path from fresh UIA state at
 /// every hop. No cached element index survives a menu mutation. A segment that
-/// cannot be used yet is read once more at `settled_by`, since a window that
-/// just came forward may still be enabling its commands.
-pub fn invoke_menu_path(
-    hwnd: u64,
-    path: &[String],
-    settled_by: std::time::Instant,
-) -> Result<(), String> {
+/// cannot be used yet is read again until `settled_by`, since a window that
+/// just came forward may still be enabling its commands, and for [`MENU_HOP`]
+/// after the menu that holds it was opened.
+pub fn invoke_menu_path(hwnd: u64, path: &[String], settled_by: Instant) -> Result<(), String> {
+    let mut deadline = settled_by;
     for depth in 0..path.len() {
-        let mut nodes = WalkNodes::read(hwnd);
-        let mut target = usable_menu_segment(&nodes, path, depth);
-        let left = settled_by.saturating_duration_since(std::time::Instant::now());
-        if target.is_err() && !left.is_zero() {
-            drop(nodes);
-            std::thread::sleep(left);
-            nodes = WalkNodes::read(hwnd);
-            target = usable_menu_segment(&nodes, path, depth);
-        }
-        let invoked = target.and_then(|index| {
-            unsafe { invoke_menu_element(nodes[index].element_ptr, depth + 1 == path.len()) }
-                .map_err(|error| format!("menu path segment {depth}: {error}"))
-        });
-        drop(nodes);
-        invoked?;
-        if depth + 1 != path.len() {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-        }
+        let (nodes, index) = read_until_usable(desktop(), deadline, MENU_RETRY, || {
+            let nodes = WalkNodes::read(hwnd);
+            usable_menu_segment(&nodes, path, depth).map(|index| (nodes, index))
+        })?;
+        let invoked =
+            unsafe { invoke_menu_element(nodes[index].element_ptr, depth + 1 == path.len()) };
+        invoked.map_err(|error| format!("menu path segment {depth}: {error}"))?;
+        deadline = settled_by.max(Instant::now() + MENU_HOP);
     }
     Ok(())
 }
@@ -1115,6 +1127,42 @@ mod tests {
         assert!(!accepts(Some(HWND::default())));
         assert!(accepts(Some(settings)));
         assert!(accepts(Some(settings_core)));
+    }
+
+    #[test]
+    fn a_menu_segment_is_read_at_once_on_a_change_and_at_the_deadline() {
+        use cua_driver_core::desktop_state::{Event, Window};
+        let desktop = DesktopState::default();
+        let hour = Duration::from_secs(3600);
+        // Shown already: the hop costs one read and no pause, even when its
+        // time is over.
+        for deadline in [Instant::now() + hour, Instant::now()] {
+            assert_eq!(
+                read_until_usable(&desktop, deadline, hour, || Ok("Save")),
+                Ok("Save")
+            );
+        }
+
+        // The menu opens during the first read. Its notice leads to the second.
+        let mut reads = 0;
+        let shown = read_until_usable(&desktop, Instant::now() + hour, hour, || {
+            reads += 1;
+            if reads == 2 {
+                return Ok("Save");
+            }
+            desktop.publish(Event::Open(Window::default()));
+            Err("was not found".into())
+        });
+        assert_eq!((shown, reads), (Ok("Save"), 2));
+
+        // Never shown: the last read's own reason, once the time is up.
+        let (mut reads, started) = (0, Instant::now());
+        let missed = read_until_usable(&desktop, started + MENU_HOP, MENU_RETRY, || {
+            reads += 1;
+            Err::<(), _>(format!("miss {reads}"))
+        });
+        assert!(started.elapsed() >= MENU_HOP && reads >= 2);
+        assert_eq!(missed, Err(format!("miss {reads}")));
     }
 
     #[test]

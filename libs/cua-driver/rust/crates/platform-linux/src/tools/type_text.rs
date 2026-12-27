@@ -196,6 +196,7 @@ struct GatedReadbackHost<'a> {
     req: crate::input::Request<'a>,
     gate: &'a dyn InputGate,
     object_ref: &'a crate::atspi::native::ObjectRef,
+    changes: Option<crate::atspi::Changes>,
     deadline: std::time::Instant,
 }
 
@@ -214,8 +215,10 @@ impl cua_driver_core::typed_text::ReadbackHost for GatedReadbackHost<'_> {
             .keeps_keyboard(self.req, timeout.min(gate::CLIENT_PROBE_STEP_TIMEOUT))
     }
 
-    fn sleep(&mut self, duration: std::time::Duration) {
-        std::thread::sleep(duration);
+    fn pause(&mut self, left: std::time::Duration) {
+        self.changes
+            .get_or_insert_with(|| crate::atspi::Changes::of(self.object_ref))
+            .pause(crate::type_text_readback::READBACK_POLL_INTERVAL, left);
     }
 }
 
@@ -263,6 +266,7 @@ fn verify_gated_typing(
             req,
             gate,
             object_ref: &written.object_ref,
+            changes: None,
             deadline: req.deadline(KEY_READBACK_BUDGET),
         };
         let guarded = poll_readback_guarded(text, &written.before, &mut host);

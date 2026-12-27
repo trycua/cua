@@ -16,13 +16,14 @@ use tokio::time::Instant;
 
 const CONTROL_WAIT: Duration = Duration::from_secs(3);
 const TEXT_WAIT: Duration = Duration::from_millis(1500);
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// First pauses, for a control that appears just after the first read.
-const EARLY_PAUSES: [Duration; 3] = [
-    Duration::from_millis(15),
-    Duration::from_millis(30),
-    Duration::from_millis(60),
-];
+/// First pause after a change, for a control that joins the tree just after
+/// the change that announced it. Every quiet pause after it is twice as long.
+const FIRST_PAUSE: Duration = Duration::from_millis(15);
+/// Longest pause of a window whose changes nobody reports.
+const UNWATCHED_PAUSE: Duration = Duration::from_millis(100);
+/// Longest pause of one whose changes end the pause: a tree can also change
+/// without a repaint.
+const WATCHED_PAUSE: Duration = Duration::from_millis(400);
 const AMBIGUOUS: &str = "Ambiguous name. No input sent for this action. Choose a numbered row \
                          from the new view or use a more exact name.";
 
@@ -33,14 +34,38 @@ enum Miss {
     Refused(String),
 }
 
+/// The pause between two reads. A change ends it early.
+struct Pauses(Duration);
+
+impl Pauses {
+    /// The next pause, after a read that took `cost`. `changed` when the
+    /// desktop changed since the last one began. A slow tree is read no more
+    /// often than it takes.
+    fn next(&mut self, changed: bool, watched: bool, cost: Duration) -> Duration {
+        let longest = if watched {
+            WATCHED_PAUSE
+        } else {
+            UNWATCHED_PAUSE
+        };
+        if changed {
+            self.0 = FIRST_PAUSE;
+        }
+        let pause = self.0.min(longest);
+        self.0 = pause * 2;
+        pause.max(cost.min(UNWATCHED_PAUSE))
+    }
+}
+
 /// Wait for what `action` names. Puts the control's token in `step`, or
-/// returns why the action must not run.
+/// returns why the action must not run. `streamed` when every repaint of the
+/// window reaches the desktop state.
 pub(super) async fn resolve(
     driver: &Driver,
     view: &View,
     action: &Action,
     step: &mut Value,
     deadline: Instant,
+    streamed: bool,
 ) -> Result<Option<String>> {
     let wait = match (action, action.control()) {
         (Action::Expect(_), _) => TEXT_WAIT,
@@ -49,7 +74,8 @@ pub(super) async fn resolve(
     };
     let begun = Instant::now();
     let end = (begun + wait).min(deadline);
-    let mut pauses = EARLY_PAUSES.into_iter();
+    let mut pauses = Pauses(FIRST_PAUSE);
+    let mut seen = desktop().snapshot().sequence;
     loop {
         // Sampled before the read, so a change during it ends the pause.
         let before = desktop().snapshot();
@@ -77,8 +103,7 @@ pub(super) async fn resolve(
             Err(Miss::Refused(reason)) => return Ok(Some(reason)),
             Err(Miss::Absent(reason)) => reason,
         };
-        // Read a slow tree no more often than it takes, and only when the
-        // next read can still finish in time.
+        // Read again only when that read can still finish in time.
         let cost = started.elapsed();
         let left = end
             .saturating_duration_since(Instant::now())
@@ -87,9 +112,9 @@ pub(super) async fn resolve(
             let waited = begun.elapsed().as_millis();
             return Ok(Some(format!("{miss} (waited {waited} ms)")));
         }
-        let pause = pauses.next().unwrap_or(POLL_INTERVAL);
-        let pause = pause.max(cost.min(POLL_INTERVAL)).min(left);
-        desktop().changed_since(before, pause).await;
+        let changed = std::mem::replace(&mut seen, before.sequence) != before.sequence;
+        let pause = pauses.next(changed, streamed && before.connected, cost);
+        desktop().changed_since(before, pause.min(left)).await;
     }
 }
 
@@ -291,6 +316,23 @@ mod tests {
             Err(Miss::Absent(_))
         ));
         assert_eq!(find(&action(json!({"key":"tab"})), &data), Ok(None));
+    }
+
+    #[test]
+    fn pauses_grow_while_nothing_changes_and_start_over_on_a_change() {
+        let ms = Duration::from_millis;
+        let mut pauses = Pauses(FIRST_PAUSE);
+        let mut quiet = |changed, watched| pauses.next(changed, watched, Duration::ZERO);
+        let unwatched = [15, 30, 60, 100, 100].map(ms);
+        assert_eq!([(); 5].map(|()| quiet(false, false)), unwatched);
+        assert_eq!(quiet(true, true), ms(15));
+        let watched = [30, 60, 120, 240, 400, 400].map(ms);
+        assert_eq!([(); 6].map(|()| quiet(false, true)), watched);
+        // Reports that stop bring the short pauses back at once.
+        assert_eq!(quiet(false, false), ms(100));
+        // A slow tree is not read back to back, nor put off by its cost.
+        assert_eq!(pauses.next(true, true, ms(70)), ms(70));
+        assert_eq!(pauses.next(true, true, ms(900)), ms(100));
     }
 
     /// The live smoke test reads the first of these from the reply.

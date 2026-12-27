@@ -7,9 +7,6 @@
 use std::future::Future;
 use std::time::Duration;
 
-/// Delay between two read-back probes after typing with keys.
-const KEY_READBACK_INTERVAL: Duration = Duration::from_millis(25);
-
 /// Value read from an accessible for post-write read-back verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadbackValue {
@@ -94,18 +91,19 @@ pub fn classify_readback(
     }
 }
 
-/// Poll `read` until the write is confirmed, becomes unreadable, or `budget`
+/// Ask `read` until the write is confirmed, becomes unreadable, or `budget`
 /// elapses.
 ///
 /// A confirming read or `ReadbackValue::Unavailable` returns on the first
-/// iteration with no sleep. Only a non-confirming readable value (such as an
+/// iteration with no pause. Only a non-confirming readable value (such as an
 /// async Gecko/e10s write still in flight, or a silent drop) retries until
-/// `budget`.
+/// `budget`. `pause` gets what is left of the budget, and ends early when the
+/// element may read differently.
 pub async fn poll_readback<F, Fut>(
     text: &str,
     before: &ReadbackValue,
     budget: Duration,
-    interval: Duration,
+    mut pause: impl AsyncFnMut(Duration),
     mut read: F,
 ) -> ReadbackVerdict
 where
@@ -124,10 +122,10 @@ where
             return verdict;
         }
         let now = tokio::time::Instant::now();
-        if now >= deadline || interval.is_zero() {
+        if now >= deadline {
             return verdict;
         }
-        tokio::time::sleep(interval.min(deadline - now)).await;
+        pause(deadline - now).await;
     }
 }
 
@@ -153,7 +151,8 @@ pub trait ReadbackHost {
     fn remaining(&mut self) -> Duration;
     fn read(&mut self, timeout: Duration) -> ReadbackValue;
     fn still_focused(&mut self, timeout: Duration) -> bool;
-    fn sleep(&mut self, duration: Duration);
+    /// Wait until the editable may read differently, for at most `left`.
+    fn pause(&mut self, left: Duration);
 }
 
 /// Poll an AT-SPI editable until `text` appears, read-back becomes unavailable,
@@ -204,7 +203,7 @@ pub fn poll_readback_guarded(
                 focus_lost: false,
             };
         }
-        host.sleep(KEY_READBACK_INTERVAL.min(rem));
+        host.pause(rem);
     }
 }
 
@@ -314,12 +313,13 @@ mod tests {
     async fn poll_readback_returns_immediately_on_confirm_or_unavailable_and_waits_for_async() {
         let before = ReadbackValue::Complete(String::new());
         let budget = Duration::from_millis(80);
-        let interval = Duration::from_millis(5);
+        let pause =
+            async |left: Duration| tokio::time::sleep(left.min(Duration::from_millis(5))).await;
 
         // Synchronous confirm: single read.
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
-        let verdict = poll_readback("hello", &before, budget, interval, move || {
+        let verdict = poll_readback("hello", &before, budget, pause, move || {
             let calls_ref = calls_ref.clone();
             async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
@@ -338,7 +338,7 @@ mod tests {
         // Unavailable (e.g. password field): single read, no sleep.
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
-        let verdict = poll_readback("secret", &before, budget, interval, move || {
+        let verdict = poll_readback("secret", &before, budget, pause, move || {
             let calls_ref = calls_ref.clone();
             async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
@@ -352,7 +352,7 @@ mod tests {
         // Async e10s update landing on the third read.
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
-        let verdict = poll_readback("hello", &before, budget, interval, move || {
+        let verdict = poll_readback("hello", &before, budget, pause, move || {
             let calls_ref = calls_ref.clone();
             async move {
                 let n = calls_ref.fetch_add(1, Ordering::SeqCst);
@@ -379,7 +379,7 @@ mod tests {
             "hello",
             &before,
             Duration::from_millis(20),
-            Duration::from_millis(5),
+            pause,
             move || {
                 let calls_ref = calls_ref.clone();
                 async move {
@@ -401,7 +401,7 @@ mod tests {
         // Whitespace-only skips polling completely.
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
-        let verdict = poll_readback("   ", &before, budget, interval, move || {
+        let verdict = poll_readback("   ", &before, budget, pause, move || {
             let calls_ref = calls_ref.clone();
             async move {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
@@ -429,12 +429,47 @@ mod tests {
         }
         let expected = "ok".to_owned();
         let counter = AtomicUsize::new(0);
-        let verdict = poll_readback("ok", &before, budget, interval, || {
+        let verdict = poll_readback("ok", &before, budget, pause, || {
             read_borrowed("entry", &expected, &counter, None, true)
         })
         .await;
         assert_eq!(verdict, ReadbackVerdict::Confirmed { seen: "ok".into() });
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_readback_follows_its_notice_and_ends_at_the_budget_without_one() {
+        let before = ReadbackValue::Complete(String::new());
+        let budget = Duration::from_millis(200);
+        let landed = tokio::sync::Notify::new();
+        let pause = async |left: Duration| {
+            let _ = tokio::time::timeout(left, landed.notified()).await;
+        };
+        // The write lands 3 ms in, and its notice alone prompts the read.
+        let started = tokio::time::Instant::now();
+        let lands = started + Duration::from_millis(3);
+        let read = || async {
+            let now = tokio::time::Instant::now() >= lands;
+            ReadbackValue::Complete(if now { "ok" } else { "" }.into())
+        };
+        let (verdict, ()) =
+            tokio::join!(poll_readback("ok", &before, budget, pause, read), async {
+                tokio::time::sleep_until(lands).await;
+                landed.notify_waiters();
+            });
+        assert_eq!(verdict, ReadbackVerdict::Confirmed { seen: "ok".into() });
+        assert_eq!(started.elapsed(), Duration::from_millis(3));
+
+        let started = tokio::time::Instant::now();
+        let reads = AtomicUsize::new(0);
+        let verdict = poll_readback("ok", &before, budget, pause, || async {
+            reads.fetch_add(1, Ordering::SeqCst);
+            before.clone()
+        })
+        .await;
+        assert!(matches!(verdict, ReadbackVerdict::Mismatch { .. }));
+        assert_eq!(started.elapsed(), budget);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -458,11 +493,13 @@ mod tests {
         assert!(!supports_key_readback("a\tb"));
     }
 
+    const PAUSE: Duration = Duration::from_millis(25);
+
     struct FakeReadbackHost {
         remaining: Duration,
         reads: VecDeque<(ReadbackValue, Duration)>,
         focus: VecDeque<(bool, Duration)>,
-        sleeps: Vec<Duration>,
+        pauses: Vec<Duration>,
         read_calls: usize,
         focus_calls: usize,
     }
@@ -473,7 +510,7 @@ mod tests {
                 remaining,
                 reads: VecDeque::new(),
                 focus: VecDeque::new(),
-                sleeps: Vec::new(),
+                pauses: Vec::new(),
                 read_calls: 0,
                 focus_calls: 0,
             }
@@ -502,9 +539,9 @@ mod tests {
             held
         }
 
-        fn sleep(&mut self, duration: Duration) {
-            self.sleeps.push(duration);
-            self.remaining = self.remaining.saturating_sub(duration);
+        fn pause(&mut self, left: Duration) {
+            self.pauses.push(left);
+            self.remaining = self.remaining.saturating_sub(left.min(PAUSE));
         }
     }
 
@@ -533,11 +570,11 @@ mod tests {
         );
         assert_eq!(host.read_calls, 2);
         assert_eq!(host.focus_calls, 1);
-        assert_eq!(host.sleeps, vec![KEY_READBACK_INTERVAL]);
+        assert_eq!(host.pauses, vec![Duration::from_millis(197)]);
     }
 
     #[test]
-    fn poll_readback_guarded_reports_focus_loss_without_sleeping() {
+    fn poll_readback_guarded_reports_focus_loss_without_a_pause() {
         let before = ReadbackValue::Complete("base:A0-".into());
         let mut host = FakeReadbackHost::new(Duration::from_millis(200));
         host.reads = VecDeque::from([(before.clone(), Duration::from_millis(2))]);
@@ -554,7 +591,7 @@ mod tests {
                 focus_lost: true,
             }
         );
-        assert!(host.sleeps.is_empty());
+        assert!(host.pauses.is_empty());
     }
 
     #[test]
@@ -591,7 +628,7 @@ mod tests {
         );
         assert_eq!(host.read_calls, 2);
         assert_eq!(host.focus_calls, 2);
-        assert_eq!(host.sleeps, vec![KEY_READBACK_INTERVAL]);
+        assert_eq!(host.pauses, vec![Duration::from_millis(197)]);
     }
 
     #[test]
@@ -630,7 +667,7 @@ mod tests {
             }
         );
         assert_eq!(host.focus_calls, 0);
-        assert!(host.sleeps.is_empty());
+        assert!(host.pauses.is_empty());
 
         let mut skipped = FakeReadbackHost::new(Duration::from_millis(200));
         assert_eq!(

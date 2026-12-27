@@ -189,7 +189,7 @@ impl super::backend::Native {
                                 1,
                                 1,
                             )?;
-                            std::thread::sleep(std::time::Duration::from_millis(80));
+                            crate::input::settle_client(win, CLICK_SETTLE);
                             crate::input::send_key_xtest(req, "a", &["ctrl"])?;
                             crate::input::send_type_text_xtest(req, &value_for_keys)?;
                             crate::input::send_key_xtest(req, "Tab", &[])
@@ -201,7 +201,7 @@ impl super::backend::Native {
                     x11_pixel_click_no_focus_steal(
                         req, &cursor_id, win, lx as i32, ly as i32, 1, 1,
                     )?;
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    crate::input::settle_client(win, CLICK_SETTLE);
                     background_virtual_key(req, &cursor_id, pid, win, "a", &["ctrl"])?;
                     background_virtual_text(
                         req,
@@ -277,6 +277,10 @@ fn no_such_option_result(idx: usize, error: &anyhow::Error) -> ToolResult {
 /// The focus guard's report and a warning about the fallback's cleanup.
 type FallbackReport = (Option<crate::input::FocusGuardReport>, Option<String>);
 
+/// The longest wait for the field to handle the click that focuses it, before
+/// keys are sent to it.
+const CLICK_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
+
 /// The longest wait for the toolkit to commit a typed value on focus-out, or a
 /// picked option as its popup closes, before the value is read back.
 const COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
@@ -284,6 +288,7 @@ const COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(150)
 /// How long `set_value` waits for an opened combo box popup to list its
 /// options.
 const POPUP_OPTIONS_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Pause between two reads of a popup whose AT-SPI signals cannot be watched.
 const POPUP_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Keyboard-fallback `set_value` on a combo box whose options cannot be
@@ -314,12 +319,20 @@ fn pick_from_popup(
             background_virtual_key(req, cursor_id, pid, win, "Escape", &[]).map(|_| ())
         }
     };
+    // Toolkits put the popup's rows in objects of their own, so any change in
+    // the application is a reason to look again.
+    let changes = token.object().ok().map(crate::atspi::Changes::of_app);
+    let changes = std::cell::RefCell::new(changes);
+    let pause = |left: std::time::Duration| match &mut *changes.borrow_mut() {
+        Some(changes) => changes.pause(POPUP_POLL, left),
+        None => std::thread::sleep(POPUP_POLL.min(left)),
+    };
     let pick = || {
-        pick_listed_option(value, POPUP_OPTIONS_WAIT, || {
+        pick_listed_option(value, POPUP_OPTIONS_WAIT, pause, || {
             crate::atspi::activate_option_token(token, value)
         })
     };
-    let open_and_pick = || pick_then_close(pick, popup_open, close_popup);
+    let open_and_pick = || pick_then_close(pick, pause, popup_open, close_popup);
     if foreground {
         // Open, pick and close in one transaction, so the restore runs once
         // the popup is gone instead of closing it before the pick.
@@ -354,14 +367,13 @@ fn pick_from_popup(
 /// an error: the option was set, and an error would invite picking again.
 fn pick_then_close(
     pick: impl FnOnce() -> anyhow::Result<String>,
+    pause: impl FnMut(std::time::Duration),
     popup_open: impl Fn() -> bool,
     close: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<String>> {
     let picked = pick();
     // Let the toolkit close the popup on activation. `close` reads it again.
-    cua_driver_core::pacing::poll_until(COMMIT_SETTLE, POPUP_POLL, || {
-        (!popup_open()).then_some(())
-    });
+    cua_driver_core::pacing::await_until(COMMIT_SETTLE, pause, || (!popup_open()).then_some(()));
     let closed = close();
     picked?;
     Ok(closed.err().map(|error| {
@@ -373,18 +385,20 @@ fn pick_then_close(
 #[test]
 fn a_failed_popup_close_never_turns_a_pick_into_an_error() {
     let closing_fails = || Err(anyhow::anyhow!("virtual keyboard unavailable"));
-    let warning = pick_then_close(|| Ok("Medium".into()), || false, closing_fails)
+    let never = |_| panic!("a closed popup is not waited for");
+    let warning = pick_then_close(|| Ok("Medium".into()), never, || false, closing_fails)
         .expect("the option was picked");
     assert!(
         warning.is_some_and(|warning| warning.contains("virtual keyboard unavailable")),
         "a failed close is reported beside the pick"
     );
     assert_eq!(
-        pick_then_close(|| Ok("Medium".into()), || false, || Ok(())).unwrap(),
+        pick_then_close(|| Ok("Medium".into()), never, || false, || Ok(())).unwrap(),
         None
     );
     let failed = pick_then_close(
         || Err(anyhow::anyhow!("no option named Huge")),
+        never,
         || false,
         closing_fails,
     );
@@ -399,16 +413,25 @@ fn a_pick_waits_for_its_popup_to_close_and_no_longer() {
         reads.set(reads.get() + 1);
         reads.get() < 3
     };
-    pick_then_close(|| Ok("Medium".into()), popup_open, || Ok(())).unwrap();
-    assert_eq!(reads.get(), 3);
+    let pauses = std::cell::Cell::new(0);
+    let notice = |_| pauses.set(pauses.get() + 1);
+    pick_then_close(|| Ok("Medium".into()), notice, popup_open, || Ok(())).unwrap();
+    assert_eq!((reads.get(), pauses.get()), (3, 2));
 
     let started = std::time::Instant::now();
-    pick_then_close(|| Ok("Medium".into()), || true, || Ok(())).unwrap();
+    pick_then_close(
+        || Ok("Medium".into()),
+        std::thread::sleep,
+        || true,
+        || Ok(()),
+    )
+    .unwrap();
     assert!(started.elapsed() >= COMMIT_SETTLE);
 }
 
 /// Retry `activate` until the opened popup answers with its options or
-/// `wait` runs out, then pick the option `value` names. A popup whose every
+/// `wait` runs out, with a `pause` between two tries that gets the time left
+/// and ends early when the application changed. Then pick the option `value` names. A popup whose every
 /// read answered and that still lists no options has no option `value`
 /// names: the same `no_such_option` refusal as an unknown option. One whose
 /// options could not be read stays an error, since a populated popup can be
@@ -416,20 +439,19 @@ fn a_pick_waits_for_its_popup_to_close_and_no_longer() {
 fn pick_listed_option(
     value: &str,
     wait: std::time::Duration,
+    mut pause: impl FnMut(std::time::Duration),
     mut activate: impl FnMut() -> anyhow::Result<OptionPick>,
 ) -> anyhow::Result<String> {
     let deadline = std::time::Instant::now() + wait;
     loop {
         let pick = activate()?;
-        let waiting = std::time::Instant::now() < deadline;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
         match pick {
             OptionPick::Picked { name } => return Ok(name),
             OptionPick::NoMatch { options } => {
                 return Err(crate::atspi::no_such_option(value, &options))
             }
-            OptionPick::NoOptions | OptionPick::Unavailable if waiting => {
-                std::thread::sleep(POPUP_POLL);
-            }
+            OptionPick::NoOptions | OptionPick::Unavailable if !left.is_zero() => pause(left),
             OptionPick::NoOptions => return Err(crate::atspi::no_such_option(value, &[])),
             OptionPick::Unavailable => {
                 anyhow::bail!("the combo box popup's options could not be read")
@@ -591,10 +613,15 @@ mod set_value_tests {
     #[test]
     fn a_combo_box_listing_no_options_refuses_the_value_and_changes_nothing() {
         let mut attempts = 0;
-        let error = pick_listed_option("Blue", std::time::Duration::ZERO, || {
-            attempts += 1;
-            Ok(OptionPick::NoOptions)
-        })
+        let error = pick_listed_option(
+            "Blue",
+            std::time::Duration::ZERO,
+            std::thread::sleep,
+            || {
+                attempts += 1;
+                Ok(OptionPick::NoOptions)
+            },
+        )
         .unwrap_err();
         assert_eq!(attempts, 1);
         assert!(crate::atspi::native::is_no_such_option(&error), "{error}");
@@ -608,9 +635,12 @@ mod set_value_tests {
 
     #[test]
     fn an_unreadable_popup_is_never_reported_as_having_no_such_option() {
-        let error = pick_listed_option("Blue", std::time::Duration::ZERO, || {
-            Ok(OptionPick::Unavailable)
-        })
+        let error = pick_listed_option(
+            "Blue",
+            std::time::Duration::ZERO,
+            std::thread::sleep,
+            || Ok(OptionPick::Unavailable),
+        )
         .unwrap_err();
         assert!(!crate::atspi::native::is_no_such_option(&error), "{error}");
     }
@@ -618,7 +648,10 @@ mod set_value_tests {
     #[test]
     fn a_popup_that_lists_its_options_late_still_gets_the_pick() {
         let mut attempts = 0;
-        let picked = pick_listed_option("Blue", std::time::Duration::from_secs(5), || {
+        let mut offered = Vec::new();
+        let limit = std::time::Duration::from_secs(5);
+        let notice = |left| offered.push(left);
+        let picked = pick_listed_option("Blue", limit, notice, || {
             attempts += 1;
             Ok(match attempts {
                 1 => OptionPick::Unavailable,
@@ -631,6 +664,9 @@ mod set_value_tests {
         .unwrap();
         assert_eq!(picked, "Blue");
         assert_eq!(attempts, 3);
+        // Every notice led to one read, and each pause could use all the time.
+        assert_eq!(offered.len(), 2);
+        assert!(offered[1] <= offered[0] && offered[0] <= limit);
     }
 
     #[test]

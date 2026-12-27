@@ -29,6 +29,9 @@ use super::*;
 pub const DEFAULT_HOVER_DWELL_MS: u64 = 900;
 /// The longest dwell a caller may ask for.
 pub const MAX_HOVER_DWELL_MS: u64 = 5_000;
+/// The longest wait for the app to handle the enter before the motion that
+/// arms its tooltip.
+const ENTER_SETTLE: Duration = Duration::from_millis(50);
 /// After the first new popup is seen, the longest wait for it to paint before
 /// reading it.
 const POPUP_PAINT_SETTLE: Duration = Duration::from_millis(150);
@@ -282,11 +285,8 @@ fn observe_hover(
     );
     // GTK arms the tooltip timer on motion after the enter.
     warp(nx, ny)?;
-    sleep(Duration::from_millis(50));
+    settle_pointer(hover.target_window, ENTER_SETTLE);
     warp(hover.x, hover.y)?;
-    if hover_device_id.is_none() {
-        sleep(Duration::from_millis(50));
-    }
     let (effect, popups) = dwell_and_observe(
         display,
         before,

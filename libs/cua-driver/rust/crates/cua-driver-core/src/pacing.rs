@@ -3,7 +3,11 @@
 
 //! Input timing, text batching and the reporting budget for a step.
 //!
-//! Mouse, key and WebKit timings come from the macOS host environment.
+//! The gesture timings are shared by the macOS, Linux and Windows adapters.
+//! A press hold ([`click_gap`], [`mouse_primer_settle`]) shrinks to the
+//! smallest gap in a direct foreground session, which has no other desktop
+//! user to protect. The gaps a target interprets ([`multi_click_gap`],
+//! [`DEFAULT_SCROLL_TICK_GAP`], [`DEFAULT_KEY_GAP`]) are the same in both modes.
 //! Only the host can opt into full report budgets for intermediate steps.
 //! Cursor motion never blocks dispatch. See `Skills/cua-driver/EMBEDDING.md`.
 
@@ -21,7 +25,22 @@ pub const WEBKIT_SETTLE_ENV: &str = "CUA_DRIVER_WEBKIT_SETTLE_MS";
 
 pub const DEFAULT_MOUSE_PRIMER: Duration = Duration::from_millis(12);
 pub const DEFAULT_CLICK_GAP: Duration = Duration::from_millis(28);
-pub const DEFAULT_MULTI_CLICK_GAP: Duration = Duration::from_millis(80);
+/// Pause between the clicks of a multi-click: long enough for Chromium to
+/// process one pair before the next, well under every double-click threshold.
+pub const DEFAULT_MULTI_CLICK_GAP: Duration =
+    Duration::from_millis(if cfg!(target_os = "linux") { 50 } else { 80 });
+/// Pause after each wheel detent sent as an event of its own: one 60 Hz frame.
+pub const DEFAULT_SCROLL_TICK_GAP: Duration = Duration::from_millis(16);
+/// Hold of a single key and the smallest pause of paced typing. Posted Windows
+/// keys need it for the target to translate the press before the release.
+/// Only the macOS adapter lets [`KEY_GAP_ENV`] replace it.
+pub const DEFAULT_KEY_GAP: Duration = Duration::from_millis(if cfg!(target_os = "linux") {
+    10
+} else if cfg!(windows) {
+    4
+} else {
+    8
+});
 pub const DEFAULT_WEBKIT_SETTLE_CAP: Duration = Duration::from_millis(800);
 
 /// Smallest mouse gap; smaller values are raised, as for key gaps.
@@ -79,6 +98,8 @@ pub fn mouse_primer_settle() -> Duration {
     mouse_timing(MOUSE_PRIMER_ENV, DEFAULT_MOUSE_PRIMER, &TIMES)
 }
 
+/// How long a button stays down in a click, and before the first motion of a
+/// drag made of posted messages.
 pub fn click_gap() -> Duration {
     static TIMES: [std::sync::OnceLock<Duration>; 2] = [const { std::sync::OnceLock::new() }; 2];
     mouse_timing(CLICK_GAP_ENV, DEFAULT_CLICK_GAP, &TIMES)
@@ -202,7 +223,7 @@ pub async fn poll_after<F: std::future::Future<Output = bool>>(
     }
 }
 
-/// Gap between synthesized key events, in milliseconds.
+/// Gap between synthesized key events on macOS, in milliseconds.
 pub const KEY_GAP_ENV: &str = "CUA_DRIVER_KEY_GAP_MS";
 
 /// Smallest accepted gap. Smaller values (including `0`) are raised, because
@@ -451,6 +472,18 @@ mod tests {
         for raw in ["", "abc", "-1", "1.5", "8ms"] {
             assert_eq!(mouse_gap_from_raw(Some(raw), ms(28)), ms(28), "{raw:?}");
         }
+    }
+
+    /// Only the hold is padding for a protected session. A direct one keeps
+    /// the gap that makes two clicks a double-click.
+    #[tokio::test]
+    async fn a_direct_session_shortens_the_hold_but_not_the_multi_click_gap() {
+        use crate::desktop_state::DesktopMode;
+        let timings = || async { (click_gap(), multi_click_gap()) };
+        let protected = DesktopMode::Background.scope(timings()).await;
+        let direct = DesktopMode::Foreground.scope(timings()).await;
+        assert_eq!(protected, (DEFAULT_CLICK_GAP, DEFAULT_MULTI_CLICK_GAP));
+        assert_eq!(direct, (MIN_MOUSE_GAP, DEFAULT_MULTI_CLICK_GAP));
     }
 
     #[test]

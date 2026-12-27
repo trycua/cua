@@ -206,8 +206,6 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
         .unwrap_or(false)
 }
 
-const KEY_DELAY_MS: u64 = 4;
-
 pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
 
 /// Maximum descendant HWNDs collected before failing closed (`None`).
@@ -547,7 +545,7 @@ unsafe fn post_vk_keystroke(h: HWND, vk: VIRTUAL_KEY) -> Result<()> {
     // intermittently produced a double paragraph break AND dropped the
     // next character — visible in the "ABC\nDEF\nGHI" repro as "ABC / DEF /
     // (gap) / HI".
-    sleep(Duration::from_millis(KEY_DELAY_MS));
+    sleep(pacing::DEFAULT_KEY_GAP);
     PostMessageW(
         Some(h),
         WM_KEYUP,
@@ -558,7 +556,7 @@ unsafe fn post_vk_keystroke(h: HWND, vk: VIRTUAL_KEY) -> Result<()> {
 }
 
 /// Post all characters in `text` as WM_CHAR messages with a configurable
-/// inter-character delay (on top of the baseline KEY_DELAY_MS gap).
+/// inter-character delay (on top of the baseline [`pacing::DEFAULT_KEY_GAP`]).
 ///
 /// Line breaks (`\n`, `\r`, or `\r\n`) are emitted as Enter keystrokes
 /// (see [`post_enter_keystroke`]) — see the LibreOffice screenshot in
@@ -617,11 +615,11 @@ fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
                     // Extra settle after Enter: paragraph creation in rich
                     // editors (VCL Writer, Scintilla, RichEdit) is heavier than
                     // a single-character insert.
-                    sleep(Duration::from_millis(if batched {
-                        KEY_DELAY_MS
+                    sleep(if batched {
+                        pacing::DEFAULT_KEY_GAP
                     } else {
-                        KEY_DELAY_MS + inter_char_ms + 20
-                    }));
+                        pacing::DEFAULT_KEY_GAP + Duration::from_millis(inter_char_ms + 20)
+                    });
                     since_barrier = 0;
                 }
                 // One UTF-16 unit per WM_CHAR. A supplementary scalar (emoji) is a
@@ -633,7 +631,7 @@ fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
                     }
                     since_barrier += 1;
                     if !batched {
-                        sleep(Duration::from_millis(KEY_DELAY_MS + inter_char_ms));
+                        sleep(pacing::DEFAULT_KEY_GAP + Duration::from_millis(inter_char_ms));
                         // Bound the target's backlog so the read-back after the
                         // call sees a settled field, and so a hung target aborts
                         // the call.
@@ -760,7 +758,7 @@ fn post_key_messages(target: HWND, key: &str, modifiers: &[String]) -> Result<()
             WPARAM(vk.0 as usize),
             repeat_lp(scan, is_extended(vk), false),
         )?;
-        sleep(Duration::from_millis(KEY_DELAY_MS));
+        sleep(pacing::DEFAULT_KEY_GAP);
         // Release key.
         PostMessageW(
             Some(target),

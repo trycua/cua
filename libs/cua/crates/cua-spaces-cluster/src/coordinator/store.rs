@@ -398,11 +398,18 @@ impl Store {
              CREATE INDEX IF NOT EXISTS jobs_run ON jobs(run, id);
              CREATE TABLE IF NOT EXISTS fences(
                node TEXT NOT NULL, job INTEGER NOT NULL, attempt INTEGER NOT NULL,
+               departed INTEGER NOT NULL DEFAULT 0,
+               self_fence_after_ms INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY(node, job));",
         )
         .map_err(e)?;
         // Columns added after the tables first shipped.
-        for (table, col) in [("jobs", "ended_ms"), ("nodes", "self_fence_after_ms")] {
+        for (table, col) in [
+            ("jobs", "ended_ms"),
+            ("nodes", "self_fence_after_ms"),
+            ("fences", "departed"),
+            ("fences", "self_fence_after_ms"),
+        ] {
             let have: Vec<String> = conn
                 .prepare("SELECT name FROM pragma_table_info(?1)")
                 .and_then(|mut st| st.query_map([table], |r| r.get(0))?.collect())
@@ -566,25 +573,56 @@ pub fn set_node_state(c: &Connection, name: &str, state: &str) -> StoreResult<bo
     .map_err(e)
 }
 
-/// Removes a host and its fences.
-pub fn delete_node(c: &mut Connection, name: &str) -> StoreResult<bool> {
-    let tx = c.transaction().map_err(e)?;
-    tx.execute("DELETE FROM fences WHERE node=?1", [name])
-        .map_err(e)?;
-    let n = tx
-        .execute("DELETE FROM nodes WHERE name=?1", [name])
-        .map_err(e)?;
-    tx.commit().map_err(e)?;
-    Ok(n > 0)
+/// Removes a host. Its fences go too, except those of live gangs' members:
+/// they may still run there, and their next attempt has to wait for them.
+fn delete_node(c: &Connection, name: &str) -> StoreResult<bool> {
+    c.execute(
+        "DELETE FROM fences WHERE node=?1 AND job NOT IN
+           (SELECT m.job FROM gang_members m JOIN gangs g ON g.run=m.run
+            WHERE g.state IN ('queued','running','canceling'))",
+        [name],
+    )
+    .map_err(e)?;
+    c.execute(
+        "UPDATE fences SET departed=1, self_fence_after_ms=coalesce(
+           (SELECT self_fence_after_ms FROM nodes WHERE name=?1), self_fence_after_ms)
+         WHERE node=?1",
+        [name],
+    )
+    .map_err(e)?;
+    c.execute("DELETE FROM nodes WHERE name=?1", [name])
+        .map(|n| n > 0)
+        .map_err(e)
 }
 
-/// Attempts not known to have ended yet: (node, job, attempt).
-pub fn fences(c: &Connection) -> StoreResult<Vec<(String, i64, u32)>> {
+/// An attempt not known to have ended yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FenceRow {
+    /// Host.
+    pub node: String,
+    /// Job.
+    pub job: i64,
+    /// Attempt.
+    pub attempt: u32,
+    /// Its host was removed: nobody asks it any more, only time tells.
+    pub departed: bool,
+    /// The self-fence time of a departed host (ms; 0: unknown).
+    pub self_fence_after_ms: u32,
+}
+
+/// Attempts not known to have ended yet.
+pub fn fences(c: &Connection) -> StoreResult<Vec<FenceRow>> {
     let mut st = c
-        .prepare("SELECT node, job, attempt FROM fences")
+        .prepare("SELECT node, job, attempt, departed, self_fence_after_ms FROM fences")
         .map_err(e)?;
     st.query_map([], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32))
+        Ok(FenceRow {
+            node: r.get(0)?,
+            job: r.get(1)?,
+            attempt: r.get::<_, i64>(2)? as u32,
+            departed: r.get(3)?,
+            self_fence_after_ms: r.get(4)?,
+        })
     })
     .map_err(e)?
     .collect::<Result<_, _>>()
@@ -814,8 +852,10 @@ pub fn apply_change(tx: &Connection, ch: &Change) -> StoreResult<bool> {
                 .and_then(|mut s| s.execute(params![node, *seq as i64, ledger_id])),
             Change::FenceAdd { node, id, attempt } => tx
                 .prepare_cached(
-                    "INSERT INTO fences(node, job, attempt) VALUES(?1,?2,?3)
-                     ON CONFLICT(node, job) DO UPDATE SET attempt=max(attempt, excluded.attempt)",
+                    "INSERT INTO fences(node, job, attempt, departed)
+                     VALUES(?1,?2,?3, NOT EXISTS(SELECT 1 FROM nodes WHERE name=?1))
+                     ON CONFLICT(node, job) DO UPDATE SET
+                       attempt=max(attempt, excluded.attempt), departed=excluded.departed",
                 )
                 .and_then(|mut s| s.execute(params![node, id, *attempt as i64])),
             Change::FenceDone { node, id } => tx
@@ -1065,7 +1105,8 @@ pub enum Op {
         /// `ready` or `draining`.
         state: String,
     },
-    /// A host is removed (and its fences).
+    /// A host is removed. Fences of live gangs' members there are kept until
+    /// the gang is placed again or ends.
     NodeDelete {
         /// Host.
         name: String,
@@ -1298,14 +1339,7 @@ pub fn apply_op(tx: &Connection, op: &Op) -> StoreResult<OpOut> {
             let was = node(tx, name)?.map(|n| n.state);
             OpOut::Applied(was.is_some_and(|w| &w != state) && set_node_state(tx, name, state)?)
         }
-        Op::NodeDelete { name } => {
-            tx.execute("DELETE FROM fences WHERE node=?1", [name])
-                .map_err(e)?;
-            let n = tx
-                .execute("DELETE FROM nodes WHERE name=?1", [name])
-                .map_err(e)?;
-            OpOut::Applied(n > 0)
-        }
+        Op::NodeDelete { name } => OpOut::Applied(delete_node(tx, name)?),
         Op::Meta { k, v } => {
             let was = meta_get(tx, k)?;
             meta_set(tx, k, v)?;
@@ -1416,6 +1450,120 @@ mod tests {
             let again = apply_op(c, &Op::Node { row: row.clone() })?;
             assert!(!again.took_effect());
             assert_eq!(node(c, "h")?.unwrap().self_fence_after_ms, 6000);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Removing a host keeps the fences of live gangs' members there, with
+    /// its self-fence time, until their gang is placed again or ends.
+    #[test]
+    fn a_removed_hosts_gang_fences_are_kept_until_the_gang_moves_on() {
+        use super::super::gang::{GangMember, GangSpec, gstate};
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("c.db")).unwrap();
+        s.now(|c| {
+            for name in ["h", "k"] {
+                let row = NodeRow {
+                    name: name.into(),
+                    via: "local".into(),
+                    state: "ready".into(),
+                    ..Default::default()
+                };
+                apply_op(c, &Op::Node { row })?;
+            }
+            let member = |node: &str| GangMember {
+                rank: 0,
+                node: node.into(),
+                usd_per_hour: 0.0,
+                self_fence_after_ms: 6000,
+                spec: spec(),
+            };
+            let place = |c: &Connection, run: &str, attempt, node: &str| {
+                let op = Op::GangPlace {
+                    run: run.into(),
+                    attempt,
+                    now_ms: 1,
+                    members: vec![member(node)],
+                };
+                match apply_op(c, &op)? {
+                    OpOut::Submitted(v) => Ok(v[0].0),
+                    o => Err(format!("{o:?}")),
+                }
+            };
+            let fence = |c: &Connection, id| {
+                let change = Change::FenceAdd {
+                    node: "h".into(),
+                    id,
+                    attempt: 1,
+                };
+                apply_op(c, &Op::Change { change })
+            };
+            let mut jobs = Vec::new();
+            for run in ["moves", "ends"] {
+                let gang = GangSpec {
+                    min: 1,
+                    max: 1,
+                    retries: 1,
+                    spec: spec(),
+                    policy: Default::default(),
+                };
+                apply_op(
+                    c,
+                    &Op::GangSubmit {
+                        run: run.into(),
+                        now_ms: 1,
+                        gang,
+                    },
+                )?;
+                jobs.push(place(c, run, 1, "h")?);
+            }
+            // A job of no gang: its fence goes with the host.
+            for id in [jobs[0], jobs[1], 999] {
+                fence(c, id)?;
+            }
+            assert!(fences(c)?.iter().all(|f| !f.departed));
+            apply_op(c, &Op::NodeDelete { name: "h".into() })?;
+            let mut kept = fences(c)?;
+            kept.sort_by_key(|f| f.job);
+            assert_eq!(kept.iter().map(|f| f.job).collect::<Vec<_>>(), jobs);
+            assert!(
+                kept.iter()
+                    .all(|f| f.departed && f.self_fence_after_ms == 6000)
+            );
+            apply_op(
+                c,
+                &Op::GangRequeue {
+                    run: "moves".into(),
+                    attempt: 1,
+                    failed: false,
+                    infra: true,
+                    refill: false,
+                    error: String::new(),
+                    ready_ms: 1,
+                },
+            )?;
+            assert_eq!(fences(c)?.len(), 2);
+            place(c, "moves", 2, "k")?;
+            assert_eq!(
+                fences(c)?.iter().map(|f| f.job).collect::<Vec<_>>(),
+                jobs[1..]
+            );
+            apply_op(
+                c,
+                &Op::GangEnd {
+                    run: "ends".into(),
+                    attempt: 1,
+                    state: gstate::FAILED.into(),
+                    error: String::new(),
+                    result_job: 0,
+                    at_ms: 1,
+                },
+            )?;
+            assert!(fences(c)?.is_empty());
+            // A fence on a host that is not here is a departed one at once.
+            fence(c, 999)?;
+            assert!(fences(c)?[0].departed);
             Ok(())
         })
         .unwrap();

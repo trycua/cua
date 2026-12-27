@@ -576,7 +576,22 @@ pub fn place(
         ],
     )
     .map_err(e)?;
+    // The attempts before it are over everywhere, or it would not be placed.
+    forget_departed(c, run)?;
     Ok(ids)
+}
+
+/// Drops what is kept of `run`'s members on removed hosts: nothing waits for
+/// them any more. Part of the ops that say so, not an op of its own: an older
+/// coordinator that replays the log has no such fence to end.
+fn forget_departed(c: &Connection, run: &str) -> StoreResult<()> {
+    c.execute(
+        "DELETE FROM fences WHERE departed=1
+           AND job IN (SELECT job FROM gang_members WHERE run=?1)",
+        [run],
+    )
+    .map(|_| ())
+    .map_err(e)
 }
 
 /// Queues a running gang again after attempt `attempt` ended without
@@ -623,13 +638,17 @@ pub fn end(
     result_job: i64,
     at_ms: i64,
 ) -> StoreResult<bool> {
-    c.execute(
-        "UPDATE gangs SET state=?3, error=?4, result_job=?5, finished_ms=?6
-         WHERE run=?1 AND attempt=?2 AND state IN ('queued','running','canceling')",
-        params![run, attempt, to, error, result_job, at_ms],
-    )
-    .map(|n| n > 0)
-    .map_err(e)
+    let n = c
+        .execute(
+            "UPDATE gangs SET state=?3, error=?4, result_job=?5, finished_ms=?6
+             WHERE run=?1 AND attempt=?2 AND state IN ('queued','running','canceling')",
+            params![run, attempt, to, error, result_job, at_ms],
+        )
+        .map_err(e)?;
+    if n > 0 {
+        forget_departed(c, run)?;
+    }
+    Ok(n > 0)
 }
 
 /// Its owner cancels a gang: a queued one ends now, a running one stops
@@ -642,6 +661,9 @@ pub fn cancel(c: &Connection, run: &str, at_ms: i64) -> StoreResult<bool> {
             params![run, at_ms],
         )
         .map_err(e)?;
+    if a > 0 {
+        forget_departed(c, run)?;
+    }
     let b = c
         .execute(
             "UPDATE gangs SET state='canceling' WHERE run=?1 AND state='running'",

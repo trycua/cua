@@ -27,7 +27,7 @@
 //!   ([`lease_ref`]) keeps its members alive only with feed calls that carry
 //!   it, and one whose term is over keeps nothing alive.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -203,6 +203,10 @@ pub fn lease_ref(scheduler: &str, term: u64) -> pb::HostJobRef {
 
 /// The (term, scheduler) of a [`lease_ref`].
 fn parse_lease(r: &pb::HostJobRef) -> Option<(u64, &str)> {
+    // A job's own attempts start at 1.
+    if r.attempt != 0 {
+        return None;
+    }
     let (term, scheduler) = r.job_id.strip_prefix(LEASE_REF)?.split_once(':')?;
     Some((term.parse().ok()?, scheduler))
 }
@@ -576,7 +580,8 @@ impl NodeJobs {
         if after.is_zero() {
             return;
         }
-        let mut g = self.inner.lock().expect("jobs");
+        let mut guard = self.inner.lock().expect("jobs");
+        let g = &mut *guard;
         let due: Vec<(String, u64)> = g
             .runs
             .iter()
@@ -606,9 +611,17 @@ impl NodeJobs {
             }
         }
         // A term is remembered as long as any other fence here, so that an
-        // older one cannot come back once it lapsed.
+        // older one cannot come back once it lapsed, and at least until the
+        // members that live by it ended.
         let keep = after.max(self.cfg.retention);
-        g.leases.retain(|_, l| l.at.elapsed() < keep);
+        let live: HashSet<&str> = g
+            .runs
+            .iter()
+            .filter(|(_, r)| r.gang)
+            .map(|(id, _)| scheduler_key(id))
+            .collect();
+        g.leases
+            .retain(|k, l| l.at.elapsed() < keep || live.contains(k.as_str()));
     }
 
     /// Renews the lease `refs` carry, if any. `false`: its term is over (a
@@ -638,6 +651,10 @@ impl NodeJobs {
         if refs.is_empty() || !self.renew(owner, refs) {
             return;
         }
+        self.release_barriers(owner, refs);
+    }
+
+    fn release_barriers(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) {
         let live: Vec<(String, u32)> = {
             let g = self.inner.lock().expect("jobs");
             refs.iter()
@@ -1347,7 +1364,10 @@ impl NodeJobs {
             let mut g = self.inner.lock().expect("jobs");
             if let Some(r) = g.jobs.get(job_id).cloned() {
                 if r.state() == HostJobState::Running && (attempt == 0 || r.attempt <= attempt) {
-                    if let Some(l) = g.jobs.get_mut(job_id) {
+                    // Why it stops is what stopped it, not a cancel that
+                    // was sent again meanwhile.
+                    let stopping = g.runs.get(job_id).is_some_and(|r| r.token.is_cancelled());
+                    if !stopping && let Some(l) = g.jobs.get_mut(job_id) {
                         l.error = reason.clone();
                     }
                     if let Some(run) = g.runs.get(job_id) {
@@ -1377,8 +1397,41 @@ impl NodeJobs {
         tombstone
     }
 
-    /// `ListHostJobs`: changes after `after_seq`, holding the call up to
-    /// `wait` while there are none.
+    /// One `ListHostJobs` call of a scheduler (`owner`: its account on a
+    /// shared host): [`NodeJobs::release`], then the feed. A call whose term
+    /// is over is answered, but is no sign of life: nothing here lives by it.
+    pub async fn feed(
+        &self,
+        owner: Option<&str>,
+        req: &pb::ListHostJobsRequest,
+    ) -> pb::ListHostJobsResponse {
+        let prefix = owner.map(|o| format!("{o}/"));
+        if self.renew(owner, &req.release) {
+            self.heard_from(prefix.as_deref());
+            self.release_barriers(owner, &req.release);
+        }
+        self.changes(
+            req.after_seq,
+            req.limit,
+            Duration::from_millis(u64::from(req.wait_ms)),
+            !req.without_output,
+            prefix.as_deref(),
+        )
+        .await
+    }
+
+    /// A feed call is the sign of life of a scheduler that names no term
+    /// (self-fence); one that does lives by its lease ([`NodeJobs::renew`]).
+    fn heard_from(&self, prefix: Option<&str>) {
+        self.inner
+            .lock()
+            .expect("jobs")
+            .contact
+            .insert(prefix.unwrap_or("").to_string(), Instant::now());
+    }
+
+    /// The feed for a scheduler that names no term: changes after
+    /// `after_seq`, holding the call up to `wait` while there are none.
     pub async fn list(
         &self,
         after_seq: u64,
@@ -1386,11 +1439,12 @@ impl NodeJobs {
         wait: Duration,
         with_output: bool,
     ) -> pb::ListHostJobsResponse {
-        self.list_inner(after_seq, limit, wait, with_output, None)
+        self.heard_from(None);
+        self.changes(after_seq, limit, wait, with_output, None)
             .await
     }
 
-    async fn list_inner(
+    async fn changes(
         &self,
         after_seq: u64,
         limit: u32,
@@ -1400,13 +1454,6 @@ impl NodeJobs {
     ) -> pb::ListHostJobsResponse {
         let limit = if limit == 0 { 1000 } else { limit.min(5000) } as usize;
         let wait = wait.min(Duration::from_secs(30));
-        // A feed call is the sign of life of a scheduler that names no term
-        // (self-fence); one that does renews its lease in `release`.
-        self.inner
-            .lock()
-            .expect("jobs")
-            .contact
-            .insert(prefix.unwrap_or("").to_string(), Instant::now());
         let deadline = tokio::time::Instant::now() + wait;
         let mut rx = self.changed.subscribe();
         loop {
@@ -1534,14 +1581,10 @@ impl NodeJobs {
         wait: Duration,
         with_output: bool,
     ) -> pb::ListHostJobsResponse {
-        self.list_inner(
-            after_seq,
-            limit,
-            wait,
-            with_output,
-            Some(&format!("{owner}/")),
-        )
-        .await
+        let prefix = format!("{owner}/");
+        self.heard_from(Some(&prefix));
+        self.changes(after_seq, limit, wait, with_output, Some(&prefix))
+            .await
     }
 
     /// [`NodeJobs::cancel`] for `owner`.

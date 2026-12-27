@@ -365,6 +365,7 @@ impl Coordinator {
                 self.max_job
                     .fetch_max(*top, std::sync::atomic::Ordering::SeqCst);
             }
+            g.forget_departed(&gp.run);
             if let Some(r) = g.gangs.get_mut(&gp.run) {
                 r.placing = false;
                 r.state = gstate::RUNNING.into();
@@ -401,6 +402,7 @@ impl Coordinator {
                         retries: 0,
                         max_attempts: 1,
                         user_cancel: false,
+                        stop_unheard: None,
                         reconciling: false,
                     },
                 );
@@ -598,6 +600,7 @@ impl Coordinator {
             Op::GangEnd { state: to, .. } => {
                 tracing::info!(%run, attempt, state = %to, "gang ended");
                 g.gangs.remove(run);
+                g.forget_departed(run);
                 g.gang_jobs.retain(|_, r| r != run);
             }
             Op::GangRequeue {
@@ -638,7 +641,7 @@ impl Coordinator {
     /// the job's error).
     async fn stop_jobs(&self, jobs: Vec<(i64, String)>) {
         let mut changes = Vec::new();
-        let mut sends = Vec::new();
+        let mut stops = Vec::new();
         {
             let mut g = self.sched.lock().expect("sched");
             for (id, reason) in jobs {
@@ -649,39 +652,19 @@ impl Coordinator {
                     continue;
                 }
                 f.user_cancel = true;
-                let (node, attempt) = (f.node.clone(), f.attempt);
                 changes.push(Change::Canceling { id });
-                sends.push((
-                    g.nodes.get(&node).map(|n| n.link.clone()),
-                    id,
-                    attempt,
-                    reason,
-                ));
+                stops.push((id, reason));
             }
         }
         // Only what this coordinator recorded is sent: a holder that lost
         // its lease stops nobody's members.
         let applied = self.persist(changes).await;
-        let sends: Vec<_> = sends
+        let stops: Vec<_> = stops
             .into_iter()
             .zip(applied)
-            .filter_map(|((link, id, attempt, reason), ok)| {
-                ok.then_some((link?, id, attempt, reason))
-            })
+            .filter_map(|(s, ok)| ok.then_some(s))
             .collect();
-        for (link, id, attempt, reason) in sends {
-            let job_id = host_job_id(&self.cluster_id, id);
-            Metrics::inc(&self.metrics.fences);
-            tokio::spawn(async move {
-                let _ = link
-                    .cancel(pb::CancelHostJobRequest {
-                        job_id,
-                        attempt,
-                        reason,
-                    })
-                    .await;
-            });
-        }
+        tokio::spawn(self.arc().deliver_stops(stops));
     }
 
     /// Start barriers and the progress watchdog of the running gangs:
@@ -822,6 +805,7 @@ impl Coordinator {
             let mut g = self.sched.lock().expect("sched");
             if was == gstate::QUEUED {
                 g.gangs.remove(run);
+                g.forget_departed(run);
                 g.gang_jobs.retain(|_, r| r != run);
             } else if let Some(r) = g.gangs.get_mut(run) {
                 r.state = gstate::CANCELING.into();

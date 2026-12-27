@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use common::{FakeExec, spec};
 use cua_cluster::node::{FENCED, NodeConfig, NodeJobs, lease_ref};
+use cua_proto::env::v1::{HostJobRef, ListHostJobsRequest};
 
 fn config(dir: &std::path::Path, cpus: u32) -> NodeConfig {
     NodeConfig {
@@ -586,10 +587,20 @@ fn member(id: &str) -> cua_proto::env::v1::HostJobSpec {
 
 /// One feed call of a scheduler at `term` (`None`: it names none).
 async fn feed(jobs: &NodeJobs, term: Option<u64>) {
-    if let Some(t) = term {
-        jobs.release(None, &[lease_ref("pool", t)]);
-    }
-    jobs.list(0, 0, Duration::ZERO, false).await;
+    feed_refs(
+        jobs,
+        term.map(|t| lease_ref("pool", t)).into_iter().collect(),
+    )
+    .await;
+}
+
+async fn feed_refs(jobs: &NodeJobs, release: Vec<HostJobRef>) {
+    let req = ListHostJobsRequest {
+        without_output: true,
+        release,
+        ..Default::default()
+    };
+    jobs.feed(None, &req).await;
 }
 
 async fn feed_for(jobs: &NodeJobs, term: Option<u64>, ms: u64) {
@@ -664,4 +675,85 @@ async fn a_term_is_its_accounts_own() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(state(), "canceled");
+}
+
+/// A cancel sent again does not change why the job stopped.
+#[tokio::test]
+async fn a_job_ends_with_the_reason_of_its_first_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    jobs.cancel("pool-1", 1, "first").await;
+    jobs.cancel("pool-1", 1, "again").await;
+    assert_eq!(wait_state(&jobs, "pool-1", "canceled").await.error, "first");
+}
+
+/// A job attempt whose id looks like a lease is none: it neither sets a term
+/// nor renews one.
+#[tokio::test]
+async fn a_job_attempt_named_like_a_lease_is_no_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(1));
+    let named = |term| HostJobRef {
+        attempt: 1,
+        ..lease_ref("pool", term)
+    };
+    feed(&jobs, Some(1)).await;
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    // Taken for a lease, term 9 would end term 1.
+    feed_refs(&jobs, vec![named(9)]).await;
+    feed_for(&jobs, Some(1), 2500).await;
+    assert_eq!(jobs.get("pool-1").unwrap().state().as_str(), "running");
+    for _ in 0..50 {
+        feed_refs(&jobs, vec![named(1)]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_state(&jobs, "pool-1", "canceled").await;
+}
+
+/// A coordinator whose term is over is no sign of life either for members
+/// that live by feed calls (started after the lease lapsed).
+#[tokio::test]
+async fn a_superseded_term_is_no_sign_of_life() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(1));
+    feed(&jobs, Some(2)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    feed_for(&jobs, None, 2500).await;
+    assert_eq!(jobs.get("pool-1").unwrap().state().as_str(), "running");
+    feed_for(&jobs, Some(1), 3000).await;
+    let r = jobs.get("pool-1").unwrap();
+    assert_eq!(r.state().as_str(), "canceled");
+    assert!(r.error.starts_with(FENCED), "{}", r.error);
+}
+
+/// A host that keeps records for a short time only still remembers the lease
+/// a running member lives by.
+#[tokio::test]
+async fn a_lease_is_kept_while_a_member_lives_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), 4);
+    cfg.retention = Duration::from_millis(1);
+    let jobs = NodeJobs::open(cfg, Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(3));
+    feed(&jobs, Some(1)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    // Its lease lapses before it is due, and calls without a term go on.
+    let end = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < end
+        && jobs
+            .get("pool-1")
+            .is_some_and(|r| r.state().as_str() == "running")
+    {
+        feed(&jobs, None).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        std::time::Instant::now() < end,
+        "a feed call without a term kept it running"
+    );
 }

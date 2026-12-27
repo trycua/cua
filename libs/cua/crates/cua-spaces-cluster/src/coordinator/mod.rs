@@ -51,6 +51,7 @@ use serde::Serialize;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use cua_cluster::jobdir::KILL_GRACE;
 use cua_cluster::link::{FailoverLink, GrpcLink, LinkError, NodeLink, Target};
 use cua_cluster::model::{HostJobState, JobSpec, now_ms};
 use cua_cluster::node::{SELF_FENCE_AFTER, SELF_FENCE_TICK, lease_ref};
@@ -176,6 +177,9 @@ struct NodeRt {
     /// one ended. A coordinator that took over counts from its start, by
     /// when the one before it no longer calls.
     lease_at: Instant,
+    /// It took our lease and has answered since: what it is given now lives
+    /// by that lease. Not so for a host that was lost, until it is renewed.
+    leased: bool,
     pending_cpu: u64,
     pending_mem: u64,
     pending_jobs: u32,
@@ -204,6 +208,7 @@ impl NodeRt {
 
     fn placeable(&self) -> bool {
         self.health == Health::Up
+            && self.leased
             && (self.row.state == "ready" || self.row.state == "pinned")
             && self.status.is_some()
             && !self.full
@@ -312,6 +317,10 @@ struct Flight {
     retries: u32,
     max_attempts: u32,
     user_cancel: bool,
+    /// Why it is to stop, once that is recorded and until its host has
+    /// taken it: sent again with each feed (its host may have been out of
+    /// reach for a moment, or this coordinator took over).
+    stop_unheard: Option<String>,
     reconciling: bool,
 }
 
@@ -339,8 +348,9 @@ struct Sched {
     /// session's next drive: its journal is on the host that ran the last).
     /// A preference, never a pin: a host that is gone or full is passed over.
     prefer: HashMap<String, String>,
-    /// Gang members that may still run on hosts removed from the cluster.
-    departed: HashMap<i64, Unstopped>,
+    /// Gang members that may still run on hosts removed from the cluster:
+    /// job -> (attempt, where).
+    departed: HashMap<i64, (u32, Unstopped)>,
 }
 
 /// A host where a gang member that was given up may still run.
@@ -351,6 +361,20 @@ struct Unstopped {
     /// When it is surely stopped (`None`: its host answers, and has yet to
     /// say so).
     until: Option<Instant>,
+}
+
+impl Unstopped {
+    /// On `host`, which nobody asks any more: only its self-fence, counted
+    /// from now, tells when it is stopped.
+    fn departed(host: String, self_fence_ms: u32) -> Self {
+        Self {
+            host,
+            self_fence_ms,
+            until: Some(
+                Instant::now() + Duration::from_millis(u64::from(self_fence_ms)) + FENCE_MARGIN,
+            ),
+        }
+    }
 }
 
 /// A member's start barrier and progress as its host last reported them.
@@ -439,12 +463,18 @@ impl Sched {
                 self.departed
                     .iter()
                     .filter(|(id, _)| of_run(id))
-                    .map(|(_, u)| u.clone()),
+                    .map(|(_, (_, u))| u.clone()),
             )
             .collect();
         let now = Instant::now();
         out.retain(|u| u.until.is_none_or(|t| t > now));
         out
+    }
+
+    /// Nothing waits for gang `run`'s members on removed hosts any more.
+    fn forget_departed(&mut self, run: &str) {
+        let of_run = |id: &i64| self.gang_jobs.get(id).is_some_and(|r| r == run);
+        self.departed.retain(|id, _| !of_run(id));
     }
 
     fn land(&mut self, f: &Flight) {
@@ -634,7 +664,7 @@ const FENCE_MARGIN: Duration = Duration::from_secs(1);
 /// else (0: not known) the default, never no time at all.
 fn self_fence_ms(says: u32, recorded: u32) -> u32 {
     match (says, recorded) {
-        (0, 0) => (SELF_FENCE_AFTER + SELF_FENCE_TICK).as_millis() as u32,
+        (0, 0) => (SELF_FENCE_AFTER + SELF_FENCE_TICK + KILL_GRACE).as_millis() as u32,
         (0, ms) | (ms, _) => ms,
     }
 }
@@ -644,6 +674,9 @@ fn self_fence_ms(says: u32, recorded: u32) -> u32 {
 fn ended_there(j: &pb::HostJob, attempt: u32) -> bool {
     j.attempt > attempt || HostJobState::parse(&j.state).is_some_and(|s| s.is_terminal())
 }
+
+/// Why a job its owner canceled is stopped.
+const BY_OWNER: &str = "canceled by its owner";
 
 fn host_job_id(cluster: &str, id: i64) -> String {
     format!("{cluster}-{id}")
@@ -735,7 +768,7 @@ impl Coordinator {
             .await
             .map_err(CoordError::Store)?;
         }
-        let mut orphans = Vec::new();
+        let mut found = Vec::new();
         {
             let mut g = me.sched.lock().expect("sched");
             g.run_limits = limits.into_iter().collect();
@@ -749,29 +782,36 @@ impl Coordinator {
                 let rt = me.node_rt(row);
                 g.nodes.insert(rt.row.name.clone(), rt);
             }
-            for (node, id, attempt) in fences {
-                if let Some(n) = g.nodes.get_mut(&node) {
-                    n.fences.insert(id, attempt);
+            for f in fences {
+                if !g.nodes.contains_key(&f.node) {
+                    let ms = self_fence_ms(0, f.self_fence_after_ms);
+                    g.departed
+                        .insert(f.job, (f.attempt, Unstopped::departed(f.node, ms)));
+                } else if f.departed {
+                    // Its host was added again: it can be asked.
+                    g.add_fence(&f.node, f.job, f.attempt, &mut found);
+                } else if let Some(n) = g.nodes.get_mut(&f.node) {
+                    n.fences.insert(f.job, f.attempt);
                 }
             }
             let now = Instant::now();
             for j in inflight {
                 if !g.nodes.contains_key(&j.node) {
-                    orphans.push(if g.is_member(j.id) {
-                        member_end(
-                            j.id,
-                            j.attempt,
-                            state::ERROR,
-                            format!("its host {} was removed", j.node),
-                        )
+                    let error = format!("its host {} was removed", j.node);
+                    if g.is_member(j.id) {
+                        g.add_fence(&j.node, j.id, j.attempt, &mut found);
+                        g.departed.entry(j.id).or_insert_with(|| {
+                            (j.attempt, Unstopped::departed(j.node, self_fence_ms(0, 0)))
+                        });
+                        found.push(member_end(j.id, j.attempt, state::ERROR, error));
                     } else {
-                        Change::Requeue {
+                        found.push(Change::Requeue {
                             id: j.id,
                             attempt: j.attempt,
-                            error: format!("its host {} was removed", j.node),
+                            error,
                             retry: true,
-                        }
-                    });
+                        });
+                    }
                     continue;
                 }
                 *g.run_inflight.entry(j.run.clone()).or_default() += 1;
@@ -785,6 +825,18 @@ impl Coordinator {
                 } else {
                     now + me.cfg.ack_grace
                 };
+                let stop_unheard = (j.state == state::CANCELING).then(|| {
+                    let stopping = g
+                        .gang_jobs
+                        .get(&j.id)
+                        .and_then(|run| g.gangs.get(run))
+                        .is_some_and(|r| r.state == gang::gstate::RUNNING);
+                    if stopping {
+                        format!("{}its attempt is over", gang::STOPPED)
+                    } else {
+                        BY_OWNER.to_string()
+                    }
+                });
                 g.inflight.insert(
                     j.id,
                     Flight {
@@ -800,6 +852,7 @@ impl Coordinator {
                         retries: j.retries,
                         max_attempts: j.max_attempts,
                         user_cancel: j.state == state::CANCELING,
+                        stop_unheard,
                         reconciling: false,
                     },
                 );
@@ -822,8 +875,8 @@ impl Coordinator {
                 me.spawn_poller(&mut g, &name);
             }
         }
-        if !orphans.is_empty() {
-            me.persist(orphans).await;
+        if !found.is_empty() {
+            me.persist(found).await;
         }
         tokio::spawn(me.clone().dispatcher());
         tokio::spawn(me.clone().leases());
@@ -914,6 +967,7 @@ impl Coordinator {
             last_ok: None,
             first_fail: None,
             lease_at: Instant::now(),
+            leased: false,
             pending_cpu: 0,
             pending_mem: 0,
             pending_jobs: 0,
@@ -1207,46 +1261,41 @@ impl Coordinator {
     /// Cancels a job: a queued one ends now; one on a host is stopped
     /// there and ends `canceled` (unless it ended first).
     pub async fn cancel_job(&self, id: i64) -> Result<String, CoordError> {
-        let (change, cancel) = {
+        let (change, on_host) = {
             let mut g = self.sched.lock().expect("sched");
             if g.queued.remove(&id).is_some() {
                 (
                     Change::EndQueued {
                         id,
                         state: state::CANCELED.into(),
-                        error: "canceled by its owner".into(),
+                        error: BY_OWNER.into(),
                         at_ms: now_ms(),
                     },
-                    None,
+                    false,
                 )
             } else if let Some(f) = g.inflight.get_mut(&id) {
                 f.user_cancel = true;
-                let (node, attempt) = (f.node.clone(), f.attempt);
-                let link = g.nodes.get(&node).map(|n| n.link.clone());
-                (Change::Canceling { id }, link.map(|l| (l, attempt)))
+                (Change::Canceling { id }, true)
             } else {
                 // Queued in the database only (not loaded yet), or ended.
                 (
                     Change::EndQueued {
                         id,
                         state: state::CANCELED.into(),
-                        error: "canceled by its owner".into(),
+                        error: BY_OWNER.into(),
                         at_ms: now_ms(),
                     },
-                    None,
+                    false,
                 )
             }
         };
         let applied = self.persist(vec![change]).await;
-        if let Some((link, attempt)) = cancel {
-            let job_id = host_job_id(&self.cluster_id, id);
-            let _ = link
-                .cancel(pb::CancelHostJobRequest {
-                    job_id,
-                    attempt,
-                    reason: "canceled by its owner".into(),
-                })
-                .await;
+        if on_host {
+            if applied.first() == Some(&true) {
+                self.arc()
+                    .deliver_stops(vec![(id, BY_OWNER.to_string())])
+                    .await;
+            }
             return Ok("canceling".into());
         }
         Ok(if applied.first() == Some(&true) {
@@ -1276,35 +1325,78 @@ impl Coordinator {
         // One write for the whole run: queued jobs end now, jobs on hosts
         // are marked canceling and their hosts told.
         let mut changes = Vec::with_capacity(ids.len());
-        let mut on_hosts = Vec::new();
         {
             let mut g = self.sched.lock().expect("sched");
             let at = now_ms();
             for id in ids {
                 if let Some(f) = g.inflight.get_mut(&id) {
                     f.user_cancel = true;
-                    let (node, attempt) = (f.node.clone(), f.attempt);
                     changes.push(Change::Canceling { id });
-                    if let Some(link) = g.nodes.get(&node).map(|n| n.link.clone()) {
-                        on_hosts.push((link, id, attempt));
-                    }
                 } else {
                     g.queued.remove(&id);
                     changes.push(Change::EndQueued {
                         id,
                         state: state::CANCELED.into(),
-                        error: "canceled by its owner".into(),
+                        error: BY_OWNER.into(),
                         at_ms: at,
                     });
                 }
             }
         }
+        let mut stops = Vec::new();
         for chunk in changes.chunks(2000) {
-            self.persist(chunk.to_vec()).await;
+            let applied = self.persist(chunk.to_vec()).await;
+            stops.extend(chunk.iter().zip(applied).filter_map(|(c, ok)| match c {
+                Change::Canceling { id } if ok => Some((*id, BY_OWNER.to_string())),
+                _ => None,
+            }));
         }
-        let cluster = self.cluster_id.clone();
-        futures_cancel(on_hosts, &cluster).await;
+        self.arc().deliver_stops(stops).await;
         Ok(n)
+    }
+
+    /// Tells hosts to stop jobs whose stop is recorded (job, why), a few at
+    /// a time. What a host did not take is sent again with its next feed.
+    async fn deliver_stops(self: Arc<Self>, stops: Vec<(i64, String)>) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(32));
+        let sends: Vec<_> = {
+            let mut g = self.sched.lock().expect("sched");
+            let g = &mut *g;
+            stops
+                .into_iter()
+                .filter_map(|(id, reason)| {
+                    let f = g.inflight.get_mut(&id)?;
+                    f.stop_unheard = Some(reason.clone());
+                    let link = g.nodes.get(&f.node)?.link.clone();
+                    Some((link, id, f.attempt, reason))
+                })
+                .collect()
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for (link, id, attempt, reason) in sends {
+            let Ok(permit) = gate.clone().acquire_owned().await else {
+                break;
+            };
+            Metrics::inc(&self.metrics.fences);
+            let me = self.clone();
+            tasks.spawn(async move {
+                let r = link
+                    .cancel(pb::CancelHostJobRequest {
+                        job_id: host_job_id(&me.cluster_id, id),
+                        attempt,
+                        reason,
+                    })
+                    .await;
+                drop(permit);
+                if r.is_ok()
+                    && let Some(f) = me.sched.lock().expect("sched").inflight.get_mut(&id)
+                    && f.attempt == attempt
+                {
+                    f.stop_unheard = None;
+                }
+            });
+        }
+        while tasks.join_next().await.is_some() {}
     }
 
     // ---- dispatching ------------------------------------------------------
@@ -1610,6 +1702,7 @@ impl Coordinator {
                     retries: q.retries,
                     max_attempts: q.max_attempts,
                     user_cancel: false,
+                    stop_unheard: None,
                     reconciling: false,
                 },
             );
@@ -2095,7 +2188,7 @@ impl Coordinator {
                 // off its self-fence for ever. Only the call after one it
                 // answered renews.
                 let renew = n.first_fail.is_none();
-                let wait = if n.health != Health::Up || !renew {
+                let wait = if n.health != Health::Up || !n.leased || !renew {
                     Duration::ZERO
                 } else if n.fences.is_empty() {
                     self.cfg.poll_wait
@@ -2138,15 +2231,34 @@ impl Coordinator {
                 _ = stop.cancelled() => return,
                 r = link.list(req) => r,
             };
-            if renew && let Some(n) = self.sched.lock().expect("sched").nodes.get_mut(&node) {
-                n.lease_at = Instant::now();
+            if renew {
+                let mut g = self.sched.lock().expect("sched");
+                // Not on the host's next entry (it was added again).
+                if stop.is_cancelled() {
+                    return;
+                }
+                if let Some(n) = g.nodes.get_mut(&node) {
+                    n.lease_at = Instant::now();
+                    n.leased = r.is_ok();
+                }
             }
             match r {
                 Ok(resp) => {
                     fails = 0;
                     let more = resp.more;
                     self.on_feed(&node, resp).await;
-                    if !more {
+                    // It is back, but holds no lease of ours yet: renew it now,
+                    // it is given nothing before.
+                    let renew_now = self
+                        .sched
+                        .lock()
+                        .expect("sched")
+                        .nodes
+                        .get(&node)
+                        .is_some_and(|n| {
+                            n.health == Health::Up && !n.leased && n.first_fail.is_none()
+                        });
+                    if !more && !renew_now {
                         // Answered at once (a feed with news): no busy loop.
                         if started.elapsed() < Duration::from_millis(20) {
                             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2170,6 +2282,7 @@ impl Coordinator {
         let mut changes = Vec::new();
         let mut cancels = Vec::new();
         let fences: Vec<(i64, u32)>;
+        let stops: Vec<(i64, String)>;
         let link;
         let mut reset = false;
         'feed: {
@@ -2201,6 +2314,7 @@ impl Coordinator {
                     self.heard(&mut g, node, st, None);
                     reset = true;
                     fences = vec![];
+                    stops = vec![];
                     break 'feed;
                 }
             }
@@ -2252,10 +2366,19 @@ impl Coordinator {
                 });
             }
             fences = n.fences.iter().map(|(k, v)| (*k, *v)).collect();
+            stops = g
+                .inflight
+                .iter()
+                .filter(|(_, f)| f.node == node)
+                .filter_map(|(id, f)| Some((*id, f.stop_unheard.clone()?)))
+                .collect();
         }
         self.finish(changes, cancels).await;
         if reset {
             return;
+        }
+        if !stops.is_empty() {
+            self.arc().deliver_stops(stops).await;
         }
         // Cancel the attempts given up while it was gone, until it says
         // each ended: one still stopping runs.
@@ -2303,6 +2426,7 @@ impl Coordinator {
                 return;
             };
             n.error = e.to_string();
+            n.leased = false;
             let now = Instant::now();
             let since = *n.first_fail.get_or_insert(now);
             let silent = now - n.last_ok.unwrap_or(since);
@@ -2534,9 +2658,27 @@ impl Coordinator {
 
     /// Adds (or updates) a host and starts hearing from it.
     pub async fn add_node(&self, row: NodeRow) -> Result<(), CoordError> {
-        self.persist_ops(vec![Op::Node { row: row.clone() }])
-            .await
-            .map_err(CoordError::Store)?;
+        // Gang members left there when it was removed: it answers for them
+        // again (and our lease keeps them running again), so time no longer
+        // tells when they stopped.
+        let left: Vec<(i64, u32, u32)> = {
+            let g = self.sched.lock().expect("sched");
+            let now = Instant::now();
+            g.departed
+                .iter()
+                .filter(|(_, (_, u))| u.host == row.name && u.until.is_none_or(|t| t > now))
+                .map(|(id, (attempt, u))| (*id, *attempt, u.self_fence_ms))
+                .collect()
+        };
+        let mut ops = vec![Op::Node { row: row.clone() }];
+        ops.extend(left.iter().map(|&(id, attempt, _)| Op::Change {
+            change: Change::FenceAdd {
+                node: row.name.clone(),
+                id,
+                attempt,
+            },
+        }));
+        self.persist_ops(ops).await.map_err(CoordError::Store)?;
         let mut g = self.sched.lock().expect("sched");
         let keep = g.nodes.remove(&row.name);
         let mut rt = self.node_rt(row.clone());
@@ -2548,6 +2690,11 @@ impl Coordinator {
                 rt.row.cursor = old.row.cursor;
                 rt.row.ledger_id = old.row.ledger_id;
             }
+        }
+        for (id, attempt, ms) in left {
+            g.departed.remove(&id);
+            rt.fences.insert(id, attempt);
+            rt.row.self_fence_after_ms = rt.row.self_fence_after_ms.max(ms);
         }
         g.nodes.insert(row.name.clone(), rt);
         self.spawn_poller(&mut g, &row.name);
@@ -2592,17 +2739,8 @@ impl Coordinator {
                 )));
             };
             rt.stop.cancel();
-            let now = Instant::now();
-            g.departed.retain(|_, u| u.until.is_some_and(|t| t > now));
-            // Nobody asks it any more: what it does not say ended below
-            // ends by its self-fence, counted from now.
-            let gone = Unstopped {
-                host: name.to_string(),
-                self_fence_ms: rt.self_fence_ms(),
-                until: Some(
-                    now + Duration::from_millis(u64::from(rt.self_fence_ms())) + FENCE_MARGIN,
-                ),
-            };
+            // What it does not say ended below ends by its self-fence.
+            let gone = Unstopped::departed(name.to_string(), rt.self_fence_ms());
             let ids: Vec<i64> = g
                 .inflight
                 .iter()
@@ -2610,14 +2748,20 @@ impl Coordinator {
                 .map(|(id, _)| *id)
                 .collect();
             let mut flights: Vec<(i64, u32)> = rt.fences.iter().map(|(k, v)| (*k, *v)).collect();
-            for id in ids.iter().chain(rt.fences.keys()) {
+            for (id, attempt) in &rt.fences {
                 if g.is_member(*id) {
-                    g.departed.insert(*id, gone.clone());
+                    g.departed.insert(*id, (*attempt, gone.clone()));
                 }
             }
             for id in ids {
                 let f = g.inflight.remove(&id).expect("flight");
                 flights.push((id, f.attempt));
+                if g.is_member(id) {
+                    // Recorded with the member's end, for a coordinator that
+                    // takes over before the gang is queued again.
+                    g.departed.insert(id, (f.attempt, gone.clone()));
+                    g.add_fence(name, id, f.attempt, &mut changes);
+                }
                 self.give_up(
                     &mut g,
                     id,
@@ -2641,7 +2785,14 @@ impl Coordinator {
                 })
                 .await;
             if r.is_ok_and(|c| c.job.is_some_and(|j| ended_there(&j, attempt))) {
-                self.sched.lock().expect("sched").departed.remove(&id);
+                let member = self.sched.lock().expect("sched").departed.remove(&id);
+                if member.is_some() {
+                    self.persist(vec![Change::FenceDone {
+                        node: name.to_string(),
+                        id,
+                    }])
+                    .await;
+                }
             }
         }
         self.persist_ops(vec![Op::NodeDelete {
@@ -2999,31 +3150,6 @@ impl Coordinator {
     }
 }
 
-/// Tells hosts to stop jobs, a few at a time.
-async fn futures_cancel(jobs: Vec<(Arc<dyn NodeLink>, i64, u32)>, cluster: &str) {
-    let gate = Arc::new(tokio::sync::Semaphore::new(32));
-    let mut tasks = Vec::new();
-    for (link, id, attempt) in jobs {
-        let Ok(permit) = gate.clone().acquire_owned().await else {
-            break;
-        };
-        let job_id = host_job_id(cluster, id);
-        tasks.push(tokio::spawn(async move {
-            let _ = link
-                .cancel(pb::CancelHostJobRequest {
-                    job_id,
-                    attempt,
-                    reason: "canceled by its owner".into(),
-                })
-                .await;
-            drop(permit);
-        }));
-    }
-    for t in tasks {
-        let _ = t.await;
-    }
-}
-
 fn complete(id: i64, h: &pb::HostJob, state: &str) -> Change {
     Change::Complete {
         id,
@@ -3252,7 +3378,7 @@ mod tests {
 
     #[test]
     fn an_unknown_self_fence_time_is_the_default() {
-        assert_eq!(self_fence_ms(0, 0), 61_000);
+        assert_eq!(self_fence_ms(0, 0), 76_000);
         assert_eq!(self_fence_ms(0, 300_000), 300_000);
         assert_eq!(self_fence_ms(5_000, 300_000), 5_000);
     }

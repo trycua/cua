@@ -115,7 +115,7 @@ impl UndoLog {
         let path = profile.join(UNDO_LOG);
         if self.stores.is_empty() {
             return match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                Err(e) if !is_missing(&e) => Err(e),
                 _ => Ok(()),
             };
         }
@@ -168,14 +168,34 @@ fn item_ref(profile: &Path, store: &Path, key: &str, written: &[u8]) -> FirefoxI
     }
 }
 
-/// Reads a file, `None` when there is none. Refuses a symlink.
+/// True when the path is gone, also because a directory on the way to it was
+/// replaced by a file.
+fn is_missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match path.try_exists() {
+        Err(e) if is_missing(&e) => Ok(false),
+        found => found,
+    }
+}
+
+/// Reads a file, `None` when there is none. Refuses a symlink, and anything
+/// else that is not a regular file: reading a FIFO would block.
 fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(invalid(format!("{} is a symlink", path.display())))
         }
+        Ok(meta) if !meta.is_file() => {
+            Err(invalid(format!("{} is not a regular file", path.display())))
+        }
         Ok(_) => std::fs::read(path).map(Some),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if is_missing(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -382,55 +402,63 @@ pub fn install_local_storage(
         if let Some(dir) = db.parent() {
             record.create_dir_all(dir)?;
         }
-        // Everything is ledgered before it is written, so a failure at any
-        // point can be undone.
         let writes: Vec<FirefoxItemRef> = rows
             .iter()
             .map(|r| item_ref(profile, &store, &r.key, r.value.as_bytes()))
             .collect();
-        record.firefox_items.extend(writes.iter().cloned());
         let mut log = UndoLog::load(profile)?;
-        if !existed {
-            log.store(&store).created = true;
-            log.save(profile)?;
-        }
-        let mut conn = rusqlite::Connection::open(&db)
-            .map_err(|e| perr(format!("opening data.sqlite: {e}")))?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(perr)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS database (origin TEXT NOT NULL, usage INTEGER NOT NULL DEFAULT 0,
-              last_vacuum_time INTEGER NOT NULL DEFAULT 0, last_analyze_time INTEGER NOT NULL DEFAULT 0,
-              last_vacuum_size INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS data (key TEXT PRIMARY KEY, utf16_length INTEGER NOT NULL,
-              conversion_type INTEGER NOT NULL, compression_type INTEGER NOT NULL,
-              last_access_time INTEGER NOT NULL DEFAULT 0, value BLOB NOT NULL);",
-        )
-        .map_err(perr)?;
-        if !existed {
-            tx.execute("INSERT INTO database (origin) VALUES (?1)", [origin])
+        log.store(&store).created |= !existed;
+        let mut logged = false;
+        let mut merge = || -> Result<()> {
+            let mut conn = rusqlite::Connection::open(&db)
+                .map_err(|e| perr(format!("opening data.sqlite: {e}")))?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(perr)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS database (origin TEXT NOT NULL, usage INTEGER NOT NULL DEFAULT 0,
+                  last_vacuum_time INTEGER NOT NULL DEFAULT 0, last_analyze_time INTEGER NOT NULL DEFAULT 0,
+                  last_vacuum_size INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE IF NOT EXISTS data (key TEXT PRIMARY KEY, utf16_length INTEGER NOT NULL,
+                  conversion_type INTEGER NOT NULL, compression_type INTEGER NOT NULL,
+                  last_access_time INTEGER NOT NULL DEFAULT 0, value BLOB NOT NULL);",
+            )
+            .map_err(perr)?;
+            if !existed {
+                tx.execute("INSERT INTO database (origin) VALUES (?1)", [origin])
+                    .map_err(perr)?;
+            }
+            let mut usage = 0;
+            for (r, write) in rows.iter().zip(&writes) {
+                let prior = StorageRow::read(&tx, &r.key).map_err(perr)?;
+                let new = StorageRow {
+                    utf16_length: r.value.encode_utf16().count() as i64,
+                    conversion_type: 1,
+                    compression_type: 0,
+                    last_access_time: 0,
+                    value: hex::encode(r.value.as_bytes()),
+                };
+                new.write(&tx, &r.key)?;
+                usage += usage_change(&r.key, prior.as_ref(), Some(&new));
+                let prior = prior.map(serde_json::to_value).transpose().map_err(perr)?;
+                log.store(&store).push(write, prior);
+            }
+            add_usage(&tx, usage).map_err(perr)?;
+            // Ledgered only once the undo log knows what each write replaces:
+            // undoing an item the log does not know deletes any equal value,
+            // which here could be the user's own.
+            log.save(profile)?;
+            logged = true;
+            record.firefox_items.extend(writes.iter().cloned());
+            tx.commit().map_err(perr)
+        };
+        let merged = merge();
+        if merged.is_err() && !existed && !logged {
+            // Nothing names the new file, so no wipe would remove it.
+            let _ = std::fs::remove_file(&db);
         }
-        let mut usage = 0;
-        for (r, write) in rows.iter().zip(&writes) {
-            let prior = StorageRow::read(&tx, &r.key).map_err(perr)?;
-            let new = StorageRow {
-                utf16_length: r.value.encode_utf16().count() as i64,
-                conversion_type: 1,
-                compression_type: 0,
-                last_access_time: 0,
-                value: hex::encode(r.value.as_bytes()),
-            };
-            new.write(&tx, &r.key)?;
-            usage += usage_change(&r.key, prior.as_ref(), Some(&new));
-            let prior = prior.map(serde_json::to_value).transpose().map_err(perr)?;
-            log.store(&store).push(write, prior);
-            n += 1;
-        }
-        add_usage(&tx, usage).map_err(perr)?;
-        log.save(profile)?;
-        tx.commit().map_err(perr)?;
+        merged?;
+        n += rows.len();
     }
     Ok(n)
 }
@@ -496,6 +524,7 @@ pub fn install_logins(
     if !existed {
         log.store(store).created = true;
     }
+    let mut writes = Vec::with_capacity(items.len());
     for l in items {
         let mut iv = [0u8; 8];
         rand::RngCore::fill_bytes(&mut rng, &mut iv);
@@ -539,11 +568,13 @@ pub fn install_logins(
         };
         let write = item_ref(profile, store, &guid, pass.as_bytes());
         log.store(store).push(&write, prior);
-        record.firefox_items.push(write);
+        writes.push(write);
     }
     doc["nextId"] = next.into();
-    // The undo log first: a login is never in the profile without it.
+    // The undo log first: a login is never in the profile, or ledgered,
+    // without it.
     log.save(profile)?;
+    record.firefox_items.extend(writes);
     write_private_atomic(&path, &serde_json::to_vec(&doc).map_err(perr)?)?;
     Ok(items.len())
 }
@@ -676,7 +707,7 @@ pub(crate) fn undo_items(
     let mut store_removed = false;
     if !undo.items.is_empty() {
         log.stores.insert(store_name(store), undo);
-    } else if undo.created && path.try_exists()? {
+    } else if undo.created && exists(&path)? {
         let empty = match kind {
             // Firefox would bring a missing file back from its backup.
             StoreKind::Logins => {
@@ -701,7 +732,11 @@ pub(crate) fn undo_items(
 /// Firefox's backup copy in line with it.
 fn undo_logins(profile: &Path, goals: &BTreeMap<&str, Goal>, guids: &[&str]) -> io::Result<u32> {
     let path = profile.join(LOGINS);
+    let backup_path = profile.join(LOGINS_BACKUP);
+    // Both are read before either is written: an unreadable backup must not
+    // leave a half-done undo.
     let mut main = read_logins(&path)?;
+    let backup = read_logins(&backup_path)?;
     let mut changed = 0;
     if let Some(doc) = &mut main {
         for (guid, goal) in goals {
@@ -721,8 +756,7 @@ fn undo_logins(profile: &Path, goals: &BTreeMap<&str, Goal>, guids: &[&str]) -> 
         }
     }
 
-    let path = profile.join(LOGINS_BACKUP);
-    let Some(mut backup) = read_logins(&path)? else {
+    let Some(mut backup) = backup else {
         return Ok(changed);
     };
     let before = backup.clone();
@@ -732,14 +766,21 @@ fn undo_logins(profile: &Path, goals: &BTreeMap<&str, Goal>, guids: &[&str]) -> 
         };
         let entry = match (&main, goals.get(guid)) {
             (Some(doc), _) => login_at(doc, guid).map(|at| logins_of(doc)[at].clone()),
-            (None, Some(Goal::Restore(prior))) => prior.clone(),
-            (None, Some(Goal::DeleteIfUnchanged(_))) => None,
+            (None, Some(goal)) => {
+                let current = logins_of(&backup)[at]["encryptedPassword"]
+                    .as_str()
+                    .unwrap_or_default();
+                match goal.resolve(current.as_bytes()) {
+                    Some(entry) => entry.cloned(),
+                    None => continue,
+                }
+            }
             (None, None) => continue,
         };
         set_login(&mut backup, at, entry)?;
     }
     if backup != before {
-        write_logins(&path, &backup)?;
+        write_logins(&backup_path, &backup)?;
     }
     Ok(changed)
 }
@@ -779,7 +820,7 @@ fn local_storage_is_empty(path: &Path) -> io::Result<bool> {
 }
 
 fn undo_local_storage(path: &Path, goals: &BTreeMap<&str, Goal>) -> io::Result<u32> {
-    if goals.is_empty() || !path.try_exists()? {
+    if goals.is_empty() || !exists(path)? {
         return Ok(0);
     }
     let sql = io::Error::other::<rusqlite::Error>;
@@ -1410,6 +1451,191 @@ mod tests {
         assert_eq!(s.logins(), [row("https://mine.example", "me", "own")]);
         assert_eq!(s.value("token"), None);
         assert_eq!(s.rows().0.len(), 2, "theme and the changed value");
+    }
+
+    #[test]
+    fn without_logins_json_and_the_undo_log_a_changed_backup_login_is_kept() {
+        let s = Space::new();
+        s.deliver(
+            "a",
+            &[
+                login("https://same.example", "a", "a"),
+                login("https://changed.example", "b", "b"),
+            ],
+            &[],
+        );
+        let mut doc = s.doc();
+        let own = nss::sealed_field(&MASTER, &[0xf8; 16], b"own");
+        logins_mut(&mut doc).unwrap()[1]["encryptedPassword"] = own.into();
+        let changed = doc["logins"][1].clone();
+        let backup = s.profile().join(LOGINS_BACKUP);
+        std::fs::write(&backup, serde_json::to_vec(&doc).unwrap()).unwrap();
+        std::fs::remove_file(s.profile().join(LOGINS)).unwrap();
+        std::fs::remove_file(s.profile().join(UNDO_LOG)).unwrap();
+        s.wipe_completely("a");
+        let kept = read_logins(&backup).unwrap().unwrap();
+        assert_eq!(kept["logins"], serde_json::json!([changed]));
+    }
+
+    #[test]
+    fn an_unreadable_logins_backup_fails_the_wipe_before_anything_changes() {
+        let s = Space::new();
+        s.user_saves("{mine}", "https://github.com", "octo", "old");
+        let before = s.doc();
+        s.deliver("a", &[login("https://github.com", "octo", "new")], &[]);
+        let path = s.profile().join(LOGINS);
+        let backup = s.profile().join(LOGINS_BACKUP);
+        let delivered = std::fs::read(&path).unwrap();
+        std::fs::write(&backup, b"{broken").unwrap();
+        assert!(!s.wipe("a").complete());
+        assert_eq!(std::fs::read(&path).unwrap(), delivered);
+        std::fs::write(&backup, &delivered).unwrap();
+        s.wipe_completely("a");
+        assert_eq!(s.doc()["logins"], before["logins"]);
+        let kept = read_logins(&backup).unwrap().unwrap();
+        assert_eq!(kept["logins"], before["logins"]);
+    }
+
+    /// Undoes a failed import the way the receiver does.
+    fn undo_partial(s: &Space, record: &ImportRecord) {
+        let receiver = crate::Receiver::with_host(
+            s.home.path().to_path_buf(),
+            std::sync::Arc::new(crate::host::FakeHost::new()),
+        );
+        let report = receiver.wipe(&Ledger::new("", "firefox", record, 0, 0));
+        assert!(report.complete(), "{:?}", report.errors);
+        assert!(report.refused.is_empty(), "{:?}", report.refused);
+    }
+
+    /// The user's own values, equal to the ones about to be imported.
+    fn own_equal_values(s: &Space) -> [LocalStorageItem; 2] {
+        s.site_storage();
+        let conn = rusqlite::Connection::open(s.db()).unwrap();
+        for (key, value) in [("seen", "true"), ("prefs", "{}")] {
+            conn.execute(
+                "INSERT INTO data VALUES (?1, ?2, 1, 0, 42, ?3)",
+                rusqlite::params![key, value.len() as i64, value.as_bytes()],
+            )
+            .unwrap();
+        }
+        [stored("seen", "true"), stored("prefs", "{}")]
+    }
+
+    /// Imports over the user's own equal values while another connection holds
+    /// `lock`, then undoes what was ledgered (`ledgered` items).
+    fn import_and_undo_under(lock: &str, ledgered: usize) {
+        let s = Space::new();
+        let items = own_equal_values(&s);
+        let rows = s.rows();
+        let conn = rusqlite::Connection::open(s.db()).unwrap();
+        conn.execute_batch(lock).unwrap();
+        let mut record = ImportRecord::default();
+        install_local_storage(&s.profile(), &items, &mut record).unwrap_err();
+        assert_eq!(record.firefox_items.len(), ledgered);
+        assert_eq!(s.profile().join(UNDO_LOG).exists(), ledgered > 0);
+        drop(conn);
+        undo_partial(&s, &record);
+        assert_eq!(s.rows(), rows);
+        assert!(!s.profile().join(UNDO_LOG).exists());
+    }
+
+    #[test]
+    fn undoing_an_import_into_a_locked_database_keeps_equal_user_values() {
+        import_and_undo_under("BEGIN EXCLUSIVE", 0);
+    }
+
+    /// A reader lets the import write, but not commit.
+    #[test]
+    fn undoing_an_import_that_could_not_commit_keeps_equal_user_values() {
+        import_and_undo_under("BEGIN; SELECT count(*) FROM data", 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_that_cannot_save_the_undo_log_ledgers_nothing() {
+        let s = Space::new();
+        let items = own_equal_values(&s);
+        s.user_saves("{mine}", "https://mine.example", "me", "own");
+        let (doc, rows) = (s.doc(), s.rows());
+        let mut record = ImportRecord::default();
+        chmod(&s.profile(), 0o500);
+        let storage = install_local_storage(&s.profile(), &items, &mut record);
+        let logins = [login("https://github.com", "octo", "gh")];
+        let logins = install_logins(&s.profile(), &logins, &mut record);
+        chmod(&s.profile(), 0o700);
+        storage.unwrap_err();
+        logins.unwrap_err();
+        assert!(record.is_empty());
+        undo_partial(&s, &record);
+        assert_eq!(s.rows(), rows);
+        assert_eq!(s.doc(), doc);
+    }
+
+    #[test]
+    fn a_failed_import_leaves_no_new_database_behind() {
+        let s = Space::new();
+        // SQLite cannot open its journal, so the first write fails.
+        let journal = s.db().with_extension("sqlite-journal");
+        std::fs::create_dir_all(&journal).unwrap();
+        let mut record = ImportRecord::default();
+        install_local_storage(&s.profile(), &[stored("k", "v")], &mut record).unwrap_err();
+        assert!(!s.db().exists());
+        assert!(!s.profile().join(UNDO_LOG).exists());
+        assert!(record.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_goes_when_the_undo_log_cannot_be_saved() {
+        let s = Space::new();
+        let storage = s.profile().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let mut record = ImportRecord::default();
+        chmod(&s.profile(), 0o500);
+        let result = install_local_storage(&s.profile(), &[stored("k", "v")], &mut record);
+        chmod(&s.profile(), 0o700);
+        result.unwrap_err();
+        assert!(!s.db().exists());
+        assert!(record.firefox_items.is_empty());
+        undo_partial(&s, &record);
+        assert_eq!(std::fs::read_dir(&storage).unwrap().count(), 0);
+        assert!(!s.profile().join(UNDO_LOG).exists());
+    }
+
+    #[test]
+    fn a_store_whose_directory_became_a_file_is_gone_not_retried() {
+        for created in [true, false] {
+            let s = Space::new();
+            if !created {
+                s.site_storage();
+            }
+            s.deliver("a", &[], &[stored("token", "t")]);
+            let storage = s.profile().join("storage");
+            std::fs::remove_dir_all(&storage).unwrap();
+            std::fs::write(&storage, b"mine").unwrap();
+            let report = s.wipe("a");
+            assert!(report.complete(), "{:?}", report.errors);
+            assert_eq!(std::fs::read(&storage).unwrap(), b"mine");
+            assert!(!s.profile().join(UNDO_LOG).exists());
+        }
+        let s = Space::new();
+        s.deliver(
+            "a",
+            &[login("https://github.com", "octo", "gh")],
+            &[stored("token", "t")],
+        );
+        std::fs::remove_dir_all(s.profile()).unwrap();
+        std::fs::write(s.profile(), b"mine").unwrap();
+        let report = s.wipe("a");
+        assert!(report.complete(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(s.profile()).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_special_file_is_refused_instead_of_read() {
+        let e = read_regular(Path::new("/dev/null")).unwrap_err();
+        assert!(e.to_string().contains("not a regular file"), "{e}");
     }
 
     #[test]

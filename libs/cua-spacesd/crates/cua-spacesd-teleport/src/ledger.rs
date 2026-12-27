@@ -24,6 +24,7 @@
 
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -270,13 +271,18 @@ impl ImportRecord {
         }
     }
 
-    /// True if a file or Firefox store named here lies under `dir`.
+    /// True if a file, Firefox store or other created directory named here
+    /// lies under `dir`.
     fn holds_under(&self, dir: &Path) -> bool {
         self.files.iter().any(|f| f.starts_with(dir))
             || self
                 .firefox_items
                 .iter()
                 .any(|i| i.profile.join(&i.store).starts_with(dir))
+            || self
+                .created_dirs
+                .iter()
+                .any(|d| d != dir && d.starts_with(dir))
     }
 
     /// True if nothing was written.
@@ -987,9 +993,12 @@ pub fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
 }
 
 /// Replaces `path` atomically: a 0600 temp file created with `O_EXCL` beside
-/// it, synced, then renamed over the old one, whose owner it keeps.
+/// it, synced, then renamed over the old one, whose owner it keeps. Each call
+/// has its own temp file, so threads can write the same `path`.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut file = create_new_private(&tmp)?;
     let written = file
@@ -1120,6 +1129,50 @@ mod tests {
         assert!(bad.is_empty());
         store.remove(&l.import_id).unwrap();
         assert!(store.list().0.is_empty());
+    }
+
+    #[test]
+    fn threads_can_replace_the_same_file_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.json");
+        std::thread::scope(|scope| {
+            for n in 0..8u8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        write_private_atomic(path, &[n; 4096]).unwrap();
+                    }
+                });
+            }
+        });
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, vec![bytes[0]; 4096], "one whole write");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_failed_keeps_its_parents_for_the_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let (outer, inner) = (home.path().join("a"), home.path().join("a/b"));
+        std::fs::create_dir_all(&inner).unwrap();
+        let store = LedgerStore::new(home.path().join("ledgers"));
+        let l = ledger("i", &[], &[outer.clone(), inner.clone()], 0);
+        let chmod =
+            |mode| std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(mode)).unwrap();
+        chmod(0o500);
+        let report = store
+            .wipe_and_forget(&l, home.path(), &FakeHost::new())
+            .unwrap();
+        chmod(0o700);
+        assert_eq!(report.failed.created_dirs, [inner, outer.clone()]);
+        let rest = store.read("i").unwrap().unwrap();
+        let report = store
+            .wipe_and_forget(&rest, home.path(), &FakeHost::new())
+            .unwrap();
+        assert!(report.complete(), "{:?}", report.errors);
+        assert!(!outer.exists());
     }
 
     #[test]

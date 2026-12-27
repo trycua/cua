@@ -1451,6 +1451,7 @@ mod get_window_state_actions_tests {
 
     fn node(actions: Vec<String>) -> AtspiNode {
         AtspiNode {
+            numeric_control: None,
             element_index: Some(1),
             role: "button".to_owned(),
             name: Some("ok".to_owned()),

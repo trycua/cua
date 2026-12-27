@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.28](https://github.com/trycua/cua/compare/cua-spaces-v0.45.27...cua-spaces-v0.45.28) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces-web:** use detected host OS in ask-first picker ([#10630](https://github.com/trycua/cua/issues/10630)) ([b436f89](https://github.com/trycua/cua/commit/b436f897544dd55aa4fbe384c5317b09c04772a2)), closes [#6214](https://github.com/trycua/cua/issues/6214)
+
 ## [0.45.27](https://github.com/trycua/cua/compare/cua-spaces-v0.45.26...cua-spaces-v0.45.27) (2026-12-27)
 
 

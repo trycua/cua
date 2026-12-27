@@ -112,6 +112,12 @@ pub trait Journal: Send + Sync + 'static {
     /// Whether ops go anywhere (false: the database is the record).
     fn replicated(&self) -> bool;
 
+    /// The lease epoch it writes under (0: no lease, a coordinator nobody
+    /// takes over from).
+    fn term(&self) -> u64 {
+        0
+    }
+
     /// Appends `entries` after position `from`; returns the new head. A
     /// retry of an append that was stored returns the same head.
     async fn append(&self, from: u64, entries: Vec<LogEntry>) -> Result<u64, JournalError>;

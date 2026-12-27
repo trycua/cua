@@ -23,9 +23,11 @@
 //! - **Self-fence.** A gang member whose scheduler has not called the feed
 //!   for [`NodeJobs::set_self_fence_after`] (default 60 s) is stopped here:
 //!   a host cut off from its scheduler never runs a member next to the
-//!   attempt that replaced it ([`FENCED`]).
+//!   attempt that replaced it ([`FENCED`]). A scheduler that names its term
+//!   ([`lease_ref`]) keeps its members alive only with feed calls that carry
+//!   it, and one whose term is over keeps nothing alive.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -184,6 +186,37 @@ fn self_fence_default() -> Duration {
         .map_or(SELF_FENCE_AFTER, Duration::from_secs)
 }
 
+/// How a [`lease_ref`] starts: no job id a scheduler makes does.
+const LEASE_REF: &str = "lease:";
+
+/// A scheduler's sign of life for its gang members on a host, sent among a
+/// feed call's releases ([`NodeJobs::release`]). `scheduler` is the prefix of
+/// its job ids (`<scheduler>-<n>`) and `term` its lease's epoch: once a host
+/// has seen a term, an older one of the same scheduler keeps nothing alive.
+/// A host from before leases finds no such job running and ignores it.
+pub fn lease_ref(scheduler: &str, term: u64) -> pb::HostJobRef {
+    pb::HostJobRef {
+        job_id: format!("{LEASE_REF}{term}:{scheduler}"),
+        attempt: 0,
+    }
+}
+
+/// The (term, scheduler) of a [`lease_ref`].
+fn parse_lease(r: &pb::HostJobRef) -> Option<(u64, &str)> {
+    // A job's own attempts start at 1.
+    if r.attempt != 0 {
+        return None;
+    }
+    let (term, scheduler) = r.job_id.strip_prefix(LEASE_REF)?.split_once(':')?;
+    Some((term.parse().ok()?, scheduler))
+}
+
+/// The scheduler of a job id, as [`lease_ref`] names it (with the owner's
+/// prefix on a shared host).
+fn scheduler_key(job_id: &str) -> &str {
+    job_id.rsplit_once('-').map_or(job_id, |(s, _)| s)
+}
+
 /// Whether a job is a gang member (the coordinator gives each its rank and
 /// peers).
 fn is_gang_member(spec: &JobSpec) -> bool {
@@ -304,7 +337,28 @@ struct RunHandle {
     token: CancellationToken,
     /// A gang member: stopped here when its scheduler goes silent.
     gang: bool,
+    /// Its scheduler held a lease here when it started: only that lease
+    /// keeps it alive. One started after the lease lapsed (by an older
+    /// scheduler that took over and names no term) lives by feed calls.
+    leased: bool,
     started: Instant,
+}
+
+/// The newest term of a scheduler seen here, and when it last said so.
+struct Lease {
+    term: u64,
+    at: Instant,
+}
+
+/// What a feed call says of its scheduler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// It names no term (from before leases).
+    NoTerm,
+    /// It renewed its lease.
+    Leased,
+    /// Its term is over (a newer coordinator of the same jobs has called).
+    Stale,
 }
 
 #[derive(Default)]
@@ -319,8 +373,11 @@ struct Inner {
     last_seq: u64,
     /// Running attempts, for cancels.
     runs: HashMap<String, RunHandle>,
-    /// The last feed call of each scheduler ([`owner_key`]).
+    /// The last feed call without a term of each account ([`owner_key`]).
     contact: HashMap<String, Instant>,
+    /// The lease of each scheduler that names its term ([`scheduler_key`]):
+    /// its members live by it, not by `contact`.
+    leases: HashMap<String, Lease>,
     used_millicpus: u64,
     used_memory_mb: u64,
     /// Video memory the accepted jobs asked for (MiB).
@@ -341,7 +398,7 @@ struct Inner {
 const RECOVER_PARALLEL: usize = 32;
 
 /// How often the host checks whether a gang member's scheduler went silent.
-const SELF_FENCE_TICK: Duration = Duration::from_secs(1);
+pub const SELF_FENCE_TICK: Duration = Duration::from_secs(1);
 
 /// How long a newly accepted job counts against available memory before
 /// its Space has started and shows up in what the machine reports.
@@ -534,18 +591,21 @@ impl NodeJobs {
         if after.is_zero() {
             return;
         }
-        let mut g = self.inner.lock().expect("jobs");
+        let mut guard = self.inner.lock().expect("jobs");
+        let g = &mut *guard;
         let due: Vec<(String, u64)> = g
             .runs
             .iter()
             .filter(|(_, r)| r.gang && !r.token.is_cancelled())
             .filter_map(|(id, r)| {
-                // Silent since its last feed call, or since it started when
-                // there was none since.
-                let last = g
-                    .contact
-                    .get(owner_key(id))
-                    .map_or(r.started, |c| (*c).max(r.started));
+                // Silent since its lease was last renewed (its last feed
+                // call, for a scheduler that names no term), or since it
+                // started when there was none since.
+                let last = match g.leases.get(scheduler_key(id)) {
+                    Some(l) if r.leased || l.at > r.started => Some(l.at),
+                    _ => g.contact.get(owner_key(id)).copied(),
+                }
+                .map_or(r.started, |c| c.max(r.started));
                 let silent = last.elapsed();
                 (silent >= after).then(|| (id.clone(), silent.as_secs()))
             })
@@ -561,14 +621,50 @@ impl NodeJobs {
                 r.token.cancel();
             }
         }
+        // A term is remembered as long as any other fence here, so that an
+        // older one cannot come back once it lapsed, and at least until the
+        // members that live by it ended.
+        let keep = after.max(self.cfg.retention);
+        let live: HashSet<&str> = g
+            .runs
+            .iter()
+            .filter(|(_, r)| r.gang)
+            .map(|(id, _)| scheduler_key(id))
+            .collect();
+        g.leases
+            .retain(|k, l| l.at.elapsed() < keep || live.contains(k.as_str()));
     }
 
-    /// Releases the start barriers a scheduler names (`owner`: its account
-    /// on a shared host): only attempts running here.
+    /// Renews the lease `refs` carry, if any.
+    fn renew(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) -> Caller {
+        let Some((term, scheduler)) = refs.iter().find_map(parse_lease) else {
+            return Caller::NoTerm;
+        };
+        let key = match owner {
+            Some(o) => Self::owned_id(o, scheduler),
+            None => scheduler.to_string(),
+        };
+        let mut g = self.inner.lock().expect("jobs");
+        let at = Instant::now();
+        let l = g.leases.entry(key).or_insert(Lease { term, at });
+        if term < l.term {
+            return Caller::Stale;
+        }
+        *l = Lease { term, at };
+        Caller::Leased
+    }
+
+    /// Renews the scheduler's lease ([`lease_ref`]) and releases the start
+    /// barriers it names (`owner`: its account on a shared host): only
+    /// attempts running here, and nothing for a scheduler whose term is over.
     pub fn release(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) {
-        if refs.is_empty() {
+        if refs.is_empty() || self.renew(owner, refs) == Caller::Stale {
             return;
         }
+        self.release_barriers(owner, refs);
+    }
+
+    fn release_barriers(&self, owner: Option<&str>, refs: &[pb::HostJobRef]) {
         let live: Vec<(String, u32)> = {
             let g = self.inner.lock().expect("jobs");
             refs.iter()
@@ -1102,10 +1198,15 @@ impl NodeJobs {
                 // running. A cancel or a newer attempt can arrive while the
                 // ledger write below is still in flight.
                 let token = CancellationToken::new();
+                let leased = g
+                    .leases
+                    .get(scheduler_key(&spec.job_id))
+                    .is_some_and(|l| l.at.elapsed() < self.fence_after());
                 let run = RunHandle {
                     attempt: spec.attempt,
                     token: token.clone(),
                     gang: is_gang_member(spec),
+                    leased,
                     started: Instant::now(),
                 };
                 if let Some(old) = g.runs.insert(spec.job_id.clone(), run) {
@@ -1273,7 +1374,10 @@ impl NodeJobs {
             let mut g = self.inner.lock().expect("jobs");
             if let Some(r) = g.jobs.get(job_id).cloned() {
                 if r.state() == HostJobState::Running && (attempt == 0 || r.attempt <= attempt) {
-                    if let Some(l) = g.jobs.get_mut(job_id) {
+                    // Why it stops is what stopped it, not a cancel that
+                    // was sent again meanwhile.
+                    let stopping = g.runs.get(job_id).is_some_and(|r| r.token.is_cancelled());
+                    if !stopping && let Some(l) = g.jobs.get_mut(job_id) {
                         l.error = reason.clone();
                     }
                     if let Some(run) = g.runs.get(job_id) {
@@ -1303,8 +1407,46 @@ impl NodeJobs {
         tombstone
     }
 
-    /// `ListHostJobs`: changes after `after_seq`, holding the call up to
-    /// `wait` while there are none.
+    /// One `ListHostJobs` call of a scheduler (`owner`: its account on a
+    /// shared host): [`NodeJobs::release`], then the feed. A call that names
+    /// a term is a sign of life only for the members of that scheduler, not
+    /// for others of the same account; one whose term is over is answered,
+    /// but nothing here lives by it.
+    pub async fn feed(
+        &self,
+        owner: Option<&str>,
+        req: &pb::ListHostJobsRequest,
+    ) -> pb::ListHostJobsResponse {
+        let prefix = owner.map(|o| format!("{o}/"));
+        let caller = self.renew(owner, &req.release);
+        if caller == Caller::NoTerm {
+            self.heard_from(prefix.as_deref());
+        }
+        if caller != Caller::Stale {
+            self.release_barriers(owner, &req.release);
+        }
+        self.changes(
+            req.after_seq,
+            req.limit,
+            Duration::from_millis(u64::from(req.wait_ms)),
+            !req.without_output,
+            prefix.as_deref(),
+        )
+        .await
+    }
+
+    /// A feed call is the sign of life of a scheduler that names no term
+    /// (self-fence); one that does lives by its lease ([`NodeJobs::renew`]).
+    fn heard_from(&self, prefix: Option<&str>) {
+        self.inner
+            .lock()
+            .expect("jobs")
+            .contact
+            .insert(prefix.unwrap_or("").to_string(), Instant::now());
+    }
+
+    /// The feed for a scheduler that names no term: changes after
+    /// `after_seq`, holding the call up to `wait` while there are none.
     pub async fn list(
         &self,
         after_seq: u64,
@@ -1312,11 +1454,12 @@ impl NodeJobs {
         wait: Duration,
         with_output: bool,
     ) -> pb::ListHostJobsResponse {
-        self.list_inner(after_seq, limit, wait, with_output, None)
+        self.heard_from(None);
+        self.changes(after_seq, limit, wait, with_output, None)
             .await
     }
 
-    async fn list_inner(
+    async fn changes(
         &self,
         after_seq: u64,
         limit: u32,
@@ -1326,12 +1469,6 @@ impl NodeJobs {
     ) -> pb::ListHostJobsResponse {
         let limit = if limit == 0 { 1000 } else { limit.min(5000) } as usize;
         let wait = wait.min(Duration::from_secs(30));
-        // A feed call is its scheduler's sign of life (self-fence).
-        self.inner
-            .lock()
-            .expect("jobs")
-            .contact
-            .insert(prefix.unwrap_or("").to_string(), Instant::now());
         let deadline = tokio::time::Instant::now() + wait;
         let mut rx = self.changed.subscribe();
         loop {
@@ -1459,14 +1596,10 @@ impl NodeJobs {
         wait: Duration,
         with_output: bool,
     ) -> pb::ListHostJobsResponse {
-        self.list_inner(
-            after_seq,
-            limit,
-            wait,
-            with_output,
-            Some(&format!("{owner}/")),
-        )
-        .await
+        let prefix = format!("{owner}/");
+        self.heard_from(Some(&prefix));
+        self.changes(after_seq, limit, wait, with_output, Some(&prefix))
+            .await
     }
 
     /// [`NodeJobs::cancel`] for `owner`.

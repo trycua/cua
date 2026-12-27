@@ -360,6 +360,10 @@ impl Journal for RelayLog {
         true
     }
 
+    fn term(&self) -> u64 {
+        self.epoch
+    }
+
     async fn append(&self, from: u64, entries: Vec<LogEntry>) -> Result<u64, JournalError> {
         let v = self
             .pool

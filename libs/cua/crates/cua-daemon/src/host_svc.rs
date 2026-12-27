@@ -16,8 +16,6 @@
 
 use std::sync::Arc;
 
-use std::time::Duration;
-
 use cua_proto::env::v1::{
     self as pb, host_jobs_service_server::HostJobsService,
     host_snapshots_service_server::HostSnapshotsService,
@@ -298,17 +296,7 @@ impl HostJobsService for HostJobsSvc {
         req: tonic::Request<pb::ListHostJobsRequest>,
     ) -> Result<tonic::Response<pb::ListHostJobsResponse>, tonic::Status> {
         let (jobs, owner) = self.own_jobs(&req).await?;
-        let r = req.into_inner();
-        jobs.release(Some(&owner), &r.release);
-        let mut out = jobs
-            .list_for(
-                &owner,
-                r.after_seq,
-                r.limit,
-                Duration::from_millis(u64::from(r.wait_ms)),
-                !r.without_output,
-            )
-            .await;
+        let mut out = jobs.feed(Some(&owner), &req.into_inner()).await;
         out.node = self.0.host_spaces.node_status().await;
         Ok(tonic::Response::new(out))
     }

@@ -1616,11 +1616,15 @@ public final class FixtureSpacesBackend: SpacesBackend, @unchecked Sendable {
         held.removeAll()
     }
 
+    /// Optional hook called on the main actor after `create()` records the Nth request.
+    var onCreate: (@MainActor (Int) -> Void)?
+
     public func create(_ args: AppCreateSpaceArgs, createId: String,
                        progress: @escaping @Sendable (SpaceCreateProgress) -> Void) async throws -> String {
         let (phases, hold) = await MainActor.run {
             created.append(args)
             createIds.append(createId)
+            onCreate?(created.count)
             return (createPhases, holdCreates)
         }
         for p in phases.dropLast() { progress(p) }

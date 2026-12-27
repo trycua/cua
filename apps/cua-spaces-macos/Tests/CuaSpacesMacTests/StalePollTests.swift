@@ -202,8 +202,7 @@ import Testing
         gate.resolve(LiveServices(backend: first))
         let model = makeModel(gate: gate) { first }
         // Nothing times out on real time; only the stepped clock moves.
-        model.listTimeout = 600
-        model.hostTimeout = 600
+        model.withTestDeadline()
         model.listStaleAfter = 45
         var now = Date()
         model.listClock = { now }
@@ -328,9 +327,9 @@ import Testing
         gate.resolve(LiveServices(backend: connection))
         let model = makeModel(gate: gate) { nil }
         model.listStaleAfter = 600
-        // The early refresh still waits when its read answers (a minute
-        // only bounds a run where the create's refresh joined that read).
-        model.listTimeout = 60
+        // The early refresh stays pending until `answerHeldRead()` without
+        // racing a wall-clock timeout.
+        model.withTestDeadline()
         connection.holdNextRead()
         let early = Task { await model.refresh() }
         #expect(await eventually { connection.listCalls == 1 })

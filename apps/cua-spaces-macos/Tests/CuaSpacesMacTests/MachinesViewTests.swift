@@ -119,6 +119,7 @@ struct MachinesViewTests {
                          onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                          settingsPath: dir.appendingPathComponent("settings.json").path,
                          telemetry: FixtureTelemetry(), devices: devices)
+            .withTestDeadline()
         await m.refresh()
         m.devices.signedIn = true
         await m.devices.refresh()

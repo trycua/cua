@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.5](https://github.com/trycua/cua/compare/cua-spaces-v0.46.4...cua-spaces-v0.46.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** fail closed on exit policy errors, apply live rule updates, and isolate hotspot ownership ([#10712](https://github.com/trycua/cua/issues/10712)) ([bce0c20](https://github.com/trycua/cua/commit/bce0c20b39e6210c6bf09055fa23deafdb822faf))
+
 ## [0.46.4](https://github.com/trycua/cua/compare/cua-spaces-v0.46.3...cua-spaces-v0.46.4) (2026-12-27)
 
 

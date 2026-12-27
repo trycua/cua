@@ -597,6 +597,40 @@ fn debugfs_script(metas: &[Meta]) -> String {
     out
 }
 
+/// Bytes the tree at `root` takes in an ext4 with 4 KiB blocks: each file's
+/// length rounded up to a block, a block per directory and symlink, hard
+/// links once. Not the host's allocated blocks: a compressing filesystem
+/// (ZFS, btrfs) or a sparse file reports fewer than `mkfs.ext4 -d` writes.
+fn ext4_data_size(root: &Path) -> u64 {
+    const BLOCK: u64 = 4096;
+    #[cfg(unix)]
+    let mut seen = HashSet::new();
+    let mut total = BLOCK;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if m.nlink() > 1 && !m.is_dir() && !seen.insert((m.dev(), m.ino())) {
+                    continue;
+                }
+            }
+            total += if m.is_dir() {
+                stack.push(e.path());
+                BLOCK
+            } else {
+                m.len().div_ceil(BLOCK).max(1) * BLOCK
+            };
+        }
+    }
+    total
+}
+
 /// Builds `out`, an ext4 image of the image's layers sized for read-only
 /// use, without privileges: the merged tree is extracted as this user,
 /// copied in by `mkfs.ext4 -d`, then `debugfs` restores every owner and
@@ -715,7 +749,7 @@ pub fn build_ext4(layers: &[PathBuf], out: &Path) -> Result<()> {
             metas.push(meta);
         }
         std::fs::remove_file(&tarball)?;
-        let used = crate::disk::allocated_size(&root);
+        let used = ext4_data_size(&root);
         // Room for metadata and the device nodes; 2 MiB aligned (pmem).
         let size = (used + used / 5 + (256 << 20)).div_ceil(2 << 20) * (2 << 20);
         let partial = out.with_extension("partial");
@@ -984,6 +1018,25 @@ mod tests {
 
     fn layer(entries: &[(&str, bool)]) -> Vec<(String, bool)> {
         entries.iter().map(|(p, d)| (p.to_string(), *d)).collect()
+    }
+
+    // A sparse file stands in for a compressed one: few allocated blocks,
+    // but mkfs.ext4 -d writes every byte of it.
+    #[cfg(unix)]
+    #[test]
+    fn ext4_size_counts_logical_bytes_and_hard_links_once() {
+        let d = tempfile::tempdir().unwrap();
+        let big = d.path().join("a/big");
+        std::fs::create_dir_all(big.parent().unwrap()).unwrap();
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        std::fs::hard_link(&big, d.path().join("a/link")).unwrap();
+        std::fs::write(d.path().join("small"), b"x").unwrap();
+        // root dir + a/ + big (once) + small
+        assert_eq!(ext4_data_size(d.path()), 4096 + 4096 + (64 << 20) + 4096);
+        assert!(crate::disk::allocated_size(d.path()) < 64 << 20);
     }
 
     // Firecracker diff snapshots (overlay_data's only caller) exist on Linux

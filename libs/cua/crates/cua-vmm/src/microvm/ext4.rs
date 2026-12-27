@@ -791,7 +791,7 @@ mod tests {
     }
 
     /// Extended attributes are listed for the guest init, for every name of
-    /// their file and over a file of the image with the list's name.
+    /// their file. An image's own file with the list's name is dropped.
     #[test]
     fn extended_attributes_are_listed_for_the_guest_init() {
         const LIST: &str = cua_microvm_init::XATTRS_FILE;
@@ -821,6 +821,20 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let t = build(d.path(), vec![Layer::default().file("f", b"")]);
         assert!(!t.contains_key(LIST.as_bytes()), "nothing to list");
+
+        let d = tempfile::tempdir().unwrap();
+        let forged = Layer::default().file(LIST, b"forged").file("f", b"");
+        let t = build(d.path(), vec![forged]);
+        assert!(!t.contains_key(LIST.as_bytes()), "the image's own list");
+        assert!(t.contains_key(&b"f"[..]));
+
+        // Nor is it listed for attributes of its own.
+        let d = tempfile::tempdir().unwrap();
+        let forged = Layer::default()
+            .pax(&[("SCHILY.xattr.user.x", b"v")])
+            .file(LIST, b"forged");
+        let t = build(d.path(), vec![forged]);
+        assert!(!t.contains_key(LIST.as_bytes()), "an entry for the list");
     }
 
     #[test]

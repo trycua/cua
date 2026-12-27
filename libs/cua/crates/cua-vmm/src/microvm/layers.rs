@@ -222,17 +222,11 @@ struct Gauge {
 impl Gauge {
     /// `e` was just listed: its contents may be read, then the next headers.
     fn listed(&self, e: &mut Entry<'_>) -> Result<()> {
-        // What the archive holds of it; `Entry::size` counts holes as well.
-        let mut size = e.header().entry_size()?;
-        if !e.header().entry_type().is_pax_global_extensions()
-            && let Some(px) = e.pax_extensions()?
-            && let Some(s) = px
-                .flatten()
-                .find(|x| x.key() == Ok("size"))
-                .and_then(|x| x.value().ok()?.parse().ok())
-        {
-            size = s;
-        }
+        let size = if e.header().entry_type().is_gnu_sparse() {
+            stored_size(e)?
+        } else {
+            e.size()
+        };
         self.next.set(
             self.pos
                 .get()
@@ -241,6 +235,35 @@ impl Gauge {
         );
         Ok(())
     }
+}
+
+/// What the archive holds of a sparse entry, as the `tar` crate counts it
+/// ([`Entry::size`] counts the holes as well): the PAX size, unless a
+/// malformed record comes before it. Two of them are an error.
+fn stored_size(e: &mut Entry<'_>) -> Result<u64> {
+    let mut size = e.header().entry_size()?;
+    let (mut found, mut malformed) = (false, false);
+    for x in e.pax_extensions()?.into_iter().flatten() {
+        let Ok(x) = x else {
+            malformed = true;
+            continue;
+        };
+        if x.key() != Ok("size") {
+            continue;
+        }
+        if found {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "an entry of an image layer has more than one PAX size",
+            )
+            .into());
+        }
+        found = true;
+        if !malformed && let Some(s) = x.value().ok().and_then(|v| v.parse().ok()) {
+            size = s;
+        }
+    }
+    Ok(size)
 }
 
 /// A layer's tar. Reading past its [`Gauge`] is an error, never an early end.
@@ -391,6 +414,13 @@ impl Tree {
             ..Node::implicit_dir()
         });
         self.link(ROOT, name, id);
+    }
+
+    /// Takes `name`, and all below it, out of the root.
+    pub fn remove_root_entry(&mut self, name: &[u8]) {
+        if let Kind::Dir(c) = &mut self.nodes[ROOT].kind {
+            c.remove(name);
+        }
     }
 
     /// Every name but the root's, each directory before what it holds, in
@@ -688,7 +718,11 @@ fn read_entry(
 ) -> Result<What> {
     use tar::EntryType as T;
     let mut xattrs = Vec::new();
-    if let Ok(Some(px)) = e.pax_extensions() {
+    // Asked of a PAX header itself (one without a ustar magic is listed as an
+    // entry), `pax_extensions` would read its contents into memory.
+    if !e.header().entry_type().is_pax_local_extensions()
+        && let Ok(Some(px)) = e.pax_extensions()
+    {
         let mut cost = 0;
         for x in px.flatten() {
             if let Some(name) = x.key().ok().and_then(|k| k.strip_prefix(XATTR_PREFIX)) {
@@ -1258,6 +1292,63 @@ mod tests {
         // File contents of that length are fine, before and after.
         let files = Layer::default().file("a", &long).file("b", &long);
         assert_eq!(paths(&read(vec![files]).unwrap()), ["a", "b"]);
+    }
+
+    /// The room an entry's contents get is what the `tar` crate skips for
+    /// them, whatever its PAX records say.
+    #[test]
+    fn a_pax_size_leaves_no_room_for_long_headers() {
+        type Records<'a> = &'a [(&'a str, &'a [u8])];
+        const BIG: &[u8] = b"4194304";
+        let long = vec![b'v'; 2 << 20];
+        let four = vec![0; 4 << 20];
+        let malformed = ("comment", &b"a\nb"[..]);
+        let cases: [(Records, &[u8]); 3] = [
+            (&[("size", BIG), ("size", b"0")], &four),
+            (&[("size", b"0"), ("size", BIG)], b""),
+            // The crate looks no further than a malformed record.
+            (&[malformed, ("size", BIG)], b""),
+        ];
+        for (records, data) in cases {
+            let first = || Layer::default().pax(records).file("a", data);
+            assert_eq!(paths(&read(vec![first().file("b", b"")]).unwrap()).len(), 2);
+            let name = first().raw(T::Regular, &long, b"", 0o644, b"");
+            let pax = first().pax(&[("comment", &long)]).file("b", b"");
+            for l in [name, pax] {
+                refused(vec![l], "headers longer than 1 MiB");
+            }
+        }
+
+        let sparse = |records: Records| Layer::default().pax(records).sparse("a", 4096);
+        assert!(read(vec![sparse(&[("size", b"512")])]).is_ok());
+        // (One that is not the length of the sparse map fails in the crate.)
+        for second in [BIG, b"512"] {
+            let two = sparse(&[("size", b"512"), ("size", second)]);
+            refused(vec![two], "more than one PAX size");
+        }
+        let l = sparse(&[malformed, ("size", BIG)]).raw(T::Regular, &long, b"", 0o644, b"");
+        refused(vec![l], "headers longer than 1 MiB");
+    }
+
+    /// The `tar` crate lists a PAX header without a ustar magic as an entry:
+    /// it is refused for its type, its contents unread.
+    #[test]
+    fn a_pax_header_without_a_magic_is_not_read() {
+        let value = vec![b'v'; 2 * MAX_XATTR_BYTES_PER_NODE as usize];
+        let mut tar = Layer::default()
+            .pax(&[("SCHILY.xattr.user.x", &value)])
+            .file("f", b"")
+            .tar();
+        let mut h = tar::Header::new_old();
+        h.as_mut_bytes().copy_from_slice(&tar[..512]);
+        h.as_mut_bytes()[257..265].fill(0);
+        h.set_cksum();
+        tar[..512].copy_from_slice(h.as_bytes());
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("l.tar");
+        std::fs::write(&p, tar).unwrap();
+        let e = Tree::read(&[p]).err().expect("accepted").to_string();
+        assert!(e.contains("unknown type"), "{e}");
     }
 
     /// A cap is an error; a reader that just ended would drop files.

@@ -218,9 +218,11 @@ struct Xattr<'a> {
 }
 
 /// Adds [`cua_microvm_init::XATTRS_FILE`] to a tree with extended attributes.
-/// Every name of a file is listed: setting one copies the file up from the
-/// read-only base, away from its other names.
+/// An image's own file of that name is never kept: the guest init would take
+/// it for the list. Every name of a file is listed: setting one copies the
+/// file up from the read-only base, away from its other names.
 fn list_xattrs(tree: &mut Tree) -> Result<()> {
+    tree.remove_root_entry(cua_microvm_init::XATTRS_FILE.as_bytes());
     let mut list = Vec::new();
     for Item { path, id, .. } in tree.walk() {
         for (name, value) in &tree.node(id).xattrs {

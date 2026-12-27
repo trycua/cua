@@ -996,25 +996,12 @@ async fn hotspot_start(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutc
     space_for(spaces, tool, &a.space).await?;
     crate::hotspot::require_confirmed(a.confirm)?;
     let secure = cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure;
-    // Under Secure Spaces, "this computer" is the exit for this run:
-    // the Space's own rules apply first (the internet only unless
-    // they allow more). Without the experiment it is as it was.
-    let dialer = if secure {
-        let rules = match spaces.network_info(&a.space).await {
-            Ok(info) => crate::exit::ExitPolicy::of(&info.settings)?,
-            Err(_) => crate::exit::ExitPolicy::default_internet(),
-        };
-        crate::exit::this_machine(std::sync::Arc::new(rules))
-    } else {
-        crate::hotspot::direct_dialer()
-    };
     let status = spaces
         .hotspot_start(
             &a.space,
             crate::hotspot::HotspotOptions {
                 set_system_proxy: a.set_system_proxy.unwrap_or(!secure),
                 bypass: a.bypass.unwrap_or_default(),
-                dialer,
                 ..Default::default()
             },
         )

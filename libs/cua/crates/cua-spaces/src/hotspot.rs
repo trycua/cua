@@ -65,8 +65,12 @@ pub struct HotspotOptions {
     pub set_system_proxy: bool,
     /// Destinations that keep the guest's own network.
     pub bypass: Vec<String>,
-    /// How outbound connections are dialed here.
-    pub dialer: Dialer,
+    /// How outbound connections are dialed here. `None` is TCP from this
+    /// computer: under Secure Spaces, [`crate::Spaces::hotspot_start`]
+    /// applies the network rules saved for the Space, as they are when each
+    /// connection is made; [`Space::start_hotspot`], which has no saved
+    /// rules to go by, uses [`direct_dialer`].
+    pub dialer: Option<Dialer>,
 }
 
 impl Default for HotspotOptions {
@@ -78,7 +82,7 @@ impl Default for HotspotOptions {
             // at this computer's network is a choice, not a side effect.
             set_system_proxy: cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Legacy,
             bypass: vec![],
-            dialer: direct_dialer(),
+            dialer: None,
         }
     }
 }
@@ -219,7 +223,7 @@ impl Space {
                 _ => None,
             }
         });
-        let dialer = options.dialer.clone();
+        let dialer = options.dialer.unwrap_or_else(direct_dialer);
         let space_id = self.id().to_string();
         let task = tokio::spawn(async move {
             cua_hotspot::peer::serve_streams(
@@ -345,14 +349,30 @@ impl crate::Spaces {
     /// Starts (or restarts) the hotspot for a Space and keeps it running in
     /// this process until [`crate::Spaces::hotspot_stop`] or release. It
     /// takes the place of the exit this process keeps for the Space.
+    ///
+    /// Without a dialer of its own, every connection passes the Space's
+    /// saved network rules as they are then. When they can't be read or
+    /// applied, or are missing for a Space that had them, the connection is
+    /// refused; at the start, it is not started and an exit stays.
     pub async fn hotspot_start(
         &self,
         space: &str,
-        options: HotspotOptions,
+        mut options: HotspotOptions,
     ) -> Result<HotspotStatus> {
         let key = self.space(space).await?.id().to_string();
         // A reconcile must not start or change the exit half way through.
         let _turn = self.inner.exits.turn(&key).await;
+        if options.dialer.is_none()
+            && cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure
+        {
+            let seen = Arc::default();
+            crate::exit::ExitPolicy::of(&self.saved_network(&key, &seen).await?)?;
+            options.dialer = Some(crate::exit::this_machine_saved(
+                self.clone(),
+                key.clone(),
+                seen,
+            ));
+        }
         self.retire_exit(&key).await;
         Ok(self.hotspot_start_owned(&key, options).await?.0)
     }

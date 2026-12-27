@@ -653,7 +653,7 @@ impl crate::Spaces {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::network::{NetworkPreset, NetworkSettings};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -783,11 +783,11 @@ mod tests {
         }
     }
 
-    type GuestSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
+    pub(crate) type GuestSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
 
     /// What the fake guest answers, and what it was asked.
     #[derive(Default)]
-    struct GuestState {
+    pub(crate) struct GuestState {
         starts: Mutex<Vec<Vec<u32>>>,
         stops: AtomicUsize,
         /// Ports it reports as skipped.
@@ -796,6 +796,8 @@ mod tests {
         extra: Mutex<Vec<u32>>,
         refuse_socket: AtomicBool,
         fail_stop: AtomicBool,
+        /// Whether it has a hotspot.
+        hotspot: AtomicBool,
         /// Starts are recorded, then wait for [`GuestState::release`].
         stall_start: AtomicBool,
         release: tokio::sync::Notify,
@@ -840,6 +842,14 @@ mod tests {
             Ok(InstanceStatus::Running)
         }
 
+        async fn set_network(
+            &self,
+            _: &str,
+            _: &NetworkSettings,
+        ) -> RuntimeResult<crate::network::Applied> {
+            Ok(crate::network::Applied::Now)
+        }
+
         async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
             let port = self.0.lock().unwrap()[name];
             Ok(LocalEndpoints {
@@ -851,7 +861,7 @@ mod tests {
     }
 
     /// This computer, with Spaces that have a [`Guest`] each.
-    struct Host {
+    pub(crate) struct Host {
         engine: Arc<Engine>,
         spaces: crate::Spaces,
         _home: tempfile::TempDir,
@@ -875,18 +885,18 @@ mod tests {
 
     /// A guest that answers `TunnelService` host port calls and takes the
     /// host's socket.
-    struct Guest {
+    pub(crate) struct Guest {
         state: Arc<GuestState>,
         sockets: mpsc::UnboundedReceiver<GuestSocket>,
-        spaces: crate::Spaces,
-        key: String,
+        pub(crate) spaces: crate::Spaces,
+        pub(crate) key: String,
         host: Arc<Host>,
     }
 
     #[derive(Clone)]
     struct GuestTunnel(Arc<GuestState>);
 
-    /// Implements the service with the calls host ports never make refused.
+    /// Implements the service with the calls these tests never make refused.
     macro_rules! guest_tunnel {
         ($($name:ident($req:ident) -> $resp:ident;)*) => {
             #[async_trait::async_trait]
@@ -897,6 +907,45 @@ mod tests {
                 ) -> std::result::Result<Response<pb::$resp>, Status> {
                     Err(Status::unimplemented(stringify!($name)))
                 })*
+
+                async fn start_hotspot(
+                    &self,
+                    _: Request<pb::StartHotspotRequest>,
+                ) -> std::result::Result<Response<pb::StartHotspotResponse>, Status> {
+                    self.0.hotspot.store(true, Ordering::SeqCst);
+                    Ok(Response::new(pb::StartHotspotResponse {
+                        // Always the same: a guest names its hotspots.
+                        hotspot_id: "h".into(),
+                        ws_path: "/hotspot?ticket=t".into(),
+                        socks_address: "127.0.0.1:1080".into(),
+                        ..Default::default()
+                    }))
+                }
+
+                async fn stop_hotspot(
+                    &self,
+                    _: Request<pb::StopHotspotRequest>,
+                ) -> std::result::Result<Response<pb::StopHotspotResponse>, Status> {
+                    self.0.hotspot.store(false, Ordering::SeqCst);
+                    Ok(Response::new(pb::StopHotspotResponse {}))
+                }
+
+                async fn get_hotspot_status(
+                    &self,
+                    _: Request<pb::GetHotspotStatusRequest>,
+                ) -> std::result::Result<Response<pb::GetHotspotStatusResponse>, Status> {
+                    let on = self.0.hotspot.load(Ordering::SeqCst);
+                    let state = if on {
+                        pb::HotspotState::Active
+                    } else {
+                        pb::HotspotState::Stopped
+                    };
+                    Ok(Response::new(pb::GetHotspotStatusResponse {
+                        state: state.into(),
+                        hotspot_id: if on { "h".into() } else { String::new() },
+                        ..Default::default()
+                    }))
+                }
 
                 async fn start_host_ports(
                     &self,
@@ -934,9 +983,6 @@ mod tests {
         forward(ForwardRequest) -> ForwardResponse;
         list_forwards(ListForwardsRequest) -> ListForwardsResponse;
         close_forward(CloseForwardRequest) -> CloseForwardResponse;
-        start_hotspot(StartHotspotRequest) -> StartHotspotResponse;
-        stop_hotspot(StopHotspotRequest) -> StopHotspotResponse;
-        get_hotspot_status(GetHotspotStatusRequest) -> GetHotspotStatusResponse;
         start_exit(StartExitRequest) -> StartExitResponse;
         stop_exit(StopExitRequest) -> StopExitResponse;
         start_spawn(StartSpawnRequest) -> StartSpawnResponse;
@@ -947,7 +993,8 @@ mod tests {
         list_share_slots(ListShareSlotsRequest) -> ListShareSlotsResponse;
     }
 
-    /// Says the guest can publish host ports; the other calls are refused.
+    /// Says the guest can publish host ports and has a hotspot; the other
+    /// calls are refused.
     macro_rules! guest_system {
         ($($name:ident($req:ident) -> $resp:ident;)*) => {
             #[async_trait::async_trait]
@@ -975,11 +1022,13 @@ mod tests {
                     _: Request<pb::GetCapabilitiesRequest>,
                 ) -> std::result::Result<Response<pb::GetCapabilitiesResponse>, Status> {
                     Ok(Response::new(pb::GetCapabilitiesResponse {
-                        features: vec![pb::Feature {
-                            name: FEATURE.into(),
-                            supported: true,
-                            ..Default::default()
-                        }],
+                        features: [FEATURE, "hotspot"]
+                            .map(|name| pb::Feature {
+                                name: name.into(),
+                                supported: true,
+                                ..Default::default()
+                            })
+                            .into(),
                         ..Default::default()
                     }))
                 }
@@ -999,7 +1048,7 @@ mod tests {
     }
 
     impl Guest {
-        async fn start() -> Self {
+        pub(crate) async fn start() -> Self {
             Self::on(&Arc::new(Host::new()), "a").await
         }
 
@@ -1119,31 +1168,31 @@ mod tests {
             self.state.stops.load(Ordering::SeqCst)
         }
 
-        async fn socket(&mut self) -> GuestSocket {
+        pub(crate) async fn socket(&mut self) -> GuestSocket {
             within(self.sockets.recv())
                 .await
                 .expect("the host's socket")
         }
     }
 
-    async fn within<F: std::future::Future>(f: F) -> F::Output {
+    pub(crate) async fn within<F: std::future::Future>(f: F) -> F::Output {
         tokio::time::timeout(Duration::from_secs(10), f)
             .await
             .expect("within 10 s")
     }
 
-    async fn send(ws: &mut GuestSocket, frame: Frame) {
+    pub(crate) async fn send(ws: &mut GuestSocket, frame: Frame) {
         ws.send(tungstenite::Message::Binary(frame.encode().into()))
             .await
             .unwrap();
     }
 
-    async fn next(ws: &mut GuestSocket) -> Frame {
+    pub(crate) async fn next(ws: &mut GuestSocket) -> Frame {
         let m = within(ws.next()).await.unwrap().unwrap();
         Frame::decode(&m.into_data()).unwrap()
     }
 
-    async fn open(ws: &mut GuestSocket, stream: u32, port: u16) -> Frame {
+    pub(crate) async fn open(ws: &mut GuestSocket, stream: u32, port: u16) -> Frame {
         let host = "127.0.0.1".to_string();
         send(ws, Frame::Open { stream, host, port }).await;
         next(ws).await

@@ -8,6 +8,7 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver/src/driver_service_http.rs"
       - "libs/cua-driver/rust/crates/cua-driver/src/proxy.rs"
       - "libs/cua-driver/rust/crates/cua-driver/src/serve.rs"
+      - "libs/cua-driver/rust/crates/cua-driver/src/serve/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/src/remote_receiver*.rs"
       - "libs/python/cua-sandbox/cua_sandbox/interfaces/_driver_mcp.py"
       - "libs/python/cua-sandbox/cua_sandbox/interfaces/driver.py"

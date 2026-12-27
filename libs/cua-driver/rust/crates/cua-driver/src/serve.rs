@@ -335,6 +335,7 @@ async fn run_serve(
 #[cfg(all(test, target_os = "windows"))]
 mod pipe_shutdown_tests {
     use super::{serve_claimed_socket, PidFile};
+    use std::future::pending;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};

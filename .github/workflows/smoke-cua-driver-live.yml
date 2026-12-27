@@ -14,6 +14,7 @@ on:
       - "scripts/ci/cua-driver-live-smoke/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/live/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/cli.rs"
+      - "libs/cua-driver/rust/crates/cua-driver/src/cli/**"
       - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard/**"
       - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard.rs"
       - "libs/cua-driver/rust/crates/platform-linux/src/input/handback.rs"

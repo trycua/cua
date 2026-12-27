@@ -19,3 +19,5 @@ apps/cua-spaces-web/public/cloud-logos/azure-logo_azure.svg -text
 libs/cua/skills/** text eol=lf
 libs/cua-driver/rust/Skills/** text eol=lf
 skills/gui-automation/** text eol=lf
+# `cua-driver --help` prints this file as is.
+libs/cua-driver/rust/crates/cua-driver/src/cli/help.txt text eol=lf

@@ -1652,7 +1652,7 @@ function Remove-LegacyInstall {
     }
     # A bare `~/.cua-driver-rs` is NOT evidence of a legacy install: the current
     # version still writes its update-check cache and telemetry ids there
-    # (see crates/cua-driver/src/version_check.rs, HOME_SUBDIRECTORY). Requiring
+    # (see crates/cua-driver/src/version_check.rs, LEGACY_HOME_SUBDIRECTORY). Requiring
     # an actual legacy artifact keeps `update --apply` from walking into this
     # branch on every single run once the update banner has been checked once.
     $hasLegacyHome = (Test-Path -LiteralPath (Join-Path $LegacyHomeDir 'packages')) -or `

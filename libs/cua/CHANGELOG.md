@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.2](https://github.com/trycua/cua/compare/cua-sdk-v0.36.1...cua-sdk-v0.36.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** unlock InstanceLock on drop ([#10705](https://github.com/trycua/cua/issues/10705)) ([a949a6a](https://github.com/trycua/cua/commit/a949a6ab5ae3f482d42ac5785bc1367faf6ddcbc))
+* **cua-volume:** release replica state lock during owner disk I/O and harden takeover recovery ([#10709](https://github.com/trycua/cua/issues/10709)) ([8f7330a](https://github.com/trycua/cua/commit/8f7330ab16135a9ef160e361e500557883f136ca))
+
 ## [0.36.1](https://github.com/trycua/cua/compare/cua-sdk-v0.36.0...cua-sdk-v0.36.1) (2026-12-27)
 
 

@@ -106,6 +106,7 @@ mod token_window_scope_tests {
 
     fn text_field(path: &str) -> AtspiNode {
         AtspiNode {
+            range: None,
             element_index: Some(INDEX),
             role: "text".into(),
             name: None,

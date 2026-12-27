@@ -1049,6 +1049,7 @@ mod editable_text_value_tests {
 /// A node discovered during the pre-order walk, with its proxy retained so the
 /// per-index operations can act on it without re-walking the tree.
 struct Visited<'a> {
+    range: Option<(f64, f64)>,
     depth: usize,
     role: String,
     /// Display text: the accessible `name`, or — for editable/text widgets that
@@ -1304,6 +1305,35 @@ async fn node_properties(acc: &AccessibleProxy<'_>) -> Result<NodeProperties> {
         child_count: Some(child_count.ok_or_else(|| anyhow!("no ChildCount"))),
         description,
     })
+}
+
+/// The Value roles whose minimum and maximum a snapshot reports.
+fn has_range(role: &str) -> bool {
+    matches!(role, "slider" | "spin button" | "spin box")
+}
+
+/// The current value and, when `wants_range`, the bounds around it.
+///
+/// Never by `Properties.GetAll`: libatk-bridge aborts the application on it
+/// when one bound is unset, as on a slider in Chrome's own toolbar. A single
+/// `Get` of that bound only fails.
+async fn read_value(
+    acc: &AccessibleProxy<'_>,
+    wants_range: bool,
+) -> Option<(f64, Option<(f64, f64)>)> {
+    let value = interface_of::<ValueProxy<'_>>(acc).await?;
+    if !wants_range {
+        return Some((call(value.current_value()).await?.ok()?, None));
+    }
+    let (current, min, max) = tokio::join!(
+        call(value.current_value()),
+        call(value.minimum_value()),
+        call(value.maximum_value())
+    );
+    let current = current?.ok()?;
+    let range = min.and_then(Result::ok).zip(max.and_then(Result::ok));
+    let range = range.filter(|&(min, max)| (min..=max).contains(&current));
+    Some((current, range))
 }
 
 /// [`identity_ref`] when it needs no round-trip; `None` when the owner of a
@@ -3814,6 +3844,8 @@ fn web_view_of(bus: &str, parent: Option<(u64, Option<&str>)>, key: u64) -> Opti
 struct ReadPlan {
     /// See [`node_properties`].
     batch_properties: bool,
+    /// See [`has_range`].
+    wants_range: bool,
     /// WebKitGTK's web process answers for this node.
     web_process: bool,
     child_cap: usize,
@@ -3825,6 +3857,7 @@ impl ReadPlan {
     fn new(bus: &str, web_process: bool, batched_bus: Option<&str>, child_cap: usize) -> Self {
         Self {
             batch_properties: web_process || batched_bus == Some(bus),
+            wants_range: false,
             web_process,
             child_cap,
         }
@@ -3848,6 +3881,7 @@ struct NodeFacts<'a> {
     child_count: usize,
     actions: Vec<String>,
     value: Option<String>,
+    range: Option<(f64, f64)>,
     document_uri: Option<String>,
     description: String,
 }
@@ -4000,16 +4034,19 @@ async fn read_node<'a>(
     };
     let value = async {
         if has_value {
-            let value = interface_of::<ValueProxy<'_>>(&acc).await?;
-            let current = call(value.current_value()).await?.ok()?;
-            Some(format_value(current))
+            let (current, range) =
+                read_value(&acc, plan.wants_range && has_range(&role_lower)).await?;
+            Some((Some(format_value(current)), range))
         } else if role_lower == "combo box"
             && !has_editable
             && ifaces.contains(Interface::Selection)
         {
             // A closed, non-editable combo often has no Value or Text. Read
             // the current selection, just as set_value does for its readback.
-            selected_child_name(conn, &interface_of(&acc).await?).await
+            Some((
+                selected_child_name(conn, &interface_of(&acc).await?).await,
+                None,
+            ))
         } else {
             None
         }
@@ -4067,6 +4104,7 @@ async fn read_node<'a>(
         document_uri,
         description
     );
+    let (value, range) = value.unwrap_or_default();
 
     // Text content becomes the value of an editable widget or terminal, and
     // the display name of an unnamed text widget (see `promote_text_content`).
@@ -4098,6 +4136,7 @@ async fn read_node<'a>(
         child_count,
         actions,
         value,
+        range,
         document_uri,
         description,
     }))
@@ -4121,6 +4160,18 @@ mod node_read_tests {
 
     type Reply = zbus::Result<()>;
 
+    /// A Value property of the node at `path`.
+    fn number(path: &str, property: &str) -> Option<zbus::zvariant::Value<'static>> {
+        match property {
+            "CurrentValue" if path.contains("outside") => Some(21f64.into()),
+            "CurrentValue" => Some(4f64.into()),
+            "MinimumValue" => Some((-10f64).into()),
+            _ if path.contains("no_maximum") => None,
+            _ if path.contains("bad_maximum") => Some("high".into()),
+            _ => Some(20f64.into()),
+        }
+    }
+
     /// Paths name what is special about a node; everything else about it is
     /// the same: a showing, enabled button with one child and two actions.
     async fn answer(
@@ -4134,6 +4185,10 @@ mod node_read_tests {
         let member = header.member().unwrap().as_str().to_owned();
         let body = call.body();
         let asked = match member.as_str() {
+            "GetAll" => {
+                let interface = body.deserialize::<String>().unwrap();
+                format!("GetAll:{}", interface.rsplit('.').next().unwrap())
+            }
             "Get" => format!("Get:{}", body.deserialize::<(String, String)>().unwrap().1),
             "GetName" => format!("GetName:{}", body.deserialize::<i32>().unwrap()),
             _ => member,
@@ -4142,15 +4197,23 @@ mod node_read_tests {
         let value = |value: zbus::zvariant::Value<'static>| (value,);
         match asked.as_str() {
             "GetInterfaces" => {
-                let interfaces = ["Accessible", "Component", "Action"]
-                    .map(|interface| format!("org.a11y.atspi.{interface}"));
-                conn.reply(&header, &interfaces.to_vec()).await
+                let mut interfaces = vec!["Accessible", "Component", "Action"];
+                if is("slider") || is("progress") {
+                    interfaces.push("Value");
+                }
+                let interfaces: Vec<_> = interfaces
+                    .iter()
+                    .map(|interface| format!("org.a11y.atspi.{interface}"))
+                    .collect();
+                conn.reply(&header, &interfaces).await
             }
             // WebKit's bridge names only its text nodes.
             "GetRoleName" if is("web") => {
                 conn.reply(&header, &if is("static") { "text" } else { "" })
                     .await
             }
+            "GetRoleName" if is("slider") => conn.reply(&header, &"slider").await,
+            "GetRoleName" if is("progress") => conn.reply(&header, &"progress bar").await,
             "GetRoleName" => conn.reply(&header, &"push button").await,
             "GetRole" => {
                 let role = if is("static") {
@@ -4167,11 +4230,11 @@ mod node_read_tests {
                 conn.reply(&header, &vec![bits as u32, (bits >> 32) as u32])
                     .await
             }
-            "GetAll" if is("refuses") => {
+            "GetAll:Accessible" if is("refuses") => {
                 conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
                     .await
             }
-            "GetAll" => {
+            "GetAll:Accessible" => {
                 let all: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::from([
                     ("Name", "Save".into()),
                     ("Description", " Writes the file ".into()),
@@ -4179,6 +4242,12 @@ mod node_read_tests {
                     ("Locale", "C".into()),
                 ]);
                 conn.reply(&header, &all).await
+            }
+            "Get:CurrentValue" | "Get:MinimumValue" | "Get:MaximumValue"
+                if number(&path, &asked[4..]).is_some() =>
+            {
+                let number = number(&path, &asked[4..]).unwrap();
+                conn.reply(&header, &value(number)).await
             }
             "Get:Name" => conn.reply(&header, &value("Save".into())).await,
             "Get:Description" => {
@@ -4237,6 +4306,7 @@ mod node_read_tests {
 
     const ONE_BY_ONE: ReadPlan = ReadPlan {
         batch_properties: false,
+        wants_range: false,
         web_process: false,
         child_cap: CHILD_ENUMERATION_CAP,
     };
@@ -4331,7 +4401,7 @@ mod node_read_tests {
             asked,
             [
                 "Get:NActions",
-                "GetAll",
+                "GetAll:Accessible",
                 "GetChildren",
                 "GetInterfaces",
                 "GetName:0",
@@ -4356,6 +4426,42 @@ mod node_read_tests {
     }
 
     #[test]
+    fn a_range_is_read_only_when_wanted_and_never_with_get_all() {
+        let Some(app) = app() else { return };
+        let ranged = |plan| ReadPlan {
+            wants_range: true,
+            ..plan
+        };
+        let one = &["Get:CurrentValue"][..];
+        let gets = &["Get:CurrentValue", "Get:MaximumValue", "Get:MinimumValue"][..];
+        for (path, plan, value, range, calls) in [
+            (
+                "/slider",
+                ranged(ONE_BY_ONE),
+                "4.0",
+                Some((-10., 20.)),
+                gets,
+            ),
+            ("/slider", ranged(GTK), "4.0", Some((-10., 20.)), gets),
+            ("/slider", ONE_BY_ONE, "4.0", None, one),
+            ("/slider", GTK, "4.0", None, one),
+            ("/slider/no_maximum", ranged(GTK), "4.0", None, gets),
+            ("/slider/bad_maximum", ranged(GTK), "4.0", None, gets),
+            ("/slider/outside", ranged(GTK), "21.0", None, gets),
+            ("/progress", ranged(GTK), "4.0", None, one),
+        ] {
+            let (facts, mut asked) = app.read(&app.name, path, plan);
+            asked.retain(|call| call.contains("Value"));
+            assert_eq!(asked, calls, "{path}");
+            assert_eq!(facts.value.as_deref(), Some(value), "{path}");
+            assert_eq!(facts.range, range, "{path}");
+        }
+        for role in ["slider", "spin button", "spin box"] {
+            assert!(has_range(role), "{role}");
+        }
+    }
+
+    #[test]
     fn a_web_process_node_is_named_by_its_role() {
         let Some(app) = app() else { return };
         let (facts, asked) = app.read(WEB_PROCESS, "/web/button", WEBKIT);
@@ -4364,7 +4470,7 @@ mod node_read_tests {
         assert_eq!(
             asked,
             [
-                "GetAll",
+                "GetAll:Accessible",
                 "GetChildren",
                 "GetInterfaces",
                 "GetName:0",
@@ -4483,13 +4589,32 @@ async fn collect_visited_bounded<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
 ) -> Result<Option<Collected<'a>>> {
-    collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, None).await
+    collect_visited_bounded_opts(
+        conn,
+        pid,
+        xid,
+        max_elements,
+        max_depth,
+        WalkFor::Target,
+        None,
+    )
+    .await
 }
 
-/// [`collect_visited_bounded`] with `walk_closed_menus`: a targeted walk
-/// (invoke_menu resolving a path segment by segment) descends into menus
-/// the snapshot walk keeps collapsed, since a toolkit that never marks its
-/// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
+/// What a walk is for, where that changes what it reads.
+#[derive(Clone, Copy, PartialEq)]
+enum WalkFor {
+    /// `get_window_state`, which also reports value ranges.
+    Snapshot,
+    /// Finding an element to act on.
+    Target,
+    /// invoke_menu resolving a path segment by segment. It descends into menus
+    /// the other walks keep collapsed, since a toolkit that never marks its
+    /// entries SHOWING (gail) cannot show the walk that a `doAction` opened one.
+    ClosedMenus,
+}
+
+/// [`collect_visited_bounded`] for a given purpose.
 ///
 /// With a `query`, `max_elements` counts the rendered rows that match it
 /// instead of indexed nodes, so a match past a long run of other rows is
@@ -4500,7 +4625,7 @@ async fn collect_visited_bounded_opts<'a>(
     xid: u64,
     max_elements: Option<usize>,
     max_depth: Option<usize>,
-    walk_closed_menus: bool,
+    walk_for: WalkFor,
     query: Option<&str>,
 ) -> Result<Option<Collected<'a>>> {
     if still_unresponsive(pid) {
@@ -4703,8 +4828,9 @@ async fn collect_visited_bounded_opts<'a>(
     let child_cap = max_elements
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
-    let plan = |node: &Unvisited| {
-        ReadPlan::new(
+    let plan = |node: &Unvisited| ReadPlan {
+        wants_range: walk_for == WalkFor::Snapshot,
+        ..ReadPlan::new(
             &node.oref.name,
             node.web_view.is_some(),
             batched_bus,
@@ -4779,6 +4905,7 @@ async fn collect_visited_bounded_opts<'a>(
             child_count,
             actions,
             value,
+            range,
             document_uri,
             description,
         } = match ahead.take(next.key).await {
@@ -4894,7 +5021,7 @@ async fn collect_visited_bounded_opts<'a>(
         // any menu that is not showing) keeps its child count and is not
         // walked: its items are hidden, never indexed, and cost a round-trip
         // each. Open menus (expanded / showing popup contents) still descend.
-        let mut closed_menu = !walk_closed_menus
+        let mut closed_menu = walk_for != WalkFor::ClosedMenus
             && role_lower == "menu"
             && (!showing || (under_menubar && !menu_expanded));
         if closed_menu && showing && under_menubar {
@@ -4949,6 +5076,7 @@ async fn collect_visited_bounded_opts<'a>(
         // A query read counts the rows of this window that match it instead,
         // once the node is in `visited` (below).
         visited.push(Visited {
+            range,
             depth,
             role,
             name,
@@ -5260,6 +5388,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 description_parts.push(OFFSCREEN_NOTE.to_owned());
             }
             nodes.push(AtspiNode {
+                range: v.range,
                 element_index: Some(idx),
                 role: v.role.clone(),
                 name: if name.trim().is_empty() {
@@ -5859,8 +5988,16 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let backstop = deadline + Duration::from_millis(500);
         let walk = OP_DEADLINE.scope(deadline, async {
             let conn = shared_connection().await?;
-            collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, query)
-                .await
+            collect_visited_bounded_opts(
+                conn,
+                pid,
+                xid,
+                max_elements,
+                max_depth,
+                WalkFor::Snapshot,
+                query,
+            )
+            .await
         });
         let walked = match before_snapshot_deadline(backstop, walk).await {
             Ok(Ok(result)) => result,
@@ -7279,10 +7416,17 @@ pub fn invoke_menu_path_in(
         async {
             let conn = shared_connection().await?;
             let walk = || async {
-                let collected =
-                    collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
-                        .await?
-                        .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+                let collected = collect_visited_bounded_opts(
+                    conn,
+                    pid,
+                    xid,
+                    None,
+                    None,
+                    WalkFor::ClosedMenus,
+                    None,
+                )
+                .await?
+                .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
                 let scoped = collected.scoped_frame;
                 if !menu_scope_proven(
                     requires_frame_identity(xid),

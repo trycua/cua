@@ -232,6 +232,15 @@ impl BackgroundPixelFocus {
     /// finish can skip repeating `_SLPSGetFrontProcess`.
     pub(super) fn restore_blocking(self) -> Option<i32> {
         let user = self.prior_front.filter(|user| *user != self.pid)?;
+        // Keep this settle on quiet clicks too. The input is only queued, and
+        // nothing reports that the target handled it, so an unchanged front
+        // process or key focus now does not rule out a self-activation a moment
+        // later. The desktop's focus epoch can trail the change by a second.
+        // The order watch also undoes late activations, but not key focus that
+        // moved while the user's app stayed in front, and it may be absent.
+        // Restoring at the first sign of a shift is no better: the prologue
+        // causes one itself, and the target must handle the input before it
+        // loses its active state.
         std::thread::sleep(std::time::Duration::from_millis(50));
         apps::invalidate_frontmost_pid_cache();
         let observed_front = apps::frontmost_pid_fresh();

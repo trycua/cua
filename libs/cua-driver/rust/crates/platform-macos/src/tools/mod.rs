@@ -3431,6 +3431,9 @@ pub(crate) fn register_all_with_overlay_reason(
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
     crate::session::install_screen_lock_observer();
+    // Off unless the operator asked for it and Input Monitoring is already
+    // granted; never prompts. Unarmed, dispatch is exactly as before.
+    let _ = crate::input::preemption::arm_if_requested();
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),

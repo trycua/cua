@@ -938,7 +938,13 @@ struct PoolState {
     calls: Vec<(String, String, serde_json::Value)>,
     /// Answer the next submit with this, after it landed or not.
     fail: Option<(u16, bool)>,
+    /// Submits hold here, each until the test says what becomes of it.
+    hold: Option<tokio::sync::mpsc::UnboundedSender<Held>>,
 }
+
+/// A submit on its way: send what the pool does with it (see
+/// [`PoolState::fail`]; `None`: it takes it).
+type Held = tokio::sync::oneshot::Sender<Option<(u16, bool)>>;
 
 impl FakePool {
     fn owners(run: &str) -> Self {
@@ -1022,7 +1028,16 @@ impl crate::extension::AttachedExtension for FakePool {
         method: &'a str,
         params: serde_json::Value,
     ) -> Option<cua_spaces::extension::BoxFuture<'a, (u16, serde_json::Value)>> {
-        Some(Box::pin(async move { self.answer(target, method, params) }))
+        Some(Box::pin(async move {
+            let hold = self.0.lock().unwrap().hold.clone();
+            if let Some(hold) = hold.filter(|_| method == "submit") {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                hold.send(tx).unwrap();
+                let then = rx.await.unwrap();
+                self.0.lock().unwrap().fail = then;
+            }
+            self.answer(target, method, params)
+        }))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1203,6 +1218,67 @@ async fn a_submit_that_fails_is_not_owned() {
     assert!(!ledger(&w).visible("p-lost", "local:root"));
     assert_eq!(ask(&w, "pool", "run", run("p-lost")).await.unwrap().0, 200);
     assert!(ledger(&w).visible("p-lost", "local:root"));
+}
+
+/// Two submits of one run at once: the pool refuses one while the other is on
+/// its way. The run stays recorded, so it is still the Space's when the other
+/// lands without an answer.
+#[tokio::test]
+async fn a_refused_submit_keeps_the_claim_of_one_still_on_its_way() {
+    let pool = FakePool::default();
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    let (tx, mut held) = tokio::sync::mpsc::unbounded_channel();
+    pool.0.lock().unwrap().hold = Some(tx);
+    // The second is sent once the first is at the pool.
+    let second = async {
+        let one = held.recv().await.unwrap();
+        let (b, ()) = tokio::join!(ask(&w, "pool", "submit", submit("p-1")), async {
+            let other = held.recv().await.unwrap();
+            assert_eq!(ledger(&w).runs["p-1"].claims.len(), 2);
+            other.send(Some((409, false))).unwrap();
+        });
+        // The first lands, and its answer is lost.
+        let left = ledger(&w).runs.get("p-1").cloned();
+        one.send(Some((503, true))).unwrap();
+        (b, left)
+    };
+    let (a, (b, left)) = tokio::join!(ask(&w, "pool", "submit", submit("p-1")), second);
+    assert_eq!((a.unwrap().0, b.unwrap().0), (503, 409));
+    let left = left.expect("the refused submit took the other's claim");
+    assert!(left.pending && left.claims.len() == 1, "{left:?}");
+    let run = serde_json::json!({"run": "p-1"});
+    assert_eq!(ask(&w, "pool", "run", run).await.unwrap().0, 200);
+    assert!(ledger(&w).visible("p-1", "local:root"));
+}
+
+/// A Space shows its own window or a child's: always in its own Stream
+/// section, whatever `into` says and however it names itself.
+#[tokio::test]
+async fn a_window_is_never_streamed_into_another_space() {
+    use serde_json::json;
+    let w = world();
+    let a = super::api::Scoped {
+        shared: w.shared.clone(),
+        space: "local:a".into(),
+    };
+    for (space, shown) in [
+        (json!("self"), "local:a"),
+        (json!("local:a"), "local:a"),
+        (json!("a"), "local:a"),
+        (serde_json::Value::Null, "local:a"),
+        (json!("local:a1"), "local:a1"),
+    ] {
+        for into in ["local:other", "local:b", "desktop"] {
+            let mut args = json!({"space": space, "into": into, "app_name": "Safari"});
+            if space.is_null() {
+                args.as_object_mut().unwrap().remove("space");
+            }
+            a.scoped_tool_args("stream_space_window", &mut args)
+                .unwrap();
+            assert_eq!(args["into"], "local:a", "{space} {into}");
+            assert_eq!(args["space"], shown, "{space} {into}");
+        }
+    }
 }
 
 /// The Space of a submit that got no answer goes away: the run is canceled

@@ -20,7 +20,7 @@ use cua_cluster::link::{LinkError, LocalLink, NodeLink};
 use cua_cluster::node::{ExecEnd, ExecOutcome, JobExecutor, NodeConfig, NodeJobs, Offers};
 use cua_proto::env::v1 as pb;
 use cua_spaces_cluster::coordinator::requests::{self, Caller};
-use cua_spaces_cluster::coordinator::store::NodeRow;
+use cua_spaces_cluster::coordinator::store::{self, NodeRow};
 use cua_spaces_cluster::coordinator::{Config, Coordinator, LinkFactory};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -675,5 +675,67 @@ async fn a_submit_never_joins_a_run_somebody_else_submitted() {
     for (run, by) in [("owner", ""), ("tree", "pc1:local:root")] {
         assert_eq!(p.ask("submit", plain(run, by)).await["existing"], 1);
         assert_eq!(p.ask("run", json!({ "run": run })).await["submitter"], by);
+    }
+}
+
+/// The owner and a Space submit to one new run id at the same moment, with
+/// keys that do not collide: one of them has the run, whole, and the other
+/// one a conflict. The same with a gang against jobs, whoever sends them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_submits_at_once_to_one_run_only_one_has_it() {
+    const SPACE: &str = "pc1:local:root";
+    let p = Pool::new(1, 0).await;
+    let spec = |by: &str| {
+        let mut v = json!({"job_id": "", "attempt": 0, "argv": ["work", "1"], "millicpus": 100, "memory_mb": 64, "timeout_secs": 60, "max_output_bytes": 1024});
+        if !by.is_empty() {
+            v["env"] = json!({"CUA_RUN_SUBMITTER": by});
+        }
+        v
+    };
+    let jobs = |run: &str, by: &str, key: &str| json!({"run": run, "jobs": [{"key": format!("{run}/{key}"), "spec": spec(by)}]});
+    let ganged = |run: &str, by: &str| {
+        let env = spec(by)["env"].clone();
+        gang(
+            run,
+            "1:1",
+            1,
+            if env.is_null() {
+                json!({})
+            } else {
+                json!({ "env": env })
+            },
+        )
+    };
+    for i in 0..60 {
+        let run = format!("r{i}");
+        let (a, b) = match i % 3 {
+            0 => (jobs(&run, "", "a"), jobs(&run, SPACE, "b")),
+            1 => (ganged(&run, ""), jobs(&run, SPACE, "b")),
+            _ => (ganged(&run, SPACE), jobs(&run, SPACE, "b")),
+        };
+        let caller = Caller::local();
+        let (a, b) = tokio::join!(
+            requests::answer(&p.coord, "submit", a, &caller),
+            requests::answer(&p.coord, "submit", b, &caller),
+        );
+        let mut said = [a.0, b.0];
+        said.sort();
+        assert_eq!(said, [200, 409], "{run}: {a:?} {b:?}");
+        let (gangs, plain) = {
+            let run = run.clone();
+            p.coord
+                .store()
+                .call(move |c| {
+                    let gang = cua_spaces_cluster::coordinator::gang::gang(c, &run)?;
+                    let jobs = store::jobs(c, &run, "", 0, 100, false)?;
+                    let plain = jobs
+                        .iter()
+                        .filter(|j| j.key.starts_with(&format!("{run}/")));
+                    Ok((usize::from(gang.is_some()), plain.count()))
+                })
+                .await
+                .unwrap()
+        };
+        assert_eq!(gangs + plain, 1, "{run}: {gangs} gangs, {plain} jobs");
     }
 }

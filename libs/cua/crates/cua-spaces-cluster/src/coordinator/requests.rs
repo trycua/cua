@@ -553,35 +553,24 @@ fn resolve_machine(coord: &Coordinator, on: &str) -> Result<String, CoordError> 
     }
 }
 
-/// Who submitted what `spec` runs ([`ENV_RUN_SUBMITTER`]); empty: the owner.
-///
-/// [`ENV_RUN_SUBMITTER`]: cua_cluster::model::ENV_RUN_SUBMITTER
-fn submitter_of(spec: &JobSpec) -> &str {
-    spec.env
-        .get(cua_cluster::model::ENV_RUN_SUBMITTER)
-        .map(String::as_str)
-        .unwrap_or_default()
-}
-
-/// Refuses a submit to a run somebody else started: a run id is not a claim
-/// on the run that has it.
-async fn check_submitter(
-    coord: &Coordinator,
-    run: &str,
-    submitter: &str,
-) -> Result<(), CoordError> {
-    let r = run.to_string();
-    let holder = coord
-        .store()
-        .call(move |c| store::run_submitter(c, &r))
-        .await
-        .map_err(CoordError::Store)?;
-    match holder {
-        Some(h) if h != submitter => Err(CoordError::Conflict(format!(
-            "run {run} exists and was submitted by someone else; use a new run id"
-        ))),
-        _ => Ok(()),
+/// Refuses work from inside a Space that names a cloud, or a machine a cloud
+/// supplied whatever it is called. (What names no machine is kept off them by
+/// placement: `Need::no_cloud`.)
+fn check_no_cloud(coord: &Coordinator, spec: &JobSpec) -> Result<(), CoordError> {
+    if spec.on.is_empty() || !cua_cluster::model::from_space(&spec.env) {
+        return Ok(());
     }
+    let cloud = cua_cluster::placement::cloud_pin(&spec.on).is_some()
+        || coord
+            .node_rows()
+            .iter()
+            .any(|r| r.is_cloud() && (r.name == spec.on || r.relay_machine == spec.on));
+    if cloud {
+        return Err(CoordError::Denied(cua_cluster::model::cloud_refused(
+            &spec.on,
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses job `id` when it is not one of run `run`'s (empty: any run).
@@ -650,7 +639,7 @@ pub async fn handle(
                 let (min, max) = (g.min, g.max);
                 let argv: String = g.spec.argv.join(" ").chars().take(120).collect();
                 let on = g.spec.on.clone();
-                check_submitter(coord, &run, submitter_of(&g.spec)).await?;
+                check_no_cloud(coord, &g.spec)?;
                 let fresh = coord.submit_gang(&run, g).await?;
                 if fresh {
                     coord
@@ -681,21 +670,11 @@ pub async fn handle(
                 .map(|j| j.spec.argv.join(" ").chars().take(120).collect::<String>())
                 .unwrap_or_default();
             let on = jobs.first().map(|j| j.spec.on.clone()).unwrap_or_default();
-            let submitter = jobs
-                .first()
-                .map(|j| submitter_of(&j.spec).to_string())
-                .unwrap_or_default();
-            if jobs.iter().any(|j| submitter_of(&j.spec) != submitter) {
-                return Err(invalid("the jobs of a run have one submitter"));
+            for j in &jobs {
+                check_no_cloud(coord, &j.spec)?;
             }
-            check_submitter(coord, &run, &submitter).await?;
             let ids = coord.submit(&run, s.concurrency, jobs).await?;
             let fresh = ids.iter().filter(|(_, e)| !*e).count();
-            if fresh < n {
-                // Some were there already: another submit may have taken the
-                // run id since it was checked.
-                check_submitter(coord, &run, &submitter).await?;
-            }
             if fresh > 0 {
                 coord
                     .audit(

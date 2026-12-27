@@ -42,6 +42,10 @@ pub struct Owned {
     /// not use it, and the daemon asks before it cancels it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending: bool,
+    /// While it is pending: the submits that were sent for it and not refused
+    /// ([`Ledger::begin`]). It is forgotten with the last of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<u64>,
 }
 
 /// The runs of every tree on this computer.
@@ -104,17 +108,29 @@ impl Ledger {
         format!("{issuer}:{root}")
     }
 
-    /// Records `run` as sent to the pool and not taken yet. Refused (`false`)
-    /// when another tree holds the id.
-    pub fn begin(&mut self, run: &str, owned: Owned) -> bool {
-        match self.runs.get(run) {
-            Some(o) => o.root == owned.root,
+    /// Records `run` as sent to the pool and not taken yet: this submit's
+    /// claim on it, for [`Ledger::rollback`]. Refused (`None`) when another
+    /// tree holds the id.
+    pub fn begin(&mut self, run: &str, owned: Owned) -> Option<u64> {
+        let claim = rand::random();
+        match self.runs.get_mut(run) {
+            Some(o) if o.root != owned.root => return None,
+            Some(o) if o.pending => o.claims.push(claim),
+            // The tree's already: nothing to take back.
+            Some(_) => {}
             None => {
-                let pending = true;
-                self.runs.insert(run.into(), Owned { pending, ..owned });
-                true
+                let (pending, claims) = (true, vec![claim]);
+                self.runs.insert(
+                    run.into(),
+                    Owned {
+                        pending,
+                        claims,
+                        ..owned
+                    },
+                );
             }
         }
+        Some(claim)
     }
 
     /// Records `run` as the tree's: the pool took it. Never over another
@@ -125,20 +141,32 @@ impl Ledger {
             // Its first submitter keeps it.
             Some(o) if !o.pending => true,
             _ => {
-                let pending = false;
-                self.runs.insert(run.into(), Owned { pending, ..owned });
+                let (pending, claims) = (false, vec![]);
+                self.runs.insert(
+                    run.into(),
+                    Owned {
+                        pending,
+                        claims,
+                        ..owned
+                    },
+                );
                 true
             }
         }
     }
 
-    /// Forgets `run` when the pool refused it (never one it took).
-    pub fn rollback(&mut self, run: &str, root: &str) {
-        if self
+    /// Takes back `claims` on `run`, which the pool refused, and forgets the
+    /// run when no other submit has one (never a run the pool took).
+    pub fn rollback(&mut self, run: &str, root: &str, claims: &[u64]) {
+        let Some(o) = self
             .runs
-            .get(run)
-            .is_some_and(|o| o.pending && o.root == root)
-        {
+            .get_mut(run)
+            .filter(|o| o.pending && o.root == root)
+        else {
+            return;
+        };
+        o.claims.retain(|c| !claims.contains(c));
+        if o.claims.is_empty() {
             self.runs.remove(run);
         }
     }
@@ -236,21 +264,17 @@ pub fn pool_op(method: &str) -> PoolOp {
     }
 }
 
-/// Whether `on` places a run on a cloud that spends the owner's account:
-/// `aws`, `cloud:aws`, in any case. Read as the coordinator reads it
-/// (`normalize_auto`, and a machine by part of its name: `moda` is `modal`).
+/// Whether `on` names a cloud, which spends the owner's account: `aws`,
+/// `cloud:aws`, `host:modal`, `elastic`, in any case. Only whole words count:
+/// a machine may be called `dal`. One that a cloud supplied (`c7g-1`) is known
+/// to the coordinator, which refuses it.
 fn spends_on_cloud(on: &str) -> bool {
-    use cua_sandbox_core::provider::CLOUD_LOCATIONS;
-    let on = cua_cluster::model::normalize_auto(on);
-    if on.is_empty() {
-        return false;
-    }
-    let part = on.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    CLOUD_LOCATIONS.iter().any(|c| c.contains(part))
-        || on
-            .split(':')
-            .map(str::trim)
-            .any(|w| matches!(w, "cloud" | "elastic") || CLOUD_LOCATIONS.contains(&w))
+    cua_cluster::model::normalize_auto(on)
+        .split(':')
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .any(|w| {
+            matches!(w, "cloud" | "elastic") || cua_sandbox_core::provider::is_cloud_location(w)
+        })
 }
 
 /// Who a Space's run is submitted for: what the daemon sets on it.
@@ -612,6 +636,7 @@ mod tests {
             name: "logo-grower".into(),
             gpu,
             pending: false,
+            claims: vec![],
         }
     }
 
@@ -716,29 +741,47 @@ mod tests {
         let mut l = Ledger::default();
         let me = || of("local:a", "local:root1");
         // Sent, not taken: held for the tree, and not usable yet.
-        assert!(l.begin("p-1", me()));
+        let claim = l.begin("p-1", me()).unwrap();
         assert!(!l.visible("p-1", "local:root1"));
         assert!(
-            !l.begin("p-1", of("local:x", "local:root2")),
+            l.begin("p-1", of("local:x", "local:root2")).is_none(),
             "another tree"
         );
         assert!(!l.confirm("p-1", of("local:x", "local:root2")));
-        l.rollback("p-1", "local:root2");
+        l.rollback("p-1", "local:root2", &[claim]);
         assert!(l.runs.contains_key("p-1"), "not another tree's to forget");
         // Refused by the pool: nothing is left of it.
-        l.rollback("p-1", "local:root1");
+        l.rollback("p-1", "local:root1", &[claim]);
         assert!(l.runs.is_empty());
         // Taken.
-        assert!(l.begin("p-1", me()) && l.confirm("p-1", me()));
+        assert!(l.begin("p-1", me()).is_some() && l.confirm("p-1", me()));
+        assert!(l.runs["p-1"].claims.is_empty());
         assert!(l.visible("p-1", "local:root1"));
         assert!(!l.visible("p-1", "local:root2"));
         assert!(!l.visible("p-2", "local:root1"));
         assert!(!l.confirm("p-1", of("local:x", "local:root2")));
         // A later send that fails does not take it away.
-        assert!(l.begin("p-1", of("local:b", "local:root1")), "same tree");
-        l.rollback("p-1", "local:root1");
+        let late = l.begin("p-1", of("local:b", "local:root1")).unwrap();
+        l.rollback("p-1", "local:root1", &[late]);
         assert!(l.visible("p-1", "local:root1"));
         assert_eq!(l.runs["p-1"].space, "local:a");
+    }
+
+    #[test]
+    fn a_refused_submit_takes_back_only_its_own_claim() {
+        let mut l = Ledger::default();
+        let me = || of("local:a", "local:root1");
+        let first = l.begin("p-1", me()).unwrap();
+        let second = l.begin("p-1", me()).unwrap();
+        // Either one refused, even said twice, leaves the other's.
+        l.rollback("p-1", "local:root1", &[second]);
+        l.rollback("p-1", "local:root1", &[second]);
+        assert_eq!(l.runs["p-1"].claims, [first]);
+        assert!(l.runs["p-1"].pending);
+        // It keeps the id from another tree, and is the last to go.
+        assert!(l.begin("p-1", of("local:x", "local:root2")).is_none());
+        l.rollback("p-1", "local:root1", &[first]);
+        assert!(l.runs.is_empty());
     }
 
     #[test]
@@ -797,6 +840,16 @@ mod tests {
             assert_eq!(j["spec"]["run_id"], "p-me", "{j}");
             assert_eq!(j["spec"]["env"]["CUA_RUN_SUBMITTER"], "issuer:local:root");
         }
+        // Naming no machine is let through here: every part says it is from a
+        // Space, which is what keeps it off a cloud wherever it is read.
+        for on in [json!("auto"), json!(""), Value::Null] {
+            let mut p = json!({"on": on, "jobs": [{"spec": {"on": on, "argv": ["x"]}}]});
+            confine(&mut p, "p-me", 0, &open).unwrap();
+            for env in [&p["env"], &p["jobs"][0]["spec"]["env"]] {
+                let env = serde_json::from_value(env.clone()).unwrap();
+                assert!(cua_cluster::model::from_space(&env), "{p}");
+            }
+        }
         assert_eq!(p["jobs"][0]["key"], "p-me/p-owner/0");
         assert_eq!(p["jobs"][1]["key"], "p-me/1");
         assert!(p["jobs"][2].get("key").is_none_or(Value::is_null));
@@ -846,16 +899,32 @@ mod tests {
             "cloud",
             "elastic",
             "cloud:anything",
+            "CLOUD:MODAL",
             "modal",
-            "moda",
             "-modal-",
             "host:modal",
+            "host: Hetzner",
         ] {
             for p in both(json!({"kind": "vm", "on": on, "command": ["x"], "argv": ["x"]})) {
                 assert!(confine(&mut p.clone(), "p-1", 0, &open).is_err(), "{p}");
             }
         }
-        for on in ["", "auto", "host:mac1", "studio", "my-laptop"] {
+        // A machine whose name is part of a cloud's, or has one in it.
+        for on in [
+            "",
+            "auto",
+            "host:mac1",
+            "studio",
+            "my-laptop",
+            "dal",
+            "al",
+            "mo",
+            "a",
+            "mac-1",
+            "moda",
+            "laws",
+            "cloudy",
+        ] {
             for p in both(json!({"kind": "vm", "on": on, "command": ["x"], "argv": ["x"]})) {
                 assert!(confine(&mut p.clone(), "p-1", 0, &closed).is_ok(), "{p}");
             }

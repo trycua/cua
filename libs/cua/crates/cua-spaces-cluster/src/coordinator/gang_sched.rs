@@ -153,6 +153,9 @@ impl Coordinator {
             }])
             .await
             .map_err(CoordError::Store)?;
+        if let Some(OpOut::Refused(why)) = outs.first() {
+            return Err(CoordError::Conflict(why.clone()));
+        }
         let fresh = outs.first().is_some_and(OpOut::applied);
         if !fresh {
             // The first submit's spec is the run's: the same one attaches,

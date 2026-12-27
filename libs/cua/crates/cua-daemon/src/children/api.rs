@@ -358,6 +358,7 @@ impl Scoped {
                     name,
                     gpu,
                     pending: false,
+                    claims: vec![],
                 };
                 if !Ledger::load(&home).visible(&run, root) {
                     // The pool says whether the id is free: it is never
@@ -373,11 +374,12 @@ impl Scoped {
                         }
                         Err(unsaid) => return Ok(Response::new(unsaid)),
                     }
-                    if !Ledger::update(&home, |l| l.begin(&run, owned.clone())) {
+                    let Some(claim) = Ledger::update(&home, |l| l.begin(&run, owned.clone()))
+                    else {
                         self.audit("refuse", &run, "the run id is taken");
                         return Err(run_taken(&run));
-                    }
-                    unproven = Some((run, owned, submitter));
+                    };
+                    unproven = Some((run, owned, submitter, claim));
                 }
             }
             PoolOp::OwnRun => {
@@ -423,8 +425,10 @@ impl Scoped {
         let sent = self.owner().pool_request(Request::new(r)).await;
         let out = match (sent, unproven) {
             (sent, None) => sent?,
-            (sent, Some((run, owned, submitter))) => {
-                let rollback = || Ledger::update(&home, |l| l.rollback(&run, root));
+            (sent, Some((run, owned, submitter, claim))) => {
+                // Only this submit's: another one of the tree may be on its
+                // way to the same run.
+                let rollback = || Ledger::update(&home, |l| l.rollback(&run, root, &[claim]));
                 let out = match sent {
                     Ok(out) => out,
                     // This daemon never sent it.
@@ -838,6 +842,7 @@ impl Scoped {
             && (q == self.space || q == "self" || (!own_name.is_empty() && q == own_name))
         {
             args[key] = Value::String(self.space.clone());
+            pin_stream_target(name, args, &self.space);
             return Ok(());
         }
         let child = self.resolve(&q)?;

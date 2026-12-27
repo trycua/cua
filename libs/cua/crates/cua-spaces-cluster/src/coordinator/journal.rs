@@ -258,7 +258,7 @@ fn apply_entries(
         }
         let op: Op = serde_json::from_value(entry.data.clone())
             .map_err(|e| format!("pool log entry {}: {e}", entry.seq))?;
-        let out = store::apply_op(&tx, &op)?;
+        let out = store::replay_op(&tx, &op)?;
         if !out.took_effect() {
             return Err(format!(
                 "pool log entry {} ({}) did not take effect again: the state diverged",

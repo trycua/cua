@@ -172,12 +172,12 @@ pub(crate) fn reap_runs(shared: &Arc<Shared>) {
             .runs
             .get(&run)
             .filter(|o| o.pending)
-            .map(|o| o.root.clone());
+            .map(|o| (o.root.clone(), o.claims.clone()));
         tokio::spawn(async move {
             use cua_proto::daemon::v1::space_service_server::SpaceService as _;
             let target = super::runs::target_of_run(&run);
             let owner = crate::server::Svc(shared);
-            if let Some(root) = unproven {
+            if let Some((root, claims)) = unproven {
                 use super::runs::{Holder, Ledger};
                 let submitter = Ledger::submitter(&home, &root);
                 match super::api::run_holder(&owner, &run, &submitter).await {
@@ -186,7 +186,7 @@ pub(crate) fn reap_runs(shared: &Arc<Shared>) {
                     // this tree's to cancel.
                     Ok(Ok(Holder::Free | Holder::Other)) => {
                         if home.is_dir() {
-                            Ledger::update(&home, |l| l.rollback(&run, &root));
+                            Ledger::update(&home, |l| l.rollback(&run, &root, &claims));
                         }
                         return;
                     }

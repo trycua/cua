@@ -1210,9 +1210,24 @@ impl Coordinator {
 
     // ---- submitting -------------------------------------------------------
 
+    /// Puts back the limit run `run` was recorded with: a submit that is
+    /// refused leaves none of its own on somebody else's run.
+    async fn restore_run_limit(&self, run: &str) {
+        let r = run.to_string();
+        let recorded = self.store.call(move |c| store::run_limit(c, &r)).await;
+        let Ok(limit) = recorded else { return };
+        let mut g = self.sched.lock().expect("sched");
+        match limit {
+            0 => g.run_limits.remove(run),
+            n => g.run_limits.insert(run.to_string(), n),
+        };
+    }
+
     /// Submits jobs to run `run` (at most `concurrency` of its jobs in
     /// flight at once; 0: no limit). A key submitted before returns the
-    /// job it made (`true`) instead of a new one.
+    /// job it made (`true`) instead of a new one. A run or a key that is
+    /// somebody else's is a [`CoordError::Conflict`], and nothing is recorded
+    /// ([`store::apply_op`]).
     pub async fn submit(
         &self,
         run: &str,
@@ -1250,6 +1265,12 @@ impl Coordinator {
             .map_err(CoordError::Store)?;
         let out = match outs.into_iter().next() {
             Some(OpOut::Submitted(v)) => v,
+            Some(OpOut::Refused(why)) => {
+                if concurrency > 0 {
+                    self.restore_run_limit(run).await;
+                }
+                return Err(CoordError::Conflict(why));
+            }
             _ => return Err(CoordError::Store("the submit was not recorded".into())),
         };
         if let Some(top) = out.iter().map(|(id, _)| *id).max() {
@@ -1599,6 +1620,13 @@ impl Coordinator {
         if cands.iter().all(|c| c.pinned) {
             for c in &mut cands {
                 c.pinned = false;
+            }
+        }
+        // The same for work that may use no cloud, when only a cloud's
+        // capacity keeps the machines above pinned.
+        if cands.iter().all(|c| c.pinned || c.is_cloud()) {
+            for c in &mut cands {
+                c.last_own = c.pinned;
             }
         }
         // Gangs first: they need several hosts at once.
@@ -2986,7 +3014,9 @@ impl Coordinator {
 
     /// The jobs that have waited at least `min_age` for a machine, by
     /// shape: what the elastic pool adds machines for (`pending`). Jobs
-    /// pinned to one machine are left out (no new machine helps them).
+    /// pinned to one machine are left out (no new machine helps them), and so
+    /// is work from inside a Space: it runs on no cloud, and the owner's money
+    /// is not a Space's to spend.
     pub fn pending_demand(&self, min_age: Duration) -> Vec<serde_json::Value> {
         let g = self.sched.lock().expect("sched");
         // (image, kind, runtime, millicpus, MiB, os, arch, accelerator, cloud)
@@ -3005,7 +3035,11 @@ impl Coordinator {
         // Gangs (`cua run`, compat runs) that wait for computers: each member
         // no computer can take is one more machine's worth of demand.
         for r in g.gangs.values() {
-            if r.state != gang::gstate::QUEUED || r.placing || r.short == 0 {
+            if r.state != gang::gstate::QUEUED
+                || r.placing
+                || r.short == 0
+                || cua_cluster::model::from_space(&r.spec.env)
+            {
                 continue;
             }
             let cloud = cua_cluster::placement::cloud_pin(&r.spec.on).unwrap_or_default();
@@ -3030,6 +3064,9 @@ impl Coordinator {
             e.1 = e.1.max(s.timeout_secs);
         }
         for q in g.queued.values() {
+            if cua_cluster::model::from_space(&q.spec.env) {
+                continue;
+            }
             let cloud = cua_cluster::placement::cloud_pin(&q.spec.on).unwrap_or_default();
             if (!q.spec.on.is_empty() && cloud.is_empty()) || q.ready_at.elapsed() < min_age {
                 continue;
@@ -3107,6 +3144,7 @@ impl Coordinator {
             },
             accelerator: String::new(),
             services: false,
+            no_cloud: false,
         };
         // How the Space is reached: at its host's direct address, or
         // through the relay as a machine of its own (the account's).
@@ -3332,6 +3370,7 @@ type NeedKey = (
     bool,
     String,
     bool,
+    bool,
 );
 
 fn need_key(n: &Need) -> NeedKey {
@@ -3346,6 +3385,7 @@ fn need_key(n: &Need) -> NeedKey {
         n.private_image,
         n.accelerator.clone(),
         n.services,
+        n.no_cloud,
     )
 }
 
@@ -3363,10 +3403,15 @@ fn waiting_reason(need: &Need) -> String {
     if need.memory_mb > 0 {
         parts.push(format!("{} GB memory", need.memory_mb.div_ceil(1024)));
     }
+    let machine = if need.no_cloud {
+        "one of your own machines"
+    } else {
+        "a machine"
+    };
     if parts.is_empty() {
-        return "waiting for a machine with room".into();
+        return format!("waiting for {machine} with room");
     }
-    format!("waiting for a machine with {} free", parts.join(" and "))
+    format!("waiting for {machine} with {} free", parts.join(" and "))
 }
 
 fn need_of(spec: &JobSpec) -> Need {
@@ -3388,6 +3433,7 @@ fn need_of(spec: &JobSpec) -> Need {
         memory_mb: spec.memory_mb,
         accelerator: spec.accelerator.clone(),
         services: !spec.services.is_empty(),
+        no_cloud: cua_cluster::model::from_space(&spec.env),
     }
 }
 
@@ -3540,6 +3586,37 @@ mod tests {
             .await
             .unwrap();
         coordinator(dir).await
+    }
+
+    /// A Space's submit to somebody else's run is refused, and the limit it
+    /// asked for does not stay on that run.
+    #[tokio::test]
+    async fn a_refused_submit_leaves_no_limit_on_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = coordinator(dir.path()).await;
+        let job = |key: &str, by: &str| {
+            let mut spec = JobSpec {
+                argv: vec!["true".into()],
+                ..Default::default()
+            };
+            if !by.is_empty() {
+                spec.env
+                    .insert(cua_cluster::model::ENV_RUN_SUBMITTER.into(), by.into());
+            }
+            vec![NewJob {
+                key: key.into(),
+                spec,
+                max_attempts: 1,
+            }]
+        };
+        for (run, own) in [("free", 0), ("three", 3)] {
+            let key = |i: u32| format!("{run}/{i}");
+            c.submit(run, own, job(&key(0), "")).await.unwrap();
+            let e = c.submit(run, 1, job(&key(1), "pc:local:a")).await;
+            assert!(matches!(e, Err(CoordError::Conflict(_))), "{e:?}");
+            let g = c.sched.lock().unwrap();
+            assert_eq!(g.run_limits.get(run).copied().unwrap_or(0), own, "{run}");
+        }
     }
 
     /// A removed host that is added again while it is still out of reach has

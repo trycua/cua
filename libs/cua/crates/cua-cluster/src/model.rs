@@ -512,6 +512,25 @@ pub const ENV_PARENT_NETWORK: &str = "CUA_PARENT_NETWORK";
 /// carries it attach only to a run that carries the same.
 pub const ENV_RUN_SUBMITTER: &str = "CUA_RUN_SUBMITTER";
 
+/// Whether a job with environment `env` was submitted from inside a Space
+/// ([`ENV_PARENT_SPACE`], [`ENV_RUN_SUBMITTER`], [`ENV_PARENT_NETWORK`]: a
+/// daemon sets all three, any one is enough). Such a job stays on the owner's
+/// own machines: a cloud spends the owner's money outside the tree's budget
+/// and holds none of the Space's network rules.
+pub fn from_space(env: &std::collections::BTreeMap<String, String>) -> bool {
+    [ENV_PARENT_SPACE, ENV_RUN_SUBMITTER, ENV_PARENT_NETWORK]
+        .iter()
+        .any(|k| env.get(*k).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// Why a job from a Space ([`from_space`]) does not run on `place`.
+pub fn cloud_refused(place: &str) -> String {
+    format!(
+        "{place} is cloud capacity, and a run started inside a Space stays on the owner's own \
+         machines (ask the owner to start it outside the Space)"
+    )
+}
+
 /// A short name for the job, shown in place of any id: what the agent called its app, cut to a
 /// pet-name shape by [`sanitize_job_name`], else one made from the run ([`pet_name`]).
 pub const ENV_JOB_NAME: &str = "CUA_JOB_NAME";

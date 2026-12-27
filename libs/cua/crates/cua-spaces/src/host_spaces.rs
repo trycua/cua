@@ -3941,6 +3941,7 @@ impl Spaces {
             memory_mb: opts.memory_mb.unwrap_or(4096),
             accelerator: String::new(),
             services: false,
+            no_cloud: false,
         };
         // This machine first in the list (index 0), then the hosts.
         let (local, mut held) = self.local_candidate(&opts, macos).await;

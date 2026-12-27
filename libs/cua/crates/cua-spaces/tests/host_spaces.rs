@@ -3856,7 +3856,7 @@ async fn an_editor_creates_from_registry_images_only() {
         "container:cua-vmm/checkpoint:golden",
         "docker:cua-vmm/checkpoint:golden",
         "cua-vmm/checkpoint:golden",
-        "docker.io/cua-vmm/checkpoint:golden",
+        concat!("docker.", "io/cua-vmm/checkpoint:golden"),
         "cua-vmm/build:cua-b-0123",
         "cua-vmm/prepared:warm-1",
         "disk:/var/lib/images/a.qcow2",

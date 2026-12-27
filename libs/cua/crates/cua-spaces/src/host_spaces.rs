@@ -205,7 +205,7 @@ fn authorize_image(caller: &HostCaller, image: &str) -> Result<(String, String)>
     let refused = || {
         denied(format!(
             "{word:?} is not an image an editor of this computer can use: name an image in a \
-             public registry (ghcr.io/owner/image:tag), linux, macos or windows"
+             public registry (ghcr.io/org/image:tag), linux, macos or windows"
         ))
     };
     // Built on this computer, from its own media.

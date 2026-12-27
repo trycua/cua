@@ -1005,9 +1005,9 @@ fn cursor_clip_excludes_point(clip: Option<RECT>, x: i32, y: i32) -> bool {
     x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom
 }
 
-/// Press-hold-move-release drag via `SendInput`, used by the `drag` tool's
-/// `scope:"desktop"` path, which intentionally acts on whatever is visible at
-/// the screen coordinates.
+/// Press-hold-move-release drag via `SendInput` using a non-activating z-order
+/// raise (`DragMode::NonActivating`). Explicit desktop-scope drags use
+/// [`send_drag_synthesized_desktop`] so open menus and popups are not restacked.
 ///
 /// Why a SendInput drag is needed at all: the PostMessage drag path posts
 /// `WM_LBUTTONDOWN` + `WM_MOUSEMOVE`s + `WM_LBUTTONUP` to the target HWND.
@@ -1024,7 +1024,7 @@ fn cursor_clip_excludes_point(clip: Option<RECT>, x: i32, y: i32) -> bool {
 /// key state (WPF `Keyboard.Modifiers`, Excel's Ctrl-drag copy) see a
 /// modified drag.
 ///
-/// Same UIAccess constraints as [`send_click_synthesized`] — the
+/// Same UIAccess constraints as [`send_click_synthesized`] -- the
 /// `SetForegroundWindow` swap is rejected from non-UIAccess processes
 /// when foreground-lock is active; route through `cua-driver-uia.exe`
 /// for reliable operation.
@@ -1050,18 +1050,18 @@ pub fn send_drag_synthesized(
         steps,
         button,
         modifiers,
-        false,
+        DragMode::NonActivating,
     )
 }
 
 /// SendInput drag for an explicit window-targeted foreground request.
 ///
 /// The drag is coordinate-routed: Windows delivers it to whatever window is
-/// under the pointer. The z-order-only raise used by the desktop path can
-/// silently fail to expose the target, and the whole stroke then lands in the
-/// window covering it. Like [`send_click_synthesized_active_mods`], this path
-/// activates the target instead, and it hit-tests the start point before the
-/// button goes down. When Windows refuses the activation, or another window
+/// under the pointer. The z-order-only raise used by [`send_drag_synthesized`]
+/// can silently fail to expose the target, and the whole stroke then lands in
+/// the window covering it. Like [`send_click_synthesized_active_mods`], this
+/// path activates the target instead, and it hit-tests the start point before
+/// the button goes down. When Windows refuses the activation, or another window
 /// still owns the start point, it returns `foreground_unavailable` without
 /// sending any mouse input. The caller owns any later foreground restore.
 /// `modifiers` are held as in [`send_drag_synthesized`].
@@ -1087,8 +1087,62 @@ pub fn send_drag_synthesized_active(
         steps,
         button,
         modifiers,
-        true,
+        DragMode::Window,
     )
+}
+
+/// Explicit desktop-scope SendInput drag. Keeps the UIPI check on `target`,
+/// skips activation and z-order restacking so open menus and popups stay
+/// intact, and leaves the hardware cursor at the drag endpoint.
+#[allow(clippy::too_many_arguments)]
+pub fn send_drag_synthesized_desktop(
+    target: u64,
+    sx_from: i32,
+    sy_from: i32,
+    sx_to: i32,
+    sy_to: i32,
+    duration_ms: u64,
+    steps: usize,
+    button: &str,
+    modifiers: &[&str],
+) -> Result<()> {
+    send_drag_synthesized_impl(
+        target,
+        sx_from,
+        sy_from,
+        sx_to,
+        sy_to,
+        duration_ms,
+        steps,
+        button,
+        modifiers,
+        DragMode::Desktop,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    NonActivating,
+    Window,
+    Desktop,
+}
+
+impl DragMode {
+    const fn activates(self) -> bool {
+        matches!(self, Self::Window)
+    }
+
+    const fn restacks(self) -> bool {
+        matches!(self, Self::NonActivating)
+    }
+
+    const fn uses_focus_worker(self) -> bool {
+        !matches!(self, Self::Desktop)
+    }
+
+    const fn restores_cursor(self) -> bool {
+        !matches!(self, Self::Desktop)
+    }
 }
 
 /// How long the active drag waits for the activated target to own its start
@@ -1107,8 +1161,12 @@ fn send_drag_synthesized_impl(
     steps: usize,
     button: &str,
     modifiers: &[&str],
-    activate: bool,
+    mode: DragMode,
 ) -> Result<()> {
+    // Desktop drags let Windows route the screen coordinates without changing
+    // focus or z-order first, matching ClickMode::Desktop.
+    let activate = mode.activates();
+    let restack = mode.restacks();
     let target = HWND(target as *mut _);
     if target.0.is_null() {
         bail!("invalid target hwnd");
@@ -1160,11 +1218,16 @@ fn send_drag_synthesized_impl(
 
     unsafe {
         let prev_fg = GetForegroundWindow();
-        let prev_cursor = saved_cursor();
+        let prev_cursor = if mode.restores_cursor() {
+            saved_cursor()
+        } else {
+            None
+        };
+        // Only a non-activating send raises the target above other windows.
         let was_topmost =
-            !activate && (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
+            restack && (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
         let restore = |released: bool| {
-            if !activate {
+            if restack {
                 restore_order(target, prev_fg, was_topmost);
             }
             // Moving while the button might still be down continues the drag.
@@ -1173,14 +1236,16 @@ fn send_drag_synthesized_impl(
             }
         };
 
-        let _worker = crate::focus::pointer(target, prev_fg, activate)?;
+        let _worker = if mode.uses_focus_worker() {
+            Some(crate::focus::pointer(target, prev_fg, activate)?)
+        } else {
+            None
+        };
         let dispatch = cua_driver_core::desktop_state::Dispatch::current();
         dispatch.admit()?;
-        let noactivate = if activate {
-            None
-        } else {
+        let noactivate = if restack {
             // Lock-free z-order raise (no focus steal) so the coordinate-routed
-            // drag lands on the target — same technique as send_click_synthesized.
+            // drag lands on the target -- same technique as send_click_synthesized.
             // SetForegroundWindow is lock-denied without UIAccess and isn't needed
             // for pointer input; NoActivateGuard keeps the press from activating it.
             let guard = crate::input::NoActivateGuard::arm(target);
@@ -1194,6 +1259,8 @@ fn send_drag_synthesized_impl(
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             );
             Some(guard)
+        } else {
+            None
         };
 
         // A coordinate-routed press goes to whichever window owns the start
@@ -1313,7 +1380,7 @@ fn send_drag_synthesized_impl(
         // the button release still sees the modifiers held. Then release them
         // and restore z-order (demote target, restack user's window — no
         // activation) and the cursor.
-        if !mod_ups.is_empty() || prev_cursor.is_some() || !activate {
+        if !mod_ups.is_empty() || prev_cursor.is_some() || restack {
             sleep(Duration::from_millis(40));
         }
         let modifiers_released = release_modifiers();
@@ -1579,6 +1646,35 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
         return None; // timed out / hung target: fail open, post as before
     }
     classify_nc_move_resize_hit(result as isize)
+}
+
+#[cfg(test)]
+mod drag_mode_tests {
+    use super::DragMode;
+
+    #[test]
+    fn non_activating_restacks_without_activating() {
+        assert!(!DragMode::NonActivating.activates());
+        assert!(DragMode::NonActivating.restacks());
+        assert!(DragMode::NonActivating.uses_focus_worker());
+        assert!(DragMode::NonActivating.restores_cursor());
+    }
+
+    #[test]
+    fn window_activates_without_restacking() {
+        assert!(DragMode::Window.activates());
+        assert!(!DragMode::Window.restacks());
+        assert!(DragMode::Window.uses_focus_worker());
+        assert!(DragMode::Window.restores_cursor());
+    }
+
+    #[test]
+    fn desktop_skips_activation_restacking_focus_worker_and_cursor_restore() {
+        assert!(!DragMode::Desktop.activates());
+        assert!(!DragMode::Desktop.restacks());
+        assert!(!DragMode::Desktop.uses_focus_worker());
+        assert!(!DragMode::Desktop.restores_cursor());
+    }
 }
 
 #[cfg(test)]

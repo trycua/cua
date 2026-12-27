@@ -343,6 +343,7 @@ fn gesture_tool_error(tool: &str, result: &ToolResult) -> ProviderError {
         Some("background_unavailable" | "would_require_activation") => {
             ProviderErrorCode::WouldRequireActivation
         }
+        Some("foreground_unavailable") => ProviderErrorCode::TargetUnavailable,
         _ => ProviderErrorCode::DeliveryFailed,
     };
     ProviderError::new(code, format!("{tool}: {}", tool_result_text(result)))
@@ -3033,6 +3034,43 @@ mod tests {
             .with_structured(serde_json::json!({"code":"background_uipi_blocked"}));
         let error = gesture_tool_error("click", &result);
         assert_eq!(error.code, ProviderErrorCode::DeliveryFailed);
+    }
+
+    #[test]
+    fn gesture_tools_preserve_would_require_activation_code() {
+        let result = ToolResult::error("target requires activation")
+            .with_structured(serde_json::json!({"code":"would_require_activation"}));
+        let error = gesture_tool_error("click", &result);
+        assert_eq!(error.code, ProviderErrorCode::WouldRequireActivation);
+        assert_eq!(error.message, "click: target requires activation");
+    }
+
+    #[test]
+    fn gesture_tools_map_foreground_unavailable_to_target_unavailable() {
+        let result = ToolResult::error("foreground_unavailable: drag start is covered")
+            .with_structured(serde_json::json!({"code":"foreground_unavailable"}));
+        let error = gesture_tool_error("drag", &result);
+        assert_eq!(error.code, ProviderErrorCode::TargetUnavailable);
+        assert_eq!(
+            error.message,
+            "drag: foreground_unavailable: drag start is covered"
+        );
+    }
+
+    #[test]
+    fn gesture_tools_default_unknown_or_missing_codes_to_delivery_failed() {
+        let missing = ToolResult::error("input delivery failed");
+        assert_eq!(
+            gesture_tool_error("click", &missing).code,
+            ProviderErrorCode::DeliveryFailed
+        );
+
+        let unknown = ToolResult::error("unexpected")
+            .with_structured(serde_json::json!({"code":"foreground_changed"}));
+        assert_eq!(
+            gesture_tool_error("click", &unknown).code,
+            ProviderErrorCode::DeliveryFailed
+        );
     }
 
     #[test]

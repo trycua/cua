@@ -589,6 +589,43 @@ struct InputJob {
     done: tokio::sync::oneshot::Sender<()>,
 }
 
+/// Maximum number of scalar values kept from a dispatch rejection message in
+/// host logs (the full message still goes back to the viewer).
+const MAX_REJECTION_LOG_CHARS: usize = 256;
+
+/// Keep logged rejection diagnostics single-line, free of control characters,
+/// and bounded in length without altering the message sent back to the viewer.
+fn sanitize_rejection_message(message: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for ch in message.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if chars > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        let needed = usize::from(pending_space) + 1;
+        if chars + needed > MAX_REJECTION_LOG_CHARS {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            chars += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Deliver one batch through its lease and build its acknowledgement.
 async fn run_input_job(
     session_id: &WindowSessionId,
@@ -601,8 +638,13 @@ async fn run_input_job(
     let started = Instant::now();
     let events = batch.events.len() as u64;
     let nack = |code: ActionErrorCode, message: String| {
-        tracing::warn!(target: "cua_spacesd_client::host_input", ?code,
-            "viewer input dispatch rejected");
+        let reason = sanitize_rejection_message(&message);
+        tracing::warn!(
+            target: "cua_spacesd_client::host_input",
+            ?code,
+            %reason,
+            "viewer input dispatch rejected"
+        );
         ServerMessage::InteractiveInputAcknowledgement(InteractiveInputAcknowledgement {
             session_id: session_id.clone(),
             through_sequence: through,
@@ -1274,5 +1316,186 @@ fn contains_native_key(value: &cua_media_protocol::Value) -> bool {
         }),
         cua_media_protocol::Value::Array(values) => values.iter().any(contains_native_key),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod rejection_log_tests {
+    use std::fmt;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    use cua_media_protocol::v2::ServerMessage;
+    use cua_media_protocol::{ActionErrorCode, InteractiveInputBatch, WindowSessionId};
+    use cua_spacesd_provider_api::{
+        InteractiveInputLease, InteractiveInputOutcome, ProviderError, ProviderErrorCode,
+    };
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
+    use super::{run_input_job, sanitize_rejection_message, MAX_REJECTION_LOG_CHARS};
+    use crate::input_activity::InputActivity;
+
+    #[test]
+    fn sanitize_keeps_plain_messages_and_collapses_control_characters() {
+        assert_eq!(
+            sanitize_rejection_message("drag: foreground_unavailable: start covered"),
+            "drag: foreground_unavailable: start covered"
+        );
+        assert_eq!(
+            sanitize_rejection_message("  line1\r\nline2\t\x1b[31mred\0\x7f\u{0085}end  "),
+            "line1 line2 [31mred end"
+        );
+        assert_eq!(sanitize_rejection_message("   \r\n\t  "), "");
+    }
+
+    #[test]
+    fn sanitize_bounds_length_at_scalar_boundaries() {
+        let exact = "a".repeat(MAX_REJECTION_LOG_CHARS);
+        assert_eq!(sanitize_rejection_message(&exact), exact);
+        assert_eq!(sanitize_rejection_message(&format!("{exact}  \r\n")), exact);
+
+        let over = "a".repeat(MAX_REJECTION_LOG_CHARS + 1);
+        assert_eq!(sanitize_rejection_message(&over), format!("{exact}..."));
+
+        let space_before_cut = format!("{} b", "a".repeat(MAX_REJECTION_LOG_CHARS - 1));
+        assert_eq!(
+            sanitize_rejection_message(&space_before_cut),
+            format!("{}...", "a".repeat(MAX_REJECTION_LOG_CHARS - 1))
+        );
+
+        let multibyte = "\u{00e9}".repeat(MAX_REJECTION_LOG_CHARS + 5);
+        assert_eq!(
+            sanitize_rejection_message(&multibyte),
+            format!("{}...", "\u{00e9}".repeat(MAX_REJECTION_LOG_CHARS))
+        );
+    }
+
+    struct RejectingLease(ProviderError);
+
+    impl InteractiveInputLease for RejectingLease {
+        fn dispatch(
+            &self,
+            _batch: &InteractiveInputBatch,
+        ) -> Result<InteractiveInputOutcome, ProviderError> {
+            Err(self.0.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct FieldCollector {
+        code: Option<String>,
+        reason: Option<String>,
+        message: Option<String>,
+    }
+
+    impl Visit for FieldCollector {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            let formatted = format!("{value:?}");
+            match field.name() {
+                "code" => self.code = Some(formatted),
+                "reason" => self.reason = Some(formatted),
+                "message" => self.message = Some(formatted),
+                _ => {}
+            }
+        }
+    }
+
+    struct RecordedEvent {
+        target: String,
+        fields: FieldCollector,
+    }
+
+    #[derive(Default)]
+    struct RecordingSubscriber {
+        events: Arc<Mutex<Vec<RecordedEvent>>>,
+    }
+
+    impl Subscriber for RecordingSubscriber {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::always()
+        }
+
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = FieldCollector::default();
+            event.record(&mut fields);
+            self.events.lock().unwrap().push(RecordedEvent {
+                target: event.metadata().target().to_owned(),
+                fields,
+            });
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[test]
+    fn run_input_job_logs_sanitized_reason_and_returns_full_message() {
+        let raw_message = format!("drag:\r\n{}TAIL", "x".repeat(MAX_REJECTION_LOG_CHARS));
+        let lease = Arc::new(RejectingLease(ProviderError::new(
+            ProviderErrorCode::TargetUnavailable,
+            raw_message.clone(),
+        )));
+        let session_id = WindowSessionId("sess-1".into());
+        let batch = InteractiveInputBatch {
+            session_id: session_id.clone(),
+            first_sequence: 1,
+            events: Vec::new(),
+        };
+        let announced = InputActivity::new().announce("viewer-1");
+        let dispatched = AtomicU64::new(0);
+        let subscriber = RecordingSubscriber::default();
+        let events = subscriber.events.clone();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let reply = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(run_input_job(
+                &session_id,
+                lease,
+                batch,
+                1,
+                announced,
+                &dispatched,
+            ))
+        });
+
+        let ServerMessage::InteractiveInputAcknowledgement(ack) = reply else {
+            panic!("expected interactive input acknowledgement");
+        };
+        assert!(!ack.delivered);
+        let error = ack.error.expect("action error");
+        assert_eq!(error.code, ActionErrorCode::WindowUnavailable);
+        assert_eq!(error.message, raw_message);
+
+        let recorded = events.lock().unwrap();
+        let logged = recorded
+            .iter()
+            .find(|event| {
+                event.target == "cua_spacesd_client::host_input"
+                    && event.fields.message.as_deref() == Some("viewer input dispatch rejected")
+            })
+            .expect("expected viewer input dispatch rejected event");
+        assert_eq!(logged.fields.code.as_deref(), Some("WindowUnavailable"));
+        assert_eq!(
+            logged.fields.reason,
+            Some(sanitize_rejection_message(&raw_message))
+        );
     }
 }

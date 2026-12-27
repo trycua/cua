@@ -87,7 +87,7 @@ impl Native {
         // nothing.
         let overlay = self.state.cursor_overlay_available;
         let ratio = super::screenshot_scale(&self.state, call, pid, Some(wid))?;
-        let frame = super::px_frame::resolve_or_refuse(pid, wid).await?;
+        let (frame, _) = super::px_frame::resolve_or_refuse(pid, wid).await?;
         let ((screen_x, screen_y), local) = frame.to_screen(x * ratio, y * ratio);
         super::px_frame::refuse_outside("hover", wid, local, &frame.bounds)?;
         let cursor_id = super::cursor_tools::resolve_cursor_key(call);

@@ -8,11 +8,10 @@
 
 use cua_driver_core::{
     capture_runtime::{
-        CaptureActionError, CaptureActionRequest, CaptureIdParseError, CapturePublication,
-        CaptureService, CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions,
-        ScreenshotToActionTransform,
+        CaptureActionError, CaptureActionRequest, CaptureIdParseError, CaptureService,
+        CaptureTarget, NativeActionDimensions,
     },
-    os_backend::{FrameSize, Refusal, WindowTarget},
+    os_backend::Refusal,
 };
 use std::sync::Arc;
 
@@ -25,73 +24,8 @@ impl MacCaptureBindings {
         Self { service }
     }
 
-    pub(super) fn publish_window(
-        &self,
-        call: &cua_driver_core::call::Call,
-        window: WindowTarget,
-        png_bytes: Vec<u8>,
-        size: FrameSize,
-    ) -> Result<String, Refusal> {
-        let target = CaptureTarget::Window {
-            pid: window.pid.0,
-            window_id: window.window.0,
-        };
-        self.publish(call, target, png_bytes, size.delivered, size.original)
-            .map_err(|NotPublished { code, error }| {
-                Refusal::other(
-                    code,
-                    capture_error_message(error),
-                    serde_json::json!({ "effect": "refused" }),
-                )
-            })
-    }
-
-    pub(super) fn publish_desktop(
-        &self,
-        call: &cua_driver_core::call::Call,
-        png_bytes: Vec<u8>,
-        encoded_dimensions: (u32, u32),
-        native_dimensions: (u32, u32),
-    ) -> Result<String, Refusal> {
-        self.publish(
-            call,
-            CaptureTarget::PrimaryDesktop,
-            png_bytes,
-            encoded_dimensions,
-            native_dimensions,
-        )
-        .map_err(|NotPublished { code, error }| capture_error(code, error))
-    }
-
-    fn publish(
-        &self,
-        call: &cua_driver_core::call::Call,
-        target: CaptureTarget,
-        png_bytes: Vec<u8>,
-        encoded_dimensions: (u32, u32),
-        native_dimensions: (u32, u32),
-    ) -> Result<String, NotPublished> {
-        let binding = self
-            .service
-            .session_binding(call.session())
-            .map_err(|error| NotPublished::new("capture_binding_failed", error))?;
-        let encoded = EncodedScreenshotDimensions::new(encoded_dimensions.0, encoded_dimensions.1)
-            .map_err(|error| NotPublished::new("capture_publication_failed", error))?;
-        let native = NativeActionDimensions::new(native_dimensions.0, native_dimensions.1)
-            .map_err(|error| NotPublished::new("capture_publication_failed", error))?;
-        let transform = scale_transform(encoded_dimensions, native_dimensions)?;
-        self.service
-            .publish(CapturePublication {
-                png_bytes,
-                target,
-                encoded_dimensions: encoded,
-                native_action_dimensions: native,
-                screenshot_to_action: transform,
-                session_id: Arc::<str>::from(binding.session_id()),
-                session_generation: binding.session_generation(),
-            })
-            .map(|capture_id| capture_id.to_string())
-            .map_err(|error| NotPublished::new("capture_publication_failed", error))
+    pub(super) fn service(&self) -> &CaptureService {
+        &self.service
     }
 
     pub(super) fn admit_window_click(
@@ -180,41 +114,6 @@ impl MacCaptureBindings {
     }
 }
 
-/// Why a capture was not registered.
-#[derive(Debug)]
-struct NotPublished {
-    code: &'static str,
-    error: String,
-}
-
-impl NotPublished {
-    fn new(code: &'static str, error: impl std::fmt::Display) -> Self {
-        let error = error.to_string();
-        Self { code, error }
-    }
-}
-
-fn scale_transform(
-    encoded: (u32, u32),
-    native: (u32, u32),
-) -> Result<ScreenshotToActionTransform, NotPublished> {
-    if encoded.0 == 0 || encoded.1 == 0 || native.0 == 0 || native.1 == 0 {
-        return Err(NotPublished::new(
-            "capture_publication_failed",
-            "capture dimensions must be non-zero",
-        ));
-    }
-    ScreenshotToActionTransform::new(
-        f64::from(native.0) / f64::from(encoded.0),
-        0.0,
-        0.0,
-        f64::from(native.1) / f64::from(encoded.1),
-        0.0,
-        0.0,
-    )
-    .map_err(|error| NotPublished::new("capture_publication_failed", error))
-}
-
 fn admission_refusal(error: CaptureActionError) -> Refusal {
     let Some(hint) = error.session_hint() else {
         return capture_error(error.wire_code(), error);
@@ -255,6 +154,20 @@ mod tests {
         bytes.into_inner()
     }
 
+    fn publish(
+        bindings: &MacCaptureBindings,
+        call: &cua_driver_core::call::Call,
+        target: CaptureTarget,
+        encoded: (u32, u32),
+        native: (u32, u32),
+    ) -> String {
+        let png = png(encoded.0, encoded.1);
+        let service = bindings.service();
+        service
+            .register(call.session(), target, png, encoded, native)
+            .unwrap()
+    }
+
     fn admit_desktop(
         bindings: &MacCaptureBindings,
         capture_id: &str,
@@ -293,50 +206,17 @@ mod tests {
     }
 
     #[test]
-    fn resize_transform_preserves_fractional_coordinate_mapping() {
-        let transform = scale_transform((800, 451), (1600, 902)).unwrap();
-        assert_eq!(transform.apply(123.25, 17.75), (246.5, 35.5));
-    }
-
-    #[test]
-    fn independent_axes_preserve_rounded_png_dimensions() {
-        let transform = scale_transform((801, 450), (1600, 900)).unwrap();
-        let (x, y) = transform.apply(800.0, 449.0);
-        assert!((x - 1598.0024968789014).abs() < 1e-9);
-        assert_eq!(y, 898.0);
-    }
-
-    #[test]
-    fn zero_sized_capture_is_refused() {
-        let error = scale_transform((0, 100), (100, 100)).unwrap_err();
-        assert_eq!(error.code, "capture_publication_failed");
-    }
-
-    #[test]
-    fn publication_retains_exact_png_and_content_digest() {
-        let service = Arc::new(CaptureService::default());
-        let bindings = MacCaptureBindings::new(service.clone());
-        let args = args("digest-session");
-        let png = png(2, 2);
-        let capture_id = bindings
-            .publish_desktop(&args, png.clone(), (2, 2), (2, 2))
-            .unwrap();
-        let binding = service.session_binding(args.session()).unwrap();
-        let capture = service
-            .read_for_perception(capture_id.parse().unwrap(), &binding)
-            .unwrap();
-        assert_eq!(&*capture.png_bytes(), png.as_slice());
-        assert_eq!(capture.digest().hex().len(), 64);
-    }
-
-    #[test]
     fn mismatch_and_invalid_coordinate_refuse_without_consuming_or_dispatching() {
         let service = Arc::new(CaptureService::default());
         let bindings = MacCaptureBindings::new(service);
         let args = args("click-session");
-        let capture_id = bindings
-            .publish_desktop(&args, png(4, 4), (4, 4), (2, 2))
-            .unwrap();
+        let capture_id = publish(
+            &bindings,
+            &args,
+            CaptureTarget::PrimaryDesktop,
+            (4, 4),
+            (2, 2),
+        );
         let mut dispatched = false;
         let mismatch = admit_window(&bindings, &capture_id, &args, (1, 1), 1.0, 1.0, (2, 2));
         if mismatch.is_ok() {
@@ -371,9 +251,13 @@ mod tests {
         let service = Arc::new(CaptureService::default());
         let bindings = MacCaptureBindings::new(service);
         let owner = args("owner-session");
-        let capture_id = bindings
-            .publish_desktop(&owner, png(2, 2), (2, 2), (2, 2))
-            .unwrap();
+        let capture_id = publish(
+            &bindings,
+            &owner,
+            CaptureTarget::PrimaryDesktop,
+            (2, 2),
+            (2, 2),
+        );
         let error = admit_desktop(
             &bindings,
             &capture_id,
@@ -396,9 +280,13 @@ mod tests {
         let service = Arc::new(CaptureService::default());
         let bindings = MacCaptureBindings::new(service);
         let args = args("retired-session");
-        let capture_id = bindings
-            .publish_desktop(&args, png(2, 2), (2, 2), (2, 2))
-            .unwrap();
+        let capture_id = publish(
+            &bindings,
+            &args,
+            CaptureTarget::PrimaryDesktop,
+            (2, 2),
+            (2, 2),
+        );
         bindings.retire_session("retired-session");
         let error = admit_desktop(&bindings, &capture_id, &args, 1.0, 1.0, (2, 2)).unwrap_err();
         let structured = error.fields();
@@ -414,17 +302,16 @@ mod tests {
         let service = Arc::new(CaptureService::default());
         let bindings = MacCaptureBindings::new(service.clone());
         let args = args("resize-session");
-        let capture_id = bindings
-            .publish_window(
-                &args,
-                WindowTarget::new(8, 13),
-                png(4, 3),
-                FrameSize {
-                    delivered: (4, 3),
-                    original: (8, 6),
-                },
-            )
-            .unwrap();
+        let capture_id = publish(
+            &bindings,
+            &args,
+            CaptureTarget::Window {
+                pid: 8,
+                window_id: 13,
+            },
+            (4, 3),
+            (8, 6),
+        );
         let mut dispatches = 0;
         let refusal = admit_window(&bindings, &capture_id, &args, (8, 13), 1.25, 1.5, (9, 6));
         if refusal.is_ok() {

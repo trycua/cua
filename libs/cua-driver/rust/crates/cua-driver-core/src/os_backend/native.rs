@@ -14,6 +14,9 @@ use std::time::Duration;
 pub struct OsCapabilities {
     /// A background window drag can run beside other input.
     pub independent_drag: bool,
+    /// Pixel input goes to whichever window has the focus, so it reaches no
+    /// other one in the background.
+    pub pixels_need_focus: bool,
 }
 
 /// One top-level window.
@@ -198,4 +201,10 @@ pub struct RawCapture {
 /// so a step that takes one cannot run on a window nobody checked.
 pub trait Verified: Send + Sync + 'static {
     fn target(&self) -> WindowTarget;
+
+    /// Which run of the process this is, where apps build their tree only
+    /// once it is asked for. Their first walk gets longer.
+    fn process_instance(&self) -> Option<u64> {
+        None
+    }
 }

@@ -72,7 +72,6 @@ fn edge(args: &Value, key: &str, default: u32) -> Result<u32, String> {
 /// The displays each session created, removed when it ends.
 static OWNED: LazyLock<SessionResources<u32>> = LazyLock::new(|| {
     SessionResources::new(|id| {
-        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let _ = virtual_display::remove(id);
     })
 });
@@ -81,7 +80,6 @@ pub(super) async fn agent_display(args: Value) -> Result<Answer, Refusal> {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     match action {
         "create" => {
-            let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
             let (width, height) = match (edge(&args, "width", 1920), edge(&args, "height", 1080)) {
                 (Ok(w), Ok(h)) => (w, h),
                 (Err(e), _) | (_, Err(e)) => return Err(Refusal::failed(e)),
@@ -122,7 +120,6 @@ pub(super) async fn agent_display(args: Value) -> Result<Answer, Refusal> {
             Ok(Answer::new(text, json!({ "displays": displays })))
         }
         "remove" => {
-            let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
             match args
                 .get("display_id")
                 .and_then(Value::as_u64)

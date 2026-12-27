@@ -113,7 +113,7 @@ unsafe fn run_appkit() {
     let _: bool = msg_send![app, setActivationPolicy: 2i64];
     let _: () = msg_send![app, finishLaunching];
 
-    crate::capture::ensure_display_reconfiguration_callback();
+    crate::os::screen::watch_displays();
     OVERLAY.start(AppKitSurface::open);
     observe_desktop();
     let _main_loop = crate::ax::main_thread::enter_main_loop();
@@ -229,7 +229,7 @@ struct AppKitSurface {
 
 impl AppKitSurface {
     fn open() -> Opened {
-        let generation = crate::capture::display_reconfig_generation();
+        let generation = crate::os::screen::display_changes();
         let displays = displays();
         if displays.is_empty() {
             return Err(OverlayUnavailableReason::NoDisplay);
@@ -302,7 +302,7 @@ impl AppKitSurface {
         }
         self.stacked.1 = Instant::now();
         let own = window_ids();
-        let windows = crate::windows::visible_windows_without_spaces();
+        let windows = crate::windows::visible_windows();
         let others: Vec<WindowInfo> = windows
             .iter()
             .filter(|window| !own.contains(&window.window_id))
@@ -430,7 +430,7 @@ impl AppKitSurface {
 
 impl OverlaySurface for AppKitSurface {
     fn sync_displays(&mut self) -> Result<Vec<Display>, SurfaceLost> {
-        let generation = crate::capture::display_reconfig_generation();
+        let generation = crate::os::screen::display_changes();
         let current = displays();
         let known = |surface: &Self| {
             surface

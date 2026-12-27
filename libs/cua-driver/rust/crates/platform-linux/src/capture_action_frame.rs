@@ -2,102 +2,11 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_core::capture_runtime::{
-    CaptureActionRequest, CapturePublication, CaptureService, CaptureTarget,
-    EncodedScreenshotDimensions, NativeActionDimensions, ScreenshotToActionTransform,
+    CaptureActionRequest, CaptureService, CaptureTarget, NativeActionDimensions,
 };
 
 fn window_target(pid: u32, window_id: u64) -> CaptureTarget {
     CaptureTarget::Window { pid, window_id }
-}
-
-fn publish(
-    service: &CaptureService,
-    call: &cua_driver_core::call::Call,
-    png_bytes: &[u8],
-    target: CaptureTarget,
-    encoded_dimensions: (u32, u32),
-    native_action_dimensions: (u32, u32),
-    screenshot_to_action: ScreenshotToActionTransform,
-) -> anyhow::Result<String> {
-    #[cfg(target_os = "linux")]
-    crate::interaction::admit_lock(cua_driver_core::screen_lock::LockScope::Capture, None)?;
-    let binding = service.session_binding(call.session())?;
-    let capture_id = service.publish(CapturePublication {
-        png_bytes: png_bytes.to_vec(),
-        target,
-        encoded_dimensions: EncodedScreenshotDimensions::new(
-            encoded_dimensions.0,
-            encoded_dimensions.1,
-        )?,
-        native_action_dimensions: NativeActionDimensions::new(
-            native_action_dimensions.0,
-            native_action_dimensions.1,
-        )?,
-        screenshot_to_action,
-        session_id: binding.session_id().into(),
-        session_generation: binding.session_generation(),
-    })?;
-    Ok(capture_id.to_string())
-}
-
-pub fn publish_window(
-    service: &CaptureService,
-    call: &cua_driver_core::call::Call,
-    png_bytes: &[u8],
-    pid: u32,
-    window_id: u64,
-    encoded_dimensions: (u32, u32),
-    native_action_dimensions: (u32, u32),
-) -> anyhow::Result<String> {
-    publish(
-        service,
-        call,
-        png_bytes,
-        window_target(pid, window_id),
-        encoded_dimensions,
-        native_action_dimensions,
-        scaled_transform(encoded_dimensions, native_action_dimensions)?,
-    )
-}
-
-pub fn publish_desktop(
-    service: &CaptureService,
-    call: &cua_driver_core::call::Call,
-    png_bytes: &[u8],
-    encoded_dimensions: (u32, u32),
-    native_action_dimensions: (u32, u32),
-) -> anyhow::Result<String> {
-    // The desktop screenshot can be downsized below the action frame.
-    publish(
-        service,
-        call,
-        png_bytes,
-        CaptureTarget::PrimaryDesktop,
-        encoded_dimensions,
-        native_action_dimensions,
-        scaled_transform(encoded_dimensions, native_action_dimensions)?,
-    )
-}
-
-/// Screenshot-to-action scaling for a capture encoded at `encoded` pixels of
-/// a `native` action frame. The resizer preserves aspect ratio before rounding
-/// each encoded axis, so both ratios are derived independently: a one-pixel
-/// rounded height must not skew Y coordinates.
-fn scaled_transform(
-    encoded: (u32, u32),
-    native: (u32, u32),
-) -> anyhow::Result<ScreenshotToActionTransform> {
-    anyhow::ensure!(
-        encoded.0 > 0 && encoded.1 > 0,
-        "capture has an empty encoded frame: {}x{}",
-        encoded.0,
-        encoded.1
-    );
-    let scale_x = f64::from(native.0) / f64::from(encoded.0);
-    let scale_y = f64::from(native.1) / f64::from(encoded.1);
-    Ok(ScreenshotToActionTransform::new(
-        scale_x, 0.0, 0.0, scale_y, 0.0, 0.0,
-    )?)
 }
 
 /// Whether admitting a click spends its capture.
@@ -273,7 +182,6 @@ pub fn retire_runtime(service: &CaptureService) {
 mod tests {
     use super::*;
     use cua_driver_core::capture_runtime::admission_error_code;
-    use sha2::{Digest, Sha256};
 
     fn png(width: u32, height: u32, value: u8) -> Vec<u8> {
         let rgba = vec![value; (width * height * 4) as usize];
@@ -283,6 +191,30 @@ mod tests {
 
     fn args(session: &str) -> cua_driver_core::call::Call {
         cua_driver_core::call::Call::parse(&serde_json::json!({"_session_id": session}))
+    }
+
+    fn publish_window(
+        service: &CaptureService,
+        call: &cua_driver_core::call::Call,
+        png: &[u8],
+        pid: u32,
+        window_id: u64,
+        encoded: (u32, u32),
+        native: (u32, u32),
+    ) -> anyhow::Result<String> {
+        let target = window_target(pid, window_id);
+        Ok(service.register(call.session(), target, png.to_vec(), encoded, native)?)
+    }
+
+    fn publish_desktop(
+        service: &CaptureService,
+        call: &cua_driver_core::call::Call,
+        png: &[u8],
+        encoded: (u32, u32),
+        native: (u32, u32),
+    ) -> anyhow::Result<String> {
+        let target = CaptureTarget::PrimaryDesktop;
+        Ok(service.register(call.session(), target, png.to_vec(), encoded, native)?)
     }
 
     fn admit_window(
@@ -324,30 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn window_publication_digests_the_exact_returned_png() {
-        let service = CaptureService::default();
-        let delivered = png(2, 2, 0x41);
-        let id = publish_window(
-            &service,
-            &args("digest"),
-            &delivered,
-            41,
-            99,
-            (2, 2),
-            (4, 4),
-        )
-        .expect("publish window capture");
-        let binding = service.session_binding(args("digest").session()).unwrap();
-        let capture = service
-            .read_for_perception(service.parse_capture_id(&id).unwrap(), &binding)
-            .expect("read published capture");
-
-        assert_eq!(capture.png_bytes().as_ref(), delivered.as_slice());
-        let expected: [u8; 32] = Sha256::digest(&delivered).into();
-        assert_eq!(capture.digest().as_bytes(), &expected);
-    }
-
-    #[test]
     fn target_mismatch_does_not_consume_but_successful_admission_does() {
         let service = CaptureService::default();
         let call_args = args("one-action");
@@ -380,26 +288,6 @@ mod tests {
         service.retire_session(&binding);
 
         assert!(admit_desktop(&service, &call_args, &id, (1.0, 1.0), (3, 2)).is_err());
-    }
-
-    #[test]
-    fn window_transform_preserves_each_rounded_axis() {
-        let service = CaptureService::default();
-        let call_args = args("rounding");
-        let id = publish_window(
-            &service,
-            &call_args,
-            &png(3, 2, 0x33),
-            8,
-            13,
-            (3, 2),
-            (5, 3),
-        )
-        .unwrap();
-
-        let (x, y) = admit_window(&service, &call_args, &id, 8, 13, (1.0, 1.0), (5, 3)).unwrap();
-        assert_eq!(x, 5.0 / 3.0);
-        assert_eq!(y, 3.0 / 2.0);
     }
 
     #[test]
@@ -473,23 +361,6 @@ mod tests {
         assert_eq!(
             admit_desktop(&service, &call_args, &id, (2.0, 1.5), (8, 6)).unwrap(),
             (4.0, 3.0)
-        );
-    }
-
-    #[test]
-    fn desktop_publication_uses_the_post_normalization_bytes() {
-        let service = CaptureService::default();
-        let normalized = png(4, 3, 0x18);
-        let id = publish_desktop(&service, &args("desktop"), &normalized, (4, 3), (4, 3)).unwrap();
-        let binding = service.session_binding(args("desktop").session()).unwrap();
-        let capture = service
-            .read_for_perception(service.parse_capture_id(&id).unwrap(), &binding)
-            .unwrap();
-
-        assert_eq!(capture.png_bytes().as_ref(), normalized.as_slice());
-        assert_eq!(
-            admit_desktop(&service, &args("desktop"), &id, (2.0, 1.0), (4, 3)).unwrap(),
-            (2.0, 1.0)
         );
     }
 

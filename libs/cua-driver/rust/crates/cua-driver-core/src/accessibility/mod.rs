@@ -23,13 +23,18 @@ pub enum Frame {
 }
 
 impl Frame {
-    fn coordinates(&self) -> Option<ElementFrame> {
-        let [x, y, w, h] = match *self {
+    /// `[x, y, width, height]`.
+    pub fn sides(&self) -> [f64; 4] {
+        match *self {
             Self::Pixels(x, y, w, h) => [x.into(), y.into(), w.into(), h.into()],
-            Self::Points(rect) if rect.iter().all(|v| v.is_finite()) => rect,
-            _ => return None,
-        };
-        Some(ElementFrame { x, y, w, h })
+            Self::Points(rect) => rect,
+        }
+    }
+
+    fn coordinates(&self) -> Option<ElementFrame> {
+        let [x, y, w, h] = self.sides();
+        let finite = [x, y, w, h].iter().all(|side| side.is_finite());
+        finite.then_some(ElementFrame { x, y, w, h })
     }
 
     fn json(&self) -> Option<Value> {
@@ -207,6 +212,11 @@ impl<'q> Projection<'q> {
             elements,
             observations: Some(observations),
         }
+    }
+
+    /// Whether the rows are only those a query matched.
+    pub(crate) fn is_filtered(&self) -> bool {
+        self.query.is_some()
     }
 
     pub fn publish(self, out: &mut Value, platform: Platform, markdown: String, complete: bool) {

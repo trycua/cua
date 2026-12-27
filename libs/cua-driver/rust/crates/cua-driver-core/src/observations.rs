@@ -24,6 +24,7 @@ use crate::element_token::{
     ResolvedElement, TokenOwner, LRU_CAP_PER_PID,
 };
 use crate::protocol::ToolResult;
+use crate::walk_budget::cold_start::ColdStartTracker;
 use crate::window_state_view::ViewKey;
 pub use refusal::ObservationRefusal;
 use refusal::{Current, MissingFrame, RowMiss};
@@ -506,6 +507,7 @@ pub struct Observations<S: SnapshotPayload> {
     runtime_scope: String,
     inner: Mutex<State<S>>,
     window_owner: RwLock<Option<WindowOwnerResolver>>,
+    first_reads: Mutex<ColdStartTracker>,
 }
 
 impl<S: SnapshotPayload> Default for Observations<S> {
@@ -520,7 +522,15 @@ impl<S: SnapshotPayload> Observations<S> {
             runtime_scope: current_runtime_scope(),
             inner: Mutex::default(),
             window_owner: RwLock::new(None),
+            first_reads: Mutex::default(),
         }
+    }
+
+    /// Which windows had the longer budget of a first walk.
+    pub(crate) fn first_reads(&self) -> MutexGuard<'_, ColdStartTracker> {
+        self.first_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn state(&self) -> MutexGuard<'_, State<S>> {

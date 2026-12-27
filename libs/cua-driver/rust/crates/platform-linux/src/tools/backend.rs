@@ -2,19 +2,20 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::impl_::ToolState;
-use crate::os::{front, launch, process, screen, windows};
+use crate::os::{front, launch, observe, process, screen, windows};
 use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
+    capture_runtime::CaptureService,
     os_backend::{
         ActivateWindow, Activation, Answer, AppList, Click, CursorCommand, DeliveryOutcome,
-        Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, KillFault,
-        Launch, Launched, Menu, OsBackend, OsCapabilities, Pointer, RawDesktop,
-        RawWindowObservation, Refusal, Scroll, Terminated, Text, WindowInventory, WindowRead,
-        WindowScope, WindowTarget,
+        Display, Drag, FrameReadback, Hover, Input, Key, KillFault, Launch, Launched, Menu,
+        OsBackend, OsCapabilities, PidWindow, Pointer, RawDesktop, RawTree, Refusal, Scroll,
+        ShotRead, ShotRequest, Terminated, Text, TreeWalk, WindowFacts, WindowFault,
+        WindowInventory, WindowScope, WindowTarget,
     },
-    screen_lock::ScreenshotPublish,
+    screen_lock::LockScope,
 };
 use std::sync::Arc;
 
@@ -85,50 +86,37 @@ impl OsBackend for Native {
     async fn set_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
         self.deliver_set_value(input).await
     }
-    const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
-        super::get_window_state::WALK_LIMITS;
-    async fn observe(
-        &self,
-        read: &WindowRead,
-    ) -> Result<RawWindowObservation<Self::Snapshot>, Refusal> {
-        self.observe_window(read).await
+    const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
+    type VerifiedWindow = observe::Window;
+    fn window_of(&self, pid: u32) -> PidWindow {
+        observe::window_of(pid)
     }
-    fn publish_window(
-        &self,
-        call: &cua_driver_core::call::Call,
-        window: WindowTarget,
-        png: Option<Vec<u8>>,
-        size: FrameSize,
-    ) -> Result<ScreenshotPublish<Option<String>>, Refusal> {
-        let service = &self.state.capture_service;
-        super::get_window_state::publish_window(service, call, window, png.as_deref(), size)
+    fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, WindowFault> {
+        observe::verify(target)
     }
-    fn undelivered(
-        &self,
-        _window: WindowTarget,
-        error: anyhow::Error,
-    ) -> Result<FrameFailure, Refusal> {
-        Err(super::get_window_state::capture_error(error))
+    fn walk_tree(&self, window: &observe::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot> {
+        observe::walk(window, walk)
+    }
+    fn capture_window(&self, window: &observe::Window, request: ShotRequest) -> ShotRead {
+        observe::capture(window, request).into()
+    }
+    fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, WindowFault> {
+        Ok(observe::facts(window))
+    }
+    fn is_chromium(&self, window: &observe::Window) -> bool {
+        observe::is_chromium(window)
+    }
+    fn window_image_cap(&self, _session: Option<&str>) -> u32 {
+        self.state.config.read().unwrap().max_image_dimension
+    }
+    fn captures(&self) -> Option<&CaptureService> {
+        Some(&self.state.capture_service)
+    }
+    fn admit_capture(&self) -> anyhow::Result<()> {
+        crate::interaction::admit_lock(LockScope::Capture, None)
     }
     fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
         screen::capture_display()
-    }
-    fn publish_desktop(
-        &self,
-        call: &cua_driver_core::call::Call,
-        png: Vec<u8>,
-        encoded: (u32, u32),
-        native: (u32, u32),
-    ) -> Result<Option<String>, Refusal> {
-        crate::capture_action_frame::publish_desktop(
-            &self.state.capture_service,
-            call,
-            &png,
-            encoded,
-            native,
-        )
-        .map(Some)
-        .map_err(|err| Refusal::failed(format!("Capture error: {err}")))
     }
     fn display(&self) -> Result<Display, Refusal> {
         screen::display()
@@ -163,6 +151,8 @@ impl OsBackend for Native {
             // The native synthetic seat refuses if unavailable. It cannot fall
             // back to primary-seat input after admission.
             independent_drag: crate::wayland::agent_seat::serves_session(),
+            // libei injects to whichever window the compositor focused.
+            pixels_need_focus: crate::wayland::is_wayland(),
         }
     }
 }

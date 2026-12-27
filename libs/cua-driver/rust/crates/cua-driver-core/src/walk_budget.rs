@@ -47,6 +47,8 @@ pub enum WalkStop {
     /// thread is blocked), so the rest of the walk would only wait out one
     /// messaging timeout per node.
     AppUnresponsive,
+    /// A list or table with more children than a walk reads was skipped.
+    HugeContainer,
 }
 
 impl WalkStop {
@@ -56,7 +58,21 @@ impl WalkStop {
             WalkStop::NodeBudget => "node_budget",
             WalkStop::AppLookupTimeout => "app_lookup_timeout",
             WalkStop::AppUnresponsive => "app_unresponsive",
+            WalkStop::HugeContainer => "huge_container",
         }
+    }
+
+    /// The stop that `reason` names.
+    pub fn named(reason: &str) -> Option<Self> {
+        use WalkStop::*;
+        let all = [
+            Timeout,
+            NodeBudget,
+            AppLookupTimeout,
+            AppUnresponsive,
+            HugeContainer,
+        ];
+        all.into_iter().find(|stop| stop.as_str() == reason)
     }
 }
 

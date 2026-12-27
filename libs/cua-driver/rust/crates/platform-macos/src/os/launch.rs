@@ -164,7 +164,7 @@ async fn keep_in_background(
 fn await_windows(pid: i32) -> Vec<WindowRecord> {
     let deadline = Instant::now() + Duration::from_millis(400);
     let listed = desktop().poll(deadline, Duration::from_millis(100), || {
-        let mut found = crate::windows::pid_windows_with_space_snapshot(pid, false).windows;
+        let mut found = crate::windows::listed_windows(Some(pid), false).windows;
         found.retain(|w| w.bounds.width > 1.0 && w.bounds.height > 1.0);
         crate::windows::prefer_layer0(&mut found);
         (!found.is_empty()).then_some(found)

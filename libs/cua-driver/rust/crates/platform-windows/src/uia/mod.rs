@@ -47,6 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub mod fg_bypass;
 pub(crate) mod focused_document;
 pub(crate) mod nav;
+#[cfg(test)]
+mod row_tests;
 pub mod scroll;
 pub mod snapshot;
 mod tooltip;

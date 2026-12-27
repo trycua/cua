@@ -110,7 +110,7 @@ impl KeyFocusNative for WindowServer {
         /// CGWindowLevel of popup menus (`kCGPopUpMenuWindowLevel`).
         const POPUP_MENU_LAYER: i32 = 101;
         // A menu is above the layer-zero windows in the regular list.
-        crate::windows::on_screen_descriptions_shared()
+        crate::windows::on_screen_descriptions()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
     }

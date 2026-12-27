@@ -319,8 +319,6 @@ pub struct ToolState {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
-    pub(crate) cold_start:
-        std::sync::Mutex<cua_driver_core::walk_budget::cold_start::ColdStartTracker>,
     pub config: Arc<RwLock<DriverConfig>>,
     /// Whether this runtime enabled the Linux cursor-overlay renderer.
     pub(crate) cursor_overlay_enabled: bool,
@@ -351,12 +349,9 @@ impl ToolState {
             snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_service,
-            cold_start: std::sync::Mutex::new(
-                cua_driver_core::walk_budget::cold_start::ColdStartTracker::new(),
-            ),
             cursor_overlay_enabled,
             config: Arc::new(RwLock::new(DriverConfig::load(
-                super::get_window_state::WALK_LIMITS,
+                crate::os::observe::WALK_LIMITS,
                 1568,
             ))),
         })
@@ -403,204 +398,6 @@ pub(crate) fn exec_basename(s: &str) -> String {
         return basename.to_ascii_lowercase();
     }
     String::new()
-}
-
-/// Roles a popup's rows carry: menu entries, and the list / tree / table
-/// rows of a combo list, a completer or a chooser popover.
-fn popup_item_role(role: &str) -> bool {
-    let role = role.trim().to_ascii_lowercase();
-    role.contains("menu item")
-        || role == "menu"
-        || role.contains("list item")
-        || role.contains("tree item")
-        || role.contains("table cell")
-        || role == "cell"
-        || role == "item"
-        || role == "option"
-}
-
-/// The entries drawn inside a popup of `width`x`height` (frames are
-/// popup-local here). When an indexed container (Qt exposes the combo list
-/// under the combo box inside the dialog) fills the popup, its subtree is
-/// the popup's content; otherwise the item-role elements inside the box.
-/// Falls back to the input when nothing matches, so a popup that is not a
-/// menu (a GTK popover without its own frame) still returns what the walk
-/// found.
-pub(crate) fn popup_menu_elements(
-    elements: Vec<serde_json::Value>,
-    (origin_x, origin_y): (i32, i32),
-    width: u32,
-    height: u32,
-) -> Vec<serde_json::Value> {
-    // `frame` is in screen coordinates; compare it with the popup's screen
-    // rectangle.
-    let frame_inside = |entry: &serde_json::Value| {
-        let frame = &entry["frame"];
-        let x = frame["x"].as_i64().unwrap_or(i64::MIN) - i64::from(origin_x);
-        let y = frame["y"].as_i64().unwrap_or(i64::MIN) - i64::from(origin_y);
-        frame.is_object()
-            && x >= -2
-            && y >= -2
-            && x + frame["w"].as_i64().unwrap_or(0) <= width as i64 + 2
-            && y + frame["h"].as_i64().unwrap_or(0) <= height as i64 + 2
-    };
-    let role_of =
-        |entry: &serde_json::Value| entry["role"].as_str().unwrap_or("").to_ascii_lowercase();
-    // A container whose frame covers most of the popup: the list behind a
-    // combo box / completer, the menu behind a context menu.
-    let popup_area = u64::from(width) * u64::from(height);
-    let container = elements
-        .iter()
-        .filter(|entry| frame_inside(entry))
-        .filter(|entry| {
-            let role = role_of(entry);
-            matches!(
-                role.as_str(),
-                "list"
-                    | "list box"
-                    | "menu"
-                    | "tree"
-                    | "tree table"
-                    | "table"
-                    | "panel"
-                    | "scroll pane"
-                    | "filler"
-            )
-        })
-        .filter(|entry| {
-            let frame = &entry["frame"];
-            let area = frame["w"].as_u64().unwrap_or(0) * frame["h"].as_u64().unwrap_or(0);
-            popup_area > 0 && area * 10 >= popup_area * 6
-        })
-        .max_by_key(|entry| {
-            let frame = &entry["frame"];
-            frame["w"].as_u64().unwrap_or(0) * frame["h"].as_u64().unwrap_or(0)
-        })
-        .and_then(|entry| entry["element_index"].as_u64());
-    if let Some(container) = container {
-        let parent_of: std::collections::HashMap<u64, u64> = elements
-            .iter()
-            .filter_map(|entry| {
-                Some((
-                    entry["element_index"].as_u64()?,
-                    entry["parent_index"].as_u64()?,
-                ))
-            })
-            .collect();
-        let descends = |mut idx: u64| {
-            for _ in 0..64 {
-                match parent_of.get(&idx) {
-                    Some(parent) if *parent == container => return true,
-                    Some(parent) => idx = *parent,
-                    None => return false,
-                }
-            }
-            false
-        };
-        let subtree: Vec<serde_json::Value> = elements
-            .iter()
-            .filter(|entry| {
-                entry["element_index"]
-                    .as_u64()
-                    .is_some_and(|idx| idx != container && descends(idx))
-            })
-            .cloned()
-            .collect();
-        if !subtree.is_empty() {
-            return subtree;
-        }
-    }
-    let items: Vec<serde_json::Value> = elements
-        .iter()
-        .filter(|entry| popup_item_role(&role_of(entry)) && frame_inside(entry))
-        .cloned()
-        .collect();
-    // A popup is either a menu or a list: when list / tree / table rows are
-    // drawn inside it, menubar entries whose extents happen to fit the box
-    // (Qt reports the main window's menubar items inside a chooser popup's
-    // rectangle) are not its content.
-    let rows: Vec<serde_json::Value> = items
-        .iter()
-        .filter(|entry| !role_of(entry).contains("menu"))
-        .cloned()
-        .collect();
-    if !rows.is_empty() {
-        rows
-    } else if items.is_empty() {
-        elements
-    } else {
-        items
-    }
-}
-
-/// Elements that have a frame (visible, hit-testable on the screenshot)
-/// come first, in walk order; frameless ones follow. A client that caps the
-/// result then still shows the document, toolbar and sidebar controls.
-pub(crate) fn framed_elements_first(elements: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    let (framed, frameless): (Vec<_>, Vec<_>) = elements
-        .into_iter()
-        .partition(|entry| entry.get("frame").is_some());
-    framed.into_iter().chain(frameless).collect()
-}
-
-/// Same-pid windows mapped over a target window: transient dialogs (with
-/// their modality) and override-redirect popups, plus whether any of them
-/// overlaps the target's rectangle (then its own drawable is not what the
-/// user sees).
-#[derive(Default)]
-pub(crate) struct WindowOverlays {
-    pub(crate) dialogs: Vec<serde_json::Value>,
-    pub(crate) popups: Vec<serde_json::Value>,
-    pub(crate) covers_window: bool,
-    pub(crate) window_rect: Option<(i32, i32, u32, u32)>,
-}
-
-impl WindowOverlays {
-    /// One sentence per overlay naming the call that acts on it.
-    pub(crate) fn follow_up(&self, pid: u32) -> Option<String> {
-        let mut parts = Vec::new();
-        for dialog in &self.dialogs {
-            let id = dialog["window_id"].as_u64().unwrap_or(0);
-            let owning_pid = dialog.get("owning_pid").and_then(|v| v.as_u64());
-            parts.push(format!(
-                "dialog \"{}\" (window_id {id}, transient of window {}{}{}) is open over this \
-                 window: call get_window_state(pid={pid}, window_id={id}) to index it and act \
-                 there (pid-only keys go to it).",
-                dialog["title"].as_str().unwrap_or(""),
-                dialog["transient_for"].as_u64().unwrap_or(0),
-                if dialog["modal"].as_bool() == Some(true) {
-                    ", modal"
-                } else {
-                    ""
-                },
-                owning_pid
-                    .map(|owner| format!(
-                        ", owned by a different process pid {owner}, not pid {pid}"
-                    ))
-                    .unwrap_or_default(),
-            ));
-        }
-        for popup in &self.popups {
-            let id = popup["window_id"].as_u64().unwrap_or(0);
-            parts.push(format!(
-                "popup (window_id {id}, bounds x={} y={} {}x{}) is open: call \
-                 get_window_state(pid={pid}, window_id={id}) to index its items and click them \
-                 by element_token.",
-                popup["bounds"]["x"],
-                popup["bounds"]["y"],
-                popup["bounds"]["width"],
-                popup["bounds"]["height"]
-            ));
-        }
-        (!parts.is_empty()).then(|| parts.join(" "))
-    }
-}
-
-pub(crate) fn rects_intersect(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
-    a.0 < b.0 + b.2 as i32
-        && a.0 + a.2 as i32 > b.0
-        && a.1 < b.1 + b.3 as i32
-        && a.1 + a.3 as i32 > b.1
 }
 
 pub(crate) fn chromium_family_program(program: &str) -> bool {
@@ -1408,21 +1205,7 @@ pub(crate) fn parse_mouse_button(name: &str) -> u8 {
 /// same coordinate-free AT-SPI actuation that just no-op'd, so the move there is
 /// to bring the window to the foreground first (`foreground`).
 pub(crate) fn non_ax_escalation() -> (EscalationKind, &'static str) {
-    if crate::wayland::is_wayland() {
-        (
-            EscalationKind::RetryWithForegroundDelivery,
-            "non-AX surface on Wayland: a specific unfocused window can't be \
-             pixel-targeted in the background (libei injects to the compositor's \
-             focus). bring_to_front, then click by pixel off the screenshot \
-             with delivery_mode:\"foreground\".",
-        )
-    } else {
-        (
-            EscalationKind::RetryWithPixelTarget,
-            "non-AX surface — act by pixel (x,y) off the screenshot \
-             in this response (an element px action).",
-        )
-    }
+    cua_driver_core::os_backend::non_ax_escalation(crate::wayland::is_wayland())
 }
 
 /// True when `pid` is a Chromium-based embedder — a Chrome/Chromium browser or
@@ -3634,7 +3417,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         &mut r,
         state.config.clone(),
         None,
-        super::get_window_state::WALK_LIMITS,
+        crate::os::observe::WALK_LIMITS,
         cursor_overlay::settings::SavedCursorDefaults,
         |args| {
             OVERLAY.is_enabled(&resolve_cursor_key(&cua_driver_core::call::Call::parse(
@@ -3774,137 +3557,6 @@ mod background_keyboard_route_tests {
         assert_eq!(wm_chord_kind("f", &m(&["alt"])), None);
         assert_eq!(wm_chord_kind("F4", &m(&[])), None);
         assert_eq!(wm_chord_kind("s", &m(&["ctrl", "shift"])), None);
-    }
-}
-
-#[cfg(test)]
-mod visibility_tests {
-    use super::*;
-
-    #[test]
-    fn framed_elements_lead_and_keep_their_relative_order() {
-        let elements = vec![
-            json!({"element_index": 0, "role": "menu"}),
-            json!({"element_index": 1, "role": "push button", "frame": {"x": 1, "y": 1, "w": 2, "h": 2}}),
-            json!({"element_index": 2, "role": "menu"}),
-            json!({"element_index": 3, "role": "paragraph", "frame": {"x": 1, "y": 9, "w": 2, "h": 2}}),
-        ];
-        let ordered: Vec<u64> = framed_elements_first(elements)
-            .iter()
-            .map(|e| e["element_index"].as_u64().unwrap())
-            .collect();
-        assert_eq!(ordered, vec![1, 3, 0, 2]);
-    }
-
-    #[test]
-    fn a_frameless_popup_returns_only_the_menu_entries_drawn_inside_it() {
-        let elements = vec![
-            json!({"element_index": 1, "role": "push button", "frame": {"x": 5, "y": 5, "w": 20, "h": 20}}),
-            json!({"element_index": 2, "role": "menu item", "label": "Paragraph...", "frame": {"x": 2, "y": 30, "w": 180, "h": 22}}),
-            json!({"element_index": 3, "role": "menu item", "label": "elsewhere", "frame": {"x": 400, "y": 30, "w": 180, "h": 22}}),
-            json!({"element_index": 4, "role": "menu", "label": "Format"}),
-        ];
-        let kept: Vec<u64> = popup_menu_elements(elements.clone(), (0, 0), 200, 400)
-            .iter()
-            .map(|e| e["element_index"].as_u64().unwrap())
-            .collect();
-        assert_eq!(kept, vec![2]);
-        assert_eq!(
-            popup_menu_elements(elements[..1].to_vec(), (0, 0), 200, 400).len(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_combo_popup_returns_the_rows_of_the_list_that_fills_it() {
-        // Qt: the combo list lives under the combo box inside the dialog; the
-        // main window's menubar entries are elsewhere on the screen.
-        let elements = vec![
-            json!({"element_index": 1, "role": "menu", "label": "Audio", "frame": {"x": -600, "y": -300, "w": 50, "h": 20}}),
-            json!({"element_index": 7, "role": "list", "frame": {"x": 1, "y": 1, "w": 198, "h": 118}}),
-            json!({"element_index": 8, "role": "list item", "label": "Desktop", "parent_index": 7, "frame": {"x": 2, "y": 2, "w": 190, "h": 22}}),
-            json!({"element_index": 9, "role": "list item", "label": "user", "parent_index": 7, "frame": {"x": 2, "y": 26, "w": 190, "h": 22}}),
-            json!({"element_index": 12, "role": "push button", "label": "Open", "frame": {"x": 20, "y": 20, "w": 60, "h": 20}}),
-        ];
-        let kept: Vec<u64> = popup_menu_elements(elements, (0, 0), 200, 120)
-            .iter()
-            .map(|e| e["element_index"].as_u64().unwrap())
-            .collect();
-        assert_eq!(kept, vec![8, 9]);
-    }
-
-    #[test]
-    fn a_list_popup_without_an_indexed_container_keeps_its_item_rows_only() {
-        let elements = vec![
-            json!({"element_index": 1, "role": "menu", "label": "Audio", "frame": {"x": 1, "y": 1, "w": 50, "h": 20}}),
-            json!({"element_index": 8, "role": "list item", "label": "Desktop", "frame": {"x": 2, "y": 2, "w": 190, "h": 22}}),
-            json!({"element_index": 9, "role": "tree item", "label": "user", "frame": {"x": 2, "y": 26, "w": 190, "h": 22}}),
-            json!({"element_index": 12, "role": "push button", "label": "Open", "frame": {"x": 20, "y": 20, "w": 60, "h": 20}}),
-        ];
-        let kept: Vec<u64> = popup_menu_elements(elements, (0, 0), 200, 120)
-            .iter()
-            .map(|e| e["element_index"].as_u64().unwrap())
-            .collect();
-        assert_eq!(kept, vec![8, 9]);
-    }
-
-    #[test]
-    fn overlays_name_the_follow_up_call_per_dialog_and_popup() {
-        let overlays = WindowOverlays {
-            dialogs: vec![json!({
-                "window_id": 71, "title": "Position and Size", "transient_for": 3, "modal": true,
-                "bounds": {"x": 100, "y": 100, "width": 400, "height": 300}
-            })],
-            popups: vec![json!({
-                "window_id": 72, "title": "", "pid": 5,
-                "bounds": {"x": 10, "y": 30, "width": 200, "height": 400}
-            })],
-            covers_window: true,
-            window_rect: Some((0, 0, 800, 600)),
-        };
-        let note = overlays.follow_up(5).unwrap();
-        assert!(
-            note.contains(
-                "dialog \"Position and Size\" (window_id 71, transient of window 3, modal)"
-            ),
-            "{note}"
-        );
-        assert!(
-            note.contains("get_window_state(pid=5, window_id=71)"),
-            "{note}"
-        );
-        assert!(
-            note.contains("popup (window_id 72, bounds x=10 y=30 200x400)"),
-            "{note}"
-        );
-        assert!(rects_intersect((0, 0, 800, 600), (100, 100, 400, 300)));
-        assert!(!rects_intersect((0, 0, 800, 600), (800, 0, 10, 10)));
-    }
-
-    #[test]
-    fn a_cross_process_dialog_names_its_real_owning_pid_in_the_follow_up() {
-        // GIMP's "Export Image as JPEG" dialog spawned as a separate process
-        // (owning_pid 999) but is transient-for the target pid (5)'s window.
-        let overlays = WindowOverlays {
-            dialogs: vec![json!({
-                "window_id": 90, "title": "Export Image as JPEG", "transient_for": 10,
-                "modal": false,
-                "bounds": {"x": 0, "y": 0, "width": 300, "height": 200},
-                "owning_pid": 999,
-            })],
-            popups: vec![],
-            covers_window: false,
-            window_rect: Some((0, 0, 800, 600)),
-        };
-        let note = overlays.follow_up(5).unwrap();
-        assert!(
-            note.contains("owned by a different process pid 999, not pid 5"),
-            "{note}"
-        );
-        assert!(
-            note.contains("get_window_state(pid=5, window_id=90)"),
-            "{note}"
-        );
     }
 }
 

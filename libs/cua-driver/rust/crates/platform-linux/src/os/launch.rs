@@ -71,7 +71,7 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
         }
         Err(fault) => Err(Refusal::Launch {
             fault,
-            focus: moved,
+            focus: moved.map(Box::new),
         }),
     }
 }

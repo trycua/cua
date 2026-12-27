@@ -7,6 +7,7 @@
 
 pub(crate) mod front;
 pub(crate) mod launch;
+pub(crate) mod observe;
 pub(crate) mod process;
 pub(crate) mod screen;
 pub(crate) mod windows;

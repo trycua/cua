@@ -5,11 +5,8 @@
 //! callback nor this worker can deliver pixels or grant an action token.
 //! Keep native start/stop, both blocking, off the async runtime.
 
-use super::{
-    build_window_capture_plan, current_window_capture_identity, evict_window_capture_plan,
-    lock_window_plan_cache, WindowCaptureMode,
-};
-use crate::capture_consent::window_stream_consented;
+use super::sck;
+use crate::{capture_consent::window_stream_consented, windows::describe_window};
 use anyhow::{ensure, Context, Result};
 use cua_driver_core::desktop_state::Repaint;
 use screencapturekit::cm::SCFrameStatus;
@@ -17,8 +14,8 @@ use screencapturekit::prelude::{
     CMSampleBuffer, CMSampleBufferExt, CMTime, ErrorHandler, SCStream, SCStreamConfiguration,
     SCStreamOutputType,
 };
-use std::sync::{atomic::Ordering, mpsc, Arc, Once};
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Once};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub struct Surface(SCStream);
@@ -49,19 +46,6 @@ pub fn subscribe(
     objc2::rc::autoreleasepool(|_| start(pid, window, paint, stop, ready)).map(Surface)
 }
 
-fn has_verified_preview(window: u32, pid: i32) -> bool {
-    let mode = WindowCaptureMode::Snapshot;
-    let Ok(identity) = current_window_capture_identity(window, mode) else {
-        return false;
-    };
-    identity.pid == pid
-        && lock_window_plan_cache()
-            .get_cloned_at(&(window, mode), Instant::now())
-            .is_some_and(|plan| {
-                plan.identity == identity && plan.verified_snapshot.load(Ordering::Relaxed)
-            })
-}
-
 fn start(
     pid: u32,
     window: u32,
@@ -73,33 +57,18 @@ fn start(
         crate::permissions::status::screen_recording_granted(),
         "window stream needs Screen Recording permission"
     );
-    let mode = WindowCaptureMode::LiveStream;
-    let identity = current_window_capture_identity(window, mode)?;
-    ensure!(identity.pid == i32::try_from(pid)?, "window owner changed");
-    let consented = || window_stream_consented(|| has_verified_preview(window, identity.pid));
-    ensure!(consented(), "window stream needs direct capture consent");
-    let cached = lock_window_plan_cache().get_cloned_at(&(window, mode), Instant::now());
-    let plan = match cached {
-        Some(plan) if plan.identity == identity => plan,
-        stale => {
-            if let Some(stale) = stale {
-                evict_window_capture_plan(window, mode, &stale);
-            }
-            let built = build_window_capture_plan(window, identity)?;
-            lock_window_plan_cache().insert_at((window, mode), Arc::clone(&built), Instant::now());
-            built
-        }
-    };
+    let seen = describe_window(window).context("WindowServer lists no such window")?;
+    ensure!(seen.pid == i32::try_from(pid)?, "window owner changed");
+    // A capture that completed in this process is proof where the approvals
+    // file cannot be read.
     ensure!(
-        plan.source_rect.is_none(),
-        "live window stream requires desktopIndependentWindow filter"
+        window_stream_consented(|| super::capture_readiness().ready),
+        "window stream needs direct capture consent"
     );
+    let filter = sck::window_filter(&seen)?;
     // A small surface is sufficient. The ordinary SDK still takes the
     // full target image at the requested size after each coalesced repaint.
-    let (w, h) = watch_size(
-        f64::from_bits(identity.width),
-        f64::from_bits(identity.height),
-    )?;
+    let (w, h) = watch_size(seen.bounds.width, seen.bounds.height)?;
     let config = SCStreamConfiguration::new()
         .with_width(w)
         .with_height(h)
@@ -110,7 +79,7 @@ fn start(
         .with_captures_microphone(false);
     let failed = stop.clone();
     let mut stream = SCStream::new_with_delegate(
-        &plan.filter,
+        &filter,
         &config,
         ErrorHandler::new(move |_| {
             let _ = failed.try_send(());
@@ -144,13 +113,8 @@ fn start(
         )
         .context("window stream handler refused")?;
     ensure!(
-        !ready.is_closed() && current_window_capture_identity(window, mode)? == identity,
+        !ready.is_closed() && sck::unchanged(&seen),
         "window subscription expired"
-    );
-    // Building the filter can outlast the preview that allowed this stream.
-    ensure!(
-        consented(),
-        "window preview expired before the stream started"
     );
     stream
         .start_capture()

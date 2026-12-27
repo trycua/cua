@@ -13,6 +13,8 @@
 // here would churn every adapter's call sites for no runtime gain.
 #![allow(clippy::result_large_err)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub mod mcp_skills;
 pub mod mcp_wire;
 
@@ -47,6 +49,19 @@ pub fn embedded_mode() -> bool {
 /// The [`EMBEDDED_ENV`] rule on an already-read value.
 pub fn is_embedded_sentinel(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
+}
+
+static HOST_OWNED_RUNTIME: AtomicBool = AtomicBool::new(false);
+
+/// Say that a host app owns this process without [`embedded_mode`]: the SDK's
+/// private worker, whose cleared environment has no marker.
+pub fn treat_as_host_owned() {
+    HOST_OWNED_RUNTIME.store(true, Ordering::Relaxed);
+}
+
+/// Whether what this process does lands under the identity of a host app.
+pub fn host_owned_runtime() -> bool {
+    embedded_mode() || HOST_OWNED_RUNTIME.load(Ordering::Relaxed)
 }
 
 /// Parent-EOF shutdown is valid only for a directly embedded daemon. Requiring

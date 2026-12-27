@@ -543,16 +543,6 @@ pub(crate) enum ChromiumEnablement {
     Stopped(AxIpcStop),
 }
 
-impl ChromiumEnablement {
-    /// The fail-closed [`AxIpcStop`], if enablement stopped early.
-    pub(crate) fn ipc_stop(self) -> Option<AxIpcStop> {
-        match self {
-            Self::Stopped(stop) => Some(stop),
-            Self::Immediate | Self::Waited | Self::WebContentTimedOut => None,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_chromium_enablement(
     cached: Option<ProcessEnablement>,
@@ -1513,7 +1503,6 @@ mod tests {
         };
         assert_eq!(next_wait, Some(expected_wait));
         assert_eq!(outcome, ChromiumEnablement::WebContentTimedOut);
-        assert_eq!(outcome.ipc_stop(), None);
         assert_eq!(enables.get(), 2, "the opt-in, then one re-assert midway");
         assert!(settles.get() >= 1);
         assert!(clock.get() >= t0 + budget);

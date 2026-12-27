@@ -18,6 +18,8 @@ use cua_driver_core::accessibility::{Frame, Node};
 
 pub mod native;
 pub(crate) use native::Changes;
+#[cfg(test)]
+mod row_tests;
 pub mod snapshot;
 pub use native::ensure_listener_active;
 pub use native::InputMayHaveLanded;
@@ -544,22 +546,6 @@ pub fn unlisted_window_note(pid: u32) -> Option<String> {
     crate::wayland::is_wayland()
         .then(|| process_bridge_reason(pid))
         .flatten()
-}
-
-/// The error for a pid with no window to choose. Blocks, so call it off the
-/// async runtime.
-pub fn no_windows_error(pid: u32) -> String {
-    let note = unlisted_window_note(pid)
-        .filter(|_| crate::wayland::list_windows_dispatch(Some(pid)).is_empty());
-    no_windows_message(pid, note)
-}
-
-fn no_windows_message(pid: u32, note: Option<String>) -> String {
-    let advice = format!("No windows found for pid {pid}. Provide window_id.");
-    match note {
-        Some(note) => format!("{advice} {note}"),
-        None => advice,
-    }
 }
 
 /// Perform the first advertised action on element `idx` within pid's app tree.

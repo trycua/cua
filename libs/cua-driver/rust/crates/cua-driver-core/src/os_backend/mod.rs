@@ -16,6 +16,7 @@ pub use input::{
 mod boundary_guard;
 mod effect;
 mod native;
+mod reading;
 mod refusal;
 mod schema;
 mod types;
@@ -31,32 +32,34 @@ pub use crate::engine::{
         LaunchDetail, LaunchFault, LaunchOwner, LaunchRoute, LaunchSearch, LaunchStep, Launched,
         ShellLookupFault, PERMISSIONS_HOST_REQUEST_ARG,
     },
-    observe::{
-        CapturedFrame, Delivered, FrameFailure, FrameSize, NativeTree, RawFrame, RawTree,
-        RawWindowObservation, Report, WindowRead, WindowView,
-    },
     windows::{menu_refusal, ActivateWindow, FrameReadback, Menu},
 };
-pub use crate::wire::{FocusGuardReport, SameAppWindow};
+pub use crate::wire::{non_ax_escalation, FocusGuardReport, SameAppWindow};
 pub use effect::{wait_for_effect, with_foreground, FeedSignal, Foreground, SignalToken};
 pub use native::{
     AppList, AppNames, DesktopDetail, Display, Distorted, KillFault, Monitor, Monitors,
     OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, Verified,
     WindowDetail, WindowInventory, WindowRecord, WindowScope,
 };
+pub use reading::{
+    backing_scale, AtspiSource, AttemptOutcome, AxEnumeration, AxScope, Extent, FrameMismatch,
+    IntegrityBar, NativeFacts, NativeTree, OpenKind, OpenWindow, PidWindow, RawTree, Renderer,
+    ShotAttempt, ShotBackend, ShotFault, ShotRead, ShotRequest, TreeSource, TreeWalk, WindowFacts,
+    WindowFault, WindowShot,
+};
 pub use refusal::Refusal;
 pub use types::{Answer, DeliveryOutcome, Pid, WindowId, WindowTarget};
 
 use crate::{
     action_record::{ActualDelivery, RequestedDelivery},
+    background_input::{BackgroundAction, BackgroundTargetFacts},
     browser::platform::BrowserPlatform,
-    call::Call,
+    capture_runtime::CaptureService,
     clipboard::{register_clipboard_tools, ClipboardBackend},
     delivery::DeliveryMode,
     engine::{activate, apps, launch, observe, windows},
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
-    screen_lock::ScreenshotPublish,
     security_prompt::PromptInput,
     tool::{ProtectedResourceScopeError, Tool, ToolDef, ToolRegistry},
     tool_args::parse_typed_input,
@@ -67,6 +70,7 @@ use serde_json::Value;
 use std::{
     future::Future,
     sync::{Arc, OnceLock},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,40 +154,58 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     /// Capture the primary display. `cap` lets the OS scale the image down as
     /// it takes it.
     fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal>;
-    /// Register an actionable PNG desktop capture and return its `capture_id`.
-    fn publish_desktop(
-        &self,
-        call: &Call,
-        png: Vec<u8>,
-        encoded: (u32, u32),
-        native: (u32, u32),
-    ) -> Result<Option<String>, Refusal>;
     fn display(&self) -> Result<Display, Refusal>;
     /// `None` when nothing in the session says where the pointer is.
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;
-    /// Read one window. Core encodes the image, records the read and writes
-    /// the response.
-    async fn observe(
+
+    type VerifiedWindow: Verified;
+    /// The window of `pid` that a read without a window id is about.
+    fn window_of(&self, _pid: u32) -> PidWindow {
+        PidWindow::Listed {
+            windows: Vec::new(),
+            note: None,
+        }
+    }
+    /// Prove that the window exists and belongs to the process.
+    fn verify_window(&self, target: WindowTarget) -> Result<Self::VerifiedWindow, WindowFault>;
+    /// Walk the window's accessibility tree within the budget. Runs beside
+    /// [`Self::capture_window`].
+    fn walk_tree(&self, window: &Self::VerifiedWindow, walk: &TreeWalk) -> RawTree<Self::Snapshot>;
+    fn capture_window(&self, window: &Self::VerifiedWindow, request: ShotRequest) -> ShotRead;
+    /// What the window system says of the window now, or why it no longer is
+    /// the one that was read.
+    fn window_facts(&self, window: &Self::VerifiedWindow) -> Result<WindowFacts, WindowFault>;
+    /// Whether Chromium draws the window: its first tree takes longer.
+    fn is_chromium(&self, _window: &Self::VerifiedWindow) -> bool {
+        false
+    }
+    /// The window whose tree holds this one, when the app gives it none of
+    /// its own.
+    fn host_window(&self, _window: &Self::VerifiedWindow) -> Option<WindowId> {
+        None
+    }
+    /// Whether apps publish no windows because the screen is locked.
+    fn screen_locked(&self) -> bool {
+        false
+    }
+    /// What background input to the window would find, read by `deadline`.
+    fn background_facts(
         &self,
-        read: &WindowRead,
-    ) -> Result<RawWindowObservation<Self::Snapshot>, Refusal>;
-    /// Admit an encoded window image before any of it leaves the driver, and
-    /// register `png` as a capture actions may name. `png` is `None` when no
-    /// action may refer to the image.
-    fn publish_window(
-        &self,
-        call: &Call,
-        window: WindowTarget,
-        png: Option<Vec<u8>>,
-        size: FrameSize,
-    ) -> Result<ScreenshotPublish<Option<String>>, Refusal>;
-    /// The outcome of a read whose captured image could not be encoded or
-    /// saved: the failure it reports beside the tree, or the end of the call.
-    fn undelivered(
-        &self,
-        window: WindowTarget,
-        error: anyhow::Error,
-    ) -> Result<FrameFailure, Refusal>;
+        _window: &Self::VerifiedWindow,
+        _deadline: Instant,
+    ) -> Option<(BackgroundTargetFacts, BackgroundAction)> {
+        None
+    }
+    /// The long edge a window image is held to when the call names none; 0
+    /// for no limit.
+    fn window_image_cap(&self, session: Option<&str>) -> u32;
+    /// Where images that actions may name are kept, if this session has it.
+    fn captures(&self) -> Option<&CaptureService>;
+    /// Whether an image may leave the driver now: the screen can lock after
+    /// it was taken.
+    fn admit_capture(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     async fn cursor(&self, command: CursorCommand) -> Result<Answer, Refusal>;
 
     async fn click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal>;
@@ -288,10 +310,7 @@ impl<B: OsBackend> DesktopTool<B> {
             SetCursor => os.cursor(CursorCommand::set(args)?).await?.into(),
             CursorState => os.cursor(CursorCommand::get(&args)?).await?.into(),
             Desktop => observe::desktop(os, args).await?,
-            Window => {
-                let read = WindowRead::parse(&args, B::PLATFORM, B::WALK_LIMITS)?;
-                observe::window(os, read).await?
-            }
+            Window => observe::window::window(os, &args).await?,
             Activate => {
                 let target = ActivateWindow::parse(&args, B::PLATFORM)?;
                 activate::bring_to_front(os, target).await?

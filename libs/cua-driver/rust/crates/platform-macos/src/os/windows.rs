@@ -32,20 +32,16 @@ impl From<&WindowInfo> for WindowRecord {
 }
 
 pub(crate) fn list(scope: WindowScope<'_>) -> WindowInventory {
-    let found = match scope.pid {
-        Some(pid) => {
-            crate::windows::pid_windows_with_space_snapshot(pid as i32, scope.on_screen_only)
-        }
-        None => crate::windows::listed_windows_with_space_snapshot(scope.on_screen_only),
-    };
+    let pid = scope.pid.map(|pid| pid as i32);
+    let found = crate::windows::listed_windows(pid, scope.on_screen_only);
     let mut windows = found.windows;
     // Telling a popup from a window costs a query per window.
     windows.retain(|window| (scope.wanted)(window.pid as u32, &window.app_name));
-    crate::window_kind::classify_with_snapshots(
+    crate::window_kind::classify(
         &mut windows,
         found.current_space_id.is_some(),
-        found.all_descriptions.as_deref(),
-        found.on_screen_descriptions.as_deref(),
+        &found.described,
+        !scope.on_screen_only,
     );
     WindowInventory {
         windows: windows.iter().map(Into::into).collect(),

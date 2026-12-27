@@ -19,9 +19,15 @@ use serde_json::{json, Value};
 mod activate;
 mod focus_guard;
 mod launch;
+mod observe;
 pub(crate) use activate::{activate_fault, activation};
 pub use focus_guard::{FocusGuardReport, SameAppWindow};
 pub(crate) use launch::{launch_fault, launch_refused, launched};
+pub use observe::non_ax_escalation;
+pub(crate) use observe::{
+    focused_row, no_tree, nothing_read, page_pending, pixel_frame_fault, preamble, shot_failure,
+    unanswered_walk, walk, window_facts, window_fault, FrameFailure, Shortfall, Timings,
+};
 
 fn answer(text: impl Into<String>, facts: Value) -> ToolResult {
     let result = ToolResult::text(text);

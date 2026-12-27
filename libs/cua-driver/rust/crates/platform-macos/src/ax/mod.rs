@@ -29,6 +29,8 @@ pub(crate) mod main_thread;
 pub(crate) mod menu_reads;
 pub(crate) mod popup_host;
 pub mod responsiveness;
+#[cfg(test)]
+mod row_tests;
 pub mod snapshot;
 pub mod tree;
 pub(crate) mod web_effect;

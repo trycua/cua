@@ -1,11 +1,58 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{capture::CapturedDisplay, display_awake::DisplayAsleep};
-use core_graphics::display::{CGDisplay, CGDisplayBounds, CGMainDisplayID};
-use cua_driver_core::os_backend::{
-    DesktopDetail, Display, Pointer, PointerSource, RawCapture, RawDesktop, Refusal,
+use crate::display_awake::DisplayAsleep;
+use core_graphics::display::{
+    CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGDisplayRegisterReconfigurationCallback,
+    CGMainDisplayID,
 };
+use cua_driver_core::os_backend::{
+    DesktopDetail, Display, Pointer, PointerSource, RawDesktop, Refusal,
+};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
+
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// How often the displays changed since [`watch_displays`].
+pub(crate) fn display_changes() -> u64 {
+    CHANGES.load(Ordering::Acquire)
+}
+
+unsafe extern "C" fn displays_changed(
+    _display: CGDirectDisplayID,
+    _flags: u32,
+    _user_info: *const libc::c_void,
+) {
+    CHANGES.fetch_add(1, Ordering::AcqRel);
+    crate::input::skylight::invalidate_space_cache();
+    crate::events::note_displays();
+}
+
+/// Have CoreGraphics report display changes; `false` when it does not.
+pub(crate) fn watch_displays() -> bool {
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    crate::session::has_graphic_access()
+        && *REGISTERED.get_or_init(|| {
+            // SAFETY: the callback lives as long as the process, makes no
+            // CoreGraphics call and never reads `user_info`.
+            let status = unsafe {
+                CGDisplayRegisterReconfigurationCallback(displays_changed, std::ptr::null())
+            };
+            if status != 0 {
+                tracing::debug!(status, "display changes will not be reported");
+            }
+            status == 0
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn report_display_change_for_test() {
+    // SAFETY: the callback ignores its arguments.
+    unsafe { displays_changed(1, 0, std::ptr::null()) };
+}
 
 /// The main display in points, and its backing scale. CoreGraphics answers on
 /// any thread; `NSScreen` only on the main one.
@@ -61,20 +108,16 @@ pub(crate) fn pointer() -> Result<Option<Pointer>, Refusal> {
 pub(crate) fn capture_display(cap: u32) -> Result<RawDesktop, Refusal> {
     let (width, height, scale) =
         main_screen_size().ok_or_else(|| Refusal::failed("No main display detected."))?;
-    let (CapturedDisplay { image, native_size }, overlay) =
-        crate::capture::screenshot_display_image_excluding_overlay(cap).map_err(|error| {
-            let said = error.to_string();
-            if error.is::<DisplayAsleep>() {
-                Refusal::DisplayAsleep(said)
-            } else {
-                Refusal::failed(said)
-            }
-        })?;
+    let (capture, overlay) = crate::capture::display_without_overlay(cap).map_err(|error| {
+        let said = error.to_string();
+        if error.is::<DisplayAsleep>() {
+            Refusal::DisplayAsleep(said)
+        } else {
+            Refusal::failed(said)
+        }
+    })?;
     Ok(RawDesktop {
-        capture: RawCapture {
-            image,
-            native: native_size,
-        },
+        capture,
         screen: (width as u32, height as u32),
         scale: Some(scale),
         overlay,

@@ -372,7 +372,7 @@ impl super::backend::Native {
             let ratio = super::screenshot_scale(&self.state, &call, pid, window_id)?;
             cx *= ratio;
             cy *= ratio;
-            let frame = super::px_frame::resolve_or_refuse(pid, wid).await?;
+            let (frame, _) = super::px_frame::resolve_or_refuse(pid, wid).await?;
             let (screen, local) = frame.to_screen(cx, cy);
             Some(Aim::in_window(wid, screen, local))
         } else {

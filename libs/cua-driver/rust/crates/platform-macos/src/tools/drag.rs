@@ -100,7 +100,7 @@ impl super::backend::Native {
         let ratio = super::screenshot_scale(&self.state, &call, pid, window_id)?;
         let [(from_x, from_y), (to_x, to_y)] =
             cua_driver_core::os_backend::scale_points(points, ratio);
-        let frame = super::px_frame::resolve_or_refuse(pid, wid).await?;
+        let (frame, _) = super::px_frame::resolve_or_refuse(pid, wid).await?;
         let [from, to] = [(from_x, from_y), (to_x, to_y)].map(|(x, y)| {
             let (screen, local) = frame.to_screen(x, y);
             Aim::in_window(wid, screen, local)

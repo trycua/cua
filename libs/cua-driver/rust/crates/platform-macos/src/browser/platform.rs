@@ -110,15 +110,15 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         let Ok(target_pid) = i32::try_from(pid) else {
             return Some(Vec::new());
         };
-        let windows = tokio::task::spawn_blocking(move || {
-            crate::windows::pid_layer0_windows_without_spaces(target_pid)
-        })
-        .await
-        .unwrap_or_default();
+        let windows = tokio::task::spawn_blocking(crate::windows::all_descriptions)
+            .await
+            .unwrap_or_default();
         let windows = windows
             .into_iter()
             // Untitled surfaces are popovers and shadows, not browser windows.
-            .filter(|window| window.pid == target_pid && !window.title.trim().is_empty())
+            .filter(|window| {
+                window.pid == target_pid && window.layer == 0 && !window.title.trim().is_empty()
+            })
             .map(|window| NativeWindow {
                 id: window.window_id.into(),
                 title: window.title,

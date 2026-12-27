@@ -528,7 +528,7 @@ impl ToolState {
             snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
             config: Arc::new(RwLock::new(DriverConfig::load(
-                super::get_window_state::WALK_LIMITS,
+                crate::os::observe::WALK_LIMITS,
                 1568,
             ))),
             capture_bridge: capture_service
@@ -901,7 +901,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         &mut r,
         state.config.clone(),
         None,
-        super::get_window_state::WALK_LIMITS,
+        crate::os::observe::WALK_LIMITS,
         cursor_overlay::settings::SavedCursorDefaults,
         |args| {
             let call = cua_driver_core::call::Call::parse(args);

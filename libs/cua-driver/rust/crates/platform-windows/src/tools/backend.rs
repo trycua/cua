@@ -2,18 +2,19 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::impl_::ToolState;
-use crate::os::{front, launch, process, screen, windows};
+use crate::os::{front, launch, observe, process, screen, windows};
 use async_trait::async_trait;
 use cua_driver_contract::{Platform, SetWindowFrameInput};
 use cua_driver_core::{
     browser::platform::BrowserPlatform,
+    capture_runtime::CaptureService,
     os_backend::{
         ActivateWindow, Activation, Answer, AppList, Click, CursorCommand, DeliveryOutcome,
-        Display, Drag, FrameFailure, FrameReadback, FrameSize, Hover, Input, Key, KillFault,
-        Launch, Launched, Menu, OsBackend, Pid, Pointer, RawDesktop, RawWindowObservation, Refusal,
-        Scroll, Terminated, Text, WindowInventory, WindowRead, WindowScope, WindowTarget,
+        Display, Drag, FrameReadback, Hover, Input, Key, KillFault, Launch, Launched, Menu,
+        OsBackend, Pid, Pointer, RawDesktop, RawTree, Refusal, Scroll, ShotRead, ShotRequest,
+        Terminated, Text, TreeWalk, WindowFacts, WindowFault, WindowInventory, WindowScope,
+        WindowTarget,
     },
-    screen_lock::ScreenshotPublish,
 };
 use std::sync::Arc;
 
@@ -81,76 +82,29 @@ impl OsBackend for Native {
     async fn set_value(&self, input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
         self.deliver_set_value(input).await
     }
-    const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
-        super::get_window_state::WALK_LIMITS;
-    async fn observe(
-        &self,
-        read: &WindowRead,
-    ) -> Result<RawWindowObservation<Self::Snapshot>, Refusal> {
-        self.observe_window(read).await
+    const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
+    type VerifiedWindow = observe::Window;
+    fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, WindowFault> {
+        observe::verify(target)
     }
-    fn publish_window(
-        &self,
-        call: &cua_driver_core::call::Call,
-        window: WindowTarget,
-        png: Option<Vec<u8>>,
-        size: FrameSize,
-    ) -> Result<ScreenshotPublish<Option<String>>, Refusal> {
-        let (Some(png), Some(bridge)) = (png, &self.state.capture_bridge) else {
-            return Ok(ScreenshotPublish::Published(None));
-        };
-        let geometry = crate::capture_admission::CaptureGeometry::new(
-            size.delivered.0,
-            size.delivered.1,
-            size.original.0,
-            size.original.1,
-        )
-        .map_err(|error| Refusal::failed(format!("Window capture geometry is invalid: {error}")))?;
-        let target = crate::capture_admission::WindowsCaptureTarget::Window {
-            pid: window.pid.0,
-            window_id: window.window.0,
-        };
-        bridge
-            .publish(call, png, target, geometry)
-            .map(ScreenshotPublish::Published)
-            .map_err(|error| Refusal::failed(format!("Window capture publication failed: {error}")))
+    fn walk_tree(&self, window: &observe::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot> {
+        observe::walk(window, walk)
     }
-    fn undelivered(
-        &self,
-        _window: WindowTarget,
-        error: anyhow::Error,
-    ) -> Result<FrameFailure, Refusal> {
-        Err(Refusal::failed(format!("Error: {error}")))
+    fn capture_window(&self, window: &observe::Window, _request: ShotRequest) -> ShotRead {
+        observe::capture(window).into()
+    }
+    fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, WindowFault> {
+        Ok(observe::facts(window))
+    }
+    fn window_image_cap(&self, _session: Option<&str>) -> u32 {
+        self.state.config.read().unwrap().max_image_dimension
+    }
+    fn captures(&self) -> Option<&CaptureService> {
+        let bridge = self.state.capture_bridge.as_ref()?;
+        Some(bridge.service())
     }
     fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
         Ok(screen::capture_display()?)
-    }
-    fn publish_desktop(
-        &self,
-        call: &cua_driver_core::call::Call,
-        png: Vec<u8>,
-        encoded: (u32, u32),
-        native: (u32, u32),
-    ) -> Result<Option<String>, Refusal> {
-        let Some(bridge) = &self.state.capture_bridge else {
-            return Ok(None);
-        };
-        let geometry = crate::capture_admission::CaptureGeometry::new(
-            encoded.0, encoded.1, native.0, native.1,
-        )
-        .map_err(|error| {
-            Refusal::failed(format!("Desktop capture geometry is invalid: {error}"))
-        })?;
-        bridge
-            .publish(
-                call,
-                png,
-                crate::capture_admission::WindowsCaptureTarget::PrimaryDesktop,
-                geometry,
-            )
-            .map_err(|error| {
-                Refusal::failed(format!("Desktop capture publication failed: {error}"))
-            })
     }
     fn display(&self) -> Result<Display, Refusal> {
         Ok(screen::display())

@@ -19,8 +19,6 @@ mod click;
 #[cfg(target_os = "linux")]
 mod drag;
 #[cfg(target_os = "linux")]
-mod get_window_state;
-#[cfg(target_os = "linux")]
 mod hover;
 #[cfg(target_os = "linux")]
 pub(crate) mod impl_;

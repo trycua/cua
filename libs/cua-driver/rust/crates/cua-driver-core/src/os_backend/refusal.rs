@@ -5,7 +5,7 @@
 //! and the evidence. Core turns it into a tool result, so each reason has one
 //! envelope.
 
-use super::{ActivateFault, FocusGuardReport, KillFault, LaunchFault};
+use super::{ActivateFault, FocusGuardReport, KillFault, LaunchFault, ShotFault, WindowFault};
 use crate::{
     action_record::ActionExecutionRecord,
     observations::ObservationRefusal,
@@ -19,6 +19,16 @@ pub enum Refusal {
     /// The token or screenshot behind the call is not one it can act on.
     #[error(transparent)]
     Stale(#[from] ObservationRefusal),
+    /// The window a read named can't be read.
+    #[error("{}", crate::wire::window_fault(*.target, .fault).0)]
+    Window {
+        /// The pid and the window the call named.
+        target: (u32, Option<u64>),
+        fault: WindowFault,
+    },
+    /// A window-local pixel has no proven place on the screen.
+    #[error("{}", crate::wire::pixel_frame_fault(*.window, .fault).0)]
+    PixelFrame { window: u64, fault: ShotFault },
     /// A process was not ended.
     #[error("{}", crate::wire::kill_fault(*.pid, .fault).0)]
     Kill { pid: u32, fault: KillFault },
@@ -34,7 +44,7 @@ pub enum Refusal {
     Launch {
         fault: LaunchFault,
         /// What the attempt did to the user's focus, where that is watched.
-        focus: Option<FocusGuardReport>,
+        focus: Option<Box<FocusGuardReport>>,
     },
     /// The display is off and would not wake, so there is nothing to capture.
     #[error("{0}")]
@@ -155,6 +165,14 @@ impl From<Refusal> for ToolResult {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Stale(refusal) => refusal.into(),
+            Refusal::Window { target, fault } => {
+                let (message, fields) = crate::wire::window_fault(target, &fault);
+                ToolResult::error(message).with_structured(fields)
+            }
+            Refusal::PixelFrame { window, fault } => {
+                let (message, fields) = crate::wire::pixel_frame_fault(window, &fault);
+                ToolResult::error(message).with_structured(fields)
+            }
             Refusal::Kill { pid, fault } => {
                 let (message, fields) = crate::wire::kill_fault(pid, &fault);
                 ToolResult::error(message).with_structured(fields)
@@ -163,7 +181,9 @@ impl From<Refusal> for ToolResult {
                 let (message, fields) = crate::wire::activate_fault(target, &fault);
                 ToolResult::error(message).with_structured(fields)
             }
-            Refusal::Launch { fault, focus } => crate::wire::launch_refused(&fault, focus.as_ref()),
+            Refusal::Launch { fault, focus } => {
+                crate::wire::launch_refused(&fault, focus.as_deref())
+            }
             Refusal::DisplayAsleep(message) => {
                 let refusal = json!({"code": "display_asleep", "message": message});
                 let fields =

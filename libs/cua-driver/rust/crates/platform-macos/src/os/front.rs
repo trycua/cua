@@ -225,12 +225,8 @@ fn observe_visible_windows(pid: i32) -> usize {
 }
 
 fn observe_off_screen_windows(pid: i32) -> Vec<OffScreenWindow> {
-    let seen = crate::windows::pid_layer0_windows_with_space_snapshot(pid);
-    off_screen_windows(
-        seen.all_descriptions.as_deref().unwrap_or_default(),
-        &seen.windows,
-        pid,
-    )
+    let seen = crate::windows::pid_layer0_windows(pid);
+    off_screen_windows(&seen.described, &seen.windows, pid)
 }
 
 fn off_screen_windows(

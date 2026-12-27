@@ -4462,7 +4462,7 @@ mod admission_tests {
     /// answers every ping. Returns the window and the time of its first read.
     fn busy_client(
         display: &str,
-        answers_ping: bool,
+        answers_to: Option<EventMask>,
         busy: Duration,
     ) -> (Window, std::thread::JoinHandle<Instant>) {
         use x11rb::wrapper::ConnectionExt as _;
@@ -4484,7 +4484,7 @@ mod admission_tests {
                 &CreateWindowAux::new(),
             )
             .unwrap();
-        if answers_ping {
+        if answers_to.is_some() {
             let atom = |name: &[u8]| client.intern_atom(false, name).unwrap().reply();
             let protocols = atom(b"WM_PROTOCOLS").unwrap().atom;
             let ping = atom(b"_NET_WM_PING").unwrap().atom;
@@ -4505,12 +4505,12 @@ mod admission_tests {
             let read_at = Instant::now();
             let until = read_at + Duration::from_millis(400);
             while let Some(event) = event_before(&client, until) {
-                if let x11rb::protocol::Event::ClientMessage(mut pong) = event {
+                if let (x11rb::protocol::Event::ClientMessage(mut pong), Some(mask)) =
+                    (event, answers_to)
+                {
                     pong.response_type = CLIENT_MESSAGE_EVENT;
                     pong.window = root;
-                    client
-                        .send_event(false, root, EventMask::SUBSTRUCTURE_NOTIFY, pong)
-                        .unwrap();
+                    client.send_event(false, root, mask, pong).unwrap();
                     client.flush().unwrap();
                 }
             }
@@ -4565,7 +4565,11 @@ mod admission_tests {
     fn input_counts_as_handled_only_after_a_busy_client_answered() {
         let (_server, display) = private_display();
         let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
-        let (window, answering) = busy_client(&display, true, Duration::from_millis(80));
+        let (window, answering) = busy_client(
+            &display,
+            Some(EventMask::SUBSTRUCTURE_NOTIFY),
+            Duration::from_millis(80),
+        );
         let until = Instant::now() + Duration::from_secs(5);
         assert!(client_handled_input(&conn, window, until));
         let handled_at = Instant::now();
@@ -4576,13 +4580,29 @@ mod admission_tests {
     }
 
     #[test]
+    fn a_ping_answer_sent_the_way_qt_sends_it_is_heard() {
+        let (_server, display) = private_display();
+        let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
+        let (qt, _) = busy_client(
+            &display,
+            Some(EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT),
+            Duration::ZERO,
+        );
+        assert!(ping_client(&conn, Some(qt), Duration::from_millis(300)) == ClientSync::Confirmed);
+    }
+
+    #[test]
     fn input_is_never_called_handled_without_an_answer_in_time() {
         let (_server, display) = private_display();
         let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
-        let (silent, _) = busy_client(&display, false, Duration::ZERO);
+        let (silent, _) = busy_client(&display, None, Duration::ZERO);
         let until = Instant::now() + Duration::from_secs(5);
         assert!(!client_handled_input(&conn, silent, until));
-        let (stuck, _) = busy_client(&display, true, Duration::from_secs(1));
+        let (stuck, _) = busy_client(
+            &display,
+            Some(EventMask::SUBSTRUCTURE_NOTIFY),
+            Duration::from_secs(1),
+        );
         let until = Instant::now() + Duration::from_millis(60);
         assert!(!client_handled_input(&conn, stuck, until));
         assert!(Instant::now() >= until);
@@ -5857,7 +5877,8 @@ fn ping_client(conn: &RustConnection, window: Option<Window>, timeout: Duration)
         return ClientSync::Unsupported;
     };
     let root = conn.setup().roots[0].root;
-    let listen = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+    let listen = ChangeWindowAttributesAux::new()
+        .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_NOTIFY);
     let serial = PING_SERIAL.fetch_add(1, Ordering::Relaxed).max(1);
     let event = ClientMessageEvent::new(32, window, protocols, [ping, serial, window, 0, 0]);
     if conn.change_window_attributes(root, &listen).is_err()

@@ -673,6 +673,8 @@ mod tests {
         /// Accept the sync and stay silent: 1 before the client has the
         /// globals, 2 once it has them.
         silent_at_sync: Option<u32>,
+        /// How long each sync waits for its answer.
+        answer_after: std::time::Duration,
     }
 
     fn message(object: u32, opcode: u16, args: &[u8]) -> Vec<u8> {
@@ -732,6 +734,7 @@ mod tests {
                     if script.silent_at_sync == Some(syncs) {
                         continue;
                     }
+                    std::thread::sleep(script.answer_after);
                     pending.extend(message(word(&request, 2), 0, &0u32.to_ne_bytes()));
                     if stream.write_all(&pending).is_err() {
                         return;
@@ -952,5 +955,22 @@ mod tests {
             "the Wayland compositor did not answer a Wayland round trip in time"
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn both_round_trips_share_one_deadline() {
+        let error = query_script_until(
+            Script {
+                globals: KWIN_GLOBALS.to_vec(),
+                answer_after: std::time::Duration::from_millis(300),
+                ..Script::default()
+            },
+            std::time::Instant::now() + std::time::Duration::from_millis(450),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "KWin did not answer a Wayland round trip in time"
+        );
     }
 }

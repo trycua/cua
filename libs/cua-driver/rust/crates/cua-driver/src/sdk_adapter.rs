@@ -208,77 +208,48 @@ impl SdkAdapter {
         } else {
             None
         };
-        let public_session = arguments
-            .get("session")
-            .and_then(Value::as_str)
-            .filter(|session| !session.is_empty() && *session != "default")
-            .map(str::to_owned);
         // The socket adapter's compatibility tombstone is keyed by the value
         // its early guard sees. Explicit sessions use their public label;
         // unnamed sessions use the transport-minted lifecycle id. Tracking
         // both shapes lets an explicit start_session revive either episode.
-        let mirror_session = public_session.clone().or_else(|| {
-            arguments
-                .get("_session_id")
-                .and_then(Value::as_str)
-                .filter(|session| !session.is_empty() && *session != "default")
-                .map(str::to_owned)
-        });
-        let ending_session = (name == "end_session")
-            .then_some(mirror_session.as_deref())
-            .flatten();
+        let mirror_session = named_session(&arguments, "session")
+            .or_else(|| named_session(&arguments, "_session_id"))
+            .map(str::to_owned);
+        let mut ending_tombstone = None;
         if let Some(session) = &mirror_session {
-            self.public_sessions
-                .lock()
-                .unwrap()
-                .known
-                .insert(session.clone());
-        }
-        let ending_tombstone = ending_session.map(|session| {
-            // Mark before dispatch so a concurrently arriving legacy socket
-            // call cannot slip through after teardown has begun.
             let mut sessions = self.public_sessions.lock().unwrap();
-            let previous = sessions.ended.get(session).copied();
-            let marker = sessions.mark_ended(session);
-            (session, marker, previous)
-        });
+            sessions.known.insert(session.clone());
+            if name == "end_session" {
+                // Mark before dispatch so a concurrently arriving legacy socket
+                // call cannot slip through after teardown has begun.
+                let previous = sessions.ended.get(session).copied();
+                ending_tombstone = Some((sessions.mark_ended(session), previous));
+            }
+        }
 
-        let result = self
+        let result = match self
             .driver
             .call_tool_from_trusted_adapter(name, arguments)
             .await
-            .map_err(|error| {
-                if let Some((session, marker, previous)) = ending_tombstone {
-                    self.public_sessions
-                        .lock()
-                        .unwrap()
-                        .rollback_ended(session, marker, previous);
+        {
+            Ok(result) => serde_json::from_str::<Value>(&result.raw_json)
+                .map_err(|error| format!("{name} returned invalid SDK result JSON: {error}")),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Some(session) = &mirror_session {
+            let mut sessions = self.public_sessions.lock().unwrap();
+            let succeeded = result.as_ref().is_ok_and(|value| value["isError"] != true);
+            match ending_tombstone {
+                Some((marker, previous)) if !succeeded => {
+                    sessions.rollback_ended(session, marker, previous);
                 }
-                error.to_string()
-            })?;
-        let value: Value = serde_json::from_str(&result.raw_json).map_err(|error| {
-            if let Some((session, marker, previous)) = ending_tombstone {
-                self.public_sessions
-                    .lock()
-                    .unwrap()
-                    .rollback_ended(session, marker, previous);
-            }
-            format!("{name} returned invalid SDK result JSON: {error}")
-        })?;
-        let failed = value.get("isError").and_then(Value::as_bool) == Some(true);
-        if failed {
-            if let Some((session, marker, previous)) = ending_tombstone {
-                self.public_sessions
-                    .lock()
-                    .unwrap()
-                    .rollback_ended(session, marker, previous);
-            }
-        } else if name == "start_session" {
-            if let Some(session) = mirror_session.as_deref() {
-                self.public_sessions.lock().unwrap().ended.remove(session);
+                None if succeeded && name == "start_session" => {
+                    sessions.ended.remove(session);
+                }
+                _ => {}
             }
         }
-        Ok(value)
+        result
     }
 
     /// Whether the legacy socket must refuse a call on this ended session
@@ -328,10 +299,7 @@ impl SdkAdapter {
         transport: cua_driver_core::session::SessionTransport,
         client_kind: cua_driver_core::session::SessionClientKind,
     ) -> Option<cua_driver_core::session::SessionToolContext> {
-        let observed_state = arguments
-            .get("session")
-            .and_then(Value::as_str)
-            .filter(|session| !session.is_empty() && *session != "default")
+        let observed_state = named_session(arguments, "session")
             .map(|session| self.public_session_observation_state(session));
         cua_driver_core::session::begin_tool_call_with_state(
             name,
@@ -361,17 +329,13 @@ impl SdkAdapter {
         // `isError: true`, because a tool-level failure is not a transport
         // failure. `revoke_authorization` must not report a successful revoke
         // for a session the tool refused to end, so surface the error here.
-        if value.get("isError").and_then(Value::as_bool) == Some(true) {
-            let detail = value
-                .get("content")
-                .and_then(Value::as_array)
-                .and_then(|items| {
-                    items.iter().find_map(|item| {
-                        item.get("text")
-                            .and_then(Value::as_str)
-                            .filter(|text| !text.is_empty())
-                    })
-                })
+        if value["isError"] == true {
+            let detail = value["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["text"].as_str())
+                .find(|text| !text.is_empty())
                 .unwrap_or("the end_session tool reported an error");
             return Err(format!(
                 "end_session did not end session '{session}': {detail}"
@@ -445,6 +409,14 @@ impl SdkAdapter {
     }
 }
 
+/// The session an argument names, unless it is the implicit one.
+fn named_session<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|session| !session.is_empty() && *session != "default")
+}
+
 async fn fetch_tools_list(driver: &CuaDriver) -> anyhow::Result<Value> {
     let tools_json = driver
         .list_tools_json()
@@ -459,38 +431,32 @@ async fn fetch_tools_list(driver: &CuaDriver) -> anyhow::Result<Value> {
 }
 
 fn daemon_tools_list_from(tools_list: &Value) -> Value {
-    let tools = tools_list
-            .get("tools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|tool| {
-                let annotations = tool.get("annotations").unwrap_or(&Value::Null);
-                let mut daemon_tool = json!({
-                    "name": tool.get("name").cloned().unwrap_or(Value::Null),
-                    "description": tool.get("description").cloned().unwrap_or(Value::String(String::new())),
-                    "input_schema": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
-                    "read_only": annotations.get("readOnlyHint").cloned().unwrap_or(Value::Bool(false)),
-                    "destructive": annotations.get("destructiveHint").cloned().unwrap_or(Value::Bool(false)),
-                    "idempotent": annotations.get("idempotentHint").cloned().unwrap_or(Value::Bool(false)),
-                    "open_world": annotations.get("openWorldHint").cloned().unwrap_or(Value::Bool(false)),
-                    "capabilities": tool.get("capabilities").cloned().unwrap_or_else(|| json!([])),
-                    "risk": tool.get("risk").cloned().unwrap_or(Value::Null),
-                });
-                if let Some(output_schema) = tool.get("outputSchema") {
-                    daemon_tool
-                        .as_object_mut()
-                        .expect("daemon tool entry is an object")
-                        .insert("output_schema".into(), output_schema.clone());
-                }
-                daemon_tool
-            })
-            .collect::<Vec<_>>();
+    let field =
+        |object: &Value, key: &str, missing: Value| object.get(key).cloned().unwrap_or(missing);
+    let tools = tools_list["tools"].as_array().into_iter().flatten();
+    let tools = tools.map(|tool| {
+        let hint = |key: &str| field(&tool["annotations"], key, json!(false));
+        let mut daemon_tool = json!({
+            "name": tool["name"],
+            "description": field(tool, "description", json!("")),
+            "input_schema": field(tool, "inputSchema", json!({"type": "object"})),
+            "read_only": hint("readOnlyHint"),
+            "destructive": hint("destructiveHint"),
+            "idempotent": hint("idempotentHint"),
+            "open_world": hint("openWorldHint"),
+            "capabilities": field(tool, "capabilities", json!([])),
+            "risk": tool["risk"],
+        });
+        if let Some(output_schema) = tool.get("outputSchema") {
+            daemon_tool["output_schema"] = output_schema.clone();
+        }
+        daemon_tool
+    });
     json!({
-        "tools": tools,
-        "capability_version": tools_list.get("capability_version").cloned().unwrap_or(Value::Null),
-        "schema_version": tools_list.get("schema_version").cloned().unwrap_or(Value::Null),
-        "enforcement_adapters": tools_list.get("enforcement_adapters").cloned().unwrap_or_else(|| json!([])),
+        "tools": tools.collect::<Vec<_>>(),
+        "capability_version": tools_list["capability_version"],
+        "schema_version": tools_list["schema_version"],
+        "enforcement_adapters": field(tools_list, "enforcement_adapters", json!([])),
         "tool_observation_owner": "daemon",
     })
 }

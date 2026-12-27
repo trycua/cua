@@ -33,6 +33,7 @@ use cua_driver_core::server::{
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::{debug, error, warn};
 
+use crate::sdk_adapter::SdkAdapter;
 use crate::serve::{send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin};
 
 /// Run stdio MCP directly over an SDK-owned runtime.
@@ -57,10 +58,8 @@ pub async fn run_direct(
         sdk.shutdown().await.map_err(anyhow::Error::msg)?;
         return result;
     }
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
-    let mut writer = tokio::io::BufWriter::new(stdout);
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut writer = tokio::io::BufWriter::new(tokio::io::stdout());
     let mut line = String::new();
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
@@ -82,11 +81,7 @@ pub async fn run_direct(
             Ok(request) if request.is_notification() => continue,
             Ok(request) => {
                 if let Err(response) = protocol_session.validate(&request) {
-                    writer
-                        .write_all(serde_json::to_string(&response)?.as_bytes())
-                        .await?;
-                    writer.write_all(b"\n").await?;
-                    writer.flush().await?;
+                    write_response(&mut writer, &response).await?;
                     continue;
                 }
                 let initialize_metadata = (!session_observed)
@@ -100,17 +95,28 @@ pub async fn run_direct(
                 response
             }
         };
-        let serialized = serde_json::to_string(&response).unwrap_or_else(|error| {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32603,"message":"serialize error: {error}"}}}}"#
-            )
-        });
-        writer.write_all(serialized.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
+        write_response(&mut writer, &response).await?;
     }
 
     sdk.shutdown().await.map_err(anyhow::Error::msg)
+}
+
+pub(crate) fn serialize(response: &Response) -> String {
+    serde_json::to_string(response).unwrap_or_else(|error| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32603,"message":"serialize error: {error}"}}}}"#
+        )
+    })
+}
+
+async fn write_response(
+    writer: &mut (impl AsyncWrite + Unpin),
+    response: &Response,
+) -> std::io::Result<()> {
+    let mut line = serialize(response);
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await?;
+    writer.flush().await
 }
 
 #[derive(Clone, Copy)]
@@ -123,7 +129,7 @@ pub(crate) enum Registry {
 /// this connection's session identity and observations. Dropping it ends
 /// the sessions the connection created.
 pub(crate) struct DirectTransport {
-    pub sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+    pub sdk: Arc<SdkAdapter>,
     session: String,
 }
 
@@ -134,18 +140,17 @@ impl DirectTransport {
         // consistency before the first request can be read.
         cua_driver_core::authorization::validate_startup_authorization()?;
         validate_configured_policy()?;
-        Ok(Self {
-            sdk: crate::sdk_adapter::SdkAdapter::load(driver).await?,
-            session: format!("mcp-{}", uuid::Uuid::new_v4()),
-        })
+        Ok(Self::from_adapter(SdkAdapter::load(driver).await?))
     }
 
     /// Attach a fresh transport session to an already-loaded daemon adapter.
-    pub fn from_adapter(sdk: Arc<crate::sdk_adapter::SdkAdapter>) -> Self {
-        Self {
-            sdk,
-            session: format!("mcp-{}", uuid::Uuid::new_v4()),
-        }
+    pub fn from_adapter(sdk: Arc<SdkAdapter>) -> Self {
+        Self::attach(sdk, "mcp")
+    }
+
+    pub fn attach(sdk: Arc<SdkAdapter>, transport: &str) -> Self {
+        let session = format!("{transport}-{}", uuid::Uuid::new_v4());
+        Self { sdk, session }
     }
 
     /// The connection's transport session id.
@@ -267,36 +272,16 @@ impl Drop for DirectTransport {
     }
 }
 
+/// Mark a tool call as made on one connection. It acts for its own `session`
+/// label, else for the connection.
 pub(crate) fn apply_direct_session_identity(request: &mut Request, transport_session: &str) {
     if let Some(arguments) = request
         .params
         .as_mut()
         .and_then(|params| params.get_mut("arguments"))
     {
-        stamp_direct_session_identity(arguments, transport_session);
+        cua_driver_core::tool_args::apply_session_identity(arguments, Some(transport_session));
     }
-}
-
-/// Mark tool arguments as a call on one direct stdio connection. The call
-/// acts for its own `session` label, else for the connection.
-pub(crate) fn stamp_direct_session_identity(
-    arguments: &mut serde_json::Value,
-    transport_session: &str,
-) {
-    let Some(arguments) = arguments.as_object_mut() else {
-        return;
-    };
-    let effective = arguments
-        .get("session")
-        .and_then(serde_json::Value::as_str)
-        .filter(|session| !session.is_empty())
-        .unwrap_or(transport_session)
-        .to_owned();
-    arguments.insert("_session_id".into(), serde_json::Value::String(effective));
-    arguments.insert(
-        "_transport_session_id".into(),
-        serde_json::Value::String(transport_session.to_owned()),
-    );
 }
 
 /// Select the session protocol before forwarding any action.
@@ -476,57 +461,34 @@ where
                         }
                     }
                 }
-                let cached_tools_list = &session.tools;
-                let session_id = &session.id;
-                let daemon_observes_tool_calls = session.observes_calls;
-                if let Err(response) = mcp_wire::validate_tool_call(
-                    &req,
-                    req.id.clone().unwrap_or_default(),
-                    era,
-                    cached_tools_list,
-                ) {
+                let id = req.id.clone().unwrap_or_default();
+                if let Err(response) =
+                    mcp_wire::validate_tool_call(&req, id.clone(), era, &session.tools)
+                {
                     break 'request response;
                 }
                 if text_only {
-                    cua_driver_core::text_only::prepare_tool_call(&mut req, cached_tools_list);
+                    cua_driver_core::text_only::prepare_tool_call(&mut req, &session.tools);
                 }
                 let initialize_metadata = (!session_observed)
                     .then(|| req.initialize_metadata())
                     .flatten();
-                let session_context = (!daemon_observes_tool_calls)
-                    .then(|| {
-                        req.tool_call().ok().and_then(|call| {
-                            let known_tool = proxy_knows_tool(cached_tools_list, &call.name);
-                            cua_driver_core::session::begin_tool_call(
-                                &call.name,
-                                &call.args,
-                                known_tool,
-                                cua_driver_core::session::SessionTransport::McpStdio,
-                                cua_driver_core::session::SessionClientKind::Mcp,
-                            )
-                        })
-                    })
+                // A daemon that does not observe calls leaves them to the proxy.
+                let observed = !session.observes_calls;
+                let knows = |name: &str| proxy_knows_tool(&session.tools, name);
+                let session_context = req.tool_call().ok().filter(|_| observed).and_then(|call| {
+                    cua_driver_core::session::begin_tool_call(
+                        &call.name,
+                        &call.args,
+                        knows(&call.name),
+                        cua_driver_core::session::SessionTransport::McpStdio,
+                        cua_driver_core::session::SessionClientKind::Mcp,
+                    )
+                });
+                let tool_timer = observed
+                    .then(|| tool_observation_timer(&req, knows, StdioExecutionPath::DaemonProxy))
                     .flatten();
-                let tool_timer = (!daemon_observes_tool_calls)
-                    .then(|| {
-                        tool_observation_timer(
-                            &req,
-                            |name| proxy_knows_tool(cached_tools_list, name),
-                            StdioExecutionPath::DaemonProxy,
-                        )
-                    })
-                    .flatten();
-                let id = req.id.clone().unwrap_or(serde_json::Value::Null);
-                let mut response = handle_proxy_request(
-                    req,
-                    id,
-                    era,
-                    socket_path,
-                    cached_tools_list,
-                    session_id,
-                    daemon_observes_tool_calls,
-                )
-                .await;
+                let mut response = handle_proxy_request(req, id, era, socket_path, &session).await;
                 if text_only {
                     cua_driver_core::text_only::strip_images(&mut response);
                 }
@@ -545,30 +507,20 @@ where
             }
         };
 
-        let serialized = serde_json::to_string(&response).unwrap_or_else(|e| {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32603,"message":"serialize error: {e}"}}}}"#
-            )
-        });
-        debug!(raw = %serialized, "← proxy response");
-
-        writer.write_all(serialized.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
+        debug!(raw = %serialize(&response), "← proxy response");
+        write_response(&mut writer, &response).await?;
     }
 
     Ok(())
 }
 
+fn find_tool<'a>(list: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    let tools = list["tools"].as_array()?;
+    tools.iter().find(|tool| tool["name"] == name)
+}
+
 fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
-    cached_tools_list
-        .get("tools")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))
-        })
+    find_tool(cached_tools_list, name).is_some()
 }
 
 /// Own the proxy's single long-lived control connection. Connects directly to
@@ -714,31 +666,12 @@ fn fetch_tools_list_from_daemon(
     let mcp_tools: Vec<serde_json::Value> = tools_array
         .iter()
         .map(|t| {
-            let name = t.get("name").cloned().unwrap_or(serde_json::Value::Null);
-            let description = t
-                .get("description")
-                .cloned()
-                .unwrap_or(serde_json::Value::String(String::new()));
+            let name = t["name"].clone();
             let input_schema = t
                 .get("input_schema")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
-            let read_only = t
-                .get("read_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let destructive = t
-                .get("destructive")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let idempotent = t
-                .get("idempotent")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let open_world = t
-                .get("open_world")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let hint = |key: &str| t[key].as_bool().unwrap_or(false);
             let capabilities = t
                 .get("capabilities")
                 .and_then(|v| v.as_array())
@@ -770,13 +703,13 @@ fn fetch_tools_list_from_daemon(
             });
             let mut tool = serde_json::json!({
                 "name": name,
-                "description": description,
+                "description": t.get("description").cloned().unwrap_or_else(|| "".into()),
                 "inputSchema": input_schema,
                 "annotations": {
-                    "readOnlyHint": read_only,
-                    "destructiveHint": destructive,
-                    "idempotentHint": idempotent,
-                    "openWorldHint": open_world,
+                    "readOnlyHint": hint("read_only"),
+                    "destructiveHint": hint("destructive"),
+                    "idempotentHint": hint("idempotent"),
+                    "openWorldHint": hint("open_world"),
                 },
                 "capabilities": capabilities,
                 "risk": risk,
@@ -785,9 +718,7 @@ fn fetch_tools_list_from_daemon(
             // mixed-version proxies must advertise only the result contract
             // that the executing daemon actually owns.
             if let Some(output_schema) = t.get("output_schema") {
-                tool.as_object_mut()
-                    .expect("MCP tool entry is an object")
-                    .insert("outputSchema".into(), output_schema.clone());
+                tool["outputSchema"] = output_schema.clone();
             }
             tool
         })
@@ -797,25 +728,21 @@ fn fetch_tools_list_from_daemon(
     // when the daemon emits them; older daemons fall back to the
     // proxy's compiled-in `CAPABILITY_VERSION` so MCP clients always
     // see the envelope keys.
-    let capability_version = result
-        .get("capability_version")
-        .cloned()
-        .unwrap_or_else(|| {
-            serde_json::Value::String(cua_driver_core::tool::CAPABILITY_VERSION.to_owned())
-        });
-    let schema_version = result.get("schema_version").cloned().unwrap_or_else(|| {
-        serde_json::Value::String(cua_driver_core::tool::TOOLS_LIST_SCHEMA_VERSION.to_owned())
-    });
-
-    let daemon_observes_tool_calls = daemon_owns_tool_observation(&result);
-
+    let version = |key: &str, compiled_in: &str| {
+        result
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| compiled_in.into())
+    };
     Ok((
         serde_json::json!({
             "tools": mcp_tools,
-            "capability_version": capability_version,
-            "schema_version": schema_version,
+            "capability_version":
+                version("capability_version", cua_driver_core::tool::CAPABILITY_VERSION),
+            "schema_version":
+                version("schema_version", cua_driver_core::tool::TOOLS_LIST_SCHEMA_VERSION),
         }),
-        daemon_observes_tool_calls,
+        daemon_owns_tool_observation(&result),
     ))
 }
 
@@ -835,11 +762,7 @@ fn proxy_output_schema<'a>(
     tools: &'a serde_json::Value,
     name: &str,
 ) -> Option<&'a serde_json::Value> {
-    let tools = tools.get("tools")?.as_array()?;
-    tools
-        .iter()
-        .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))?
-        .get("outputSchema")
+    find_tool(tools, name)?.get("outputSchema")
 }
 
 fn proxy_tool_result_response(
@@ -853,10 +776,7 @@ fn proxy_tool_result_response(
 }
 
 fn daemon_owns_tool_observation(result: &serde_json::Value) -> bool {
-    result
-        .get("tool_observation_owner")
-        .and_then(serde_json::Value::as_str)
-        == Some("daemon")
+    result["tool_observation_owner"] == "daemon"
 }
 
 /// JSON-RPC method dispatcher for the proxy. Mirrors
@@ -872,23 +792,13 @@ async fn handle_proxy_request(
     id: serde_json::Value,
     era: mcp_wire::ProtocolEra,
     socket_path: &str,
-    cached_tools_list: &Arc<serde_json::Value>,
-    session_id: &str,
-    daemon_observes_tool_calls: bool,
+    session: &DaemonSession,
 ) -> Response {
     let method = req.method.clone();
     let response = if let Some(response) = mcp_wire::handle_metadata_request(&req, id.clone()) {
         response
     } else {
-        handle_proxy_tool_request(
-            req,
-            id,
-            socket_path,
-            cached_tools_list,
-            session_id,
-            daemon_observes_tool_calls,
-        )
-        .await
+        handle_proxy_tool_request(req, id, socket_path, session).await
     };
     mcp_wire::finish_response(era, &method, response)
 }
@@ -897,9 +807,7 @@ async fn handle_proxy_tool_request(
     req: Request,
     id: serde_json::Value,
     socket_path: &str,
-    cached_tools_list: &Arc<serde_json::Value>,
-    session_id: &str,
-    daemon_observes_tool_calls: bool,
+    session: &DaemonSession,
 ) -> Response {
     match req.method.as_str() {
         "initialize"
@@ -910,7 +818,7 @@ async fn handle_proxy_tool_request(
 
         "tools/list" => {
             let socket = socket_path.to_owned();
-            let session = session_id.to_owned();
+            let session = session.id.clone();
             match tokio::task::spawn_blocking(move || {
                 fetch_tools_list_from_daemon(&socket, &session)
             })
@@ -928,6 +836,7 @@ async fn handle_proxy_tool_request(
                 // Authorize and forward the integer window id a
                 // decimal-string argument names (#5617).
                 cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
+                let output_schema = proxy_output_schema(&session.tools, &call.name);
                 if let Err(error) = authorize_tool_call(&call.name, &call.args) {
                     return proxy_tool_result_response(
                         id,
@@ -937,20 +846,11 @@ async fn handle_proxy_tool_request(
                                 error.to_string(),
                                 serde_json::json!({"code": "permission_denied"}),
                             ),
-                            proxy_output_schema(cached_tools_list, &call.name),
+                            output_schema,
                         ),
                     );
                 }
-                forward_tool_call(
-                    id,
-                    call.name.clone(),
-                    call.args,
-                    socket_path,
-                    session_id,
-                    daemon_observes_tool_calls,
-                    proxy_output_schema(cached_tools_list, &call.name).cloned(),
-                )
-                .await
+                forward_tool_call(id, call.name.clone(), call.args, socket_path, session).await
             }
         },
 
@@ -978,48 +878,34 @@ async fn forward_tool_call(
     name: String,
     mut args: serde_json::Value,
     socket_path: &str,
-    session_id: &str,
-    daemon_observes_tool_calls: bool,
-    output_schema: Option<serde_json::Value>,
+    session: &DaemonSession,
 ) -> Response {
     cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
     let req = DaemonRequest {
         name: Some(name.clone()),
         args: Some(args),
-        session_id: Some(session_id.to_owned()),
-        observation_origin: daemon_observes_tool_calls.then_some(ToolObservationOrigin::McpProxy),
+        session_id: Some(session.id.clone()),
+        observation_origin: session
+            .observes_calls
+            .then_some(ToolObservationOrigin::McpProxy),
         ..DaemonRequest::new("call")
     };
-
-    // The daemon client is sync, so jump to a blocking thread to keep
-    // the tokio reactor responsive while the AX-heavy call (e.g.
-    // `get_window_state`) does its thing on the daemon
-    // side.
+    // The daemon client is sync, so jump to a blocking thread to keep the
+    // tokio reactor responsive while an AX-heavy call does its thing on the
+    // daemon side.
     let socket = socket_path.to_owned();
-    let blocking = tokio::task::spawn_blocking(move || send_request(&socket, &req)).await;
-
-    let resp = match blocking {
-        Err(join_err) => {
-            return Response::error(
-                id,
-                -32603,
-                format!("internal join error forwarding to daemon: {join_err}"),
-            );
-        }
-        Ok(Err(e)) => {
-            return Response::error(
-                id,
-                -32603,
-                format!("daemon transport error forwarding `{name}`: {e}"),
-            );
-        }
-        Ok(Ok(r)) => r,
+    let result = match tokio::task::spawn_blocking(move || send_request(&socket, &req)).await {
+        Ok(Ok(response)) => daemon_response_to_tool_result(
+            &name,
+            response,
+            proxy_output_schema(&session.tools, &name),
+        ),
+        Ok(Err(error)) => Err(format!(
+            "daemon transport error forwarding `{name}`: {error}"
+        )),
+        Err(error) => Err(format!("internal join error forwarding to daemon: {error}")),
     };
-
-    proxy_tool_result_response(
-        id,
-        daemon_response_to_tool_result(&name, resp, output_schema.as_ref()),
-    )
+    proxy_tool_result_response(id, result)
 }
 
 /// Translate one `DaemonResponse` into the `CallTool.Result` the MCP client
@@ -1315,15 +1201,13 @@ mod tests {
             "params": {"name": "click", "arguments": {"pid": 42, "x": 10, "y": 20}}
         }))
         .expect("valid tool request");
-        let cached_tools = Arc::new(serde_json::json!({"tools": [{"name": "click"}]}));
+        let session = test_session(Arc::new(serde_json::json!({"tools": [{"name": "click"}]})));
         let response = handle_proxy_request(
             request,
             serde_json::json!(19),
             mcp_wire::ProtocolEra::Legacy,
             socket.to_str().unwrap(),
-            &cached_tools,
-            "refusal-test-session",
-            false,
+            &session,
         );
         #[cfg(unix)]
         let response = tokio::select! {

@@ -24,6 +24,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::proxy::{serialize, DirectTransport};
+use crate::sdk_adapter::SdkAdapter;
 use cua_driver_core::protocol::{Request, Response};
 use cua_driver_core::server::{
     handle_request_with_transport_session, tool_observation_timer, StdioExecutionPath,
@@ -85,41 +87,40 @@ pub(crate) fn clear_inherit_flag(stream: &TcpStream) {
 }
 
 /// Spawn the HTTP MCP listener bound to `127.0.0.1:port` (loopback only).
-pub fn spawn(sdk: Arc<crate::sdk_adapter::SdkAdapter>, port: u16) -> anyhow::Result<()> {
+pub fn spawn(sdk: Arc<SdkAdapter>, port: u16) -> anyhow::Result<()> {
     let token = Arc::<str>::from(configured_auth_token().map_err(anyhow::Error::msg)?);
     let sessions = Arc::new(Sessions::default());
     tokio::spawn(async move {
         let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-        match TcpListener::bind(addr).await {
-            Ok(listener) => {
-                let local_addr = listener.local_addr().unwrap_or(addr);
-                info!("MCP HTTP transport listening on http://{addr}/mcp (one connection per agent → parallel)");
-                loop {
-                    match listener.accept().await {
-                        Ok((stream, peer)) => {
-                            clear_inherit_flag(&stream);
-                            let sdk = sdk.clone();
-                            let token = token.clone();
-                            let sessions = sessions.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = serve_conn(stream, sdk, token, sessions).await {
-                                    debug!(%peer, "MCP HTTP connection closed: {e}");
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            if crate::serve::is_fatal_accept_error(&e) {
-                                tracing::error!(
-                                    "accept on {local_addr} failed fatally: {e}; stopping listener"
-                                );
-                                break;
-                            }
-                            crate::serve::back_off_after_accept_error(local_addr, e).await;
-                        }
-                    }
+        let listener = match TcpListener::bind(addr).await {
+            Ok(listener) => listener,
+            Err(e) => return warn!("MCP HTTP transport disabled — bind {addr} failed: {e}"),
+        };
+        let local_addr = listener.local_addr().unwrap_or(addr);
+        info!(
+            "MCP HTTP transport listening on http://{addr}/mcp (one connection per agent → parallel)"
+        );
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(e) if crate::serve::is_fatal_accept_error(&e) => {
+                    tracing::error!(
+                        "accept on {local_addr} failed fatally: {e}; stopping listener"
+                    );
+                    break;
                 }
-            }
-            Err(e) => warn!("MCP HTTP transport disabled — bind {addr} failed: {e}"),
+                Err(e) => {
+                    crate::serve::back_off_after_accept_error(local_addr, e).await;
+                    continue;
+                }
+            };
+            clear_inherit_flag(&stream);
+            let (sdk, token, sessions) = (sdk.clone(), token.clone(), sessions.clone());
+            tokio::spawn(async move {
+                if let Err(e) = serve_conn(stream, sdk, token, sessions).await {
+                    debug!(%peer, "MCP HTTP connection closed: {e}");
+                }
+            });
         }
     });
     Ok(())
@@ -188,90 +189,55 @@ fn is_initialize_success(body: &[u8], response: &str) -> bool {
 /// parallelism comes from DISTINCT connections, each its own task.
 async fn serve_conn(
     mut stream: TcpStream,
-    sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+    sdk: Arc<SdkAdapter>,
     token: Arc<str>,
     sessions: Arc<Sessions>,
 ) -> anyhow::Result<()> {
-    let transport_session = format!("http-{}", uuid::Uuid::new_v4());
-    struct TransportCleanup {
-        sdk: Arc<crate::sdk_adapter::SdkAdapter>,
-        transport_session: String,
-    }
-    impl Drop for TransportCleanup {
-        fn drop(&mut self) {
-            self.sdk.end_transport_sessions(&self.transport_session);
-        }
-    }
-    let _cleanup = TransportCleanup {
-        sdk: sdk.clone(),
-        transport_session: transport_session.clone(),
-    };
+    let connection = DirectTransport::attach(sdk, "http");
     loop {
         let Some(req) = read_http_request(&mut stream, &token).await? else {
             return Ok(()); // clean EOF
         };
-        let keep_alive = req.keep_alive;
-        if req.has_origin {
-            write_http(
-                &mut stream,
+        let mut keep_alive = req.keep_alive;
+        let mut session = None;
+        let (status, body) = if req.has_origin {
+            (
                 403,
-                br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Browser-origin requests are forbidden"}}"#,
-                keep_alive,
-                None,
+                refusal_json(-32600, "Browser-origin requests are forbidden"),
             )
-            .await?;
         } else if !req.authorized {
-            write_http(
-                &mut stream,
-                401,
-                br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Authentication required"}}"#,
-                false,
-                None,
-            )
-            .await?;
-            return Ok(());
+            keep_alive = false;
+            (401, refusal_json(-32001, "Authentication required"))
         } else if !req.method.eq_ignore_ascii_case("POST") {
-            write_http(
-                &mut stream,
+            (
                 405,
-                br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Use POST /mcp with a JSON-RPC body"}}"#,
-                keep_alive,
-                None,
+                refusal_json(-32600, "Use POST /mcp with a JSON-RPC body"),
             )
-            .await?;
+        } else if let Some(error) =
+            unsupported_protocol_error(&req.body, req.protocol_version.as_deref())
+        {
+            (400, error)
+        } else if let Some(refusal) =
+            session_refusal(&req.body, req.session_id.as_deref(), &sessions)
+        {
+            refusal
+        } else if let Some(response) =
+            dispatch(&req.body, &connection.sdk, connection.transport()).await
+        {
+            session = is_initialize_success(&req.body, &response).then(|| sessions.mint());
+            (200, response)
         } else {
-            if let Some(error) =
-                unsupported_protocol_error(&req.body, req.protocol_version.as_deref())
-            {
-                write_http(&mut stream, 400, error.as_bytes(), keep_alive, None).await?;
-                if !keep_alive {
-                    return Ok(());
-                }
-                continue;
-            }
-            if let Some((status, error)) =
-                session_refusal(&req.body, req.session_id.as_deref(), &sessions)
-            {
-                write_http(&mut stream, status, error.as_bytes(), keep_alive, None).await?;
-            } else {
-                match dispatch(&req.body, &sdk, &transport_session).await {
-                    Some(resp_json) => {
-                        let session =
-                            is_initialize_success(&req.body, &resp_json).then(|| sessions.mint());
-                        write_http(
-                            &mut stream,
-                            200,
-                            resp_json.as_bytes(),
-                            keep_alive,
-                            session.as_deref(),
-                        )
-                        .await?
-                    }
-                    // Notification (no id): MCP wants 202 Accepted, no body.
-                    None => write_http(&mut stream, 202, b"", keep_alive, None).await?,
-                }
-            }
-        }
+            // Notification (no id): MCP wants 202 Accepted, no body.
+            (202, String::new())
+        };
+        write_http(
+            &mut stream,
+            status,
+            body.as_bytes(),
+            keep_alive,
+            session.as_deref(),
+        )
+        .await?;
         // Honor the client's Connection: close (and HTTP/1.0 default) — close the
         // connection so a client reading until EOF doesn't hang. Parallelism comes
         // from distinct connections regardless of keep-alive.
@@ -281,14 +247,14 @@ async fn serve_conn(
     }
 }
 
+fn refusal_json(code: i32, message: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":{code},"message":"{message}"}}}}"#)
+}
+
 /// Parse a JSON-RPC request body and dispatch via the shared MCP handler. Returns
 /// `Some(json)` for a request, or `None` for a notification (no `id`). Applies the
 /// caller-declared `session` identity so HTTP behaves identically to stdio.
-async fn dispatch(
-    body: &[u8],
-    sdk: &Arc<crate::sdk_adapter::SdkAdapter>,
-    transport_session: &str,
-) -> Option<String> {
+async fn dispatch(body: &[u8], sdk: &Arc<SdkAdapter>, transport_session: &str) -> Option<String> {
     if let Some(error) = unsupported_protocol_error(body, None) {
         return Some(error);
     }
@@ -298,7 +264,7 @@ async fn dispatch(
     };
     req.id.as_ref()?;
     let initialize_metadata = req.initialize_metadata();
-    apply_session_identity(&mut req, transport_session);
+    crate::proxy::apply_direct_session_identity(&mut req, transport_session);
     let session_context = req.tool_call().ok().and_then(|call| {
         sdk.begin_tool_call(
             &call.name,
@@ -307,8 +273,12 @@ async fn dispatch(
             cua_driver_core::session::SessionClientKind::Mcp,
         )
     });
-    let id = req.id.clone().unwrap_or(serde_json::Value::Null);
-    let timer = http_tool_observation_timer(&req, |name| sdk.is_known_tool(name));
+    let id = req.id.clone().unwrap_or_default();
+    let timer = tool_observation_timer(
+        &req,
+        |name| sdk.is_known_tool(name),
+        StdioExecutionPath::DirectDaemon,
+    );
     let response =
         handle_request_with_transport_session(req, id, sdk.as_ref(), transport_session).await;
     if let Some(timer) = timer {
@@ -360,34 +330,6 @@ fn unsupported_protocol_error(body: &[u8], header: Option<&str>) -> Option<Strin
             "data": {"supported": ["2025-06-18"], "requested": requested}
         }
     }).to_string())
-}
-
-fn http_tool_observation_timer(
-    req: &Request,
-    is_known_tool: impl Fn(&str) -> bool,
-) -> Option<cua_driver_core::server::ToolObservationTimer> {
-    tool_observation_timer(req, is_known_tool, StdioExecutionPath::DirectDaemon)
-}
-
-fn serialize(resp: &Response) -> String {
-    serde_json::to_string(resp).unwrap_or_else(|e| {
-        format!(r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32603,"message":"serialize error: {e}"}}}}"#)
-    })
-}
-
-/// Apply the shared session identity mapping
-/// ([`cua_driver_core::tool_args::apply_session_identity`]) to a tool call's
-/// arguments, with the MCP HTTP session as the transport session.
-/// Runtime-private idle-TTL activity is refreshed later at the authorized
-/// registry boundary.
-fn apply_session_identity(req: &mut Request, transport_session: &str) {
-    if let Some(args) = req
-        .params
-        .as_mut()
-        .and_then(|params| params.get_mut("arguments"))
-    {
-        cua_driver_core::tool_args::apply_session_identity(args, Some(transport_session));
-    }
 }
 
 /// One parsed HTTP/1.1 request.
@@ -508,16 +450,16 @@ fn configured_auth_token_from(value: Option<std::ffi::OsString>) -> Result<Strin
     Ok(token)
 }
 
-fn constant_time_equal(left: &str, right: &str) -> bool {
+/// Compare secrets without leaking where they differ.
+pub(crate) fn constant_time_equal(left: &str, right: &str) -> bool {
     let left = left.as_bytes();
     let right = right.as_bytes();
     let mut difference = left.len() ^ right.len();
     let width = left.len().max(right.len());
     for index in 0..width {
-        difference |= usize::from(
-            left.get(index).copied().unwrap_or_default()
-                ^ right.get(index).copied().unwrap_or_default(),
-        );
+        let a = left.get(index).copied().unwrap_or_default();
+        let b = right.get(index).copied().unwrap_or_default();
+        difference |= usize::from(std::hint::black_box(a ^ b));
     }
     difference == 0
 }
@@ -560,12 +502,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    async fn serve_raw_request(sdk: Arc<crate::sdk_adapter::SdkAdapter>, request: &[u8]) -> String {
+    async fn serve_raw_request(sdk: Arc<SdkAdapter>, request: &[u8]) -> String {
         serve_raw_request_with(sdk, Arc::default(), request).await
     }
 
     async fn serve_raw_request_with(
-        sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+        sdk: Arc<SdkAdapter>,
         sessions: Arc<Sessions>,
         request: &[u8],
     ) -> String {
@@ -877,7 +819,7 @@ mod tests {
             "params": { "name": "list_apps", "arguments": {} }
         }))
         .unwrap();
-        apply_session_identity(&mut req, "http-test");
+        crate::proxy::apply_direct_session_identity(&mut req, "http-test");
         let args = req.params.unwrap();
         assert_eq!(args["arguments"]["_session_id"], "http-test");
         assert_eq!(args["arguments"]["_transport_session_id"], "http-test");
@@ -890,13 +832,19 @@ mod tests {
             "params": { "name": "unknown", "arguments": {} }
         }))
         .unwrap();
-        assert!(http_tool_observation_timer(&tool_call, |_| false).is_some());
+        assert!(
+            tool_observation_timer(&tool_call, |_| false, StdioExecutionPath::DirectDaemon)
+                .is_some()
+        );
 
         let initialize: Request = serde_json::from_value(json!({
             "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}
         }))
         .unwrap();
-        assert!(http_tool_observation_timer(&initialize, |_| false).is_none());
+        assert!(
+            tool_observation_timer(&initialize, |_| false, StdioExecutionPath::DirectDaemon)
+                .is_none()
+        );
     }
 
     #[test]

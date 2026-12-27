@@ -98,9 +98,24 @@ impl Perform<Drag> for Native {
         let (os, prompt) = (self.clone(), input.call.prompt);
         let act = Aimed { input, aim };
         run_input(move || {
-            posted(&os, &act, |gesture, observe| {
+            let prior_cursor = mouse::saved_cursor();
+            let last_point = std::rc::Rc::new(std::cell::Cell::new(None));
+            let result = posted(&os, &act, |gesture, observe| {
+                let tracked = last_point.clone();
+                let observe = move |x, y| {
+                    tracked.set(Some((x, y)));
+                    observe(x, y);
+                };
                 drag_foreground(prompt, gesture, observe)
-            })
+            });
+            if let Some(prior) = prior_cursor {
+                let (lx, ly) = last_point.get().unwrap_or(from);
+                mouse::restore_cursor_if_unmoved(
+                    prior,
+                    core_graphics::geometry::CGPoint::new(lx, ly),
+                );
+            }
+            result
         })
         .await?;
         Ok(DeliveryOutcome::untargeted(ActionTransport::MacosCgEventHid).at(to.0, to.1))
@@ -239,13 +254,29 @@ impl Native {
     fn real_drag(&self, front: &Guard, act: &Aimed<Self, Drag>) -> anyhow::Result<DeliveryOutcome> {
         let (pid, prompt) = (act.input.pid as i32, act.input.call.prompt);
         front.send(|| {
-            posted(self, act, |gesture, observe| {
+            let prior_cursor = mouse::saved_cursor();
+            let last_point = std::rc::Rc::new(std::cell::Cell::new(None));
+            let result = posted(self, act, |gesture, observe| {
+                let tracked = last_point.clone();
+                let observe = move |x, y| {
+                    tracked.set(Some((x, y)));
+                    observe(x, y);
+                };
                 drag_foreground(prompt, gesture, observe)
-            })?;
+            });
             // Hold the front until AppKit finishes the drop: restoring the
             // previous app while the session is still open cancels it.
-            await_drag_session_end(pid);
-            Ok(())
+            if result.is_ok() {
+                await_drag_session_end(pid);
+            }
+            if let Some(prior) = prior_cursor {
+                let (lx, ly) = last_point.get().unwrap_or(act.aim.from.screen);
+                mouse::restore_cursor_if_unmoved(
+                    prior,
+                    core_graphics::geometry::CGPoint::new(lx, ly),
+                );
+            }
+            result
         })?;
         let key = resolve_cursor_key(&act.input.call);
         OVERLAY.send(&key, OverlayCommand::PinAbove(act.aim.window.into()));
@@ -272,10 +303,17 @@ impl Native {
                     drop(front);
                     Ok(after(sent))
                 });
-            // The drag leaves the pointer on the drop point; this step
-            // promised to hand it back, so put it where the user left it.
+            // On isolated desktops the inner foreground drag already restores
+            // the pointer unless the user moved it. If the pointer is still
+            // sitting at the drop point (for instance under `--foreground` host
+            // mode), restore it here without yanking back a cursor the user
+            // physically moved.
             if let Some((x, y)) = pointer {
-                let _ = mouse::move_cursor_desktop(x, y);
+                let (dx, dy) = act.aim.to.screen;
+                mouse::restore_cursor_if_unmoved(
+                    core_graphics::geometry::CGPoint::new(x, y),
+                    core_graphics::geometry::CGPoint::new(dx, dy),
+                );
             }
             let front_back = prior_front.is_none() || apps::frontmost_pid_fresh() == prior_front;
             let pointer_back = pointer

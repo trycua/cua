@@ -403,7 +403,8 @@ impl Native {
         let prompt = call.prompt;
         let clicked = run_input(move || {
             // Desktop scope posts at the HID tap, so that WindowServer delivers to the window
-            // visible there.
+            // visible there. On isolated desktops, restore the hardware cursor afterwards
+            // unless the user moved it; `--foreground` host mode leaves it at the target.
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             crate::input::mouse::click_desktop_with_windows(
                 prompt,
@@ -411,7 +412,7 @@ impl Native {
                 pointer,
                 count,
                 &modifiers,
-                false,
+                true,
                 &|| Ok(()),
                 windows.as_deref(),
             )
@@ -737,8 +738,11 @@ impl PixelClick {
         } = &input.action;
         let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
         let (prompt, button) = (input.call.prompt, pointer(button));
+        // On isolated desktops, restore the hardware cursor after the target
+        // consumes the event unless the user moved it; `--foreground` host mode
+        // leaves the pointer at the target.
         front
-            .send(|| click_desktop(prompt, point, button, *count, &modifiers, false, &|| Ok(())))?;
+            .send(|| click_desktop(prompt, point, button, *count, &modifiers, true, &|| Ok(())))?;
         Ok(point)
     }
 

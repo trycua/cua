@@ -53,7 +53,8 @@ pub struct LocalState {
     pub status: String,
     /// ISO-8601 creation time with `+00:00`.
     pub created_at: String,
-    /// Fields other writers added (preserved on rewrite).
+    /// Fields other writers added (preserved on rewrite). A checkpoint or a
+    /// fork takes only the keys listed in `sandbox/checkpoints.rs`.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -132,7 +133,7 @@ pub const STOP_REASON: &str = "stop_reason";
 pub const CREATE_ID_KEY: &str = "create_id";
 
 /// State-file key: the sandbox's network settings
-/// ([`cua_vmm::network::NetworkSettings`]). Checkpoints copy the state, so a
+/// ([`cua_vmm::network::NetworkSettings`]). Checkpoints keep them, so a
 /// fork starts with the settings of what it was made from.
 pub const NETWORK_KEY: &str = "network_settings";
 

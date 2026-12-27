@@ -7,6 +7,54 @@
 use super::{exit, print_json, tools};
 use serde_json::{json, Value};
 
+#[derive(Debug, PartialEq)]
+enum StatusAnswer {
+    /// The platform's own text, when it has no macOS grants to report.
+    Text(Vec<String>),
+    Grants(Value),
+    Unavailable,
+}
+
+/// Ask the daemon on `socket`, or else `read_app`. An explicit socket never
+/// falls back: the installed app cannot answer for a custom or embedded
+/// daemon. Returns whether a daemon was listening, and the answer.
+fn query_status(
+    socket: Option<&str>,
+    json: bool,
+    is_listening: impl FnOnce(&str) -> bool,
+    send: impl FnOnce(
+        &str,
+        &crate::serve::DaemonRequest,
+    ) -> anyhow::Result<crate::serve::DaemonResponse>,
+    read_app: impl FnOnce() -> Option<Value>,
+) -> (bool, StatusAnswer) {
+    let socket_path = socket.map_or_else(crate::serve::default_socket_path, str::to_owned);
+    let daemon_running = is_listening(&socket_path);
+    let mut grants = None;
+    if daemon_running {
+        let request = tools::tool_request("check_permissions", json!({ "prompt": false }));
+        let response = send(&socket_path, &request).ok();
+        if let Some(result) = response.filter(|r| r.ok).and_then(|r| r.result) {
+            if !json && result["structuredContent"].get("accessibility").is_none() {
+                if let Some(content) = result["content"].as_array() {
+                    let lines = content.iter().filter_map(|item| item["text"].as_str());
+                    let lines = lines.map(str::to_owned).collect();
+                    return (true, StatusAnswer::Text(lines));
+                }
+            }
+            grants = daemon_permission_status(&result, json);
+        }
+    }
+    if socket.is_none() {
+        grants = grants.or_else(read_app);
+    }
+    let answer = match grants {
+        Some(grants) => StatusAnswer::Grants(grants),
+        None => StatusAnswer::Unavailable,
+    };
+    (daemon_running, answer)
+}
+
 /// Report the Accessibility and Screen Recording status Cua Driver runs
 /// with — reliably, or not at all.
 ///
@@ -15,38 +63,27 @@ use serde_json::{json, Value};
 /// tool calls get, and its `source` names whose grants they are (Cua
 /// Driver's own, or the app that started it). When it isn't, we start the
 /// app briefly in the background (LaunchServices, so it is its own
-/// responsible process) to read the status, then it exits. We never fall
-/// back to an in-process check: that would report the *calling terminal's*
-/// grants and could print "on" while Cua Driver itself has none. If no
-/// reliable answer is possible we say so and give exactly one next step.
-/// Never raises a prompt.
-pub(super) fn status(json: bool) {
-    let socket = crate::serve::default_socket_path();
+/// responsible process) to read the status, then it exits. We never fall back to an in-process check: that
+/// would report the *calling terminal's* grants and could print "on" while Cua
+/// Driver itself has none. If no reliable answer is possible we say so and
+/// give exactly one next step. Never raises a prompt.
+pub(super) fn status(json: bool, socket: Option<&str>) {
     let cli_name = crate::bundle::cli_name();
-    let daemon_running = crate::serve::is_daemon_listening(&socket);
-    let mut status = None;
-    if daemon_running {
-        let request = tools::tool_request("check_permissions", json!({ "prompt": false }));
-        let response = crate::serve::send_request(&socket, &request).ok();
-        if let Some(result) = response.filter(|r| r.ok).and_then(|r| r.result) {
-            // Without macOS grants, the platform's own text is the answer.
-            if !json && result["structuredContent"].get("accessibility").is_none() {
-                if let Some(content) = result["content"].as_array() {
-                    for text in content.iter().filter_map(|item| item["text"].as_str()) {
-                        println!("{text}");
-                    }
-                    return;
-                }
-            }
-            status = daemon_permission_status(&result, json);
-        }
-    }
-    // Not running (or not able to answer yet): read it from the app itself.
     #[cfg(target_os = "macos")]
-    let status = status.or_else(read_permissions_via_launchservices);
+    let read_app = read_permissions_via_launchservices;
+    #[cfg(not(target_os = "macos"))]
+    let read_app = || None;
+    let (daemon_running, answer) = query_status(
+        socket,
+        json,
+        crate::serve::is_daemon_listening,
+        crate::serve::send_request,
+        read_app,
+    );
 
-    match status {
-        Some(mut status) if json => {
+    match answer {
+        StatusAnswer::Text(lines) => lines.iter().for_each(|line| println!("{line}")),
+        StatusAnswer::Grants(mut status) if json => {
             if let Some(fields) = status.as_object_mut() {
                 fields
                     .entry("daemon_running")
@@ -54,11 +91,14 @@ pub(super) fn status(json: bool) {
             }
             print_json(&status, true);
         }
-        Some(status) => print!("{}", permission_status_text(&status, cli_name)),
+        StatusAnswer::Grants(status) => {
+            print!("{}", permission_status_text(&status, cli_name, socket));
+        }
         // No reliable answer. Emit NO accessibility/screen_recording booleans,
         // so nothing downstream can misread a false "on".
-        None => {
-            let (reason, next_step) = permission_status_unavailable(cli_name, daemon_running);
+        StatusAnswer::Unavailable => {
+            let (reason, next_step) =
+                permission_status_unavailable(cli_name, daemon_running, socket);
             if json {
                 let status = json!({
                     "daemon_running": daemon_running,
@@ -105,10 +145,28 @@ fn read_permissions_via_launchservices() -> Option<Value> {
 }
 
 /// Why no reliable status is available, and the one thing to do next.
-fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String, String) {
+fn permission_status_unavailable(
+    cli_name: &str,
+    is_listening: bool,
+    explicit_socket: Option<&str>,
+) -> (String, String) {
+    if let Some(socket) = explicit_socket {
+        if is_listening {
+            return (
+                format!("Cua Driver on {socket} is running but didn't report its permissions."),
+                format!(
+                    "run `{cli_name} status --socket {}` to check the connection.",
+                    tools::shell_argument(socket)
+                ),
+            );
+        }
+        return (
+            format!("Couldn't read Cua Driver's permissions: nothing is listening on {socket}."),
+            tools::daemon_start_hint(socket),
+        );
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = is_listening;
         let app_path = crate::bundle::app_bundle_path();
         if !std::path::Path::new(&app_path).exists() {
             return (
@@ -140,7 +198,7 @@ fn permission_status_unavailable(cli_name: &str, is_listening: bool) -> (String,
 }
 
 /// The plain-words status a person reads.
-fn permission_status_text(status: &Value, cli_name: &str) -> String {
+fn permission_status_text(status: &Value, cli_name: &str, explicit_socket: Option<&str>) -> String {
     let on_off = |on| if on { "✅ on" } else { "❌ off" };
     let ax = flag(status, "accessibility");
     let sr = flag(status, "screen_recording");
@@ -189,8 +247,11 @@ fn permission_status_text(status: &Value, cli_name: &str) -> String {
                 "These are the permissions of {starter}, not the Cua Driver app. \
                  Cua Driver uses them for as long as it runs this way.\n"
             );
+            let socket = explicit_socket
+                .map(|socket| format!(" --socket {}", tools::shell_argument(socket)))
+                .unwrap_or_default();
             format!(
-                "turn them on for {starter}, or run `{cli_name} stop` and then \
+                "turn them on for {starter}, or run `{cli_name} stop{socket}` and then \
                  `{cli_name} permissions grant` to use Cua Driver's own permissions."
             )
         }
@@ -712,13 +773,13 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn permission_status_distinguishes_a_missing_reply_from_a_stopped_driver() {
-        let (reason, next) = permission_status_unavailable("cua-driver", true);
+        let (reason, next) = permission_status_unavailable("cua-driver", true, None);
         assert_eq!(
             reason,
             "Cua Driver is running but didn't report its permissions."
         );
         assert!(next.contains("cua-driver doctor"));
-        let (reason, next) = permission_status_unavailable("cua-driver", false);
+        let (reason, next) = permission_status_unavailable("cua-driver", false, None);
         assert!(reason.contains("isn't running"));
         assert!(next.contains("cua-driver serve"));
     }
@@ -749,7 +810,7 @@ mod tests {
             },
             "source": {"attribution": "driver-daemon"},
         });
-        let text = permission_status_text(&verified, "cua-driver-local");
+        let text = permission_status_text(&verified, "cua-driver-local", None);
         assert!(
             text.contains(
                 "Test screenshot:                             ✅ worked on 2026-08-05 \
@@ -764,7 +825,7 @@ mod tests {
             "screen_recording_capturable": null,
             "direct_capture_status": "not_checked",
         });
-        let text = permission_status_text(&unverified, "cua-driver-local");
+        let text = permission_status_text(&unverified, "cua-driver-local", None);
         assert!(text.contains("Test screenshot:                             not checked yet"));
         assert!(text.contains("Next: run `cua-driver-local permissions grant`."));
     }
@@ -795,7 +856,7 @@ mod tests {
             "screen_recording": false,
             "source": {"attribution": "driver-daemon"},
         });
-        let text = permission_status_text(&off, "cua-driver");
+        let text = permission_status_text(&off, "cua-driver", None);
         assert!(text.contains("Accessibility (use your mouse and keyboard): ✅ on"));
         assert!(text.contains("Screen Recording (see your screen):          ❌ off"));
         assert_eq!(text.matches("Next:").count(), 1);
@@ -807,7 +868,7 @@ mod tests {
             "screen_recording": true,
             "screen_recording_capturable": true,
         });
-        let text = permission_status_text(&on, "cua-driver");
+        let text = permission_status_text(&on, "cua-driver", None);
         assert!(!text.contains("Next:"));
         assert!(text.contains("Accessibility (use your mouse and keyboard): ✅ on\n"));
         assert!(text.contains("Test screenshot"));
@@ -819,7 +880,7 @@ mod tests {
             "screen_recording_capturable": true,
             "source": {"attribution": "driver-daemon"},
         });
-        let per_app_text = permission_status_text(&per_app, "cua-driver");
+        let per_app_text = permission_status_text(&per_app, "cua-driver", None);
         assert!(
             per_app_text.contains(
                 "Accessibility (use your mouse and keyboard): ✅ on (selected apps only)"
@@ -835,11 +896,11 @@ mod tests {
         assert!(!per_app_text.contains("Next:"));
 
         for text in [
-            permission_status_text(&off, "cua-driver"),
-            permission_status_text(&on, "cua-driver"),
+            permission_status_text(&off, "cua-driver", None),
+            permission_status_text(&on, "cua-driver", None),
             per_app_text,
-            permission_status_unavailable("cua-driver", false).0,
-            permission_status_unavailable("cua-driver", false).1,
+            permission_status_unavailable("cua-driver", false, None).0,
+            permission_status_unavailable("cua-driver", false, None).1,
         ] {
             for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
@@ -861,7 +922,7 @@ mod tests {
                 "responsible_bundle_id": "com.example.host",
             },
         });
-        let text = permission_status_text(&started_by_host, "cua-driver");
+        let text = permission_status_text(&started_by_host, "cua-driver", None);
         assert!(
             text.contains("These are the permissions of com.example.host, not the Cua Driver app."),
             "{text}"
@@ -875,12 +936,23 @@ mod tests {
         );
         assert_eq!(text.matches("Next:").count(), 1);
 
+        let custom_text =
+            permission_status_text(&started_by_host, "cua-driver", Some("/tmp/custom.sock"));
+        assert!(
+            custom_text.contains(
+                "Next: turn them on for com.example.host, or run \
+                 `cua-driver stop --socket /tmp/custom.sock` and then \
+                 `cua-driver permissions grant` to use Cua Driver's own permissions."
+            ),
+            "{custom_text}"
+        );
+
         let granted = json!({
             "accessibility": true,
             "screen_recording": true,
             "source": {"attribution": "caller", "responsible_executable": "/opt/host/bin/agent"},
         });
-        let text = permission_status_text(&granted, "cua-driver");
+        let text = permission_status_text(&granted, "cua-driver", None);
         assert!(
             text.contains("permissions of /opt/host/bin/agent"),
             "{text}"
@@ -892,7 +964,7 @@ mod tests {
             "screen_recording": true,
             "source": {"attribution": "host"},
         });
-        let text = permission_status_text(&embedded, "cua-driver");
+        let text = permission_status_text(&embedded, "cua-driver", None);
         assert!(
             text.contains("Next: turn them on for the app Cua Driver runs inside."),
             "{text}"
@@ -900,6 +972,203 @@ mod tests {
         assert!(!text.contains("permissions grant"), "{text}");
         for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
             assert!(!text.contains(banned), "{text:?} contains {banned:?}");
+        }
+    }
+
+    #[test]
+    fn permissions_status_queries_an_explicit_socket_without_fallback() {
+        let expected = json!({
+            "accessibility": true,
+            "screen_recording": false,
+            "source": {"attribution": "host"},
+        });
+        let mut probed = None;
+        let mut requested = None;
+        let output = query_status(
+            Some("/tmp/custom.sock"),
+            true,
+            |path| {
+                probed = Some(path.to_owned());
+                true
+            },
+            |path, req| {
+                requested = Some((
+                    path.to_owned(),
+                    req.method.clone(),
+                    req.name.clone(),
+                    req.args.clone(),
+                ));
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(json!({ "structuredContent": expected })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(probed.as_deref(), Some("/tmp/custom.sock"));
+        assert_eq!(
+            requested,
+            Some((
+                "/tmp/custom.sock".to_owned(),
+                "call".to_owned(),
+                Some("check_permissions".to_owned()),
+                Some(json!({ "prompt": false })),
+            ))
+        );
+        assert_eq!(output, (true, StatusAnswer::Grants(expected)));
+    }
+
+    #[test]
+    fn permissions_status_explicit_socket_never_falls_back_when_unavailable() {
+        // Nothing listening on the selected socket.
+        let mut probed = None;
+        let missing = query_status(
+            Some("/tmp/missing.sock"),
+            true,
+            |path| {
+                probed = Some(path.to_owned());
+                false
+            },
+            |_, _| panic!("send_request must not run when daemon is not listening"),
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(probed.as_deref(), Some("/tmp/missing.sock"));
+        assert_eq!(missing, (false, StatusAnswer::Unavailable));
+
+        // Selected socket is listening, but transport fails.
+        let transport_err = query_status(
+            Some("/tmp/broken.sock"),
+            true,
+            |_| true,
+            |_, _| Err(anyhow::anyhow!("connection reset")),
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(transport_err, (true, StatusAnswer::Unavailable));
+
+        // Selected socket is listening, but returns ok = false.
+        let rejected = query_status(
+            Some("/tmp/gated.sock"),
+            true,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: false,
+                    result: None,
+                    error: Some("permissions_pending".to_owned()),
+                    exit_code: Some(1),
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(rejected, (true, StatusAnswer::Unavailable));
+
+        // Non-macOS text-only response from an explicit socket is preserved.
+        let raw_text = query_status(
+            Some("/tmp/linux.sock"),
+            false,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(json!({
+                        "content": [{"type": "text", "text": "Wayland ready"}],
+                        "structuredContent": {"x11": false, "wayland": true},
+                    })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run for an explicit socket"),
+        );
+        assert_eq!(
+            raw_text,
+            (true, StatusAnswer::Text(vec!["Wayland ready".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn permissions_status_default_socket_uses_fallback_only_when_needed() {
+        let mut fallback_called = false;
+        let fallback = json!({
+            "accessibility": true,
+            "screen_recording": true,
+            "source": {"attribution": "driver-daemon"},
+        });
+        let output = query_status(
+            None,
+            true,
+            |path| {
+                assert_eq!(path, crate::serve::default_socket_path());
+                false
+            },
+            |_, _| panic!("send_request must not run when daemon is not listening"),
+            || {
+                fallback_called = true;
+                Some(fallback.clone())
+            },
+        );
+        assert!(fallback_called);
+        assert_eq!(output, (false, StatusAnswer::Grants(fallback)));
+
+        let live = json!({
+            "accessibility": false,
+            "screen_recording": true,
+            "source": {"attribution": "driver-daemon"},
+        });
+        let from_daemon = query_status(
+            None,
+            true,
+            |_| true,
+            |_, _| {
+                Ok(crate::serve::DaemonResponse {
+                    ok: true,
+                    result: Some(json!({ "structuredContent": live })),
+                    error: None,
+                    exit_code: None,
+                })
+            },
+            || panic!("launchservices fallback must not run when daemon answered"),
+        );
+        assert_eq!(from_daemon, (true, StatusAnswer::Grants(live)));
+    }
+
+    #[test]
+    fn permissions_status_unavailable_explicit_socket_names_the_socket() {
+        let (reason, next) =
+            permission_status_unavailable("cua-driver", false, Some("/tmp/custom.sock"));
+        assert_eq!(
+            reason,
+            "Couldn't read Cua Driver's permissions: nothing is listening on /tmp/custom.sock."
+        );
+        assert_eq!(next, tools::daemon_start_hint("/tmp/custom.sock"));
+
+        let (reply_reason, reply_next) =
+            permission_status_unavailable("cua-driver", true, Some("/tmp/custom.sock"));
+        assert_eq!(
+            reply_reason,
+            "Cua Driver on /tmp/custom.sock is running but didn't report its permissions."
+        );
+        assert_eq!(
+            reply_next,
+            "run `cua-driver status --socket /tmp/custom.sock` to check the connection."
+        );
+
+        for text in [&reason, &next, &reply_reason, &reply_next] {
+            for banned in ["TCC", "daemon", "unknown", "CuaDriver ", "AX "] {
+                assert!(!text.contains(banned), "{text:?} contains {banned:?}");
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let (_, quoted_next) =
+                permission_status_unavailable("cua-driver", true, Some("/tmp/my custom.sock"));
+            assert!(
+                quoted_next.contains("--socket '/tmp/my custom.sock'"),
+                "{quoted_next}"
+            );
         }
     }
 }

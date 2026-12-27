@@ -202,7 +202,7 @@ pub(super) fn daemon_start_hint(socket_path: &str) -> String {
 
 /// Quote `value` so a hint stays one argument when pasted into a POSIX
 /// shell. Windows pipe names are printed as they are.
-fn shell_argument(value: &str) -> String {
+pub(super) fn shell_argument(value: &str) -> String {
     let plain = !value.is_empty()
         && value
             .chars()

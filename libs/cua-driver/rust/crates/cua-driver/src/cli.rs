@@ -436,7 +436,7 @@ pub fn run() -> Option<Command> {
             }
         }
         Some("permissions") => match words.next().unwrap_or("status") {
-            "status" => permissions::status(json),
+            "status" => permissions::status(json, args.socket().as_deref()),
             "grant" => permissions::grant(),
             "vnc" => crate::vnc_cli::run(args.after("vnc")),
             other => usage(format!(
@@ -1123,7 +1123,12 @@ mod tests {
                 "--fast-forward",
             ],
             &["permissions", "--json"],
+            &["permissions", "--socket", "/s"],
+            &["permissions", "--socket=/s", "--json"],
             &["permissions", "status", "--json"],
+            &["permissions", "status", "--socket", "/s"],
+            &["--socket", "/s", "permissions", "status", "--json"],
+            &["--socket=/s", "permissions"],
             &[
                 "permissions",
                 "vnc",
@@ -1232,6 +1237,34 @@ mod tests {
             (
                 &["permissions", "status", "--label", "x"],
                 "cua-driver permissions status: unknown option '--label'",
+            ),
+            (
+                &["permissions", "status", "--socket"],
+                "cua-driver permissions status: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "status", "--socket", "--json"],
+                "cua-driver permissions status: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "--socket"],
+                "cua-driver permissions: option '--socket' needs a value",
+            ),
+            (
+                &["permissions", "grant", "--socket", "/s"],
+                "cua-driver permissions grant: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "--socket", "/s", "grant"],
+                "cua-driver permissions grant: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "vnc", "--socket", "/s"],
+                "cua-driver permissions vnc: unknown option '--socket'",
+            ),
+            (
+                &["permissions", "vnc", "shot", "s.png", "--socket", "/s"],
+                "cua-driver permissions vnc shot: unknown option '--socket'",
             ),
             (&["--bogus"], "cua-driver mcp: unknown option '--bogus'"),
         ];

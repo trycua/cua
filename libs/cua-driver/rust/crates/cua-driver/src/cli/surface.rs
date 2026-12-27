@@ -686,12 +686,13 @@ pub(super) const COMMANDS: &[Cmd] = &[
         .manifest("Inspect / raise TCC permission grants (macOS).", &[
             ("subcommand", "positional-string", "status | grant | vnc shot <out.png> | vnc click <x> <y> --label <text> | vnc type-env <NAME>"),
             ("--json", "flag", "Machine-readable payload."),
+            ("--socket", "string", "status: override the daemon socket path."),
             ("--server", "string", "vnc: the Mac's Screen Sharing server, host[:port]. Default $CUA_VNC_SERVER."),
             ("--label", "string", "vnc click: what the click approves, written to the approval log."),
         ])
         .subs(&[
             cmd("status", "Show whether Cua Driver can use your mouse and keyboard (Accessibility) and see your screen (Screen Recording), read-only and without prompts. The default subcommand.")
-                .opts(&[JSON_OUTPUT])
+                .opts(&[SOCKET, JSON_OUTPUT])
                 .examples(&[("permissions status --json", "Report the grants as JSON")]),
             cmd("grant", "Walk through the Accessibility and Screen Recording switches one at a time, then confirm with a test screenshot.")
                 .examples(&[("permissions grant", "Request the grants for CuaDriver.app")]),

@@ -7,6 +7,7 @@ permissions options (macOS):
                                   and see your screen (Screen Recording). Never asks for anything. If Cua
                                   Driver isn't running, it starts briefly in the background to check, so
                                   the answer is Cua Driver's own, not your terminal's. Add --json for data.
+    --socket <path>               Query this daemon socket or named pipe instead of the default.
   cua-driver permissions grant    Open a short guide that walks you through both switches in System
                                   Settings, one at a time, then takes a test screenshot to confirm.
   cua-driver permissions vnc      For a Mac nobody is sitting at: screenshot, click and type through its

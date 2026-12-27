@@ -265,9 +265,30 @@ impl Store {
         self.inner.lock().await.0.get(id).cloned()
     }
 
+    /// Finds the earliest record (by `started_at_ms`, then `id`) matching
+    /// `pred`, without cloning or sorting non-matching records.
+    pub async fn find(&self, pred: impl Fn(&Record) -> bool) -> Option<Record> {
+        self.inner
+            .lock()
+            .await
+            .0
+            .values()
+            .filter(|r| pred(r))
+            .min_by(|a, b| {
+                a.started_at_ms
+                    .cmp(&b.started_at_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+            .cloned()
+    }
+
     pub async fn all(&self) -> Vec<Record> {
         let mut v: Vec<Record> = self.inner.lock().await.0.values().cloned().collect();
-        v.sort_by_key(|r| (r.started_at_ms, r.id.clone()));
+        v.sort_by(|a, b| {
+            a.started_at_ms
+                .cmp(&b.started_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         v
     }
 

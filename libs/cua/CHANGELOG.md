@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.36.4](https://github.com/trycua/cua/compare/cua-sdk-v0.36.3...cua-sdk-v0.36.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-byoc:** serialize state.json with OS file lock, atomic host promotion, and fail-closed autosweep ([#10736](https://github.com/trycua/cua/issues/10736)) ([be32a95](https://github.com/trycua/cua/commit/be32a9538c5cfef7f87fc6f56dd00d599f62c1b6))
+* **cua-cli:** allowlist MCP --out extensions and refuse overwrites ([#10741](https://github.com/trycua/cua/issues/10741)) ([165cbe0](https://github.com/trycua/cua/commit/165cbe026b8a803ef7d2c18e33619deeb204bc33))
+* **cua-sandbox-core:** preserve and fail closed on network settings across forks and checkpoints ([#10731](https://github.com/trycua/cua/issues/10731)) ([7e60d9d](https://github.com/trycua/cua/commit/7e60d9ddca77cc4e90f4dba435565c0255f7d656))
+* **cua-spacesd:** prevent Move overwrite data loss with atomic swap and safe cross-device relocation ([#10711](https://github.com/trycua/cua/issues/10711)) ([6da94fa](https://github.com/trycua/cua/commit/6da94fa0398e814132a2eadbdb5943f855389fba))
+* **cua-spaces:** enforce live fail-closed Space network rules on manual hotspots ([#10737](https://github.com/trycua/cua/issues/10737)) ([95e8b6c](https://github.com/trycua/cua/commit/95e8b6c0a5ae9fb9f2ec7913a27208615521715d))
+* **cua-spaces:** require affirmative relay evidence before deleting pool hosts in elastic_reconcile ([#10730](https://github.com/trycua/cua/issues/10730)) ([2164516](https://github.com/trycua/cua/commit/216451601b6667372863f6a3c2c54e44e603bceb))
+* **cua-vmm:** fail closed on unreadable or invalid Lume network.json and persist durable policy ([#10726](https://github.com/trycua/cua/issues/10726)) ([4a806b9](https://github.com/trycua/cua/commit/4a806b92b5642610d51d301da38c4c2fbb2ea364))
+* **cua-vmm:** validate untrusted disk image headers in Rust before qemu-img and enforce checkpoint containment ([#10724](https://github.com/trycua/cua/issues/10724)) ([7116b50](https://github.com/trycua/cua/commit/7116b500cc93419b486370c98ea5f2d651cef6a7))
+
 ## [0.36.3](https://github.com/trycua/cua/compare/cua-sdk-v0.36.2...cua-sdk-v0.36.3) (2026-12-27)
 
 

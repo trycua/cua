@@ -92,6 +92,14 @@ pub fn set_cursor_shape_probe(probe: impl Fn() -> SystemCursorShape + Send + Syn
     let _ = PROBE.set(Box::new(probe));
 }
 
+/// Whether this build can report the system cursor shape at all.
+///
+/// `cua-spacesd-desktop` publishes the limitation with this, so that
+/// `Unknown` is not mistaken for a transient read failure.
+pub fn cursor_shape_supported() -> bool {
+    PROBE.get().is_some()
+}
+
 /// The shape the OS is drawing right now, or [`SystemCursorShape::Unknown`]
 /// when this platform installed no probe.
 pub fn current_system_cursor_shape() -> SystemCursorShape {

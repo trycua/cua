@@ -388,8 +388,15 @@ fn with_spaces(pid: Option<i32>, layers: LayerFilter, on_screen_only: bool) -> W
     }
 }
 
+/// The normal windows of every app, off-screen ones included, unranked and
+/// without their Spaces. `cua-spacesd-desktop` lists what it can stream.
+pub fn all_windows() -> Vec<WindowInfo> {
+    let described = read_list(false).unwrap_or_default();
+    admitted(&described, LayerFilter::ZeroOnly, None)
+}
+
 /// The on-screen normal windows, ranked.
-pub(crate) fn visible_windows() -> Vec<WindowInfo> {
+pub fn visible_windows() -> Vec<WindowInfo> {
     on_screen(LayerFilter::ZeroOnly, None)
 }
 

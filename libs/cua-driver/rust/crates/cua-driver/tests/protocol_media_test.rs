@@ -59,7 +59,7 @@ fn recording_session() {
     if cfg!(target_os = "windows") {
         d.send(&serde_json::json!({
             "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"click","arguments":{"button":"none","x":100.0,"y":200.0}}
+            "params":{"name":"hover","arguments":{"x":100.0,"y":200.0}}
         }));
     } else {
         d.send(&serde_json::json!({

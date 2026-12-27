@@ -460,8 +460,8 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
     let action = match name {
         "get_desktop_state" | "get_window_state" | "get_ax_tree" | "screenshot"
         | "get_browser_state" => CursorAction::Observe,
-        "click" if args["button"] == "none" => CursorAction::Navigate,
         "click" => CursorAction::Click,
+        "hover" => CursorAction::Navigate,
         "drag" => CursorAction::Drag,
         "scroll" => CursorAction::Scroll,
         "type_text" | "set_value" => CursorAction::Text,

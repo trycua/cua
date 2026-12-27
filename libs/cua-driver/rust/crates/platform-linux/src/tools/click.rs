@@ -2154,8 +2154,6 @@ mod click_button_schema_tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        for need in ["left", "right", "middle", "none"] {
-            assert!(enum_vals.contains(&need), "missing {need} in button.enum");
-        }
+        assert_eq!(enum_vals, ["left", "right", "middle"]);
     }
 }

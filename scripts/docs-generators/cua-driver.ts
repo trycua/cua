@@ -182,14 +182,14 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'click',
     title: 'Click tool',
-    summary: 'Click by element or pixel, choose a button and count, or hover',
+    summary: 'Click by element or pixel and choose a button and count',
     tools: ['click'],
   },
   {
     slug: 'pointer',
     title: 'Pointer tools',
-    summary: 'Drag and scroll',
-    tools: ['drag', 'scroll', 'parallel_mouse_drag'],
+    summary: 'Hover, drag and scroll',
+    tools: ['hover', 'drag', 'scroll', 'parallel_mouse_drag'],
   },
   {
     slug: 'keyboard',
@@ -246,8 +246,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'maintenance',
     title: 'Configuration and maintenance tools',
-    summary: 'Configuration, permissions, health, updates and on-demand guides',
-    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update', 'get_guide'],
+    summary: 'Configuration, permissions, health and updates',
+    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update'],
   },
 ];
 

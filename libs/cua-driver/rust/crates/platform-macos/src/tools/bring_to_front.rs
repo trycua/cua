@@ -8,8 +8,15 @@
 //! an exact `window_id` is supplied, the tool independently verifies the
 //! process, semantic key window, and per-display front position before it
 //! says `activated: true`.
+//!
+//! Activation leaves a minimized window in the Dock, so the tool clears
+//! `AXMinimized` first and reads it back. Without a `window_id` it restores
+//! one window when the app would otherwise show none, and it never reports a
+//! process whose windows all stayed in the Dock as brought to the foreground.
+//! An app that has no window, or whose windows Accessibility cannot read, is
+//! still activated, and the answer says that it shows none.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_graphics::display::CGDisplay;
 use cua_driver_core::pacing::poll_until;
@@ -25,10 +32,12 @@ use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use serde_json::{json, Value};
 
 use super::process_exists;
-use crate::ax::bindings::raise_exact_window_of_pid;
+use crate::ax::bindings::{
+    raise_exact_window_of_pid, scan_dock_windows, DockScan, DockWindow, MinimizedWindow,
+};
 use crate::focus::front::{await_process, confirm_front, remains_front, Front, Outcome};
 use crate::windows::{
-    is_description_indicator_shaped, overlap_area, WindowBounds, WindowDescription,
+    is_description_indicator_shaped, overlap_area, WindowBounds, WindowDescription, WindowInfo,
 };
 
 /// How long AppKit may lag the kernel before a live pid counts as not an
@@ -36,6 +45,14 @@ use crate::windows::{
 /// app for under 200 ms; the bound leaves room for a loaded machine.
 const APP_LOOKUP_GRACE: Duration = Duration::from_secs(1);
 const APP_LOOKUP_POLL: Duration = Duration::from_millis(20);
+
+/// How long a window may take to reach the screen, out of the Dock or with a
+/// switch to its Space.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a hidden app may take to show a window before its minimized ones
+/// are looked at.
+const UNHIDE_GRACE: Duration = Duration::from_millis(300);
+const RESTORE_POLL: Duration = Duration::from_millis(20);
 
 /// Why no `NSRunningApplication` could be had for a pid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +112,246 @@ fn await_application<T>(
     .unwrap_or(Err(AppMissing::NotAnApplication))
 }
 
+/// What became of a window's `AXMinimized`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Minimized {
+    /// The last reading; `None` when it was not or could not be read.
+    now: Option<bool>,
+    /// It read minimized before the request and not minimized after it.
+    restored: bool,
+}
+
+/// Take a minimized window out of the Dock. Only a reading decides whether it
+/// left, never the app's answer to the request. A window that does not read
+/// minimized gets no request.
+fn restore_minimized(
+    mut read: impl FnMut() -> Option<bool>,
+    request: impl FnOnce(),
+    timeout: Duration,
+    poll: Duration,
+) -> Minimized {
+    let mut now = read();
+    if now != Some(true) {
+        return Minimized {
+            now,
+            restored: false,
+        };
+    }
+    request();
+    let restored = poll_until(timeout, poll, || {
+        now = read();
+        (now == Some(false)).then_some(())
+    })
+    .is_some();
+    Minimized { now, restored }
+}
+
+impl Minimized {
+    /// `self`, or what `again` reads when the window still was minimized.
+    fn unless_stuck(self, again: impl FnOnce() -> Option<bool>) -> Self {
+        if self.now != Some(true) {
+            return self;
+        }
+        let now = again();
+        Self {
+            now,
+            restored: now == Some(false),
+        }
+    }
+}
+
+fn restore_window(window: &mut DockWindow) -> Minimized {
+    let window = std::cell::RefCell::new(window);
+    restore_minimized(
+        || window.borrow_mut().minimized(),
+        || window.borrow_mut().unminimize(),
+        RESTORE_TIMEOUT,
+        RESTORE_POLL,
+    )
+}
+
+/// The window to restore for an app that shows none: its main window, else
+/// the first standard window, else the first one listed.
+fn primary_minimized(windows: &[MinimizedWindow]) -> Option<u32> {
+    windows
+        .iter()
+        .filter(|window| window.window_id.is_some())
+        .min_by_key(|window| (!window.main, !window.standard))
+        .and_then(|window| window.window_id)
+}
+
+/// A window that was not on screen before its app was activated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OffScreenWindow {
+    window_id: u32,
+    /// It sits on a Space that no display shows.
+    on_other_space: bool,
+}
+
+fn observe_off_screen_windows(pid: i32) -> Vec<OffScreenWindow> {
+    let seen = crate::windows::pid_layer0_windows_with_space_snapshot(pid);
+    off_screen_windows(
+        seen.all_descriptions.as_deref().unwrap_or_default(),
+        &seen.windows,
+        pid,
+    )
+}
+
+fn off_screen_windows(
+    described: &[WindowDescription],
+    spaces: &[WindowInfo],
+    pid: i32,
+) -> Vec<OffScreenWindow> {
+    described
+        .iter()
+        .filter(|window| !window.is_on_screen && is_ordinary_window(window, pid))
+        .map(|window| OffScreenWindow {
+            window_id: window.window_id,
+            on_other_space: spaces.iter().any(|info| {
+                info.window_id == window.window_id
+                    && info.on_current_space == Some(false)
+                    // A closed window belongs to no Space at all.
+                    && info.space_ids.as_ref().is_some_and(|ids| !ids.is_empty())
+            }),
+        })
+        .collect()
+}
+
+/// Add the windows on other Spaces to a scan: `AXWindows` can leave them out,
+/// so each one it does not list is asked for its own `AXMinimized`. One that
+/// does not read minimized counts as open.
+fn include_other_spaces(
+    mut scan: DockScan,
+    off_screen: &[OffScreenWindow],
+    mut minimized: impl FnMut(u32) -> Option<bool>,
+    budget: Duration,
+) -> DockScan {
+    let started = Instant::now();
+    for window in off_screen.iter().filter(|window| window.on_other_space) {
+        let window_id = Some(window.window_id);
+        if scan.open.contains(&window.window_id)
+            || scan
+                .minimized
+                .iter()
+                .any(|seen| seen.window_id == window_id)
+        {
+            continue;
+        }
+        // An app that did not answer the scan does not answer this either.
+        let readable = scan.complete && started.elapsed() < budget;
+        if !readable {
+            scan.complete = false;
+        }
+        if readable && minimized(window.window_id) == Some(true) {
+            scan.minimized.push(MinimizedWindow {
+                window_id,
+                main: false,
+                standard: true,
+            });
+        } else {
+            scan.open.push(window.window_id);
+        }
+    }
+    scan
+}
+
+/// What an activated process shows on screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ProcessWindows {
+    visible: usize,
+    /// How many read minimized; `None` when that was not or could not be
+    /// read. It is read only when no window is visible at first.
+    minimized: Option<usize>,
+    /// The window restored from the Dock.
+    restored: Option<u32>,
+    /// A window was asked to leave the Dock and was not seen to.
+    stuck: bool,
+    /// The app has a window that is not minimized, on another Space or
+    /// hidden, and was given time to show it.
+    awaited: bool,
+}
+
+/// Make sure an activated process shows a window. One that shows none gets
+/// its primary minimized window restored, unless it has another window on
+/// its way to the screen.
+fn reveal_process_window(
+    mut visible: impl FnMut() -> usize,
+    mut scan: impl FnMut() -> DockScan,
+    off_screen: &[OffScreenWindow],
+    restore: impl FnOnce(u32) -> Minimized,
+    grace: Duration,
+    timeout: Duration,
+    poll: Duration,
+) -> ProcessWindows {
+    let mut shown =
+        |wait| poll_until(wait, poll, || Some(visible()).filter(|n| *n > 0)).unwrap_or(0);
+    // What was read counts even when other windows did not answer.
+    let count = |scan: &DockScan| {
+        (scan.complete || !scan.minimized.is_empty()).then_some(scan.minimized.len())
+    };
+    let at_once = shown(grace);
+    if at_once > 0 {
+        return ProcessWindows {
+            visible: at_once,
+            ..Default::default()
+        };
+    }
+    let found = scan();
+    if off_screen
+        .iter()
+        .any(|window| found.open.contains(&window.window_id))
+    {
+        return ProcessWindows {
+            visible: shown(timeout),
+            minimized: count(&found),
+            awaited: true,
+            ..Default::default()
+        };
+    }
+    let Some(window_id) = primary_minimized(&found.minimized) else {
+        return ProcessWindows {
+            // One can have opened during the scan.
+            visible: shown(Duration::ZERO),
+            minimized: count(&found),
+            ..Default::default()
+        };
+    };
+    let restored = restore(window_id).restored;
+    // A slow app can show the window without having answered in time.
+    let visible = shown(if restored { timeout } else { Duration::ZERO });
+    ProcessWindows {
+        visible,
+        minimized: count(&scan()),
+        restored: restored.then_some(window_id),
+        stuck: !restored,
+        awaited: false,
+    }
+}
+
+/// Whether a user could see this window of `pid` once it is on screen.
+fn is_ordinary_window(window: &WindowDescription, pid: i32) -> bool {
+    window.pid == pid
+        && window.layer == 0
+        && window.alpha > 0.0
+        && window.bounds.width > 1.0
+        && window.bounds.height > 1.0
+        && !is_description_indicator_shaped(window)
+}
+
+/// The ordinary windows `pid` has on screen that a user can see.
+fn visible_window_count(windows: &[WindowDescription], pid: i32) -> usize {
+    windows
+        .iter()
+        .filter(|window| window.is_on_screen && is_ordinary_window(window, pid))
+        .count()
+}
+
+fn observe_visible_windows(pid: i32) -> usize {
+    let mut windows = crate::windows::on_screen_descriptions();
+    windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    visible_window_count(&windows, pid)
+}
+
 /// The frontmost window that lies over part of the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Occluder {
@@ -111,6 +368,7 @@ struct ExactWindowObservation {
     process_front_window_on_display: Option<u32>,
     target_visible_ordinary: bool,
     occluder: Option<Occluder>,
+    minimized: Minimized,
     timed_out: bool,
 }
 
@@ -147,7 +405,9 @@ impl ExactWindowObservation {
         Front {
             process_activated: self.process_activated(pid),
             focused: self.exact_window_focused(window_id),
-            front_in_process: self.exact_window_front_in_process_on_display(window_id),
+            // WindowServer still lists a window that is sliding into the Dock.
+            front_in_process: self.exact_window_front_in_process_on_display(window_id)
+                && self.minimized.now != Some(true),
             unanimous: self.workspace_frontmost_pid == Some(pid)
                 && self.front_process_matches_target == Some(true)
                 && self.exact_window_frontmost_ordinary(window_id),
@@ -264,6 +524,7 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         process_front_window_on_display,
         target_visible_ordinary,
         occluder,
+        minimized: Minimized::default(),
         timed_out: false,
     }
 }
@@ -279,6 +540,26 @@ fn already_front(observation: ExactWindowObservation, pid: i32, window_id: u32) 
         && observation
             .workspace_frontmost_pid
             .is_none_or(|front| front == pid)
+}
+
+/// Read `AXMinimized` for a window that otherwise is front already: every
+/// other source still names a window that is sliding into the Dock.
+fn with_minimized(
+    seen: ExactWindowObservation,
+    pid: i32,
+    window_id: u32,
+    minimized: impl FnOnce() -> Option<bool>,
+) -> ExactWindowObservation {
+    if !already_front(seen, pid, window_id) {
+        return seen;
+    }
+    ExactWindowObservation {
+        minimized: Minimized {
+            now: minimized(),
+            restored: false,
+        },
+        ..seen
+    }
 }
 
 fn wait_for_exact_window(
@@ -316,7 +597,9 @@ fn activate(app: &NSRunningApplication, options: NSApplicationActivationOptions)
 
 /// Activate `pid` and make `window_id` its key window exactly as
 /// `bring_to_front` does (SkyLight process front, exact make-key, Cocoa
-/// activation, AX raise), then wait for the exact postcondition. Blocking.
+/// activation, AX raise), then wait for the exact postcondition. It borrows
+/// the front for one action, so it leaves a minimized window in the Dock.
+/// Blocking.
 ///
 /// Used by the foreground `type_text` rung: a SkyLight front alone does not
 /// make the app active for AppKit, so a window the typing opens (Chrome's
@@ -373,16 +656,28 @@ fn exact_result(
     let frontmost_pid = observation.frontmost_pid(pid);
     let exact_window_frontmost_ordinary = observation.exact_window_frontmost_ordinary(window_id);
     let unobstructed = observation.exact_window_unobstructed();
-    let failing_predicates = front.failing(timed_out);
+    let still_minimized = observation.minimized.now == Some(true);
+    let mut failing_predicates = front.failing(timed_out);
+    if still_minimized {
+        failing_predicates.push("not_minimized");
+    }
     let mut structured = json!({
         "status": outcome.as_str(),
-        "code": if activated { "bring_to_front_exact_window_verified" } else { "bring_to_front_exact_window_unverified" },
+        "code": if activated {
+            "bring_to_front_exact_window_verified"
+        } else if still_minimized {
+            "bring_to_front_window_still_minimized"
+        } else {
+            "bring_to_front_exact_window_unverified"
+        },
         "pid": pid,
         "window_id": window_id,
         "activated": activated,
         "path": path,
         "request_accepted": request_accepted,
         "process_activated": process_activated,
+        "minimized": observation.minimized.now,
+        "unminimized": observation.minimized.restored,
         "timed_out": timed_out,
         "exact_window_effect": {
             "verified": activated,
@@ -412,6 +707,9 @@ fn exact_result(
     }
     if activated {
         let mut text = format!("Brought exact window {window_id} for pid {pid} to the foreground.");
+        if observation.minimized.restored {
+            text.push_str(" It was minimized and has been restored from the Dock.");
+        }
         if let Some(occluder) = observation.occluder {
             text.push_str(&format!(
                 " Window {} of pid {} lies over part of it and may intercept desktop \
@@ -420,6 +718,12 @@ fn exact_result(
             ));
         }
         ToolResult::text(text).with_structured(structured)
+    } else if still_minimized {
+        ToolResult::error(format!(
+            "bring_to_front: window {window_id} of pid {pid} is still minimized in the Dock: the \
+             app did not restore it (process_activated={process_activated})."
+        ))
+        .with_structured(structured)
     } else {
         ToolResult::error(format!(
             "bring_to_front: exact window {window_id} for pid {pid} was not verified \
@@ -432,6 +736,131 @@ fn exact_result(
         ))
         .with_structured(structured)
     }
+}
+
+/// The answer to a call without a `window_id`. `windows` is `None` when the
+/// process never became frontmost, so its windows were not looked at.
+fn process_result(
+    pid: i32,
+    request_accepted: bool,
+    process_activated: bool,
+    windows: Option<ProcessWindows>,
+) -> ToolResult {
+    let seen = windows.unwrap_or_default();
+    let (code, message) = match windows {
+        Some(_) if !process_activated => (
+            "bring_to_front_process_unverified",
+            Err(format!("pid {pid} did not stay frontmost")),
+        ),
+        None => (
+            "bring_to_front_process_unverified",
+            Err(format!("pid {pid} did not become frontmost")),
+        ),
+        Some(ProcessWindows {
+            visible: 1..,
+            restored,
+            ..
+        }) => (
+            "bring_to_front_process_verified",
+            Ok(match restored {
+                Some(window_id) => format!(
+                    "Brought pid {pid} to the foreground and restored its minimized window \
+                     {window_id} from the Dock."
+                ),
+                None => format!("Brought pid {pid} to the foreground."),
+            }),
+        ),
+        Some(ProcessWindows {
+            restored: Some(window_id),
+            ..
+        }) => (
+            "bring_to_front_window_not_visible",
+            Err(format!(
+                "pid {pid} is frontmost and window {window_id} is no longer minimized, but no \
+                 window of it is on screen"
+            )),
+        ),
+        Some(ProcessWindows {
+            minimized: Some(count @ 1..),
+            awaited: true,
+            ..
+        }) => (
+            "bring_to_front_window_not_visible",
+            Err(format!(
+                "pid {pid} is frontmost but shows no window: an open one did not reach the \
+                 screen, and {count} stay minimized in the Dock"
+            )),
+        ),
+        Some(ProcessWindows {
+            minimized: Some(count @ 1..),
+            ..
+        }) => (
+            "bring_to_front_window_still_minimized",
+            Err(format!(
+                "pid {pid} is frontmost but shows no window: {count} still minimized in the Dock"
+            )),
+        ),
+        Some(ProcessWindows { stuck: true, .. }) => (
+            "bring_to_front_window_not_visible",
+            Err(format!(
+                "pid {pid} is frontmost but shows no window: whether its minimized window left \
+                 the Dock could not be confirmed"
+            )),
+        ),
+        // No window is known to be minimized, so activating it was the whole job.
+        Some(ProcessWindows { awaited: true, .. }) => (
+            "bring_to_front_process_verified",
+            Ok(format!(
+                "Activated pid {pid}, but its open window is not on screen; it may be on another \
+                 Space."
+            )),
+        ),
+        Some(ProcessWindows {
+            minimized: Some(_), ..
+        }) => (
+            "bring_to_front_process_verified",
+            Ok(format!(
+                "Activated pid {pid}, but it has no visible or minimized window to bring forward."
+            )),
+        ),
+        Some(ProcessWindows {
+            minimized: None, ..
+        }) => (
+            "bring_to_front_process_verified",
+            Ok(format!(
+                "Activated pid {pid}, but it shows no window, and whether it has minimized ones \
+                 could not be read."
+            )),
+        ),
+    };
+    let activated = message.is_ok();
+    let structured = json!({
+        "status": if activated {
+            "activated"
+        } else if request_accepted || process_activated {
+            "partial"
+        } else {
+            "failed"
+        },
+        "code": code,
+        "pid": pid,
+        "window_id": Value::Null,
+        "activated": activated,
+        "path": "cocoa",
+        "request_accepted": request_accepted,
+        "process_activated": process_activated,
+        "visible_windows": windows.map(|windows| windows.visible),
+        "minimized_windows": seen.minimized,
+        "unminimized": seen.restored.is_some(),
+        "unminimized_window_id": seen.restored,
+    });
+    match message {
+        Ok(text) => ToolResult::text(text),
+        Err(text) => ToolResult::error(format!(
+            "bring_to_front: {text} (request_accepted={request_accepted})."
+        )),
+    }
+    .with_structured(structured)
 }
 
 use cua_driver_core::os_backend::ActivateWindow;
@@ -507,8 +936,13 @@ impl super::backend::Native {
                 }));
             }
 
+            let mut dock_window = DockWindow::new(pid, window_id);
             if let Some((request_accepted, confirmed)) = remains_front(
-                || observe_exact_window(pid, window_id),
+                || {
+                    with_minimized(observe_exact_window(pid, window_id), pid, window_id, || {
+                        dock_window.minimized()
+                    })
+                },
                 |seen| already_front(*seen, pid, window_id),
                 || {
                     let native_key_requested =
@@ -520,6 +954,16 @@ impl super::backend::Native {
             ) {
                 return exact_result(pid, window_id, "already_front", request_accepted, confirmed);
             }
+
+            // Activation, AXRaise and AXMain all leave a minimized window in
+            // the Dock, so it has to come out first. A hidden app can ignore
+            // that request.
+            unsafe {
+                if app.isHidden() {
+                    app.unhide();
+                }
+            }
+            let minimized = restore_window(&mut dock_window);
 
             // The persistent kCPSNoWindows request owns process activation
             // without broadly ordering every application window. The separate
@@ -537,6 +981,12 @@ impl super::backend::Native {
                 NSApplicationActivationOptions::NSApplicationActivateAllWindows,
             );
             crate::apps::invalidate_frontmost_pid_cache();
+            // An app that ignored the request while it was hidden or inactive
+            // gets it once more when it is active.
+            let minimized = minimized.unless_stuck(|| {
+                await_process(|| crate::apps::frontmost_pid_fresh() == Some(pid));
+                restore_window(&mut dock_window).now
+            });
             let ax_window_requested = raise_exact_window_of_pid(pid, window_id);
             let path = match (
                 skylight_process_accepted,
@@ -559,40 +1009,66 @@ impl super::backend::Native {
                 || skylight_exact_accepted
                 || cocoa_accepted
                 || ax_window_requested;
+            let observation = wait_for_exact_window(pid, window_id, before);
+            // A slow app may have restored it in the meantime.
+            let minimized = minimized.unless_stuck(|| dock_window.minimized());
             return exact_result(
                 pid,
                 window_id,
                 path,
                 request_accepted,
-                wait_for_exact_window(pid, window_id, before),
+                ExactWindowObservation {
+                    minimized,
+                    ..observation
+                },
             );
         }
 
+        // What activation has to bring on screen is only told apart before it.
+        let hidden = unsafe { app.isHidden() };
+        let off_screen = if observe_visible_windows(pid) == 0 {
+            observe_off_screen_windows(pid)
+        } else {
+            Vec::new()
+        };
+        // The activation helper keeps the abort check and invalidates the
+        // primed key windows around the Cocoa activation.
         let request_accepted = activate(
             &app,
             NSApplicationActivationOptions::NSApplicationActivateAllWindows,
         );
         crate::apps::invalidate_frontmost_pid_cache();
-        let activated = await_process(|| crate::apps::frontmost_pid_fresh() == Some(pid));
-        let structured = json!({
-            "status": if activated { "activated" } else if request_accepted { "partial" } else { "failed" },
-            "code": if activated { "bring_to_front_process_verified" } else { "bring_to_front_process_unverified" },
-            "pid": pid,
-            "window_id": Value::Null,
-            "activated": activated,
-            "path": "cocoa",
-            "request_accepted": request_accepted,
-            "process_activated": activated,
-        });
-        if activated {
-            ToolResult::text(format!("Brought pid {pid} to the foreground."))
-                .with_structured(structured)
-        } else {
-            ToolResult::error(format!(
-                "bring_to_front: pid {pid} did not become frontmost (request_accepted={request_accepted})."
-            ))
-            .with_structured(structured)
+        let frontmost = || crate::apps::frontmost_pid_fresh() == Some(pid);
+        if !await_process(frontmost) {
+            return process_result(pid, request_accepted, false, None);
         }
+        let windows = reveal_process_window(
+            || observe_visible_windows(pid),
+            || {
+                include_other_spaces(
+                    scan_dock_windows(pid),
+                    &off_screen,
+                    |window_id| DockWindow::new(pid, window_id).minimized(),
+                    RESTORE_TIMEOUT,
+                )
+            },
+            &off_screen,
+            |window_id| {
+                let minimized = restore_window(&mut DockWindow::new(pid, window_id));
+                if minimized.restored {
+                    raise_exact_window_of_pid(pid, window_id);
+                }
+                minimized
+            },
+            if hidden { UNHIDE_GRACE } else { Duration::ZERO },
+            RESTORE_TIMEOUT,
+            RESTORE_POLL,
+        );
+        // Waiting for a window takes time in which another app can take the
+        // front.
+        let waited = windows.restored.is_some() || windows.stuck || windows.awaited;
+        let process_activated = !waited || await_process(frontmost);
+        process_result(pid, request_accepted, process_activated, Some(windows))
     }
 }
 
@@ -600,7 +1076,6 @@ impl super::backend::Native {
 mod tests {
     use super::*;
     use crate::focus::front::FRONT_TIMEOUT;
-    use std::time::Instant;
 
     const NO_WAIT: Duration = Duration::ZERO;
 
@@ -682,6 +1157,7 @@ mod tests {
             process_front_window_on_display: frontmost_ordinary_window_id,
             target_visible_ordinary,
             occluder: None,
+            minimized: Minimized::default(),
             timed_out: false,
         }
     }
@@ -699,6 +1175,7 @@ mod tests {
             process_front_window_on_display,
             target_visible_ordinary: true,
             occluder: None,
+            minimized: Minimized::default(),
             timed_out: false,
         }
     }
@@ -1347,5 +1824,672 @@ mod tests {
             structured["failing_predicates"],
             json!(["process_activated"])
         );
+    }
+
+    fn minimized_window(window_id: u32, main: bool, standard: bool) -> MinimizedWindow {
+        MinimizedWindow {
+            window_id: Some(window_id),
+            main,
+            standard,
+        }
+    }
+
+    fn scanned(minimized: Vec<MinimizedWindow>, open: Vec<u32>) -> DockScan {
+        DockScan {
+            minimized,
+            open,
+            complete: true,
+        }
+    }
+
+    /// Run `restore_minimized` over scripted readings; the last one repeats.
+    fn restore_over(readings: &[Option<bool>]) -> (Minimized, usize) {
+        let (mut reads, mut requests) = (0, 0);
+        let result = restore_minimized(
+            || {
+                let reading = readings[reads.min(readings.len() - 1)];
+                reads += 1;
+                reading
+            },
+            || requests += 1,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+        );
+        (result, requests)
+    }
+
+    #[test]
+    fn only_a_window_that_reads_minimized_is_asked_to_leave_the_dock() {
+        for reading in [Some(false), None] {
+            let (minimized, requests) = restore_over(&[reading]);
+            assert_eq!(requests, 0);
+            assert_eq!(
+                minimized,
+                Minimized {
+                    now: reading,
+                    restored: false
+                }
+            );
+        }
+        let (minimized, requests) = restore_over(&[Some(true), Some(true), Some(false)]);
+        assert_eq!(requests, 1);
+        assert_eq!(
+            minimized,
+            Minimized {
+                now: Some(false),
+                restored: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_window_that_keeps_reading_minimized_is_not_restored() {
+        for (readings, now) in [
+            (vec![Some(true)], Some(true)),
+            // It stopped answering: unknown, not restored.
+            (vec![Some(true), None], None),
+        ] {
+            let (minimized, requests) = restore_over(&readings);
+            assert_eq!(requests, 1);
+            assert_eq!(
+                minimized,
+                Minimized {
+                    now,
+                    restored: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_main_then_the_first_standard_minimized_window_is_primary() {
+        let panel = minimized_window(1, false, false);
+        let first = minimized_window(2, false, true);
+        let second = minimized_window(3, false, true);
+        let main = minimized_window(4, true, true);
+        assert_eq!(primary_minimized(&[panel, first, second, main]), Some(4));
+        assert_eq!(primary_minimized(&[panel, first, second]), Some(2));
+        assert_eq!(primary_minimized(&[panel]), Some(1));
+        assert_eq!(primary_minimized(&[]), None);
+        let unaddressable = MinimizedWindow {
+            window_id: None,
+            ..main
+        };
+        assert_eq!(primary_minimized(&[unaddressable, panel]), Some(1));
+        assert_eq!(primary_minimized(&[unaddressable]), None);
+    }
+
+    #[test]
+    fn an_app_that_shows_a_window_keeps_its_minimized_ones_in_the_dock() {
+        let mut reads = 0;
+        let windows = reveal_process_window(
+            || {
+                reads += 1;
+                // Unhiding takes a moment.
+                usize::from(reads > 2) * 2
+            },
+            || panic!("a visible window needs no minimized lookup"),
+            &[],
+            |_| panic!("a visible window needs no restore"),
+            Duration::from_secs(5),
+            NO_WAIT,
+            NO_WAIT,
+        );
+        assert_eq!(
+            windows,
+            ProcessWindows {
+                visible: 2,
+                ..Default::default()
+            }
+        );
+        let result = process_result(42, true, true, Some(windows));
+        assert_eq!(result.is_error, None);
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "bring_to_front_process_verified");
+        assert_eq!(structured["visible_windows"], 2);
+        assert_eq!(structured["unminimized"], false);
+    }
+
+    /// An app with minimized windows 7 (main) and 8 whose restore ends in
+    /// `after`, with `visible_after` windows on screen from then on.
+    fn reveal_all_minimized(after: Minimized, visible_after: usize) -> ProcessWindows {
+        let asked = std::cell::Cell::new(false);
+        reveal_process_window(
+            || if asked.get() { visible_after } else { 0 },
+            || {
+                let mut windows = vec![minimized_window(8, false, true)];
+                if !(asked.get() && (after.restored || visible_after > 0)) {
+                    windows.push(minimized_window(7, true, true));
+                }
+                scanned(windows, Vec::new())
+            },
+            &[],
+            |window_id| {
+                assert_eq!(window_id, 7);
+                asked.set(true);
+                after
+            },
+            NO_WAIT,
+            NO_WAIT,
+            NO_WAIT,
+        )
+    }
+
+    #[test]
+    fn an_app_with_only_minimized_windows_gets_its_primary_one_restored() {
+        let restored = Minimized {
+            now: Some(false),
+            restored: true,
+        };
+        let windows = reveal_all_minimized(restored, 1);
+        assert_eq!(
+            windows,
+            ProcessWindows {
+                visible: 1,
+                minimized: Some(1),
+                restored: Some(7),
+                ..Default::default()
+            }
+        );
+        let result = process_result(42, true, true, Some(windows));
+        assert_eq!(result.is_error, None);
+        assert!(format!("{:?}", result.content).contains("restored its minimized window 7"));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["activated"], true);
+        assert_eq!(structured["unminimized"], true);
+        assert_eq!(structured["unminimized_window_id"], 7);
+        assert_eq!(structured["visible_windows"], 1);
+        assert_eq!(structured["minimized_windows"], 1);
+
+        // AXMinimized cleared, yet nothing reached the screen.
+        let hidden = process_result(42, true, true, Some(reveal_all_minimized(restored, 0)));
+        assert_eq!(hidden.is_error, Some(true));
+        let structured = hidden.structured_content.unwrap();
+        assert_eq!(structured["code"], "bring_to_front_window_not_visible");
+        assert_eq!(structured["activated"], false);
+        assert_eq!(structured["unminimized"], true);
+
+        // Another app took the front during the restore.
+        let lost = process_result(42, true, false, Some(windows));
+        assert_eq!(lost.is_error, Some(true));
+        assert_eq!(lost.structured_content.unwrap()["activated"], false);
+    }
+
+    #[test]
+    fn an_active_process_whose_windows_stay_minimized_is_not_a_success() {
+        let stuck = Minimized {
+            now: Some(true),
+            restored: false,
+        };
+        let result = process_result(42, true, true, Some(reveal_all_minimized(stuck, 0)));
+        assert_eq!(result.is_error, Some(true));
+        let text = format!("{:?}", result.content);
+        assert!(text.contains("2 still minimized in the Dock"), "{text}");
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "bring_to_front_window_still_minimized");
+        assert_eq!(structured["status"], "partial");
+        assert_eq!(structured["activated"], false);
+        assert_eq!(structured["process_activated"], true);
+        assert_eq!(structured["visible_windows"], 0);
+        assert_eq!(structured["minimized_windows"], 2);
+        assert_eq!(structured["unminimized"], false);
+        assert_eq!(structured["unminimized_window_id"], Value::Null);
+    }
+
+    #[test]
+    fn a_window_that_reached_the_screen_counts_although_its_restore_was_inconclusive() {
+        for now in [Some(true), None] {
+            let slow = Minimized {
+                now,
+                restored: false,
+            };
+            let windows = reveal_all_minimized(slow, 1);
+            assert_eq!(windows.visible, 1);
+            assert!(windows.stuck);
+            let result = process_result(42, true, true, Some(windows));
+            assert_eq!(result.is_error, None);
+            let structured = result.structured_content.unwrap();
+            assert_eq!(structured["code"], "bring_to_front_process_verified");
+            assert_eq!(structured["visible_windows"], 1);
+            assert_eq!(structured["minimized_windows"], 1);
+            assert_eq!(structured["unminimized"], false);
+        }
+    }
+
+    #[test]
+    fn a_minimized_window_that_was_found_and_not_restored_is_never_a_success() {
+        let stuck = Minimized {
+            now: None,
+            restored: false,
+        };
+        // The app stopped answering, or the window closed, after the first scan.
+        for (rescan, minimized) in [
+            (DockScan::default(), Value::Null),
+            (scanned(Vec::new(), Vec::new()), json!(0)),
+        ] {
+            let mut scans = 0;
+            let windows = reveal_process_window(
+                || 0,
+                || {
+                    scans += 1;
+                    match scans {
+                        1 => scanned(vec![minimized_window(7, true, true)], Vec::new()),
+                        _ => rescan.clone(),
+                    }
+                },
+                &[],
+                |_| stuck,
+                NO_WAIT,
+                NO_WAIT,
+                NO_WAIT,
+            );
+            let result = process_result(42, true, true, Some(windows));
+            assert_eq!(result.is_error, Some(true));
+            let structured = result.structured_content.unwrap();
+            assert_eq!(structured["code"], "bring_to_front_window_not_visible");
+            assert_eq!(structured["minimized_windows"], minimized);
+        }
+
+        // One that gives no id cannot be asked, and one that was found counts
+        // although another did not answer.
+        let unaddressable = DockScan {
+            minimized: vec![MinimizedWindow {
+                window_id: None,
+                ..minimized_window(7, true, true)
+            }],
+            ..DockScan::default()
+        };
+        let windows = reveal_process_window(
+            || 0,
+            || unaddressable.clone(),
+            &[],
+            |_| panic!("a window without an id cannot be asked"),
+            NO_WAIT,
+            NO_WAIT,
+            NO_WAIT,
+        );
+        let result = process_result(42, true, true, Some(windows));
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content.unwrap()["code"],
+            "bring_to_front_window_still_minimized"
+        );
+    }
+
+    #[test]
+    fn an_app_without_visible_windows_is_activated_at_once_and_says_so() {
+        // No AX windows, and Accessibility off for the process.
+        for (scan, minimized, says) in [
+            (
+                scanned(Vec::new(), Vec::new()),
+                json!(0),
+                "no visible or minimized window",
+            ),
+            (
+                DockScan::default(),
+                Value::Null,
+                "whether it has minimized ones could not be read",
+            ),
+        ] {
+            let started = Instant::now();
+            let windows = reveal_process_window(
+                || 0,
+                || scan.clone(),
+                &[],
+                |_| panic!("nothing to restore"),
+                NO_WAIT,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            );
+            assert!(started.elapsed() < Duration::from_secs(10), "it waited");
+            let result = process_result(42, true, true, Some(windows));
+            assert_eq!(result.is_error, None);
+            let text = format!("{:?}", result.content);
+            assert!(text.contains(says), "{text}");
+            assert!(!text.contains("to the foreground"), "{text}");
+            let structured = result.structured_content.unwrap();
+            assert_eq!(structured["code"], "bring_to_front_process_verified");
+            assert_eq!(structured["activated"], true);
+            assert_eq!(structured["visible_windows"], 0);
+            assert_eq!(structured["minimized_windows"], minimized);
+        }
+    }
+
+    /// An app with window 7 in the Dock and window 9 open on another Space,
+    /// which is on screen from read `shown_at` on.
+    fn reveal_from_another_space(docked: bool, shown_at: usize) -> ProcessWindows {
+        let mut reads = 0;
+        let docked = docked.then(|| minimized_window(7, true, true));
+        let elsewhere = OffScreenWindow {
+            window_id: 9,
+            on_other_space: true,
+        };
+        reveal_process_window(
+            || {
+                reads += 1;
+                usize::from(reads >= shown_at)
+            },
+            || scanned(docked.into_iter().collect(), vec![9]),
+            &[elsewhere],
+            |_| panic!("the open window is on its way: leave the Dock alone"),
+            NO_WAIT,
+            Duration::from_millis(30),
+            Duration::from_millis(1),
+        )
+    }
+
+    #[test]
+    fn a_window_on_another_space_is_awaited_instead_of_restoring_one_from_the_dock() {
+        let windows = reveal_from_another_space(true, 4);
+        assert_eq!(
+            windows,
+            ProcessWindows {
+                visible: 1,
+                minimized: Some(1),
+                awaited: true,
+                ..Default::default()
+            }
+        );
+        let result = process_result(42, true, true, Some(windows));
+        assert_eq!(result.is_error, None);
+
+        // It never came: a success only while nothing is known to be minimized.
+        let alone = reveal_from_another_space(false, usize::MAX);
+        let result = process_result(42, true, true, Some(alone));
+        assert_eq!(result.is_error, None);
+        assert!(format!("{:?}", result.content).contains("not on screen"));
+        assert_eq!(result.structured_content.unwrap()["visible_windows"], 0);
+
+        let docked = reveal_from_another_space(true, usize::MAX);
+        let result = process_result(42, true, true, Some(docked));
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "bring_to_front_window_not_visible");
+        assert_eq!(structured["minimized_windows"], 1);
+    }
+
+    #[test]
+    fn only_an_ordinary_window_in_a_space_no_display_shows_is_on_another_space() {
+        let off = |window: WindowDescription| WindowDescription {
+            is_on_screen: false,
+            ..window
+        };
+        let described = [
+            window(1, 42, 0.0),
+            off(window(2, 42, 0.0)),
+            off(window(3, 42, 0.0)),
+            off(window(4, 42, 0.0)),
+            off(window(5, 99, 0.0)),
+            off(window_sized(6, 42, 3, 0.0, 800.0, 600.0)),
+        ];
+        let space = |window_id, on_current_space, space_ids| WindowInfo {
+            window_id,
+            pid: 42,
+            app_name: "Target".into(),
+            title: String::new(),
+            bounds: described[0].bounds.clone(),
+            layer: 0,
+            z_index: None,
+            is_on_screen: false,
+            current_space_id: Some(1),
+            on_current_space,
+            space_ids: Some(space_ids),
+            kind: Default::default(),
+        };
+        let spaces = [
+            space(2, Some(false), vec![8]),
+            // A closed window its app kept belongs to no Space.
+            space(3, Some(false), Vec::new()),
+            space(4, Some(true), vec![1]),
+        ];
+        let off_screen = off_screen_windows(&described, &spaces, 42);
+        let expected = [(2, true), (3, false), (4, false)];
+        assert_eq!(
+            off_screen,
+            expected.map(|(window_id, on_other_space)| OffScreenWindow {
+                window_id,
+                on_other_space
+            })
+        );
+    }
+
+    #[test]
+    fn an_unlisted_window_on_another_space_is_asked_whether_it_is_minimized() {
+        let on_other_space = |window_id| OffScreenWindow {
+            window_id,
+            on_other_space: true,
+        };
+        let off_screen = [
+            on_other_space(1),
+            on_other_space(2),
+            on_other_space(3),
+            on_other_space(4),
+            OffScreenWindow {
+                window_id: 5,
+                on_other_space: false,
+            },
+        ];
+        let listed = scanned(vec![minimized_window(1, true, true)], vec![2]);
+        let mut asked = Vec::new();
+        let scan = include_other_spaces(
+            listed.clone(),
+            &off_screen,
+            |window_id| {
+                asked.push(window_id);
+                (window_id == 3).then_some(true)
+            },
+            Duration::from_secs(30),
+        );
+        assert_eq!(asked, [3, 4]);
+        let docked = vec![
+            minimized_window(1, true, true),
+            minimized_window(3, false, true),
+        ];
+        assert_eq!(scan, scanned(docked, vec![2, 4]));
+
+        // Neither an app that does not answer nor a spent budget is asked.
+        for (scan, budget) in [
+            (DockScan::default(), Duration::from_secs(30)),
+            (listed, Duration::ZERO),
+        ] {
+            let scan = include_other_spaces(scan, &off_screen, |_| panic!("asked"), budget);
+            assert!(!scan.complete);
+            assert!(scan.open.contains(&3) && scan.open.contains(&4));
+        }
+    }
+
+    #[test]
+    fn an_unverified_process_reports_no_window_facts() {
+        for (accepted, status) in [(true, "partial"), (false, "failed")] {
+            let result = process_result(42, accepted, false, None);
+            assert_eq!(result.is_error, Some(true));
+            let structured = result.structured_content.unwrap();
+            assert_eq!(structured["code"], "bring_to_front_process_unverified");
+            assert_eq!(structured["status"], status);
+            assert_eq!(structured["process_activated"], false);
+            assert_eq!(structured["visible_windows"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn visible_windows_are_the_ordinary_ones_a_user_can_see() {
+        let transparent = WindowDescription {
+            alpha: 0.0,
+            ..window(4, 42, 0.0)
+        };
+        let off_screen = WindowDescription {
+            is_on_screen: false,
+            ..window(5, 42, 0.0)
+        };
+        let windows = [
+            window(1, 42, 0.0),
+            window(2, 99, 0.0),
+            window_sized(3, 42, 3, 0.0, 800.0, 600.0),
+            transparent,
+            off_screen,
+            window_sized(6, 42, 0, 0.0, 1.0, 1.0),
+            window_sized(7, 42, 0, 0.0, 66.0, 20.0),
+        ];
+        assert_eq!(visible_window_count(&windows, 42), 1);
+        assert_eq!(visible_window_count(&windows, 7), 0);
+    }
+
+    #[test]
+    fn a_window_sliding_into_the_dock_is_not_already_front() {
+        let front = contested_observation(Some(7), Some(7), Some(7));
+        let read = |now| with_minimized(front, 42, 7, || now);
+        assert!(!already_front(read(Some(true)), 42, 7));
+        for now in [Some(false), None] {
+            assert!(already_front(read(now), 42, 7));
+        }
+        // The early return reports what was read.
+        let structured = exact_result(42, 7, "already_front", true, read(Some(false)))
+            .structured_content
+            .unwrap();
+        assert_eq!(structured["activated"], true);
+        assert_eq!(structured["minimized"], false);
+
+        // Minimized between the two observations: the full path takes over.
+        let mut readings = [Some(false), Some(true)].into_iter();
+        let answer = remains_front(
+            || with_minimized(front, 42, 7, || readings.next().unwrap()),
+            |seen| already_front(*seen, 42, 7),
+            || true,
+        );
+        assert_eq!(answer, None);
+
+        // A window that is not front anyway costs no read.
+        let behind = contested_observation(Some(8), Some(8), Some(8));
+        with_minimized(behind, 42, 7, || panic!("read"));
+    }
+
+    #[test]
+    fn an_app_that_ignores_a_restore_while_hidden_or_inactive_is_asked_once_more() {
+        let active = std::cell::Cell::new(false);
+        let minimized = std::cell::Cell::new(true);
+        let requests = std::cell::Cell::new(0);
+        let restore = || {
+            restore_minimized(
+                || Some(minimized.get()),
+                || {
+                    requests.set(requests.get() + 1);
+                    minimized.set(!active.get());
+                },
+                NO_WAIT,
+                NO_WAIT,
+            )
+        };
+        let first = restore();
+        assert_eq!(first.now, Some(true));
+        let second = first.unless_stuck(|| {
+            active.set(true);
+            restore().now
+        });
+        let restored = Minimized {
+            now: Some(false),
+            restored: true,
+        };
+        assert_eq!(second, restored);
+        assert_eq!(requests.get(), 2);
+        // Only a window that still reads minimized is asked again.
+        for settled in [restored, Minimized::default()] {
+            assert_eq!(settled.unless_stuck(|| panic!("asked again")), settled);
+        }
+        let stuck = first.unless_stuck(|| Some(true));
+        assert_eq!((stuck.now, stuck.restored), (Some(true), false));
+    }
+
+    #[test]
+    fn an_exact_window_that_reads_minimized_is_never_activated() {
+        // Every other fact holds, as while the window slides into the Dock.
+        let front = contested_observation(Some(7), Some(7), Some(7));
+        let stuck = ExactWindowObservation {
+            minimized: Minimized {
+                now: Some(true),
+                restored: false,
+            },
+            ..front
+        };
+        let result = exact_result(42, 7, "skylight_process_exact_cocoa_ax", true, stuck);
+        assert_eq!(result.is_error, Some(true));
+        assert!(format!("{:?}", result.content).contains("still minimized in the Dock"));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "bring_to_front_window_still_minimized");
+        assert_eq!(structured["activated"], false);
+        assert_eq!(structured["exact_window_effect"]["verified"], false);
+        assert_eq!(structured["minimized"], true);
+        assert_eq!(structured["unminimized"], false);
+        assert_eq!(
+            structured["failing_predicates"],
+            json!(["front_in_process_on_display", "not_minimized"])
+        );
+
+        let restored = ExactWindowObservation {
+            minimized: Minimized {
+                now: Some(false),
+                restored: true,
+            },
+            ..front
+        };
+        let result = exact_result(42, 7, "skylight_process_exact_cocoa_ax", true, restored);
+        assert_eq!(result.is_error, None);
+        assert!(format!("{:?}", result.content).contains("restored from the Dock"));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["activated"], true);
+        assert_eq!(structured["minimized"], false);
+        assert_eq!(structured["unminimized"], true);
+    }
+
+    /// Every result reaches the client with its facts and its error flag.
+    #[test]
+    fn every_result_conforms_to_the_tool_protocol() {
+        use cua_driver_core::mcp_result::conforming_tool_result;
+        let front = contested_observation(Some(7), Some(7), Some(7));
+        let seen = |visible, minimized, restored| {
+            Some(ProcessWindows {
+                visible,
+                minimized,
+                restored,
+                ..Default::default()
+            })
+        };
+        let results = [
+            process_result(42, true, true, seen(1, None, None)),
+            process_result(42, true, true, seen(1, Some(0), Some(7))),
+            process_result(42, true, true, seen(0, Some(0), None)),
+            process_result(42, true, true, seen(0, Some(2), None)),
+            process_result(42, true, true, seen(0, None, None)),
+            process_result(
+                42,
+                true,
+                true,
+                Some(reveal_from_another_space(false, 9_999)),
+            ),
+            process_result(42, true, true, Some(reveal_from_another_space(true, 9_999))),
+            process_result(42, false, false, None),
+            exact_result(42, 7, "ax", true, front),
+            exact_result(
+                42,
+                7,
+                "ax",
+                true,
+                ExactWindowObservation {
+                    minimized: Minimized {
+                        now: Some(true),
+                        restored: false,
+                    },
+                    ..front
+                },
+            ),
+        ];
+        for result in results {
+            let raw = serde_json::to_value(&result).unwrap();
+            let wire = conforming_tool_result("bring_to_front", raw.clone());
+            assert_eq!(wire["content"], raw["content"]);
+            assert_eq!(wire["isError"], raw["isError"]);
+            for (key, value) in raw["structuredContent"].as_object().unwrap() {
+                assert_eq!(&wire["structuredContent"][key], value, "{key} in {wire}");
+            }
+        }
     }
 }

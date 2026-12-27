@@ -116,4 +116,3 @@ Load on demand; do not reabsorb these into this file:
 - [BROWSER.md](BROWSER.md): bind a browser window and act on a tab when the task permits page automation.
 - [RECORDING.md](RECORDING.md): capture lifecycle, artifact checks, repeating a sequence.
 - [EMBEDDING.md](EMBEDDING.md): trusted application-host integration, not routine GUI operation.
-- `get_guide({topic})`: an MCP tool that returns the drag, browser, permissions, batching and menus sections of these files on demand, with no skill install or resource read. `overview` returns this file.

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.2...cua-spacesd-v0.24.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **agents:** stop overwriting saved Hermes configuration ([#10566](https://github.com/trycua/cua/issues/10566)) ([2ba6c31](https://github.com/trycua/cua/commit/2ba6c31596599a2939dbc3c17992d4786b900ad3))
+
 ## [0.24.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.1...cua-spacesd-v0.24.2) (2026-12-26)
 
 

@@ -140,6 +140,17 @@ impl SingleFlight {
     /// [`Self::try_acquire`] for work on `target`. A refusal names the target
     /// of the worker that holds the gate, if one does.
     pub fn try_acquire_for(self: &Arc<Self>, target: u64) -> Result<SingleFlightPermit, Refusal> {
+        self.try_acquire_for_with_flag(target, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Like [`Self::try_acquire_for`], reusing a caller-supplied cancellation
+    /// flag so the caller can signal the worker synchronously before or after
+    /// acquisition without marking the gate stalled.
+    pub fn try_acquire_for_with_flag(
+        self: &Arc<Self>,
+        target: u64,
+        timed_out: Arc<AtomicBool>,
+    ) -> Result<SingleFlightPermit, Refusal> {
         let mut gate = self.lock();
         match *gate {
             Gate::Busy {
@@ -157,7 +168,7 @@ impl SingleFlight {
         Ok(SingleFlightPermit {
             gate: Arc::clone(self),
             ticket,
-            timed_out: Arc::new(AtomicBool::new(false)),
+            timed_out,
         })
     }
 
@@ -794,5 +805,26 @@ mod tests {
             CALL.ask((), "test-shared", Duration::from_secs(5), || 1),
             Some(1)
         );
+    }
+
+    #[test]
+    fn try_acquire_for_with_flag_shares_cancel_flag_without_marking_stalled() {
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let flag = Arc::new(AtomicBool::new(false));
+        let permit = gate
+            .try_acquire_for_with_flag(7, Arc::clone(&flag))
+            .expect("open gate admits");
+        flag.store(true, Ordering::Release);
+        assert!(permit.timed_out());
+        assert!(matches!(
+            state(&gate),
+            Gate::Busy {
+                target: 7,
+                stalled: None,
+                ..
+            }
+        ));
+        drop(permit);
+        assert_eq!(state(&gate), Gate::Open);
     }
 }

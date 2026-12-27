@@ -229,6 +229,30 @@ impl KeyFocus {
         known_front: Option<Option<i32>>,
         stack: Option<&WindowStack>,
     ) -> Option<OrderWatch> {
+        self.protect_with_front_inner(target, known_front, |front| match stack {
+            Some(stack) => stack.raised(target, front),
+            None => self.raised(target, front),
+        })
+    }
+
+    /// Like [`Self::protect_with_front`], obtaining the current window stack
+    /// lazily via `stack` only when `target` is behind a different frontmost
+    /// app and no active watch already restores `(target, front)`.
+    pub fn protect_with_front_lazy(
+        self,
+        target: i32,
+        known_front: Option<Option<i32>>,
+        stack: impl FnOnce() -> WindowStack,
+    ) -> Option<OrderWatch> {
+        self.protect_with_front_inner(target, known_front, |front| stack().raised(target, front))
+    }
+
+    fn protect_with_front_inner(
+        self,
+        target: i32,
+        known_front: Option<Option<i32>>,
+        is_raised: impl FnOnce(i32) -> bool,
+    ) -> Option<OrderWatch> {
         if DesktopMode::foreground() || !self.native.available() {
             return None;
         }
@@ -253,7 +277,7 @@ impl KeyFocus {
         // epoch, its ordering is preserved, so a transient raise from an
         // earlier step is not mistaken for the user's resting window order.
         let undo = UndoWatch::arm_on(|| self.desktop());
-        let watch = self.guard_order(target, front, undo, stack);
+        let watch = self.guard_order_with_raised(target, front, undo, || is_raised(front));
         if !self.listen(front) {
             return None;
         }
@@ -883,6 +907,38 @@ pub(super) mod tests {
     /// Arming the guard runs before every background action, while the user may
     /// be typing. It must not steal key focus: a key event that reached the
     /// window server in that instant would go to the driver and be lost.
+    #[test]
+    fn protect_with_front_lazy_skips_stack_when_target_frontmost_or_already_restoring() {
+        let (_, guard) = desk();
+        let mut stack_calls = 0usize;
+        // Target already frontmost -> stack closure not called.
+        assert!(guard
+            .protect_with_front_lazy(TARGET, Some(Some(TARGET)), || {
+                stack_calls += 1;
+                WindowStack(Vec::new())
+            })
+            .is_none());
+        assert_eq!(stack_calls, 0);
+
+        // First call behind USER inspects stack once.
+        let first = guard.protect_with_front_lazy(TARGET, Some(Some(USER)), || {
+            stack_calls += 1;
+            WindowStack(Vec::new())
+        });
+        assert!(first.is_some());
+        assert_eq!(stack_calls, 1);
+
+        // While an active watch already restores (TARGET, USER), stack is not queried again.
+        let second = guard.protect_with_front_lazy(TARGET, Some(Some(USER)), || {
+            stack_calls += 1;
+            WindowStack(Vec::new())
+        });
+        assert!(second.is_some());
+        assert_eq!(stack_calls, 1);
+        drop(second);
+        drop(first);
+    }
+
     #[test]
     fn arming_the_guard_listens_but_never_moves_key_focus() {
         let (fake, guard) = desk();

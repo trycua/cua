@@ -2189,8 +2189,6 @@ class ClickButton(enum.Enum):
 
     MIDDLE = 2
 
-    NONE = 3
-
 
 
 class _UniffiFfiConverterTypeClickButton(_UniffiConverterRustBuffer):
@@ -2203,8 +2201,6 @@ class _UniffiFfiConverterTypeClickButton(_UniffiConverterRustBuffer):
             return ClickButton.RIGHT
         if variant == 3:
             return ClickButton.MIDDLE
-        if variant == 4:
-            return ClickButton.NONE
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
@@ -2214,8 +2210,6 @@ class _UniffiFfiConverterTypeClickButton(_UniffiConverterRustBuffer):
         if value == ClickButton.RIGHT:
             return
         if value == ClickButton.MIDDLE:
-            return
-        if value == ClickButton.NONE:
             return
         raise ValueError(value)
 
@@ -2227,8 +2221,6 @@ class _UniffiFfiConverterTypeClickButton(_UniffiConverterRustBuffer):
             buf.write_i32(2)
         if value == ClickButton.MIDDLE:
             buf.write_i32(3)
-        if value == ClickButton.NONE:
-            buf.write_i32(4)
 
 
 
@@ -4403,6 +4395,63 @@ class _UniffiFfiConverterOptionalTypeInputDeliveryMode(_UniffiConverterRustBuffe
             raise InternalError("Unexpected flag byte for optional type")
 
 @dataclass
+class HoverInput:
+    def __init__(self, *, x:float, y:float, target:typing.Optional[ActionTarget], delivery_mode:typing.Optional[InputDeliveryMode] = _DEFAULT, session:typing.Optional[str]):
+        self.x = x
+        self.y = y
+        self.target = target
+        if delivery_mode is _DEFAULT:
+            self.delivery_mode = None
+        else:
+            self.delivery_mode = delivery_mode
+        self.session = session
+
+
+
+
+    def __str__(self):
+        return "HoverInput(x={}, y={}, target={}, delivery_mode={}, session={})".format(self.x, self.y, self.target, self.delivery_mode, self.session)
+    def __eq__(self, other):
+        if self.x != other.x:
+            return False
+        if self.y != other.y:
+            return False
+        if self.target != other.target:
+            return False
+        if self.delivery_mode != other.delivery_mode:
+            return False
+        if self.session != other.session:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeHoverInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return HoverInput(
+            x=_UniffiFfiConverterFloat64.read(buf),
+            y=_UniffiFfiConverterFloat64.read(buf),
+            target=_UniffiFfiConverterOptionalTypeActionTarget.read(buf),
+            delivery_mode=_UniffiFfiConverterOptionalTypeInputDeliveryMode.read(buf),
+            session=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterFloat64.check_lower(value.x)
+        _UniffiFfiConverterFloat64.check_lower(value.y)
+        _UniffiFfiConverterOptionalTypeActionTarget.check_lower(value.target)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.check_lower(value.delivery_mode)
+        _UniffiFfiConverterOptionalString.check_lower(value.session)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterFloat64.write(value.x, buf)
+        _UniffiFfiConverterFloat64.write(value.y, buf)
+        _UniffiFfiConverterOptionalTypeActionTarget.write(value.target, buf)
+        _UniffiFfiConverterOptionalTypeInputDeliveryMode.write(value.delivery_mode, buf)
+        _UniffiFfiConverterOptionalString.write(value.session, buf)
+
+@dataclass
 class InvokeMenuInput:
     """
     Exact, immediate-child application menu path to resolve and invoke through
@@ -4411,11 +4460,14 @@ class InvokeMenuInput:
     macOS, three periods in a label also match the ellipsis character that
     native menu titles use (`Save As...` finds `Save As…`).
 """
-    def __init__(self, *, pid:int, window_id:int, path:typing.List[str], delivery_mode:typing.Optional[InputDeliveryMode], session:typing.Optional[str]):
+    def __init__(self, *, pid:int, window_id:int, path:typing.List[str], delivery_mode:typing.Optional[InputDeliveryMode] = _DEFAULT, session:typing.Optional[str]):
         self.pid = pid
         self.window_id = window_id
         self.path = path
-        self.delivery_mode = delivery_mode
+        if delivery_mode is _DEFAULT:
+            self.delivery_mode = None
+        else:
+            self.delivery_mode = delivery_mode
         self.session = session
 
 
@@ -8096,6 +8148,7 @@ __all__ = [
     "GetDesktopStateInput",
     "GetSessionInput",
     "GetWindowStateInput",
+    "HoverInput",
     "InvokeMenuInput",
     "ListAppsInput",
     "ListAppsOutput",

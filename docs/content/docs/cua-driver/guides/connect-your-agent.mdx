@@ -106,10 +106,8 @@ If `status` reports a client's skill directory as absent, create it
 Add `--all-platforms` to keep the macOS, Windows, and Linux guides together.
 OpenClaw can use ClawHub instead: `clawhub install @cua/driver`. Cua Driver
 0.28.0+ also serves the skill as MCP resources; whether that activates it as a
-skill is up to the client. Most clients never read resources on their own, so
-the server also offers a read-only `get_guide` tool: `get_guide({topic})`
-returns the guidance for `drag`, `browser`, `permissions`, `batching`, `menus` or
-the `overview`, with no skill installed.
+skill is up to the client. Tool descriptions are enough to use the tools without
+the skill.
 
 ## Agent SDKs
 

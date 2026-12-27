@@ -357,7 +357,7 @@
    "read_only": false
   },
   {
-   "description": "Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. Missing, ambiguous, structurally mismatched, and other disabled segments fail closed; this tool never falls back to pixels. On macOS, a disabled Save (⌘S) in a background document window with a known document path is saved through the app’s scripting interface using Apple Events instead, without activating the app. This requires per-app Automation consent and may show macOS’s first-use consent prompt; denied permission refuses the save. Menu paths and refusals: `get_guide({topic:\"menus\"})`.",
+   "description": "Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. Missing, ambiguous, structurally mismatched, and other disabled segments fail closed; this tool never falls back to pixels. On macOS, a disabled Save (⌘S) in a background document window with a known document path is saved through the app’s scripting interface using Apple Events instead, without activating the app. This requires per-app Automation consent and may show macOS’s first-use consent prompt; denied permission refuses the save.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -409,7 +409,7 @@
    "read_only": false
   },
   {
-   "description": "Use element_token from the latest AX tree for this window. For custom surfaces use visible window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover controls. To hover with the real pointer (hover-only controls, tooltips), pass button:\"none\" and delivery_mode:\"foreground\" with the window target: it moves the real pointer to that window point without fronting.\n\nA popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a known choice. Background presses that would raise a web select or covered popup are refused (select_menu_would_raise_window or background_unavailable with popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was sent. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Use element_token from the latest AX tree for this window. For custom surfaces use visible window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover controls. To hover, use the hover tool.\n\nA popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a known choice. Background presses that would raise a web select or covered popup are refused (select_menu_would_raise_window or background_unavailable with popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was sent.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -420,12 +420,11 @@
       "type": "string"
      },
      "button": {
-      "description": "Default left. Use right for a context menu or none to hover at x/y without pressing. A window target uses screenshot pixels. With no target only the agent cursor moves. Explicit desktop scope moves the real pointer.",
+      "description": "Mouse button. Default \"left\".",
       "enum": [
        "left",
        "right",
-       "middle",
-       "none"
+       "middle"
       ],
       "type": "string"
      },
@@ -463,7 +462,7 @@
       "type": "string"
      },
      "delivery_mode": {
-      "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. With button:\"none\" and a window target, \"background\" moves only the agent cursor, and \"foreground\" moves the real pointer to that window point without fronting so the app sees a hover (x,y stay window screenshot pixels); use it only when nobody is using this screen or the user agreed. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection.",
+      "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection.",
       "enum": [
        "background",
        "foreground"
@@ -559,7 +558,109 @@
    "read_only": false
   },
   {
-   "description": "Drag between window screenshot points. Modifiers stay held. Increase duration_ms and steps for a slower, smoother drag.\n\nBackground window drags leave the physical pointer and frontmost window in place. Electron uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag session returns background_unavailable (drag_and_drop_session). For an already bound browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX tree before retrying. Retry in foreground only if nothing changed. This fronts the window and moves the physical pointer. Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
+   "description": "Move the pointer to x,y without pressing a button. Use it for hover-only toolbars and tooltips.\n\nWith a window target, x,y are that window's get_window_state screenshot pixels, so get_desktop_state is not needed. delivery_mode \"background\" (default) hovers without moving the user's pointer where the app allows it (AXShowAlternateUI, Electron pages). delivery_mode \"foreground\" moves the real pointer to that window point and leaves it there, so hover-only controls and native tooltips appear. It does not raise the window and refuses a covered point. Then call get_window_state to read what appeared.\n\nWith a desktop target, x,y are get_desktop_state screenshot pixels and the real pointer moves. With no target, only the drawn agent cursor moves.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
+     "delivery_mode": {
+      "description": "Window target: \"background\" (default) never moves the user's pointer. \"foreground\" moves the real pointer to that window point and leaves it there, so hover-only controls and native tooltips appear. Use it only when nobody is using this screen or the user agreed. A desktop target always moves the real pointer and refuses \"background\".",
+      "enum": [
+       "background",
+       "foreground"
+      ],
+      "type": "string"
+     },
+     "pid": {
+      "description": "Target process ID, with window_id. Same as a window target.",
+      "type": "integer"
+     },
+     "scope": {
+      "description": "Default \"window\". \"desktop\", without pid/window_id, is the same as a desktop target.",
+      "enum": [
+       "window",
+       "desktop"
+      ],
+      "type": "string"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "target": {
+      "additionalProperties": true,
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "properties": {
+       "display_id": {
+        "type": "string"
+       },
+       "kind": {
+        "enum": [
+         "window",
+         "desktop"
+        ],
+        "type": "string"
+       },
+       "pid": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "window_id": {
+        "minimum": 0,
+        "type": "integer"
+       }
+      },
+      "required": [
+       "kind"
+      ],
+      "type": "object"
+     },
+     "window_id": {
+      "description": "Target window ID, with pid.",
+      "type": "integer"
+     },
+     "x": {
+      "description": "X in the target window's own get_window_state screenshot pixels, or in get_desktop_state pixels for a desktop target.",
+      "type": "number"
+     },
+     "y": {
+      "description": "Y in the same screenshot as x.",
+      "type": "number"
+     }
+    },
+    "required": [
+     "x",
+     "y"
+    ],
+    "type": "object"
+   },
+   "name": "hover",
+   "read_only": false
+  },
+  {
+   "description": "Drag between window screenshot points. Modifiers stay held. Increase duration_ms and steps for a slower, smoother drag.\n\nBackground window drags leave the physical pointer and frontmost window in place. Electron uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag session returns background_unavailable (drag_and_drop_session). For an already bound browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX tree before retrying. Retry in foreground only if nothing changed. This fronts the window and moves the physical pointer.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -713,7 +814,7 @@
    "read_only": false
   },
   {
-   "description": "Insert at the token or focused element with AXSelectedText. For special keys and shortcuts use press_key. If AX is unsupported or unsafe, use key events within the transport budget. Longer inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.\n\nAX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or use get_browser_state and browser_cdp with Input.insertText. Some web views refuse background delivery. For embedded web fields, x/y without a token clicks then types. Open closed controls with AX first. Use foreground only if background delivery fails. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Insert at the token or focused element with AXSelectedText. For special keys and shortcuts use press_key. If AX is unsupported or unsafe, use key events within the transport budget. Longer inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.\n\nAX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or use get_browser_state and browser_cdp with Input.insertText. Some web views refuse background delivery. For embedded web fields, x/y without a token clicks then types. Open closed controls with AX first. Use foreground only if background delivery fails.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -851,7 +952,7 @@
    "read_only": false
   },
   {
-   "description": "Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, pagedown, f1–f12, letter or digit). Background posts to the pid or uses menu shortcut handling. Foreground requires window_id and sends HID events.\n\nAn element_token focuses that element first. target_focus_unconfirmed means no key was sent. On covered popup buttons, background up, down, space or return can fail with background_unavailable (popup_menu_would_raise_window). Use set_value for the option. A native AX value or selection change confirms the key. Otherwise the effect is unverifiable. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, pagedown, f1–f12, letter or digit). For a shortcut, pass modifiers (key \"c\", modifiers [\"cmd\"]) or one string (\"cmd+c\"). Background posts to the pid or uses menu shortcut handling. Foreground requires window_id and sends HID events.\n\nAn element_token focuses that element first. target_focus_unconfirmed means no key was sent. On covered popup buttons, background up, down, space or return can fail with background_unavailable (popup_menu_would_raise_window). Use set_value for the option. A native AX value or selection change confirms the key. Otherwise the effect is unverifiable.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -1036,7 +1137,7 @@
    "read_only": false
   },
   {
-   "description": "Scroll the target pid.\n- Targeted wheel: pass `element_token` (preferred) or window-local `x, y`. Sends a real wheel event at that point, so it scrolls whatever is under it. The only way to scroll nested `overflow:auto` regions in web views.\n- Keystroke: no target, just pid + direction. PageDown/PageUp (by='page') or arrows (by='line') on the focused scroller.\n\nElectron windows, and Chromium browser windows that are not in front, drop background wheel events and keystrokes. A background scroll there sends nothing and returns `background_unavailable`: scroll the page with `browser`, or use `bring_to_front` or `delivery_mode:\"foreground\"` if the window may come forward.\n`amount` is wheel notches (targeted) or key repetitions (keystroke).",
+   "description": "Scroll the target pid.\n- Targeted wheel: pass `element_token` (preferred) or window-local `x, y`. Sends a real wheel event at that point, so it scrolls whatever is under it. The only way to scroll nested `overflow:auto` regions in web views.\n- Keystroke: no target, just pid + direction. PageDown/PageUp (by='page') or arrows (by='line') on the focused scroller.\n\nElectron windows, and Chromium browser windows that are not in front, drop background wheel events and keystrokes. A background scroll there sends nothing and returns `background_unavailable`: scroll the page with `browser_cdp`, or use `bring_to_front` or `delivery_mode:\"foreground\"` if the window may come forward.\n`amount` is wheel notches (targeted) or key repetitions (keystroke).",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -1233,7 +1334,7 @@
    "read_only": false
   },
   {
-   "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.",
+   "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass metadata_only \"display\" or \"pointer\".",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -1469,7 +1570,7 @@
    "read_only": true
   },
   {
-   "description": "Report TCC permission status and Secure Event Input state. Read-only by default. Only a trusted setup route can request Accessibility and Screen Recording.\n\nReturns: `accessibility`, `accessibility_scope` (`all_apps`, `per_app`, or `none`; distinguishes macOS 27.3+ per-app \"Choose Apps\" access from all-applications trust), `screen_recording` and optional `input_monitoring` (TCC preflights; Input Monitoring is not used for sending input and is never requested), `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides key presses from event listeners, and the driver still sends keys), `screen_recording_capturable` (a live ScreenCaptureKit probe when `prompt` is true; null on read-only calls), `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured timeout/probe failure when applicable), `direct_capture_verification` (validated source, UTC time, and bundle identity from an explicit grant probe), and `source` (which TCC identity the booleans reflect: the CuaDriver daemon vs the launching terminal/IDE). macOS attributes grants to the responsible process, so a standalone call from a terminal reports the terminal's grants, not the driver's. The prompt-capable ScreenCaptureKit probe never runs when `prompt` is false. Pass `probe_direct_capture:false` with `prompt:true` to register/request only the two required TCC grants before separately explaining Tahoe's direct-capture consent. How to get them granted: `get_guide({topic:\"permissions\"})`.",
+   "description": "Report TCC permission status and Secure Event Input state. Read-only by default. Only a trusted setup route can request Accessibility and Screen Recording.\n\nReturns: `accessibility`, `accessibility_scope` (`all_apps`, `per_app`, or `none`; distinguishes macOS 27.3+ per-app \"Choose Apps\" access from all-applications trust), `screen_recording` and optional `input_monitoring` (TCC preflights; Input Monitoring is not used for sending input and is never requested), `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides key presses from event listeners, and the driver still sends keys), `screen_recording_capturable` (a live ScreenCaptureKit probe when `prompt` is true; null on read-only calls), `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured timeout/probe failure when applicable), `direct_capture_verification` (validated source, UTC time, and bundle identity from an explicit grant probe), and `source` (which TCC identity the booleans reflect: the CuaDriver daemon vs the launching terminal/IDE). macOS attributes grants to the responsible process, so a standalone call from a terminal reports the terminal's grants, not the driver's. The prompt-capable ScreenCaptureKit probe never runs when `prompt` is false. Pass `probe_direct_capture:false` with `prompt:true` to register/request only the two required TCC grants before separately explaining Tahoe's direct-capture consent.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1715,7 +1816,7 @@
    "read_only": false
   },
   {
-   "description": "Bind a native browser window by pid and window_id. Returns a session-scoped target_id and tabs with tab_id, title, URL and active state. Use browser_cdp on an exact binding. If setup is required, follow refusal.detail.next_call to browser_prepare and retry. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Bind a native browser window by pid and window_id. Returns a session-scoped target_id and tabs with tab_id, title, URL and active state. Use browser_cdp on an exact binding. If setup is required, follow refusal.detail.next_call to browser_prepare and retry.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1748,7 +1849,7 @@
    "read_only": true
   },
   {
-   "description": "Attach the browser tools to a browser. For a page in the user's running Chromium browser, call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup, then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. The user must have turned remote debugging on in that browser (chrome://inspect/#remote-debugging), and may have to allow the connection there; the driver never changes that setting or answers for them. Attaching to a user's profile also needs the runtime's authorization: --grant existing-profile or an embedding host in standard mode, a matching manifest in bounded mode. To launch a separate browser instead, pass allow_launch:true and profile {\"mode\":\"isolated_new\"}: it uses a fresh driver-owned profile, never the user's, and ends with the session (see lifecycle in the result). With pid, the copy uses that process's executable; without it, an installed Chrome, Edge, Brave or Chromium. An app that already offers a DevTools endpoint is reported as prepared with no side effects. When a window is already ready and uniquely bound (and get_browser_state is permitted), the result also includes target_id, window_id, and tabs so you can call browser_cdp directly without an extra get_browser_state call. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Attach the browser tools to a browser. For a page in the user's running Chromium browser, call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup, then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. The user must have turned remote debugging on in that browser (chrome://inspect/#remote-debugging), and may have to allow the connection there; the driver never changes that setting or answers for them. Attaching to a user's profile also needs the runtime's authorization: --grant existing-profile or an embedding host in standard mode, a matching manifest in bounded mode. To launch a separate browser instead, pass allow_launch:true and profile {\"mode\":\"isolated_new\"}: it uses a fresh driver-owned profile, never the user's, and ends with the session (see lifecycle in the result). With pid, the copy uses that process's executable; without it, an installed Chrome, Edge, Brave or Chromium. An app that already offers a DevTools endpoint is reported as prepared with no side effects. When a window is already ready and uniquely bound (and get_browser_state is permitted), the result also includes target_id, window_id, and tabs so you can call browser_cdp directly without an extra get_browser_state call.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -1824,7 +1925,7 @@
    "read_only": false
   },
   {
-   "description": "Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. Runtime.evaluate executes JavaScript with the page's privileges. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. Runtime.evaluate executes JavaScript with the page's privileges.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -2191,28 +2292,7 @@
    "read_only": false
   },
   {
-   "description": "Read Cua Driver guidance on demand, taken from the guide bundled with this driver (no skill install needed). Topics: overview, drag, browser, permissions, batching, menus. Call with no topic to list them. Read-only.",
-   "destructive": false,
-   "idempotent": true,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-      "type": "string"
-     },
-     "topic": {
-      "description": "One of: overview, drag, browser, permissions, batching, menus. Omit to list the topics.",
-      "type": "string"
-     }
-    },
-    "type": "object"
-   },
-   "name": "get_guide",
-   "read_only": true
-  },
-  {
-   "description": "Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call. All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.\n\nTake each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}} Batching rules: `get_guide({topic:\"batching\"})`.",
+   "description": "Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call. All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.\n\nTake each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}}",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -2261,6 +2341,7 @@
          "description": "Action tool to run.",
          "enum": [
           "click",
+          "hover",
           "set_value",
           "type_text",
           "press_key",

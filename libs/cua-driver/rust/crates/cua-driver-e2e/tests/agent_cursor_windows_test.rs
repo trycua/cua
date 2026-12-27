@@ -70,8 +70,8 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
                 serde_json::json!({"enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
             ),
             (
-                "click",
-                serde_json::json!({"button":"none",
+                "hover",
+                serde_json::json!({
                     "x": x,
                     "y": y
                 }),
@@ -317,8 +317,8 @@ fn agent_cursor_move_does_not_leak_input() {
                         "set_agent_cursor", serde_json::json!({"enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
                     ),
                     (
-                        "click",
-                        serde_json::json!({"button":"none",
+                        "hover",
+                        serde_json::json!({
                             "x": x,
                             "y": y
                         }),

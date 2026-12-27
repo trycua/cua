@@ -46,6 +46,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     Click,
+    Hover,
     PressKey,
     TypeText,
     Scroll,
@@ -164,10 +165,16 @@ impl<B: OsBackend> DesktopTool<B> {
         let os = &self.backend;
         Ok(match self.operation {
             Click => {
-                admit(input::Pointer::parse(os, &args)?, check)
-                    .await?
-                    .deliver(os, recorded)
-                    .await
+                let mut input = admit(Input::click(os, &args)?, check).await?;
+                input.action.recorded = recorded;
+                os.click(input).await
+            }
+            Hover => {
+                let hover = input::Hover::parse(&args, B::PLATFORM)?;
+                if let Some(window) = &hover.window {
+                    os.admit_pid(window.pid, hover.call.prompt)?;
+                }
+                os.hover(admit(hover, check).await?).await
             }
             Drag => {
                 os.drag(admit(input::Drag::parse(os, &args)?, check).await?)
@@ -300,6 +307,7 @@ pub fn register<B: OsBackend>(
             SetFrame,
             Menu,
             Click,
+            Hover,
             Drag,
             TypeText,
             PressKey,

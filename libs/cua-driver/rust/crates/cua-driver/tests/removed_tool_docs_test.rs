@@ -13,6 +13,7 @@ const REMOVED_TOOLS: &[&str] = &[
     "get_screen_size",
     "get_cursor_position",
     "move_cursor",
+    "get_guide",
     "zoom",
     "mouse_button_down",
     "mouse_button_up",

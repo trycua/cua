@@ -149,6 +149,13 @@ pub(crate) fn invalidate_known_windows() {
     known_windows_cache().clear();
 }
 
+/// Seed the process-local known layer-0 window-id set from an unfiltered
+/// enumeration when `desktop()` is connected and still at
+/// `expected_windows_epoch`.
+pub(crate) fn record_known_windows_if_unchanged(expected_windows_epoch: u64, ids: &HashSet<u32>) {
+    known_windows_cache().record_if_unchanged(desktop(), expected_windows_epoch, ids);
+}
+
 /// Choose the report at capture time. A deferred call never has a
 /// baseline, even when its receipt is finished on another worker.
 pub struct Snapshot {
@@ -717,6 +724,14 @@ impl Snapshot {
         self.try_detect_quiet_with_overlay(state, is_overlay_window_id)
     }
 
+    fn event_baseline(&self) -> &HashSet<u32> {
+        if self.has_baseline {
+            &self.window_ids
+        } else {
+            self.known_window_ids.as_ref().unwrap_or(&self.window_ids)
+        }
+    }
+
     fn try_detect_quiet_with_overlay(
         &mut self,
         state: &DesktopState,
@@ -726,22 +741,37 @@ impl Snapshot {
             return None;
         }
         let now = state.snapshot();
-        if !now.connected
-            || now.focus_epoch != self.start_focus_epoch
-            || has_non_overlay_window_change_since(
-                state,
-                self.start_epoch,
-                self.start_windows_epoch,
-                now,
-                is_overlay,
-            )
-        {
+        if !now.connected || now.focus_epoch != self.start_focus_epoch {
             return None;
         }
         let until = Instant::now() + self.timeout;
-        // Seal at the pre-action epoch so any event that raced this quiet
-        // check is surfaced on the caller's next action.
-        Some(self.finalize(state, self.start_epoch, until, Changes::no_change()))
+        if !has_non_overlay_window_change_since(
+            state,
+            self.start_epoch,
+            self.start_windows_epoch,
+            now,
+            &is_overlay,
+        ) {
+            // Seal at the pre-action epoch so any event that raced this quiet
+            // check is surfaced on the caller's next action.
+            return Some(self.finalize(state, self.start_epoch, until, Changes::no_change()));
+        }
+        // Close-only or already-known structural events with a complete journal
+        // produce no new windows and can finalize inline without hopping onto
+        // `spawn_blocking`.
+        let (opened, needs_full_scan) = state.window_events_since(self.start_epoch);
+        if !needs_full_scan {
+            let baseline = self.event_baseline();
+            let all_ignored = opened.into_iter().all(|window| {
+                u32::try_from(window.id)
+                    .ok()
+                    .is_none_or(|id| is_overlay(id) || baseline.contains(&id))
+            });
+            if all_ignored {
+                return Some(self.finalize(state, now.epoch, until, Changes::no_change()));
+            }
+        }
+        None
     }
 
     fn finalize(
@@ -845,17 +875,13 @@ impl Snapshot {
                     // quiet check is surfaced on the caller's next action.
                     epoch = self.start_epoch;
                     Changes::no_change()
-                } else if structure_changed && self.has_baseline {
-                    self.observe_against(&self.window_ids, known_ctx, &mut observe)
-                        .unwrap_or_else(Changes::no_change)
                 } else {
                     let mut new_windows = Vec::new();
                     let mut scanned = None;
                     if structure_changed {
                         let (opened, needs_full_scan) = state.window_events_since(self.start_epoch);
+                        let baseline = self.event_baseline();
                         if needs_full_scan || !now_snap.connected {
-                            let baseline =
-                                self.known_window_ids.as_ref().unwrap_or(&self.window_ids);
                             scanned = Some(
                                 self.observe_against(baseline, known_ctx, &mut observe)
                                     .unwrap_or_else(Changes::no_change),
@@ -868,10 +894,7 @@ impl Snapshot {
                                 };
                                 if !seen.insert(window_id)
                                     || is_overlay(window_id)
-                                    || self
-                                        .known_window_ids
-                                        .as_ref()
-                                        .is_some_and(|known| known.contains(&window_id))
+                                    || baseline.contains(&window_id)
                                 {
                                     continue;
                                 }
@@ -1890,8 +1913,10 @@ mod tests {
         assert_eq!(opened.new_windows[0].window_id, 51);
         assert!(!opened.foreground_changed);
 
-        // Open event with baseline runs `observe` and diffs accurately.
-        let mut observed = 0usize;
+        // Open event with baseline uses incremental targeted describe when the
+        // journal is complete, skipping full scans and frontmost reads when
+        // focus did not change.
+        let mut base_describe_ids = Vec::new();
         let mut with_base = make_snap(true);
         with_base.start_epoch = before_open.epoch;
         with_base.start_windows_epoch = before_open.windows_epoch;
@@ -1900,22 +1925,21 @@ mod tests {
             (&state, Some(&known_cache)),
             Duration::from_secs(1),
             MacReport::Sample,
-            || {
-                observed += 1;
-                (
-                    vec![
-                        win(1, 7, "Safari", "Main"),
-                        win(51, 7, "Safari", "Downloads"),
-                    ],
-                    Some(7),
-                )
+            || panic!("open event with baseline and complete journal must use targeted describe"),
+            || panic!("open event without focus change must not read frontmost"),
+            |id| {
+                base_describe_ids.push(id);
+                if id == 50 {
+                    Some(desc(50, daemon_pid, 0, "Cua Driver", ""))
+                } else {
+                    Some(desc(51, 7, 0, "Safari", "Downloads"))
+                }
             },
-            || Some(7),
-            |_| None,
         );
-        assert_eq!(observed, 1);
+        assert_eq!(base_describe_ids, vec![50, 51]);
         assert_eq!(diffed.new_windows.len(), 1);
         assert_eq!(diffed.new_windows[0].window_id, 51);
+        assert!(!diffed.foreground_changed);
     }
 
     #[test]
@@ -2196,5 +2220,91 @@ mod tests {
         assert!(zero_snap
             .try_detect_quiet_with_overlay(&state, |_| true)
             .is_none());
+    }
+
+    #[test]
+    fn event_driven_sample_with_baseline_handles_close_only_inline_and_scans_when_required() {
+        use cua_driver_core::desktop_state::Event;
+        let _serial = lock(&TAIL_TEST_LOCK);
+
+        let state = DesktopState::default();
+        state.publish(Event::Connected);
+        let known_cache = KnownWindowsCache::default();
+
+        let make_base = |snap: cua_driver_core::desktop_state::DesktopSnapshot| {
+            let mut s = snapshot_with_plan(MacReport::Sample, Some(7));
+            s.event_driven = true;
+            s.has_baseline = true;
+            s.window_ids = HashSet::from([1, 2]);
+            s.timeout = Duration::ZERO;
+            s.start_epoch = snap.epoch;
+            s.start_windows_epoch = snap.windows_epoch;
+            s.start_focus_epoch = snap.focus_epoch;
+            s
+        };
+
+        // Close-only event with unchanged focus finalizes inline and runs zero
+        // full scans, zero describes, and zero frontmost reads in `report_with`.
+        let before_close = state.snapshot();
+        state.publish(Event::Close(Window { pid: 7, id: 2 }));
+        let mut quiet = make_base(before_close);
+        let inline = quiet
+            .try_detect_quiet_with_overlay(&state, |_| false)
+            .expect("close-only structural event should finalize inline");
+        assert!(!inline.needs_restore());
+
+        let reported = make_base(before_close).report_with(
+            (&state, Some(&known_cache)),
+            Duration::ZERO,
+            MacReport::Sample,
+            || panic!("close-only event must not run full scan"),
+            || panic!("close-only event without focus change must not read frontmost"),
+            |_| panic!("close-only event must not describe windows"),
+        );
+        assert!(!reported.needs_restore());
+
+        // Re-opening a window already present in `window_ids` also short-circuits.
+        let before_dup = state.snapshot();
+        state.publish(Event::Open(Window { pid: 7, id: 1 }));
+        assert!(make_base(before_dup)
+            .try_detect_quiet_with_overlay(&state, |_| false)
+            .is_some());
+
+        // `WindowList`, zero-id `Modal`, and `Disconnected` all still trigger `observe_against`.
+        for (label, event) in [
+            ("window_list", Event::WindowList),
+            ("zero_id_modal", Event::Modal(Window { pid: 7, id: 0 })),
+            ("disconnected", Event::Disconnected),
+        ] {
+            let before = state.snapshot();
+            state.publish(event);
+            assert!(
+                make_base(before)
+                    .try_detect_quiet_with_overlay(&state, |_| false)
+                    .is_none(),
+                "{label} must not finalize inline"
+            );
+            let mut observed = 0usize;
+            let changes = make_base(before).report_with(
+                (&state, Some(&known_cache)),
+                Duration::ZERO,
+                MacReport::Sample,
+                || {
+                    observed += 1;
+                    (
+                        vec![win(1, 7, "Safari", "Main"), win(99, 7, "Safari", "New")],
+                        Some(7),
+                    )
+                },
+                || Some(7),
+                |_| panic!("{label} must use full observe scan"),
+            );
+            assert_eq!(observed, 1, "{label}");
+            assert_eq!(changes.new_windows.len(), 1, "{label}");
+            assert_eq!(changes.new_windows[0].window_id, 99, "{label}");
+            if label == "disconnected" {
+                state.publish(Event::Connected);
+            }
+        }
     }
 }

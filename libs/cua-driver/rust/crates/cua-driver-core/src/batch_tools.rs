@@ -44,6 +44,7 @@ pub async fn with_step_result<F: std::future::Future>(
 /// the batch has exactly one optional observation, at the end.
 pub const BATCHABLE_TOOLS: &[&str] = &[
     "click",
+    "hover",
     "set_value",
     "type_text",
     "press_key",

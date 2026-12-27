@@ -149,15 +149,7 @@ unsafe fn element_window_id_within(
     let _ = check_and_clamp_element(element, deadline, cancel)?;
     if let Some(window) = copy_element_attr(element, "AXWindow") {
         let _reset_win = deadline.map(|_| ElementTimeoutReset::new(&window));
-        let applied = check_and_clamp_element(*window, deadline, cancel)?;
-        let mut window_id = if deadline.is_some() {
-            owning_window_id_with_timeout(*window, applied)
-        } else {
-            owning_window_id(*window)
-        };
-        if cancelled_or_expired(cancel, deadline, Instant::now()) {
-            return Err(AxIpcStop::Timeout);
-        }
+        let mut window_id = owning_window_id_within(*window, deadline, cancel)?;
         let _ = check_and_clamp_element(*window, deadline, cancel)?;
         let mut has_sheet = false;
         for child in copy_children(*window) {
@@ -185,8 +177,43 @@ fn is_sheet(element: &Ax) -> bool {
     role_of(element).as_deref() == Some("AXSheet")
 }
 
+fn nearest_window_ancestor_with<E, R, P, O>(
+    start: E,
+    max_depth: usize,
+    mut read_role: R,
+    mut read_parent: P,
+    mut read_owning_window: O,
+) -> Result<Option<AxWindowId>, AxIpcStop>
+where
+    R: FnMut(&E) -> Result<Option<String>, AxIpcStop>,
+    P: FnMut(&E) -> Result<Option<E>, AxIpcStop>,
+    O: FnMut(&E) -> Result<Option<AxWindowId>, AxIpcStop>,
+{
+    let mut current = Some(start);
+    for depth in 0..max_depth {
+        let Some(node) = current else {
+            break;
+        };
+        let Some(role) = read_role(&node)? else {
+            return Ok(None);
+        };
+        match role.as_str() {
+            "AXWindow" | "AXSheet" => return read_owning_window(&node),
+            "AXApplication" => return Ok(None),
+            _ => {}
+        }
+        current = if depth + 1 < max_depth {
+            read_parent(&node)?
+        } else {
+            None
+        };
+    }
+    Ok(None)
+}
+
 /// Ascend `AXParent` from `element` to the nearest window or sheet and map it,
-/// clamping each step's messaging timeout to `deadline` and respecting `cancel`.
+/// re-clamping each hop's messaging timeout to `deadline`, respecting `cancel`,
+/// and propagating [`AxIpcStop`] instead of collapsing timeouts to `None`.
 ///
 /// # Safety
 ///
@@ -196,39 +223,19 @@ unsafe fn nearest_window_ancestor_within(
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<AxWindowId>, AxIpcStop> {
-    let mut current = Ax::retain(element);
-    for _ in 0..MAX_ANCESTRY_DEPTH {
-        let Some(node) = current else {
-            break;
-        };
-        let _reset = deadline.map(|_| ElementTimeoutReset::new(&node));
-        let _ = check_and_clamp_element(*node, deadline, cancel)?;
-        let Some(role) = role_of(&node) else {
-            if cancelled_or_expired(cancel, deadline, Instant::now()) {
-                return Err(AxIpcStop::Timeout);
-            }
-            return Ok(None);
-        };
-        match role.as_str() {
-            "AXWindow" | "AXSheet" => {
-                let applied = check_and_clamp_element(*node, deadline, cancel)?;
-                let id = if deadline.is_some() {
-                    owning_window_id_with_timeout(*node, applied)
-                } else {
-                    owning_window_id(*node)
-                };
-                if id.is_none() && cancelled_or_expired(cancel, deadline, Instant::now()) {
-                    return Err(AxIpcStop::Timeout);
-                }
-                return Ok(id);
-            }
-            "AXApplication" => return Ok(None),
-            _ => {}
-        }
-        let _ = check_and_clamp_element(*node, deadline, cancel)?;
-        current = parent_of(&node);
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
     }
-    Ok(None)
+    let Some(start) = Ax::retain(element) else {
+        return Ok(None);
+    };
+    nearest_window_ancestor_with(
+        start,
+        MAX_ANCESTRY_DEPTH,
+        |node| read_role_within(**node, deadline, cancel),
+        |node| read_parent_within(**node, deadline, cancel),
+        |node| owning_window_id_within(**node, deadline, cancel),
+    )
 }
 
 /// Decide an addressed element's ancestry from what was read about it.
@@ -711,38 +718,51 @@ fn subtree_contains<E: PartialEq>(
 /// sheet) is followed up to `max_nesting` levels. When no parent window is
 /// proven, the sheet is its own root: that never names a different window
 /// than before, so it can only stay refused, never widen.
-fn resolve_owning_window<E>(
+fn resolve_owning_window_try<E, R, P, W, Err>(
     start: E,
     max_nesting: usize,
-    role: impl Fn(&E) -> Option<String>,
-    parent: impl Fn(&E) -> Option<E>,
-    window_id: impl Fn(&E) -> Option<u32>,
-) -> Option<AxWindowId> {
-    let own = window_id(&start);
+    mut role: R,
+    mut parent: P,
+    mut window_id: W,
+) -> Result<Option<AxWindowId>, Err>
+where
+    R: FnMut(&E) -> Result<Option<String>, Err>,
+    P: FnMut(&E) -> Result<Option<E>, Err>,
+    W: FnMut(&E) -> Result<Option<u32>, Err>,
+{
+    let own = window_id(&start)?;
     let mut current = start;
     let mut root = None;
     // A Go-to-Folder field belongs to the Open panel between it and the
     // document window. Keep those ids only if we reach a real AXWindow.
     let mut enclosing_sheets = [0; MAX_SHEET_NESTING];
-    for depth in 0..=max_nesting.min(MAX_SHEET_NESTING) {
-        match role(&current).as_deref() {
+    let limit = max_nesting.min(MAX_SHEET_NESTING);
+    for depth in 0..=limit {
+        match role(&current)?.as_deref() {
             Some("AXSheet") => {
                 if depth > 0 {
-                    enclosing_sheets[depth - 1] = window_id(&current).unwrap_or_default();
+                    enclosing_sheets[depth - 1] = window_id(&current)?.unwrap_or_default();
                 }
             }
             Some("AXWindow") => {
-                root = window_id(&current);
+                root = if depth == 0 {
+                    own
+                } else {
+                    window_id(&current)?
+                };
                 break;
             }
             _ => break,
         }
-        match parent(&current) {
+        if depth == limit {
+            break;
+        }
+        match parent(&current)? {
             Some(next) => current = next,
             None => break,
         }
     }
-    match (own, root) {
+    Ok(match (own, root) {
         (Some(own), Some(root)) if own != root => Some(AxWindowId {
             own,
             root,
@@ -750,7 +770,24 @@ fn resolve_owning_window<E>(
         }),
         (Some(id), _) | (None, Some(id)) => Some(AxWindowId::window(id)),
         (None, None) => None,
-    }
+    })
+}
+
+fn resolve_owning_window<E>(
+    start: E,
+    max_nesting: usize,
+    role: impl Fn(&E) -> Option<String>,
+    parent: impl Fn(&E) -> Option<E>,
+    window_id: impl Fn(&E) -> Option<u32>,
+) -> Option<AxWindowId> {
+    let Ok(id) = resolve_owning_window_try::<_, _, _, _, std::convert::Infallible>(
+        start,
+        max_nesting,
+        |e| Ok(role(e)),
+        |e| Ok(parent(e)),
+        |e| Ok(window_id(e)),
+    );
+    id
 }
 
 /// Whether an attached sheet covers an element, and what holds one that is
@@ -855,6 +892,277 @@ pub(crate) fn probe_focused_element_in_window(
     let element_window = window.map(|w| w.own);
     let in_window = window.is_some_and(|w| w.is(window_id)).then_some(element);
     (in_window, element_window)
+}
+
+/// Outcome of reading an application's `AXFocusedUIElement` without collapsing
+/// IPC failures into authoritative absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FocusedProbe<E = Ax> {
+    /// The application authoritatively reported no focused element
+    /// (`kAXErrorNoValue`, `kAXErrorAttributeUnsupported`, or `kAXErrorSuccess`
+    /// with `NULL`). Safe to cache as `None`.
+    Absent,
+    /// The application returned a focused AX element.
+    Element(E),
+    /// The read failed immediately with a non-absent `AXError` (or returned a
+    /// non-element value) without waiting out the messaging timeout or
+    /// exhausting the shared deadline. Callers must not seed `None` into
+    /// intra-request focus caches from this outcome.
+    Unresolved,
+}
+
+/// Classify a raw `AXFocusedUIElement` read using its `AXError`, elapsed wait,
+/// applied messaging timeout, deadline, and cancel flag.
+pub(crate) fn classify_focused_attr_read<E>(
+    read: Result<Option<E>, AXError>,
+    waited: Duration,
+    applied_timeout_s: f32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    now: Instant,
+) -> Result<FocusedProbe<E>, AxIpcStop> {
+    match read {
+        Ok(Some(element)) => Ok(FocusedProbe::Element(element)),
+        Ok(None) => {
+            if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(FocusedProbe::Absent)
+            }
+        }
+        Err(error) if super::bindings::is_absent_value_error(error) => Ok(FocusedProbe::Absent),
+        Err(error) => {
+            if let Some(stop) = classify_ipc_error(error, waited, applied_timeout_s, deadline, now)
+            {
+                Err(stop)
+            } else if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(FocusedProbe::Unresolved)
+            }
+        }
+    }
+}
+
+/// Deadline-clamped, `AXError`-preserving read of `pid`'s `AXFocusedUIElement`.
+pub(crate) fn probe_focused_element_of_pid_within(
+    pid: i32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<FocusedProbe<Ax>, AxIpcStop> {
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    let Some(app) = (pid > 0).then(|| Ax::app(pid)).flatten() else {
+        return Ok(FocusedProbe::Unresolved);
+    };
+    let _reset = deadline.map(|_| ElementTimeoutReset::new(&app));
+    let applied = unsafe { check_and_clamp_element(*app, deadline, cancel)? };
+    let started = Instant::now();
+    let read = match unsafe { read_attr(*app, "AXFocusedUIElement") } {
+        Ok(Some(value)) => match unsafe { element_of(&value) } {
+            Some(element) => Ok(Some(element)),
+            None => return Ok(FocusedProbe::Unresolved),
+        },
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    classify_focused_attr_read(
+        read,
+        started.elapsed(),
+        applied,
+        deadline,
+        cancel,
+        Instant::now(),
+    )
+}
+
+fn classify_checked_read<T>(
+    read: Result<Option<T>, AXError>,
+    waited: Duration,
+    applied: f32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    now: Instant,
+) -> Result<Option<T>, AxIpcStop> {
+    match read {
+        Ok(Some(value)) => Ok(Some(value)),
+        Ok(None) => {
+            if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(None)
+            }
+        }
+        Err(error) => {
+            if let Some(stop) = classify_ipc_error(error, waited, applied, deadline, now) {
+                Err(stop)
+            } else if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Read `element`'s `AXRole` clamped to `deadline` and respecting `cancel`.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn read_role_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<String>, AxIpcStop> {
+    let applied = check_and_clamp_element(element, deadline, cancel)?;
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
+    let started = Instant::now();
+    let read = super::bindings::read_optional_attr(element, "AXRole")
+        .map(|value| value.as_ref().and_then(super::bindings::string_of));
+    let now = Instant::now();
+    classify_checked_read(
+        read,
+        now.saturating_duration_since(started),
+        applied,
+        deadline,
+        cancel,
+        now,
+    )
+}
+
+/// Read `element`'s `AXParent` clamped to `deadline` and respecting `cancel`.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn read_parent_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Ax>, AxIpcStop> {
+    let applied = check_and_clamp_element(element, deadline, cancel)?;
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
+    let started = Instant::now();
+    let read = super::bindings::read_optional_attr(element, "AXParent")
+        .map(|value| value.as_ref().and_then(|v| element_of(v)));
+    let now = Instant::now();
+    classify_checked_read(
+        read,
+        now.saturating_duration_since(started),
+        applied,
+        deadline,
+        cancel,
+        now,
+    )
+}
+
+/// Read `window`'s `CGWindowID` via `_AXUIElementGetWindow`, clamped to
+/// `deadline` and returning `Err(AxIpcStop)` on expiry, cancellation, or timeout.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn window_id_checked_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<u32>, AxIpcStop> {
+    let applied = check_and_clamp_element(window, deadline, cancel)?;
+    let _reset = deadline.map(|_| RawTimeoutReset::new(window));
+    let started = Instant::now();
+    let read = ax_get_window_id_checked(window);
+    let now = Instant::now();
+    classify_checked_read(
+        read,
+        now.saturating_duration_since(started),
+        applied,
+        deadline,
+        cancel,
+        now,
+    )
+}
+
+/// Resolve `window`'s owning [`AxWindowId`], re-clamping every hop's messaging
+/// timeout to `deadline`, restoring timeouts on drop, respecting `cancel`, and
+/// propagating [`AxIpcStop`] instead of collapsing timeouts to `None`.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn owning_window_id_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<AxWindowId>, AxIpcStop> {
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    let Some(start) = Ax::retain(window) else {
+        return Ok(None);
+    };
+    resolve_owning_window_try(
+        start,
+        MAX_SHEET_NESTING,
+        |node| read_role_within(**node, deadline, cancel),
+        |node| read_parent_within(**node, deadline, cancel),
+        |node| window_id_checked_within(**node, deadline, cancel),
+    )
+}
+
+/// Whether `window` has a direct `AXSheet` child, clamping `AXChildren` and
+/// each child's `AXRole` read to `deadline` and propagating [`AxIpcStop`] on
+/// cancellation, expiry, or waited-out timeouts instead of swallowing errors.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn window_has_sheet_child_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, AxIpcStop> {
+    let _reset = deadline.map(|_| RawTimeoutReset::new(window));
+    let applied = check_and_clamp_element(window, deadline, cancel)?;
+    let started = Instant::now();
+    let children = match copy_children_checked(window) {
+        Ok(children) => children,
+        Err(error) => {
+            if let Some(stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                return Err(stop);
+            }
+            if cancelled_or_expired(cancel, deadline, Instant::now()) {
+                return Err(AxIpcStop::Timeout);
+            }
+            return Ok(false);
+        }
+    };
+    for child in children {
+        if read_role_within(*child, deadline, cancel)?.as_deref() == Some("AXSheet") {
+            return Ok(true);
+        }
+    }
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    Ok(false)
+}
+
+/// Crate-internal wrapper over `nearest_window_ancestor_within` for bounded
+/// sheet ancestry checks.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn nearest_window_ancestor_bounded(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<AxWindowId>, AxIpcStop> {
+    nearest_window_ancestor_within(element, deadline, cancel)
 }
 
 /// The process's focused AX element, but only when it provably belongs to the
@@ -2026,6 +2334,7 @@ pub(crate) struct GatheredBackgroundFacts {
     pub(crate) facts: BackgroundTargetFacts,
     pub(crate) window: Option<crate::windows::WindowDescription>,
     pub(crate) focused_window: Option<AxWindowId>,
+    pub(crate) ax_target_exact: bool,
     pub(crate) ipc_stop: Option<AxIpcStop>,
     pub(crate) lock_probe_timed_out: bool,
     pub(crate) ax_ms: u64,
@@ -2136,6 +2445,7 @@ pub(crate) fn gather_background_facts_with_cache_within(
                 outcome.ax,
                 (
                     outcome.focused_window,
+                    outcome.ax_target_exact,
                     outcome.ipc_stop,
                     outcome.lock_probe_timed_out,
                     outcome.ax_ms,
@@ -2164,11 +2474,12 @@ pub(crate) fn gather_background_facts_with_cache_within(
             describe_window_coalesced(window_id)
         },
     );
-    let (focused_window, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
+    let (focused_window, ax_target_exact, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
     GatheredBackgroundFacts {
         facts: assemble_background_facts(pid, window.as_ref(), ax),
         window,
         focused_window,
+        ax_target_exact,
         ipc_stop,
         lock_probe_timed_out,
         ax_ms,
@@ -3259,6 +3570,7 @@ mod tests {
             false,
         );
         assert!(out.ax.ax_window_present);
+        assert!(out.ax_target_exact);
         assert_eq!(ops.focused_calls, 0);
         assert_eq!(ops.owning_calls, 0);
         assert_eq!(out.focused_window, None);
@@ -3651,5 +3963,192 @@ mod tests {
         assert!(invalidated.get());
         assert_eq!(got, Some(live_desc));
         assert!(!from_cache);
+    }
+
+    #[test]
+    fn owning_window_and_nearest_ancestor_propagate_app_unresponsive_with_budget_remaining() {
+        use super::super::bindings::kAXErrorCannotComplete;
+        use super::super::responsiveness::{clamped_timeout_seconds, AX_MESSAGING_TIMEOUT_SECONDS};
+        use super::{
+            classify_checked_read, nearest_window_ancestor_bounded, nearest_window_ancestor_with,
+            owning_window_id_within, resolve_owning_window_try, Ax, AxIpcStop, MAX_ANCESTRY_DEPTH,
+            MAX_SHEET_NESTING,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        // A 2.0 s `kAXErrorCannotComplete` stall while > 2.0 s of hard deadline
+        // remains must classify as `AppUnresponsive` rather than `Ok(None)`.
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(5_500);
+        let after_stall = start + Duration::from_secs(2);
+        let active = AtomicBool::new(false);
+        let stall = classify_checked_read::<u32>(
+            Err(kAXErrorCannotComplete),
+            Duration::from_secs(2),
+            AX_MESSAGING_TIMEOUT_SECONDS,
+            Some(deadline),
+            Some(&active),
+            after_stall,
+        );
+        assert_eq!(stall, Err(AxIpcStop::AppUnresponsive));
+
+        // 1. `resolve_owning_window_try`: stall on initial `window_id`, sheet
+        //    `AXParent`, enclosing-sheet `window_id`, parent `AXRole`, or
+        //    parent `window_id` propagates `AppUnresponsive` immediately.
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |_| Ok(Some("AXSheet".into())),
+                |_| Ok(Some(1)),
+                |_| Err(AxIpcStop::AppUnresponsive),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |&n| Ok(Some(if n == 0 { "AXSheet" } else { "AXWindow" }.into())),
+                |_| Err(AxIpcStop::AppUnresponsive),
+                |&n| Ok(Some(if n == 0 { 200 } else { 7 })),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |&n| {
+                    if n == 0 {
+                        Ok(Some("AXSheet".into()))
+                    } else {
+                        Err(AxIpcStop::AppUnresponsive)
+                    }
+                },
+                |&n| Ok((n == 0).then_some(1)),
+                |&n| Ok((n == 0).then_some(200)),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |&n| Ok(Some(if n < 2 { "AXSheet" } else { "AXWindow" }.into())),
+                |&n| Ok((n < 2).then_some(n + 1)),
+                |&n| match n {
+                    0 => Ok(Some(201)),
+                    1 => Err(AxIpcStop::AppUnresponsive),
+                    _ => Ok(Some(7)),
+                },
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |&n| Ok(Some(if n == 0 { "AXSheet" } else { "AXWindow" }.into())),
+                |&n| Ok((n == 0).then_some(1)),
+                |&n| match n {
+                    0 => Ok(Some(200)),
+                    _ => Err(AxIpcStop::AppUnresponsive),
+                },
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        // Per-hop re-clamp simulation: a 1.5 s hop 0 out of a 3.0 s deadline
+        // clamps hop 1 to 1.5 s, and exhausting the deadline stops before hop 2.
+        let short_deadline = start + Duration::from_secs(3);
+        let mut clock = start;
+        let mut applied_per_hop = Vec::new();
+        let res = resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+            0,
+            MAX_SHEET_NESTING,
+            |&n| {
+                let applied =
+                    clamped_timeout_seconds(short_deadline, clock, AX_MESSAGING_TIMEOUT_SECONDS)
+                        .ok_or(AxIpcStop::Timeout)?;
+                applied_per_hop.push((n, applied));
+                clock += Duration::from_millis(1_500);
+                Ok(Some("AXSheet".into()))
+            },
+            |&n| Ok(Some(n + 1)),
+            |_| Ok(Some(200)),
+        );
+        assert_eq!(res, Err(AxIpcStop::Timeout));
+        assert_eq!(applied_per_hop.len(), 2);
+        assert!((applied_per_hop[0].1 - 2.0).abs() < 0.01);
+        assert!((applied_per_hop[1].1 - 1.5).abs() < 0.01);
+
+        // 2. `nearest_window_ancestor_with`: stall on `AXRole`, `AXParent`, or
+        //    `owning_window_id` propagates `AppUnresponsive` and stops walking.
+        let mut visited = 0usize;
+        assert_eq!(
+            nearest_window_ancestor_with(
+                0usize,
+                MAX_ANCESTRY_DEPTH,
+                |&n| {
+                    visited += 1;
+                    if n == 1 {
+                        Err(AxIpcStop::AppUnresponsive)
+                    } else {
+                        Ok(Some("AXGroup".into()))
+                    }
+                },
+                |&n| Ok(Some(n + 1)),
+                |_| panic!("must not resolve owning window after role stall"),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(visited, 2);
+
+        assert_eq!(
+            nearest_window_ancestor_with(
+                0usize,
+                MAX_ANCESTRY_DEPTH,
+                |_| Ok(Some("AXGroup".into())),
+                |_| Err(AxIpcStop::AppUnresponsive),
+                |_| panic!("must not resolve owning window after parent stall"),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        assert_eq!(
+            nearest_window_ancestor_with(
+                0usize,
+                MAX_ANCESTRY_DEPTH,
+                |&n| Ok(Some(
+                    if n == 0 { "AXPopUpButton" } else { "AXSheet" }.into()
+                )),
+                |&n| Ok(Some(n + 1)),
+                |_| Err(AxIpcStop::AppUnresponsive),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        // 3. Live helpers short-circuit immediately on cancel or expired deadline.
+        let self_ax = Ax::app(std::process::id() as i32).expect("self AXUIElement");
+        let cancelled = AtomicBool::new(true);
+        let expired = Instant::now() - Duration::from_millis(10);
+        assert_eq!(
+            unsafe { owning_window_id_within(*self_ax, None, Some(&cancelled)) },
+            Err(AxIpcStop::Timeout)
+        );
+        assert_eq!(
+            unsafe { owning_window_id_within(*self_ax, Some(expired), Some(&active)) },
+            Err(AxIpcStop::Timeout)
+        );
+        assert_eq!(
+            unsafe { nearest_window_ancestor_bounded(*self_ax, None, Some(&cancelled)) },
+            Err(AxIpcStop::Timeout)
+        );
+        assert_eq!(
+            unsafe { nearest_window_ancestor_bounded(*self_ax, Some(expired), Some(&active)) },
+            Err(AxIpcStop::Timeout)
+        );
     }
 }

@@ -22,7 +22,8 @@ use core_foundation::{
     string::CFString,
 };
 use std::cell::Cell;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -37,6 +38,14 @@ extern "C" {
 /// The application did not answer within the messaging timeout. Asking again
 /// attribute by attribute would only wait out the same timeout once per read.
 const AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
+
+/// `kAXValueAXErrorType` tag used by macOS for per-slot error placeholders in
+/// `AXUIElementCopyMultipleAttributeValues` replies.
+const AX_VALUE_AX_ERROR_TYPE: AXValueType = 5;
+
+unsafe fn slot_error(value: &CFType) -> Option<AXError> {
+    ax_value_of(value, AX_VALUE_AX_ERROR_TYPE)
+}
 
 /// The attributes the walker reads for a node, in request order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +131,10 @@ thread_local! {
         CFString::from_static_string("AXMinimized"),
         CFString::from_static_string("AXPosition"),
         CFString::from_static_string("AXSize"),
+    ]);
+    static ROLE_AND_WINDOW_ATTRIBUTES: CFArray<CFString> = CFArray::from_CFTypes(&[
+        CFString::from_static_string("AXRole"),
+        CFString::from_static_string("AXWindow"),
     ]);
 }
 
@@ -297,11 +310,10 @@ impl NodeAttributes {
     /// Whether the batched read of `attr` came back as an error other than
     /// "no such attribute" or "no value": the application failed to answer it.
     pub(crate) unsafe fn read_failed(&self, attr: NodeAttr) -> bool {
-        const AX_VALUE_AX_ERROR_TYPE: AXValueType = 5;
         matches!(self, Self::Batch(_))
             && self
                 .value(attr)
-                .and_then(|value| ax_value_of(&value, AX_VALUE_AX_ERROR_TYPE))
+                .and_then(|value| slot_error(&value))
                 .is_some_and(is_failed_read)
     }
 
@@ -462,6 +474,25 @@ pub(crate) unsafe fn copy_string_attrs_within<const N: usize>(
     names: [&str; N],
     deadline: Option<Instant>,
 ) -> ([Option<String>; N], Option<AxIpcStop>) {
+    copy_string_attrs_within_cancellable(element, names, deadline, None)
+}
+
+/// [`copy_string_attrs_within`] with cooperative cancellation checked before
+/// the batched request and before each single-attribute fallback read.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn copy_string_attrs_within_cancellable<const N: usize>(
+    element: AXUIElementRef,
+    names: [&str; N],
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> ([Option<String>; N], Option<AxIpcStop>) {
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if cancelled() {
+        return (std::array::from_fn(|_| None), Some(AxIpcStop::Timeout));
+    }
     let Some(applied) = apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
     else {
         return (std::array::from_fn(|_| None), Some(AxIpcStop::Timeout));
@@ -474,6 +505,9 @@ pub(crate) unsafe fn copy_string_attrs_within<const N: usize>(
         Reply::Refused => {
             let mut out = std::array::from_fn(|_| None);
             for (slot, name) in out.iter_mut().zip(names) {
+                if cancelled() {
+                    return (out, Some(AxIpcStop::Timeout));
+                }
                 let Some(applied) =
                     apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
                 else {
@@ -492,15 +526,151 @@ pub(crate) unsafe fn copy_string_attrs_within<const N: usize>(
                         ) {
                             return (out, Some(stop));
                         }
+                        if cancelled() {
+                            return (out, Some(AxIpcStop::Timeout));
+                        }
                     }
                 }
             }
             (out, None)
         }
-        Reply::Unanswered(error) => (
-            std::array::from_fn(|_| None),
-            classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now()),
-        ),
+        Reply::Unanswered(error) => {
+            let stop =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+                    .or_else(|| cancelled().then_some(AxIpcStop::Timeout));
+            (std::array::from_fn(|_| None), stop)
+        }
+    }
+}
+
+/// Decode the two-slot `["AXRole", "AXWindow"]` reply of
+/// `AXUIElementCopyMultipleAttributeValues`, classifying per-slot `AXError`
+/// placeholders (so a waited-out `kAXErrorCannotComplete` returns
+/// `Err(AxIpcStop::AppUnresponsive)` rather than `Ok((None, None))`).
+unsafe fn decode_role_and_window_values(
+    values: &CFArray,
+    waited: Duration,
+    applied: f32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    now: Instant,
+) -> Result<(Option<String>, Option<Ax>), AxIpcStop> {
+    let slot = |index: isize| {
+        let raw = *values.get(index)?;
+        (!raw.is_null()).then(|| CFType::wrap_under_get_rule(raw))
+    };
+    let role_slot = slot(0);
+    let window_slot = slot(1);
+    let mut slot_stop = None;
+    for raw_slot in [role_slot.as_ref(), window_slot.as_ref()] {
+        if let Some(error) = raw_slot.and_then(|value| slot_error(value)) {
+            if let Some(stop) = classify_ipc_error(error, waited, applied, deadline, now) {
+                if stop == AxIpcStop::AppUnresponsive {
+                    return Err(AxIpcStop::AppUnresponsive);
+                }
+                slot_stop = Some(stop);
+            }
+        }
+    }
+    if let Some(stop) = slot_stop {
+        return Err(stop);
+    }
+    let role = role_slot.as_ref().and_then(string_of);
+    let window = window_slot.as_ref().and_then(|value| element_of(value));
+    if (role.is_none() || window.is_none())
+        && (cancel.is_some_and(|c| c.load(Ordering::Acquire)) || deadline.is_some_and(|d| now >= d))
+    {
+        return Err(AxIpcStop::Timeout);
+    }
+    Ok((role, window))
+}
+
+/// Read `AXRole` and `AXWindow` for `element` in a single
+/// `AXUIElementCopyMultipleAttributeValues` IPC clamped to `deadline`, falling
+/// back to deadline-clamped single-attribute reads only when the application
+/// refuses the batch. Returns `Err(AxIpcStop)` on cancellation, deadline
+/// expiry, or a waited-out timeout instead of collapsing to `(None, None)`.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn read_role_and_window_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Option<String>, Option<Ax>), AxIpcStop> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(AxIpcStop::Timeout);
+    }
+    let Some(applied) = apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        return Err(AxIpcStop::Timeout);
+    };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
+    let started = Instant::now();
+    match ROLE_AND_WINDOW_ATTRIBUTES.with(|names| copy_multiple(element, names)) {
+        Reply::Values(values) => {
+            let now = Instant::now();
+            decode_role_and_window_values(
+                &values,
+                now.saturating_duration_since(started),
+                applied,
+                deadline,
+                cancel,
+                now,
+            )
+        }
+        Reply::Refused => {
+            let read_single = |name: &str| -> Result<Option<CFType>, AxIpcStop> {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(AxIpcStop::Timeout);
+                }
+                let Some(applied) =
+                    apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+                else {
+                    return Err(AxIpcStop::Timeout);
+                };
+                let started = Instant::now();
+                match read_optional_attr(element, name) {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        if let Some(stop) = classify_ipc_error(
+                            error,
+                            started.elapsed(),
+                            applied,
+                            deadline,
+                            Instant::now(),
+                        ) {
+                            Err(stop)
+                        } else if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                            || deadline.is_some_and(|d| Instant::now() >= d)
+                        {
+                            Err(AxIpcStop::Timeout)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            };
+            let role = read_single("AXRole")?.as_ref().and_then(string_of);
+            let window = read_single("AXWindow")?
+                .as_ref()
+                .and_then(|value| element_of(value));
+            Ok((role, window))
+        }
+        Reply::Unanswered(error) => {
+            if let Some(stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                Err(stop)
+            } else if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok((None, None))
+            }
+        }
     }
 }
 
@@ -875,5 +1045,202 @@ mod tests {
         );
         assert_eq!(unsafe { valid.number(NodeAttr::MinValue) }, Some(0.0));
         assert_eq!(unsafe { valid.number(NodeAttr::MaxValue) }, Some(100.0));
+    }
+
+    #[test]
+    fn read_role_and_window_within_returns_timeout_on_cancel_or_expired_deadline() {
+        use super::read_role_and_window_within;
+        use crate::ax::bindings::Ax;
+        use crate::ax::responsiveness::AxIpcStop;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let app = Ax::app(std::process::id() as i32).expect("self AXUIElement");
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            unsafe { read_role_and_window_within(*app, None, Some(&cancelled)) },
+            Err(AxIpcStop::Timeout)
+        );
+        let expired = Instant::now() - Duration::from_millis(10);
+        let active = AtomicBool::new(false);
+        assert_eq!(
+            unsafe { read_role_and_window_within(*app, Some(expired), Some(&active)) },
+            Err(AxIpcStop::Timeout)
+        );
+    }
+
+    #[test]
+    fn decode_role_and_window_values_classifies_waited_out_slot_cannot_complete() {
+        use super::super::bindings::{
+            kAXErrorAttributeUnsupported, kAXErrorCannotComplete, kAXErrorNoValue, AXError,
+            AXValueCreate, Ax,
+        };
+        use super::super::responsiveness::AxIpcStop;
+        use super::{decode_role_and_window_values, AX_VALUE_AX_ERROR_TYPE};
+        use core_foundation::{
+            array::CFArray,
+            base::{CFType, CFTypeRef, TCFType},
+            string::CFString,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let make_err = |code: AXError| {
+            let raw =
+                unsafe { AXValueCreate(AX_VALUE_AX_ERROR_TYPE, (&code as *const AXError).cast()) };
+            assert!(!raw.is_null());
+            unsafe { CFType::wrap_under_create_rule(raw as CFTypeRef) }
+        };
+        let make_pair = |a: CFType, b: CFType| CFArray::from_CFTypes(&[a, b]).into_untyped();
+
+        let now = Instant::now();
+        let future = now + Duration::from_millis(3_500); // remaining > 2.0 s
+        let active = AtomicBool::new(false);
+        let cannot_complete = make_err(kAXErrorCannotComplete);
+
+        // Both slots `kAXErrorCannotComplete` after 2.0 s stall with remaining > 2.0 s.
+        let both_stalled = make_pair(cannot_complete.clone(), cannot_complete.clone());
+        assert_eq!(
+            unsafe {
+                decode_role_and_window_values(
+                    &both_stalled,
+                    Duration::from_secs(2),
+                    2.0,
+                    Some(future),
+                    Some(&active),
+                    now,
+                )
+            },
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        // Only `AXWindow` slot `kAXErrorCannotComplete` after 1.6 s stall.
+        let win_stalled = make_pair(
+            CFString::new("AXPopUpButton").as_CFType(),
+            cannot_complete.clone(),
+        );
+        assert_eq!(
+            unsafe {
+                decode_role_and_window_values(
+                    &win_stalled,
+                    Duration::from_millis(1_600),
+                    2.0,
+                    Some(future),
+                    Some(&active),
+                    now,
+                )
+            },
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        // `AppUnresponsive` takes precedence over plain `Timeout` when deadline also elapsed.
+        let past = now - Duration::from_millis(1);
+        let mixed = make_pair(make_err(kAXErrorNoValue), cannot_complete.clone());
+        assert_eq!(
+            unsafe {
+                decode_role_and_window_values(
+                    &mixed,
+                    Duration::from_secs(2),
+                    2.0,
+                    Some(past),
+                    Some(&active),
+                    now,
+                )
+            },
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        // Fast `kAXErrorCannotComplete` (did not wait out timeout) stays `Ok((None, None))`.
+        assert_eq!(
+            unsafe {
+                decode_role_and_window_values(
+                    &both_stalled,
+                    Duration::from_millis(2),
+                    2.0,
+                    Some(future),
+                    Some(&active),
+                    now,
+                )
+            },
+            Ok((None, None))
+        );
+
+        // Clamped tail-slice `kAXErrorCannotComplete` maps to `Timeout`.
+        assert_eq!(
+            unsafe {
+                decode_role_and_window_values(
+                    &both_stalled,
+                    Duration::from_millis(200),
+                    0.25,
+                    Some(future),
+                    Some(&active),
+                    now,
+                )
+            },
+            Err(AxIpcStop::Timeout)
+        );
+
+        // Absent-attribute error placeholders do not falsely trigger `AppUnresponsive`.
+        let absent = make_pair(
+            make_err(kAXErrorAttributeUnsupported),
+            make_err(kAXErrorNoValue),
+        );
+        assert_eq!(
+            unsafe {
+                decode_role_and_window_values(
+                    &absent,
+                    Duration::from_secs(2),
+                    2.0,
+                    Some(future),
+                    Some(&active),
+                    now,
+                )
+            },
+            Ok((None, None))
+        );
+
+        // Valid role + window survives intact.
+        let app = Ax::app(std::process::id() as i32).expect("self AXUIElement");
+        let valid = make_pair(CFString::new("AXTextField").as_CFType(), unsafe {
+            CFType::wrap_under_get_rule(*app as CFTypeRef)
+        });
+        assert_eq!(
+            unsafe {
+                decode_role_and_window_values(
+                    &valid,
+                    Duration::from_millis(1),
+                    2.0,
+                    Some(future),
+                    Some(&active),
+                    now,
+                )
+            },
+            Ok((Some("AXTextField".into()), Some(app.clone())))
+        );
+
+        // `copy_string_attrs_within_cancellable` stops immediately when cancelled or expired.
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            unsafe {
+                super::copy_string_attrs_within_cancellable(
+                    *app,
+                    ["AXValue", "AXTitle"],
+                    Some(future),
+                    Some(&cancelled),
+                )
+            },
+            ([None, None], Some(AxIpcStop::Timeout))
+        );
+        assert_eq!(
+            unsafe {
+                super::copy_string_attrs_within_cancellable(
+                    *app,
+                    ["AXValue", "AXTitle"],
+                    Some(past),
+                    Some(&active),
+                )
+            },
+            ([None, None], Some(AxIpcStop::Timeout))
+        );
     }
 }

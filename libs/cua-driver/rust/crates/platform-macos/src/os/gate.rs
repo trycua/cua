@@ -29,7 +29,8 @@ use cua_driver_core::{
     desktop_state::{desktop, DesktopSnapshot},
     os_backend::{Refusal, RefusalCode},
 };
-use facts::{LiveFacts, Probe};
+use facts::LiveFacts;
+pub(super) use facts::Probe;
 use std::{
     future::Future,
     sync::{atomic::Ordering, Arc},
@@ -39,7 +40,8 @@ use std::{
 /// The gather loop stops by itself within this time.
 const COOPERATIVE_BUDGET: Duration = RetryPolicy::DEFAULT.unresponsive_budget;
 /// The answer is a refusal when a stalled native call keeps it from stopping.
-const HARD_DEADLINE: Duration = COOPERATIVE_BUDGET.saturating_add(Duration::from_millis(500));
+pub(super) const HARD_DEADLINE: Duration =
+    COOPERATIVE_BUDGET.saturating_add(Duration::from_millis(500));
 
 /// How one gate ran, for the log.
 #[derive(Default)]
@@ -58,10 +60,21 @@ pub(crate) struct Admitted {
     pub(crate) retried: bool,
     pub(crate) window: Option<WindowDescription>,
     pub(crate) focused_window: Option<AxWindowId>,
+    pub(crate) ax_target_exact: bool,
     /// The desktop's epochs right before the final gather.
     pub(crate) epoch: u64,
     pub(crate) windows_epoch: u64,
     pub(crate) facts: BackgroundTargetFacts,
+}
+
+/// Summary returned by [`Asked::admit_from_with_budget`] so follow-up
+/// pre-delivery checks (such as popup-button refusal) can reuse the gate's
+/// lock, exact-window, and focused-window proofs without re-reading AX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SnapshotGateOutcome {
+    pub(super) under_lock: bool,
+    pub(super) ax_target_exact: bool,
+    pub(super) focused_window: Option<AxWindowId>,
 }
 
 /// A refused one. `facts` are missing when the gate ran out of time.
@@ -181,7 +194,9 @@ impl Asked {
         element: Option<usize>,
         window: Option<WindowDescription>,
     ) -> Result<Admitted, Refusal> {
-        let decided = self.decide_within(element, window, &Arc::default()).0;
+        let decided = self
+            .decide_within(element, window, Instant::now(), &Arc::default())
+            .0;
         decided.map_err(Refused::refusal)
     }
 
@@ -189,9 +204,10 @@ impl Asked {
         self,
         element: Option<usize>,
         window: Option<WindowDescription>,
+        started: Instant,
         probe: &Arc<Probe>,
     ) -> (Result<Admitted, Refused>, Ran) {
-        let mut source = LiveFacts::new(self, element, window, Arc::clone(probe));
+        let mut source = LiveFacts::new(self, element, window, started, Arc::clone(probe));
         let menu_open = || {
             element.is_some_and(|ptr| unsafe { in_parentless_menu(ptr as AXUIElementRef) })
                 && crate::windows::menu_window_ids(self.pid).is_some_and(|ids| !ids.is_empty())
@@ -215,6 +231,7 @@ impl Asked {
                 retried: report.gathers > 1,
                 window: source.window.take(),
                 focused_window: source.focused_window.take(),
+                ax_target_exact: source.ax_target_exact,
                 epoch: source.desktop.epoch,
                 windows_epoch: source.desktop.windows_epoch,
                 facts,
@@ -296,11 +313,29 @@ impl Asked {
         element: Option<usize>,
         window: Option<WindowDescription>,
     ) -> (Result<Admitted, Refused>, Ran) {
-        let started = Instant::now();
+        self.admit_timed_from(element, window, None).await
+    }
+
+    async fn admit_timed_from(
+        self,
+        element: Option<usize>,
+        window: Option<WindowDescription>,
+        budget_anchor: Option<Instant>,
+    ) -> (Result<Admitted, Refused>, Ran) {
+        let call_started = Instant::now();
+        let started = budget_anchor.unwrap_or(call_started);
+        let limit = (started + HARD_DEADLINE).saturating_duration_since(call_started);
+        if limit.is_zero() {
+            let refused = Refused {
+                refusal: self.refused(timed_out(Stalled::WindowServer)),
+                facts: None,
+            };
+            return (Err(refused), Ran::default());
+        }
         let element = element.map(|ptr| unsafe { RetainedElement::retain(ptr) });
-        let decided = within(HARD_DEADLINE, move |probe| {
+        let decided = within(limit, move |probe| {
             let element = element.as_ref().map(RetainedElement::as_ptr);
-            self.decide_within(element, window, probe)
+            self.decide_within(element, window, started, probe)
         });
         let (answer, mut ran) = decided.await.unwrap_or_else(|stalled| {
             let stop = stalled.label();
@@ -311,7 +346,7 @@ impl Asked {
             };
             (Err(refused), Ran::default())
         });
-        ran.wall_ms = started.elapsed().as_millis() as u64;
+        ran.wall_ms = call_started.elapsed().as_millis() as u64;
         (answer, ran)
     }
 
@@ -440,13 +475,41 @@ impl Asked {
         early: Option<Early>,
         steps: &mut Steps,
     ) -> Result<bool, Refusal> {
+        self.admit_from_inner(snapshot, element, early, None, steps)
+            .await
+            .map(|outcome| outcome.under_lock)
+    }
+
+    /// Like [`Self::admit_from`], anchored to `budget_anchor` so follow-up
+    /// checks share the single [`HARD_DEADLINE`] budget, and returning the
+    /// gate's lock, exact-window, and focused-window proofs.
+    pub(super) async fn admit_from_with_budget(
+        self,
+        snapshot: &mut ActionWindowSnapshot,
+        element: Option<usize>,
+        budget_anchor: Instant,
+        steps: &mut Steps,
+    ) -> Result<SnapshotGateOutcome, Refusal> {
+        self.admit_from_inner(snapshot, element, None, Some(budget_anchor), steps)
+            .await
+    }
+
+    async fn admit_from_inner(
+        self,
+        snapshot: &mut ActionWindowSnapshot,
+        element: Option<usize>,
+        early: Option<Early>,
+        budget_anchor: Option<Instant>,
+        steps: &mut Steps,
+    ) -> Result<SnapshotGateOutcome, Refusal> {
         let window = snapshot.cached_window_description(self.window_id).cloned();
         let early_ms = early.as_ref().map_or(0, |early| early.ran.wall_ms);
         let still = early.and_then(|early| early.still(Stamp::now(self.pid), window.as_ref()));
         let (admitted, timed) = match still {
             Some(answered) => answered,
             None => {
-                let (answer, mut timed) = self.admit_timed(element, window).await;
+                let (answer, mut timed) =
+                    self.admit_timed_from(element, window, budget_anchor).await;
                 timed.wall_ms += early_ms;
                 (answer, timed)
             }
@@ -467,7 +530,11 @@ impl Asked {
             snapshot.seed_window_description(window);
         }
         snapshot.seed_focused_window(admitted.focused_window, admitted.epoch);
-        Ok(admitted.under_lock)
+        Ok(SnapshotGateOutcome {
+            under_lock: admitted.under_lock,
+            ax_target_exact: admitted.ax_target_exact,
+            focused_window: admitted.focused_window,
+        })
     }
 }
 
@@ -527,7 +594,7 @@ impl Early {
 
 /// What the gate was waiting for when its time was over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stalled {
+pub(super) enum Stalled {
     App,
     LockProbe,
     WindowServer,
@@ -565,7 +632,7 @@ impl Drop for CancelOnDrop {
 
 /// Run the blocking `work` for at most `limit`. A caller that gives up earlier
 /// stops it as well.
-async fn within<T: Send + 'static>(
+pub(super) async fn within<T: Send + 'static>(
     limit: Duration,
     work: impl FnOnce(&Arc<Probe>) -> T + Send + 'static,
 ) -> Result<T, Stalled> {
@@ -607,6 +674,11 @@ pub(crate) async fn admit_background(
 }
 
 pub(crate) const WINDOWSERVER_BUSY: &str = "windowserver_busy";
+
+/// Convert a [`Stalled`] bounded worker failure into the gate's typed refusal.
+pub(super) fn stalled_refusal(pid: i32, window_id: u32, stalled: Stalled) -> Refusal {
+    gate_refusal(pid, window_id, timed_out(stalled))
+}
 
 /// Facts that never came prove nothing about the window, so nothing is advised.
 fn timed_out(stalled: Stalled) -> BackgroundRefusal {
@@ -709,6 +781,7 @@ mod tests {
             retried: false,
             window: Some(window(0.0)),
             focused_window: None,
+            ax_target_exact: false,
             epoch: STAMP.epoch,
             windows_epoch: STAMP.windows_epoch,
             facts: facts(ElementAncestry::NotAddressed, false),
@@ -974,5 +1047,20 @@ mod tests {
             (1, 2),
             (1, 3),
         ));
+    }
+
+    #[tokio::test]
+    async fn an_expired_budget_anchor_refuses_without_spawning_a_gather() {
+        let mut snapshot = ActionWindowSnapshot::default();
+        let mut steps = Steps::start("press_key", (42, Some(7)), false);
+        let expired = Instant::now() - HARD_DEADLINE - Duration::from_millis(1);
+        let err = asked(BackgroundAction::GenericKey)
+            .admit_from_with_budget(&mut snapshot, None, expired, &mut steps)
+            .await
+            .expect_err("must refuse expired anchor");
+        let fault = err.fault().expect("must be fault");
+        assert_eq!(fault.code, RefusalCode::FacilityUnavailable);
+        assert_eq!(fault.reason, Some(WINDOWSERVER_BUSY));
+        assert!(fault.escalation.is_none());
     }
 }

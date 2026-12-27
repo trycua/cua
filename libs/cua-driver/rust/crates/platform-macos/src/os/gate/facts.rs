@@ -28,13 +28,13 @@ use std::{
 };
 
 /// What the waiting call and the worker that gathers tell each other.
-pub(super) struct Probe {
+pub(in crate::os) struct Probe {
     /// Nobody waits for the answer any more.
-    pub(super) cancel: AtomicBool,
+    pub(in crate::os) cancel: AtomicBool,
     /// The kind of native call under way ([`GATE_PHASE_INIT`] and its peers).
-    pub(super) phase: AtomicU8,
+    pub(in crate::os) phase: AtomicU8,
     /// A gather found that the app does not answer.
-    pub(super) unresponsive: AtomicBool,
+    pub(in crate::os) unresponsive: AtomicBool,
     /// Why the latest gather is incomplete.
     lock_timed_out: AtomicBool,
     ax_timed_out: AtomicBool,
@@ -95,6 +95,7 @@ pub(super) struct LiveFacts {
     gathered: bool,
     window_same_pid: bool,
     pub(super) focused_window: Option<AxWindowId>,
+    pub(super) ax_target_exact: bool,
     /// The desktop right before the latest gather.
     pub(super) desktop: DesktopSnapshot,
     pub(super) ax_ms: u64,
@@ -106,9 +107,9 @@ impl LiveFacts {
         asked: Asked,
         element: Option<usize>,
         window: Option<WindowDescription>,
+        started: Instant,
         probe: Arc<Probe>,
     ) -> Self {
-        let started = Instant::now();
         let policy = RetryPolicy::DEFAULT;
         let budget = policy.unresponsive_budget.max(policy.unproven_budget);
         Self {
@@ -121,6 +122,7 @@ impl LiveFacts {
             gathered: false,
             window_same_pid: false,
             focused_window: None,
+            ax_target_exact: false,
             desktop: DesktopSnapshot::default(),
             ax_ms: 0,
             lock_ms: 0,
@@ -167,6 +169,7 @@ pub(super) fn nothing_known(has_element: bool) -> BackgroundTargetFacts {
 impl FactSource for LiveFacts {
     fn gather(&mut self) -> BackgroundTargetFacts {
         self.probe.incomplete(false, false);
+        self.ax_target_exact = false;
         if self.probe.cancelled() {
             return nothing_known(self.element.is_some());
         }
@@ -191,6 +194,7 @@ impl FactSource for LiveFacts {
         self.window = found.window;
         self.window_same_pid = found.facts.window_server == WindowServerOwnership::SamePid;
         self.focused_window = found.focused_window;
+        self.ax_target_exact = found.ax_target_exact;
         self.ax_ms = self.ax_ms.saturating_add(found.ax_ms);
         self.lock_ms = self.lock_ms.saturating_add(found.lock_ms);
         self.probe.incomplete(
@@ -267,7 +271,7 @@ mod tests {
         let probe = Arc::<Probe>::default();
         probe.cancel.store(true, Ordering::Release);
         let asked = Asked::new(42, 7, BackgroundAction::WindowPointer);
-        let mut source = LiveFacts::new(asked, None, None, probe);
+        let mut source = LiveFacts::new(asked, None, None, Instant::now(), probe);
         assert_eq!(source.gather(), nothing_known(false));
         let started = Instant::now();
         source.pause(Duration::from_secs(5));

@@ -16,7 +16,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
-use super::connection::{client_state, ignore_events, Client, Global, Globals};
+use super::connection::{client_state, ignore_events, Client, Global, Globals, RoundTripTimedOut};
 use super::frame::{DesktopFrame, FrameOutput};
 use crate::routes::Backend;
 
@@ -376,13 +376,30 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json
 const UNASKED: &str =
     "the Wayland compositor could not be asked whether it is KWin or GNOME Mutter";
 
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn query() -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
     let connection = Connection::connect_to_env().context(UNASKED)?;
     query_on(connection)
 }
 
 fn query_on(connection: Connection) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
-    let mut client = Client::open(connection, Report::default(), None).context(UNASKED)?;
+    query_on_until(
+        connection,
+        cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT),
+    )
+}
+
+fn query_on_until(
+    connection: Connection,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+    let mut client = Client::new(connection, Report::default());
+    match client.roundtrip_named(Some(deadline), "the Wayland compositor") {
+        Ok(()) => {}
+        Err(error) if error.is::<RoundTripTimedOut>() => return Err(error),
+        Err(error) => return Err(error).context(UNASKED),
+    }
     let qh = client.qh();
     let report = &mut client.state;
     let Some(compositor) = report.announced.compositor() else {
@@ -397,9 +414,13 @@ fn query_on(connection: Connection) -> anyhow::Result<Option<(Compositor, Vec<Ou
         let xdg = manager.get_xdg_output(&report.outputs[index].0, &qh, index);
         report.outputs[index].1 = Some(xdg);
     }
-    client
-        .roundtrip(None)
-        .with_context(|| format!("{name}'s output layout could not be read"))?;
+    match client.roundtrip_named(Some(deadline), name) {
+        Ok(()) => {}
+        Err(error) if error.is::<RoundTripTimedOut>() => return Err(error),
+        Err(error) => {
+            return Err(error).with_context(|| format!("{name}'s output layout could not be read"));
+        }
+    }
     Ok(Some((
         compositor,
         client.state.outputs.into_iter().map(|o| o.2).collect(),
@@ -649,6 +670,11 @@ mod tests {
         /// Hang up instead of answering this sync: 1 before the client has
         /// the globals, 2 once it has them.
         hang_up_at_sync: Option<u32>,
+        /// Accept the sync and stay silent: 1 before the client has the
+        /// globals, 2 once it has them.
+        silent_at_sync: Option<u32>,
+        /// How long each sync waits for its answer.
+        answer_after: std::time::Duration,
     }
 
     fn message(object: u32, opcode: u16, args: &[u8]) -> Vec<u8> {
@@ -705,6 +731,10 @@ mod tests {
                     if script.hang_up_at_sync == Some(syncs) {
                         return;
                     }
+                    if script.silent_at_sync == Some(syncs) {
+                        continue;
+                    }
+                    std::thread::sleep(script.answer_after);
                     pending.extend(message(word(&request, 2), 0, &0u32.to_ne_bytes()));
                     if stream.write_all(&pending).is_err() {
                         return;
@@ -741,13 +771,20 @@ mod tests {
         }
     }
 
-    fn query_script(script: Script) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+    fn query_script_until(
+        script: Script,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
         let (client, server) = UnixStream::pair().unwrap();
         let compositor = std::thread::spawn(move || serve(server, script));
         let connection = Connection::from_backend(Backend::connect(client).unwrap());
-        let result = query_on(connection);
+        let result = query_on_until(connection, deadline);
         compositor.join().unwrap();
         result
+    }
+
+    fn query_script(script: Script) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+        query_script_until(script, std::time::Instant::now() + QUERY_TIMEOUT)
     }
 
     const KWIN_GLOBALS: [&str; 4] = [
@@ -874,5 +911,66 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.to_string(), UNASKED);
+    }
+
+    #[test]
+    fn a_silent_compositor_fails_at_the_deadline_naming_the_compositor() {
+        for (globals, name) in [
+            (KWIN_GLOBALS.to_vec(), "KWin"),
+            (MUTTER_GLOBALS.to_vec(), "GNOME Mutter"),
+        ] {
+            let started = std::time::Instant::now();
+            let error = query_script_until(
+                Script {
+                    globals,
+                    silent_at_sync: Some(2),
+                    ..Script::default()
+                },
+                started + std::time::Duration::from_millis(200),
+            )
+            .unwrap_err();
+            assert!(error.is::<RoundTripTimedOut>());
+            assert_eq!(
+                error.to_string(),
+                format!("{name} did not answer a Wayland round trip in time")
+            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn a_compositor_silent_before_its_globals_fails_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let error = query_script_until(
+            Script {
+                globals: KWIN_GLOBALS.to_vec(),
+                silent_at_sync: Some(1),
+                ..Script::default()
+            },
+            started + std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the Wayland compositor did not answer a Wayland round trip in time"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn both_round_trips_share_one_deadline() {
+        let error = query_script_until(
+            Script {
+                globals: KWIN_GLOBALS.to_vec(),
+                answer_after: std::time::Duration::from_millis(300),
+                ..Script::default()
+            },
+            std::time::Instant::now() + std::time::Duration::from_millis(450),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "KWin did not answer a Wayland round trip in time"
+        );
     }
 }

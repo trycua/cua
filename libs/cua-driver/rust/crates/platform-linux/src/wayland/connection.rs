@@ -9,15 +9,18 @@ use super::geometry::logical_output_size;
 use super::primary_seat;
 use crate::wlr_foreign_toplevel::LiveToplevel;
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use wayland_client::backend::{protocol::Message, Backend, ObjectData, ObjectId};
 use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::{wl_output, wl_shm};
+use wayland_client::protocol::{wl_display, wl_output, wl_shm};
 use wayland_client::{
     event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
 };
@@ -169,9 +172,6 @@ macro_rules! client_state {
         wayland_client::delegate_dispatch!($state: [
             wayland_client::protocol::wl_registry::WlRegistry: ()
         ] => $crate::wayland::connection::Registry);
-        wayland_client::delegate_dispatch!($state: [
-            wayland_client::protocol::wl_callback::WlCallback: $crate::wayland::connection::Answered
-        ] => $crate::wayland::connection::Answered);
     };
     ($state:ty, $seats:ident) => {
         $crate::wayland::connection::client_state!($state);
@@ -210,7 +210,7 @@ pub(super) struct Client<S: 'static> {
 
 impl<S> Client<S>
 where
-    S: Dispatch<WlRegistry, ()> + Dispatch<WlCallback, Answered> + 'static,
+    S: Dispatch<WlRegistry, ()> + 'static,
 {
     /// `state` once the compositor has announced its globals.
     pub(super) fn open(
@@ -245,16 +245,25 @@ where
     /// blocks until the compositor answers, so a stalled one would hang the
     /// call and leave a pressed button held.
     pub(super) fn roundtrip(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
+        self.roundtrip_named(deadline, "niri")
+    }
+
+    /// [`Client::roundtrip`] naming the compositor that failed to answer.
+    pub(super) fn roundtrip_named(
+        &mut self,
+        deadline: Option<Instant>,
+        who: &'static str,
+    ) -> anyhow::Result<()> {
         let Some(deadline) = deadline else {
             self.queue.roundtrip(&mut self.state)?;
             return Ok(());
         };
         let deadline = deadline.min(Instant::now() + ATTESTED_ROUNDTRIP_TIMEOUT);
-        let answered = self.sync();
+        let answered = self.sync()?;
         if !poll_until(&mut self.queue, &mut self.state, deadline, |_| {
             answered.is_set()
         })? {
-            return Err(RoundTripTimedOut.into());
+            return Err(RoundTripTimedOut(who).into());
         }
         Ok(())
     }
@@ -290,14 +299,18 @@ where
         deadline: Instant,
         done: impl Fn(&S) -> bool,
     ) -> anyhow::Result<()> {
-        let answered = self.sync();
+        let answered = self.sync()?;
         self.dispatch_until(what, deadline, |state| answered.is_set() && done(state))
     }
 
-    fn sync(&self) -> Answered {
-        let answered = Answered::default();
-        self.connection.display().sync(&self.qh(), answered.clone());
-        answered
+    fn sync(&self) -> anyhow::Result<Arc<Answered>> {
+        let answered = Arc::new(Answered::default());
+        self.connection.send_request(
+            &self.connection.display(),
+            wl_display::Request::Sync {},
+            Some(answered.clone()),
+        )?;
+        Ok(answered)
     }
 }
 
@@ -312,37 +325,38 @@ pub(super) const ATTESTED_POINTER_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// The connection may still be usable after a timeout.
 #[derive(Debug)]
-pub(super) struct RoundTripTimedOut;
+pub(super) struct RoundTripTimedOut(&'static str);
 
 impl std::fmt::Display for RoundTripTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("niri did not answer a Wayland round trip in time")
+        write!(f, "{} did not answer a Wayland round trip in time", self.0)
     }
 }
 
 impl std::error::Error for RoundTripTimedOut {}
 
-/// Set when the `wl_display.sync` it was sent with is answered.
-#[derive(Clone, Default)]
-pub(super) struct Answered(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// Set when the `wl_display.sync` it was sent with is answered. The reply is
+/// read after every earlier event was queued, and skips the queue itself.
+#[derive(Default)]
+struct Answered(AtomicBool);
 
 impl Answered {
     fn is_set(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire)
+        self.0.load(Ordering::Acquire)
     }
 }
 
-impl<D: Dispatch<WlCallback, Answered>> Dispatch<WlCallback, Answered, D> for Answered {
+impl ObjectData for Answered {
     fn event(
-        _: &mut D,
-        _: &WlCallback,
-        _: wayland_client::protocol::wl_callback::Event,
-        answered: &Answered,
-        _: &Connection,
-        _: &QueueHandle<D>,
-    ) {
-        answered.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        self: Arc<Self>,
+        _: &Backend,
+        _: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData>> {
+        self.0.store(true, Ordering::Release);
+        None
     }
+
+    fn destroyed(&self, _: ObjectId) {}
 }
 
 /// Dispatch events until `done(state)`, or answer `false` at `deadline`.

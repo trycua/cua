@@ -68,6 +68,8 @@ pub mod qemu;
 pub mod resolver;
 pub mod runtime;
 pub mod screen;
+#[cfg(any(feature = "qemu", feature = "microvm"))]
+mod shm;
 pub mod stack;
 pub mod storage;
 pub mod tree;

@@ -124,6 +124,8 @@ impl UiaNode {
             depth: self.depth,
             parent: self.parent_element_index,
             in_web_content: self.in_web_content,
+            name: self.name.as_deref(),
+            native_help: self.help_text.as_deref(),
             label: self
                 .name
                 .as_deref()

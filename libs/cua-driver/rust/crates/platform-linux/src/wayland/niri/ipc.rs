@@ -503,11 +503,12 @@ mod tests {
                 );
                 let failed = tools.invoke("list_windows", json!({})).await;
                 assert_eq!(failed.is_error, Some(true), "{failed:?}");
-                assert!(failed.structured_content.is_none());
-                assert_eq!(
-                    serde_json::to_value(failed).unwrap()["content"][0]["text"],
-                    "niri window enumeration unavailable: niri refused Windows: unavailable"
-                );
+                let failed = serde_json::to_value(failed).unwrap();
+                assert_eq!(failed["structuredContent"]["code"], "operation_failed");
+                let said = failed["content"][0]["text"].as_str().unwrap();
+                let cause =
+                    "niri window enumeration unavailable: niri refused Windows: unavailable";
+                assert!(said.contains(cause), "{said}");
             }
             return;
         }

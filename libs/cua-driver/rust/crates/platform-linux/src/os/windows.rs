@@ -59,8 +59,8 @@ mod tests {
             let tool = crate::registry::ToolState::new().tool(Operation::ListWindows);
             let result = tool.invoke(json!({})).await;
             assert_eq!(result.is_error, Some(true), "{result:?}");
-            assert!(result.structured_content.is_none());
             let result = serde_json::to_value(result).unwrap();
+            assert_eq!(result["structuredContent"]["code"], "operation_failed");
             let text = result["content"][0]["text"].as_str().unwrap();
             assert!(said.split('|').all(|part| text.contains(part)), "{text}");
             return;

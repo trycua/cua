@@ -2591,7 +2591,6 @@ mod tests {
             Arc,
         };
 
-        const CASE_ENV: &str = "CUA_TEST_HYPRLAND_LIST_CASE";
         const TEST_PATH: &str =
             "wayland::hyprland::tests::hyprland_list_windows_requires_valid_wayland_display_and_keeps_empty_desktop";
 

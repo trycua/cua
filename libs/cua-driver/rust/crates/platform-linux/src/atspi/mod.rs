@@ -1214,7 +1214,7 @@ mod budget_tests {
     #[test]
     fn a_query_read_keeps_at_most_max_elements_matches() {
         let result = AtspiTreeResult::from_walked(walked(None), Some("untitled|ok"), Some(1));
-        assert_eq!(&*result.text, "- [0] frame \"Untitled\"\n");
+        assert_eq!(&*result.text, "- [0] frame \"Untitled\" [actions=[]]\n");
         assert!(result.truncated);
         assert_eq!(result.truncation_reason.as_deref(), Some("node_budget"));
         // Nodes stay the unfiltered walk, so indices stay valid.

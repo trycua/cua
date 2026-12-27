@@ -203,12 +203,16 @@ pub(crate) mod test_env {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// `test` run again in a child process, in the session of `runtime` and
-    /// without the host's session variables.
+    /// without the host's session variables. The child must not start another:
+    /// one that misses its own case would run itself again without end.
     pub(crate) fn child(test: &str, runtime: &Path) -> Command {
+        const CHILD: &str = "CUA_TEST_CHILD";
+        assert!(std::env::var_os(CHILD).is_none(), "{test} missed its case");
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
             .args(["--exact", test, "--nocapture"])
             .env_clear()
+            .env(CHILD, "1")
             .env("HOME", runtime)
             .env("XDG_RUNTIME_DIR", runtime);
         if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {

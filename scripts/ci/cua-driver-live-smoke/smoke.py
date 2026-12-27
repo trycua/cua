@@ -883,13 +883,13 @@ def unknown_option_check(smoke):
     args = {"pid": smoke.pid, "element_token": token(state, combo), "value": "Purple"}
     result = smoke.call("set_value", args)
     fresh = smoke.read()
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     if not result.is_error:
         status, evidence = "bug", f"set_value 'Purple' reported success: {result.first_line()}"
     elif shown and shown.group(0) not in tree(fresh):
         status, evidence = "bug", f"refused ({result.first_line()}) but the label changed"
-    elif code != "option_not_found":
-        status, evidence = "not_possible", f"refused with code {code!r}: {result.first_line()}"
+    elif reason != "option_not_found":
+        status, evidence = "not_possible", f"refused with reason {reason!r}: {result.first_line()}"
     else:
         status, evidence = "pass", f"option_not_found: {result.first_line()}"
     smoke.record(check, hard(status), evidence)

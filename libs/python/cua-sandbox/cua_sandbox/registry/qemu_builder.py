@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import platform as _plat
+import re
 import secrets
 import shutil
 import subprocess
@@ -151,13 +152,16 @@ def _wsl_qmp(path: str, command: str, arguments: Optional[dict] = None) -> None:
     client = f"""\
 import json, socket, sys
 
+{inspect.getsource(_qmp.check_greeting)}
 {inspect.getsource(_qmp.exchange)}
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(3)
 sock.connect(sys.argv[1])
 exchange(sock, json.loads(sys.argv[2]))
 """
-    request = {"execute": command, "arguments": arguments or {}}
+    request: dict[str, object] = {"execute": command}
+    if arguments:
+        request["arguments"] = arguments
     subprocess.run(
         ["wsl", "--exec", "python3", "-", path, json.dumps(request)],
         input=client,
@@ -174,9 +178,15 @@ def _wsl_qmp_socket() -> Iterator[str]:
     """A path for a QMP socket inside WSL, in a new directory only this user can open."""
     # The QEMU in WSL has user-mode networking too: its guest reaches WSL's loopback.
     directory = _wsl(["mktemp", "-d", "/tmp/cua-qmp-XXXXXXXX"]).strip()
-    if not directory:
-        raise RuntimeError("Could not create a directory for the QEMU control socket in WSL")
     path = f"{directory}/qmp.sock"
+    # Both go to `rm` and `rmdir`: nothing but what mktemp makes of the template.
+    if (
+        not re.fullmatch(r"/tmp/cua-qmp-[A-Za-z0-9]{8}", directory)
+        or len(os.fsencode(path)) >= 108  # sun_path on Linux
+    ):
+        raise RuntimeError(
+            f"Could not create a directory for the QEMU control socket in WSL: {directory!r}"
+        )
     try:
         yield path
     finally:

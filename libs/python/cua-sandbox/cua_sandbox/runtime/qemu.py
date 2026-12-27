@@ -87,8 +87,7 @@ async def _qmp_command(
     """Send a single QMP command and return the response."""
     reader, writer = await _qmp.open_port(host, port)
     try:
-        # Read greeting
-        await asyncio.wait_for(reader.readline(), timeout=5)
+        await _qmp.read_greeting(reader, writer, timeout=5)
         # Negotiate capabilities
         writer.write(b'{"execute":"qmp_capabilities"}\n')
         await writer.drain()
@@ -695,8 +694,8 @@ class QEMUBaremetalRuntime(Runtime):
         the given disk in place (the image builder needs that: the SDK always
         puts an instance overlay on top of the disk).
 
-        ``qmp_port`` is only for VMs an older release started: QMP listens on
-        a private UNIX socket now, never on TCP, where the guest could reach it."""
+        ``qmp_port`` is unused and kept for compatibility: QMP listens on a
+        private UNIX socket, never on TCP, where the guest could reach it."""
         self.api_port = api_port
         self.vnc_display = vnc_display
         self.memory_mb = memory_mb
@@ -1072,19 +1071,21 @@ class QEMUBaremetalRuntime(Runtime):
         for attempt in range(15):
             try:
                 reader, writer = await _qmp.open_port(info.host, info.qmp_port)
-                await asyncio.wait_for(reader.readline(), timeout=3)
-                writer.write(b'{"execute":"qmp_capabilities"}\n')
-                await writer.drain()
-                await asyncio.wait_for(reader.readline(), timeout=3)
-                # Send Enter key several times with delays to catch GRUB at the right moment
-                for i in range(5):
-                    writer.write(
-                        b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n'
-                    )
+                try:
+                    await _qmp.read_greeting(reader, writer, timeout=3)
+                    writer.write(b'{"execute":"qmp_capabilities"}\n')
                     await writer.drain()
                     await asyncio.wait_for(reader.readline(), timeout=3)
-                    await asyncio.sleep(2)
-                writer.close()
+                    # Send Enter key several times with delays to catch GRUB at the right moment
+                    for i in range(5):
+                        writer.write(
+                            b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}\n'
+                        )
+                        await writer.drain()
+                        await asyncio.wait_for(reader.readline(), timeout=3)
+                        await asyncio.sleep(2)
+                finally:
+                    writer.close()
                 await writer.wait_closed()
                 logger.info(f"Sent boot Enter keys to {info.name}")
                 return
@@ -1259,9 +1260,15 @@ class QEMUBaremetalRuntime(Runtime):
         if self._is_native(name):
             await self._native_runtime().suspend(name)
             return
-        state = sandbox_state.load(name)
-        # Without a socket of ours, an older release started the VM, with QMP on TCP.
-        qmp_port = _qmp.port_of_sandbox(name) or (state or {}).get("qmp_port") or self.qmp_port
+        qmp_port = _qmp.port_of_sandbox(name)
+        if qmp_port is None:
+            # Without a socket of ours, an older release started the VM, with QMP on
+            # TCP. Only the state of a running VM names that port: any other number
+            # may be someone else's port by now.
+            state = sandbox_state.load(name) or {}
+            qmp_port = state.get("qmp_port") if state.get("status") == "running" else None
+        if not qmp_port:
+            raise RuntimeError(f"Cannot suspend '{name}': no running QEMU to control")
         try:
             await _qmp_command("localhost", qmp_port, "stop")
             await _qmp_command("localhost", qmp_port, "savevm", {"name": "cua-snapshot"})
@@ -1269,8 +1276,9 @@ class QEMUBaremetalRuntime(Runtime):
         except Exception as e:
             logger.warning(f"QMP savevm failed for {name}: {e}")
             raise
+        # First the state: a released number is just a free TCP port.
+        sandbox_state.update(name, qmp_port=None, status="suspended")
         _qmp.release_sandbox(name)
-        sandbox_state.update(name, status="suspended")
 
     async def resume(self, image: "Image", name: str, **opts) -> RuntimeInfo:
         """Relaunch QEMU with -loadvm to restore saved state."""
@@ -1422,23 +1430,15 @@ class QEMUBaremetalRuntime(Runtime):
 
     async def _is_ready_qmp(self, info: RuntimeInfo, timeout: float = 120) -> bool:
         """Wait until QMP socket is responsive (for VMs without computer-server)."""
-        import json as _json
-
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
             try:
                 reader, writer = await _qmp.open_port(info.host, info.qmp_port)
-                # Read QMP greeting
-                greeting = await asyncio.wait_for(reader.readline(), timeout=3)
-                if greeting:
-                    data = _json.loads(greeting)
-                    if "QMP" in data:
-                        writer.close()
-                        await writer.wait_closed()
-                        logger.info(f"Bare-metal QEMU VM {info.name} QMP ready")
-                        return True
+                await _qmp.read_greeting(reader, writer, timeout=3)
                 writer.close()
                 await writer.wait_closed()
+                logger.info(f"Bare-metal QEMU VM {info.name} QMP ready")
+                return True
             except (ConnectionRefusedError, OSError, asyncio.TimeoutError):
                 pass
             await asyncio.sleep(2)

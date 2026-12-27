@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
 import struct
-import tempfile
 from pathlib import Path
 
 BACKING_FORMAT = 0xE2792ACA
@@ -105,7 +105,10 @@ class FakeProcesses:
         elif program in ("ls", "cat"):
             raise RuntimeError(f"{program}: {last}: No such file or directory")
         elif program == "mktemp":
-            return tempfile.mkdtemp(prefix="cua-qmp-", dir="/tmp") + "\n"
+            # Like mktemp(1), only letters and digits; Python's own names may have a "_".
+            made = Path(last.replace("X" * 8, secrets.token_hex(4)))
+            made.mkdir(mode=0o700)
+            return f"{made}\n"
         elif program == "rmdir":
             Path(last).rmdir()
         elif program == "rm":

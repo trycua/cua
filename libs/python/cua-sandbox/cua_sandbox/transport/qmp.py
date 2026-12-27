@@ -122,7 +122,8 @@ class QMPTransport(Transport):
     ):
         self._host = qmp_host
         self._port = qmp_port
-        self._socket = qmp_socket
+        # A sandbox's number is looked up once: after the VM stops, it is just a free TCP port.
+        self._socket = qmp_socket or _qmp.local_socket(qmp_host, qmp_port)
         self._ga_port = guest_agent_port
         self._screen_w = screen_width
         self._screen_h = screen_height
@@ -135,11 +136,11 @@ class QMPTransport(Transport):
 
     async def connect(self) -> None:
         if self._socket is not None:
-            self._reader, self._writer = await _qmp.open_connection(self._socket)
+            reader, writer = await _qmp.open_connection(self._socket)
         else:
-            self._reader, self._writer = await _qmp.open_port(self._host, self._port)
-        # QMP greeting — read and discard
-        await self._read_response()
+            reader, writer = await _qmp.open_port(self._host, self._port, remote=True)
+        await _qmp.read_greeting(reader, writer, timeout=10)
+        self._reader, self._writer = reader, writer
         # Negotiate capabilities
         await self._execute("qmp_capabilities")
         logger.info(f"QMP connected to {self._socket or f'{self._host}:{self._port}'}")

@@ -4072,10 +4072,11 @@ async fn read_node<'a>(
         }
         let document = interface_of::<DocumentProxy<'_>>(&acc).await?;
         // Chromium names the attribute "URI", Firefox "DocURL".
-        match call(document.get_attribute_value("URI")).await? {
-            Ok(url) if !url.trim().is_empty() => Some(url),
-            _ => call(document.get_attribute_value("DocURL")).await?.ok(),
-        }
+        let (uri, doc_url) = with_optional(call(document.get_attribute_value("URI")), async {
+            call(document.get_attribute_value("DocURL")).await?.ok()
+        })
+        .await;
+        uri?.ok().filter(|uri| !uri.trim().is_empty()).or(doc_url)
     };
     // AT-SPI `Description` for controls (one `Get` per actionable node, never
     // for passive containers/labels): Qt reports tooltips there.
@@ -4218,7 +4219,7 @@ mod node_read_tests {
                     .await
             }
             // Hold this one answer back; the rest of the app keeps answering.
-            "GetURI" if is("stalls") => Ok(()),
+            "GetURI" | "GetAttributeValue:DocURL" if is("stalls") => Ok(()),
             "GetURI" if is("empty") => conn.reply(&header, &"").await,
             "GetURI" => conn.reply(&header, &"https://example.com/docs").await,
             "GetAttributeValue:URI" if is("firefox") => conn.reply(&header, &"").await,
@@ -4465,16 +4466,23 @@ mod node_read_tests {
             ("/page/document/firefox", Some("https://example.com/")),
             ("/link/hyperlink/refuses", None),
             ("/link/hyperlink/empty", None),
-            ("/link/hyperlink/stalls", None),
         ] {
             let (facts, _) = app.read(&app.name, path, ONE_BY_ONE);
             assert_eq!(facts.url.as_deref(), url, "{path}");
         }
-        let started = std::time::Instant::now();
-        let (facts, asked) = app.read(&app.name, "/link/hyperlink/stalls", ONE_BY_ONE);
-        assert!(asked.contains(&"GetURI".to_owned()), "{asked:?}");
-        assert_eq!(facts.actions, ["click", ""]);
-        assert!(started.elapsed() < CALL_TIMEOUT / 2, "the node waited");
+        // An answer the application holds back costs the node nothing.
+        for (path, url) in [
+            ("/link/hyperlink/stalls", None),
+            ("/page/document/stalls", Some("https://example.com/")),
+            ("/page/document/firefox/stalls", None),
+        ] {
+            let started = std::time::Instant::now();
+            let (facts, asked) = app.read(&app.name, path, ONE_BY_ONE);
+            assert!(asked.iter().any(|call| asks_url(call)), "{asked:?}");
+            assert_eq!(facts.url.as_deref(), url, "{path}");
+            assert_eq!(facts.actions, ["click", ""], "{path}");
+            assert!(started.elapsed() < CALL_TIMEOUT / 2, "{path} waited");
+        }
         // Only a snapshot shows URLs.
         let input = ReadPlan {
             urls: false,

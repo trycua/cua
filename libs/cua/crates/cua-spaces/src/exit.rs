@@ -550,6 +550,9 @@ pub(crate) struct ExitRun {
     exit_settings: NetworkSettings,
     /// What its dialer enforces.
     policy: LiveExitPolicy,
+    /// The [`crate::hotspot::Hotspot::owner`] of the hotspot that uses
+    /// `policy`; `None` when none could be started.
+    hotspot_owner: Option<u64>,
     note: Option<String>,
 }
 
@@ -595,7 +598,7 @@ pub(crate) struct ExitTable {
 
 impl ExitTable {
     /// Waits for `key`'s turn, held until the guard drops.
-    async fn turn(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn turn(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let turn = {
             let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
             // Nobody holds or waits for these.
@@ -754,24 +757,30 @@ impl crate::Spaces {
         let via = settings.as_ref().and_then(|s| s.via.clone());
         let running = self.is_running(key);
         let current = self.inner.exits.runs.lock().await.get(key).cloned();
+        // The hotspot in the Space's slot: whose it is, and if it is served.
+        let slot = {
+            let hotspots = self.inner.hotspots.lock().await;
+            hotspots.get(key).map(|h| (h.owner(), h.is_running()))
+        };
+        let alive = match slot {
+            Some((owner, alive)) => {
+                if current.as_ref().and_then(|c| c.hotspot_owner) != Some(owner) {
+                    // A hotspot someone started by hand wins until it stops.
+                    // It has its own rules: an exit it replaced is over.
+                    self.retire_exit(key).await;
+                    return Ok(());
+                }
+                alive
+            }
+            None => false,
+        };
         let (Some(via), true) = (via, running) else {
-            if let Some(run) = current {
-                // Closed first, whatever becomes of stopping it.
-                run.policy.store(ExitPolicy::deny_all());
-                self.inner.exits.runs.lock().await.remove(key);
+            // Closed first, whatever becomes of stopping it.
+            if self.retire_exit(key).await {
                 let _ = self.hotspot_stop(Some(key)).await;
                 tracing::info!(space = %key, "exit stopped");
             }
             return Ok(());
-        };
-        let alive = {
-            let hotspots = self.inner.hotspots.lock().await;
-            let hotspot = hotspots.get(key);
-            // A hotspot someone started by hand wins until it stops.
-            if hotspot.is_some() && current.is_none() {
-                return Ok(());
-            }
-            hotspot.is_some_and(|h| h.is_running())
         };
         let exit_settings = settings.unwrap_or_default().exit_settings();
         let bypass = exit_bypass(self.tree_suffix(key).as_deref());
@@ -784,7 +793,10 @@ impl crate::Spaces {
                 let (policy, note) = policy_or_deny(&exit_settings);
                 run.policy.store(policy);
                 if note != run.note {
-                    tracing::warn!(space = %key, note = ?note, "exit rules");
+                    match &note {
+                        Some(note) => tracing::warn!(space = %key, note = %note, "exit rules"),
+                        None => tracing::info!(space = %key, "exit rules apply again"),
+                    }
                 }
                 self.inner.exits.runs.lock().await.insert(
                     key.to_string(),
@@ -796,9 +808,8 @@ impl crate::Spaces {
                 );
                 tracing::debug!(space = %key, "exit rules updated");
             }
-            (_, current) => {
-                self.restart_exit(key, via, bypass, exit_settings, current)
-                    .await?;
+            _ => {
+                self.restart_exit(key, via, bypass, exit_settings).await?;
             }
         }
         // The hint may take a while to write; a rule change must not wait.
@@ -807,20 +818,29 @@ impl crate::Spaces {
         Ok(())
     }
 
-    /// Starts Space `key`'s exit, ending `old` first. Call it in `key`'s
-    /// turn.
+    /// Closes the exit this process keeps for `key` and forgets it; whether
+    /// there was one. Its hotspot, if it still has one, is the caller's to
+    /// stop. Call it in `key`'s turn, without the hotspot table.
+    pub(crate) async fn retire_exit(&self, key: &str) -> bool {
+        let run = self.inner.exits.runs.lock().await.remove(key);
+        if let Some(run) = &run {
+            run.policy.store(ExitPolicy::deny_all());
+        }
+        run.is_some()
+    }
+
+    /// Starts Space `key`'s exit, ending the one it has first. Call it in
+    /// `key`'s turn.
     async fn restart_exit(
         &self,
         key: &str,
         via: EgressVia,
         bypass: Vec<String>,
         exit_settings: NetworkSettings,
-        old: Option<ExitRun>,
     ) -> Result<()> {
-        if let Some(old) = old {
-            // Ended before anything below can fail, so an exit that can't
-            // be replaced is closed rather than left on its old rules.
-            old.policy.store(ExitPolicy::deny_all());
+        // Ended before anything below can fail, so an exit that can't be
+        // replaced is closed rather than left on its old rules.
+        if self.retire_exit(key).await {
             let _ = self.hotspot_stop(Some(key)).await;
         }
         let (policy, rules_note) = policy_or_deny(&exit_settings);
@@ -837,22 +857,26 @@ impl crate::Spaces {
             bypass: bypass.clone(),
             dialer,
         };
-        let note = if !space.supports("hotspot") {
+        let (hotspot_owner, note) = if !space.supports("hotspot") {
             // Fail closed: its direct internet stays shut, and nothing
             // carries it out. Say so.
-            Some(format!(
+            let note = format!(
                 "This Space can't use {}: its image has no Cua exit support, so it has no \
                  internet. Use an image with cua-spacesd, or remove the exit.",
                 via.label()
-            ))
+            );
+            (None, Some(note))
         } else {
-            match self.hotspot_start(key, opts).await {
-                Ok(_) => rules_note,
-                Err(e) => Some(format!(
-                    "{} can't carry this Space's traffic right now ({e}); it has no internet \
-                     until it can.",
-                    via.label()
-                )),
+            match self.hotspot_start_owned(key, opts).await {
+                Ok((_, owner)) => (Some(owner), rules_note),
+                Err(e) => {
+                    let note = format!(
+                        "{} can't carry this Space's traffic right now ({e}); it has no internet \
+                         until it can.",
+                        via.label()
+                    );
+                    (None, Some(note))
+                }
             }
         };
         tracing::info!(space = %key, via = %via_word_public(&via), "exit started");
@@ -863,6 +887,7 @@ impl crate::Spaces {
                 bypass,
                 exit_settings,
                 policy,
+                hotspot_owner,
                 note,
             },
         );
@@ -1177,12 +1202,8 @@ mod tests {
         async fn serve(&self, id: &str) -> LiveExitPolicy {
             let space = self.spaces.space(KEY).await.unwrap();
             let hotspot = crate::hotspot::Hotspot::fake(space, id);
-            self.spaces
-                .inner
-                .hotspots
-                .lock()
-                .await
-                .insert(KEY.into(), hotspot);
+            let owner = hotspot.owner();
+            self.put(hotspot).await;
             let settings = through_here();
             let policy = LiveExitPolicy::from(Arc::new(ExitPolicy::of(&settings).unwrap()));
             self.spaces.inner.exits.runs.lock().await.insert(
@@ -1192,10 +1213,31 @@ mod tests {
                     bypass: exit_bypass(self.spaces.tree_suffix(KEY).as_deref()),
                     exit_settings: settings.exit_settings(),
                     policy: policy.clone(),
+                    hotspot_owner: Some(owner),
                     note: None,
                 },
             );
             policy
+        }
+
+        async fn put(&self, hotspot: crate::hotspot::Hotspot) {
+            let mut map = self.spaces.inner.hotspots.lock().await;
+            map.insert(KEY.into(), hotspot);
+        }
+
+        /// Replaces the hotspot with another start's, which the guest gave
+        /// the same id.
+        async fn replace(&self, id: &str) -> u64 {
+            let space = self.spaces.space(KEY).await.unwrap();
+            let hotspot = crate::hotspot::Hotspot::fake(space, id);
+            let owner = hotspot.owner();
+            self.put(hotspot).await;
+            owner
+        }
+
+        async fn owner(&self) -> Option<u64> {
+            let map = self.spaces.inner.hotspots.lock().await;
+            map.get(KEY).map(|h| h.owner())
         }
 
         async fn hotspot(&self) -> Option<String> {
@@ -1283,6 +1325,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replaced_hotspot_ends_the_exit_it_belonged_to() {
+        let t = Running::start().await;
+        // Its rules changed too: they must not go to the exit that is over.
+        let old = t.serve("hs-1").await;
+        let manual = t.replace("hs-1").await;
+        let mut s = through_here();
+        s.custom.deny = vec!["1.1.1.1".into()];
+        t.save(s);
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert!(old.load().deny_all, "closed, not given the new rules");
+        assert!(t.run().await.is_none());
+        assert!(t.spaces.exits().await.is_empty(), "not reported as active");
+        assert_eq!(t.owner().await, Some(manual), "left alone");
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert_eq!(t.owner().await, Some(manual), "and it stays");
+        assert!(t.run().await.is_none());
+
+        // The same when the Space has no exit any more.
+        let old = t.serve("hs-2").await;
+        let manual = t.replace("hs-2").await;
+        t.save(NetworkSettings::none());
+        t.spaces.reconcile_exit(KEY).await.unwrap();
+        assert!(old.load().deny_all);
+        assert!(t.run().await.is_none());
+        assert_eq!(t.owner().await, Some(manual));
+    }
+
+    #[tokio::test]
+    async fn a_hotspot_started_by_hand_retires_the_exit_in_its_turn() {
+        let t = Running::start().await;
+        let old = t.serve("hs-1").await;
+        let turn = t.spaces.inner.exits.turn(KEY).await;
+        let (spaces, wait) = (t.spaces.clone(), std::time::Duration::from_millis(100));
+        let mut start =
+            tokio::spawn(async move { spaces.hotspot_start(KEY, Default::default()).await });
+        assert!(tokio::time::timeout(wait, &mut start).await.is_err());
+        assert!(!old.load().deny_all, "still waiting");
+        drop(turn);
+        // The mock guest can't start one; the exit is closed by then.
+        assert!(start.await.unwrap().is_err());
+        assert!(old.load().deny_all);
+        assert!(t.run().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_exit_that_cannot_be_replaced_is_not_reported() {
+        let t = Running::start().await;
+        let old = t.serve("hs-1").await;
+        let via = EgressVia::Socks5("not a proxy".into());
+        let settings = through_here().exit_settings();
+        let r = t.spaces.restart_exit(KEY, via, vec![], settings).await;
+        assert!(r.is_err());
+        assert!(old.load().deny_all);
+        assert_eq!(t.hotspot().await, None);
+        assert!(t.spaces.exits().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn an_exit_restarts_only_when_the_guest_or_the_way_out_changed() {
         let settings = through_here().exit_settings();
         let bypass = exit_bypass(Some("tree"));
@@ -1292,6 +1392,7 @@ mod tests {
             bypass: bypass.clone(),
             exit_settings: settings.clone(),
             policy: Arc::new(ExitPolicy::default_internet()).into(),
+            hotspot_owner: None,
             note: None,
         };
         let none = NetworkSettings::none();

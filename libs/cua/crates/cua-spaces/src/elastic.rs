@@ -2127,7 +2127,7 @@ impl Spaces {
                     "never joined the pool within {} min",
                     JOIN_WAIT.as_secs() / 60
                 )
-            } else if expired && !evidence.online(c) {
+            } else if expired && evidence.confirmed_not_serving(c) {
                 "past its TTL and no longer serving".to_string()
             } else {
                 tracing::warn!(
@@ -2140,8 +2140,12 @@ impl Spaces {
             match clouds.remove_host(&c.name).await {
                 Ok(()) => {
                     // Only once it is gone: a host whose delete failed still
-                    // has its Spaces.
-                    let forgotten = self.forget_routing_host(&c.machine).await;
+                    // has its Spaces. The listing may not know its machine,
+                    // which the relay's answer does.
+                    let mut forgotten = Vec::new();
+                    for machine in evidence.machines_of(c) {
+                        forgotten.extend(self.forget_routing_host(machine).await);
+                    }
                     tracing::warn!(host = c.name, "pool host removed: {why}");
                     ledger_append(
                         self.home_dir(),
@@ -2188,20 +2192,22 @@ impl Spaces {
             }
             let node = offered
                 .iter()
-                .find(|o| o.id == c.machine)
+                .find(|o| !c.machine.is_empty() && o.id == c.machine)
                 .and_then(|o| o.node.clone());
             // What it runs, as it said itself in this pass. The relay refuses
             // every call to a cordoned host, so that one counts by the Spaces
             // the relay and this home know on it. Otherwise it is not known
-            // (the relay or the host did not answer), which is not "none".
+            // (the relay or the host did not answer, or the listing does not
+            // say which machine it is), which is not "none".
             let counted: Option<u32> = match (&node, &evidence) {
-                (Some(n), _) => Some(n.running.values().sum()),
-                (None, Some(e)) if c.state == "cordoned" => Some(
-                    e.spaces_on(&c.machine)
-                        + routed
+                (Some(n), _) => Some(n.running.values().fold(0u32, |a, &b| a.saturating_add(b))),
+                (None, Some(e)) if c.state == "cordoned" && !c.machine.is_empty() => Some(
+                    e.spaces_on(&c.machine).saturating_add(
+                        routed
                             .get(&format!("relay:{}", c.machine))
                             .copied()
                             .unwrap_or(0),
+                    ),
                 ),
                 _ => None,
             };
@@ -2214,7 +2220,9 @@ impl Spaces {
             }
             // Not known counts as in use: it is kept, and its idle time
             // starts over once it answers.
-            let running: u32 = counted.unwrap_or(1) + prewarmed.get(&c.name).copied().unwrap_or(0);
+            let running: u32 = counted
+                .unwrap_or(1)
+                .saturating_add(prewarmed.get(&c.name).copied().unwrap_or(0));
             let used = node.as_ref().map_or(0.0, |n| {
                 if n.memory_total_mb == 0 {
                     0.0
@@ -2502,12 +2510,44 @@ impl RelayEvidence {
         })
     }
 
-    /// Whether the relay confirms that `c` never joined: it lists `c`'s
-    /// pairing code as not used. A host that joined once keeps a used code
-    /// and is never "still booting" again; without any code of `c` (the
-    /// relay lists a code only for a while) nothing is confirmed.
-    fn never_joined(&self, c: &CloudHost) -> bool {
+    /// The hosts the relay lists under `c`'s name (a machine is named by
+    /// the pairing code it joined with).
+    fn named<'a>(
+        &'a self,
+        c: &'a CloudHost,
+    ) -> impl Iterator<Item = &'a crate::relay::RelayMachine> + 'a {
+        self.machines
+            .iter()
+            .filter(move |m| m.host.is_none() && m.name == c.name)
+    }
+
+    /// The relay machines that may be `c`: the one its listing says, else
+    /// those that used its pairing codes, else (the relay lists a code only
+    /// for a while) those of its name. Empty: not known.
+    fn machines_of<'a>(&'a self, c: &'a CloudHost) -> Vec<&'a str> {
         if !c.machine.is_empty() {
+            return vec![&c.machine];
+        }
+        let paired: Vec<&str> = self
+            .codes_of(c)
+            .filter_map(|p| p.machine.as_deref())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if paired.is_empty() {
+            self.named(c).map(|m| m.id.as_str()).collect()
+        } else {
+            paired
+        }
+    }
+
+    /// Whether the relay confirms that `c` never joined: it lists `c`'s
+    /// pairing code as not used, and no host of its name. A host that joined
+    /// once keeps a used code and is never "still booting" again; without
+    /// any code of `c` nothing is confirmed. The relay lists a used code
+    /// only for a while, so an unused one may be another host's of the name
+    /// while `c` is connected: a listed host of the name rules it out.
+    fn never_joined(&self, c: &CloudHost) -> bool {
+        if !c.machine.is_empty() || self.named(c).next().is_some() {
             return false;
         }
         let mut unused = false;
@@ -2522,16 +2562,20 @@ impl RelayEvidence {
         unused
     }
 
-    /// Whether the relay sees `c` connected now.
-    fn online(&self, c: &CloudHost) -> bool {
-        let up = |id: &str| self.machines.iter().any(|m| m.id == id && m.online);
-        if c.machine.is_empty() {
-            self.codes_of(c)
-                .filter_map(|p| p.machine.as_deref())
-                .any(up)
-        } else {
-            up(&c.machine)
+    /// Whether the relay confirms that `c` is not connected: it is known
+    /// which machine `c` is, and the relay lists it offline or not at all.
+    /// Without a machine in its listing, a connected host of its name also
+    /// counts as `c`; a host whose machine is not known is never confirmed.
+    fn confirmed_not_serving(&self, c: &CloudHost) -> bool {
+        if c.machine.is_empty() && self.named(c).any(|m| m.online) {
+            return false;
         }
+        let ids = self.machines_of(c);
+        !ids.is_empty()
+            && !self
+                .machines
+                .iter()
+                .any(|m| m.online && ids.contains(&m.id.as_str()))
     }
 
     /// How many Spaces the relay lists on host `machine`.

@@ -177,12 +177,16 @@ impl World {
     }
 
     async fn register(&self, token: &str, id: &str, host: Option<&str>) {
+        self.register_as(token, id, id, host).await;
+    }
+
+    async fn register_as(&self, token: &str, id: &str, name: &str, host: Option<&str>) {
         self.client()
             .register(
                 token,
                 &cua_host::relay::RegisterRequest {
                     id: id.into(),
-                    name: id.into(),
+                    name: name.into(),
                     allow: vec![],
                     host: host.map(str::to_string),
                     meta: Default::default(),
@@ -225,6 +229,14 @@ impl World {
         let (id, code) = self.mint(name).await;
         self.join(&code, machine).await;
         self.record(name, &id);
+    }
+
+    /// A live host named `name` whose used pairing code the relay no longer
+    /// lists.
+    async fn live_without_code(&self, name: &str, machine: &str) {
+        self.register_as(TOKEN, machine, name, None).await;
+        self.relay.set_online(machine, true, "0.0.0");
+        self.record(name, "pc_forgotten");
     }
 
     fn expire(&self) {
@@ -334,7 +346,7 @@ impl pb::host_spaces_service_server::HostSpacesService for HostSvc {
         let n = self.0.load(SeqCst);
         Ok(tonic::Response::new(pb::GetHostSpacesResponse {
             node: Some(pb::HostNodeStatus {
-                running: BTreeMap::from([("container".to_string(), n)])
+                running: BTreeMap::from([("container".to_string(), n), ("vm".to_string(), n)])
                     .into_iter()
                     .collect(),
                 ..Default::default()
@@ -464,6 +476,74 @@ async fn a_host_whose_pairing_code_the_relay_no_longer_lists_is_kept() {
     assert_eq!(w.cloud.hosts().await.unwrap()[0].state, "booting");
     w.reconcile().await;
     assert_eq!(w.left(), ["fake-1"]);
+    // Past its TTL: the relay lists no host of its name, so it is not known
+    // which machine it is, and not that it is down.
+    w.expire();
+    w.reconcile().await;
+    assert_eq!(w.left(), ["fake-1"]);
+}
+
+/// Without its pairing code, an expired host is known by its name: removed
+/// only when the relay lists that host, and lists it offline.
+#[tokio::test]
+async fn an_expired_host_without_its_pairing_code_is_removed_only_if_listed_offline() {
+    let w = world().await;
+    w.live_without_code("fake-1", "host-live0001").await;
+    w.route("host-live0001");
+    // The relay lists no host of this name (it was renamed there).
+    w.record("fake-2", "pc_forgotten");
+    w.expire();
+    w.reconcile().await;
+    assert_eq!(w.left(), ["fake-1", "fake-2"]);
+    // Two of its name, one of them connected: it may be that one.
+    w.register_as(TOKEN, "host-other001", "fake-1", None).await;
+    w.reconcile().await;
+    assert_eq!(w.left(), ["fake-1", "fake-2"]);
+    assert_eq!(w.routed(), 1);
+    w.relay.set_online("host-live0001", false, "0.0.0");
+    w.reconcile().await;
+    assert_eq!(w.left(), ["fake-2"]);
+    assert_eq!(w.routed(), 0, "the Space of the removed host is left");
+    let why = w.removals();
+    assert!(
+        why.len() == 1 && why[0].contains("past its TTL") && why[0].contains("1 Spaces"),
+        "{why:?}"
+    );
+}
+
+/// A code of the same name that was never used (another create of the name)
+/// says nothing about a live host whose own code the relay dropped.
+#[tokio::test]
+async fn an_unused_code_of_the_same_name_does_not_remove_a_live_host() {
+    let w = world().await;
+    w.live_without_code("fake-1", "host-live0001").await;
+    w.route("host-live0001");
+    let (id, _) = w.mint("fake-1").await;
+    w.reconcile().await;
+    assert_eq!(w.left(), ["fake-1"]);
+    w.client().revoke_pairing_code(TOKEN, &id).await.unwrap();
+    w.reconcile().await;
+    assert_eq!(w.left(), ["fake-1"]);
+    w.expire();
+    w.reconcile().await;
+    assert_eq!(w.left(), ["fake-1"]);
+    assert_eq!(w.routed(), 1);
+    assert!(w.removals().is_empty(), "{:?}", w.removals());
+}
+
+/// The listing does not know the machine of an expired host, the relay's
+/// pairing code does: its Spaces are forgotten with it.
+#[tokio::test]
+async fn an_expired_host_removed_after_a_blip_leaves_no_spaces() {
+    let w = world().await;
+    w.live("fake-1", "host-live0001").await;
+    w.route("host-live0001");
+    w.expire();
+    w.relay.set_online("host-live0001", false, "0.0.0");
+    w.cloud.blind.store(true, SeqCst);
+    assert_eq!(w.cloud.hosts().await.unwrap()[0].machine, "");
+    w.reconcile().await;
+    assert_eq!((w.left().len(), w.routed()), (0, 0));
 }
 
 #[tokio::test]
@@ -505,7 +585,10 @@ async fn a_host_that_does_not_say_what_it_runs_is_not_idle() {
     let (running, _env) = w.answers("host-live0001").await;
     w.reconcile().await;
     assert_eq!(w.left(), ["fake-1"]);
-    // Busy, however long the ledger says it was idle.
+    // Busy, however long the ledger says it was idle, and whatever count it
+    // sends.
+    running.store(u32::MAX, SeqCst);
+    w.reconcile().await;
     running.store(1, SeqCst);
     w.reconcile().await;
     w.long_idle("fake-1");

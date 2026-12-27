@@ -194,7 +194,7 @@ pub fn launch_daemon_and_wait(
     if socket_path != default_socket_path() || !restart_managed_daemon_if_present(&executable) {
         cua_driver_core::process::ManagedChild::builder()
             .detached()
-            .spawn(&executable, &daemon_process_arguments(socket_path, grants))
+            .spawn(&executable, daemon_process_arguments(socket_path, grants))
             .map_err(|error| {
                 LaunchDaemonError::failed(
                     LaunchDaemonReason::SpawnFailed,

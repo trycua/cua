@@ -21,7 +21,7 @@ use cua_driver_core::authorization::{
 };
 use cua_driver_core::browser::BrowserProduct;
 use cua_driver_core::daemon::{
-    request_authorization_status, send_request, send_request_with_timeout, DaemonRequest,
+    request_authorization_status, send_request_with_timeout, DaemonRequest,
 };
 use serde_json::{json, Map, Value};
 
@@ -249,38 +249,25 @@ pub fn run_revoke_grant(socket_path: &str, grant: &str, browsers: &[String], jso
         let names: Vec<&str> = set.iter().filter_map(BrowserProduct::cli_name).collect();
         args.insert("browsers".to_owned(), json!(names));
     }
-    let request = DaemonRequest::direct("revoke_authorization", Some(Value::Object(args)));
-    match send_request(socket_path, &request) {
-        Ok(response) if response.ok => {
-            let result = response.result.unwrap_or_default();
-            if json_out {
-                println!("{}", serde_json::to_string(&result).unwrap());
-                return;
-            }
-            let revoked = result["revoked"].as_u64().unwrap_or(0);
-            let cli = launch_grant_cli_name(canonical);
-            if revoked == 0 {
-                println!("No active {cli} grant matched.");
-            } else if let Some(set) = parsed_browsers {
-                let names: Vec<&str> = set.iter().filter_map(BrowserProduct::cli_name).collect();
-                println!("Revoked {cli} grant for {}.", names.join(", "));
-            } else {
-                println!("Revoked {cli} grant ({revoked} entry/entries).");
-            }
-        }
-        Ok(response) => {
-            eprintln!(
-                "{}",
-                response
-                    .error
-                    .unwrap_or_else(|| "grant revocation failed".to_owned())
-            );
-            crate::cli::exit(response.exit_code.unwrap_or(1));
-        }
-        Err(error) => {
-            eprintln!("grant revocation failed: {error}");
-            crate::cli::exit(1);
-        }
+    let result = crate::serve::ask_or_exit(
+        socket_path,
+        "revoke_authorization",
+        Some(Value::Object(args)),
+        "grant revocation",
+    );
+    if json_out {
+        println!("{result}");
+        return;
+    }
+    let revoked = result["revoked"].as_u64().unwrap_or(0);
+    let cli = launch_grant_cli_name(canonical);
+    if revoked == 0 {
+        println!("No active {cli} grant matched.");
+    } else if let Some(set) = parsed_browsers {
+        let names: Vec<&str> = set.iter().filter_map(BrowserProduct::cli_name).collect();
+        println!("Revoked {cli} grant for {}.", names.join(", "));
+    } else {
+        println!("Revoked {cli} grant ({revoked} entry/entries).");
     }
 }
 

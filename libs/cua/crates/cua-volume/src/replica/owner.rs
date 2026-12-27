@@ -147,10 +147,6 @@ impl Inner {
             op,
             at_ms: self.wall_ms(),
         })?;
-        st.written_at.insert(pos, Instant::now());
-        while st.written_at.len() > 4096 {
-            st.written_at.pop_first();
-        }
         self.applied_tx.send_replace(pos);
         Ok(pos)
     }
@@ -272,7 +268,8 @@ impl Inner {
                     copies += 1;
                     possible += 1;
                 } else if p.missed_acks < 2
-                    && p.ack_rtt_ms * 2.0 < self.cfg.ack_wait.as_millis() as f64
+                    && p.ack_rtt_ms
+                        .is_none_or(|ms| ms * 2.0 < self.cfg.ack_wait.as_millis() as f64)
                 {
                     possible += 1;
                 }
@@ -966,13 +963,6 @@ impl Inner {
                     pos.seq += 1;
                 }
                 let last = recs.last().map_or(Pos::ZERO, |r| r.pos);
-                let now = Instant::now();
-                for r in &recs {
-                    st.written_at.insert(r.pos, now);
-                }
-                while st.written_at.len() > 4096 {
-                    st.written_at.pop_first();
-                }
                 st.log.append_batch(recs)?;
                 self.applied_tx.send_replace(last);
                 self.clear_intent();

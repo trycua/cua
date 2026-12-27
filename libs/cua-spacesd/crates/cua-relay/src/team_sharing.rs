@@ -130,7 +130,9 @@ pub async fn sweep(relay: &Relay) -> Result<SweepReport, String> {
                 tracing::info!(machine = %id, people = who.len(), "outside shares removed (team-only sharing)");
             }
             Ok(None) => {}
-            Err::<_, crate::directory::DirectoryError>(e) => tracing::warn!(machine = %id, error = %e, "share sweep: could not save"),
+            Err::<_, crate::directory::DirectoryError>(e) => {
+                tracing::warn!(machine = %id, error = %e, "share sweep: could not save")
+            }
         }
     }
     if !touched.is_empty() {

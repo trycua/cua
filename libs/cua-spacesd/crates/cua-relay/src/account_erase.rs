@@ -230,7 +230,11 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         relay.reauthorize(Some(&touched));
     }
     // A stream without an account is metered as whoever used the machine last.
-    for machine in relay.machine_ids().iter().filter_map(|id| relay.machine(id)) {
+    for machine in relay
+        .machine_ids()
+        .iter()
+        .filter_map(|id| relay.machine(id))
+    {
         for (user, c) in machine.presence() {
             if me(&user) || c.email.as_deref().is_some_and(me) {
                 machine.forget_client(&user);

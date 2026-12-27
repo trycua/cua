@@ -134,7 +134,12 @@ pub(crate) fn unique_suffix() -> String {
     format!("{pid}.{seq}.{nanos:016x}")
 }
 
-fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+fn write_atomic_with_mode(
+    path: &Path,
+    data: &[u8],
+    private: bool,
+    sync: bool,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let mut last_err = None;
@@ -167,7 +172,7 @@ fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::R
     })?;
     let written = (|| {
         f.write_all(data)?;
-        if private {
+        if sync {
             f.sync_all()?;
         }
         Ok(())
@@ -184,16 +189,52 @@ fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::R
     Ok(())
 }
 
+/// Makes a rename to `path` durable by syncing its directory. A file system
+/// that cannot sync a directory is no error; Windows has no such call.
+#[cfg(all(feature = "lume", unix))]
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    match std::fs::File::open(dir)?.sync_all() {
+        Err(e)
+            if !matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY)
+            ) =>
+        {
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(all(feature = "lume", not(unix)))]
+fn sync_parent(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Writes `data` to `path` via a unique sibling temp file and atomic rename.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    write_atomic_with_mode(path, data, false)
+    write_atomic_with_mode(path, data, false, false)
+}
+
+/// [`write_atomic`] that also survives a crash or a power loss: the contents
+/// are on disk before the rename makes them visible, and the rename before
+/// this returns. `path` holds its old contents or the new ones, never an
+/// empty or cut-off file.
+#[cfg(feature = "lume")]
+pub(crate) fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, false, true)?;
+    sync_parent(path)
 }
 
 /// Writes `data` to `path` readable by the owner only (`0600` on Unix):
 /// written to a unique sibling temp file created with that mode, then renamed,
 /// so the contents are never readable by others, even briefly.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    write_atomic_with_mode(path, data, true)
+    write_atomic_with_mode(path, data, true, true)
 }
 
 /// A shared temp `CUA_HOME` for unit tests in this crate (set once so tests
@@ -619,6 +660,42 @@ pub fn signal(pid: u32, sig: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write that cannot finish keeps the old contents and leaves no
+    /// temporary file; one that can replaces them whole.
+    #[cfg(feature = "lume")]
+    #[test]
+    fn a_failed_durable_write_keeps_the_old_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = || {
+            let mut n: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            n.sort();
+            n
+        };
+        let path = dir.path().join("record.json");
+        write_durable(&path, b"old").unwrap();
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions. Root ignores the mode.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |m| std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(dir.path(), mode(0o500)).unwrap();
+            let failed = write_durable(&path, b"new");
+            std::fs::set_permissions(dir.path(), mode(0o700)).unwrap();
+            assert!(failed.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        }
+        // The rename itself fails: its target is a directory.
+        std::fs::create_dir_all(dir.path().join("taken/full")).unwrap();
+        assert!(write_durable(&dir.path().join("taken"), b"new").is_err());
+        assert_eq!(names(), ["record.json", "taken"]);
+        write_durable(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(names(), ["record.json", "taken"]);
+    }
 
     #[test]
     fn ports_handed_out_concurrently_never_repeat() {

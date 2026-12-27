@@ -13657,7 +13657,11 @@ async fn element_and_display_bounds(
     } else {
         None
     };
-    let device_pixels = if crate::wayland::is_wayland() && client_scale.is_none() && !screen_client
+    // Only LibreOffice mixes the two, so no other app pays for the extra queries.
+    let device_pixels = if crate::wayland::is_wayland()
+        && client_scale.is_none()
+        && !screen_client
+        && process_name(pid).as_deref() == Some("soffice.bin")
     {
         within_half_budget(device_pixel_subtrees(visited, scoped_frame, coord))
             .await

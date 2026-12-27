@@ -17,6 +17,13 @@ import { Browser, BrowserContext, chromium, Page } from 'playwright';
 import sharp from 'sharp';
 import { promisify } from 'util';
 import { WebSocket, WebSocketServer } from 'ws';
+import {
+  createDefaultOpenWindows,
+  createMaskPoller,
+  DEFAULT_MASK_POLL_INTERVAL_MS,
+  DEFAULT_MASK_POLL_TIMEOUT_MS,
+  OpenWindow,
+} from './mask-polling.js';
 import { getDefaultAgent, getTelemetryEnabled } from './settings.js';
 import {
   CuabotTelemetry,
@@ -357,13 +364,17 @@ ${command}
 
 // Overlay cursor management
 const CURSOR_SOCKET = '/tmp/cuabot-overlay-cursor.sock';
-let maskPollingInterval: ReturnType<typeof setInterval> | null = null;
 let lastCursorPos = { x: 0, y: 0 };
 
-async function sendCursorCommand(cmd: Record<string, unknown>): Promise<void> {
+async function sendCursorCommand(
+  cmd: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) return;
   const json = JSON.stringify(cmd).replace(/"/g, '\\"');
   await execAsync(
-    `docker exec ${getContainerName()} python3 -c "import socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(0.1); s.connect('${CURSOR_SOCKET}'); s.send(b'${json}\\n'); s.close()"`
+    `docker exec ${getContainerName()} python3 -c "import socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(0.1); s.connect('${CURSOR_SOCKET}'); s.send(b'${json}\\n'); s.close()"`,
+    signal ? { signal } : undefined
   ).catch(() => {});
 }
 
@@ -481,9 +492,9 @@ function computeAABBs(ops: AABBOp[]): AABB[] {
   return mergeRegions(regions);
 }
 
-async function updateCursorMasks(): Promise<void> {
+async function applyCursorMasks(windows: OpenWindow[], signal: AbortSignal): Promise<void> {
   try {
-    const windows = await openWindows();
+    if (signal.aborted) return;
     const cursorName = sessionName || 'cuabot';
     const cursorWindowPattern = `cuabot-cursor-${cursorName}`;
 
@@ -537,10 +548,11 @@ async function updateCursorMasks(): Promise<void> {
     // Debug visualization
     if (DEBUG) {
       await drawDebugMasks(windowsForDebug, maskRects, cx, cy, isInMask);
+      if (signal.aborted) return;
     }
 
     // Send masked state to overlay cursor (not the rects - calculation done here)
-    await sendCursorCommand({ type: 'masked', value: isInMask });
+    await sendCursorCommand({ type: 'masked', value: isInMask }, signal);
   } catch (e) {
     // Silently ignore errors
   }
@@ -607,16 +619,22 @@ async function drawDebugMasks(
   }
 }
 
+const maskPoller = createMaskPoller({
+  intervalMs: DEFAULT_MASK_POLL_INTERVAL_MS,
+  timeoutMs: DEFAULT_MASK_POLL_TIMEOUT_MS,
+  listWindows: createDefaultOpenWindows(openWindows),
+  applyWindows: applyCursorMasks,
+  onTimeout: (timeoutMs) => {
+    console.warn(`[server] Cursor mask window enumeration timed out after ${timeoutMs}ms`);
+  },
+});
+
 function startMaskPolling(): void {
-  if (maskPollingInterval) return;
-  maskPollingInterval = setInterval(updateCursorMasks, 500);
+  maskPoller.start();
 }
 
 function stopMaskPolling(): void {
-  if (maskPollingInterval) {
-    clearInterval(maskPollingInterval);
-    maskPollingInterval = null;
-  }
+  maskPoller.stop();
 }
 
 // Playwright session management
@@ -895,14 +913,14 @@ const handlers: Record<string, Handler> = {
 async function cleanup() {
   console.log('[server] Cleaning up...');
 
+  // Stop mask polling first so any in-flight window helper is aborted promptly
+  stopMaskPolling();
+
   // Shutdown telemetry (records shutdown event and flushes)
   if (telemetryClient) {
     await telemetryClient.shutdown();
     telemetryClient = null;
   }
-
-  // Stop mask polling
-  stopMaskPolling();
 
   // Stop history polling
   stopHistoryPolling();
@@ -1182,6 +1200,7 @@ export async function startServer(preferredPort?: number): Promise<void> {
       const historyPath = join(CLAUDE_CONFIG_DIR, 'history.jsonl');
       startHistoryPolling(historyPath, 2000);
     } catch (err) {
+      stopMaskPolling();
       console.error(`[server] Initialization failed:`, err);
       process.exit(1);
     }

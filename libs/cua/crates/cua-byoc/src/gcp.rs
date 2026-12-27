@@ -385,6 +385,19 @@ impl Gcp {
         format!("{}/zones/{}", self.project_url(conn), conn.zone)
     }
 
+    /// Refuses to look for instances without a zone: Compute answers that
+    /// with a 404, which would read as "nothing there".
+    fn check_zone(conn: &Connection, what: &str) -> Result<()> {
+        if conn.zone.is_empty() {
+            return Err(cloud_err(
+                "gcp",
+                what,
+                format!("no zone is known in {}", conn.region),
+            ));
+        }
+        Ok(())
+    }
+
     fn instance_url(&self, conn: &Connection, name: &str) -> String {
         format!("{}/instances/{name}", self.zone_url(conn))
     }
@@ -1089,15 +1102,18 @@ impl CloudApi for Gcp {
                         description_tags(n["description"].as_str().unwrap_or("")),
                     )
                 })),
-            _ => Ok(self
-                .get(
-                    conn,
-                    Purpose::Manage,
-                    &self.instance_url(conn, &r.id),
-                    "read the instance",
-                )
-                .await?
-                .map(|i| (state_of(i["status"].as_str().unwrap_or("")), labels_of(&i)))),
+            _ => {
+                Self::check_zone(conn, "read the instance")?;
+                Ok(self
+                    .get(
+                        conn,
+                        Purpose::Manage,
+                        &self.instance_url(conn, &r.id),
+                        "read the instance",
+                    )
+                    .await?
+                    .map(|i| (state_of(i["status"].as_str().unwrap_or("")), labels_of(&i))))
+            }
         }
     }
 
@@ -1148,6 +1164,7 @@ impl CloudApi for Gcp {
     }
 
     async fn list_owned(&self, conn: &Connection, owner: &str) -> Result<Vec<Resource>> {
+        Self::check_zone(conn, "list instances")?;
         let filter = format!(
             "labels.{}=\"true\" AND labels.{}=\"{}\"",
             model::tag::MANAGED,

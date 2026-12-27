@@ -755,13 +755,10 @@ impl Hosts {
         let Ok(api) = self.api(&r.provider) else {
             return false;
         };
-        let Ok(mut conn) = self.connection(&r.provider) else {
+        let Ok(conn) = self.connection(&r.provider) else {
             return false;
         };
-        if !r.region.is_empty() {
-            conn.region = r.region.clone();
-        }
-        match api.describe(&conn, r).await {
+        match api.describe(&conn.at(r), r).await {
             // Not listed: lost, unless it was only just created (its
             // cloud may not list it yet). A cloud that ended it says
             // "terminated" for a while, which counts at once.
@@ -1097,19 +1094,20 @@ impl Hosts {
         owner: &str,
         pending: &Resource,
     ) {
-        let mut conn = conn.clone();
-        conn.region = pending.region.clone();
-        let ended = match api.list_owned(&conn, owner).await {
+        let ended = match api.list_owned(&conn.at(pending), owner).await {
             Ok(listed) if !listed.iter().any(|x| crate::sweep::same(x, pending)) => {
-                self.store.forget(pending)
+                self.store.forget_unchanged(pending)
             }
-            _ => self
-                .store
-                .modify(pending, |x| x.state = "failed".into())
-                .map(|_| ()),
+            _ => self.store.modify(pending, |x| x.state = "failed".into()),
         };
-        if let Err(e) = ended {
-            tracing::warn!(name = %pending.name, "failed create still recorded as pending: {e}");
+        match ended {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(name = %pending.name, "failed create: its record changed meanwhile and is left alone")
+            }
+            Err(e) => {
+                tracing::warn!(name = %pending.name, "failed create still recorded as pending: {e}")
+            }
         }
     }
 
@@ -1209,10 +1207,7 @@ impl Hosts {
         let owner = self.store.owner_id().map_err(Self::io)?;
         for r in recs {
             let api = self.api(&r.provider)?.clone();
-            let mut conn = self.connection(&r.provider)?;
-            if !r.region.is_empty() {
-                conn.region = r.region.clone();
-            }
+            let conn = self.connection(&r.provider)?.at(&r);
             // A pending record may still have a machine (its create died, or
             // could not write the id): the cloud knows it by name.
             let machine = if r.pending() {
@@ -1223,14 +1218,37 @@ impl Hosts {
             } else {
                 Some(r.clone())
             };
-            if let Some(m) = &machine
-                && let Err(e) = api.delete(&conn, m, &owner).await
-            {
-                self.audit("host_removed", &r, "failed", &e.to_string());
-                return Err(e);
+            match &machine {
+                Some(m) => {
+                    if let Err(e) = api.delete(&conn, m, &owner).await {
+                        self.audit("host_removed", &r, "failed", &e.to_string());
+                        return Err(e);
+                    }
+                    self.drop_relay(&r, name).await;
+                    self.store.forget(&r).map_err(Self::io)?;
+                }
+                // Nothing there when the cloud was asked, but its create may
+                // have finished since: that machine keeps its record and its
+                // relay entry. No record at all is a removal done elsewhere.
+                None => {
+                    if !self.store.forget_unchanged(&r).map_err(Self::io)?
+                        && let Some(now) = self
+                            .records()?
+                            .into_iter()
+                            .find(|x| x.extra.get("host").map(String::as_str) == Some(name))
+                    {
+                        let e = Error::Cloud(format!(
+                            "host {name} finished being created ({}) while it was being removed: \
+                             it is running and still recorded; `cua cloud hosts rm {name}` again \
+                             deletes it",
+                            now.id
+                        ));
+                        self.audit("host_removed", &now, "failed", &e.to_string());
+                        return Err(e);
+                    }
+                    self.drop_relay(&r, name).await;
+                }
             }
-            self.drop_relay(&r, name).await;
-            self.store.forget(&r).map_err(Self::io)?;
             self.audit("host_removed", &r, "ok", &format!("host {name}"));
         }
         *self.offers.lock().unwrap() = None;

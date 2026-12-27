@@ -273,11 +273,7 @@ impl Clouds {
                     conn.region
                 ))
             } else {
-                let mut there = conn.clone();
-                if !rec.region.is_empty() && rec.region != conn.region {
-                    there.region = rec.region.clone();
-                    there.zone = String::new();
-                }
+                let there = conn.at(&rec);
                 match p.describe(&there, &rec).await {
                     Ok(Some((state, _))) if state != "terminated" => None,
                     Ok(_) => continue,

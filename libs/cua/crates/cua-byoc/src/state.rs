@@ -517,14 +517,15 @@ impl Store {
 
     /// Forgets `r` unless its create got a cloud id since `r` was read
     /// (what was looked up for a pending record says nothing about the
-    /// machine it became).
-    pub fn forget_unchanged(&self, r: &Resource) -> std::io::Result<()> {
-        self.forget_where(|x| x.id == r.id && same(x, r))?;
+    /// machine it became). Whether it was forgotten.
+    pub fn forget_unchanged(&self, r: &Resource) -> std::io::Result<bool> {
+        let forgotten = self.forget_where(|x| x.id == r.id && same(x, r))?;
         self.share_spend(&r.provider);
-        Ok(())
+        Ok(forgotten)
     }
 
-    fn forget_where(&self, matches: impl Fn(&Resource) -> bool) -> std::io::Result<()> {
+    /// Whether any record matched.
+    fn forget_where(&self, matches: impl Fn(&Resource) -> bool) -> std::io::Result<bool> {
         self.update(|s| {
             let t = crate::model::now();
             let gone: Vec<Resource> = s.resources.iter().filter(|x| matches(x)).cloned().collect();
@@ -546,6 +547,7 @@ impl Store {
                     e.usd += cost;
                 }
             }
+            !gone.is_empty()
         })
     }
 
@@ -601,20 +603,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
     {
-        use std::io::Write as _;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
     }
-    std::fs::rename(&tmp, path)?;
+    let mut f = o.open(&tmp)?;
+    let written = {
+        use std::io::Write as _;
+        f.write_all(bytes).and_then(|()| f.sync_all())
+    };
+    // Closed before the rename (and the removal).
+    drop(f);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     // The rename itself survives a power loss once the directory is synced.
     // Not every filesystem can; the new content is in place either way.
     #[cfg(unix)]
@@ -724,6 +730,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in the way: the rename onto it fails.
+        let path = dir.path().join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_atomic(&path, b"{}").is_err());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["state.json"]);
+    }
+
+    #[test]
     fn a_stale_copy_of_a_record_neither_removes_nor_revives_it() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::new(dir.path());
@@ -742,12 +762,12 @@ mod tests {
         Store::new(dir.path())
             .commit(&pending, vec![made.clone()])
             .unwrap();
-        s.forget_unchanged(&pending).unwrap();
+        assert!(!s.forget_unchanged(&pending).unwrap());
         assert!(!s.modify(&pending, |x| x.state = "failed".into()).unwrap());
         assert_eq!(s.resources().unwrap()[0].id, "i-1");
         assert!(s.modify(&made, |x| x.state = "stopped".into()).unwrap());
         assert_eq!(s.resources().unwrap()[0].state, "stopped");
-        s.forget(&made).unwrap();
+        assert!(s.forget_unchanged(&made).unwrap());
         assert!(!s.modify(&made, |x| x.state = "running".into()).unwrap());
         assert!(s.resources().unwrap().is_empty());
     }

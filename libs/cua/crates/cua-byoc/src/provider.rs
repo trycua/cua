@@ -195,15 +195,20 @@ impl CloudSandboxes {
                 // An error can hide a machine that was made: unless the
                 // cloud says there is none, the record stays, marked for the
                 // sweeper.
-                let ended = match self.api.list_owned(conn, owner).await {
-                    Ok(listed) if !listed.iter().any(|x| x.name == r.name) => self.store.forget(r),
-                    _ => self
-                        .store
-                        .modify(r, |x| x.state = "failed".into())
-                        .map(|_| ()),
+                let ended = match self.api.list_owned(&conn.at(r), owner).await {
+                    Ok(listed) if !listed.iter().any(|x| x.name == r.name) => {
+                        self.store.forget_unchanged(r)
+                    }
+                    _ => self.store.modify(r, |x| x.state = "failed".into()),
                 };
-                if let Err(e) = ended {
-                    tracing::warn!(name = %r.name, "failed create still recorded as pending: {e}");
+                match ended {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(name = %r.name, "failed create: its record changed meanwhile and is left alone")
+                    }
+                    Err(e) => {
+                        tracing::warn!(name = %r.name, "failed create still recorded as pending: {e}")
+                    }
                 }
                 continue;
             }
@@ -229,9 +234,7 @@ impl CloudSandboxes {
                     // Kept, marked: the sweeper deletes it at once (no grace
                     // period for a create that already failed).
                     tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
-                    let mut failed = r.clone();
-                    failed.state = "failed".into();
-                    let _ = self.store.record(failed);
+                    let _ = self.store.modify(r, |x| x.state = "failed".into());
                 }
             }
         }
@@ -639,7 +642,10 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             return Err(with_evidence(e, evidence));
         }
         rec.state = "running".into();
-        self.store.record(rec.clone()).map_err(Self::io)?;
+        // Not `record`: a Space deleted while it booted is not brought back.
+        self.store
+            .modify(&rec, |x| x.state = "running".into())
+            .map_err(Self::io)?;
         self.store.audit(audit::of_resource(
             "resource_confirmed",
             &rec,

@@ -378,6 +378,26 @@ impl Connection {
             format!("{title} \u{b7} {place}")
         }
     }
+
+    /// Whether `region` is where this connection already asks: its region,
+    /// or its zone (GCP pool hosts are placed, and recorded, by zone).
+    pub fn covers(&self, region: &str) -> bool {
+        region == self.region || (!region.is_empty() && region == self.zone)
+    }
+
+    /// This connection, asking where `r` is recorded. Another region never
+    /// keeps this connection's zone, which is not in it.
+    pub fn at(&self, r: &Resource) -> Connection {
+        let mut c = self.clone();
+        if !r.region.is_empty() && !self.covers(&r.region) {
+            c.region = r.region.clone();
+            c.zone = String::new();
+        }
+        if !r.zone.is_empty() {
+            c.zone = r.zone.clone();
+        }
+        c
+    }
 }
 
 /// One thing Cua created in a cloud, as this cua home records it.
@@ -626,6 +646,34 @@ pub fn tag_expires(tags: &BTreeMap<String, String>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_asks_where_a_record_is_and_never_with_a_foreign_zone() {
+        let conn = Connection {
+            region: "us-central1".into(),
+            zone: "us-central1-a".into(),
+            ..Default::default()
+        };
+        let place = |region: &str, zone: &str| {
+            let c = conn.at(&Resource {
+                region: region.into(),
+                zone: zone.into(),
+                ..Default::default()
+            });
+            (c.region, c.zone)
+        };
+        let is = |r: &str, z: &str| (r.to_string(), z.to_string());
+        let home = is("us-central1", "us-central1-a");
+        assert_eq!(place("", ""), home);
+        assert_eq!(place("us-central1", ""), home);
+        // A pool host placed by the connection's zone.
+        assert_eq!(place("us-central1-a", ""), home);
+        assert_eq!(place("europe-west4", ""), is("europe-west4", ""));
+        assert_eq!(
+            place("europe-west4", "europe-west4-b"),
+            is("europe-west4", "europe-west4-b")
+        );
+    }
 
     #[test]
     fn ownership_needs_both_tags_and_the_same_owner() {

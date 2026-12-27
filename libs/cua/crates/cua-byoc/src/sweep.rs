@@ -181,11 +181,11 @@ pub struct SweepOpts<'a> {
 }
 
 /// Whether the cloud, asked through `conn`, can answer for `rec`: the
-/// record is from the connection's region (and zone). A record from
-/// anywhere else is only unverified when it is not listed.
+/// record is from the connection's region (and zone), or the cloud has no
+/// regions (Modal). A record from anywhere else is only unverified when it
+/// is not listed.
 pub fn in_scope(rec: &Resource, conn: &Connection) -> bool {
-    !rec.region.is_empty()
-        && rec.region == conn.region
+    conn.covers(&rec.region)
         && (rec.zone.is_empty() || conn.zone.is_empty() || rec.zone == conn.zone)
 }
 
@@ -216,7 +216,7 @@ pub async fn sweep_provider(
     // never taken for gone because the connection's region does not have it.
     let mut regions: Vec<String> = vec![conn.region.clone()];
     for r in &records {
-        if !r.region.is_empty() && !regions.contains(&r.region) {
+        if !r.region.is_empty() && !conn.covers(&r.region) && !regions.contains(&r.region) {
             regions.push(r.region.clone());
         }
     }
@@ -378,19 +378,30 @@ pub async fn sweep_provider(
         }
         // Not in the listing. Gone only if the cloud, asked where the
         // record says it lives, says so; otherwise it is simply not seen
-        // and stays recorded.
+        // and stays recorded. The automatic sweep forgets nothing, so it
+        // does not ask.
         let scoped = swept.iter().any(|c| in_scope(rec, c));
-        let gone = rec.id.is_empty()
-            || (scoped
-                && match provider.describe(conn_for(&rec.region), rec).await {
+        let gone = scope != Scope::Auto
+            && scoped
+            && (rec.id.is_empty()
+                || match provider.describe(conn_for(&rec.region), rec).await {
                     Ok(None) => true,
                     Ok(Some((state, _))) => state == "terminated",
                     Err(_) => false,
                 });
         let mut w = rec.wire(t);
-        if gone && scope != Scope::Auto {
+        if gone {
             if !dry_run {
-                let _ = store.forget_unchanged(rec);
+                match store.forget_unchanged(rec) {
+                    Ok(true) => {}
+                    // Its create finished meanwhile (or it is already
+                    // forgotten): nothing of it is reported gone.
+                    Ok(false) => continue,
+                    Err(e) => {
+                        tracing::warn!(resource = %rec.id, name = %rec.name, "gone, but still recorded: {e}");
+                        continue;
+                    }
+                }
             }
             w.state = "gone".into();
             out.push(CloudSweepItem {
@@ -402,7 +413,7 @@ pub async fn sweep_provider(
                 },
                 reason: "no longer in the cloud".into(),
             });
-        } else if !rec.id.is_empty() {
+        } else if !rec.id.is_empty() || scope != Scope::Auto {
             let reason = if !scoped {
                 format!(
                     "recorded in {}, which did not answer (this connection is in {}): not checked, left alone",

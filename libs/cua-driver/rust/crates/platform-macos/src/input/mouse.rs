@@ -194,10 +194,9 @@ pub(super) fn mouse_event(
 /// because this transport has no pid addressing.
 ///
 /// `restore_cursor` puts the user's hardware cursor back after the events have
-/// been queued when running on an isolated desktop, unless the user moved the
-/// physical mouse during the action. It never restores in `--foreground` host
-/// mode. `before_down` runs after the cursor warp settles, immediately before
-/// the first mouse-down; an error from it cancels the click.
+/// been queued, unless the user moved the physical mouse during the action.
+/// `before_down` runs after the cursor warp settles, immediately before the
+/// first mouse-down; an error from it cancels the click.
 pub fn click_desktop(
     prompt: PromptInput,
     (x, y): (f64, f64),
@@ -241,9 +240,7 @@ pub(crate) fn click_desktop_with_windows(
     let point = CGPoint::new(x, y);
     let source = agent_event_source()?;
     let prior = restore_cursor
-        .then(|| {
-            cua_driver_core::desktop_state::DesktopMode::prior(|| cursor_location_with(&source))
-        })
+        .then(|| cursor_location_with(&source))
         .flatten();
     // Warp the REAL cursor to the point first (the macOS peer of Linux XTest's
     // pointer warp). A synthetic MouseMoved event does not relocate the hardware
@@ -2575,103 +2572,67 @@ mod tests {
         assert_eq!(capture.warps(), 0);
     }
 
-    #[tokio::test]
-    async fn click_desktop_restores_cursor_only_when_isolated_and_unmoved() {
-        use cua_driver_core::desktop_state::DesktopMode;
+    #[test]
+    fn click_desktop_restores_cursor_only_when_asked_and_unmoved() {
         let prior = (10.0, 20.0);
         let target = (300.0, 400.0);
+        let click = |restore, before_down: &dyn Fn() -> anyhow::Result<()>| {
+            let left = PointerButton::Left;
+            click_desktop(
+                PromptInput::Allow,
+                target,
+                left,
+                1,
+                &[],
+                restore,
+                before_down,
+            )
+        };
 
-        // Background mode, cursor remains at target: restores to prior.
-        DesktopMode::Background
-            .scope(async {
-                let capture = Capture::with_cursor(true, Some(prior));
-                click_desktop(
-                    PromptInput::Allow,
-                    target,
-                    PointerButton::Left,
-                    1,
-                    &[],
-                    true,
-                    &|| Ok(()),
-                )
-                .unwrap();
-                assert_eq!(capture.warp_points(), vec![target, prior]);
-            })
-            .await;
+        let capture = Capture::with_cursor(true, Some(prior));
+        click(true, &|| Ok(())).unwrap();
+        assert_eq!(capture.warp_points(), vec![target, prior]);
+        drop(capture);
 
-        // Background mode, user moves cursor during before_down: yields.
-        DesktopMode::Background
-            .scope(async {
-                let capture = Capture::with_cursor(true, Some(prior));
-                click_desktop(
-                    PromptInput::Allow,
-                    target,
-                    PointerButton::Left,
-                    1,
-                    &[],
-                    true,
-                    &|| {
-                        capture.set_cursor(Some((500.0, 600.0)));
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                assert_eq!(capture.warp_points(), vec![target]);
-            })
-            .await;
+        let capture = Capture::with_cursor(true, Some(prior));
+        click(false, &|| Ok(())).unwrap();
+        assert_eq!(capture.warp_points(), vec![target]);
+        drop(capture);
 
-        // Foreground host mode: never restores.
+        // The user moves the mouse during the click.
+        let capture = Capture::with_cursor(true, Some(prior));
+        click(true, &|| {
+            capture.set_cursor(Some((500.0, 600.0)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(capture.warp_points(), vec![target]);
+        drop(capture);
+
+        // A click cancelled after the warp still hands the pointer back.
+        let capture = Capture::with_cursor(true, Some(prior));
+        let err = click(true, &|| anyhow::bail!("cancelled")).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(capture.warp_points(), vec![target, prior]);
+        drop(capture);
+
+        // The pointer already was at the target.
+        let capture = Capture::with_cursor(true, Some(target));
+        click(true, &|| Ok(())).unwrap();
+        assert_eq!(capture.warp_points(), vec![target]);
+    }
+
+    /// The caller decides: a modified element click restores in `--foreground` host
+    /// mode too.
+    #[tokio::test]
+    async fn click_desktop_restore_does_not_depend_on_host_mode() {
+        use cua_driver_core::desktop_state::DesktopMode;
         DesktopMode::Foreground
             .scope(async {
-                let capture = Capture::with_cursor(true, Some(prior));
-                click_desktop(
-                    PromptInput::Allow,
-                    target,
-                    PointerButton::Left,
-                    1,
-                    &[],
-                    true,
-                    &|| Ok(()),
-                )
-                .unwrap();
-                assert_eq!(capture.warp_points(), vec![target]);
-            })
-            .await;
-
-        // Background mode, before_down errors after warping: returns error AND restores.
-        DesktopMode::Background
-            .scope(async {
-                let capture = Capture::with_cursor(true, Some(prior));
-                let err = click_desktop(
-                    PromptInput::Allow,
-                    target,
-                    PointerButton::Left,
-                    1,
-                    &[],
-                    true,
-                    &|| anyhow::bail!("cancelled"),
-                )
-                .unwrap_err();
-                assert!(err.to_string().contains("cancelled"));
-                assert_eq!(capture.warp_points(), vec![target, prior]);
-            })
-            .await;
-
-        // Background mode, prior already at target: no redundant second warp.
-        DesktopMode::Background
-            .scope(async {
-                let capture = Capture::with_cursor(true, Some(target));
-                click_desktop(
-                    PromptInput::Allow,
-                    target,
-                    PointerButton::Left,
-                    1,
-                    &[],
-                    true,
-                    &|| Ok(()),
-                )
-                .unwrap();
-                assert_eq!(capture.warp_points(), vec![target]);
+                let capture = Capture::with_cursor(true, Some((10.0, 20.0)));
+                let (left, target) = (PointerButton::Left, (300.0, 400.0));
+                click_desktop(PromptInput::Allow, target, left, 1, &[], true, &|| Ok(())).unwrap();
+                assert_eq!(capture.warp_points(), vec![target, (10.0, 20.0)]);
             })
             .await;
     }

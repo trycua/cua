@@ -25,7 +25,7 @@ use cua_driver_core::action_record::{
     ActionEffect, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind,
 };
 use cua_driver_core::background_input::BackgroundAction;
-use cua_driver_core::desktop_state::{desktop, spawn_blocking, Dispatch};
+use cua_driver_core::desktop_state::{desktop, spawn_blocking, DesktopMode, Dispatch};
 use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
 use serde_json::json;
@@ -969,7 +969,7 @@ impl super::backend::Native {
                 pointer,
                 count,
                 &modifiers,
-                true,
+                !DesktopMode::foreground(),
                 &|| Ok(()),
                 windows.as_deref(),
             )
@@ -1806,7 +1806,10 @@ impl PixelPost {
                 // `--foreground` host mode leaves the pointer at the target.
                 let unchecked = || Ok(());
                 let point = clicked.get();
-                click_desktop(prompt, point, pointer, count, &modifiers, true, &unchecked)
+                let restore = !DesktopMode::foreground();
+                click_desktop(
+                    prompt, point, pointer, count, &modifiers, restore, &unchecked,
+                )
             };
             if self.owner_verified {
                 crate::input::skylight::with_foreground_hid_activation_prepared_verified_owner(

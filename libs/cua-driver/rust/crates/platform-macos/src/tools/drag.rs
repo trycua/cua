@@ -9,12 +9,14 @@
 //! All coordinates are in window-local screenshot pixels (same space as
 //! `get_window_state` returns).
 
+use core_graphics::geometry::CGPoint;
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 use cua_driver_core::delivery::DeliveryMode;
-use cua_driver_core::desktop_state::{desktop, spawn_blocking};
+use cua_driver_core::desktop_state::{desktop, spawn_blocking, DesktopMode};
 use cua_driver_core::interactive_input::PointerButton;
 use cua_driver_core::os_backend::{DeliveryOutcome, Refusal};
 use cua_driver_core::protocol::Content;
+use cua_driver_core::security_prompt::PromptInput;
 use serde_json::Value;
 
 use std::sync::Arc;
@@ -24,7 +26,8 @@ use super::action_common::{input_refusal, run_input, BackgroundPixelFocus, Known
 use super::ToolState;
 use crate::apps;
 use crate::input::mouse::{
-    button_named, drag_background, drag_foreground, Aim, BackgroundDragOutcome, Drag,
+    button_named, drag_background, drag_foreground, restore_cursor_if_unmoved, saved_cursor, Aim,
+    BackgroundDragOutcome, Drag,
 };
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
@@ -64,18 +67,11 @@ impl super::backend::Native {
                 vec![(from_x, from_y), (to_x, to_y)],
             )
             .await?;
-            let mut observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
+            let observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
             OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(true));
 
             let dragged = run_input("desktop drag", move || {
                 let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                let prior_cursor = crate::input::mouse::saved_cursor();
-                let last_point = std::rc::Rc::new(std::cell::Cell::new(None));
-                let tracked = last_point.clone();
-                let observe = move |x, y| {
-                    tracked.set(Some((x, y)));
-                    observe(x, y);
-                };
                 let drag = Drag {
                     from: Aim::desktop(from_x, from_y),
                     to: Aim::desktop(to_x, to_y),
@@ -84,15 +80,7 @@ impl super::backend::Native {
                     modifiers: &modifiers,
                     button,
                 };
-                let result = drag_foreground(prompt, 0, drag, observe);
-                if let Some(prior) = prior_cursor {
-                    let (lx, ly) = last_point.get().unwrap_or((from_x, from_y));
-                    crate::input::mouse::restore_cursor_if_unmoved(
-                        prior,
-                        core_graphics::geometry::CGPoint::new(lx, ly),
-                    );
-                }
-                result
+                drag_restoring_cursor(prompt, None, drag, observe)
             })
             .await;
             apps::invalidate_frontmost_pid_cache();
@@ -223,7 +211,7 @@ impl super::backend::Native {
 
         // Dispatch blocking drag synthesis.
         let mods_owned = modifiers.clone();
-        let mut observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
+        let observe = observe(self.state.cursor_registry.clone(), cursor_key.clone());
         OVERLAY.send(&cursor_key, OverlayCommand::SetPressed(true));
         let result = KEY_FOCUS
             .suppressed(
@@ -253,30 +241,7 @@ impl super::backend::Native {
                             return crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,
                                 wid,
-                                || {
-                                    let prior_cursor = crate::input::mouse::saved_cursor();
-                                    let last_point = std::rc::Rc::new(std::cell::Cell::new(None));
-                                    let tracked = last_point.clone();
-                                    let observe = move |x, y| {
-                                        tracked.set(Some((x, y)));
-                                        observe(x, y);
-                                    };
-                                    let result = drag_foreground(prompt, pid, drag, observe);
-                                    // Hold the front until AppKit finishes the
-                                    // drop: restoring the previous app while the
-                                    // session is still open cancels it.
-                                    if result.is_ok() {
-                                        await_drag_session_end(pid);
-                                    }
-                                    if let Some(prior) = prior_cursor {
-                                        let (lx, ly) = last_point.get().unwrap_or(drag.from.screen);
-                                        crate::input::mouse::restore_cursor_if_unmoved(
-                                            prior,
-                                            core_graphics::geometry::CGPoint::new(lx, ly),
-                                        );
-                                    }
-                                    result
-                                },
+                                || drag_restoring_cursor(prompt, Some(pid), drag, observe),
                             )
                             .map(|()| BackgroundDrag::Gesture);
                         }
@@ -354,7 +319,7 @@ impl super::backend::Native {
                 if cua_driver_core::delivery::brief_foreground_allowed()
                     && delivery_mode.allows_escalation() =>
             {
-                self.brief_foreground_drag(in_front, pid, wid, prior_front, to.screen)
+                self.brief_foreground_drag(in_front, pid, wid, prior_front)
                     .await
             }
             Ok(Ok(BackgroundDrag::SessionOpen)) => {
@@ -397,7 +362,6 @@ impl super::backend::Native {
         pid: i32,
         wid: u32,
         prior_front: Option<i32>,
-        drop_point: (f64, f64),
     ) -> Result<DeliveryOutcome, Refusal> {
         let pointer_before = spawn_blocking(super::cursor_tools::pointer_location)
             .await
@@ -412,19 +376,11 @@ impl super::backend::Native {
         );
         let result = cua_driver_core::os_backend::OsBackend::drag(self, drag).await;
 
-        // On isolated desktops the inner foreground drag already restores the
-        // pointer unless the user moved it. If the pointer is still sitting at
-        // the drop point (for instance under `--foreground` host mode), restore
-        // it here without yanking back a cursor the user physically moved.
-        if let Some((x, y)) = pointer_before {
-            let (dx, dy) = drop_point;
-            let _ = spawn_blocking(move || {
-                crate::input::mouse::restore_cursor_if_unmoved(
-                    core_graphics::geometry::CGPoint::new(x, y),
-                    core_graphics::geometry::CGPoint::new(dx, dy),
-                )
-            })
-            .await;
+        // On an isolated desktop the foreground drag hands the pointer back
+        // itself. In `--foreground` host mode it leaves the pointer on the drop
+        // point, but this step promised to hand it back.
+        if let Some((x, y)) = pointer_before.filter(|_| DesktopMode::foreground()) {
+            let _ = spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y)).await;
         }
         let pointer_after = spawn_blocking(super::cursor_tools::pointer_location)
             .await
@@ -564,6 +520,42 @@ enum BackgroundDrag {
 /// Show each dispatched pointer position on the agent cursor.
 fn observe(cursors: Arc<CursorRegistry>, cursor_key: String) -> impl FnMut(f64, f64) {
     move |x, y| cursors.follow(&cursor_key, x, y)
+}
+
+/// A foreground HID drag that, on an isolated desktop, hands the hardware
+/// pointer back once the drop has finished, unless the user moved it. A
+/// desktop drag has no `pid`.
+fn drag_restoring_cursor(
+    prompt: PromptInput,
+    pid: Option<i32>,
+    drag: Drag<'_>,
+    mut observe: impl FnMut(f64, f64),
+) -> anyhow::Result<()> {
+    let prior = saved_cursor();
+    let mut last = drag.from.screen;
+    let result = drag_foreground(prompt, pid.unwrap_or(0), drag, |x, y| {
+        last = (x, y);
+        observe(x, y);
+    });
+    // An open drag-and-drop session follows the pointer, and restoring the
+    // previous app cancels it.
+    if result.is_ok() {
+        if let Some(pid) = pid.or_else(|| prior.and_then(|_| drag_image_owner())) {
+            await_drag_session_end(pid);
+        }
+    }
+    if let Some(prior) = prior {
+        restore_cursor_if_unmoved(prior, CGPoint::new(last.0, last.1));
+    }
+    result
+}
+
+/// The app showing a drag image, for a drag not addressed to one.
+fn drag_image_owner() -> Option<i32> {
+    crate::windows::on_screen_descriptions_shared()
+        .iter()
+        .find(|window| window.layer == DRAGGING_WINDOW_LEVEL)
+        .map(|window| window.pid)
 }
 
 /// Wait (up to 2 s) until `pid` shows no drag image, so a drag-and-drop

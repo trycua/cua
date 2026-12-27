@@ -150,6 +150,36 @@ fn bounded_step(req: crate::input::Request<'_>, cap: std::time::Duration) -> std
         .saturating_duration_since(std::time::Instant::now())
 }
 
+/// End a failed write into the element named by `element_token` unless it is a
+/// foreground call that may try focusing the same element for real keys.
+///
+/// A background call must not retry through an untargeted route: the focused
+/// widget can be another field, so succeeding there would write into a control
+/// the caller did not name.
+fn targeted_type_failure(
+    delivery: crate::input::delivery::DeliveryMode,
+    index: usize,
+    error: anyhow::Error,
+) -> Option<ToolResult> {
+    if let Some(stale) = stale_observed_element("type_text", index, &error) {
+        return Some(stale);
+    }
+    if crate::atspi::input_may_have_landed(&error) {
+        return Some(atspi_text_outcome_unknown(delivery, &error));
+    }
+    if delivery.is_foreground() {
+        return None;
+    }
+    let unavailable = if error.is::<crate::atspi::native::QtLineEditSetsText>() {
+        crate::input::delivery::BackgroundUnavailable::QtLineEditSetsText
+    } else {
+        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly
+    };
+    Some(crate::input::delivery::background_unavailable_error(
+        unavailable,
+    ))
+}
+
 struct GatedReadbackHost<'a> {
     req: crate::input::Request<'a>,
     gate: &'a dyn InputGate,
@@ -692,12 +722,6 @@ impl super::backend::Native {
                 Ok(result) => result,
                 Err(error) => return error,
             };
-            if let Err(error) = &targeted {
-                // The observed object is gone: nothing was written to it.
-                if let Some(stale) = stale_observed_element("type_text", element.index, error) {
-                    return stale;
-                }
-            }
             match targeted {
                 Ok(written) => {
                     let result = type_text_ax_result_verified(
@@ -711,26 +735,11 @@ impl super::backend::Native {
                     .await;
                     return attach_focus_guard(result, guard.as_ref());
                 }
-                // Sent and failed: the text may be in the field. Report that
-                // instead of a refusal whose foreground retry, or a later key
-                // route, would type it twice.
-                Err(error) if crate::atspi::input_may_have_landed(&error) => {
-                    return atspi_text_outcome_unknown(delivery, &error);
+                Err(error) => {
+                    if let Some(result) = targeted_type_failure(delivery, element.index, error) {
+                        return result;
+                    }
                 }
-                Err(error)
-                    if !delivery.is_foreground()
-                        && error.is::<crate::atspi::native::QtLineEditSetsText>() =>
-                {
-                    return crate::input::delivery::background_unavailable_error(
-                        crate::input::delivery::BackgroundUnavailable::QtLineEditSetsText,
-                    );
-                }
-                Err(_) if !delivery.is_foreground() && crate::wayland::is_wayland() => {
-                    return crate::input::delivery::background_unavailable_error(
-                        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                    );
-                }
-                _ => {}
             }
         }
 
@@ -1346,5 +1355,49 @@ fn mpx_type_text_with_skipped_characters_is_an_error() {
     assert_eq!(
         skipped.structured_content.unwrap()["skipped_characters"],
         "約"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_targeted_background_type_failure_never_falls_through_to_another_field() {
+    use crate::input::delivery::DeliveryMode;
+
+    let rejected = || anyhow::anyhow!("element 2 is not writable through AT-SPI EditableText");
+    for mode in [
+        DeliveryMode::BackgroundPreferred,
+        DeliveryMode::BackgroundStrict,
+    ] {
+        let result = targeted_type_failure(mode, 2, rejected())
+            .expect("a rejected background write into the named element must end the call");
+        let structured = result.structured_content.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(structured["code"], "background_unavailable");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["escalation"]["recommended"], "foreground");
+    }
+
+    let qt = targeted_type_failure(
+        DeliveryMode::BackgroundStrict,
+        2,
+        crate::atspi::native::QtLineEditSetsText.into(),
+    )
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert!(qt["detail"].as_str().unwrap().contains("setText"));
+
+    let sent = anyhow::Error::new(crate::atspi::InputMayHaveLanded(
+        "EditableText.InsertText did not answer in time".into(),
+    ));
+    let unknown = targeted_type_failure(DeliveryMode::BackgroundStrict, 2, sent)
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(unknown["effect"], "unverifiable");
+
+    assert!(
+        targeted_type_failure(DeliveryMode::Foreground, 2, rejected()).is_none(),
+        "foreground may still focus the same element and type real keys"
     );
 }

@@ -70,6 +70,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
+use x11rb::cookie::VoidCookie;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
@@ -3251,15 +3252,18 @@ impl Drop for Delivered<'_> {
     }
 }
 
-type PostedRelease = Box<dyn Fn(&RustConnection) -> Result<()> + Send>;
+/// An XSendEvent event: its window, the clients selected, and its bytes.
+type Posting = (Window, EventMask, [u8; 32]);
 
-/// XSendEvent presses this call queued with their matching releases. On
-/// abandon the fenced connection is shut before the delayed release is sent;
-/// dropping this sends the owed releases on a fresh connection, like Delivered.
+/// XSendEvent presses and the releases they still owe. Unlike XTest, a
+/// repeated release reaches the target, so an abandoned call cannot send one
+/// again to be sure. Its connection stays open from the first press until
+/// this drops, and each release goes out once, there.
 struct Posted<'a> {
     req: Request<'a>,
     conn: &'a RustConnection,
-    pending: Vec<PostedRelease>,
+    owed: Vec<Posting>,
+    held: bool,
 }
 
 impl<'a> Posted<'a> {
@@ -3267,54 +3271,49 @@ impl<'a> Posted<'a> {
         Self {
             req,
             conn,
-            pending: Vec::new(),
+            owed: Vec::new(),
+            held: false,
         }
     }
 
-    fn press<C>(
+    /// Admit `send`, which queues the presses that owe `releases` and
+    /// flushes them.
+    fn press<T>(
         &mut self,
-        release: impl Fn(&RustConnection) -> Result<()> + Send + 'static,
-        send: impl FnOnce() -> Result<C, x11rb::errors::ConnectionError>,
-    ) -> Result<C> {
-        let sent = self.req.send(send)?;
-        self.pending.push(Box::new(release));
+        releases: impl IntoIterator<Item = Posting>,
+        send: impl FnOnce() -> Result<T, x11rb::errors::ConnectionError>,
+    ) -> Result<T> {
+        let sent = self.req.send_hold(send)?;
+        self.held = true;
+        self.owed.extend(releases);
         Ok(sent)
     }
 
-    /// Send every pending release, latest first, on the original connection.
-    fn release_held(&mut self) -> Result<()> {
-        for release in self.pending.iter().rev() {
-            release(self.conn)?;
+    /// Queue every owed release, latest first, for the caller to flush.
+    fn release(&mut self) -> Result<Option<VoidCookie<'a, RustConnection>>> {
+        let mut last = None;
+        while let Some(&(window, mask, event)) = self.owed.last() {
+            last = Some(self.conn.send_event(false, window, mask, event)?);
+            self.owed.pop();
         }
-        Ok(())
-    }
-
-    fn confirmed(&mut self) {
-        self.pending.clear();
+        Ok(last)
     }
 }
 
 impl Drop for Posted<'_> {
     fn drop(&mut self) {
-        if self.pending.is_empty() {
+        if !self.held {
             return;
         }
-        let Some(action) = self.req.abandoned() else {
-            if let Err(error) = self.release_held() {
+        if !self.owed.is_empty() || self.req.abandoned().is_some() {
+            if let Err(error) = self.release() {
                 tracing::warn!("releasing the input of a failed call failed: {error:#}");
             }
+            // Shutting the connection discards what the server has not read.
             settle_synthetic_events(self.conn);
-            return;
-        };
-        let pending = std::mem::take(&mut self.pending);
-        let release = move |conn: &RustConnection| -> Result<()> {
-            for release in pending.iter().rev() {
-                release(conn)?;
-            }
-            Ok(())
-        };
-        if let Err(error) = send_abandoned(action, release) {
-            tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
+        }
+        if let Some(action) = self.req.action {
+            action.end_hold();
         }
     }
 }
@@ -3427,25 +3426,25 @@ pub fn send_click_with_modifiers(
         }
         let target = resolve_click_event_target(&conn, xid, x, y)?;
         let press = target.button(root, button, modifier_state, true);
+        let release = target.button(root, button, modifier_state, false);
         let window = target.window;
-        let release = move |conn: &RustConnection| -> Result<()> {
-            let event = target.button(root, button, modifier_state, false);
-            conn.send_event(false, window, EventMask::BUTTON_PRESS, event)?
-                .check()?;
-            Ok(())
-        };
 
         // The event mask selects recipients independently of the payload type.
         // Select the press client for both payloads so a press-only toolkit
         // binding (such as Tk's <Button-1>) receives one coherent click.
-        posted
-            .press(release, || {
-                conn.send_event(false, window, EventMask::BUTTON_PRESS, press)
-            })?
-            .check()?;
+        let (pressed, _reply) =
+            posted.press([(window, EventMask::BUTTON_PRESS, release.into())], || {
+                let pressed = conn.send_event(false, window, EventMask::BUTTON_PRESS, press)?;
+                // The round trip `check` needs, sent in the same write.
+                let reply = conn.get_input_focus()?;
+                conn.flush()?;
+                Ok((pressed, reply))
+            })?;
+        pressed.check()?;
         req.pause(click_gap());
-        posted.release_held()?;
-        posted.confirmed();
+        if let Some(released) = posted.release()? {
+            released.check()?;
+        }
     }
     settle_synthetic_events(&conn);
     Ok(())
@@ -3649,6 +3648,7 @@ fn type_text_on(
         }
     };
     let client = RefCell::new(TextClient::new(req, conn, target));
+    let mut posted = Posted::new(req, conn);
     x11_text_plan::run_planned_batches(
         batches,
         text.chars().count(),
@@ -3695,20 +3695,14 @@ fn type_text_on(
                         KeyButMask::default()
                     };
                     let press = target.key(root, KEY_PRESS_EVENT, key.keycode, state);
-                    let mut posted = Posted::new(req, conn);
-                    posted.press(
-                        move |conn: &RustConnection| -> Result<()> {
-                            let release = target.key(root, KEY_RELEASE_EVENT, key.keycode, state);
-                            conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
-                            Ok(())
-                        },
-                        || conn.send_event(false, window, EventMask::KEY_PRESS, press),
-                    )?;
-                    conn.flush()?;
+                    let release = target.key(root, KEY_RELEASE_EVENT, key.keycode, state);
+                    posted.press([(window, EventMask::KEY_RELEASE, release.into())], || {
+                        conn.send_event(false, window, EventMask::KEY_PRESS, press)?;
+                        conn.flush()
+                    })?;
                     pause_unless_zero(req, key_pacing.hold());
-                    posted.release_held()?;
+                    posted.release()?;
                     conn.flush()?;
-                    posted.confirmed();
                 }
             }
             client.borrow_mut().borrowed.mark_sent(key.keycode);
@@ -3858,7 +3852,7 @@ fn latch_lock_modifiers(
     locks: u8,
     affect_latches: u8,
     latches: u8,
-) -> Result<x11rb::cookie::VoidCookie<'_, RustConnection>> {
+) -> Result<VoidCookie<'_, RustConnection>> {
     use x11rb::connection::RequestConnection as _;
     use x11rb::protocol::xkb;
     let opcode = conn
@@ -4296,43 +4290,31 @@ fn send_key_to_target(
     // target window.
     let mut remap_guards = Vec::new();
     let modifier_keycodes = modifier_codes(req, &conn, &mut mapping, modifiers, &mut remap_guards)?;
-    let mut posted = Posted::new(req, &conn);
-    let mut state_bits = 0u16;
+    let mut state = KeyButMask::default();
+    let mut presses = Vec::with_capacity(modifiers.len() + 1);
+    let mut releases = Vec::with_capacity(modifiers.len() + 1);
+    let mut chord = |keycode, before, held| {
+        presses.push(target.key(root, KEY_PRESS_EVENT, keycode, before));
+        let release = target.key(root, KEY_RELEASE_EVENT, keycode, held);
+        releases.push((window, EventMask::KEY_RELEASE, release.into()));
+    };
     for (&modifier_keycode, modifier) in modifier_keycodes.iter().zip(modifiers) {
-        let press = target.key(
-            root,
-            KEY_PRESS_EVENT,
-            modifier_keycode,
-            KeyButMask::from(state_bits),
-        );
-        let release_state =
-            KeyButMask::from(state_bits | u16::from(modifiers_to_state(&[*modifier])));
-        posted.press(
-            move |conn: &RustConnection| -> Result<()> {
-                let release = target.key(root, KEY_RELEASE_EVENT, modifier_keycode, release_state);
-                conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
-                Ok(())
-            },
-            || conn.send_event(false, window, EventMask::KEY_PRESS, press),
-        )?;
-        state_bits = u16::from(release_state);
+        let held = state | modifiers_to_state(&[*modifier]);
+        chord(modifier_keycode, state, held);
+        state = held;
     }
-    let state = KeyButMask::from(state_bits);
-    let press = target.key(root, KEY_PRESS_EVENT, keycode, state);
-    posted.press(
-        move |conn: &RustConnection| -> Result<()> {
-            let release = target.key(root, KEY_RELEASE_EVENT, keycode, state);
-            conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
-            Ok(())
-        },
-        || conn.send_event(false, window, EventMask::KEY_PRESS, press),
-    )?;
-    conn.flush()?;
+    chord(keycode, state, state);
+    let mut posted = Posted::new(req, &conn);
+    posted.press(releases, || {
+        for press in presses {
+            conn.send_event(false, window, EventMask::KEY_PRESS, press)?;
+        }
+        conn.flush()
+    })?;
     req.pause(DEFAULT_KEY_GAP);
-    posted.release_held()?;
+    posted.release()?;
     // Deliver releases before closing the connection, even without a key remap.
     conn.get_input_focus()?.reply()?;
-    posted.confirmed();
 
     // If we borrowed a spare keycode for this keysym, give the target client a
     // moment to translate the synthetic event under the temporary mapping before
@@ -4754,11 +4736,8 @@ mod admission_tests {
         assert!(!held(), "the abandoned drag left button 1 held");
     }
 
-    #[test]
-    fn a_background_click_abandoned_after_its_press_still_releases_the_button() {
-        let (_server, display) = private_display();
-        let _display = crate::test_env::x11_display(&display);
-        let (observer, screen) = RustConnection::connect(Some(&display)).unwrap();
+    fn observed_window(display: &str, events: EventMask) -> (RustConnection, Window) {
+        let (observer, screen) = RustConnection::connect(Some(display)).unwrap();
         let root = observer.setup().roots[screen].root;
         let window = observer.generate_id().unwrap();
         observer
@@ -4773,12 +4752,22 @@ mod admission_tests {
                 0,
                 WindowClass::INPUT_OUTPUT,
                 0,
-                &CreateWindowAux::new()
-                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+                &CreateWindowAux::new().event_mask(events),
             )
             .unwrap();
         observer.map_window(window).unwrap();
         observer.get_input_focus().unwrap().reply().unwrap();
+        (observer, window)
+    }
+
+    #[test]
+    fn a_background_click_abandoned_after_its_press_still_releases_the_button() {
+        let (_server, display) = private_display();
+        let _display = crate::test_env::x11_display(&display);
+        let (observer, window) = observed_window(
+            &display,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+        );
 
         let action = action::Action::new(Duration::from_secs(60));
         let clicking = {
@@ -4829,26 +4818,8 @@ mod admission_tests {
     fn a_background_key_abandoned_after_its_press_still_releases_the_key() {
         let (_server, display) = private_display();
         let _display = crate::test_env::x11_display(&display);
-        let (observer, screen) = RustConnection::connect(Some(&display)).unwrap();
-        let root = observer.setup().roots[screen].root;
-        let window = observer.generate_id().unwrap();
-        observer
-            .create_window(
-                0,
-                window,
-                root,
-                0,
-                0,
-                50,
-                50,
-                0,
-                WindowClass::INPUT_OUTPUT,
-                0,
-                &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
-            )
-            .unwrap();
-        observer.map_window(window).unwrap();
-        observer.get_input_focus().unwrap().reply().unwrap();
+        let (observer, window) =
+            observed_window(&display, EventMask::KEY_PRESS | EventMask::KEY_RELEASE);
 
         let action = action::Action::new(Duration::from_secs(60));
         let typing = {
@@ -4896,6 +4867,62 @@ mod admission_tests {
             }
         }
         assert_eq!(releases, presses, "every admitted press needs its release");
+    }
+
+    #[test]
+    fn a_background_release_abandoned_before_its_reply_arrives_once() {
+        let (_server, display) = private_display();
+        let _display = crate::test_env::x11_display(&display);
+        let (observer, window) = observed_window(
+            &display,
+            EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::KEY_PRESS
+                | EventMask::KEY_RELEASE,
+        );
+        let sends: [fn(Request<'_>, u64) -> Result<()>; 3] = [
+            |req, xid| send_click(req, xid, 10, 10, 1, 1),
+            |req, xid| send_key(req, xid, "a", &["ctrl"]),
+            |req, xid| send_type_text_with_delay(req, xid, "ab", 30),
+        ];
+        for send in sends {
+            let action = action::Action::new(Duration::from_secs(60));
+            let sending = {
+                let action = action.clone();
+                std::thread::spawn(move || send(Request::new(&action), u64::from(window)))
+            };
+            let mut held = Vec::new();
+            let mut note = |event| match event {
+                x11rb::protocol::Event::ButtonPress(e) => held.push((e.detail, 1)),
+                x11rb::protocol::Event::ButtonRelease(e) => held.push((e.detail, -1)),
+                x11rb::protocol::Event::KeyPress(e) => held.push((e.detail, 1)),
+                x11rb::protocol::Event::KeyRelease(e) => held.push((e.detail, -1)),
+                _ => {}
+            };
+            note(observer.wait_for_event().unwrap());
+            // The grab keeps the server from reading or answering the call, so
+            // `stop` finds its release written and unanswered.
+            observer.grab_server().unwrap().check().unwrap();
+            sleep(Duration::from_millis(300));
+            action.abandon();
+            sleep(Duration::from_millis(50));
+            observer.ungrab_server().unwrap().check().unwrap();
+            let _ = sending.join().unwrap();
+            sleep(Duration::from_millis(50));
+            observer.get_input_focus().unwrap().reply().unwrap();
+            while let Some(event) = observer.poll_for_event().unwrap() {
+                note(event);
+            }
+            let mut owed = std::collections::BTreeMap::new();
+            for (detail, change) in held {
+                *owed.entry(detail).or_insert(0) += change;
+            }
+            assert!(!owed.is_empty());
+            assert!(
+                owed.values().all(|&owed| owed == 0),
+                "every press needs exactly one release: {owed:?}"
+            );
+        }
     }
 }
 

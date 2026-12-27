@@ -19,25 +19,36 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use cua_driver_core::desktop_state::Dispatch;
 
 /// One tool call: its deadline, whether its caller stopped waiting, and
 /// the desktop lease of the task that started it.
 pub struct Action {
     deadline: Instant,
-    phase: Mutex<ActionPhase>,
+    phase: Mutex<Phase>,
     /// Held across each admitted send, so [`Action::abandon`] can wait for
     /// one under way after shutting the fenced sockets under `phase`.
     sending: Mutex<()>,
     watch: Dispatch,
 }
 
-enum ActionPhase {
-    /// The caller is waiting; these sockets are shut if it stops.
-    Active(Vec<OwnedFd>),
-    /// The caller stopped waiting and every fenced socket is shut.
-    Abandoned,
+#[derive(Default)]
+struct Phase {
+    /// The caller stopped waiting.
+    abandoned: bool,
+    /// A press is down whose release needs the fenced sockets, so abandoning
+    /// leaves shutting them to [`Action::end_hold`].
+    holding: bool,
+    fenced: Vec<OwnedFd>,
+}
+
+impl Phase {
+    fn shut_abandoned(&mut self) {
+        if self.abandoned && !self.holding {
+            self.fenced.drain(..).for_each(|socket| shut_down(&socket));
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -50,7 +61,7 @@ impl Action {
     pub fn new(budget: Duration) -> Arc<Self> {
         Arc::new(Self {
             deadline: Instant::now() + budget,
-            phase: Mutex::new(ActionPhase::Active(Vec::new())),
+            phase: Mutex::default(),
             sending: Mutex::new(()),
             watch: Dispatch::current(),
         })
@@ -72,13 +83,32 @@ impl Action {
         })?
     }
 
+    /// [`Action::admit`] a press whose release must follow on the same
+    /// socket: abandoning still refuses every later send, but the fenced
+    /// sockets stay open until [`Action::end_hold`]. `send` must flush, since
+    /// what it leaves queued could go out after the caller stopped waiting.
+    pub(super) fn admit_hold<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
+        self.admit(|| {
+            let mut phase = lock(&self.phase);
+            phase.holding = !phase.abandoned;
+            let holding = phase.holding;
+            drop(phase);
+            holding.then(send)
+        })?
+        .ok_or_else(out_of_time)
+    }
+
+    /// The releases are out: shut the fenced sockets if the caller left.
+    pub(super) fn end_hold(&self) {
+        let mut phase = lock(&self.phase);
+        phase.holding = false;
+        phase.shut_abandoned();
+    }
+
     fn queue<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
         let _sending = lock(&self.sending);
         if self.is_abandoned() || Instant::now() >= self.deadline {
-            bail!(
-                "{}: the call ran out of time, so no further input was sent",
-                super::foreground::CODE_TIMEOUT
-            );
+            return Err(out_of_time());
         }
         self.watch.check()?;
         Ok(send())
@@ -87,27 +117,25 @@ impl Action {
     /// The caller stopped waiting: refuse every later [`Action::admit`].
     pub fn abandon(&self) {
         let mut phase = lock(&self.phase);
-        if let ActionPhase::Active(fenced) = &*phase {
-            fenced.iter().for_each(shut_down);
-        }
-        *phase = ActionPhase::Abandoned;
+        phase.abandoned = true;
+        phase.shut_abandoned();
         drop(phase);
         drop(lock(&self.sending));
     }
 
-    /// Whether the caller stopped waiting, so fenced sockets are shut.
+    /// Whether the caller stopped waiting, so fenced sockets are shut unless
+    /// a press is held.
     pub fn is_abandoned(&self) -> bool {
-        matches!(*lock(&self.phase), ActionPhase::Abandoned)
+        lock(&self.phase).abandoned
     }
 
     /// Shut `socket` down once this action is abandoned, before waiting for a
     /// send under way, so nothing queued on it is written later.
     pub fn fence(&self, socket: impl AsFd) -> std::io::Result<()> {
         let socket = socket.as_fd().try_clone_to_owned()?;
-        match &mut *lock(&self.phase) {
-            ActionPhase::Active(fenced) => fenced.push(socket),
-            ActionPhase::Abandoned => shut_down(&socket),
-        }
+        let mut phase = lock(&self.phase);
+        phase.fenced.push(socket);
+        phase.shut_abandoned();
         Ok(())
     }
 
@@ -117,6 +145,13 @@ impl Action {
     pub fn abandon_on_drop(self: &Arc<Self>) -> AbandonOnDrop {
         AbandonOnDrop(self.clone())
     }
+}
+
+fn out_of_time() -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}: the call ran out of time, so no further input was sent",
+        super::foreground::CODE_TIMEOUT
+    )
 }
 
 fn shut_down(socket: &OwnedFd) {
@@ -164,6 +199,17 @@ impl<'a> Request<'a> {
         send: impl FnOnce() -> Result<T, E>,
     ) -> Result<T> {
         self.admit(send)?.map_err(Into::into)
+    }
+
+    /// Send and flush a press; see [`Action::admit_hold`].
+    pub(super) fn send_hold<T, E: Into<anyhow::Error>>(
+        self,
+        send: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T> {
+        match self.action {
+            Some(action) => action.admit_hold(send)?.map_err(Into::into),
+            None => self.send(send),
+        }
     }
 
     /// Activation precedes target confirmation but is still cancellable.
@@ -408,6 +454,28 @@ mod tests {
             assert!(socket.write_all(b"late").is_err());
             abandoner.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_held_press_keeps_its_socket_until_its_release_is_out() {
+        use std::io::{Read, Write};
+        let (mut socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let action = Action::new(Duration::from_secs(60));
+        action.fence(&socket).unwrap();
+        action
+            .admit_hold(|| socket.write_all(b"press "))
+            .unwrap()
+            .unwrap();
+        action.abandon();
+        action
+            .admit_hold(|| panic!("pressed after abandon"))
+            .unwrap_err();
+        socket.write_all(b"release").unwrap();
+        action.end_hold();
+        assert!(socket.write_all(b"late").is_err());
+        let mut sent = String::new();
+        peer.read_to_string(&mut sent).unwrap();
+        assert_eq!(sent, "press release");
     }
 
     #[test]

@@ -1037,7 +1037,14 @@ impl Relay {
 
     /// Revokes account user `user` on machine `id` (it had role rank
     /// `before`, now `now`): cuts its streams and refuses its older tickets.
-    pub(crate) fn revoke_user(&self, id: &str, user: &str, before: u8, now: Option<u8>, at: u64) {
+    pub(crate) fn revoke_user(
+        &self,
+        id: &str,
+        user: &str,
+        before: u8,
+        now: Option<u8>,
+        at: crate::grants::Stamp,
+    ) {
         self.grants.revoke(id, user, before, now, at);
         if let Some(m) = self.machine(id) {
             m.cut_user(user);
@@ -3093,8 +3100,8 @@ pub(crate) struct Authorized {
     /// The account a machine-minted ticket was issued to, when the request
     /// carries one instead: its streams are cut with that account's.
     pub(crate) ticket_user: Option<String>,
-    /// When the request was authorized (ms).
-    pub(crate) at: u64,
+    /// When the request was authorized.
+    pub(crate) at: crate::grants::Stamp,
 }
 
 /// A machine nobody owns or shares, standing in for an id that does not exist
@@ -3940,7 +3947,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let mut identity = None;
     let mut phone_call = false;
     let mut ticket_user = None;
-    let mut authorized_at = 0;
+    let mut authorized_at = crate::grants::Stamp::default();
     let mut grace = false;
     if public_share {
         // Anonymous by design: no identity, no assertion.

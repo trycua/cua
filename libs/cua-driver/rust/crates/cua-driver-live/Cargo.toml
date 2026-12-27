@@ -1,0 +1,50 @@
+[package]
+name = "cua-driver-live"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "MCP surfaces of Cua Driver: the live app surface and the full tool registry"
+
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+cua-driver-core = { path = "../cua-driver-core" }
+cua-driver-contract = { path = "../cua-driver-contract" }
+cua-driver-sdk = { path = "../cua-driver-sdk" }
+cursor-overlay = { path = "../cursor-overlay" }
+async-trait = "0.1"
+base64 = { workspace = true }
+uuid = { workspace = true }
+ring = "0.17"
+sha2 = { workspace = true }
+image = { workspace = true }
+# Use image's existing decoder on a borrowed JPEG header in the frame worker.
+zune-jpeg = "0.5.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+platform-macos = { path = "../platform-macos" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+platform-windows = { path = "../platform-windows" }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+platform-linux = { path = "../platform-linux" }
+
+[features]
+default = []
+# Opt-in display-only frame push, structural interrupts and direct cursor
+# motion. The live core and its MCP surfaces ship in the default build.
+experimental-realtime = []
+
+[dev-dependencies]
+jsonschema = { version = "0.46", default-features = false }
+tempfile = "3"

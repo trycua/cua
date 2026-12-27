@@ -88,6 +88,7 @@ LANES = {
             r"\.github/scripts/cua-driver-mcp-compat/",
             *(DRIVER + f"crates/{c}/" for c in DRIVER_COMMON),
             DRIVER + "crates/cua-driver/",
+            DRIVER + "crates/cua-driver-live/",
             DRIVER + "crates/cua-driver-bindgen/",
             DRIVER + "crates/cua-driver-testkit/",
         ),

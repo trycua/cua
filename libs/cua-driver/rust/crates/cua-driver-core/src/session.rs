@@ -44,23 +44,11 @@ impl SessionCleanupReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionDeclaration {
-    StartSession,
-    ImplicitFirstAction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEndReason {
     Explicit,
     IdleTimeout,
     ProcessExit,
     Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaptureModality {
-    Window,
-    Desktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,71 +106,7 @@ pub fn infer_transport_metadata(owner: &str) -> (SessionTransport, SessionClient
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionStartObservation {
-    pub declaration: SessionDeclaration,
-    pub revived: bool,
-    pub transport: SessionTransport,
-    pub client_kind: SessionClientKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionObservationState {
-    pub ended: bool,
-}
-
-/// Platform-neutral, content-free cursor state captured immediately before a
-/// session's platform cleanup hooks remove the underlying cursor entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CursorOutcomeObservation {
-    pub observed: bool,
-    pub enabled: bool,
-    /// True only when the platform render state currently reports visible
-    /// pixels for this exact session cursor.
-    pub visible: bool,
-    pub active_cursor_count: usize,
-}
-
-/// Describe one session's cursor. An unobserved cursor is neither on nor shown.
-pub fn bounded_cursor_outcome(
-    observed: bool,
-    enabled: bool,
-    visible: bool,
-    active_cursor_count: usize,
-) -> CursorOutcomeObservation {
-    CursorOutcomeObservation {
-        observed,
-        enabled: observed && enabled,
-        visible: observed && enabled && visible,
-        active_cursor_count,
-    }
-}
-
-/// Process-local sink for bounded session telemetry.
-///
-/// `session_id` is supplied only so an observer can update private in-memory
-/// state. Implementations must never serialize, hash, log, or otherwise export
-/// it. The observation structs and completion outcome contain the complete
-/// allowlisted telemetry boundary.
-pub trait SessionObserver: Send + Sync + 'static {
-    fn on_session_started(&self, session_id: &str, observation: SessionStartObservation);
-    fn on_tool_completed(
-        &self,
-        session_id: &str,
-        transport: SessionTransport,
-        computer_action: bool,
-        capture_modality: Option<CaptureModality>,
-        outcome: &crate::server::ToolCompletionObservation,
-    );
-    fn on_session_ended(
-        &self,
-        session_id: &str,
-        reason: SessionEndReason,
-        cursor: Option<CursorOutcomeObservation>,
-    );
-}
-
-type CursorOutcomeReader = Arc<dyn Fn(&str) -> CursorOutcomeObservation + Send + Sync>;
+type CursorVisibility = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type RecordingStateReader = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type ReviveHook = Arc<dyn Fn(&str) + Send + Sync>;
 type EndCallback = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -197,7 +121,7 @@ struct EndHook {
 
 /// A process-wide callback a platform or runtime registered.
 enum SessionHook {
-    CursorOutcome(CursorOutcomeReader),
+    CursorVisible(CursorVisibility),
     RecordingState(RecordingStateReader),
     End(EndHook),
     Revive(ReviveHook),
@@ -229,40 +153,24 @@ impl Drop for HookRegistration {
     }
 }
 
-/// Install the process's telemetry sink. The first one stays.
-pub fn set_session_observer(observer: Arc<dyn SessionObserver>) -> bool {
-    let mut table = sessions();
-    let first = table.observer.is_none();
-    if first {
-        table.observer = Some(observer);
-    }
-    first
-}
-
-fn observer() -> Option<Arc<dyn SessionObserver>> {
-    sessions().observer.clone()
-}
-
-/// Register the platform's bounded cursor-state reader. The raw session key is
-/// used only for the synchronous process-local lookup; the callback returns a
-/// struct that cannot contain raw cursor values.
-pub fn register_scoped_cursor_outcome_reader(reader: CursorOutcomeReader) -> HookRegistration {
-    HookRegistration::add(SessionHook::CursorOutcome(reader))
+/// Register how the platform tells whether a session's cursor is on screen.
+pub fn register_scoped_cursor_visibility(reader: CursorVisibility) -> HookRegistration {
+    HookRegistration::add(SessionHook::CursorVisible(reader))
 }
 
 pub fn register_scoped_recording_state_reader(reader: RecordingStateReader) -> HookRegistration {
     HookRegistration::add(SessionHook::RecordingState(reader))
 }
 
-fn cursor_readers() -> Vec<CursorOutcomeReader> {
+fn cursor_readers() -> Vec<CursorVisibility> {
     sessions().hooks(|hook| match hook {
-        SessionHook::CursorOutcome(reader) => Some(reader.clone()),
+        SessionHook::CursorVisible(reader) => Some(reader.clone()),
         _ => None,
     })
 }
 
 pub fn cursor_visible(session_id: &str) -> bool {
-    cursor_readers().iter().any(|read| read(session_id).visible)
+    cursor_readers().iter().any(|visible| visible(session_id))
 }
 
 pub fn recording_active(session_id: &str) -> bool {
@@ -343,30 +251,6 @@ fn run_revive_hooks(table: MutexGuard<'static, SessionTable>, ids: &[impl AsRef<
         }
     }
     revival
-}
-
-/// Private per-call context. The raw caller session id never crosses into a
-/// serialized observation; it is retained only until the bounded completion
-/// callback updates the process-local aggregate.
-pub struct SessionToolContext {
-    session_id: String,
-    transport: SessionTransport,
-    computer_action: bool,
-    capture_modality: Option<CaptureModality>,
-}
-
-impl SessionToolContext {
-    pub fn complete(self, outcome: &crate::server::ToolCompletionObservation) {
-        if let Some(observer) = observer() {
-            observer.on_tool_completed(
-                &self.session_id,
-                self.transport,
-                self.computer_action,
-                self.capture_modality,
-                outcome,
-            );
-        }
-    }
 }
 
 /// Identity of one lifecycle episode. Every new episode of a session id,
@@ -506,7 +390,6 @@ pub(crate) struct SessionTable {
     /// In-memory startup and live runtime grants (never persisted to disk).
     pub(crate) grants: crate::authorization::GrantStore,
     hooks: Vec<(u64, SessionHook)>,
-    observer: Option<Arc<dyn SessionObserver>>,
     /// Revive hooks are running; see [`settled_sessions`].
     pub(crate) reviving: bool,
     /// The last id given to an episode or a hook.
@@ -1226,111 +1109,6 @@ pub(crate) fn public_session_label(session_id: &str) -> &str {
     split_runtime_id(session_id).map_or(session_id, |(_, label)| label)
 }
 
-/// Begin bounded observation for a known tool call carrying a public,
-/// caller-declared `session`. Reserved `_session_id` fallbacks and anonymous
-/// identities are deliberately ignored.
-pub fn begin_tool_call(
-    tool_name: &str,
-    args: &serde_json::Value,
-    known_tool: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-) -> Option<SessionToolContext> {
-    begin_tool_call_with_state(tool_name, args, known_tool, transport, client_kind, None)
-}
-
-/// Begin observation with a runtime-owner-provided view of session
-/// state. Runtime owners use this seam because their mutable scope and
-/// tombstone state is keyed by a private runtime generation, while telemetry
-/// must continue to report the caller's stable public session label.
-pub fn begin_tool_call_with_state(
-    tool_name: &str,
-    args: &serde_json::Value,
-    known_tool: bool,
-    transport: SessionTransport,
-    client_kind: SessionClientKind,
-    observed_state: Option<SessionObservationState>,
-) -> Option<SessionToolContext> {
-    if !known_tool {
-        return None;
-    }
-    let session_id = ["session", "_session_id"].into_iter().find_map(|key| {
-        args.get(key)
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| is_trackable(id))
-    })?;
-    let is_start = tool_name == "start_session";
-    let is_end = tool_name == "end_session";
-    let ended = observed_state
-        .map(|state| state.ended)
-        .unwrap_or_else(|| is_session_ended(session_id));
-    let revived = is_start && ended;
-    if ended && !is_start {
-        return None;
-    }
-
-    let capture_modality = capture_modality_for(tool_name, args);
-    let observer = observer();
-    if !is_end {
-        if let Some(observer) = &observer {
-            observer.on_session_started(
-                session_id,
-                SessionStartObservation {
-                    declaration: if is_start {
-                        SessionDeclaration::StartSession
-                    } else {
-                        SessionDeclaration::ImplicitFirstAction
-                    },
-                    revived,
-                    transport,
-                    client_kind,
-                },
-            );
-        }
-    }
-
-    observer.map(|_| SessionToolContext {
-        session_id: session_id.to_owned(),
-        transport,
-        computer_action: crate::server::is_computer_action(tool_name),
-        capture_modality,
-    })
-}
-
-fn capture_modality_for(tool_name: &str, args: &serde_json::Value) -> Option<CaptureModality> {
-    if let Some(kind) = args
-        .get("target")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|target| target.get("kind"))
-        .and_then(serde_json::Value::as_str)
-    {
-        return match kind {
-            "window" => Some(CaptureModality::Window),
-            "desktop" => Some(CaptureModality::Desktop),
-            _ => None,
-        };
-    }
-    if let Some(scope) = args.get("scope").and_then(serde_json::Value::as_str) {
-        return match scope {
-            "window" => Some(CaptureModality::Window),
-            "desktop" => Some(CaptureModality::Desktop),
-            _ => None,
-        };
-    }
-    if args.get("pid").is_some_and(serde_json::Value::is_number)
-        || args
-            .get("window_id")
-            .is_some_and(serde_json::Value::is_number)
-    {
-        return Some(CaptureModality::Window);
-    }
-    match tool_name {
-        "get_window_state" => Some(CaptureModality::Window),
-        "get_desktop_state" => Some(CaptureModality::Desktop),
-        _ => None,
-    }
-}
-
 /// One request to end a session.
 #[derive(Clone, Copy)]
 struct End<'a> {
@@ -1560,32 +1338,16 @@ pub fn session_cleanup_status(session_id: &str) -> SessionCleanupReport {
 }
 
 /// End a session if [`mark_session_ended`] lets it end now, then run its
-/// cleanup and report it. The first end reads the cursor before the hooks
-/// remove it; a later one only retries hooks that have not succeeded.
+/// cleanup. A later end only retries hooks that have not succeeded.
 fn finish_session_end(session_id: &str, end: End<'_>) -> EndTransition {
     let transition = mark_session_ended(session_id, end);
-    if transition == EndTransition::StillLive {
-        return transition;
-    }
-    let observer = observer()
-        .filter(|_| transition == EndTransition::First && end.reason != SessionEndReason::Unknown);
-    let cursors = observer.as_ref().map_or_else(Vec::new, |_| {
-        let readers = cursor_readers();
-        readers.iter().map(|read| read(session_id)).collect()
-    });
-    let _ = retry_session_cleanup(session_id);
-    if let Some(observer) = observer {
-        let cursor = cursors.iter().find(|seen| seen.observed);
-        observer.on_session_ended(
-            public_session_label(session_id),
-            end.reason,
-            cursor.or(cursors.first()).copied(),
-        );
+    if transition != EndTransition::StillLive {
+        let _ = retry_session_cleanup(session_id);
     }
     transition
 }
 
-/// End a session for a reason nobody gave, so no telemetry reports it. Returns
+/// End a session for a reason nobody gave. Returns
 /// `true` only for the first end of the episode.
 pub fn fire_session_end(session_id: &str) -> bool {
     finish_session_end(session_id, End::because(SessionEndReason::Unknown)) == EndTransition::First
@@ -1824,9 +1586,8 @@ pub fn evict_idle_with_prefix(ttl: Duration, prefix: &str) -> Vec<String> {
 #[doc(hidden)]
 pub fn release_process_state_for_shutdown() {
     let mut table = sessions();
-    // Ids stay monotonic for the life of the process, and so does its observer.
+    // Ids stay monotonic for the life of the process.
     let kept = SessionTable {
-        observer: table.observer.clone(),
         last_id: table.last_id,
         grants: crate::authorization::GrantStore {
             startup_configured: table.grants.startup_configured,
@@ -1844,7 +1605,7 @@ pub fn release_process_state_for_shutdown() {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier, Mutex, OnceLock};
+    use std::sync::{Arc, Barrier, Mutex};
 
     /// One stdio call by `owner`, unnamed when it uses its own id.
     fn begin(sid: &str, owner: &str) -> Result<CallLease, DispatchRefusal> {
@@ -1957,41 +1718,6 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct ProbeObserver {
-        starts: Mutex<Vec<(String, SessionStartObservation)>>,
-        ends: Mutex<Vec<(String, SessionEndReason, Option<CursorOutcomeObservation>)>>,
-    }
-
-    impl SessionObserver for ProbeObserver {
-        fn on_session_started(&self, id: &str, observation: SessionStartObservation) {
-            self.starts
-                .lock()
-                .unwrap()
-                .push((id.to_owned(), observation));
-        }
-        fn on_tool_completed(
-            &self,
-            _: &str,
-            _: SessionTransport,
-            _: bool,
-            _: Option<CaptureModality>,
-            _: &crate::server::ToolCompletionObservation,
-        ) {
-        }
-        fn on_session_ended(
-            &self,
-            id: &str,
-            reason: SessionEndReason,
-            cursor: Option<CursorOutcomeObservation>,
-        ) {
-            self.ends
-                .lock()
-                .unwrap()
-                .push((id.to_owned(), reason, cursor));
-        }
-    }
-
     /// One completed session-requiring call by the session's own transport.
     fn use_session(session_id: &str) -> Result<(), DispatchRefusal> {
         begin_session_dispatch(
@@ -2003,17 +1729,6 @@ mod tests {
             SessionClientKind::Direct,
         )
         .map(drop)
-    }
-
-    fn probe_observer() -> Arc<ProbeObserver> {
-        static PROBE: OnceLock<Arc<ProbeObserver>> = OnceLock::new();
-        PROBE
-            .get_or_init(|| {
-                let probe = Arc::new(ProbeObserver::default());
-                let _ = set_session_observer(probe.clone());
-                probe
-            })
-            .clone()
     }
 
     #[test]
@@ -2146,16 +1861,6 @@ mod tests {
         // Neither shows up under a zero-TTL sweep (they were never inserted).
         let evicted = evict_idle_with_prefix(Duration::ZERO, "test-anonymous-never-matches");
         assert!(!evicted.iter().any(|s| s == "default" || s.is_empty()));
-    }
-
-    #[test]
-    fn an_unobserved_cursor_is_neither_enabled_nor_visible() {
-        let seen = bounded_cursor_outcome(true, true, true, 7);
-        assert!(seen.enabled && seen.visible);
-        assert_eq!(seen.active_cursor_count, 7);
-        assert!(!bounded_cursor_outcome(true, false, true, 1).visible);
-        let unknown = bounded_cursor_outcome(false, true, true, 0);
-        assert!(!unknown.enabled && !unknown.visible);
     }
 
     #[test]
@@ -3117,38 +2822,6 @@ mod tests {
         end_session(sid);
     }
 
-    #[test]
-    fn a_revival_during_a_slow_end_stays_active() {
-        let sid = "__cua_runtime_slow-end:named";
-        let owner = "slow-end-owner";
-        let start = || start(sid, owner);
-        start().unwrap();
-        // An end reads the cursor only for an observer.
-        let _ = probe_observer();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Mutex::new(release_rx);
-        let reader = register_scoped_cursor_outcome_reader(Arc::new(move |id| {
-            if id == sid {
-                entered_tx.send(()).unwrap();
-                release_rx.lock().unwrap().recv().unwrap();
-            }
-            bounded_cursor_outcome(false, false, false, 0)
-        }));
-
-        let end = std::thread::spawn(|| end_session(sid));
-        entered_rx.recv().unwrap();
-        // The end is waiting on a cursor reader; a revival in that window
-        // runs the cleanup itself before activating the new episode.
-        assert_eq!(start(), Ok(true));
-        release_tx.send(()).unwrap();
-        end.join().unwrap();
-
-        assert!(has_session_activity(sid));
-        drop(reader);
-        end_session(sid);
-    }
-
     /// An end that finds a call in flight waits for it instead of running
     /// cleanup under it.
     #[test]
@@ -3282,176 +2955,6 @@ mod tests {
         // The anonymous fallback is never tracked, so there is nothing to revive.
         assert!(!revive_session("default"));
         assert!(!revive_session(""));
-    }
-
-    #[test]
-    fn tool_context_accepts_trusted_implicit_session_and_uses_fixed_action_classes() {
-        let _ = probe_observer();
-        assert!(begin_tool_call(
-            "click",
-            &serde_json::json!({"_session_id": "private-fallback"}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .is_some());
-        assert!(begin_tool_call(
-            "click",
-            &serde_json::json!({"session": "default"}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .is_none());
-
-        let pointer = begin_tool_call(
-            "click",
-            &serde_json::json!({"session": "test-action-pointer-AB12"}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        assert!(pointer.computer_action);
-
-        let page_write = begin_tool_call(
-            "browser_cdp",
-            &serde_json::json!({
-                "session": "test-action-page-write-CD34",
-                "method": "Input.insertText",
-                "params": {"text": "not retained"}
-            }),
-            true,
-            SessionTransport::McpHttp,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        assert!(page_write.computer_action);
-        assert!(!format!("{}", page_write.computer_action).contains("not retained"));
-
-        let state_read = begin_tool_call(
-            "get_window_state",
-            &serde_json::json!({"session": "test-action-read-GH78"}),
-            true,
-            SessionTransport::Daemon,
-            SessionClientKind::Direct,
-        )
-        .unwrap();
-        assert!(!state_read.computer_action);
-
-        assert_eq!(
-            capture_modality_for(
-                "click",
-                &serde_json::json!({
-                    "target": {"kind": "window", "pid": 7, "window_id": 9}
-                }),
-            ),
-            Some(CaptureModality::Window)
-        );
-        assert_eq!(
-            capture_modality_for(
-                "click",
-                &serde_json::json!({
-                    "target": {"kind": "desktop", "display_id": "primary"}
-                }),
-            ),
-            Some(CaptureModality::Desktop)
-        );
-    }
-
-    #[test]
-    fn observer_distinguishes_explicit_idle_revival_and_control_cleanup() {
-        let probe = probe_observer();
-        let _reader = register_scoped_cursor_outcome_reader(Arc::new(|_| {
-            bounded_cursor_outcome(true, true, true, 2)
-        }));
-        let explicit = "test-observer-explicit-IJ90";
-        begin_tool_call(
-            "start_session",
-            &serde_json::json!({"session": explicit}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        end_session(explicit);
-
-        let idle = "test-observer-idle-KL12";
-        begin_tool_call(
-            "click",
-            &serde_json::json!({"session": idle}),
-            true,
-            SessionTransport::McpHttp,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        finish_session_end(idle, End::because(SessionEndReason::IdleTimeout));
-
-        let revived = "test-observer-revived-MN34";
-        use_session(revived).unwrap();
-        end_session(revived);
-        begin_tool_call(
-            "start_session",
-            &serde_json::json!({"session": revived}),
-            true,
-            SessionTransport::Daemon,
-            SessionClientKind::PythonSdk,
-        )
-        .unwrap();
-
-        let control = "test-observer-control-OP56";
-        begin_tool_call(
-            "click",
-            &serde_json::json!({"session": control}),
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        fire_session_end(control);
-
-        let runtime_owned = "test-observer-runtime-owned-QR78";
-        begin_tool_call_with_state(
-            "click",
-            &serde_json::json!({"session": runtime_owned}),
-            true,
-            SessionTransport::Daemon,
-            SessionClientKind::Direct,
-            Some(SessionObservationState { ended: false }),
-        )
-        .unwrap();
-
-        let starts = probe.starts.lock().unwrap();
-        assert!(starts.iter().any(|(id, observation)| {
-            id == explicit
-                && observation.declaration == SessionDeclaration::StartSession
-                && !observation.revived
-                && observation.client_kind == SessionClientKind::Mcp
-        }));
-        assert!(starts.iter().any(|(id, observation)| {
-            id == idle
-                && observation.declaration == SessionDeclaration::ImplicitFirstAction
-                && observation.transport == SessionTransport::McpHttp
-        }));
-        assert!(starts
-            .iter()
-            .any(|(id, observation)| id == revived && observation.revived));
-        assert!(starts.iter().any(|(id, observation)| {
-            id == runtime_owned
-                && observation.declaration == SessionDeclaration::ImplicitFirstAction
-        }));
-        drop(starts);
-
-        let ends = probe.ends.lock().unwrap();
-        assert!(ends.iter().any(|(id, reason, cursor)| {
-            id == explicit
-                && *reason == SessionEndReason::Explicit
-                && cursor.is_some_and(|value| value.visible && value.active_cursor_count == 2)
-        }));
-        assert!(ends
-            .iter()
-            .any(|(id, reason, _)| { id == idle && *reason == SessionEndReason::IdleTimeout }));
-        assert!(!ends.iter().any(|(id, _, _)| id == control));
     }
 
     /// cua-spacesd's `/mcp` ends a run by its public transport id, while the

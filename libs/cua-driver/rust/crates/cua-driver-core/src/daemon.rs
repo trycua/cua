@@ -114,11 +114,10 @@ pub struct DaemonResponse {
 }
 
 impl DaemonRequest {
-    /// Asks a daemon who it is: the smallest exchange that proves one serves
-    /// the socket.
-    pub fn metadata() -> Self {
+    /// A bare request; set further fields with struct update syntax.
+    pub fn new(method: impl Into<String>) -> Self {
         Self {
-            method: "metadata".into(),
+            method: method.into(),
             name: None,
             args: None,
             session_id: None,
@@ -127,17 +126,25 @@ impl DaemonRequest {
         }
     }
 
+    /// Asks a daemon who it is: the smallest exchange that proves one serves
+    /// the socket.
+    pub fn metadata() -> Self {
+        Self::new("metadata")
+    }
+
+    /// An operator command answered by the daemon itself, without a session.
+    pub fn direct(method: impl Into<String>, args: Option<serde_json::Value>) -> Self {
+        Self {
+            args,
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            ..Self::new(method)
+        }
+    }
+
     /// Asks a daemon for its read-only, content-free authorization state
     /// (including permission mode and active launch grants).
     pub fn authorization_status() -> Self {
-        Self {
-            method: "authorization_status".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: Some(ToolObservationOrigin::Direct),
-            client_kind: None,
-        }
+        Self::direct("authorization_status", None)
     }
 }
 
@@ -194,14 +201,7 @@ pub fn is_daemon_listening(socket_path: &str) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let request = DaemonRequest {
-            method: "list".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
+        let request = DaemonRequest::new("list");
         send_request(socket_path, &request)
             .ok()
             .is_some_and(|response| response.ok)
@@ -494,14 +494,7 @@ mod tests {
             let _ = released.recv();
         });
 
-        let request = DaemonRequest {
-            method: "metadata".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
+        let request = DaemonRequest::new("metadata");
         let error = super::exchange(path.to_str().unwrap(), &request, Duration::from_millis(300))
             .unwrap_err();
         assert_eq!(
@@ -537,14 +530,7 @@ mod tests {
 
         let reply_deadline = Duration::from_millis(300);
         let error = tokio::task::spawn_blocking(move || {
-            let request = DaemonRequest {
-                method: "metadata".into(),
-                name: None,
-                args: None,
-                session_id: None,
-                observation_origin: None,
-                client_kind: None,
-            };
+            let request = DaemonRequest::new("metadata");
             super::exchange(&name, &request, reply_deadline).unwrap_err()
         })
         .await

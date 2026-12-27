@@ -15,7 +15,7 @@ use cua_driver_core::{
 };
 use serde_json::json;
 
-use crate::{CursorRegistry, OverlayCommand, DEFAULT_CURSOR_KEY, OVERLAY};
+use crate::{CursorRegistry, OverlayCommand, OVERLAY};
 
 /// The live cursor controls of one tool runtime.
 pub struct SessionCursors {
@@ -29,18 +29,8 @@ pub struct SessionCursors {
 /// tears down its own sessions.
 pub fn bind_sessions(tools: &mut ToolRegistry, registry: Arc<CursorRegistry>) {
     let records = registry.clone();
-    tools.retain_hook(session::register_scoped_cursor_outcome_reader(Arc::new(
-        move |id| {
-            let record = records.get(id);
-            let sessions = records.sessions();
-            let count = sessions.iter().filter(|s| *s != DEFAULT_CURSOR_KEY).count();
-            session::bounded_cursor_outcome(
-                record.is_some(),
-                record.is_some_and(|record| record.enabled),
-                OVERLAY.is_visible(id),
-                count.max(1),
-            )
-        },
+    tools.retain_hook(session::register_scoped_cursor_visibility(Arc::new(
+        move |id| records.get(id).is_some_and(|record| record.enabled) && OVERLAY.is_visible(id),
     )));
     let records = registry.clone();
     tools.retain_hook(session::register_scoped_session_end_hook(move |id| {

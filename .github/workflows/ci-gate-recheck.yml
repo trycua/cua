@@ -62,7 +62,6 @@ on:
       - "CI: cua-spacesd"
       - "CI: cua-driver distro-compat matrix"
       - "CI: Driver Linux dependency bootstrap"
-      - "CI: Driver MCP candidate"
       - "CI: elastic pool"
       - "CI: flaky quarantine"
       - "CI: Hyprland plugin unit and mock"

@@ -279,7 +279,7 @@ def main():
             location.mkdir()
             env[name] = str(location)
         env.update(CUA_DRIVER_RS_KEEP_VERSIONS="0", CUA_DRIVER_RS_TELEMETRY_ENABLED="false",
-                   CUA_DRIVER_RS_UPDATE_CHECK="false", CUA_TELEMETRY_ENABLED="false")
+                   CUA_TELEMETRY_ENABLED="false")
         save(evidence, "installer-boundaries.json", {
             "task_directory": str(task), "home_reassigned": False,
             "active_cleanup_targets": [str(task / "staging"), str(task / "package/packages"), str(task / "bin")],

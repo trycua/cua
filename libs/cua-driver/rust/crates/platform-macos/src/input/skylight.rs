@@ -1182,7 +1182,7 @@ fn find_window_order_op(below_window: u32) -> i32 {
 /// skipping click-through windows.
 ///
 /// Used when AppKit's public `windowNumberAtPoint:belowWindowWithWindowNumber:`
-/// cannot run (for example `--no-overlay`, `mcp --live`, direct CLI/MCP, or SDK
+/// cannot run (for example `--no-overlay`, direct MCP, or SDK
 /// embedders without `NSApp` or a pumped main queue). Returns `None` on
 /// non-finite coordinates, missing SPI/connection, error status, or no hit.
 pub(crate) fn window_at_point_below(x: f64, y: f64, below_window: u32) -> Option<u32> {

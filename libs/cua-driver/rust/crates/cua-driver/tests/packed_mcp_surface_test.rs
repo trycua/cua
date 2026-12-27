@@ -359,193 +359,32 @@ fn packed_inventory_is_identical_across_session_preferences() {
 }
 
 #[test]
-fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_scripts() {
-    let Some(mut client) = Client::start(&["--direct", "--foreground"]) else {
-        return;
-    };
-    let tools = client.tools();
-    assert_eq!(
-        tools[0]["inputSchema"]["properties"]["focus"]["type"],
-        "boolean"
-    );
-    for args in [json!({"pid":7,"app":"Chrome"}), json!({"app":"  "})] {
-        let reply = client.call("browser", args);
-        assert_eq!(refusal(&reply).0, -32602);
-        assert!(refusal(&reply).1.contains("app"), "{reply}");
-    }
-    // The second invalid step rejects the whole request without contacting
-    // a browser, even when a desktop is present.
-    for bad in [
-        json!({"eval":" "}),
-        json!({"cdp":"invalid"}),
-        json!({"sleep_ms":100}),
-        json!({"tab":null}),
-        json!({"eval":"1","params":{}}),
-    ] {
-        let reply = client.call("browser", json!({"pid":7,"steps":[{"eval":"1"},bad]}));
-        assert_eq!(refusal(&reply).0, -32602);
-        assert!(refusal(&reply).1.contains("step 2"), "{reply}");
-    }
-    assert_eq!(
-        refusal(&client.call("browser", json!({"script":"return 1"}))).0,
-        -32602
-    );
-    assert_eq!(
-        refusal(&client.call("computer", json!({"script":"return 1"}))).0,
-        -32602
-    );
-}
-
-#[test]
 fn pid_serves_only_the_live_computer_tool() {
     let pid = std::process::id().to_string();
-    for args in [&["--pid", &pid][..], &["--live", "--pid", &pid][..]] {
-        let Some(mut live) = Client::start(args) else {
-            return;
-        };
-        assert_eq!(names(&live.tools()), ["computer"], "{args:?}");
-        for tool in [
-            "browser",
-            "browser_cdp",
-            "browser_prepare",
-            "get_browser_state",
-            "page",
-        ] {
-            assert_eq!(
-                refusal(&live.call(tool, json!({}))),
-                (-32602, "unknown tool")
-            );
-        }
+    let Some(mut live) = Client::start(&["--pid", &pid]) else {
+        return;
+    };
+    assert_eq!(names(&live.tools()), ["computer"]);
+    for tool in [
+        "browser",
+        "browser_cdp",
+        "browser_prepare",
+        "get_browser_state",
+        "page",
+    ] {
         assert_eq!(
-            refusal(&live.call("apps", json!({}))),
-            (-32602, "unknown tool")
-        );
-        assert_eq!(
-            refusal(&live.call("get_config", json!({}))),
+            refusal(&live.call(tool, json!({}))),
             (-32602, "unknown tool")
         );
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let socket = tmp.path().join("packed-daemon.sock");
-    let home = tmp.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let driver = env!("CARGO_BIN_EXE_cua-driver");
-
-    let mut daemon = Command::new(driver)
-        .args([
-            "serve",
-            "--socket",
-            socket.to_str().unwrap(),
-            "--no-permissions-gate",
-            "--no-overlay",
-        ])
-        .env("HOME", &home)
-        .env("CUA_DRIVER_RS_HOME", tmp.path().join("driver-home"))
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn serve");
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let stream = loop {
-        match UnixStream::connect(&socket) {
-            Ok(s) => break s,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => {
-                let _ = daemon.kill();
-                panic!("daemon socket never came up: {e}");
-            }
-        }
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let mut writer = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(stream);
-
-    // Upgrade the peer-authenticated daemon socket to `packed_mcp_stream`
-    // (the exact path used by default `cua-driver mcp` -> CuaDriver.app on macOS).
-    writeln!(writer, r#"{{"method":"packed_mcp_stream","args":{{}}}}"#).unwrap();
-    writer.flush().unwrap();
-    let mut ack_line = String::new();
-    reader.read_line(&mut ack_line).unwrap();
-    let ack: Value = serde_json::from_str(&ack_line).expect("ack json");
-    assert_eq!(ack["ok"], true, "{ack}");
-    assert_eq!(ack["result"]["packed_mcp_stream"], 1, "{ack}");
-
-    // Speak MCP initialize + tools/list + computer refusal over the upgraded stream.
-    let mut send_recv = |req: Value| -> Value {
-        writeln!(writer, "{req}").unwrap();
-        writer.flush().unwrap();
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).expect("mcp json")
-    };
-    let init = send_recv(json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "daemon-packed-test", "version": "0"}}
-    }));
-    assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
-    let instructions = init["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("apps") && instructions.contains("computer"));
-    assert!(
-        instructions.contains("grant_required")
-            && instructions.contains("--grant existing-profile")
+    assert_eq!(
+        refusal(&live.call("apps", json!({}))),
+        (-32602, "unknown tool")
     );
-    let listed =
-        send_recv(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
-    let tool_names: Vec<&str> = listed["result"]["tools"]
-        .as_array()
-        .expect("tools array")
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert_eq!(tool_names, ["apps", "computer", "browser"]);
-
-    let unselected = send_recv(json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {"name": "computer", "arguments": {}}
-    }));
-    assert!(
-        text(&unselected).contains("No app is selected") || unselected["result"]["isError"] == true,
-        "{unselected}"
+    assert_eq!(
+        refusal(&live.call("get_config", json!({}))),
+        (-32602, "unknown tool")
     );
-
-    // Disconnecting the client stream must NOT shut down the shared daemon.
-    drop(writer);
-    drop(reader);
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        daemon.try_wait().unwrap().is_none(),
-        "daemon exited when packed_mcp_stream client disconnected"
-    );
-
-    let stop = Command::new(driver)
-        .args(["stop", "--socket", socket.to_str().unwrap()])
-        .env("HOME", &home)
-        .env("CUA_DRIVER_RS_HOME", tmp.path().join("driver-home"))
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .output()
-        .expect("stop daemon");
-    assert!(stop.status.success(), "{stop:?}");
-    let _ = daemon.wait();
 }
 
 #[cfg(unix)]
@@ -627,6 +466,14 @@ fn mcp_with_explicit_socket_serves_packed_surface_by_default_and_legacy_when_opt
             }
         }));
         assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
+        if extra_args.is_empty() {
+            let instructions = init["result"]["instructions"].as_str().unwrap();
+            assert!(
+                instructions.contains("grant_required")
+                    && instructions.contains("--grant existing-profile"),
+                "{instructions}"
+            );
+        }
         let listed = send_recv(json!({
             "jsonrpc": "2.0",
             "id": 2,

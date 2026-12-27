@@ -52,7 +52,7 @@ impl Drop for Turn {
 //
 // An accepted native request is only a receipt, so two independent
 // observations must agree before a window counts as front.
-// `crates/cua-driver/models/activation.tla` models [`Streak`].
+// `crates/cua-driver-live/models/activation.tla` models [`Streak`].
 
 pub const FRONT_TIMEOUT: Duration = Duration::from_millis(900);
 const FRONT_POLL: Duration = Duration::from_millis(20);

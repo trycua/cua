@@ -112,19 +112,6 @@ pub fn is_executable_inside_cuadriver_app() -> bool {
         })
 }
 
-/// Returns `true` when the env var is one of `1|true|yes|on`
-/// (case-insensitive). Anything else, including unset, is falsy.
-#[cfg(all(target_os = "windows", test))]
-pub fn is_env_truthy(name: &str) -> bool {
-    match crate::env_vars::var(name) {
-        Some(value) => matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        None => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,20 +128,5 @@ mod tests {
             "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
         )));
         assert!(!path_is_local(Path::new("/tmp/cua-driver-local-test")));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn env_truthiness_is_strict() {
-        let name = "CUA_DRIVER_RS_TEST_TRUTHY";
-        let mut env = crate::env_vars::Overrides::new();
-        for value in ["1", "true", "TRUE", "Yes", "on", " 1 "] {
-            env.set(name, value);
-            assert!(is_env_truthy(name), "expected truthy for {value:?}");
-        }
-        for value in ["0", "false", "no", "off", ""] {
-            env.set(name, value);
-            assert!(!is_env_truthy(name), "expected falsy for {value:?}");
-        }
     }
 }

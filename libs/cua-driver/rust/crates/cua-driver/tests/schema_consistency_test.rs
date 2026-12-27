@@ -103,6 +103,20 @@ fn registered_tool_contracts_match_on_active_backend() {
             ));
         }
 
+        // A tool that drives native input must publish `ActionResult`, so an
+        // unproven effect reads `unverifiable` instead of a plain success.
+        let native_input = tool["capabilities"].as_array().is_some_and(|capabilities| {
+            capabilities.iter().filter_map(Value::as_str).any(|name| {
+                ["input.pointer.", "input.keyboard.", "menu."]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                    || name == "window.frame.set"
+            })
+        });
+        if native_input && !is_action_result_tool(name) {
+            violations.push(format!("{name}: native input without an ActionResult"));
+        }
+
         if is_action_result_tool(name) {
             // The live surface advertises the success shape beside the refusal
             // envelope, because MCP holds every `structuredContent` — refusals

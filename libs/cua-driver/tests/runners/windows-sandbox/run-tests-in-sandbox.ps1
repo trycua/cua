@@ -66,9 +66,9 @@ try {
     cargo build -p cua-driver
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
-    Write-Host "`n[BUILD] cargo test --no-run (protocol_handshake_test)..." -ForegroundColor Yellow
-    cargo test -p cua-driver --test protocol_handshake_test --no-run
-    if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run (protocol_handshake_test) failed" }
+    Write-Host "`n[BUILD] cargo test --no-run (protocol_schema_test)..." -ForegroundColor Yellow
+    cargo test -p cua-driver --test protocol_schema_test --no-run
+    if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run (protocol_schema_test) failed" }
 
     Write-Host "`n[BUILD] cargo test --no-run (harness_wpf_test)..." -ForegroundColor Yellow
     cargo test -p cua-driver-e2e --test harness_wpf_test --no-run
@@ -119,10 +119,10 @@ if (Get-Command dotnet -ErrorAction SilentlyContinue) {
     Write-Host "`n[SKIP] dotnet CLI not on PATH - test fixture build skipped, harness tests will degrade." -ForegroundColor Yellow
 }
 
-$protocolBin = Get-ChildItem "$rustRoot\target\debug\deps\protocol_handshake_test-*.exe" |
+$protocolBin = Get-ChildItem "$rustRoot\target\debug\deps\protocol_schema_test-*.exe" |
           Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $protocolBin) { throw "protocol_handshake_test-*.exe not found" }
-Write-Host "protocol_handshake_test: $($protocolBin.Name)"
+if (-not $protocolBin) { throw "protocol_schema_test-*.exe not found" }
+Write-Host "protocol_schema_test: $($protocolBin.Name)"
 
 # -- 2. Prepare shared output folder ------------------------------------------
 $outputDir = "$env:TEMP\cua-sandbox-output"

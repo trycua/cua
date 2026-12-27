@@ -34,7 +34,7 @@ Log "cua-driver   : $driverExe"
 # -- find test binaries -------------------------------------------------------
 # Run the protocol test first, followed by the typed interactive harnesses.
 $testSuites = @(
-    @{ Pattern = "protocol_handshake_test-*.exe"; Label = "protocol_handshake_test" },
+    @{ Pattern = "protocol_schema_test-*.exe"; Label = "protocol_schema_test" },
     @{ Pattern = "harness_wpf_test-*.exe";        Label = "harness_wpf_test";        Extra = @("--ignored") },
     @{ Pattern = "harness_winui3_test-*.exe";     Label = "harness_winui3_test";     Extra = @("--ignored") },
     @{ Pattern = "harness_web_test-*.exe";        Label = "harness_web_test";        Extra = @("--ignored") },

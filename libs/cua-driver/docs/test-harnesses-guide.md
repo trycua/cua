@@ -226,7 +226,6 @@ These run without a repo-local GUI application and normally run without
 | `protocol_*_test.rs`                   | MCP handshake, tool calls, sessions, media, and errors        |
 | `schema_*_test.rs`                     | Shared schema and backend consistency                         |
 | `transport_config_persistence_test.rs` | CLI configuration persistence across processes                |
-| `protocol_element_token_test.rs`       | Element-token protocol behavior                               |
 | `tool_boundary_fuzz_smoke.rs`          | Tool-call boundary fuzz targets over seeds and random bytes   |
 
 These tests should be fast, deterministic, and safe to run on ordinary CI

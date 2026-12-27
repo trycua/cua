@@ -29,8 +29,7 @@ An optional `allow_foreground: true` permits app and browser activation while
 keeping input and capture in background mode. The broader `foreground: true`
 also enables foreground input. Both remain subject to the daemon policy.
 An optional `image` object overrides saved settings for this connection.
-It accepts `format` (`png` or `jpeg`) and `quality` (1 to 95). Omit unset
-options when talking to older daemons.
+It accepts `format` (`png` or `jpeg`) and `quality` (1 to 95).
 
 3. Check the normal daemon acknowledgement. Its result contains
    `session_begin: true`, version 1, the daemon-minted session and a mapping.
@@ -47,8 +46,8 @@ options when talking to older daemons.
    or `Session\<id>\` for another Session 1+ daemon). The handle stays local.
    Never forward a mapping to a network peer.
 4. Use the existing legacy initialize handshake or modern per-request MCP
-   metadata. A positive unversioned acknowledgement selects a released
-   daemon before any action is sent. Authentication failures, malformed
+   metadata. A daemon that does not answer with version 1 is refused.
+   Authentication failures, malformed
    acknowledgements and lost replies never cause a downgrade or an action retry.
 
 ## Commands and events
@@ -198,16 +197,14 @@ creates a separate identity, sequence and mapping.
 The audit started from `dafa3ed31d7c11495f613eb145474296e55cfb38`.
 The new session reuses the Unix socket or named pipe, the SDK, the live
 actor and the preview subscription. It needs no separate media listener.
-The change reduces the number of active paths. Total source size grows
-while the released-client adapters coexist with framing, shared memory
-and its platform-specific protections.
+Peers from before v1 are not supported.
 
-| Boundary | Change | Reason to keep a compatibility path |
+| Boundary | Change | Limits |
 | --- | --- | --- |
 | [serve.rs](../../crates/cua-driver/src/serve.rs) | The Unix and Windows listeners now share `authenticated_connection`. The file shrank by 606 lines. | The listeners still obtain different OS credentials. Administrative and trusted calls use the existing service contract. |
-| [proxy.rs](../../crates/cua-driver/src/proxy.rs) and [stream.rs](../../crates/cua-driver/src/proxy/stream.rs) | One stdio adapter for both surfaces. The v1 path drops the additional control connection, inventory translation and per-call socket. | The released daemon only understands the older control lease and one-shot calls. |
-| [live/mod.rs](../../crates/cua-driver/src/live/mod.rs) and [transport.rs](../../crates/cua-driver/src/live/transport.rs) | One grant binding and actor for native and packed sessions. Commands are read while an action runs. | Direct stdio and the released packed handshake still require raw MCP output. |
-| [SDK adapter](../../crates/cua-driver/src/sdk_adapter.rs) and [core dispatch](../../crates/cua-driver-core/src/server.rs) | Borrow the policy-filtered inventory on admission. Direct dispatch keeps the admitted request and provider together. | Explicit listing still refreshes the dynamic timeout. Providers without a cached inventory can still produce one. |
+| [relay.rs](../../crates/cua-driver-live/src/relay.rs) | One stdio adapter for both surfaces. The v1 path drops the additional control connection, inventory translation and per-call socket. | One-shot JSON lines remain for SDK clients. |
+| [lib.rs](../../crates/cua-driver-live/src/lib.rs) and [transport.rs](../../crates/cua-driver-live/src/transport.rs) | One grant binding and actor for native and packed sessions. Commands are read while an action runs. | Direct stdio still requires raw MCP output. |
+| [SDK adapter](../../crates/cua-driver-live/src/sdk_adapter.rs) and [core dispatch](../../crates/cua-driver-core/src/server.rs) | Borrow the policy-filtered inventory on admission. Direct dispatch keeps the admitted request and provider together. | Explicit listing still refreshes the dynamic timeout. Providers without a cached inventory can still produce one. |
 | [cua-media-protocol](../../../../cua/crates/cua-media-protocol/src/lib.rs) | Match the wire shapes of `TargetEpoch(u64)`, `WindowSessionId(String)` and the unsigned frame sequence. | The separately licensed service protocol includes remote media semantics beyond this local interface. |
 
 Both OS listeners now call one authenticated dispatcher. The CLI, registry
@@ -224,12 +221,9 @@ receipts. The public edge restores the original MCP fields. A stale preview
 is skipped. A lost tool image gives an explicit error warning that earlier
 actions may have run. New byte producers can publish to the ring directly.
 
-The legacy control socket plus one-shot calls, packed byte relay and raw
-output remain for released peers and direct stdio. Remove the old negotiation
-branches together when support for those peers ends. Administrative requests,
-trusted resumable service calls and opt-in typed MCP envelopes retain their
-own contracts. HTTP and VNC remain external edges. No additional listener,
-RPC framework or network transport is introduced.
+Administrative requests and trusted resumable service calls retain their own
+contracts. No additional listener, RPC framework or network transport is
+introduced.
 
-See the [state model and counterexamples](../../crates/cua-driver/models/daemon_lanes.md)
+See the [state model and counterexamples](../../crates/cua-driver-live/models/daemon_lanes.md)
 and [Linux benchmark](README.md).

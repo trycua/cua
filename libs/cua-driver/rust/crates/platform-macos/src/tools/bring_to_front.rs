@@ -19,7 +19,6 @@
 use std::time::{Duration, Instant};
 
 use core_graphics::display::CGDisplay;
-use cua_driver_core::pacing::poll_until;
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
 use cua_driver_core::{
@@ -99,13 +98,23 @@ fn running_application(pid: i32) -> Result<Retained<NSRunningApplication>, AppMi
     )
 }
 
+/// Ask `read` now, whenever an app activates or a window changes, and at least
+/// each `tick`, until it answers or `timeout` is over.
+fn on_desktop_change<T>(
+    timeout: Duration,
+    tick: Duration,
+    read: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    desktop().poll(Instant::now() + timeout, tick, read)
+}
+
 fn await_application<T>(
     mut lookup: impl FnMut() -> Option<T>,
     mut alive: impl FnMut() -> bool,
     grace: Duration,
     poll: Duration,
 ) -> Result<T, AppMissing> {
-    poll_until(grace, poll, || match lookup() {
+    on_desktop_change(grace, poll, || match lookup() {
         Some(app) => Some(Ok(app)),
         None => (!alive()).then_some(Err(AppMissing::Exited)),
     })
@@ -138,7 +147,7 @@ fn restore_minimized(
         };
     }
     request();
-    let restored = poll_until(timeout, poll, || {
+    let restored = on_desktop_change(timeout, poll, || {
         now = read();
         (now == Some(false)).then_some(())
     })
@@ -284,7 +293,7 @@ fn reveal_process_window(
     poll: Duration,
 ) -> ProcessWindows {
     let mut shown =
-        |wait| poll_until(wait, poll, || Some(visible()).filter(|n| *n > 0)).unwrap_or(0);
+        |wait| on_desktop_change(wait, poll, || Some(visible()).filter(|n| *n > 0)).unwrap_or(0);
     // What was read counts even when other windows did not answer.
     let count = |scan: &DockScan| {
         (scan.complete || !scan.minimized.is_empty()).then_some(scan.minimized.len())

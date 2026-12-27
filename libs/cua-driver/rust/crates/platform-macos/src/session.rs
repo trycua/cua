@@ -242,6 +242,7 @@ pub(crate) fn install_screen_lock_observer() -> bool {
 
         fn on_invalidated() {
             handle_screen_lock_invalidation();
+            crate::events::note_displays();
         }
         fn on_session_became_active() {
             lock_screen_lock_cache(screen_lock_cache()).invalidate();

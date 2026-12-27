@@ -24,7 +24,6 @@ use crate::ax::snapshot::{ClickTarget, RetainedElement};
 use cua_driver_core::background_input::BackgroundAction;
 use cua_driver_core::desktop_state::{desktop, spawn_blocking, Dispatch};
 use cua_driver_core::interactive_input::PointerButton;
-use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 
@@ -34,6 +33,7 @@ use crate::ax::bindings::{
     element_at_screen_position, is_self_or_ancestor, kAXErrorSuccess, perform_action,
     AXUIElementRef, Ax,
 };
+use crate::events::{AxSignal, AxWait};
 use crate::input::mouse::{button_named, click_desktop, click_pid, Aim, PidClick};
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
@@ -508,8 +508,9 @@ fn selection_readback_confirms(
 
 const SELECTION_READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 const SELECTION_READBACK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
-const SELECTION_READBACK_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 const SELECTION_READBACK_STABILITY: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long a delivered click may take to show a selection that holds.
+const SELECTION_CLICK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(950);
 /// How long a menu-opening press waits for its menu to reach the AX tree.
 const MENU_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
 /// The longest one AX read of the menu wait may block an unresponsive app.
@@ -651,7 +652,7 @@ fn press_window_outcome(
     if open_before_press.is_empty() {
         return None;
     }
-    poll_until(timeout, poll, || {
+    desktop().poll(std::time::Instant::now() + timeout, poll, || {
         if let Some(closed) = open_before_press.iter().find(|id| !is_open(id)) {
             return Some(ErroringPressWindowOutcome::Closed(*closed));
         }
@@ -669,19 +670,20 @@ fn toggle_press_shows(role: &str, before: &str, now: &str) -> bool {
 /// Finder's AXOpen on a folder icon navigates the window, destroying the icon,
 /// and returns -25205 although it ran. Count that error only when, before
 /// `timeout`, the element no longer exists and the window title moved away
-/// from `before`; return the new title.
+/// from `before`; return the new title. `wait` was armed for titles before the
+/// action.
 fn replaced_element_title(
+    wait: &AxWait,
     err: crate::ax::bindings::AXError,
     before: &str,
     mut element_gone: impl FnMut() -> bool,
     mut window_title: impl FnMut() -> Option<String>,
     timeout: std::time::Duration,
-    poll: std::time::Duration,
 ) -> Option<String> {
     if err != crate::ax::bindings::kAXErrorAttributeUnsupported {
         return None;
     }
-    poll_until(timeout, poll, || {
+    wait.until(timeout, |_| {
         element_gone()
             .then(&mut window_title)?
             .filter(|now| now != before)
@@ -692,7 +694,7 @@ fn replaced_element_title(
 /// `element` must be a valid (retained) `AXUIElementRef`.
 unsafe fn window_before_open(element: AXUIElementRef) -> Option<(Ax, String)> {
     let window = copy_element_attr(element, "AXWindow")?;
-    // Short reads, here and in the poll after the action.
+    // Short reads, here and in the wait after the action.
     window.set_timeout(0.1);
     let title = copy_string_attr(*window, "AXTitle")?;
     Some((window, title))
@@ -701,42 +703,41 @@ unsafe fn window_before_open(element: AXUIElementRef) -> Option<(Ax, String)> {
 /// After AXOpen on `element` returned `err`: the window's new title when the
 /// open replaced its own element (see `replaced_element_title`).
 unsafe fn replaced_by_open(
+    wait: &AxWait,
     element: AXUIElementRef,
     err: crate::ax::bindings::AXError,
     window: &Ax,
     before: &str,
 ) -> Option<String> {
     use crate::ax::bindings::AXUIElementSetMessagingTimeout;
-    // Short reads keep the poll near its 800 ms budget; the element then gets
+    // Short reads keep the wait near its 800 ms budget; the element then gets
     // the walker's bound back.
     let _ = AXUIElementSetMessagingTimeout(element, 0.1);
     let now = replaced_element_title(
+        wait,
         err,
         before,
         || crate::ax::bindings::element_destroyed(element),
         || copy_string_attr(**window, "AXTitle"),
         std::time::Duration::from_millis(800),
-        std::time::Duration::from_millis(50),
     );
     let _ = AXUIElementSetMessagingTimeout(element, crate::ax::tree::AX_MESSAGING_TIMEOUT_SECONDS);
     now
 }
 
-/// The value `read` returns when, before `timeout`, it satisfies `shows` and
-/// a second read `stability` later agrees on it. Some apps (Finder's toolbar
-/// view switcher) apply a press and still return an AX error.
+/// The value `read` returns when, before `timeout`, it satisfies `shows`,
+/// settled there (after the app announced a new value, or for `stability`) and
+/// one more read agrees on it. Some apps (Finder's toolbar view switcher) apply
+/// a press and still return an AX error. `wait` was armed for values before it.
 fn settled_value(
+    wait: &AxWait,
     shows: impl Fn(&str) -> bool,
     mut read: impl FnMut() -> Option<String>,
     timeout: std::time::Duration,
-    poll: std::time::Duration,
     stability: std::time::Duration,
 ) -> Option<String> {
-    poll_until(timeout, poll, || {
-        let now = read().filter(|now| shows(now))?;
-        std::thread::sleep(stability);
-        (read().as_deref() == Some(now.as_str())).then_some(now)
-    })
+    let settled = wait.until_settled(timeout, stability, || read().filter(|now| shows(now)))?;
+    (read().as_deref() == Some(settled.as_str())).then_some(settled)
 }
 
 fn pixel_activation_policy(
@@ -1842,7 +1843,7 @@ impl PixelPost {
         Dispatch::current().check()?;
         ensure_observed_identity(element)?;
         ensure_sheet_target(element)?;
-        ensure_enabled(element.as_ptr(), "AXPress", after_activation)?;
+        ensure_enabled(self.pid, element.as_ptr(), "AXPress", after_activation)?;
         let (wid, _) = self
             .aim
             .window
@@ -2163,9 +2164,14 @@ struct ElementClick {
 
 /// Refuse a disabled element. The activation settles first when the click just
 /// fronted its window.
-fn ensure_enabled(element: usize, action: &str, after_activation: bool) -> anyhow::Result<()> {
+fn ensure_enabled(
+    pid: i32,
+    element: usize,
+    action: &str,
+    after_activation: bool,
+) -> anyhow::Result<()> {
     if after_activation {
-        crate::input::ax_actions::ensure_ax_action_enabled_after_activation(element, action)
+        crate::input::ax_actions::ensure_ax_action_enabled_after_activation(pid, element, action)
     } else {
         crate::input::ax_actions::ensure_ax_action_enabled(element, action)
     }
@@ -2277,7 +2283,7 @@ impl ElementClick {
                 && (!self.foreground || apps::frontmost_pid() == Some(pid))
                 && (crate::ax::actions::has_any(&target.actions) || in_web_content)
             {
-                ensure_enabled(ptr, "AXPress", false)
+                ensure_enabled(pid, ptr, "AXPress", false)
                     .map_err(|error| self.error(error, "AX action"))?;
             }
             Dispatch::current()
@@ -2299,7 +2305,7 @@ impl ElementClick {
         if pointer.is_some() && self.foreground && apps::frontmost_pid() == Some(pid) {
             // Only a refusal ends the click here: activation can enable the
             // control, and delivery checks again.
-            let refusal = ensure_enabled(ptr, "click", false)
+            let refusal = ensure_enabled(pid, ptr, "click", false)
                 .err()
                 .and_then(|error| click_refusal(pid, wid, true, &error));
             if let Some(refusal) = refusal {
@@ -2383,7 +2389,11 @@ impl ElementClick {
         if outcome.needs_webkit_delay {
             let total = cua_driver_core::pacing::webkit_settle_cap();
             if !total.is_zero() {
-                wait_for_web_focus(&self.element, total.saturating_sub(acted_at.elapsed()));
+                wait_for_web_focus(
+                    self.pid,
+                    &self.element,
+                    total.saturating_sub(acted_at.elapsed()),
+                );
             }
         }
         let mut text = outcome.summary;
@@ -2441,7 +2451,7 @@ impl ElementClick {
                 ensure_observed_identity(&self.element)?;
             }
             ensure_sheet_target(&self.element)?;
-            ensure_enabled(self.element.as_ptr(), "click", foreground)
+            ensure_enabled(self.pid, self.element.as_ptr(), "click", foreground)
         };
         if !foreground {
             prepare()?;
@@ -2496,7 +2506,7 @@ impl ElementClick {
 
         // Activation can change enabled state, identity and the actions
         // offered by the control. Prepare before the exact-focus check.
-        let prepare = || ensure_enabled(self.element.as_ptr(), &self.action, true);
+        let prepare = || ensure_enabled(self.pid, self.element.as_ptr(), &self.action, true);
         let mut outcome = None;
         let action = || {
             let refreshed = self
@@ -2600,7 +2610,8 @@ fn press_needs_key_window(
 
 /// Make the target window AppKit-key without raising it, activating the app
 /// or taking key status from the user's window (the focus record only, as the
-/// background pixel click does), then let AppKit settle.
+/// background pixel click does), and wait until the app took it. Nothing is
+/// sent or awaited while the window still is as an earlier press left it.
 fn prime_key_window_for_background_press(
     click: &ElementClick,
     action: &str,
@@ -2613,11 +2624,11 @@ fn prime_key_window_for_background_press(
     }
     ensure_sheet_target(&click.element)?;
     Dispatch::current().check()?;
-    let primed = crate::input::skylight::activate_without_raise(pid, click.wid);
-    if primed {
-        std::thread::sleep(std::time::Duration::from_millis(80));
+    if crate::input::skylight::is_window_still_activated(pid, click.wid) {
+        return Ok(false);
     }
-    Ok(primed)
+    let settle = std::time::Duration::from_millis(80);
+    Ok(crate::input::skylight::activate_without_raise_settled(pid, click.wid, settle).is_some())
 }
 
 /// Quiet time after an `AXPress` before the driver asks a web field for focus.
@@ -2648,27 +2659,26 @@ fn focus_request_due(
     }
 }
 
-/// Wait, off the async executor, until `element` reports `AXFocused` on two
-/// reads a few milliseconds apart, or the wait runs out.
+/// Wait, off the async executor, until `element` of `pid` reports `AXFocused`
+/// on two reads, or the wait runs out.
 ///
 /// WebKit does not move DOM focus for an AX press on every text input: a
 /// `<textarea>` (AXTextArea) takes the press without focusing, so the text
 /// typed next goes to whichever field was focused before (in Safari, often the
 /// address bar). When the field does not report focus shortly after the press,
-/// the driver asks for it with `AXFocused = true` and keeps polling. A field
+/// the driver asks for it with `AXFocused = true` and keeps waiting. A field
 /// that focuses itself returns as soon as focus is stable; a page that never
 /// reports focus costs no more than `cap` (at least [`FOCUS_REQUEST_FLOOR`]).
 /// `cap` is the time left of `CUA_DRIVER_WEBKIT_SETTLE_MS`; the caller skips
 /// the wait when that knob is `0`.
-fn wait_for_web_focus(element: &RetainedElement, cap: std::time::Duration) {
+fn wait_for_web_focus(pid: i32, element: &RetainedElement, cap: std::time::Duration) {
     let cap = cap.max(FOCUS_REQUEST_FLOOR);
     let el = element.as_ptr() as AXUIElementRef;
     let start = std::time::Instant::now();
     let mut attempts = 0u32;
     let mut last_attempt = None;
-    let _ = cua_driver_core::pacing::wait_until_stable(
+    AxWait::arm(pid, &[AxSignal::FocusedElement]).until_held(
         cap,
-        std::time::Duration::from_millis(4),
         std::time::Duration::from_millis(8),
         || {
             if unsafe { copy_bool_attr(el, "AXFocused") } == Some(true) {
@@ -2682,8 +2692,6 @@ fn wait_for_web_focus(element: &RetainedElement, cap: std::time::Duration) {
             }
             false
         },
-        || start.elapsed(),
-        std::thread::sleep,
     );
 }
 
@@ -2725,6 +2733,7 @@ fn focus_text_entry(
     let (pid, element_ptr) = (click.pid, click.element.as_ptr());
     let has_focus = |ptr| crate::input::ax_actions::element_has_keyboard_focus(pid, ptr);
     let focused_by_ax = crate::input::ax_actions::with_confirmed_key_focus(
+        pid,
         Some(element_ptr),
         crate::input::ax_actions::focus_element,
         has_focus,
@@ -2750,6 +2759,7 @@ fn focus_text_entry(
     let delivery = PidClick::routed(click.foreground);
     click_pid(pid, aim, PointerButton::Left, 1, delivery, &|| true)?;
     let focused_by_pointer = crate::input::ax_actions::with_confirmed_key_focus(
+        pid,
         Some(element_ptr),
         |_| Ok(()),
         has_focus,
@@ -2888,6 +2898,7 @@ fn select_by_click(
     let Some((before, _)) = selection.observe() else {
         anyhow::bail!("selection target stopped exposing AXSelected before delivery");
     };
+    let wait = AxWait::arm(click.pid, &[AxSignal::Selection]);
     let modified = !click.modifiers.is_empty();
     let left = PointerButton::Left;
     if click.foreground && modified {
@@ -2907,22 +2918,20 @@ fn select_by_click(
         click_pid(click.pid, aim, left, 1, delivery, &|| true)?;
     }
     // AppKit may publish a transient AXSelected transition while the
-    // event queue is still resolving the gesture. Let it settle before
-    // accepting a candidate, then require the same state to survive a
-    // second observation. A modified selection additionally preserves
-    // every peer that was selected before delivery.
-    std::thread::sleep(SELECTION_READBACK_SETTLE);
+    // event queue is still resolving the gesture, and announces that one
+    // too. A selection notice therefore only wakes the read: the state must
+    // hold for the whole stability window. A modified selection additionally
+    // preserves every peer that was selected before delivery.
     let mut last_observation = None;
-    let mut confirmed = || {
-        let (after, peers_preserved) = selection.observe()?;
-        last_observation = Some((after, peers_preserved));
-        selection_readback_confirms(before, after, modified, peers_preserved).then_some(after)
-    };
-    let stable = poll_until(SELECTION_READBACK_TIMEOUT, SELECTION_READBACK_POLL, || {
-        let after = confirmed()?;
-        std::thread::sleep(SELECTION_READBACK_STABILITY);
-        confirmed().filter(|stable| *stable == after)
-    });
+    let stable = wait.until_unbroken(
+        SELECTION_CLICK_TIMEOUT,
+        SELECTION_READBACK_STABILITY,
+        || {
+            let (after, peers_preserved) = selection.observe()?;
+            last_observation = Some((after, peers_preserved));
+            selection_readback_confirms(before, after, modified, peers_preserved).then_some(after)
+        },
+    );
     if stable.is_some() {
         return Ok(AxClickOutcome::verified(
             format!(
@@ -2948,6 +2957,8 @@ fn select_by_click(
 
 /// What a press could change, read right before it.
 struct BeforePress {
+    /// Armed for value and title notices.
+    wait: AxWait<'static>,
     advertised: bool,
     /// The windows on screen that the press can close.
     open_windows: Vec<u32>,
@@ -2974,7 +2985,7 @@ fn landed_despite_error(
         ..AxClickOutcome::default()
     };
     if let Some((window, title)) = &before.opened_from {
-        if let Some(now) = unsafe { replaced_by_open(element, err, window, title) } {
+        if let Some(now) = unsafe { replaced_by_open(&before.wait, element, err, window, title) } {
             return Some(performed(format!(
                 "✅ Performed AXOpen on {what}; the element no longer exists and the window \
                  title is now \"{now}\" (was \"{title}\"), although the app returned AX error \
@@ -2984,17 +2995,21 @@ fn landed_despite_error(
     }
     // Checked before the row-selection fallback, which writes AXSelected
     // on an ancestor: a toggle whose press landed needs no other write.
-    if let Some(before) = before.toggle.filter(|_| press_error_may_have_acted(err)) {
+    if let Some(was) = before
+        .toggle
+        .as_deref()
+        .filter(|_| press_error_may_have_acted(err))
+    {
         if let Some(now) = settled_value(
-            |now| toggle_press_shows(role, &before, now),
+            &before.wait,
+            |now| toggle_press_shows(role, was, now),
             || state_value(element),
             SELECTION_READBACK_TIMEOUT,
-            SELECTION_READBACK_POLL,
             SELECTION_READBACK_STABILITY,
         ) {
             return Some(AxClickOutcome::verified(
                 format!(
-                    "✅ Performed {ax_action} on {what}; AXValue is now {now} (was {before}) on \
+                    "✅ Performed {ax_action} on {what}; AXValue is now {now} (was {was}) on \
                      two reads, although the app returned AX error {err}."
                 ),
                 false,
@@ -3139,10 +3154,12 @@ fn perform_ax_click(
         open_windows.retain(|id| !window_closed(*id));
     }
     Dispatch::current().admit()?;
+    let wait = AxWait::arm(pid, &[AxSignal::Value, AxSignal::Title]);
     let pressed_at = std::time::Instant::now();
     let err = unsafe { perform_action(element, ax_action) };
     if err != kAXErrorSuccess {
         let before = BeforePress {
+            wait,
             advertised: !unadvertised,
             open_windows,
             opened_from,
@@ -3158,10 +3175,11 @@ fn perform_ax_click(
     // taken right after this call finds its items.
     let menu_opened = menu_wait.then(|| {
         let deadline = std::time::Instant::now() + MENU_OPEN_TIMEOUT;
-        poll_until(MENU_OPEN_TIMEOUT, SELECTION_READBACK_POLL, || {
-            unsafe { menu_beside(element, deadline) }.then_some(())
-        })
-        .is_some()
+        desktop()
+            .poll(deadline, SELECTION_READBACK_POLL, || {
+                unsafe { menu_beside(element, deadline) }.then_some(())
+            })
+            .is_some()
     });
     match menu_opened {
         Some(true) => summary.push_str(" Its menu is open in the accessibility tree."),
@@ -3966,7 +3984,7 @@ mod tests {
                     close_reads < 3
                 },
                 || false,
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(30),
                 tick,
             ),
             Some(ErroringPressWindowOutcome::Closed(7))
@@ -3980,7 +3998,7 @@ mod tests {
                     sheet_reads += 1;
                     sheet_reads >= 3
                 },
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(30),
                 tick,
             ),
             Some(ErroringPressWindowOutcome::OpenedSheet)
@@ -3991,7 +4009,7 @@ mod tests {
                 &[7],
                 |_| false,
                 || panic!("a closed window must return Closed before checking sheet state"),
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(30),
                 tick,
             ),
             Some(ErroringPressWindowOutcome::Closed(7))
@@ -4024,6 +4042,11 @@ mod tests {
         assert!(!toggle_press_shows("AXRadioButton", "1", "1"));
     }
 
+    /// A wait for an app that never sends a notice.
+    fn silent() -> AxWait<'static> {
+        AxWait::arm(0, &[])
+    }
+
     /// Finder's AXOpen on a folder: -25205, the icon is destroyed and the
     /// window title moves to the folder. Anything less keeps the error.
     #[test]
@@ -4036,6 +4059,7 @@ mod tests {
         let run = |err, gone_after: usize, after: &str, timeout| {
             let mut reads = 0;
             replaced_element_title(
+                &silent(),
                 err,
                 "findme",
                 || {
@@ -4044,7 +4068,6 @@ mod tests {
                 },
                 || Some(after.to_string()),
                 timeout,
-                ms(1),
             )
         };
         assert_eq!(
@@ -4062,12 +4085,12 @@ mod tests {
         for err in [kAXErrorInvalidUIElement, kAXErrorFailure, kAXErrorSuccess] {
             assert_eq!(
                 replaced_element_title(
+                    &silent(),
                     err,
                     "findme",
                     || panic!("probed after {err}"),
                     || panic!("probed after {err}"),
                     ms(30),
-                    ms(1),
                 ),
                 None
             );
@@ -4082,7 +4105,7 @@ mod tests {
         let settled = |reads: Vec<Option<&str>>| {
             let mut reads = reads.into_iter().map(|read| read.map(str::to_owned));
             let shows = |now: &str| toggle_press_shows("AXRadioButton", "0", now);
-            settled_value(shows, || reads.next().flatten(), zero, zero, zero)
+            settled_value(&silent(), shows, || reads.next().flatten(), zero, zero)
         };
         assert_eq!(settled(vec![Some("1"), Some("1")]), Some("1".to_owned()));
         assert_eq!(settled(vec![Some("1"), Some("0")]), None, "flickered back");

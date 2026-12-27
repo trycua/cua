@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use cua_driver_contract::{ScrollBy, ScrollDirection};
 use cua_driver_core::background_input::BackgroundAction;
 use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
+use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 #[cfg(test)]
 use cua_driver_core::tool::Tool;
@@ -16,6 +17,7 @@ use crate::ax::bindings::{
     copy_children, copy_element_attr, copy_string_attr, kAXErrorSuccess, perform_action,
     AXUIElementRef, Ax,
 };
+use crate::events::{AxSignal, AxWait};
 use crate::input::mouse::Aim;
 use crate::key_focus_guard::KEY_FOCUS;
 use crate::windows::window_bounds_by_id;
@@ -289,14 +291,19 @@ impl super::backend::Native {
                 let ax_result = spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
                     let element = element_guard.as_ptr() as AXUIElementRef;
                     let scroll =
-                        || unsafe { scroll_native_text_area(element, direction, by, amount) };
+                        || unsafe { scroll_native_text_area(pid, element, direction, by, amount) };
                     if !foreground {
                         return Ok((scroll(), false));
                     }
                     let mut delivered = false;
                     let fronted = crate::input::skylight::with_foreground_assist(pid, wid, || {
                         delivered = scroll();
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        // The app scrolls before it answers the press; let it
+                        // finish that turn while it is still in front.
+                        crate::ax::bindings::main_thread_turn(
+                            pid,
+                            std::time::Duration::from_millis(100),
+                        );
                         Ok(())
                     })?;
                     Ok((delivered, fronted))
@@ -353,9 +360,14 @@ impl super::backend::Native {
                 let element = guard.as_ptr() as AXUIElementRef;
                 // Web content below the page viewport has a frame outside the
                 // window, where a wheel event would miss it.
-                unsafe { perform_action(element, "AXScrollToVisible") };
-                std::thread::sleep(std::time::Duration::from_millis(40));
-                let rect = unsafe { crate::ax::bindings::element_screen_rect(element) }?;
+                let read = || unsafe { crate::ax::bindings::element_screen_rect(element) };
+                let before = read();
+                let scrolled =
+                    unsafe { perform_action(element, "AXScrollToVisible") } == kAXErrorSuccess;
+                let rect = scrolled
+                    .then(|| settled_move(before, read))
+                    .flatten()
+                    .or_else(read)?;
                 let bounds = window_id.and_then(window_bounds_by_id);
                 let window = bounds.as_ref().map(|b| [b.x, b.y, b.width, b.height]);
                 let point = element_wheel_point(rect, window);
@@ -501,8 +513,11 @@ impl super::backend::Native {
                 let scope = key_scope;
                 if let Some(guard) = pre_focus_guard {
                     if !crate::input::ax_actions::is_element_focused(pid, guard.as_ptr()) {
+                        let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
                         let _ = crate::input::ax_actions::focus_element(guard.as_ptr());
-                        std::thread::sleep(SCROLL_PRE_FOCUS_SETTLE);
+                        wait.until_held(SCROLL_PRE_FOCUS_SETTLE, SCROLL_PRE_FOCUS_SETTLE, || {
+                            crate::input::ax_actions::is_element_focused(pid, guard.as_ptr())
+                        });
                     }
                     Dispatch::current().admit()?;
                 }
@@ -599,7 +614,40 @@ fn target_is_frontmost_in_descriptions(
     })
 }
 
+/// How long a page may take to scroll an element into view.
+const SCROLL_TO_VISIBLE_SETTLE: std::time::Duration = std::time::Duration::from_millis(40);
+const SCROLL_TO_VISIBLE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Where an element that a scroll moved away from `before` came to rest: the
+/// same on two reads in a row. `None` when it did not move, or still moves
+/// after [`SCROLL_TO_VISIBLE_SETTLE`]. A scroll moves no window and sends no
+/// notice, so only reads show it.
+fn settled_move<T: PartialEq + Copy>(
+    before: Option<T>,
+    mut read: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let mut last = before;
+    poll_until(SCROLL_TO_VISIBLE_SETTLE, SCROLL_TO_VISIBLE_POLL, || {
+        came_to_rest(before, &mut last, read())
+    })
+}
+
+/// One step of [`settled_move`]: `now`, when it is away from `before` and what
+/// the read before it said.
+fn came_to_rest<T: PartialEq + Copy>(
+    before: Option<T>,
+    last: &mut Option<T>,
+    now: Option<T>,
+) -> Option<T> {
+    let previous = std::mem::replace(last, now);
+    now.filter(|_| now != before && now == previous)
+}
+
+/// Longest a scroll bar button may take to move its scroll bar.
+const SCROLL_STEP_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
+
 unsafe fn scroll_native_text_area(
+    pid: i32,
     element: AXUIElementRef,
     direction: &str,
     by: &str,
@@ -627,9 +675,11 @@ unsafe fn scroll_native_text_area(
     let Some(target) = buttons.get(index) else {
         return false;
     };
+    let mut step: Option<AxWait> = None;
     for sent in 0..amount.max(1) {
-        if sent != 0 {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        // The scroll bar's value moves with each press.
+        if let Some(step) = step.replace(AxWait::arm(pid, &[AxSignal::Value])) {
+            step.arrived(SCROLL_STEP_SETTLE);
         }
         if perform_action(**target, "AXPress") != kAXErrorSuccess {
             return sent != 0;
@@ -660,6 +710,23 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::sync::Arc;
+
+    #[test]
+    fn a_scrolled_element_is_read_where_it_rests_and_an_unmoved_one_is_not_a_move() {
+        let run = |before, reads: &[Option<i32>]| {
+            let mut last = before;
+            reads
+                .iter()
+                .position(|now| came_to_rest(before, &mut last, *now).is_some())
+        };
+        let moves = [Some(0), Some(0), Some(5), Some(9), Some(9)];
+        assert_eq!(run(Some(0), &moves), Some(4));
+        assert_eq!(run(Some(0), &moves[..4]), None, "still moving");
+        assert_eq!(run(Some(0), &[Some(0); 9]), None, "never moved");
+        assert_eq!(run(Some(0), &[None; 9]), None, "unreadable");
+        assert_eq!(run(Some(0), &[Some(9), None, Some(9)]), None);
+        assert_eq!(run(None, &[Some(9), Some(9)]), Some(1));
+    }
 
     #[test]
     fn keyboard_fallback_matches_the_window_scoped_keyboard_route() {

@@ -14,6 +14,8 @@
 //! * **Everything else**: Write `AXValue` directly (sliders, steppers, search
 //!   fields whose `AXConfirm` is the commit, web inputs).
 
+use std::cell::RefCell;
+
 use cua_driver_contract::ActionCommit;
 use cua_driver_core::action_record::{
     ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
@@ -21,18 +23,20 @@ use cua_driver_core::action_record::{
 };
 use cua_driver_core::desktop_state::DesktopMode;
 use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::typed_text::{probe_and_burst, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT};
 
 use crate::ax::bindings::{
     copy_action_names, copy_bool_attr, copy_number_attr, copy_string_attr, copy_url_attr,
     kAXErrorSuccess, perform_action, set_number_attr, set_range_attr, set_string_attr,
     AXUIElementRef, Ax,
 };
+use crate::events::{AxSignal, AxWait};
 use crate::key_focus_guard::KEY_FOCUS;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::pacing::{poll_until, poll_until_held};
 
 use super::action_common::run_guarded;
 use super::popup::{select_popup_option, PopupMenuWouldRaise};
+use super::type_text::post_unicode_keys;
 
 impl super::backend::Native {
     pub(super) async fn deliver_set_value(
@@ -303,7 +307,7 @@ async fn calc_set_value(
         move || {
             super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
             Ok(text.map(|text| unsafe {
-                super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)
+                super::calc_cell::read_back(pid, element_guard.as_ptr() as AXUIElementRef, &text)
             }))
         },
     )
@@ -654,7 +658,9 @@ const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
 /// How long focus must hold to count before [`FOCUS_SETTLE`] is over. One read
 /// can precede AppKit putting the remembered first responder back.
 const FOCUS_HOLD: std::time::Duration = std::time::Duration::from_millis(15);
-const READ_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+/// How long the written value must hold once the edit is known to have ended.
+/// A binding can put the old value back a run loop turn or two later.
+const COMMIT_HOLD: std::time::Duration = std::time::Duration::from_millis(30);
 
 pub(super) fn is_binding_target_role(role: &str, subrole: &str) -> bool {
     role == "AXTextField" && !matches!(subrole, "AXSearchField" | "AXSecureTextField")
@@ -773,15 +779,21 @@ fn take_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
     let focused = || crate::input::ax_actions::is_element_focused(pid, element_ptr);
     focused()
         || (0..2).any(|_| {
+            let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
             let _ = crate::input::ax_actions::focus_element(element_ptr);
-            focus_settled(FOCUS_SETTLE, focused)
+            focus_settled(&wait, FOCUS_SETTLE, focused)
         })
 }
 
-/// Whether the field has focus: as soon as it held for [`FOCUS_HOLD`], or by
-/// one last read once `timeout` is over.
-fn focus_settled(timeout: std::time::Duration, mut focused: impl FnMut() -> bool) -> bool {
-    poll_until_held(timeout, READ_POLL, FOCUS_HOLD, &mut focused) || focused()
+/// Whether the field has focus: as soon as the app announced a focus change
+/// and it still held, once it held for [`FOCUS_HOLD`], or by one last read
+/// when `timeout` is over.
+fn focus_settled(
+    wait: &AxWait,
+    timeout: std::time::Duration,
+    mut focused: impl FnMut() -> bool,
+) -> bool {
+    wait.until_held(timeout, FOCUS_HOLD, &mut focused) || focused()
 }
 
 /// True only when the app's focused element is readable and is another
@@ -792,7 +804,7 @@ fn focus_moved_off(pid: i32, element_ptr: usize) -> bool {
     focused.is_some() && focused != element
 }
 
-/// How long one typed character may take to show in the field.
+/// How long one key press may take to show in the field.
 const KEY_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Whether the old text must be deleted before `value` is typed over it:
@@ -809,9 +821,15 @@ fn needs_clear_first(current: &str, value: &str) -> bool {
     }
 }
 
-/// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`].
-fn await_value(element: AXUIElementRef, expected: &str) -> bool {
-    poll_until(KEY_CONFIRM_TIMEOUT, READ_POLL, || {
+/// Whether the field shows `expected` within `cap`. `wait` was armed for its
+/// value before the keys went out.
+fn await_value(
+    wait: &AxWait,
+    element: AXUIElementRef,
+    expected: &str,
+    cap: std::time::Duration,
+) -> bool {
+    wait.until(cap, |_| {
         (unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected)).then_some(())
     })
     .is_some()
@@ -839,12 +857,13 @@ impl std::error::Error for NoKeyLanded {}
 /// takes the whole window: nothing tells a slow app from a field that never
 /// sees the key, and the late key would be added to the AXValue fallback.
 fn first_key_never_landed(
+    wait: &AxWait,
     timeout: std::time::Duration,
     baseline: &str,
     mut read: impl FnMut() -> Option<String>,
 ) -> bool {
     let mut last = None;
-    let changed = poll_until(timeout, READ_POLL, || {
+    let changed = wait.until(timeout, |_| {
         last = read();
         last.as_deref()
             .is_some_and(|value| value != baseline)
@@ -853,14 +872,12 @@ fn first_key_never_landed(
     changed.is_none() && last.as_deref() == Some(baseline)
 }
 
-/// Type `value` into the focused, empty field one character at a time. Each
-/// character goes out only while the field still takes the keys (checked
-/// without refocusing) and only after the field shows everything typed before
-/// it. Starting empty, each key changes the value, so a key the app has not
-/// handled yet is never taken as delivered, and neither a field that
-/// auto-advances nor a slow app can pass text to another control. Stops with
-/// an error naming how much went out.
-fn type_confirmed(
+/// Type a non-empty `value` over the selected text of the focused field: one
+/// key that proves the field takes them, then the rest at once (see
+/// [`probe_and_burst`]). Focus is checked before each of the two, without
+/// refocusing. Fails with [`NoKeyLanded`] when the field never saw the first
+/// key, and otherwise with an error naming how much went out.
+fn type_over_selection(
     pid: i32,
     element: AXUIElementRef,
     element_ptr: usize,
@@ -869,30 +886,51 @@ fn type_confirmed(
     baseline: &str,
 ) -> anyhow::Result<()> {
     let total = value.chars().count();
-    let mut typed = String::with_capacity(value.len());
-    for (sent, ch) in value.chars().enumerate() {
-        if !keys_reach(pid, element_ptr, window_id) {
-            anyhow::bail!(
-                "the field stopped holding keyboard focus after {sent} of {total} character(s), \
-                 so typing stopped; it may hold part of the text"
-            );
+    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
+    let wait = RefCell::new(AxWait::arm(pid, &[AxSignal::Value]));
+    let typed = probe_and_burst(
+        value,
+        || keys_reach(pid, element_ptr, window_id),
+        |keys| {
+            wait.replace(AxWait::arm(pid, &[AxSignal::Value]));
+            post_unicode_keys(pid, Some(window_id), &bundle_id, false, keys, 0, || true).map(drop)
+        },
+        |shown| {
+            let cap = if shown.chars().nth(1).is_none() {
+                KEY_CONFIRM_TIMEOUT
+            } else {
+                DELIVERY_DRAIN_TIMEOUT
+            };
+            await_value(&wait.borrow(), element, shown, cap)
+        },
+    );
+    let read = || unsafe { copy_string_attr(element, "AXValue") };
+    match typed {
+        Ok(()) => Ok(()),
+        Err(ProbeBurstError::Send(error)) => Err(error),
+        Err(ProbeBurstError::NotReady) => anyhow::bail!(
+            "the field stopped holding keyboard focus before typing, so none of the {total} \
+             character(s) was sent"
+        ),
+        Err(ProbeBurstError::FirstKeyUnlanded)
+            if first_key_never_landed(&wait.borrow(), KEY_CONFIRM_TIMEOUT, baseline, read) =>
+        {
+            Err(NoKeyLanded.into())
         }
-        let mut key = [0u8; 4];
-        crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
-        typed.push(ch);
-        if !await_value(element, &typed) {
-            let read = || unsafe { copy_string_attr(element, "AXValue") };
-            if sent == 0 && first_key_never_landed(KEY_CONFIRM_TIMEOUT, baseline, read) {
-                return Err(NoKeyLanded.into());
-            }
-            anyhow::bail!(
-                "the field did not show character {} of {total} in time, so typing stopped; it \
-                 may hold part of the text",
-                sent + 1
-            );
-        }
+        Err(ProbeBurstError::FirstKeyUnlanded) => anyhow::bail!(
+            "the field did not show character 1 of {total} in time, so typing stopped; it may \
+             hold part of the text"
+        ),
+        Err(ProbeBurstError::LostAfterFirst) => anyhow::bail!(
+            "the field stopped holding keyboard focus after 1 of {total} character(s), so typing \
+             stopped; it may hold part of the text"
+        ),
+        Err(ProbeBurstError::BurstUnconfirmed) => anyhow::bail!(
+            "all {total} character(s) were sent, but the field did not show the whole text in \
+             time; it may hold part of the text, and if it moved the focus while typing another \
+             control may hold the rest. Read the window again before typing more"
+        ),
     }
-    Ok(())
 }
 
 /// Whether pid-routed keys would reach `element_ptr` now: it holds keyboard
@@ -902,9 +940,44 @@ fn keys_reach(pid: i32, element_ptr: usize, window_id: u32) -> bool {
         && !crate::input::skylight::sibling_window_focused(pid, window_id)
 }
 
-/// After a dispatched gesture and a settle, whether the field still holds
+/// The end of an edit session, watched from before the gesture that ends it.
+struct EditEnd {
+    wait: AxWait<'static>,
+    /// The field held keyboard focus, so focus leaving it ends the edit.
+    held_focus: bool,
+}
+
+impl EditEnd {
+    fn watch(pid: i32, held_focus: bool) -> Self {
+        Self {
+            wait: AxWait::arm(pid, &[AxSignal::FocusedElement, AxSignal::Value]),
+            held_focus,
+        }
+    }
+
+    /// Whether the field still holds the requested value after the gesture
+    /// (`matches`); `None` when its value could not be read. The answer comes
+    /// once the value held for [`COMMIT_HOLD`] after focus moved off the field.
+    /// An edit not seen to end, or a value that differs, is read last after
+    /// [`COMMIT_SETTLE`].
+    fn value_survived(
+        &self,
+        moved_off: impl Fn() -> bool,
+        mut matches: impl FnMut() -> Option<bool>,
+    ) -> Option<bool> {
+        self.wait
+            .until_unbroken(COMMIT_SETTLE, COMMIT_HOLD, || {
+                (self.held_focus && matches() == Some(true) && moved_off()).then_some(true)
+            })
+            .or_else(matches)
+    }
+}
+
+/// After a dispatched gesture and its settle, whether the field still holds
 /// `requested`; `None` when its value could not be read.
 fn settled_value_survived(
+    end: &EditEnd,
+    pid: i32,
     element: AXUIElementRef,
     requested: &str,
     numeric: bool,
@@ -913,9 +986,13 @@ fn settled_value_survived(
     if !dispatched {
         return Some(false);
     }
-    std::thread::sleep(COMMIT_SETTLE);
-    let after = unsafe { copy_string_attr(element, "AXValue") }?;
-    Some(value_equal(&after, requested, numeric))
+    end.value_survived(
+        || focus_moved_off(pid, element as usize),
+        || {
+            let after = unsafe { copy_string_attr(element, "AXValue") }?;
+            Some(value_equal(&after, requested, numeric))
+        },
+    )
 }
 
 fn commit_written_value(
@@ -938,15 +1015,20 @@ fn commit_written_value(
         ),
         WritePlan::Retype(_) => unreachable!("the retype route does not write AXValue"),
         WritePlan::ValueThenConfirm => {
+            let focused = crate::input::ax_actions::is_element_focused(pid, element as usize);
+            let end = EditEnd::watch(pid, focused);
             let dispatched = unsafe { perform_action(element, "AXConfirm") } == kAXErrorSuccess;
-            let survived = settled_value_survived(element, requested, numeric, dispatched);
+            let survived =
+                settled_value_survived(&end, pid, element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, "AXConfirm")
         }
         WritePlan::ValueThenKey(key) => {
             let focused = take_keyboard_focus(pid, element as usize)
                 && keys_reach(pid, element as usize, window_id);
+            let end = EditEnd::watch(pid, focused);
             let dispatched = focused && crate::input::keyboard::press_key(pid, key, &[]).is_ok();
-            let survived = settled_value_survived(element, requested, numeric, dispatched);
+            let survived =
+                settled_value_survived(&end, pid, element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, key)
         }
     }
@@ -1102,6 +1184,7 @@ fn set_value_blocking(
             copy_string_attr(element, "AXValue")
         };
         let before = read();
+        let wait = AxWait::arm(pid, &[AxSignal::Value]);
         // Numeric controls (AXSlider / AXStepper) reject a CFString with
         // -25201 and need a CFNumber; a Chromium text input reports success
         // for a CFNumber write and empties itself. So the value goes as a
@@ -1155,13 +1238,11 @@ fn set_value_blocking(
                 return seen;
             }
             let started = std::time::Instant::now();
-            loop {
-                std::thread::sleep(REREAD_POLL);
+            wait.until(REREAD_SETTLE, |_| {
                 let seen = read_back();
-                if reread_settled(seen.1, seen.2, started.elapsed()) {
-                    return seen;
-                }
-            }
+                reread_settled(seen.1, seen.2, started.elapsed()).then_some(seen)
+            })
+            .unwrap_or_else(read_back)
         };
         let mut seen = settle(read_back());
         // WebKit form fields ignore an AXValue write while they are not
@@ -1249,23 +1330,25 @@ fn honest_verdict(
     }
 }
 
-const REREAD_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+/// How long an unchanged value may take to move before the write counts as not
+/// applied.
+const REREAD_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Whether the read-back `waited` after a write that had not moved the value
 /// is final. The requested value is at once. Any other change may be a step
 /// on the way there, so it counts after 100 ms; an unchanged value counts as
-/// not applied after 300 ms.
+/// not applied after [`REREAD_SETTLE`].
 fn reread_settled(
     verified: Option<bool>,
     changed: Option<bool>,
     waited: std::time::Duration,
 ) -> bool {
     let limit = if write_not_applied(verified, changed) {
-        300
+        REREAD_SETTLE
     } else {
-        100
+        std::time::Duration::from_millis(100)
     };
-    verified == Some(true) || waited >= std::time::Duration::from_millis(limit)
+    verified == Some(true) || waited >= limit
 }
 
 /// The read-back did not match and the value did not move: the app accepted
@@ -1333,7 +1416,7 @@ fn retype_blocking(
              AXValue clear, so typing would append to its current value"
         );
     }
-    // Typing over the selection, each key's read-back differs from the state
+    // Typing over the selection, the first key's read-back differs from the state
     // before it except when the old text already reads as the first typed
     // character (old "a", new "ab"): then a key still queued in the app would
     // pass as handled. Only that case, and an empty new value, delete the old
@@ -1352,8 +1435,9 @@ fn retype_blocking(
                  nothing was sent"
             );
         }
+        let wait = AxWait::arm(pid, &[AxSignal::Value]);
         crate::input::keyboard::press_key(pid, "delete", &[])?;
-        if !await_value(element, "") {
+        if !await_value(&wait, element, "", KEY_CONFIRM_TIMEOUT) {
             anyhow::bail!(
                 "[{element_index}] {role} did not clear its old text after Delete, so nothing \
                  was typed"
@@ -1363,15 +1447,16 @@ fn retype_blocking(
     }
 
     if !value.is_empty() {
-        type_confirmed(pid, element, element_ptr, window_id, value, baseline)?;
+        type_over_selection(pid, element, element_ptr, window_id, value, baseline)?;
     }
     let delivered = value.chars().count();
 
     // A field that auto-advanced or lost focus while typing would pass the
     // end key to another control, so the key goes only to this field.
-    let dispatched = keys_reach(pid, element_ptr, window_id)
-        && crate::input::keyboard::press_key(pid, end, &[]).is_ok();
-    let survived = settled_value_survived(element, value, false, dispatched);
+    let holds_focus = keys_reach(pid, element_ptr, window_id);
+    let edit = EditEnd::watch(pid, holds_focus);
+    let dispatched = holds_focus && crate::input::keyboard::press_key(pid, end, &[]).is_ok();
+    let survived = settled_value_survived(&edit, pid, element, value, false, dispatched);
     let edit_ended = dispatched && focus_moved_off(pid, element_ptr);
     let (committed, commit_detail) = judge_commit(dispatched, survived, edit_ended, end);
 
@@ -1514,8 +1599,9 @@ mod tests {
         classify_write, commit_written_value, file_name_needs_rename, first_key_never_landed,
         focus_settled, honest_verdict, is_file_name_cell, is_get_info_name_field, judge_commit,
         keystrokes_for_host, needs_clear_first, not_applied_result, refused_keystroke_plan,
-        text_field_host, write_not_applied, write_plan, SetValueOutcome, TextFieldHost, WritePlan,
-        GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
+        text_field_host, write_not_applied, write_plan, AxWait, EditEnd, SetValueOutcome,
+        TextFieldHost, WritePlan, COMMIT_HOLD, COMMIT_SETTLE, GET_INFO_RENAME_ROUTE,
+        LIST_RENAME_ROUTE,
     };
     use cua_driver_contract::ActionCommit;
     use std::time::Duration;
@@ -1966,15 +2052,58 @@ mod tests {
         assert!(!needs_clear_first("", ""));
     }
 
+    /// A wait for an app that never sends a notice.
+    fn silent() -> AxWait<'static> {
+        AxWait::arm(0, &[])
+    }
+
+    #[test]
+    fn a_value_that_holds_after_focus_moved_off_ends_the_commit_wait() {
+        let end = |held_focus| EditEnd {
+            wait: silent(),
+            held_focus,
+        };
+        let took = |held, moved: bool, value: Option<bool>| {
+            let start = std::time::Instant::now();
+            assert_eq!(end(held).value_survived(|| moved, || value), value);
+            start.elapsed()
+        };
+        assert!(took(true, true, Some(true)) >= COMMIT_HOLD);
+        // Nothing shows that the edit ended, or the value differs: the whole
+        // settle, then the last read.
+        for (held, moved, value) in [
+            (true, false, Some(true)),
+            (false, true, Some(true)),
+            (true, true, Some(false)),
+            (true, true, None),
+        ] {
+            assert!(took(held, moved, value) >= COMMIT_SETTLE);
+        }
+    }
+
+    #[test]
+    fn a_value_put_back_after_focus_moved_off_did_not_survive() {
+        let start = std::time::Instant::now();
+        let end = EditEnd {
+            wait: silent(),
+            held_focus: true,
+        };
+        let reverts = COMMIT_HOLD / 2;
+        assert_eq!(
+            end.value_survived(|| true, || Some(start.elapsed() < reverts)),
+            Some(false)
+        );
+    }
+
     #[test]
     fn focus_that_holds_ends_the_wait_and_a_clobbered_read_does_not() {
         // A wait that did not end early would run for an hour.
         let hour = Duration::from_secs(3600);
-        assert!(focus_settled(hour, || true));
+        assert!(focus_settled(&silent(), hour, || true));
 
         // Focus reads true once, is clobbered, then lands for good.
         let mut reads = 0;
-        assert!(focus_settled(hour, || {
+        assert!(focus_settled(&silent(), hour, || {
             reads += 1;
             reads == 1 || reads > 3
         }));
@@ -1983,8 +2112,8 @@ mod tests {
 
     #[test]
     fn focus_at_the_deadline_counts_and_no_focus_fails() {
-        assert!(focus_settled(Duration::ZERO, || true));
-        assert!(!focus_settled(Duration::ZERO, || false));
+        assert!(focus_settled(&silent(), Duration::ZERO, || true));
+        assert!(!focus_settled(&silent(), Duration::ZERO, || false));
     }
 
     #[test]
@@ -1993,15 +2122,17 @@ mod tests {
         let hour = Duration::from_secs(3600);
         // An unreadable value is not a change.
         let mut reads = [text("old"), None, text("a")].into_iter();
-        assert!(!first_key_never_landed(hour, "old", || reads
+        assert!(!first_key_never_landed(&silent(), hour, "old", || reads
             .next()
             .unwrap()));
 
         let window = Duration::from_millis(20);
         let start = std::time::Instant::now();
-        assert!(first_key_never_landed(window, "old", || text("old")));
+        assert!(first_key_never_landed(&silent(), window, "old", || text(
+            "old"
+        )));
         assert!(start.elapsed() >= window);
-        assert!(!first_key_never_landed(window, "old", || None));
+        assert!(!first_key_never_landed(&silent(), window, "old", || None));
     }
 
     #[test]

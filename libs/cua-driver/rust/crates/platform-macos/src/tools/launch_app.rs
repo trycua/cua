@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use cua_driver_core::desktop_state::desktop;
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -307,7 +308,17 @@ async fn protect_launch(
             break;
         }
         crate::apps::reactivate_app(prior);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Until the front moved back; the focus change wakes the read.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        loop {
+            let before = desktop().snapshot();
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() || crate::apps::frontmost_pid_fresh() != Some(pid) {
+                break;
+            }
+            let tick = left.min(Duration::from_millis(50));
+            desktop().changed_since(before, tick).await;
+        }
     }
     let suppressed = crate::apps::frontmost_pid_fresh() != Some(pid);
     if slow && watch.is_armed() {
@@ -339,19 +350,17 @@ async fn protect_launch(
 }
 
 fn resolve_windows_for_pid(pid: i32) -> Vec<crate::windows::WindowInfo> {
-    for attempt in 0..5 {
+    use std::time::Duration;
+    let deadline = std::time::Instant::now() + Duration::from_millis(400);
+    let listed = desktop().poll(deadline, Duration::from_millis(100), || {
         let mut found = crate::windows::pid_windows_with_space_snapshot(pid, false).windows;
         found.retain(|w| w.bounds.width > 1.0 && w.bounds.height > 1.0);
         crate::windows::prefer_layer0(&mut found);
-        if !found.is_empty() {
-            rank_launch_windows(&mut found);
-            return found;
-        }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-    vec![]
+        (!found.is_empty()).then_some(found)
+    });
+    let mut windows = listed.unwrap_or_default();
+    rank_launch_windows(&mut windows);
+    windows
 }
 
 fn rank_launch_windows(windows: &mut [crate::windows::WindowInfo]) {

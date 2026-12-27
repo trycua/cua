@@ -798,6 +798,7 @@ unsafe extern "C" fn display_reconfiguration_callback(
 ) {
     DISPLAY_RECONFIG_GENERATION.fetch_add(1, Ordering::AcqRel);
     invalidate_active_display_cache();
+    crate::events::note_displays();
 }
 
 pub(crate) fn ensure_display_reconfiguration_callback() -> bool {

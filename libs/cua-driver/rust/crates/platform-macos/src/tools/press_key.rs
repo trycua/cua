@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::ax::bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef, Ax};
 use crate::ax::exact_target::{addressed_or_focused, probe_focused_element_in_window, AxWindowId};
+use crate::events::{AxSignal, AxWait};
 use crate::key_focus_guard::{menu_would_raise, stacked};
-use cua_driver_core::pacing::poll_until;
 
 use super::action_common::{input_refusal, run_guarded_with_snapshot, run_input};
 
@@ -208,6 +208,7 @@ fn dispatch_with_ax_oracle_cached(
     cached_focused: Option<Option<Ax>>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
+    let wait = AxWait::arm(pid, &[AxSignal::Value, AxSignal::Selection]);
     dispatch_with_ax_oracle_with(
         || match (explicit_element_ptr, cached_focused) {
             (None, Some(element)) => element,
@@ -216,14 +217,15 @@ fn dispatch_with_ax_oracle_cached(
         |el| super::type_text::classify_target_web_area(pid, Some(**el as usize), window_id),
         |el| read_native_ax_key_state(**el as usize),
         dispatch,
-        |check| poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || check().then_some(())).is_some(),
+        |check| {
+            wait.until(AX_ORACLE_WAIT, |_| check().then_some(()))
+                .is_some()
+        },
     )
 }
 
 /// Longest the oracle waits for the element to publish the key's effect.
 const AX_ORACLE_WAIT: std::time::Duration = std::time::Duration::from_millis(60);
-/// Interval between the oracle's reads of the element.
-const AX_ORACLE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
     matches!((&before.value, &after.value), (Some(before), Some(after)) if before != after)
@@ -663,6 +665,7 @@ impl super::backend::Native {
                     },
                     move |ptr| {
                         crate::input::ax_actions::with_confirmed_key_focus(
+                            pid,
                             Some(ptr),
                             crate::input::ax_actions::focus_element,
                             |target| {
@@ -943,6 +946,7 @@ impl super::backend::Native {
                             || {
                                 // Activation may replace the first responder; confirm inside the HID guard.
                                 crate::input::ax_actions::with_confirmed_key_focus(
+                                    pid,
                                     pre_focus_ptr,
                                     crate::input::ax_actions::focus_element,
                                     |target| {
@@ -992,6 +996,7 @@ impl super::backend::Native {
                     valid_focused_element,
                     || {
                         crate::input::ax_actions::with_confirmed_key_focus(
+                            pid,
                             pre_focus_ptr,
                             crate::input::ax_actions::focus_element,
                             |target| {
@@ -1094,6 +1099,7 @@ mod tests {
         use std::cell::RefCell;
         let events = RefCell::new(Vec::new());
         let result = crate::input::ax_actions::with_confirmed_key_focus(
+            0,
             Some(42),
             |target| {
                 events.borrow_mut().push(("focus", target));
@@ -1130,6 +1136,7 @@ mod tests {
         let events = RefCell::new(Vec::new());
         let mut checks = 0;
         crate::input::ax_actions::with_confirmed_key_focus(
+            0,
             Some(42),
             |target| {
                 events.borrow_mut().push(("focus", target));
@@ -1164,6 +1171,7 @@ mod tests {
         let sent = Cell::new(0);
         for target in [Some(42), None] {
             crate::input::ax_actions::with_confirmed_key_focus(
+                0,
                 target,
                 |_| Ok(()),
                 |_| true,
@@ -1176,6 +1184,7 @@ mod tests {
         }
         assert_eq!(sent.get(), 2);
         let failed = crate::input::ax_actions::with_confirmed_key_focus(
+            0,
             Some(42),
             |_| anyhow::bail!("focus unavailable"),
             |_| panic!("must not confirm failed focus"),
@@ -1183,6 +1192,7 @@ mod tests {
         );
         assert_eq!(failed.unwrap_err().to_string(), "focus unavailable");
         crate::input::ax_actions::with_confirmed_key_focus(
+            0,
             None,
             |_| panic!("window key has no element"),
             |_| panic!("window key has no element"),

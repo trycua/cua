@@ -4,10 +4,10 @@
 //! Steps that the macOS action tools share.
 
 use cua_driver_core::desktop_state::{spawn_blocking, UndoWatch};
-use cua_driver_core::pacing::poll_until;
 use cua_driver_core::protocol::ToolResult;
 
 use crate::apps;
+use crate::events::{AxSignal, AxWait};
 use crate::focus::key_focus::WindowStack;
 use crate::input::skylight;
 use crate::key_focus_guard::{stacked, KEY_FOCUS};
@@ -247,9 +247,10 @@ impl BackgroundPixelFocus {
                 .undo
                 .may_undo(crate::hid_activity::user_switched_recently);
         let user_is_front = if reactivated {
+            // The target announces that it lost the front.
+            let wait = AxWait::arm(self.pid, &[AxSignal::Deactivated]);
             let _ = apps::reactivate_app(user);
-            let ms = std::time::Duration::from_millis;
-            poll_until(ms(300), ms(15), || {
+            wait.until(std::time::Duration::from_millis(300), |_| {
                 (apps::frontmost_pid_fresh() == Some(user)).then_some(())
             })
             .is_some()

@@ -43,6 +43,12 @@ use crate::{Error, Result, SpaceCreate, Spaces};
 pub const RELAY_MACHINE_LIMIT: u32 = 32;
 /// How long a create waits for a new host to join.
 pub const JOIN_WAIT: Duration = Duration::from_secs(15 * 60);
+/// How long the relay has to answer before a pass removes nothing on its
+/// account.
+const EVIDENCE_WAIT: Duration = Duration::from_secs(20);
+/// How far a host's pairing code may be from the host's creation (the
+/// create itself, and clocks that differ).
+const CODE_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// An offer that failed to create is skipped this long.
 pub const OFFER_BACKOFF: Duration = Duration::from_secs(600);
 /// CPU overcommit the pool books mostly-idle Spaces at: the hosts' own
@@ -1988,9 +1994,39 @@ impl Spaces {
         }
     }
 
+    /// What the relay says right now about the account's machines and
+    /// pairing codes, both read afresh. The directory of
+    /// [`Spaces::relay_machines`] may be a moment old when the relay does
+    /// not answer, and a host listing shows a joined host as `booting` then:
+    /// neither is a reason to remove a host. Any failure is an error, never
+    /// an empty answer.
+    async fn relay_evidence(&self) -> Result<RelayEvidence> {
+        let read = async {
+            let relay = self.relay()?;
+            let token = relay.tokens.access_token().await?;
+            let client = cua_host::RelayClient::new(&relay.url)?;
+            let machines = match &relay.device {
+                Some(d) => d.machines_for(&client, &token).await?,
+                None => client.machines(&token).await?,
+            };
+            let codes = relay.client().await?.pairing_codes(&token).await?;
+            Ok(RelayEvidence { machines, codes })
+        };
+        tokio::time::timeout(EVIDENCE_WAIT, read)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Timeout(format!(
+                    "the relay did not answer within {} s",
+                    EVIDENCE_WAIT.as_secs()
+                )))
+            })
+    }
+
     /// One scale-in pass: removes idle cloud hosts at their billing
     /// boundary, cordons the least-used one when the others have room, and
-    /// says what it did.
+    /// says what it did. A host is only removed on what the relay, its cloud
+    /// or the host itself said in this pass; one that could not be asked
+    /// about is kept.
     pub async fn elastic_reconcile(&self) -> Result<Vec<Decision>> {
         // Prewarms past their TTL end first (on devices too).
         if let Err(e) = self.prewarm_reconcile().await {
@@ -2049,27 +2085,63 @@ impl Spaces {
         cloud.retain(|c| c.state != "gone");
         // Hosts that never joined within `JOIN_WAIT`, and hosts past their
         // TTL that are no longer serving (a powered-off machine is still
-        // billed until it is deleted): removed with their relay entry.
+        // billed until it is deleted): removed with their relay entry. Their
+        // listed state alone does not say so (a joined host is listed
+        // `booting` while the relay cannot be read, or once the relay no
+        // longer lists its used pairing code): the relay has to confirm it.
         let t0 = now();
+        let overdue =
+            |c: &CloudHost| is_booting(c) && t0.saturating_sub(c.started) > JOIN_WAIT.as_secs();
+        let expired = |c: &CloudHost| {
+            c.expires > 0 && t0 >= c.expires && !matches!(c.state.as_str(), "joined" | "cordoned")
+        };
+        let evidence = if cloud
+            .iter()
+            .any(|c| overdue(c) || expired(c) || c.state == "cordoned")
+        {
+            match self.relay_evidence().await {
+                Ok(e) => Some(e),
+                Err(e) => {
+                    tracing::warn!(
+                        "the relay could not be asked about the pool hosts; none is removed \
+                         as not joined, expired or drained in this pass: {e}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut ended: Vec<String> = Vec::new();
         for c in &cloud {
-            let booting = matches!(c.state.as_str(), "creating" | "booting");
-            let why = if booting && t0.saturating_sub(c.started) > JOIN_WAIT.as_secs() {
+            let (overdue, expired) = (overdue(c), expired(c));
+            if !overdue && !expired {
+                continue;
+            }
+            // Not known to be down: kept, and looked at again next pass.
+            let Some(evidence) = &evidence else {
+                continue;
+            };
+            let why = if overdue && evidence.never_joined(c) {
                 format!(
                     "never joined the pool within {} min",
                     JOIN_WAIT.as_secs() / 60
                 )
-            } else if c.expires > 0
-                && t0 >= c.expires
-                && !matches!(c.state.as_str(), "joined" | "cordoned")
-            {
+            } else if expired && !evidence.online(c) {
                 "past its TTL and no longer serving".to_string()
             } else {
+                tracing::warn!(
+                    host = c.name,
+                    state = c.state,
+                    "pool host kept: the relay does not confirm that it never joined or is down"
+                );
                 continue;
             };
-            let forgotten = self.forget_routing_host(&c.machine).await;
             match clouds.remove_host(&c.name).await {
                 Ok(()) => {
+                    // Only once it is gone: a host whose delete failed still
+                    // has its Spaces.
+                    let forgotten = self.forget_routing_host(&c.machine).await;
                     tracing::warn!(host = c.name, "pool host removed: {why}");
                     ledger_append(
                         self.home_dir(),
@@ -2098,17 +2170,51 @@ impl Spaces {
         let prewarmed = crate::prewarm::held(&crate::prewarm::load(self.home_dir()), t, None);
         // Hosts a create is still reaching (a host that just joined).
         let creating = self.inner.elastic.inner.lock().unwrap().creating.clone();
+        // The Spaces this home reaches through each host.
+        let routed: BTreeMap<String, u32> = match self.registry().direct_hosts() {
+            Ok(all) => all
+                .into_iter()
+                .map(|h| (h.space, h.spaces.len() as u32))
+                .collect(),
+            Err(e) => {
+                tracing::warn!("no pool host is scaled in: the Spaces here are not known: {e}");
+                return Ok(vec![]);
+            }
+        };
         let mut hosts = Vec::new();
         for c in &cloud {
-            if matches!(c.state.as_str(), "creating" | "booting") {
+            if is_booting(c) {
                 continue;
             }
             let node = offered
                 .iter()
                 .find(|o| o.id == c.machine)
                 .and_then(|o| o.node.clone());
-            let running: u32 = node.as_ref().map_or(0, |n| n.running.values().sum::<u32>())
-                + prewarmed.get(&c.name).copied().unwrap_or(0);
+            // What it runs, as it said itself in this pass. The relay refuses
+            // every call to a cordoned host, so that one counts by the Spaces
+            // the relay and this home know on it. Otherwise it is not known
+            // (the relay or the host did not answer), which is not "none".
+            let counted: Option<u32> = match (&node, &evidence) {
+                (Some(n), _) => Some(n.running.values().sum()),
+                (None, Some(e)) if c.state == "cordoned" => Some(
+                    e.spaces_on(&c.machine)
+                        + routed
+                            .get(&format!("relay:{}", c.machine))
+                            .copied()
+                            .unwrap_or(0),
+                ),
+                _ => None,
+            };
+            if counted.is_none() {
+                tracing::warn!(
+                    host = c.name,
+                    state = c.state,
+                    "pool host kept: what it runs is not known, so it is not idle"
+                );
+            }
+            // Not known counts as in use: it is kept, and its idle time
+            // starts over once it answers.
+            let running: u32 = counted.unwrap_or(1) + prewarmed.get(&c.name).copied().unwrap_or(0);
             let used = node.as_ref().map_or(0.0, |n| {
                 if n.memory_total_mb == 0 {
                     0.0
@@ -2146,6 +2252,7 @@ impl Spaces {
                 // A host holding a live prewarm is kept and never cordoned
                 // (its ready Spaces must stay reachable).
                 pinned: c.pinned
+                    || counted.is_none()
                     || prewarmed.contains_key(&c.name)
                     || creating.contains_key(&c.name),
             });
@@ -2367,6 +2474,73 @@ pub(crate) fn is_transient_host_error(e: &Error) -> bool {
     ]
     .iter()
     .any(|s| m.contains(s))
+}
+
+/// Whether `c` is listed as not having joined yet.
+fn is_booting(c: &CloudHost) -> bool {
+    matches!(c.state.as_str(), "creating" | "booting")
+}
+
+/// The relay's own answer about the account's machines and pairing codes
+/// ([`Spaces::relay_evidence`]).
+struct RelayEvidence {
+    machines: Vec<crate::relay::RelayMachine>,
+    codes: Vec<cua_host::PairingCode>,
+}
+
+impl RelayEvidence {
+    /// The pairing codes that may be `c`'s: minted for its name around its
+    /// creation. (A name comes back after its host is removed, and another
+    /// home of the account may use the same one.)
+    fn codes_of<'a>(
+        &'a self,
+        c: &'a CloudHost,
+    ) -> impl Iterator<Item = &'a cua_host::PairingCode> + 'a {
+        self.codes.iter().filter(move |p| {
+            p.name.as_deref() == Some(c.name.as_str())
+                && p.created_at.abs_diff(c.started) <= CODE_WINDOW.as_secs()
+        })
+    }
+
+    /// Whether the relay confirms that `c` never joined: it lists `c`'s
+    /// pairing code as not used. A host that joined once keeps a used code
+    /// and is never "still booting" again; without any code of `c` (the
+    /// relay lists a code only for a while) nothing is confirmed.
+    fn never_joined(&self, c: &CloudHost) -> bool {
+        if !c.machine.is_empty() {
+            return false;
+        }
+        let mut unused = false;
+        for p in self.codes_of(c) {
+            match (p.state.as_str(), &p.machine) {
+                ("active" | "expired" | "revoked", None) => unused = true,
+                // An earlier host of the name, removed since.
+                ("used", Some(m)) if !self.machines.iter().any(|x| x.id == *m) => {}
+                _ => return false,
+            }
+        }
+        unused
+    }
+
+    /// Whether the relay sees `c` connected now.
+    fn online(&self, c: &CloudHost) -> bool {
+        let up = |id: &str| self.machines.iter().any(|m| m.id == id && m.online);
+        if c.machine.is_empty() {
+            self.codes_of(c)
+                .filter_map(|p| p.machine.as_deref())
+                .any(up)
+        } else {
+            up(&c.machine)
+        }
+    }
+
+    /// How many Spaces the relay lists on host `machine`.
+    fn spaces_on(&self, machine: &str) -> u32 {
+        self.machines
+            .iter()
+            .filter(|m| m.host.as_deref() == Some(machine))
+            .count() as u32
+    }
 }
 
 /// Since when each host has been idle, from the ledger in order: `idle`

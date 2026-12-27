@@ -10,7 +10,8 @@
 //! and status need it, and a machine that cannot answer them looks dead.
 //! The order is `gate`, then `st`; nothing takes `gate` while holding `st`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -94,6 +95,8 @@ impl Inner {
         self.dir.join("intent.json")
     }
 
+    /// Whole and on the disk before the store changes, so that a crash never
+    /// leaves half of it (gate held: one writer, one temporary name).
     fn write_intent(&self, turn: &Turn<'_>, i: Intent) -> Result<()> {
         let i = Intent {
             epoch: turn.epoch,
@@ -101,7 +104,13 @@ impl Inner {
         };
         let p = self.intent_path();
         cua_home::guard_write(&p)?;
-        std::fs::write(p, serde_json::to_vec(&i)?)?;
+        let tmp = p.with_extension("tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec(&i)?)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &p)?;
         Ok(())
     }
 
@@ -115,30 +124,35 @@ impl Inner {
         st.eras.owner() == self.me && st.eras.divergence(st.log.tail()).is_none()
     }
 
+    /// Whether `turn` may still log what it wrote: this machine orders
+    /// writes, in the era the turn began in. An era that moved away and came
+    /// back is another one: its owner in between may have granted the same
+    /// conditional write.
+    fn holds(&self, st: &State, turn: &Turn<'_>) -> bool {
+        st.eras.epoch() == turn.epoch && self.orders_writes(st)
+    }
+
     /// Waits for this machine's turn to write; `None` when it is not the
-    /// owner.
-    async fn begin_write(&self) -> Option<Turn<'_>> {
+    /// owner. Fails while an earlier write could not be put right: a new one
+    /// would replace its intent.
+    async fn begin_write(&self) -> Result<Option<Turn<'_>>> {
         // Looked at first without the gate, which a replica may hold for as
         // long as it pulls a large file.
         if self.st.lock().await.eras.owner() != self.me {
-            return None;
+            return Ok(None);
         }
         let gate = self.gate.lock().await;
         // A write that reached the store and could not be logged (the disk
         // was full) is logged before the next one replaces its intent.
-        if let Err(e) = self.recover_intent_gated().await {
-            tracing::warn!(error = %e, "replica: an unfinished write could not be logged yet");
-        }
+        self.recover_intent_gated().await?;
         // A machine that lost the volume and took it back may still hold a
         // tail another owner did not see. New records must not cover it.
-        if let Err(e) = self.reconcile_locked().await {
-            tracing::warn!(error = %e, "replica: could not put this machine's divergent changes right yet");
-        }
+        self.reconcile_locked().await?;
         let st = self.st.lock().await;
-        (st.eras.owner() == self.me).then(|| Turn {
+        Ok(self.orders_writes(&st).then(|| Turn {
             _gate: gate,
             epoch: st.eras.epoch(),
-        })
+        }))
     }
 
     /// A crash between the store write and the log append leaves a head
@@ -148,64 +162,152 @@ impl Inner {
         self.recover_intent_gated().await
     }
 
-    /// [`Inner::recover_intent`] with the gate held.
-    async fn recover_intent_gated(&self) -> Result<()> {
-        let Ok(b) = std::fs::read(self.intent_path()) else {
-            return Ok(());
+    /// [`Inner::recover_intent`] with the gate held. Whatever moves the log's
+    /// tail calls it first: past that, what the write did can no longer be
+    /// told from what came after. The intent goes only once its write is in
+    /// the log or in the outbox.
+    pub(super) async fn recover_intent_gated(&self) -> Result<()> {
+        let path = self.intent_path();
+        let b = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
         };
-        let i: Intent = serde_json::from_slice(&b).unwrap_or_default();
+        if b.is_empty() {
+            // An older build, which did not sync it, lost power.
+            tracing::warn!("replica: the record of an unfinished write is empty");
+            self.clear_intent();
+            return Ok(());
+        }
+        let i: Intent = serde_json::from_slice(&b).map_err(|e| {
+            Error::Backend(format!(
+                "the record of an unfinished write ({}) cannot be read: {e}",
+                path.display()
+            ))
+        })?;
         let mut last: HashMap<String, Op> = HashMap::new();
-        {
-            let wanted: std::collections::HashSet<&str> =
-                i.keys.iter().map(|(k, _)| k.as_str()).collect();
+        let (whole_log, saved) = {
+            let wanted: HashSet<&str> = i.keys.iter().map(|(k, _)| k.as_str()).collect();
             let st = self.st.lock().await;
             for r in st.log.range(Pos::ZERO, st.log.tail()) {
                 if wanted.contains(r.op.key()) {
                     last.insert(r.op.key().to_string(), r.op);
                 }
             }
-        }
+            // Heads shown here while they wait in the outbox are not this
+            // write's.
+            let saved: HashSet<String> = st
+                .outbox
+                .items()
+                .iter()
+                .filter(|p| matches!(p.src, Src::Spool { .. }))
+                .filter_map(|p| p.meta.as_ref().map(|m| m.version.clone()))
+                .collect();
+            (st.log.after(Pos::ZERO, 0).is_some(), saved)
+        };
         let mut ops = vec![];
+        // Writes of an older build whose key the log says nothing about any
+        // more: the head may be theirs or an older one.
+        let mut unsure = vec![];
         for (n, (key, deleted)) in i.keys.iter().enumerate() {
-            let prev = i.prev.get(n).cloned().flatten();
-            match (deleted, self.store.head(key).await?) {
+            // An older build did not record the head before the write; the
+            // log knows it, unless it was trimmed.
+            let prev = match (i.prev.get(n), last.get(key)) {
+                (Some(prev), _) => Some(prev.clone()),
+                (None, Some(Op::Put { meta, .. })) => Some(Some(meta.clone())),
+                (None, Some(Op::Delete { .. })) => Some(None),
+                (None, None) => whole_log.then_some(None),
+            };
+            let op = match (deleted, self.store.head(key).await?) {
                 (false, Some(h)) => {
                     let logged = matches!(last.get(key), Some(Op::Put { meta, .. }) if meta.version == h.version);
-                    let untouched = prev.as_ref().is_some_and(|p| p.version == h.version);
-                    if !logged && !untouched {
-                        ops.push(Op::Put { meta: h, prev });
+                    let untouched = prev
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|p| p.version == h.version);
+                    if logged || untouched || saved.contains(&h.version) {
+                        continue;
+                    }
+                    Op::Put {
+                        meta: h,
+                        prev: prev.clone().flatten(),
                     }
                 }
                 (true, None) => {
-                    let logged = matches!(last.get(key), Some(Op::Delete { .. }));
-                    if !logged
-                        && let Ok(vs) = self.store.versions(key).await
-                        && let Some(v) = vs.into_iter().find(|v| v.deleted)
-                    {
-                        ops.push(Op::Delete {
-                            key: key.clone(),
-                            version: v.version,
-                            prev,
-                        });
+                    if matches!(last.get(key), Some(Op::Delete { .. })) {
+                        continue;
+                    }
+                    let Ok(vs) = self.store.versions(key).await else {
+                        continue;
+                    };
+                    let Some(v) = vs.into_iter().find(|v| v.deleted) else {
+                        continue;
+                    };
+                    Op::Delete {
+                        key: key.clone(),
+                        version: v.version,
+                        prev: prev.clone().flatten(),
                     }
                 }
-                _ => {}
+                _ => continue,
+            };
+            if prev.is_some() {
+                ops.push(op);
+            } else {
+                unsure.push(self.with_older_version(op).await);
             }
         }
-        if !ops.is_empty() {
+        if !ops.is_empty() || !unsure.is_empty() {
             let mut st = self.st.lock().await;
+            let tail = st.log.tail();
             if self.orders_writes(&st) {
                 let epoch = st.eras.epoch();
+                ops.append(&mut unsure);
                 self.commit_batch(&mut st, epoch, ops)?;
-            } else if i.epoch > 0 && i.epoch >= st.log.tail().epoch {
-                // Another machine took the volume during the write. It
-                // belongs to the era it was made in, past what the new owner
-                // had: the divergent tail, which goes to the new owner.
-                self.commit_batch(&mut st, i.epoch, ops)?;
+            } else {
+                // Another machine took the volume during the write, so the
+                // change goes to the new owner.
+                for op in &unsure {
+                    self.queue_for_owner(&mut st, op)?;
+                }
+                if (i.epoch > 0 && i.epoch >= tail.epoch) || st.eras.divergence(tail).is_some() {
+                    // It is past what the new owner had: it joins the
+                    // divergent tail, handed over below.
+                    self.commit_batch(&mut st, i.epoch.max(tail.epoch), ops)?;
+                } else {
+                    // The log already holds a later owner's records, or
+                    // nobody recorded the era. Queued before the heads move,
+                    // so that a crash here queues it again rather than
+                    // losing it.
+                    for op in &ops {
+                        self.queue_for_owner(&mut st, op)?;
+                    }
+                    drop(st);
+                    for op in ops.iter().rev() {
+                        self.rewind(op).await?;
+                    }
+                }
             }
         }
         self.clear_intent();
         self.reconcile_locked().await
+    }
+
+    /// `op` with the version its key had before it as `prev`, as far as the
+    /// store can tell.
+    async fn with_older_version(&self, mut op: Op) -> Op {
+        let ((key, version), prev) = match &mut op {
+            Op::Put { meta, prev } => ((&meta.key, &meta.version), prev),
+            Op::Delete { key, version, prev } => ((&*key, &*version), prev),
+        };
+        if let Ok(vs) = self.store.versions(key).await
+            && let Some(v) = vs.into_iter().find(|v| v.version < *version)
+            && !v.deleted
+            && let Ok((_, meta)) = self.store.get(key, Some(&v.version)).await
+        {
+            *prev = Some(meta);
+        }
+        op
     }
 
     /// Appends `op` to the log at the next position (state lock held).
@@ -236,14 +338,14 @@ impl Inner {
     }
 
     /// Logs what the turn wrote to the store. When the era moved while the
-    /// disk was busy, this machine may no longer order these writes: their
-    /// heads go back to what they were, and `None` says to ask the new owner.
-    async fn settle(&self, _turn: &Turn<'_>, ops: Vec<Op>) -> Result<Option<Pos>> {
+    /// disk was busy, even if it came back since, this turn no longer orders
+    /// these writes: their heads go back to what they were, and `None` says
+    /// to ask the owner of now.
+    async fn settle(&self, turn: &Turn<'_>, ops: Vec<Op>) -> Result<Option<Pos>> {
         {
             let mut st = self.st.lock().await;
-            if self.orders_writes(&st) {
-                let epoch = st.eras.epoch();
-                let pos = self.commit_batch(&mut st, epoch, ops)?;
+            if self.holds(&st, turn) {
+                let pos = self.commit_batch(&mut st, turn.epoch, ops)?;
                 drop(st);
                 self.clear_intent();
                 self.wake.notify_one();
@@ -282,8 +384,10 @@ impl Inner {
         body: Body,
         cond: Condition,
     ) -> std::result::Result<Result<(ObjectMeta, Pos)>, Body> {
-        let Some(turn) = self.begin_write().await else {
-            return Err(body);
+        let turn = match self.begin_write().await {
+            Ok(Some(turn)) => turn,
+            Ok(None) => return Err(body),
+            Err(e) => return Ok(Err(e)),
         };
         match self.put_in_turn(&turn, key, body, cond).await {
             Ok(Wrote::Logged(meta, pos)) => Ok(Ok((meta, pos))),
@@ -333,7 +437,7 @@ impl Inner {
     }
 
     pub(super) async fn owner_delete(&self, key: &str, cond: Condition) -> Result<Pos> {
-        match self.begin_write().await {
+        match self.begin_write().await? {
             Some(turn) => self.delete_in_turn(&turn, key, cond).await,
             None => Err(Error::Backend(NOT_OWNER.into())),
         }
@@ -592,6 +696,40 @@ impl Inner {
         Ok(Body::File(path))
     }
 
+    /// [`Inner::begin_write`] for a pending change.
+    async fn begin_pending(&self) -> std::result::Result<Turn<'_>, Outcome> {
+        let message = match self.begin_write().await {
+            Ok(Some(turn)) => return Ok(turn),
+            Ok(None) => NOT_OWNER.into(),
+            Err(e) => e.to_string(),
+        };
+        Err(Outcome::Failed { message })
+    }
+
+    /// Logs a pending change whose version is already the head here.
+    async fn log_visible(&self, turn: &Turn<'_>, head: ObjectMeta) -> Outcome {
+        let mut st = self.st.lock().await;
+        if !self.holds(&st, turn) {
+            return Outcome::Failed {
+                message: NOT_OWNER.into(),
+            };
+        }
+        let op = Op::Put {
+            meta: head.clone(),
+            prev: None,
+        };
+        match self.commit_locked(&mut st, op) {
+            Ok(pos) => {
+                drop(st);
+                self.wake.notify_one();
+                Outcome::Applied { meta: head, pos }
+            }
+            Err(e) => Outcome::Failed {
+                message: e.to_string(),
+            },
+        }
+    }
+
     async fn apply_pending(
         self: &Arc<Self>,
         link: Option<&Arc<Link>>,
@@ -605,10 +743,9 @@ impl Inner {
             .map(|b| remap.get(b).cloned().unwrap_or_else(|| b.clone()));
         let Some(meta) = op.meta.as_ref() else {
             // A delete.
-            let Some(turn) = self.begin_write().await else {
-                return Outcome::Failed {
-                    message: NOT_OWNER.into(),
-                };
+            let turn = match self.begin_pending().await {
+                Ok(turn) => turn,
+                Err(o) => return o,
             };
             let head = match self.store.head(&op.key).await {
                 Ok(h) => h,
@@ -635,29 +772,15 @@ impl Inner {
         // The head may be this very change, made visible here while it
         // waited (a version of its own, never written to the log). The owner
         // must log it, not take it for content it already holds.
-        if matches!(Condition::from(op.cond.clone()), Condition::None)
-            && let Some(_turn) = self.begin_write().await
-            && let Ok(Some(h)) = self.store.head(&op.key).await
-            && h.version == meta.version
-        {
-            let mut st = self.st.lock().await;
-            if st.eras.owner() == self.me {
-                return match self.commit_locked(
-                    &mut st,
-                    Op::Put {
-                        meta: h.clone(),
-                        prev: None,
-                    },
-                ) {
-                    Ok(pos) => {
-                        drop(st);
-                        self.wake.notify_one();
-                        Outcome::Applied { meta: h, pos }
-                    }
-                    Err(e) => Outcome::Failed {
-                        message: e.to_string(),
-                    },
-                };
+        if matches!(Condition::from(op.cond.clone()), Condition::None) {
+            let turn = match self.begin_pending().await {
+                Ok(turn) => turn,
+                Err(o) => return o,
+            };
+            if let Ok(Some(h)) = self.store.head(&op.key).await
+                && h.version == meta.version
+            {
+                return self.log_visible(&turn, h).await;
             }
         }
         // Content first, before taking a turn.
@@ -676,10 +799,9 @@ impl Inner {
                 }
             }
         };
-        let Some(turn) = self.begin_write().await else {
-            return Outcome::Failed {
-                message: NOT_OWNER.into(),
-            };
+        let turn = match self.begin_pending().await {
+            Ok(turn) => turn,
+            Err(o) => return o,
         };
         let head = match self.store.head(&op.key).await {
             Ok(h) => h,
@@ -1053,7 +1175,7 @@ impl Inner {
         let unique = items
             .iter()
             .map(|(k, _)| k.as_str())
-            .collect::<std::collections::HashSet<_>>()
+            .collect::<HashSet<_>>()
             .len()
             == items.len();
         let items: Vec<(String, Body)> = if unique && !items.is_empty() {
@@ -1083,7 +1205,7 @@ impl Inner {
         &self,
         items: Vec<(String, Vec<u8>)>,
     ) -> Result<std::result::Result<(Vec<ObjectMeta>, Pos), Vec<(String, Body)>>> {
-        let Some(turn) = self.begin_write().await else {
+        let Some(turn) = self.begin_write().await? else {
             return Ok(Err(items
                 .into_iter()
                 .map(|(k, b)| (k, Body::Bytes(b)))
@@ -1469,8 +1591,10 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::super::era::EraRec;
-    use super::super::node::{Config, ReplicaNode};
+    use super::super::link::{Counters, Handler};
+    use super::super::node::{Config, PeerLinks, ReplicaNode};
     use super::super::simnet::SimNet;
+    use super::super::wire::RecordW;
     use super::*;
 
     async fn open(dir: &std::path::Path) -> ReplicaNode {
@@ -1489,10 +1613,14 @@ mod tests {
     }
 
     async fn laptop_takes_over(node: &ReplicaNode) {
+        takes_over(node, "laptop").await;
+    }
+
+    async fn takes_over(node: &ReplicaNode, who: &str) {
         let mut st = node.inner.st.lock().await;
         let rec = EraRec {
             epoch: st.eras.epoch() + 1,
-            owner: "laptop".into(),
+            owner: who.into(),
             base: st.log.tail(),
             at_ms: 0,
         };
@@ -1513,7 +1641,7 @@ mod tests {
             .await
             .unwrap();
         {
-            let turn = node.inner.begin_write().await.unwrap();
+            let turn = node.inner.begin_write().await.unwrap().unwrap();
             let keys = vec![("a".to_string(), false), ("untouched".to_string(), false)];
             let i = Intent {
                 keys,
@@ -1584,7 +1712,7 @@ mod tests {
             .owner_put("a", Body::Bytes(b"x".to_vec()), Condition::None)
             .await
             .unwrap();
-        let turn = node.inner.begin_write().await.unwrap();
+        let turn = node.inner.begin_write().await.unwrap().unwrap();
         laptop_takes_over(&node).await;
         let e = node
             .inner
@@ -1594,5 +1722,316 @@ mod tests {
         assert!(is_not_owner(&e), "{e}");
         assert_eq!(node.inner.store.head("a").await.unwrap(), Some(meta));
         assert_eq!(node.inner.st.lock().await.log.tail(), pos);
+    }
+
+    async fn put(node: &ReplicaNode, key: &str, bytes: &[u8]) -> ObjectMeta {
+        let body = Body::Bytes(bytes.to_vec());
+        let r = node.inner.owner_put(key, body, Condition::None).await;
+        r.unwrap().0
+    }
+
+    /// A write of `keys` that wrote its intent and went no further.
+    async fn unfinished_write(node: &ReplicaNode, keys: &[(&str, Option<&ObjectMeta>)]) {
+        let turn = node.inner.begin_write().await.unwrap().unwrap();
+        let i = Intent {
+            keys: keys.iter().map(|(k, _)| (k.to_string(), false)).collect(),
+            prev: keys.iter().map(|(_, p)| p.cloned()).collect(),
+            ..Default::default()
+        };
+        node.inner.write_intent(&turn, i).unwrap();
+    }
+
+    /// `a` was written when the crash came, after the laptop took over.
+    /// Returns the head before and the one that landed.
+    async fn landed_and_lost(node: &ReplicaNode) -> (ObjectMeta, ObjectMeta) {
+        let before = put(node, "a", b"before").await;
+        unfinished_write(node, &[("a", Some(&before))]).await;
+        let store = &node.inner.store;
+        let during = store.put("a", b"during".to_vec(), Condition::None).await;
+        laptop_takes_over(node).await;
+        (before, during.unwrap())
+    }
+
+    /// An empty file the laptop wrote as its first record.
+    fn from_laptop(key: &str) -> Record {
+        let meta = ObjectMeta {
+            key: key.into(),
+            size: 0,
+            etag: "empty".into(),
+            version: FsBackend::new_version(),
+            modified_ms: crate::now_ms(),
+        };
+        Record {
+            pos: Pos { epoch: 2, seq: 1 },
+            op: Op::Put { meta, prev: None },
+            at_ms: crate::now_ms(),
+        }
+    }
+
+    /// A link to a laptop that answers every request with `heads`. The
+    /// second value is the laptop's end.
+    fn laptop_link(chan: Chan, heads: Vec<ObjectMeta>) -> (Arc<Link>, Arc<Link>) {
+        let answer: Handler = Arc::new(move |link, frame, _| {
+            let items = heads.clone();
+            Box::pin(async move {
+                let at = Pos { epoch: 2, seq: 1 };
+                let done = true;
+                link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
+            })
+        });
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let end = |stream, peer: &str, initiated| {
+            Link::spawn(
+                Box::new(stream),
+                peer.into(),
+                peer.into(),
+                chan,
+                initiated,
+                Arc::new(Counters::default()),
+                answer.clone(),
+                |_| {},
+            )
+        };
+        (end(a, "laptop", true), end(b, "studio", false))
+    }
+
+    /// `a` is back at `before` and `during` waits for the owner, once.
+    async fn assert_handed_over(node: &ReplicaNode, before: &ObjectMeta, during: &ObjectMeta) {
+        let head = node.inner.store.head("a").await.unwrap();
+        assert_eq!(head.as_ref(), Some(before));
+        let st = node.inner.st.lock().await;
+        let [p] = st.outbox.items() else {
+            panic!("one change waits: {:?}", st.outbox.items());
+        };
+        assert_eq!(p.meta.as_ref(), Some(during));
+        assert_eq!(p.base.as_ref(), Some(&before.version));
+        assert!(!node.inner.intent_path().exists());
+    }
+
+    /// An intent that cannot be read may name heads the log does not know:
+    /// nothing is written over it, and it stays for someone to look at.
+    #[tokio::test]
+    async fn an_unreadable_intent_stops_writes_and_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let before = put(&node, "a", b"before").await;
+        let intent = node.inner.intent_path();
+        let torn = br#"{"keys":[["a",fal"#;
+        std::fs::write(&intent, torn).unwrap();
+        node.inner.recover_intent().await.unwrap_err();
+        let body = Body::Bytes(b"after".to_vec());
+        let r = node.inner.owner_put("a", body, Condition::None).await;
+        assert!(!is_not_owner(&r.unwrap_err()));
+        let items = vec![("a".to_string(), b"after".to_vec())];
+        node.inner.write_many(items).await.unwrap_err();
+        node.inner
+            .owner_delete("a", Condition::None)
+            .await
+            .unwrap_err();
+        assert_eq!(node.inner.store.head("a").await.unwrap(), Some(before));
+
+        // Nor does the log move past it.
+        laptop_takes_over(&node).await;
+        let tail = node.inner.st.lock().await.log.tail();
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let rec = from_laptop("b");
+        let recs = vec![RecordW {
+            pos: rec.pos,
+            op: rec.op,
+            at_ms: rec.at_ms,
+            body: Some((0, 0)),
+        }];
+        let m = node.inner.handle_append(&link, 2, recs, vec![]).await;
+        assert!(matches!(m, Msg::Error { .. }), "{m:?}");
+        let m = node.inner.handle_snapshot(&link, rec.pos).await;
+        assert!(matches!(m, Msg::Error { .. }), "{m:?}");
+        assert_eq!(node.inner.st.lock().await.log.tail(), tail);
+        assert_eq!(std::fs::read(&intent).unwrap(), torn);
+    }
+
+    /// The machine comes back to a log that already holds the new owner's
+    /// records, with an intent of an earlier era or of an older build.
+    #[tokio::test]
+    async fn an_old_intent_hands_over_what_landed_and_leaves_newer_heads() {
+        for old_build in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            let before = put(&node, "a", b"before").await;
+            let b = put(&node, "b", b"before").await;
+            unfinished_write(&node, &[("a", Some(&before)), ("b", Some(&b))]).await;
+            let store = &node.inner.store;
+            let during = store.put("a", b"during".to_vec(), Condition::None).await;
+            let during = during.unwrap();
+            laptop_takes_over(&node).await;
+            let rec = from_laptop("b");
+            let Op::Put { meta: newer, .. } = rec.op.clone() else {
+                unreachable!()
+            };
+            let src = ApplySource::Bytes(vec![]);
+            store.apply_put(newer.clone(), src).await.unwrap();
+            node.inner.st.lock().await.log.append(rec.clone()).unwrap();
+            if old_build {
+                let old = br#"{"keys":[["a",false],["b",false]]}"#;
+                std::fs::write(node.inner.intent_path(), old).unwrap();
+            }
+            drop(node);
+
+            let node = open(dir.path()).await;
+            assert_handed_over(&node, &before, &during).await;
+            let head = node.inner.store.head("b").await.unwrap();
+            assert_eq!(head, Some(newer), "old build: {old_build}");
+            assert_eq!(node.inner.st.lock().await.log.tail(), rec.pos);
+        }
+    }
+
+    /// The intent goes only once its change is safe in the outbox, and
+    /// trying again does not queue it twice.
+    #[tokio::test]
+    async fn an_intent_stays_until_its_change_is_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let (before, during) = landed_and_lost(&node).await;
+        {
+            let mut st = node.inner.st.lock().await;
+            st.log.append(from_laptop("b")).unwrap();
+        }
+        let outbox = node.inner.dir.join("outbox");
+        std::fs::remove_dir(&outbox).unwrap();
+        node.inner.recover_intent().await.unwrap_err();
+        assert!(node.inner.intent_path().exists());
+        let head = node.inner.store.head("a").await.unwrap();
+        assert_eq!(head.as_ref(), Some(&during));
+
+        std::fs::create_dir(&outbox).unwrap();
+        // It got as far as the outbox the last time.
+        {
+            let mut st = node.inner.st.lock().await;
+            let op = Op::Put {
+                meta: during.clone(),
+                prev: Some(before.clone()),
+            };
+            node.inner.queue_for_owner(&mut st, &op).unwrap();
+        }
+        node.inner.recover_intent().await.unwrap();
+        assert_handed_over(&node, &before, &during).await;
+    }
+
+    /// An older build's intent for a key whose records were trimmed: the
+    /// head may be the owner's own, so it is offered and does not move.
+    #[tokio::test]
+    async fn a_head_that_may_not_be_ours_is_offered_and_not_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let before = put(&node, "a", b"before").await;
+        let head = put(&node, "a", b"now").await;
+        laptop_takes_over(&node).await;
+        let at = Pos { epoch: 2, seq: 1 };
+        node.inner.st.lock().await.log.reset_to(at).unwrap();
+        let old = br#"{"keys":[["a",false]]}"#;
+        std::fs::write(node.inner.intent_path(), old).unwrap();
+        node.inner.recover_intent().await.unwrap();
+        assert_eq!(
+            node.inner.store.head("a").await.unwrap(),
+            Some(head.clone())
+        );
+        let st = node.inner.st.lock().await;
+        let [p] = st.outbox.items() else {
+            panic!("one change waits: {:?}", st.outbox.items());
+        };
+        assert_eq!(p.meta, Some(head));
+        assert_eq!(p.base, Some(before.version));
+        assert!(!node.inner.intent_path().exists());
+    }
+
+    /// The volume went to the laptop and came back during a write. The turn
+    /// is over all the same: the laptop may have granted the same lease.
+    #[tokio::test]
+    async fn a_write_is_not_logged_in_a_later_era_of_the_same_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let before = put(&node, "a", b"before").await;
+        let tail = node.inner.st.lock().await.log.tail();
+        let turn = node.inner.begin_write().await.unwrap().unwrap();
+        laptop_takes_over(&node).await;
+        takes_over(&node, "studio").await;
+
+        let body = Body::Bytes(b"during".to_vec());
+        let w = node
+            .inner
+            .put_in_turn(&turn, "a", body, Condition::None)
+            .await
+            .unwrap();
+        assert!(matches!(w, Wrote::Moved(_)));
+        let e = node
+            .inner
+            .delete_in_turn(&turn, "a", Condition::None)
+            .await
+            .unwrap_err();
+        assert!(is_not_owner(&e), "{e}");
+        let o = node.inner.log_visible(&turn, before.clone()).await;
+        assert!(
+            matches!(&o, Outcome::Failed { message } if message == NOT_OWNER),
+            "{o:?}"
+        );
+        let head = node.inner.store.head("a").await.unwrap();
+        assert_eq!(head, Some(before));
+        assert_eq!(node.inner.st.lock().await.log.tail(), tail);
+        assert!(!node.inner.intent_path().exists());
+        drop(turn);
+
+        // A turn of the new era writes as usual.
+        put(&node, "a", b"after").await;
+        let tail = node.inner.st.lock().await.log.tail();
+        assert_eq!(tail, Pos { epoch: 3, seq: 1 });
+    }
+
+    #[tokio::test]
+    async fn an_append_recovers_a_leftover_intent_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let (before, during) = landed_and_lost(&node).await;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        // The new owner writes the same key.
+        let rec = from_laptop("a");
+        let Op::Put { meta: newer, .. } = rec.op.clone() else {
+            unreachable!()
+        };
+        let recs = vec![RecordW {
+            pos: rec.pos,
+            op: rec.op,
+            at_ms: rec.at_ms,
+            body: Some((0, 0)),
+        }];
+        let m = node.inner.handle_append(&link, 2, recs, vec![]).await;
+        assert_eq!(m, Msg::Ack { applied: rec.pos });
+        assert_eq!(node.inner.store.head("a").await.unwrap(), Some(newer));
+        let st = node.inner.st.lock().await;
+        let [p] = st.outbox.items() else {
+            panic!("one change waits: {:?}", st.outbox.items());
+        };
+        assert_eq!(p.meta, Some(during));
+        assert_eq!(p.base, Some(before.version));
+        assert!(!node.inner.intent_path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_recovers_a_leftover_intent_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let (before, during) = landed_and_lost(&node).await;
+        let (link, _laptop) = laptop_link(Chan::Data, vec![before.clone()]);
+        let data = PeerLinks {
+            ctl: None,
+            data: Some(link.clone()),
+        };
+        {
+            let mut links = node.inner.links.lock().unwrap();
+            links.insert("laptop".into(), data);
+        }
+        let at = Pos { epoch: 2, seq: 1 };
+        let m = node.inner.handle_snapshot(&link, at).await;
+        assert_eq!(m, Msg::Ack { applied: at });
+        assert_handed_over(&node, &before, &during).await;
+        assert_eq!(node.inner.st.lock().await.log.tail(), at);
     }
 }

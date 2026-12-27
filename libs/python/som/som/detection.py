@@ -1,6 +1,11 @@
+import hashlib
+import hmac
 import logging
+import os
+import stat
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -10,6 +15,103 @@ from PIL import Image
 from ultralytics import YOLO
 
 logger = logging.getLogger(__name__)
+
+OMNIPARSER_REPO_ID = "microsoft/OmniParser-v2.0"
+OMNIPARSER_MODEL_FILENAME = "icon_detect/model.pt"
+OMNIPARSER_MODEL_REVISION = "f55d0750e5b94db2125ef0b45b0fa4a85ddc59b4"
+OMNIPARSER_MODEL_SHA256 = "dab3d4351ad00b035db829909a4db98354d5a90f6990e4ac00222a9a95d4bf57"
+DEFAULT_MODEL_PATH = Path(__file__).parent / "weights" / "icon_detect" / "model.pt"
+_HASH_CHUNK_SIZE = 1024 * 1024
+
+
+def _expected_cached_model_path(cache_dir: Path) -> Path:
+    """Return the exact Hugging Face snapshot path for the pinned OmniParser weights."""
+    repo_dir = f"models--{OMNIPARSER_REPO_ID.replace('/', '--')}"
+    return (
+        cache_dir
+        / repo_dir
+        / "snapshots"
+        / OMNIPARSER_MODEL_REVISION
+        / Path(*OMNIPARSER_MODEL_FILENAME.split("/"))
+    )
+
+
+def _open_regular_file(path: Path) -> BinaryIO:
+    """Open path for binary reading, rejecting non-regular files without blocking on FIFOs."""
+    if path.is_dir():
+        raise ValueError(f"Model path is not a regular file: {path}")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Model path is not a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def _verify_model_sha256(path: Path, expected_sha256: str) -> None:
+    """Verify that path is a regular file whose SHA-256 matches expected_sha256."""
+    expected = expected_sha256.lower()
+    digest = hashlib.sha256()
+    with _open_regular_file(path) as handle:
+        for chunk in iter(lambda: handle.read(_HASH_CHUNK_SIZE), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest().lower()
+    if not hmac.compare_digest(actual, expected):
+        raise ValueError(f"Model SHA-256 mismatch for {path}: expected {expected}, got {actual}")
+
+
+def _copy_verified_model(src: Path, dst: Path, expected_sha256: str) -> None:
+    """Verify src against expected_sha256 and atomically copy it to dst."""
+    expected = expected_sha256.lower()
+    if dst.exists() and os.path.samefile(src, dst):
+        _verify_model_sha256(dst, expected)
+        return
+
+    # Verify before creating destination directories or temp files for tampered weights.
+    _verify_model_sha256(src, expected)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    digest = hashlib.sha256()
+    tmp_path: Optional[Path] = None
+    try:
+        with (
+            _open_regular_file(src) as reader,
+            tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=dst.parent,
+                prefix=f".{dst.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as writer,
+        ):
+            tmp_path = Path(writer.name)
+            for chunk in iter(lambda: reader.read(_HASH_CHUNK_SIZE), b""):
+                digest.update(chunk)
+                writer.write(chunk)
+            writer.flush()
+            os.fsync(writer.fileno())
+
+        actual = digest.hexdigest().lower()
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError(
+                f"Model SHA-256 mismatch while copying {src}: expected {expected}, got {actual}"
+            )
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 class DetectionProcessor:
@@ -28,8 +130,8 @@ class DetectionProcessor:
             cache_dir: Directory to cache downloaded models
             force_device: Force specific device (cuda, cpu, mps)
         """
-        self.model_path = model_path
-        self.cache_dir = cache_dir
+        self.model_path = Path(model_path) if model_path is not None else None
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.model = None  # type: Any  # Will be set to YOLO model in load_model
 
         # Set device
@@ -49,75 +151,78 @@ class DetectionProcessor:
 
         logger.info(f"Using device: {self.device}")
 
-    def load_model(self) -> None:
-        """Load or download the YOLO model."""
+    def _resolve_cached_or_download_model(self) -> Path:
+        """Return the exact pinned cached model path, or download the pinned revision."""
+        if self.cache_dir is not None:
+            expected_cache_path = _expected_cached_model_path(self.cache_dir)
+            if expected_cache_path.exists():
+                cache_root = self.cache_dir.resolve(strict=True)
+                resolved_cache_path = expected_cache_path.resolve(strict=True)
+                if not resolved_cache_path.is_relative_to(cache_root):
+                    raise ValueError(f"Cached model path escapes cache_dir: {expected_cache_path}")
+                logger.info(f"Found pinned model in cache: {expected_cache_path}")
+                return expected_cache_path
+
+        logger.info(
+            "Model not found locally, downloading pinned Microsoft OmniParser-v2.0 "
+            f"({OMNIPARSER_MODEL_REVISION[:12]})..."
+        )
         try:
-            # Set default model path if none provided
-            if self.model_path is None:
-                self.model_path = Path(__file__).parent / "weights" / "icon_detect" / "model.pt"
+            downloaded_path = hf_hub_download(
+                repo_id=OMNIPARSER_REPO_ID,
+                filename=OMNIPARSER_MODEL_FILENAME,
+                revision=OMNIPARSER_MODEL_REVISION,
+                cache_dir=self.cache_dir,
+            )
+        except Exception as e:
+            raise FileNotFoundError(
+                f"Failed to download model: {str(e)}\n"
+                "Please ensure you have internet connection and huggingface-hub installed."
+            ) from e
 
-            # Check if the model file already exists
-            if not self.model_path.exists():
-                logger.info(
-                    "Model not found locally, downloading from Microsoft OmniParser-v2.0..."
-                )
+        if not isinstance(downloaded_path, (str, os.PathLike)):
+            raise ValueError(f"Unexpected path returned by hf_hub_download: {downloaded_path!r}")
+        logger.info(f"Model downloaded to cache: {downloaded_path}")
+        return Path(downloaded_path)
 
-                # Create directory
-                self.model_path.parent.mkdir(parents=True, exist_ok=True)
-
-                try:
-                    # Check if the model exists in cache
-                    cache_path = None
-                    if self.cache_dir:
-                        # Try to find the model in the cache
-                        potential_paths = list(Path(self.cache_dir).glob("**/model.pt"))
-                        if potential_paths:
-                            cache_path = str(potential_paths[0])
-                            logger.info(f"Found model in cache: {cache_path}")
-
-                    if not cache_path:
-                        # Download from HuggingFace
-                        downloaded_path = hf_hub_download(
-                            repo_id="microsoft/OmniParser-v2.0",
-                            filename="icon_detect/model.pt",
-                            cache_dir=self.cache_dir,
-                        )
-                        cache_path = downloaded_path
-                        logger.info(f"Model downloaded to cache: {cache_path}")
-
-                    # Copy to package directory
-                    import shutil
-
-                    shutil.copy2(cache_path, self.model_path)
-                    logger.info(f"Model copied to: {self.model_path}")
-                except Exception as e:
-                    raise FileNotFoundError(
-                        f"Failed to download model: {str(e)}\n"
-                        "Please ensure you have internet connection and huggingface-hub installed."
-                    ) from e
-
-            # Make sure the model path exists before loading
-            if not self.model_path.exists():
-                raise FileNotFoundError(f"Model file not found at: {self.model_path}")
-
-            # If model is already loaded, skip reloading
+    def load_model(self) -> None:
+        """Load or download the pinned, SHA-256-verified YOLO model."""
+        try:
             if self.model is not None:
                 logger.info("Model already loaded, skipping reload")
                 return
 
-            logger.info(f"Loading YOLOv8 model from {self.model_path}")
-            from ultralytics import YOLO
+            if self.model_path is None:
+                if DEFAULT_MODEL_PATH.exists():
+                    target_path = DEFAULT_MODEL_PATH
+                else:
+                    target_path = self._resolve_cached_or_download_model()
+                _verify_model_sha256(target_path, OMNIPARSER_MODEL_SHA256)
+            elif self.model_path.exists():
+                target_path = self.model_path
+                _verify_model_sha256(target_path, OMNIPARSER_MODEL_SHA256)
+            else:
+                source_path = self._resolve_cached_or_download_model()
+                _copy_verified_model(source_path, self.model_path, OMNIPARSER_MODEL_SHA256)
+                target_path = self.model_path
+                logger.info(f"Verified model copied to: {target_path}")
 
-            self.model = YOLO(str(self.model_path))  # Convert Path to string for compatibility
+            logger.info(f"Loading YOLOv8 model from {target_path}")
+            model = YOLO(str(target_path))  # Convert Path to string for compatibility
 
-            # Verify model loaded successfully
-            if self.model is None:
+            if model is None:
                 raise ValueError("Model failed to initialize but didn't raise an exception")
 
             if self.device in ["cuda", "mps"]:
-                self.model.to(self.device)
+                model.to(self.device)
 
+            self.model_path = target_path
+            self.model = model
             logger.info(f"Model loaded successfully with device: {self.device}")
+        except ValueError as e:
+            logger.error(f"Failed to load model: {str(e)}")
+            self.model = None
+            raise
         except Exception as e:
             logger.error(f"Failed to load model: {str(e)}")
             # Re-raise with more informative message but preserve the model as None

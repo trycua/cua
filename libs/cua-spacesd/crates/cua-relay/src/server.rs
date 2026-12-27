@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Body;
-use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 use crate::assertion::{self, AssertionClaims, RelayKey, ASSERTION_HEADER};
 use crate::auth_log::{self, Reason, Route};
 use crate::devices::{DevicePolicy, DeviceStore, DEVICE_SESSION_HEADER};
-use crate::directory::{Directory, MachineRecord, MACHINE_TOKEN_PREFIX};
+use crate::directory::{Directory, DirectoryError, MachineRecord, MACHINE_TOKEN_PREFIX};
 use crate::meter::{Meter, MeterStream};
 use crate::mux::{self, Counted, Counters, MuxHandle};
 use crate::oidc::{Identity, OidcValidator};
@@ -338,6 +338,45 @@ pub(crate) enum Registrant {
     Account(String),
 }
 
+/// The credential a machine joins with.
+struct JoinCredential {
+    registrant: Registrant,
+    /// Hash of the machine token, for [`Registrant::Account`].
+    token_sha256: Option<String>,
+}
+
+/// Why a machine may not join.
+struct JoinRefusal {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl JoinRefusal {
+    const DRAINING: Self = Self::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the relay is restarting; reconnect",
+    );
+
+    const fn new(status: StatusCode, message: &'static str) -> Self {
+        Self { status, message }
+    }
+
+    /// Tells a computer that is already upgraded, with a close frame.
+    async fn close(self, mut socket: WebSocket) {
+        let code = match self.status {
+            StatusCode::SERVICE_UNAVAILABLE => close_code::RESTART,
+            StatusCode::TOO_MANY_REQUESTS => close_code::AGAIN,
+            _ => close_code::POLICY,
+        };
+        let frame = Message::Close(Some(CloseFrame {
+            code,
+            reason: self.message.into(),
+        }));
+        // A peer that does not read is dropped.
+        let _ = tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await;
+    }
+}
+
 /// One client (account user) using a machine.
 #[derive(Debug, Clone)]
 pub(crate) struct ClientPresence {
@@ -500,6 +539,8 @@ impl Machine {
 #[derive(Clone)]
 pub struct Relay {
     pub(crate) config: Arc<RelayConfig>,
+    /// The connected machines. Lock order: `machines`, then the directory's
+    /// records. The directory never calls out while it holds its lock.
     pub(crate) machines: Arc<Mutex<HashMap<String, Arc<Machine>>>>,
     generation: Arc<AtomicU64>,
     pub(crate) directory: Arc<Directory>,
@@ -1101,6 +1142,99 @@ impl Relay {
             }
         }
         None
+    }
+
+    /// Whether `id` may join with `credential`, given the connected
+    /// `machines`. The answer holds only while the caller keeps that lock:
+    /// whoever revokes a credential changes the directory first and then
+    /// drops the session under the same lock, so a join either sees the
+    /// change here or is dropped by it.
+    fn check_join(
+        &self,
+        machines: &HashMap<String, Arc<Machine>>,
+        id: &str,
+        credential: &JoinCredential,
+    ) -> Result<(), JoinRefusal> {
+        let record = self.directory.get(id);
+        match (&credential.registrant, record) {
+            (Registrant::Static(_), Some(_)) => {
+                return Err(JoinRefusal::new(
+                    StatusCode::CONFLICT,
+                    "computer id is registered to an account",
+                ));
+            }
+            (Registrant::Static(_), None) => {}
+            (Registrant::Account(owner), Some(record))
+                if record.owner.id == *owner
+                    && credential.token_sha256.as_ref() == Some(&record.token_sha256) =>
+            {
+                if self.directory.is_detached(&record) {
+                    return Err(JoinRefusal::new(
+                        StatusCode::FORBIDDEN,
+                        crate::api::DETACHED_MESSAGE,
+                    ));
+                }
+            }
+            // Removed, rotated or registered again since it was presented.
+            (Registrant::Account(_), _) => {
+                return Err(JoinRefusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid relay token",
+                ));
+            }
+        }
+        if machines
+            .get(id)
+            .is_some_and(|m| m.registrant != credential.registrant)
+        {
+            return Err(JoinRefusal::new(
+                StatusCode::CONFLICT,
+                "computer id registered with another token",
+            ));
+        }
+        // A session under `id` is this registrant's own (checked above) and
+        // the join replaces it, so it does not count.
+        if matches!(credential.registrant, Registrant::Static(_))
+            && machines
+                .values()
+                .filter(|m| m.registrant == credential.registrant && m.id != id)
+                .count()
+                >= self.config.max_machines_per_token
+        {
+            return Err(JoinRefusal::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "computer limit for this token reached",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers `id` in the directory ([`Directory::register`]) unless it is
+    /// connected with a static relay token. Both are decided under the
+    /// `machines` lock, as a join is, so an id never ends up registered to an
+    /// account and held by a static session.
+    pub(crate) async fn register_machine(
+        &self,
+        who: &Identity,
+        id: &str,
+        name: Option<&str>,
+        allow: Option<&[String]>,
+        confirmed: bool,
+    ) -> Result<(MachineRecord, String), DirectoryError> {
+        let pending = {
+            let machines = self.machines.lock().expect("machines");
+            if machines
+                .get(id)
+                .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
+            {
+                return Err(DirectoryError::Conflict(
+                    "computer id is connected with a relay token".into(),
+                ));
+            }
+            self.directory
+                .begin_register(who, id, name, allow, confirmed)?
+        };
+        self.directory.finish_register(pending).await
     }
 
     /// Drops machine `id` and cuts its clients.
@@ -1729,14 +1863,17 @@ async fn machine_connect_inner(
     if relay.is_draining() {
         return draining_response();
     }
-    let registrant = if let Some(index) = relay.token_index(&headers) {
+    let credential = if let Some(index) = relay.token_index(&headers) {
         if relay.directory.get(&id).is_some() {
             return text(
                 StatusCode::CONFLICT,
                 "computer id is registered to an account",
             );
         }
-        Registrant::Static(index)
+        JoinCredential {
+            registrant: Registrant::Static(index),
+            token_sha256: None,
+        }
     } else {
         let record = bearer(&headers, header::AUTHORIZATION.as_str())
             .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX))
@@ -1745,7 +1882,10 @@ async fn machine_connect_inner(
             Some(record) if record.id == id && relay.directory.is_detached(&record) => {
                 return text(StatusCode::FORBIDDEN, crate::api::DETACHED_MESSAGE)
             }
-            Some(record) if record.id == id => Registrant::Account(record.owner.id),
+            Some(record) if record.id == id => JoinCredential {
+                registrant: Registrant::Account(record.owner.id),
+                token_sha256: Some(record.token_sha256),
+            },
             Some(_) => {
                 return text(
                     StatusCode::FORBIDDEN,
@@ -1799,30 +1939,16 @@ async fn machine_connect_inner(
         .get(PHONE_SUPPORT_HEADER)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim() == "1");
-    {
+    // Refuses what is already known to fail, with an HTTP status. The join is
+    // settled after the upgrade.
+    let checked = {
         let machines = relay.machines.lock().expect("machines");
-        if let Registrant::Static(_) = registrant {
-            let same_token = machines
-                .values()
-                .filter(|m| m.registrant == registrant && m.id != id)
-                .count();
-            if same_token >= relay.config.max_machines_per_token {
-                return text(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "computer limit for this token reached",
-                );
-            }
-        }
-        if let Some(existing) = machines.get(&id) {
-            if existing.registrant != registrant {
-                return text(
-                    StatusCode::CONFLICT,
-                    "computer id registered with another token",
-                );
-            }
-        }
+        relay.check_join(&machines, &id, &credential)
+    };
+    if let Err(refusal) = checked {
+        return text(refusal.status, refusal.message);
     }
-    let owner = match &registrant {
+    let owner = match &credential.registrant {
         Registrant::Account(owner) => Some(owner.clone()),
         Registrant::Static(_) => None,
     };
@@ -1833,63 +1959,59 @@ async fn machine_connect_inner(
     let mut response = upgrade
         .max_message_size(64 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
-            let (inbound_tx, mut inbound_rx) = mpsc::channel(64);
-            let (handle, driver) = mux::spawn(
-                WsIo::new(socket),
-                yamux::Mode::Client,
-                inbound_tx,
-                relay.config.machine_max_streams,
-                relay.config.machine_window_bytes,
-            );
-            let generation = relay.generation.fetch_add(1, Ordering::SeqCst);
-            let machine = Arc::new(Machine {
-                id: id.clone(),
-                registrant,
-                version,
-                phone_support,
-                connected_at: SystemTime::now(),
-                generation,
-                handle,
-                counters: Arc::default(),
-                active: AtomicU32::new(0),
-                last_heartbeat: Mutex::new(Instant::now()),
-                abort: driver.abort_handle(),
-                clients_cut: Mutex::default(),
-                user_cuts: Mutex::default(),
-                clients: Mutex::default(),
-            });
-            // The limit was checked before the upgrade, and joins that arrive together all
-            // pass it. Settle it here, under the same lock as the insert: a join that would
-            // put its token past the limit is dropped (it retries), so the sessions already
-            // in keep their places. Counting by arrival here, not by `generation`, keeps a
-            // join that upgraded earlier but arrives later from pushing the count past it.
-            let (replaced, over_limit) = {
+            // Joins, registrations, removals and a drain can all happen while
+            // the upgrade completes, so the join is checked again under the
+            // same lock as the insert. A refused one leaves the sessions
+            // already in untouched.
+            let joined = {
                 let mut machines = relay.machines.lock().expect("machines");
-                // The drain began after the check above: do not take a tunnel
-                // the drain would not see (it closes what is registered).
-                if relay.is_draining() {
-                    drop(machines);
-                    driver.abort();
+                // The drain closes what is registered: it would not see a
+                // tunnel that joins after it.
+                let checked = if relay.is_draining() {
+                    Err(JoinRefusal::DRAINING)
+                } else {
+                    relay.check_join(&machines, &id, &credential)
+                };
+                match checked {
+                    Err(refusal) => Err((refusal, socket)),
+                    Ok(()) => {
+                        let (inbound_tx, inbound_rx) = mpsc::channel(64);
+                        let (handle, driver) = mux::spawn(
+                            WsIo::new(socket),
+                            yamux::Mode::Client,
+                            inbound_tx,
+                            relay.config.machine_max_streams,
+                            relay.config.machine_window_bytes,
+                        );
+                        let machine = Arc::new(Machine {
+                            id: id.clone(),
+                            registrant: credential.registrant,
+                            version,
+                            phone_support,
+                            connected_at: SystemTime::now(),
+                            generation: relay.generation.fetch_add(1, Ordering::SeqCst),
+                            handle,
+                            counters: Arc::default(),
+                            active: AtomicU32::new(0),
+                            last_heartbeat: Mutex::new(Instant::now()),
+                            abort: driver.abort_handle(),
+                            clients_cut: Mutex::default(),
+                            user_cuts: Mutex::default(),
+                            clients: Mutex::default(),
+                        });
+                        let replaced = machines.insert(id.clone(), machine.clone());
+                        Ok((machine, driver, inbound_rx, replaced))
+                    }
+                }
+            };
+            let (machine, driver, mut inbound_rx, replaced) = match joined {
+                Ok(joined) => joined,
+                Err((refusal, socket)) => {
+                    tracing::info!(machine = %id, reason = refusal.message, "machine refused after the upgrade");
+                    refusal.close(socket).await;
                     return;
                 }
-                let over_limit = matches!(machine.registrant, Registrant::Static(_))
-                    && machines
-                        .values()
-                        .filter(|m| m.registrant == machine.registrant && m.id != id)
-                        .count()
-                        >= relay.config.max_machines_per_token;
-                let replaced = if over_limit {
-                    None
-                } else {
-                    machines.insert(id.clone(), machine.clone())
-                };
-                (replaced, over_limit)
             };
-            if over_limit {
-                tracing::info!(machine = %id, "computer limit for this token reached");
-                driver.abort();
-                return;
-            }
             if let Some(old) = replaced {
                 // Both versions and the old session's age: two installs that
                 // share one computer id (and replace each other every few
@@ -1938,7 +2060,10 @@ async fn machine_connect_inner(
             watchdog.abort();
             machine.cut_clients();
             let mut machines = relay.machines.lock().expect("machines");
-            if machines.get(&id).is_some_and(|m| m.generation == generation) {
+            if machines
+                .get(&id)
+                .is_some_and(|m| m.generation == machine.generation)
+            {
                 machines.remove(&id);
             }
             tracing::info!(machine = %id, "machine disconnected");
@@ -4707,6 +4832,67 @@ mod tests {
         assert!(!bob_phone_3.is_cancelled());
 
         driver.abort();
+    }
+
+    /// A static join that lands after the registration route's early check:
+    /// the registration itself must refuse, and leave no record.
+    #[tokio::test]
+    async fn an_account_cannot_register_an_id_a_static_token_just_joined() {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let relay = relay(None);
+        let id = "machine-0001";
+        let (a, _b) = tokio::io::duplex(64);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        relay.machines.lock().unwrap().insert(
+            id.into(),
+            Arc::new(Machine {
+                id: id.into(),
+                registrant: Registrant::Static(0),
+                version: "0.0.0".into(),
+                phone_support: false,
+                connected_at: SystemTime::now(),
+                generation: 1,
+                handle,
+                counters: Arc::default(),
+                active: AtomicU32::new(0),
+                last_heartbeat: Mutex::new(Instant::now()),
+                abort: driver.abort_handle(),
+                clients_cut: Mutex::default(),
+                user_cuts: Mutex::default(),
+                clients: Mutex::default(),
+            }),
+        );
+        let ada = Identity {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        let refused = relay.register_machine(&ada, id, None, None, true).await;
+        assert!(
+            matches!(refused, Err(DirectoryError::Conflict(_))),
+            "{refused:?}"
+        );
+        assert!(relay.directory.get(id).is_none());
+        assert_eq!(relay.machine_ids(), [id]);
+
+        relay.drop_machine(id);
+        relay
+            .register_machine(&ada, id, None, None, true)
+            .await
+            .unwrap();
+        assert!(relay.directory.get(id).is_some());
     }
 
     #[test]

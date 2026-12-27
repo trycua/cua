@@ -14,7 +14,7 @@ pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
     request, FocusCleanupError, Mode, OnDialog, PendingRelease, Release, Worker,
-    MAX_BORROW_DURATION, MAX_IDLE_GAP,
+    MAX_BORROW_DURATION, MAX_IDLE_GAP, VALIDATE_LIMIT,
 };
 pub use machine::{
     desktop, Bounds, DesktopSnapshot, DesktopState, Event, OpenWindowsForPid, Ready, Repaint,

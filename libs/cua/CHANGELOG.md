@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.35.12](https://github.com/trycua/cua/compare/cua-sdk-v0.35.11...cua-sdk-v0.35.12) (2026-12-27)
+
+
+### Bug Fixes
+
+* **agents:** stop overwriting saved Hermes configuration ([#10566](https://github.com/trycua/cua/issues/10566)) ([2ba6c31](https://github.com/trycua/cua/commit/2ba6c31596599a2939dbc3c17992d4786b900ad3))
+* **sdk:** keep Keyvault payloads consistent when a batch commit fails ([#10562](https://github.com/trycua/cua/issues/10562)) ([e87b8ff](https://github.com/trycua/cua/commit/e87b8ffd0c6345de0ee178cda8aea5aadf5c443e))
+
 ## [0.35.11](https://github.com/trycua/cua/compare/cua-sdk-v0.35.10...cua-sdk-v0.35.11) (2026-12-26)
 
 

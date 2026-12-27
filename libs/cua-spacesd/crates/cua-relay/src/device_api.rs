@@ -19,7 +19,8 @@
 // Handlers short-circuit with ready-made responses.
 #![allow(clippy::result_large_err)]
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -377,6 +378,16 @@ pub(crate) async fn account(relay: &Relay, headers: &HeaderMap) -> Result<Identi
     })
 }
 
+struct Account(Identity);
+
+impl FromRequestParts<Relay> for Account {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        account(state, &parts.headers).await.map(Self)
+    }
+}
+
 /// The caller's enrolled device (required for changes).
 pub(crate) fn enrolled(
     relay: &Relay,
@@ -419,13 +430,10 @@ struct RegisterBody {
 
 async fn register(
     State(relay): State<Relay>,
+    Account(who): Account,
     headers: HeaderMap,
     Json(body): Json<RegisterBody>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Some(r) = too_many_calls(&relay, &who) {
         return r;
     }
@@ -483,13 +491,10 @@ struct SessionBody {
 
 async fn session(
     State(relay): State<Relay>,
+    Account(who): Account,
     headers: HeaderMap,
     Json(body): Json<SessionBody>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Some(r) = too_many_calls(&relay, &who) {
         return r;
     }
@@ -523,13 +528,10 @@ struct ApproveBody {
 
 async fn approve(
     State(relay): State<Relay>,
+    Account(who): Account,
     headers: HeaderMap,
     Json(body): Json<ApproveBody>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Some(r) = too_many_calls(&relay, &who) {
         return r;
     }
@@ -556,11 +558,7 @@ async fn approve(
     }
 }
 
-async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
+async fn list(State(relay): State<Relay>, Account(who): Account, headers: HeaderMap) -> Response {
     let current = match gate(&relay, session_header(&headers), &who) {
         Ok(g) => g.device().map(str::to_owned),
         Err(m) => return error(StatusCode::FORBIDDEN, "device_not_enrolled", m),
@@ -585,14 +583,11 @@ struct RenameBody {
 
 async fn rename(
     State(relay): State<Relay>,
+    Account(who): Account,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<RenameBody>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     let actor = match enrolled(&relay, &headers, &who) {
         Ok(d) => d,
         Err(r) => return r,
@@ -609,13 +604,10 @@ async fn rename(
 
 async fn revoke(
     State(relay): State<Relay>,
+    Account(who): Account,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     let actor = match enrolled(&relay, &headers, &who) {
         Ok(d) => d,
         Err(r) => return r,
@@ -651,11 +643,11 @@ async fn revoke(
 /// (its sessions, its viewer tickets, its alerts). Asked from a computer, or
 /// from a phone with a sign-in made just now, like any revoke of another
 /// device.
-async fn revoke_phones(State(relay): State<Relay>, headers: HeaderMap) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
+async fn revoke_phones(
+    State(relay): State<Relay>,
+    Account(who): Account,
+    headers: HeaderMap,
+) -> Response {
     let actor = match enrolled(&relay, &headers, &who) {
         Ok(d) => d,
         Err(r) => return r,
@@ -709,13 +701,10 @@ const MAX_AUDIT_EXPORT: usize = crate::devices::AUDIT_LIMIT;
 
 async fn audit(
     State(relay): State<Relay>,
+    Account(who): Account,
     headers: HeaderMap,
     Query(q): Query<AuditQuery>,
 ) -> Response {
-    let who = match account(&relay, &headers).await {
-        Ok(w) => w,
-        Err(r) => return r,
-    };
     if let Err(m) = gate(&relay, session_header(&headers), &who) {
         return error(StatusCode::FORBIDDEN, "device_not_enrolled", m);
     }

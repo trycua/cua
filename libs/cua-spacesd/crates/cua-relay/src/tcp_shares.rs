@@ -56,7 +56,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -1305,50 +1306,78 @@ fn feature(relay: &Relay) -> Result<Arc<TcpShares>, Response> {
     })
 }
 
-/// The computer's owner account, when the caller is its owner (from an
-/// enrolled device) or the computer itself.
-#[allow(clippy::result_large_err)] // axum's Response is the route error everywhere here.
-async fn owner_of(
-    relay: &Relay,
-    headers: &HeaderMap,
-    id: &str,
-) -> Result<(String, Option<String>), Response> {
-    if relay.tcp.as_ref().is_some_and(|t| t.config.edge) {
-        return edge_owner(relay, headers, id);
+enum TcpCaller {
+    Edge,
+    Relay(Box<Caller>),
+}
+
+struct TcpAuth {
+    tcp: Arc<TcpShares>,
+    caller: TcpCaller,
+}
+
+impl FromRequestParts<Relay> for TcpAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Relay) -> Result<Self, Self::Rejection> {
+        let tcp = feature(state)?;
+        let caller = if tcp.config.edge {
+            verify_edge_token(state, &parts.headers)?;
+            TcpCaller::Edge
+        } else {
+            let caller = crate::api::caller(state, &parts.headers).await?;
+            caller.require_device()?;
+            TcpCaller::Relay(Box::new(caller))
+        };
+        Ok(Self { tcp, caller })
     }
-    let caller = crate::api::caller(relay, headers).await?;
-    caller.require_device()?;
-    let record = relay
-        .directory
-        .get(id)
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such computer"))?;
-    match &caller {
-        Caller::Machine(m) if m.id == id => {}
-        Caller::Machine(_) => {
-            return Err(error(
-                StatusCode::FORBIDDEN,
-                "computer token for another computer",
-            ))
-        }
-        Caller::Account(who, _) => {
-            if who.user != record.owner.id {
-                // Not the owner: indistinguishable from a missing machine
-                // unless it is shared with the caller.
-                return Err(error(StatusCode::FORBIDDEN, "only the owner can do this"));
+}
+
+impl TcpAuth {
+    /// The computer's owner account, when the caller is its owner (from an
+    /// enrolled device), the computer itself, or a joined edge machine.
+    #[allow(clippy::result_large_err)] // axum's Response is the route error everywhere here.
+    fn owner_of(&self, relay: &Relay, id: &str) -> Result<(String, Option<String>), Response> {
+        match &self.caller {
+            TcpCaller::Edge => {
+                if relay.machine(id).is_none() {
+                    return Err(error(
+                        StatusCode::NOT_FOUND,
+                        "that computer is not joined to this edge",
+                    ));
+                }
+                Ok(("edge".into(), Some("machine".into())))
+            }
+            TcpCaller::Relay(caller) => {
+                let record = relay
+                    .directory
+                    .get(id)
+                    .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such computer"))?;
+                match caller.as_ref() {
+                    Caller::Machine(m) if m.id == id => {}
+                    Caller::Machine(_) => {
+                        return Err(error(
+                            StatusCode::FORBIDDEN,
+                            "computer token for another computer",
+                        ))
+                    }
+                    Caller::Account(who, _) => {
+                        if who.user != record.owner.id {
+                            // Not the owner: indistinguishable from a missing machine
+                            // unless it is shared with the caller.
+                            return Err(error(StatusCode::FORBIDDEN, "only the owner can do this"));
+                        }
+                    }
+                }
+                Ok((record.owner.id.clone(), caller.actor()))
             }
         }
     }
-    Ok((record.owner.id.clone(), caller.actor()))
 }
 
-/// On an edge: the caller must hold the edge's static token, and the
-/// machine must be joined with it.
+/// On an edge: the caller must hold the edge's static token.
 #[allow(clippy::result_large_err)] // axum's Response is the route error everywhere here.
-fn edge_owner(
-    relay: &Relay,
-    headers: &HeaderMap,
-    id: &str,
-) -> Result<(String, Option<String>), Response> {
+fn verify_edge_token(relay: &Relay, headers: &HeaderMap) -> Result<(), Response> {
     use subtle::ConstantTimeEq as _;
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -1366,13 +1395,7 @@ fn edge_owner(
             "missing or wrong edge token",
         ));
     }
-    if relay.machine(id).is_none() {
-        return Err(error(
-            StatusCode::NOT_FOUND,
-            "that computer is not joined to this edge",
-        ));
-    }
-    Ok(("edge".into(), Some("machine".into())))
+    Ok(())
 }
 
 fn audit(relay: &Relay, a: &Allocation, kind: &str, detail: &str) {
@@ -1402,18 +1425,15 @@ fn audit(relay: &Relay, a: &Allocation, kind: &str, detail: &str) {
 
 async fn allocate_route(
     State(relay): State<Relay>,
+    auth: TcpAuth,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(req): Json<AllocateRequest>,
 ) -> Response {
-    let tcp = match feature(&relay) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let (owner, actor) = match owner_of(&relay, &headers, &id).await {
+    let (owner, actor) = match auth.owner_of(&relay, &id) {
         Ok(v) => v,
         Err(r) => return r,
     };
+    let tcp = auth.tcp;
     // Only machines that joined as the account (not static-token machines)
     // carry public shares.
     if let Some(m) = relay.machine(&id).filter(|_| !tcp.config.edge) {
@@ -1447,41 +1467,30 @@ async fn allocate_route(
     (StatusCode::CREATED, Json(tcp.view(&a))).into_response()
 }
 
-async fn list_route(
-    State(relay): State<Relay>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let tcp = match feature(&relay) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if let Err(r) = owner_of(&relay, &headers, &id).await {
+async fn list_route(State(relay): State<Relay>, auth: TcpAuth, Path(id): Path<String>) -> Response {
+    if let Err(r) = auth.owner_of(&relay, &id) {
         return r;
     }
-    let rows: Vec<AllocationView> = tcp
+    let rows: Vec<AllocationView> = auth
+        .tcp
         .list()
         .iter()
         .filter(|a| a.machine == id)
-        .map(|a| tcp.view(a))
+        .map(|a| auth.tcp.view(a))
         .collect();
     Json(serde_json::json!({ "shares": rows })).into_response()
 }
 
 async fn keepalive_route(
     State(relay): State<Relay>,
+    auth: TcpAuth,
     Path((id, port)): Path<(String, u16)>,
-    headers: HeaderMap,
 ) -> Response {
-    let tcp = match feature(&relay) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if let Err(r) = owner_of(&relay, &headers, &id).await {
+    if let Err(r) = auth.owner_of(&relay, &id) {
         return r;
     }
-    match tcp.keepalive(&id, port) {
-        Some(a) => Json(tcp.view(&a)).into_response(),
+    match auth.tcp.keepalive(&id, port) {
+        Some(a) => Json(auth.tcp.view(&a)).into_response(),
         None => error(
             StatusCode::NOT_FOUND,
             "no such TCP share (it may have ended)",
@@ -1491,16 +1500,13 @@ async fn keepalive_route(
 
 async fn close_route(
     State(relay): State<Relay>,
+    auth: TcpAuth,
     Path((id, port)): Path<(String, u16)>,
-    headers: HeaderMap,
 ) -> Response {
-    let tcp = match feature(&relay) {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    if let Err(r) = owner_of(&relay, &headers, &id).await {
+    if let Err(r) = auth.owner_of(&relay, &id) {
         return r;
     }
+    let tcp = auth.tcp;
     let owned = tcp
         .allocations
         .lock()

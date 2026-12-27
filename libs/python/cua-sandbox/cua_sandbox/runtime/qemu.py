@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -84,16 +85,140 @@ def _legacy_forced() -> bool:
     return os.environ.get("CUA_SANDBOX_LEGACY_QEMU", "").lower() in ("1", "true", "yes")
 
 
-def _remove_session_disk(session_disks: dict[str, Path], name: str) -> None:
-    """Delete the overlay recorded for ``name``, if any."""
-    session_disk = session_disks.pop(name, None)
-    if session_disk is None:
-        return
+_active_session_overlay: ContextVar[
+    Optional[tuple[NativeQEMURuntime, str, list[Optional[Path]]]]
+] = ContextVar("_active_session_overlay", default=None)
+
+
+def _unlink_session_disk(session_disk: Path) -> None:
+    """Delete a single tracked session overlay, logging any OS error."""
     try:
         session_disk.unlink(missing_ok=True)
         logger.info(f"Removed session disk: {session_disk}")
     except OSError as exc:
         logger.warning(f"Could not remove session disk {session_disk}: {exc}")
+
+
+def _remove_session_disk(
+    session_disks: dict[str, Path],
+    name: str,
+    retired_disks: Optional[dict[str, set[Path]]] = None,
+) -> None:
+    """Delete the overlay(s) recorded for ``name``, if any."""
+    paths: list[Path] = []
+    session_disk = session_disks.pop(name, None)
+    if session_disk is not None:
+        paths.append(session_disk)
+    if retired_disks is not None:
+        paths.extend(retired_disks.pop(name, ()))
+    for path in paths:
+        _unlink_session_disk(path)
+
+
+def _commit_session_disk(
+    session_disks: dict[str, Path],
+    name: str,
+    created_overlay: Optional[Path],
+    retired_disks: Optional[dict[str, set[Path]]] = None,
+) -> None:
+    """Record ``created_overlay`` for ``name`` after a start completes."""
+    if created_overlay is None:
+        session_disks.pop(name, None)
+        if retired_disks is not None:
+            retired_disks.pop(name, None)
+        return
+    previous = session_disks.get(name)
+    if previous is not None and previous != created_overlay and retired_disks is not None:
+        retired_disks.setdefault(name, set()).add(previous)
+    if retired_disks is not None and name in retired_disks:
+        retired_disks[name].discard(created_overlay)
+        if not retired_disks[name]:
+            retired_disks.pop(name, None)
+    session_disks[name] = created_overlay
+
+
+def _release_session_disk(
+    session_disks: dict[str, Path],
+    name: str,
+    created_overlay: Optional[Path],
+    retired_disks: Optional[dict[str, set[Path]]] = None,
+) -> None:
+    """Remove only the ``created_overlay`` owned by a failed ``start()`` call."""
+    if created_overlay is None:
+        return
+    if session_disks.get(name) == created_overlay:
+        session_disks.pop(name, None)
+    if retired_disks is not None and name in retired_disks:
+        retired_disks[name].discard(created_overlay)
+        if not retired_disks[name]:
+            retired_disks.pop(name, None)
+    _unlink_session_disk(created_overlay)
+
+
+def _owned_overlay_path(
+    overlay: Optional[Path], caller_disk: Optional[str | Path] = None
+) -> Optional[Path]:
+    """Return the normalized overlay path when ``overlay`` is distinct from ``caller_disk``."""
+    if overlay is None:
+        return None
+    overlay_path = Path(os.path.abspath(overlay))
+    caller_path = Path(os.path.abspath(caller_disk)) if caller_disk else None
+    if caller_path is not None:
+        if overlay_path == caller_path:
+            return None
+        try:
+            if not overlay_path.is_symlink() and os.path.samefile(overlay_path, caller_path):
+                return None
+        except OSError:
+            pass
+    return overlay_path
+
+
+def _get_native_runtime(owner: Any) -> NativeQEMURuntime:
+    """Return the cached ``NativeQEMURuntime`` for a QEMU wrapper runtime."""
+    native = getattr(owner, "_native", None)
+    if native is None:
+        native = NativeQEMURuntime(
+            cpus=owner.cpu_count,
+            memory_mb=owner.memory_mb,
+            server_port=getattr(owner, "server_port", None),
+        )
+        owner._native = native
+    return native
+
+
+def _is_native_vm(owner: Any, name: str) -> bool:
+    """Return True when ``name`` is managed by the SDK-backed native QEMU runtime."""
+    from cua_sandbox import sandbox_state
+
+    if name in getattr(owner, "_native_names", set()):
+        return True
+    if (
+        name in getattr(owner, "_legacy_names", set())
+        or name in getattr(owner, "_session_disks", {})
+        or name in getattr(owner, "_processes", {})
+    ):
+        return False
+    return is_native_state(sandbox_state.load(name))
+
+
+def _set_vm_backend(owner: Any, name: str, *, native: bool) -> None:
+    """Record whether ``name`` was last started on the native or legacy backend."""
+    native_names = getattr(owner, "_native_names", set())
+    legacy_names = getattr(owner, "_legacy_names", set())
+    if native:
+        owner._native_names = native_names | {name}
+        owner._legacy_names = legacy_names - {name}
+    else:
+        owner._native_names = native_names - {name}
+        owner._legacy_names = legacy_names | {name}
+
+
+def _remove_native_session_disk(owner: Any, name: str) -> None:
+    """Delete any tracked overlay(s) for ``name`` on the cached native runtime."""
+    native = getattr(owner, "_native", None)
+    if native is not None:
+        native._remove_session_disk(name)
 
 
 def _close_process(proc: subprocess.Popen) -> None:
@@ -133,39 +258,57 @@ class NativeQEMURuntime(NativeRuntime):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._session_disks: dict[str, Path] = {}
+        self._retired_session_disks: dict[str, set[Path]] = {}
 
     async def start(self, image: Image, name: str, **opts: Any) -> RuntimeInfo:
-        previous = self._session_disks.get(name)
+        created: list[Optional[Path]] = [None]
+        token = _active_session_overlay.set((self, name, created))
         try:
-            return await super().start(image, name, **opts)
+            info = await super().start(image, name, **opts)
         except BaseException:
-            if self._session_disks.get(name) is not previous:
-                self._remove_session_disk(name)
+            _release_session_disk(
+                self._session_disks, name, created[0], self._retired_session_disks
+            )
             raise
+        finally:
+            _active_session_overlay.reset(token)
+        _commit_session_disk(self._session_disks, name, created[0], self._retired_session_disks)
+        return info
 
     async def _image_ref(self, image: Image, name: str, **opts) -> str:
         from cua_sandbox.builder.build import create_session_disk, has_build_work
         from cua_sandbox.image import registry_image
 
-        self._session_disks.pop(name, None)
+        active = _active_session_overlay.get()
+        active_slot = (
+            active[2] if active is not None and active[0] is self and active[1] == name else None
+        )
+
+        def _record(created_overlay: Optional[Path]) -> None:
+            if active_slot is not None:
+                active_slot[0] = created_overlay
+            else:
+                _commit_session_disk(
+                    self._session_disks, name, created_overlay, self._retired_session_disks
+                )
+
         disk = opts.get("disk_path") or image._disk_path
         ref = registry_image(image)
         if disk and not has_build_work(image):
+            _record(None)
             return f"disk:{disk}"
         if ref is not None and not disk:
             # The SDK pulls the pinned containerDisk.
             # NativeRuntime checks spacesd and applies VM layers after boot.
+            _record(None)
             return f"vm:{ref}"
         session = await create_session_disk(image, name, base_disk=Path(disk) if disk else None)
-        session_path = Path(os.path.abspath(session))
-        caller_path = Path(os.path.abspath(disk)) if disk else None
-        if caller_path is None or session_path != caller_path:
-            self._session_disks[name] = session_path
+        _record(_owned_overlay_path(Path(session), disk))
         return f"disk:{session}"
 
     def _remove_session_disk(self, name: str) -> None:
         """Delete the overlay this runtime created for ``name``, if any."""
-        _remove_session_disk(self._session_disks, name)
+        _remove_session_disk(self._session_disks, name, self._retired_session_disks)
 
     async def delete(self, name: str) -> None:
         try:
@@ -326,6 +469,10 @@ class QEMUBaremetalRuntime(Runtime):
         self._processes: dict[str, subprocess.Popen] = {}
         # Overlays this runtime created for ephemeral VMs, the only disks it may delete.
         self._session_disks: dict[str, Path] = {}
+        self._retired_session_disks: dict[str, set[Path]] = {}
+        self._native: Optional[NativeQEMURuntime] = None
+        self._native_names: set[str] = set()
+        self._legacy_names: set[str] = set()
 
     def _qemu_bin(self) -> str:
         from cua_sandbox.runtime.qemu_installer import qemu_bin
@@ -352,22 +499,10 @@ class QEMUBaremetalRuntime(Runtime):
         return disk_path
 
     def _native_runtime(self) -> NativeQEMURuntime:
-        native = getattr(self, "_native", None)
-        if native is None:
-            native = NativeQEMURuntime(
-                cpus=self.cpu_count,
-                memory_mb=self.memory_mb,
-                server_port=getattr(self, "server_port", None),
-            )
-            self._native = native
-        return native
+        return _get_native_runtime(self)
 
     def _is_native(self, name: str) -> bool:
-        from cua_sandbox import sandbox_state
-
-        if name in getattr(self, "_native_names", set()):
-            return True
-        return is_native_state(sandbox_state.load(name))
+        return _is_native_vm(self, name)
 
     async def start(self, image: Image, name: str, **opts) -> RuntimeInfo:
         ephemeral = opts.pop("ephemeral", True)
@@ -378,7 +513,7 @@ class QEMUBaremetalRuntime(Runtime):
             native = self._native_runtime()
             native.ephemeral = ephemeral
             info = await native.start(image, name, ephemeral=ephemeral, **opts)
-            self._native_names = getattr(self, "_native_names", set()) | {name}
+            _set_vm_backend(self, name, native=True)
             return info
 
         # The SDK-backed path above takes the readiness budget; this one waits
@@ -391,22 +526,21 @@ class QEMUBaremetalRuntime(Runtime):
 
         from cua_sandbox.builder.build import create_session_disk, has_build_work
 
-        self._session_disks.pop(name, None)
         # If image has build work or no direct disk path, use the builder to resolve
         overlay: Optional[Path] = None
+        caller_disk: Optional[Path] = None
         if not opts.get("disk_path") and not image._disk_path and image.kind == "vm":
             overlay = await create_session_disk(image, name)
             disk_path = str(overlay)
         elif has_build_work(image) and (image._disk_path or opts.get("disk_path")):
             # Has a base disk AND user layers/env/files — build user image + session overlay
-            base = Path(opts.get("disk_path") or image._disk_path)
-            overlay = await create_session_disk(image, name, base_disk=base)
+            caller_disk = Path(opts.get("disk_path") or image._disk_path)
+            overlay = await create_session_disk(image, name, base_disk=caller_disk)
             disk_path = str(overlay)
         else:
             disk_path = opts.get("disk_path") or image._disk_path
 
-        if overlay is not None and ephemeral:
-            self._session_disks[name] = Path(os.path.abspath(overlay))
+        created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
 
         proc: Optional[subprocess.Popen] = None
         daemonized = False
@@ -574,7 +708,6 @@ class QEMUBaremetalRuntime(Runtime):
             else:
                 # Popen mode: keep reference to the process (Windows, or when -daemonize removed)
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                self._processes[name] = proc
                 import time
 
                 time.sleep(2)
@@ -625,18 +758,25 @@ class QEMUBaremetalRuntime(Runtime):
                     status="running",
                 )
 
-            return info
         except BaseException:
             try:
                 if proc is not None:
-                    if self._processes.get(name) is proc:
-                        self._processes.pop(name, None)
                     _close_process(proc)
                 elif daemonized:
                     self._stop_daemonized(name)
             finally:
-                self._remove_session_disk(name)
+                _release_session_disk(
+                    self._session_disks, name, created_overlay, self._retired_session_disks
+                )
             raise
+
+        if proc is not None:
+            self._processes[name] = proc
+        _commit_session_disk(
+            self._session_disks, name, created_overlay, self._retired_session_disks
+        )
+        _set_vm_backend(self, name, native=False)
+        return info
 
     async def _send_boot_key(self, info: RuntimeInfo) -> None:
         """Send Enter key via QMP repeatedly to skip GRUB/bootloader countdown.
@@ -756,7 +896,7 @@ class QEMUBaremetalRuntime(Runtime):
 
     def _remove_session_disk(self, name: str) -> None:
         """Delete the overlay this runtime created for ``name``, if any."""
-        _remove_session_disk(self._session_disks, name)
+        _remove_session_disk(self._session_disks, name, self._retired_session_disks)
 
     def _stop_daemonized(self, name: str) -> None:
         try:
@@ -774,19 +914,26 @@ class QEMUBaremetalRuntime(Runtime):
 
     async def stop(self, name: str) -> None:
         if self._is_native(name):
-            await self._native_runtime().delete(name)
+            try:
+                await self._native_runtime().delete(name)
+            finally:
+                if name not in getattr(self, "_legacy_names", set()):
+                    self._remove_session_disk(name)
             return
-        # Try to kill tracked process first
-        proc = self._processes.pop(name, None)
-        if proc and proc.poll() is None:
-            _close_process(proc)
-        else:
-            if proc is not None:
+        try:
+            # Try to kill tracked process first
+            proc = self._processes.pop(name, None)
+            if proc and proc.poll() is None:
                 _close_process(proc)
-            # Fallback: find by name
-            self._stop_daemonized(name)
-
-        self._remove_session_disk(name)
+            else:
+                if proc is not None:
+                    _close_process(proc)
+                # Fallback: find by name
+                self._stop_daemonized(name)
+        finally:
+            self._remove_session_disk(name)
+            _remove_native_session_disk(self, name)
+            self._legacy_names = getattr(self, "_legacy_names", set()) - {name}
 
         from cua_sandbox import sandbox_state
 
@@ -1050,6 +1197,10 @@ class QEMUWSL2Runtime(Runtime):
         self._processes: dict[str, subprocess.Popen] = {}
         # Overlays this runtime created for ephemeral VMs, the only disks it may delete.
         self._session_disks: dict[str, Path] = {}
+        self._retired_session_disks: dict[str, set[Path]] = {}
+        self._native: Optional[NativeQEMURuntime] = None
+        self._native_names: set[str] = set()
+        self._legacy_names: set[str] = set()
 
     @staticmethod
     def _wsl(cmd: str, timeout: float = 30) -> str:
@@ -1111,37 +1262,39 @@ class QEMUWSL2Runtime(Runtime):
         except (subprocess.SubprocessError, FileNotFoundError):
             return False
 
+    def _native_runtime(self) -> NativeQEMURuntime:
+        return _get_native_runtime(self)
+
+    def _is_native(self, name: str) -> bool:
+        return _is_native_vm(self, name)
+
     async def start(self, image: Image, name: str, **opts) -> RuntimeInfo:
         ephemeral = opts.pop("ephemeral", True)
 
         if _native_eligible(image, opts, extra=bool(self.extra_args)):
             # The SDK's QEMU backend runs natively on Windows (WHPX).
-            native = NativeQEMURuntime(
-                ephemeral=ephemeral,
-                cpus=self.cpu_count,
-                memory_mb=self.memory_mb,
-                server_port=getattr(self, "server_port", None),
-            )
-            self._native = native
-            return await native.start(image, name, ephemeral=ephemeral, **opts)
+            native = self._native_runtime()
+            native.ephemeral = ephemeral
+            info = await native.start(image, name, ephemeral=ephemeral, **opts)
+            _set_vm_backend(self, name, native=True)
+            return info
 
         from cua_sandbox.builder.build import create_session_disk, has_build_work
 
-        self._session_disks.pop(name, None)
         # Resolve disk path
         overlay: Optional[Path] = None
+        caller_disk: Optional[Path] = None
         if not opts.get("disk_path") and not image._disk_path and image.kind == "vm":
             overlay = await create_session_disk(image, name)
             disk_path = str(overlay)
         elif has_build_work(image) and (image._disk_path or opts.get("disk_path")):
-            base = Path(opts.get("disk_path") or image._disk_path)
-            overlay = await create_session_disk(image, name, base_disk=base)
+            caller_disk = Path(opts.get("disk_path") or image._disk_path)
+            overlay = await create_session_disk(image, name, base_disk=caller_disk)
             disk_path = str(overlay)
         else:
             disk_path = opts.get("disk_path") or image._disk_path
 
-        if overlay is not None and ephemeral:
-            self._session_disks[name] = Path(os.path.abspath(overlay))
+        created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
 
         daemonized = False
         try:
@@ -1237,18 +1390,25 @@ class QEMUWSL2Runtime(Runtime):
                 name=name,
             )
             await self.is_ready(info)
-            return info
         except BaseException:
             try:
                 if daemonized:
                     self._stop_daemonized(name)
             finally:
-                self._remove_session_disk(name)
+                _release_session_disk(
+                    self._session_disks, name, created_overlay, self._retired_session_disks
+                )
             raise
+
+        _commit_session_disk(
+            self._session_disks, name, created_overlay, self._retired_session_disks
+        )
+        _set_vm_backend(self, name, native=False)
+        return info
 
     def _remove_session_disk(self, name: str) -> None:
         """Delete the overlay this runtime created for ``name``, if any."""
-        _remove_session_disk(self._session_disks, name)
+        _remove_session_disk(self._session_disks, name, self._retired_session_disks)
 
     def _stop_daemonized(self, name: str) -> None:
         try:
@@ -1261,12 +1421,19 @@ class QEMUWSL2Runtime(Runtime):
             logger.warning(f"Failed to stop QEMU VM {name} in WSL2: {e}")
 
     async def stop(self, name: str) -> None:
-        native = getattr(self, "_native", None)
-        if native is not None:
-            await native.delete(name)
+        if self._is_native(name):
+            try:
+                await self._native_runtime().delete(name)
+            finally:
+                if name not in getattr(self, "_legacy_names", set()):
+                    self._remove_session_disk(name)
             return
-        self._stop_daemonized(name)
-        self._remove_session_disk(name)
+        try:
+            self._stop_daemonized(name)
+        finally:
+            self._remove_session_disk(name)
+            _remove_native_session_disk(self, name)
+            self._legacy_names = getattr(self, "_legacy_names", set()) - {name}
 
     async def is_ready(self, info: RuntimeInfo, timeout: float = 120) -> bool:
         # Daemon-agnostic: the VM process is up; the interfaces wait for

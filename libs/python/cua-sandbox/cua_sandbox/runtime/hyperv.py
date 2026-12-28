@@ -4,8 +4,8 @@ Builds a Windows image from scratch using Hyper-V Gen2 VMs (hardware-accelerated
 with the same Autounattend.xml + CUA server install as the QEMU builder.
 
 Layer chain (all VHDX, cached):
-  Layer 0 (base):    base-windows-{ver}.vhdx  — Windows + CUA server (built from ISO)
-  Layer 1 (user):    user-{hash}.vhdx         — user's .winget_install()/.run() etc
+  Layer 0 (base):    base-windows-{ver}-v2.vhdx  - Windows + cua-spacesd (built from ISO)
+  Layer 1 (user):    user-{key}.vhdx             - env, files and layers of the image
   Layer 2 (session): sessions/{name}-{random}.vhdx  - ephemeral per-sandbox run
 
 Hyper-V VM names are not unique, so a sandbox is its VM's Id (a GUID). The
@@ -18,7 +18,6 @@ Requires Windows Pro/Enterprise/Education with Hyper-V enabled.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -28,8 +27,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Optional
 
+from cua_sandbox._atomic import publish, staging_dir
 from cua_sandbox._names import validate_image_version, validate_sandbox_name
 from cua_sandbox._paths import cua_home, guard_write, patched_or
+from cua_sandbox.builder import build_guest, cache
+from cua_sandbox.builder.build import (
+    _require_success,
+    apply_build_steps,
+    has_build_work,
+)
+from cua_sandbox.builder.overlay import BASE_REVISION
 from cua_sandbox.builder.windows_unattend import (
     create_unattend_iso,
     download_windows_iso,
@@ -191,6 +198,10 @@ def _remove_sandbox(record: dict) -> None:
     _record_path(name).unlink(missing_ok=True)
 
 
+def _cache_inputs(image: Image, base: Path) -> dict:
+    return cache.cache_inputs(image, base, disk_format="vhdx", arch="x86_64")
+
+
 class HyperVRuntime(Runtime):
     """Runs Windows VMs via Hyper-V with layered VHDX caching.
 
@@ -331,33 +342,32 @@ class HyperVRuntime(Runtime):
     async def _resolve_backing_disk(self, image: Image) -> Path:
         """Build the cached VHDX layers and return the session disk's parent.
 
-        Layer 0: base-windows-{ver}.vhdx (Windows + CUA server, cached)
-        Layer 1: user-{hash}.vhdx (user layers applied, cached) — only if image has layers
+        Layer 0: base-windows-{ver}-v2.vhdx (Windows + cua-spacesd, cached)
+        Layer 1: user-{key}.vhdx (cached), only if the image has env, files or layers
         """
-        cache = self.cache_dir
-        guard_write(cache)
-        cache.mkdir(parents=True, exist_ok=True)
+        directory = self.cache_dir
+        guard_write(directory)
+        directory.mkdir(parents=True, exist_ok=True)
 
         version = image.version or "11"
 
         # Layer 0: Base image (Windows + CUA server installed from ISO)
         base = await self._ensure_base_image(version)
 
-        # Layer 1: User layers (cached, if any)
-        if image._layers:
-            layer_hash = hashlib.sha256(
-                json.dumps(list(image._layers), sort_keys=True).encode()
-            ).hexdigest()[:16]
-            user_layer = cache / f"user-{layer_hash}.vhdx"
-            if not user_layer.exists():
-                user_layer = await self._build_user_layer(image, base, user_layer)
+        # Layer 1: what the image adds (cached, if anything)
+        if not has_build_work(image):
+            return base
+        inputs = await asyncio.to_thread(_cache_inputs, image, base)
+        user_layer = directory / f"user-{cache.cache_key(inputs)}.vhdx"
+        if await asyncio.to_thread(cache.is_cached, user_layer, inputs):
+            logger.info(f"Using cached user layer: {user_layer}")
             return user_layer
-        return base
+        return await self._build_user_layer(image, base, user_layer, inputs)
 
     async def _ensure_base_image(self, version: str = "11") -> Path:
         """Build or return cached base Windows image with CUA server installed."""
         validate_image_version(version)
-        base_vhdx = self.cache_dir / f"base-windows-{version}.vhdx"
+        base_vhdx = self.cache_dir / f"base-windows-{version}-{BASE_REVISION}.vhdx"
         if base_vhdx.exists():
             logger.info(f"Using cached base image: {base_vhdx}")
             return base_vhdx
@@ -374,23 +384,35 @@ class HyperVRuntime(Runtime):
         # Get Windows ISO
         win_iso = download_windows_iso(version, work_dir, self.windows_iso)
 
-        # Create unattend ISO (no virtio drivers needed, no startup.nsh needed)
-        unattend_iso = create_unattend_iso(
-            work_dir,
-            self.product_key,
-            include_virtio_drivers=False,
-            include_startup_nsh=False,
-        )
-
         vm_name = f"cua-hyperv-build-{uuid.uuid4().hex[:12]}"
         build_vhdx = work_dir / f"{vm_name}.vhdx"
         guard_write(build_vhdx)
-        _ps(
-            "New-VHD -Path $env:CUA_PS_DISK -SizeBytes ([uint64]$env:CUA_PS_SIZE) -Dynamic",
-            disk=build_vhdx,
-            size=self.disk_size_gb * 1024**3,
-        )
+        # The unattend ISO is made anew: one left by another version of cua has
+        # another setup script on it.
+        with staging_dir(work_dir, "unattend-") as unattend_dir:
+            # No virtio drivers needed, no startup.nsh needed
+            unattend_iso = create_unattend_iso(
+                unattend_dir,
+                self.product_key,
+                include_virtio_drivers=False,
+                include_startup_nsh=False,
+            )
+            _ps(
+                "New-VHD -Path $env:CUA_PS_DISK -SizeBytes ([uint64]$env:CUA_PS_SIZE) -Dynamic",
+                disk=build_vhdx,
+                size=self.disk_size_gb * 1024**3,
+            )
+            await self._install_base(vm_name, build_vhdx, win_iso, unattend_iso)
 
+        # Move build disk to final cached location
+        guard_write(base_vhdx)
+        build_vhdx.rename(base_vhdx)
+        logger.info(f"Base image cached: {base_vhdx}")
+        return base_vhdx
+
+    async def _install_base(
+        self, vm_name: str, build_vhdx: Path, win_iso: Path, unattend_iso: Path
+    ) -> None:
         async with self._build_vm(vm_name, build_vhdx) as vm_id:
             # Both ISOs as DVDs; the Windows installer boots first.
             _ps(
@@ -413,51 +435,50 @@ class HyperVRuntime(Runtime):
 
             info = RuntimeInfo(host=ip, api_port=self.api_port, name=vm_name)
             await self.is_ready(info, timeout=2700)  # 45 min max
-            logger.info("CUA computer-server installed and verified!")
+            logger.info("cua-spacesd installed and listening")
 
-        # Move build disk to final cached location
-        guard_write(base_vhdx)
-        build_vhdx.rename(base_vhdx)
-        logger.info(f"Base image cached: {base_vhdx}")
-        return base_vhdx
-
-    async def _build_user_layer(self, image: Image, parent: Path, user_layer: Path) -> Path:
-        """Apply user Image layers on top of the base image."""
+    async def _build_user_layer(
+        self, image: Image, parent: Path, user_layer: Path, inputs: dict
+    ) -> Path:
+        """Bake the env, files and layers of ``image`` in, on top of the base."""
         logger.info(f"Building user layer ({len(image._layers)} layers)...")
 
         vm_name = f"cua-hyperv-build-user-{uuid.uuid4().hex[:12]}"
         build_disk = user_layer.with_name(f"{vm_name}.vhdx")
-        meta = user_layer.with_suffix(".json")
         guard_write(user_layer)
-        guard_write(meta)
-        _create_diff_vhdx(parent, build_disk)
 
-        async with self._build_vm(vm_name, build_disk) as vm_id:
-            _ps("Start-VM -VM (Get-VM -Id $env:CUA_PS_VM_ID)", vm_id=vm_id)
-            ip = await self._wait_for_ip(vm_id, timeout=300)
-            info = RuntimeInfo(host=ip, api_port=self.api_port, name=vm_name)
-            await self.is_ready(info, timeout=300)
+        with build_guest.build_access("windows", user_layer.parent) as access:
+            _create_diff_vhdx(parent, build_disk)
+            async with self._build_vm(vm_name, build_disk) as vm_id:
+                _ps(
+                    "$vm = Get-VM -Id $env:CUA_PS_VM_ID; "
+                    "Add-VMDvdDrive -VM $vm -Path $env:CUA_PS_DISC; "
+                    "Start-VM -VM $vm",
+                    vm_id=vm_id,
+                    disc=access.disc.absolute(),
+                )
+                ip = await self._wait_for_ip(vm_id, timeout=300)
+                info = RuntimeInfo(host=ip, api_port=self.api_port, name=vm_name)
+                await self.is_ready(info, timeout=300)
 
-            from cua_sandbox.builder.executor import LayerExecutor
+                from cua_sandbox.builder.executor import LayerExecutor
 
-            executor = LayerExecutor(f"http://{ip}:{self.api_port}", os_type="windows")
-            await executor.execute_layers(list(image._layers))
-            logger.info("User layers applied, shutting down build VM...")
+                client = await build_guest.connect(
+                    f"http://{ip}:{self.api_port}", access, ready_timeout=300
+                )
+                executor = LayerExecutor(client, os_type="windows")
+                await apply_build_steps(executor, image)
+                _require_success(
+                    await executor.run_command(build_guest.removal_command(access)),
+                    "Removing the build token",
+                )
+                cache.require_unchanged(
+                    inputs, await asyncio.to_thread(_cache_inputs, image, parent)
+                )
+                logger.info("User layer applied, shutting down build VM...")
 
-        guard_write(user_layer)
-        build_disk.rename(user_layer)
-        guard_write(meta)
-        meta.write_text(
-            json.dumps(
-                {
-                    "os_type": image.os_type,
-                    "layers": list(image._layers),
-                    "parent": str(parent),
-                },
-                indent=2,
-            )
-        )
-
+        publish(build_disk, user_layer)
+        await asyncio.to_thread(cache.write_metadata, user_layer, inputs)
         logger.info(f"User layer cached: {user_layer}")
         return user_layer
 

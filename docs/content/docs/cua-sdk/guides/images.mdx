@@ -147,12 +147,13 @@ print(img.to_dict())   # the spec
 #             {'type': 'pip_install', 'packages': ['requests']}]}
 ```
 
-`Image.from_file()` boots a local qcow2, vhdx, raw or ISO disk (URLs are
-downloaded and cached):
+`Image.from_file()` boots a local qcow2, vhdx, raw or ISO disk (https URLs
+are downloaded and cached; http is refused). Pass `sha256` to refuse a file
+whose content is not the one you expect:
 
 ```python skip="pseudo"
 Image.from_file('/path/to/disk.qcow2', os_type='linux')
-Image.from_file('https://example.com/windows.vhdx', os_type='windows')
+Image.from_file('https://example.com/windows.vhdx', os_type='windows', sha256='<64 hex digits>')
 ```
 
 ## Private registries

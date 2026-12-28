@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tempfile::TempDir;
 use tokio::sync::{Mutex, watch};
 
 /// A Dockerfile resolved against Cua.
@@ -29,6 +30,9 @@ pub(crate) struct Built {
     pub user: Option<String>,
     /// `Sandbox.buildInfo` / `Snapshot.buildInfo`.
     pub info: Value,
+    /// The directory of this build alone that `build`'s files are in. It goes
+    /// with the last clone, so it must outlive the upload of the files.
+    pub stage: Option<Arc<TempDir>>,
 }
 
 fn rfc3339_now() -> String {
@@ -38,9 +42,10 @@ fn rfc3339_now() -> String {
 }
 
 /// Parses `dockerfile` and turns it into [`Built`]. `hashes` name the
-/// uploaded contexts `COPY` reads from.
+/// contexts `COPY` reads from, uploaded with the key whose id is `key_id`.
 pub(crate) async fn resolve(
     d: &Daytona,
+    key_id: &str,
     dockerfile_text: &str,
     hashes: &[String],
 ) -> Result<Built, String> {
@@ -53,11 +58,14 @@ pub(crate) async fn resolve(
     let mut files = Vec::new();
     let needs_ctx = plan.steps.iter().any(|s| matches!(s, Step::Copy { .. }));
     let ctx: Vec<PathBuf> = if needs_ctx {
-        d.objects.context_roots(hashes).await?
+        d.objects.context_roots(key_id, hashes).await?
     } else {
         Vec::new()
     };
-    let stage = d.objects.stage_dir();
+    let stage = match needs_ctx {
+        true => Some(Arc::new(d.objects.stage().map_err(|e| e.to_string())?)),
+        false => None,
+    };
     for (i, s) in plan.steps.iter().enumerate() {
         match s {
             Step::Run(cmd) => layers.push(ImageLayer::Run {
@@ -70,7 +78,10 @@ pub(crate) async fn resolve(
                 chmod,
                 unpack,
             } => {
-                let (tarball, is_dir) = tar_from_contexts(&ctx, source, &stage, i)?;
+                let (tarball, is_dir) = {
+                    let stage = stage.as_ref().expect("a COPY has a stage");
+                    tar_from_contexts(&ctx, source, stage.path(), i)?
+                };
                 let remote = format!("/tmp/.cua-ctx-{i}.tar");
                 files.push(BuildFile {
                     source: tarball.display().to_string(),
@@ -111,6 +122,7 @@ pub(crate) async fn resolve(
             "updatedAt": now,
             "snapshotRef": format!("cua-build:{}", plan.from),
         }),
+        stage,
     })
 }
 
@@ -155,8 +167,7 @@ fn tar_source(
             "COPY source {source:?} is outside the build context"
         ));
     }
-    std::fs::create_dir_all(stage).map_err(|e| e.to_string())?;
-    let out = stage.join(format!("ctx-{}-{i}.tar", std::process::id()));
+    let out = stage.join(format!("ctx-{i}.tar"));
     let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
     let mut tb = tar::Builder::new(file);
     tb.follow_symlinks(false);
@@ -295,6 +306,7 @@ mod tests {
         std::fs::write(root.join("home/u/f.txt"), b"x").unwrap();
         std::fs::write(dir.path().join("secret"), b"s").unwrap();
         let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
         assert!(!tar_source(&root, "home/u/f.txt", &stage, 0).unwrap().1);
         assert!(tar_source(&root, "home/u", &stage, 1).unwrap().1);
         assert!(tar_source(&root, "../secret", &stage, 2).is_err());

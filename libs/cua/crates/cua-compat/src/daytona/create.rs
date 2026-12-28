@@ -308,9 +308,10 @@ async fn make(d: &Arc<Daytona>, key: &KeyEntry, req: CreateReq) -> Response<Body
     };
     let mut built = None;
     let source = if let Some(df) = &req.dockerfile {
-        match super::build::resolve(d, df, &req.context_hashes).await {
+        match super::build::resolve(d, &key.id(), df, &req.context_hashes).await {
             Ok(b) => {
                 extras.build = b.build.clone();
+                extras.build_files = b.stage.clone();
                 extras.command = b.command.clone();
                 let s = Source::Image(Some(b.from.clone()));
                 built = Some(b);
@@ -323,6 +324,7 @@ async fn make(d: &Arc<Daytona>, key: &KeyEntry, req: CreateReq) -> Response<Body
             Ok((s, snap_extras)) => {
                 if let Some(b) = snap_extras.build {
                     extras.build = Some(b);
+                    extras.build_files = snap_extras.build_files;
                 }
                 if snap_extras.command.is_some() {
                     extras.command = snap_extras.command;

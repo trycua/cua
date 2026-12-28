@@ -28,6 +28,7 @@ pub mod host;
 pub mod journal;
 pub mod lifetime;
 pub mod modal;
+mod spool;
 pub mod state;
 pub mod tls;
 

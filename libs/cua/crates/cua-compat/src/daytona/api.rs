@@ -345,13 +345,8 @@ pub(super) async fn resolve_snapshot(
     if snapshot.is_empty() || snapshot == "base" {
         return Ok((Source::Image(None), CreateExtras::default()));
     }
-    let found = d
-        .snapshots
-        .lock()
-        .await
-        .iter()
-        .find(|s| s.name == snapshot || s.id == snapshot)
-        .cloned();
+    let kid = key.id();
+    let found = super::snapshots::find(d, &kid, snapshot).await;
     if let Some(s) = &found {
         if s.state != "active" {
             return Err(error(
@@ -365,10 +360,11 @@ pub(super) async fn resolve_snapshot(
             TemplateTarget::Checkpoint(c) => Source::Checkpoint(c.clone()),
         };
         if let Some(b) = &s.build {
-            let built = super::build::resolve(d, &b.dockerfile, &b.context_hashes)
+            let built = super::build::resolve(d, &kid, &b.dockerfile, &b.context_hashes)
                 .await
                 .map_err(|m| error(StatusCode::BAD_REQUEST, format!("Snapshot {snapshot}: {m}")))?;
             extras.build = built.build;
+            extras.build_files = built.stage;
             extras.command = built.command;
             source = Source::Image(Some(built.from));
         }

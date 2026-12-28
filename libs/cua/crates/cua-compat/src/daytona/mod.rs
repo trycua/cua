@@ -21,6 +21,7 @@ mod lsp;
 mod objectstore;
 pub mod prewarm;
 mod secrets;
+mod sigv4;
 mod snapshots;
 mod socketio;
 mod ssh;
@@ -472,7 +473,7 @@ pub struct Ports(pub Arc<Daytona>);
 
 #[async_trait::async_trait]
 impl crate::host::PortResolver for Ports {
-    async fn traffic_token(&self, id: &str) -> Option<(String, String)> {
+    async fn traffic_token(&self, id: &str, _port: u16) -> Option<(String, String)> {
         if self.0.signed.lock().await.contains_key(id) {
             return None;
         }
@@ -488,13 +489,8 @@ impl crate::host::PortResolver for Ports {
         StatusCode::UNAUTHORIZED
     }
 
-    async fn alternative_credential(&self, id: &str, head: &[u8]) -> bool {
-        let Some(key) = crate::host::header_value(head, "authorization")
-            .and_then(|v| v.strip_prefix("Bearer ").map(|k| k.trim().to_string()))
-        else {
-            return false;
-        };
-        let Some(entry) = self.0.keys.read().await.find(&key).cloned() else {
+    async fn alternative_credential(&self, id: &str, _port: u16, headers: &HeaderMap) -> bool {
+        let Some(entry) = self.0.caller(headers).await else {
             return false;
         };
         self.0
@@ -502,6 +498,12 @@ impl crate::host::PortResolver for Ports {
             .get(id)
             .await
             .is_some_and(|r| r.key_id == entry.id())
+    }
+
+    async fn guest_headers(&self, _id: &str, _port: u16, headers: &mut HeaderMap) {
+        headers.remove("x-daytona-preview-token");
+        let keys = self.0.keys.read().await;
+        crate::host::drop_secret(headers, "authorization", |t| keys.find(t).is_some());
     }
 
     async fn resolve(&self, id: &str, port: u16) -> Result<String, (StatusCode, String)> {

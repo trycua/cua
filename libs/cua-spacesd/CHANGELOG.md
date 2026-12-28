@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.27.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.0...cua-spacesd-v0.27.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-relay:** bound TCP share connections, viewer limits and pairing codes ([#10977](https://github.com/trycua/cua/issues/10977)) ([936e278](https://github.com/trycua/cua/commit/936e278a50d82fa28acfae32ae62296db1aa268b))
+* **cua-spacesd:** keep SOCKS and forward listeners up and bound connections ([#10980](https://github.com/trycua/cua/issues/10980)) ([8a07e2e](https://github.com/trycua/cua/commit/8a07e2e7562321a3ba7147321db23ee3397acf89))
+
 ## [0.27.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.26.0...cua-spacesd-v0.27.0) (2026-12-28)
 
 

@@ -32,6 +32,8 @@
 /Applications/Unity Hub.app
 /Applications/Unity/Hub/Editor
 /Applications/Blender.app
+# The pinned MCP server write-agent-mcp.sh points at (blender-setup.sh).
+~/.local/share/blender-mcp/venv/bin/blender-mcp
 
 # --- Unity CLI (the image's Unity MCP server) + its env ---------------------
 /usr/local/bin/unity
@@ -56,3 +58,4 @@
 ~/.cua/mcp-lazy-app.py
 ~/.cua/sanitize-golden.sh
 ~/.cua/verify-golden.sh
+~/.cua/_verify.sh

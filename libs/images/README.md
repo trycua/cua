@@ -260,7 +260,7 @@ Nobody dispatches the image builds after a cua-spacesd release:
 | Value | Behaviour |
 |---|---|
 | `local` | What the publish workflow uses (`release.json` sets it). Copies `linux/dist/<arch>/cua-spacesd`. `linux/build-spacesd-linux.sh [arm64] [amd64]` produces it by building `libs/cua-spacesd` in `rust:1-bookworm`: natively, via a multiarch cross toolchain (`CROSS_MODE=cross`), or under emulation (`CROSS_MODE=emulate`). |
-| `release` (default) | Pinned to cua-sdk 0.10.1 with its sha256 in the Dockerfile unless `CUA_CLI_VERSION` says otherwise, so ad-hoc, e2e and nightly builds need no CLI built first. Downloads `CUA_SPACESD_RELEASE_URL`, a placeholder pattern with `{version}` and `{arch}`. |
+| `release` | Downloads `CUA_SPACESD_RELEASE_URL`, a placeholder pattern with `{version}` and `{arch}`. Defaults to cua-spacesd 0.1.0, with the sha256 of each archive in the Dockerfile. Any other `CUA_SPACESD_VERSION` must be an exact version (`latest` is refused) and needs `CUA_SPACESD_SHA256`, the digest of the archive for the architecture being built; without it, or on a mismatch, the build stops. `cua images release` gets that digest from `scripts/images/with-spacesd-digest.sh`, which reads the release's `SHA256SUMS` after checking its Sigstore signature. |
 | `none` | No driver. The supervisor program idles. |
 
 The driver runs inside the desktop session, bound to `0.0.0.0:$CUA_ENV_PORT` (3211, QUIC media on 3212). A non-loopback bind needs a token, so a missing token is fatal rather than anonymous.

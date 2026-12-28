@@ -20,7 +20,8 @@
 # (`cua image build libs/images/omarchy`), published as <repo>:<tag>-disk.
 #
 # Build context: libs/images. amd64 only (Omarchy and its packages are x86_64).
-#   CUA_SPACESD_SOURCE local|release|none, as in libs/images/linux.
+#   CUA_SPACESD_SOURCE local|release|none, as in libs/images/linux. A release
+#                      other than the default needs its CUA_SPACESD_SHA256.
 #   OMARCHY_PACKAGES   desktop (default: the Omarchy desktop without the
 #                      heavyweight apps) | full (omarchy-base.packages).
 ARG ARCH_BASE=archlinux:base-20260920.0.596911@sha256:f3691b4dde62ba4c4b6f0ae2c1fbf28e8c0c8c4b9a35c7e06dc1f70e21aa29f6
@@ -29,6 +30,11 @@ FROM ${ARCH_BASE} AS rootfs
 ARG TARGETARCH
 ARG CUA_SPACESD_SOURCE=local
 ARG CUA_SPACESD_VERSION=0.1.0
+ARG CUA_SPACESD_SHA256=
+# The default release and the sha256 of its x86_64 archive (SHA256SUMS of
+# cua-spacesd-v0.1.0, whose Sigstore signature was checked).
+ARG CUA_SPACESD_DEFAULT_VERSION=0.1.0
+ARG CUA_SPACESD_DEFAULT_SHA256_AMD64=d149f36cbc8a453794700d4ba4377eacfe2e9275cdced63719de3a7818dfb820
 ARG CUA_SPACESD_RELEASE_URL=https://github.com/trycua/cua/releases/download/cua-spacesd-v{version}/cua-spacesd-linux-{arch}.tar.gz
 ARG OMARCHY_PACKAGES=desktop
 ARG OMARCHY_KEYRING=omarchy-keyring-20251027-1-any.pkg.tar.zst
@@ -173,22 +179,20 @@ RUN --mount=type=bind,source=linux/dist,target=/dist \
         install -m 0755 "$src" "$bin" ;; \
       release) \
         CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION#cua-spacesd-v}"; CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION#v}"; \
-        if [ "$CUA_SPACESD_VERSION" = latest ]; then \
-          CUA_SPACESD_VERSION="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 'https://api.github.com/repos/trycua/cua/releases?per_page=100' \
-            | python3 -c 'import json,sys; print(next(r["tag_name"][len("cua-spacesd-v"):] for r in json.load(sys.stdin) if r["tag_name"].startswith("cua-spacesd-v") and not r["draft"] and not r["prerelease"]))')"; \
-          echo "latest cua-spacesd release: $CUA_SPACESD_VERSION"; \
-        fi; \
         if [ "$(printf '%s' "$CUA_SPACESD_VERSION" | wc -l)" -ne 0 ] \
           || ! printf '%s' "$CUA_SPACESD_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then \
-          echo "invalid CUA_SPACESD_VERSION=$CUA_SPACESD_VERSION (want X.Y.Z)" >&2; exit 1; \
+          echo "invalid CUA_SPACESD_VERSION=$CUA_SPACESD_VERSION (want a pinned X.Y.Z, not latest)" >&2; exit 1; \
+        fi; \
+        if [ -z "$CUA_SPACESD_SHA256" ] && [ "$CUA_SPACESD_VERSION" = "$CUA_SPACESD_DEFAULT_VERSION" ]; then \
+          CUA_SPACESD_SHA256="$CUA_SPACESD_DEFAULT_SHA256_AMD64"; \
+        fi; \
+        if [ "${#CUA_SPACESD_SHA256}" -ne 64 ] || [ -n "$(printf '%s' "$CUA_SPACESD_SHA256" | tr -d '0-9a-f')" ]; then \
+          echo "cua-spacesd $CUA_SPACESD_VERSION needs CUA_SPACESD_SHA256 (64 lowercase hex digits)" >&2; exit 1; \
         fi; \
         url="$(printf '%s' "$CUA_SPACESD_RELEASE_URL" | sed "s/{version}/$CUA_SPACESD_VERSION/g; s/{arch}/x86_64/g")"; \
         echo "fetching $url"; \
         curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/cua-spacesd.tar.gz "$url"; \
-        asset="$(basename "$url")"; \
-        sum="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "$url.sha256" | tr -d '\r' | awk -v f="$asset" 'NF == 2 && ($2 == f || $2 == "*" f) { print $1; count++ } END { if (count != 1) exit 1 }')"; \
-        printf '%s' "$sum" | grep -Eq '^[0-9a-fA-F]{64}$' || { echo "invalid sha256 for $asset: $sum" >&2; exit 1; }; \
-        printf '%s  /tmp/cua-spacesd.tar.gz\n' "$sum" | sha256sum --strict -c -; \
+        printf '%s  /tmp/cua-spacesd.tar.gz\n' "$CUA_SPACESD_SHA256" | sha256sum --strict -c -; \
         rm -rf /tmp/cua-spacesd-extract && mkdir -p /tmp/cua-spacesd-extract; \
         tar -xzf /tmp/cua-spacesd.tar.gz --no-same-owner --no-same-permissions -C /tmp/cua-spacesd-extract cua-spacesd; \
         [ -f /tmp/cua-spacesd-extract/cua-spacesd ] && [ ! -L /tmp/cua-spacesd-extract/cua-spacesd ] || { echo "archive member cua-spacesd is not a regular file" >&2; exit 1; }; \

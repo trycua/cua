@@ -43,9 +43,8 @@
 # real Apple-Silicon macOS host (self-hosted CI runner), never GitHub-hosted.
 #
 # The CuaDriverLocal.app and Cua Spacesd.app bundles must already be built AND
-# code-signed with a stable, cert-backed identity (a self-signed dev cert for
-# local use, or the Developer ID cert in CI — ad-hoc signatures do NOT hold the
-# seeded TCC grants). Pass their paths via DRIVER_APP / SPACESD_APP.
+# code-signed with Cua's Apple Developer ID (checked below: ad-hoc, self-signed
+# and other teams' signatures are refused). Pass their paths via DRIVER_APP / SPACESD_APP.
 # cua-spacesd is the only in-guest daemon: it also receives teleports and
 # files (TeleportService), so there is no separate receiver binary any more.
 set -euo pipefail
@@ -138,13 +137,15 @@ STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cua-golden-stage.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 ditto "$DRIVER_APP" "$STAGE_DIR/CuaDriverLocal.app"
 ditto "$SPACESD_APP" "$STAGE_DIR/Cua Spacesd.app"
-# A staged copy must still be certificate-backed; an ad-hoc signature does not
-# hold the TCC grants the golden seeds, and the failure is silent until a clone
-# prompts for Accessibility.
-for b in "$STAGE_DIR/CuaDriverLocal.app" "$STAGE_DIR/Cua Spacesd.app"; do
-  codesign -dv --verbose=2 "$b" 2>&1 | grep -q "TeamIdentifier=" \
-    || { echo "FATAL: $b is not certificate-backed (ad-hoc signatures do not hold seeded TCC grants)" >&2; exit 1; }
-done
+# The staged copies must be intact Cua Developer ID builds. An ad-hoc signature
+# does not hold the TCC grants the golden seeds, and the failure is silent until
+# a clone prompts for Accessibility.
+# shellcheck source=golden/_verify.sh
+. "$GOLDEN_SRC/_verify.sh"
+verify_cua_app "$STAGE_DIR/CuaDriverLocal.app" "$CUA_DRIVER_BUNDLE_ID" \
+  || { echo "FATAL: $DRIVER_APP is not a Cua Developer ID build" >&2; exit 1; }
+verify_cua_app "$STAGE_DIR/Cua Spacesd.app" "$CUA_SPACESD_BUNDLE_ID" \
+  || { echo "FATAL: $SPACESD_APP is not a Cua Developer ID build" >&2; exit 1; }
 
 # --- the whole provisioning phase, from the ONE definition of a golden -------
 # Everything a golden contains, in order, ending with the sanitizer and the

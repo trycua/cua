@@ -64,7 +64,7 @@ pub(crate) struct Guard {
 pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
     acquire_with(
         front,
-        skylight::check_window_owner,
+        skylight::check_assist_owner,
         is_browser_pid,
         BrowserActivation::enter,
         ForegroundHold::acquire,
@@ -78,7 +78,7 @@ fn acquire_with(
     enter_browser: impl FnOnce(i32, u32, bool) -> BrowserActivation,
     acquire_hold: impl FnOnce(ForegroundTarget) -> anyhow::Result<ForegroundHold>,
 ) -> Result<Guard, Refusal> {
-    let (mut target, undo_others, mut windows, typing) = match front {
+    let (target, undo_others, mut windows, typing) = match front {
         Front::Pointer => return Ok(Guard::default()),
         Front::Menu { pid, window } => {
             return Ok(Guard {
@@ -96,10 +96,6 @@ fn acquire_with(
         }
     };
     let (pid, window) = (target.pid, target.window);
-    if !target.owner_verified {
-        check_owner(pid, window)?;
-        target.owner_verified = true;
-    }
     let prior = KEY_FOCUS.prior();
     let before = if undo_others {
         WindowChangeDetector::snapshot_with_windows(prior, &mut windows)
@@ -107,9 +103,14 @@ fn acquire_with(
         WindowChangeDetector::snapshot_without_suppression_with_windows(prior, &mut windows)
     };
     let fronting = typing.map(|_| await_typing(pid, apps::frontmost_pid()));
-    let browser = typing
-        .filter(|_| !target.hid && is_browser(pid))
-        .map(|keep_field| enter_browser(pid, window, keep_field));
+    let browser = match typing.filter(|_| !target.hid && is_browser(pid)) {
+        Some(keep_field) => {
+            // The browser comes forward before the hold proves the owner.
+            check_owner(pid, window)?;
+            Some(enter_browser(pid, window, keep_field))
+        }
+        None => None,
+    };
     let hold = acquire_hold(target)
         .map_err(|error| unavailable(error).target(pid as u32, u64::from(window)))?;
     Ok(Guard {

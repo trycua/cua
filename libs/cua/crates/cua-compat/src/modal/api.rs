@@ -494,9 +494,12 @@ impl ModalClient for Api {
     // ---- blobs and mounts -------------------------------------------------
 
     async fn blob_create(&self, r: Request<pb::BlobCreateRequest>) -> Resp<pb::BlobCreateResponse> {
-        caller(&r)?;
+        let key = caller(&r)?.key_id();
+        let len = u64::try_from(r.into_inner().content_length)
+            .map_err(|_| errors::invalid("content_length is negative"))?;
+        self.0.blobs.admit(&key, len).map_err(errors::exhausted)?;
         let id = ids::new_id("bl");
-        let url = format!("{}/_cua/blob/{id}", self.0.cfg.api_url);
+        let url = self.0.blob_url(&key, &id, &http::Method::PUT, len);
         // The 1.6 client reads the lists (one provider, no fallback); older
         // clients read the single URL.
         Ok(Response::new(pb::BlobCreateResponse {
@@ -512,13 +515,13 @@ impl ModalClient for Api {
     }
 
     async fn blob_get(&self, r: Request<pb::BlobGetRequest>) -> Resp<pb::BlobGetResponse> {
-        caller(&r)?;
+        let key = caller(&r)?.key_id();
         let id = r.into_inner().blob_id;
-        if !self.0.blobs.has_id(&id) {
+        if !self.0.blobs.has_id(&key, &id) {
             return Err(errors::not_found(format!("Blob {id} not found")));
         }
         Ok(Response::new(pb::BlobGetResponse {
-            download_url: format!("{}/_cua/blob/{id}", self.0.cfg.api_url),
+            download_url: self.0.blob_url(&key, &id, &http::Method::GET, 0),
         }))
     }
 
@@ -526,7 +529,7 @@ impl ModalClient for Api {
         &self,
         r: Request<pb::MountPutFileRequest>,
     ) -> Resp<pb::MountPutFileResponse> {
-        caller(&r)?;
+        let key = caller(&r)?.key_id();
         let q = r.into_inner();
         let ts = Some(prost_types::Timestamp {
             seconds: now_s() as i64,
@@ -539,20 +542,29 @@ impl ModalClient for Api {
                 checked_at: ts,
             }));
         }
-        let data = match q.data_oneof {
-            Some(pb::mount_put_file_request::DataOneof::Data(d)) => d.to_vec(),
+        let (m, sha) = (self.0.clone(), q.sha256_hex);
+        let stored = match q.data_oneof {
             Some(pb::mount_put_file_request::DataOneof::DataBlobId(b)) => {
-                self.0
-                    .blobs
-                    .get_id(&b)
-                    .ok_or_else(|| errors::not_found(format!("Blob {b} not found")))?
+                // Stored by an earlier try of this call, which took the blob.
+                if m.blobs.has_sha(&sha) {
+                    return Ok(Response::new(pb::MountPutFileResponse {
+                        exists: true,
+                        checked_at: ts,
+                    }));
+                }
+                if !m.blobs.has_id(&key, &b) {
+                    return Err(errors::not_found(format!("Blob {b} not found")));
+                }
+                tokio::task::spawn_blocking(move || m.blobs.move_to_sha(&key, &b, &sha))
+                    .await
+                    .map_err(|e| errors::internal(e.to_string()))?
+            }
+            Some(pb::mount_put_file_request::DataOneof::Data(d)) => {
+                m.blobs.put_sha(Some(&sha), &d).map(|_| ())
             }
             None => unreachable!(),
         };
-        self.0
-            .blobs
-            .put_sha(Some(&q.sha256_hex), &data)
-            .map_err(errors::invalid)?;
+        stored.map_err(errors::invalid)?;
         Ok(Response::new(pb::MountPutFileResponse {
             exists: true,
             checked_at: ts,

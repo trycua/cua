@@ -113,7 +113,7 @@ pub fn pack_dir(dir: &Path, arch: &str, cfg: &RootfsConfig, out_dir: &Path) -> R
 
 fn refused(path: &Path, why: &str) -> ImageError {
     ImageError::Registry(format!(
-        "refused image layer entry \"{}\": {why}",
+        "refused archive entry \"{}\": {why}",
         path.display().to_string().escape_debug()
     ))
 }
@@ -230,28 +230,111 @@ pub fn apply_layer(layer: impl Read, root: &Path) -> Result<()> {
             }
             continue;
         }
-        // Found before anything is made or removed.
-        let link = match kind.is_hard_link() {
-            true => Some(link_target(&entry, root, &path)?),
-            false => None,
-        };
-        let dest = directory(root, parents, &path, true)?
-            .expect("made where missing")
-            .join(leaf);
-        // A directory over a directory keeps what is in it. (Before ustar, a
-        // trailing slash said "directory".)
-        let is_dir = kind.is_dir() || entry.path_bytes().ends_with(b"/");
-        if !is_dir || !std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
-            remove(&dest)?;
-        }
-        match link {
-            Some(target) => std::fs::hard_link(target, &dest)?,
-            None => {
-                entry.unpack(&dest)?;
-            }
+        place(&mut entry, root, &path, parents, leaf)?;
+    }
+    Ok(())
+}
+
+/// Whether `entry` is a directory. (Before ustar, a trailing slash said so.)
+fn is_directory(entry: &tar::Entry<'_, impl Read>) -> bool {
+    entry.header().entry_type().is_dir() || entry.path_bytes().ends_with(b"/")
+}
+
+/// Puts `entry` at `parents`/`leaf` below `root`, following no symlink.
+fn place(
+    entry: &mut tar::Entry<'_, impl Read>,
+    root: &Path,
+    path: &Path,
+    parents: &[&OsStr],
+    leaf: &OsStr,
+) -> Result<()> {
+    // Found before anything is made or removed.
+    let link = match entry.header().entry_type().is_hard_link() {
+        true => Some(link_target(entry, root, path)?),
+        false => None,
+    };
+    let dest = directory(root, parents, path, true)?
+        .expect("made where missing")
+        .join(leaf);
+    // A directory over a directory keeps what is in it.
+    if !is_directory(entry) || !std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
+        remove(&dest)?;
+    }
+    match link {
+        Some(target) => std::fs::hard_link(target, &dest)?,
+        None => {
+            entry.unpack(&dest)?;
         }
     }
     Ok(())
+}
+
+/// Unpacks an untrusted plain tar (a build context, not an image layer: a
+/// `.wh.` name is an ordinary file) into `root`.
+///
+/// As in [`apply_layer`] no symlink is ever followed. A symlink that leads
+/// out of the tree (an absolute one, or too many `..`) is an error, and so is
+/// an entry that is no file, directory or link.
+pub fn unpack_tree(tree: impl Read, root: &Path) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    let mut archive = tar::Archive::new(tree);
+    archive.set_preserve_permissions(true);
+    archive.set_overwrite(true);
+    archive.set_unpack_xattrs(false);
+    let mut dirs = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() {
+            continue;
+        }
+        let path = entry.path()?.into_owned();
+        let names = names(&path)?;
+        let Some((leaf, parents)) = names.split_last() else {
+            continue; // The root itself.
+        };
+        if is_directory(&entry) {
+            directory(root, &names, &path, true)?;
+            // Its mode goes on last: it may not let its files be written.
+            dirs.push((path, entry));
+            continue;
+        }
+        if kind.is_symlink() {
+            let to = entry.link_name()?.unwrap_or_default();
+            if !stays_inside(parents.len(), &to) {
+                return Err(refused(&path, "a symlink that leads out of the tree"));
+            }
+        } else if !(kind.is_file()
+            || kind.is_contiguous()
+            || kind.is_gnu_sparse()
+            || kind.is_hard_link())
+        {
+            return Err(refused(&path, "not a file, a directory or a link"));
+        }
+        place(&mut entry, root, &path, parents, leaf)?;
+    }
+    // Deepest first, so a mode never hides a directory still to be done.
+    dirs.sort_by(|(a, _), (b, _)| b.cmp(a));
+    for (path, mut entry) in dirs {
+        let names = names(&path)?;
+        // Looked up again: a later entry may have taken its place.
+        if let Some(dir) = directory(root, &names, &path, false)? {
+            entry.unpack(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether symlink target `to`, read from a directory `depth` levels below
+/// the root, names something below the root. A `..` may only come first: after
+/// a name it would start from wherever that name leads, if it is a symlink.
+fn stays_inside(depth: usize, to: &Path) -> bool {
+    let names = to.components().filter(|c| *c != Component::CurDir);
+    let up = names
+        .clone()
+        .take_while(|c| *c == Component::ParentDir)
+        .count();
+    up <= depth && names.skip(up).all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// The file of the rootfs that hard link `entry`, at `path`, names.
@@ -953,7 +1036,7 @@ mod tests {
                         apply_layer(&raw_layer(&entries)[..], &h.root())
                     };
                     let e = r.expect_err(&what).to_string();
-                    assert!(e.contains("refused image layer entry"), "{what}: {e}");
+                    assert!(e.contains("refused archive entry"), "{what}: {e}");
                     h.untouched(&what);
                 }
             }
@@ -986,6 +1069,59 @@ mod tests {
                 assert_eq!(mode(&h.dir()), 0o700, "{path}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_keeps_inner_symlinks_and_refuses_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = Host::new();
+        let abs = h.dir().join("secret").display().to_string();
+        let fifo = tar::EntryType::Fifo;
+        for (path, kind, to) in [
+            (".done", SYMLINK, abs.as_str()),
+            ("d/link", SYMLINK, "../../host/secret"),
+            ("up", SYMLINK, "d/../../host/secret"),
+            ("pipe", fifo, ""),
+            ("../pwn", FILE, ""),
+            ("stolen", HARDLINK, "../host/secret"),
+        ] {
+            let e = unpack_tree(&raw_layer(&[(path, kind, to, b"")])[..], &h.root())
+                .expect_err(path)
+                .to_string();
+            assert!(e.contains("refused"), "{path}: {e}");
+            h.untouched(path);
+        }
+        // Through a symlink of the tree itself, even one that stays inside.
+        let through = raw_layer(&[
+            ("a/f", FILE, "", b"f"),
+            ("l", SYMLINK, "a", b""),
+            ("l/f", FILE, "", b"g"),
+        ]);
+        assert!(unpack_tree(&through[..], &h.root()).is_err());
+
+        let root = h.0.path().join("ok");
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, kind, mode, to) in [
+            ("ro", DIR, 0o555, ""),
+            ("ro/.wh.f", FILE, 0o640, ""),
+            ("ro/l", SYMLINK, 0o777, "./../ro/.wh.f"),
+        ] {
+            let mut e = tar::Header::new_gnu();
+            e.set_entry_type(kind);
+            e.set_size(0);
+            e.set_mode(mode);
+            if to.is_empty() {
+                b.append_data(&mut e, path, std::io::empty()).unwrap();
+            } else {
+                b.append_link(&mut e, path, to).unwrap();
+            }
+        }
+        unpack_tree(&b.into_inner().unwrap()[..], &root).unwrap();
+        let mode = |p: &str| root.join(p).metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode("ro"), mode("ro/l")), (0o555, 0o640));
+        // So the temporary directory can be removed.
+        std::fs::set_permissions(root.join("ro"), PermissionsExt::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -1288,7 +1424,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains("refused image layer entry"),
+                err.contains("refused archive entry"),
                 "attempt {attempt}: {err}"
             );
             assert!(!dest.exists(), "attempt {attempt}: dest must not exist");

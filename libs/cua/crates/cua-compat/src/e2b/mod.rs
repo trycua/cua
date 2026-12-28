@@ -495,10 +495,18 @@ pub struct Ports(pub Arc<E2b>);
 
 #[async_trait::async_trait]
 impl crate::host::PortResolver for Ports {
-    async fn traffic_token(&self, id: &str) -> Option<(String, String)> {
+    async fn traffic_token(&self, id: &str, _port: u16) -> Option<(String, String)> {
         let r = self.0.store.get(id).await?;
         r.traffic_token
             .map(|t| ("e2b-traffic-access-token".to_string(), t))
+    }
+
+    async fn guest_headers(&self, _id: &str, _port: u16, headers: &mut HeaderMap) {
+        headers.remove("e2b-traffic-access-token");
+        let keys = self.0.keys.read().await;
+        for name in ["x-api-key", "authorization"] {
+            crate::host::drop_secret(headers, name, |t| keys.find(t).is_some());
+        }
     }
 
     async fn resolve(&self, id: &str, port: u16) -> Result<String, (StatusCode, String)> {

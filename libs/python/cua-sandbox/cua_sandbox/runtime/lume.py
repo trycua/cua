@@ -81,6 +81,17 @@ def _is_stopped(status: Optional[str]) -> bool:
     return status in ("stopped", "stop", "suspended")
 
 
+def _has_run_overrides(opts: dict) -> bool:
+    """Whether *opts* asks ``_run_vm`` for settings beyond SDK resume defaults."""
+    for key, value in opts.items():
+        if key == "no_display" and value is True:
+            continue
+        if key == "shared_directories" and not value:
+            continue
+        return True
+    return False
+
+
 def _parse_created_at(vm: dict) -> Optional[float]:
     """Extract a positive Unix-epoch creation timestamp (seconds) from a Lume VM dict."""
     raw = vm.get("created_at")
@@ -134,6 +145,23 @@ class LumeRuntime(NativeRuntime):
     @property
     def _lume_url(self) -> str:
         return f"http://{self.lume_host}:{self.lume_port}"
+
+    def _is_local_lume(self) -> bool:
+        """Whether this runtime targets the local default Lume server."""
+        return self.lume_host in ("localhost", "127.0.0.1") and self.lume_port == LUME_PROVIDER_PORT
+
+    def _is_sdk_managed(self, name: str) -> bool:
+        """Whether *name* is a local Lume sandbox recorded by the cua SDK."""
+        if not self._is_local_lume():
+            return False
+        from cua_sandbox import sandbox_state
+
+        state = sandbox_state.load(name)
+        return (
+            state is not None
+            and is_native_state(state)
+            and state.get("runtime_type") == self.runtime_type
+        )
 
     def _os(self, image: Image) -> str:
         return image.os_type or "macos"
@@ -250,18 +278,8 @@ class LumeRuntime(NativeRuntime):
             return None
         raise RuntimeError(f"Lume could not read VM '{name}': {detail}")
 
-    async def _stop_vm(self, name: str, lume_url: str) -> None:
-        """Stop the VM and return once Lume reports it stopped. Never deletes it."""
-        failure = ""
-        try:
-            async with httpx.AsyncClient(timeout=self._STOP_TIMEOUT) as client:
-                resp = await client.post(f"{lume_url}/lume/vms/{name}/stop", json={})
-            if resp.status_code >= 400:
-                failure = _resp_detail(resp)
-        except httpx.TransportError as exc:
-            # Lume can drop the connection of a stop it carries out.
-            failure = str(exc) or type(exc).__name__
-
+    async def _wait_for_stop(self, name: str, lume_url: str, *, failure: str = "") -> None:
+        """Wait until Lume reports *name* stopped and still present."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._STOP_SETTLE_TIMEOUT
         while True:
@@ -275,16 +293,40 @@ class LumeRuntime(NativeRuntime):
                 raise RuntimeError(f"Lume VM '{name}' did not stop (status {status!r}){reason}")
             await asyncio.sleep(self._STOP_POLL_INTERVAL)
 
+    async def _stop_vm(self, name: str, lume_url: str) -> None:
+        """Stop the VM and return once Lume reports it stopped. Never deletes it."""
+        failure = ""
+        try:
+            async with httpx.AsyncClient(timeout=self._STOP_TIMEOUT) as client:
+                resp = await client.post(f"{lume_url}/lume/vms/{name}/stop", json={})
+            if resp.status_code >= 400:
+                failure = _resp_detail(resp)
+        except httpx.TransportError as exc:
+            # Lume can drop the connection of a stop it carries out.
+            failure = str(exc) or type(exc).__name__
+        await self._wait_for_stop(name, lume_url, failure=failure)
+
     async def _restart_vm(self, name: str, lume_url: str, opts: dict, *, recorded: bool) -> None:
-        """Boot *name* again after a checkpoint, unless it is still running."""
+        """Boot *name* again after a checkpoint, unless it is still running.
+
+        SDK-managed local VMs resume through the SDK so they keep their setup
+        share (the cua-spacesd token), published ports and network settings.
+        Default-equivalent options (``no_display=True`` and empty
+        ``shared_directories``) still use SDK resume; non-default run options
+        (such as ``no_display=False`` or non-empty ``shared_directories``) call
+        ``lume serve`` directly without the SDK setup share, published ports or
+        network gateway.
+        """
         if not _is_stopped(await self._vm_status(name, lume_url)):
             return
-        if recorded and not opts:
+        if recorded and not _has_run_overrides(opts):
             # The SDK boots it as start() did: with its setup share (the
             # cua-spacesd token) and its published ports.
             await self.resume(None, name)
         else:
             await self._run_vm(name, lume_url, opts)
+        if self._is_local_lume():
+            await self._deliver_vnc_config(name, lume_url)
 
     # `lume serve` answers a stop within its own shutdown budget.
     _STOP_TIMEOUT = 120.0
@@ -301,10 +343,14 @@ class LumeRuntime(NativeRuntime):
         Stops, clones and restarts, so clones are always taken from a stopped
         VM. *name* is never deleted, ephemeral or not. Raises ``RuntimeError``
         without cloning when *name* does not exist or cannot be stopped.
+
+        Local SDK-managed VMs are suspended and resumed through the SDK so they
+        keep their setup share, published ports and network settings, unless
+        ``opts`` passes non-default run options (anything other than
+        ``no_display=True`` and an empty ``shared_directories``).
         """
         import time
 
-        from cua_sandbox import sandbox_state
         from cua_sandbox.runtime.base import CheckpointInfo
 
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
@@ -319,10 +365,17 @@ class LumeRuntime(NativeRuntime):
         if status is None:
             raise RuntimeError(f"Cannot checkpoint '{name}': Lume has no such VM")
         if status == "running":
-            recorded = is_native_state(sandbox_state.load(name))
+            recorded = self._is_sdk_managed(name)
+            use_sdk = recorded and not _has_run_overrides(opts)
             try:
                 logger.info(f"Stopping '{name}' before checkpoint clone")
-                await self._stop_vm(name, lume_url)
+                if use_sdk:
+                    # Suspend via the SDK while running so its state file,
+                    # network gateway and cached handle stay in sync.
+                    await self.suspend(name)
+                    await self._wait_for_stop(name, lume_url)
+                else:
+                    await self._stop_vm(name, lume_url)
                 await self.fork(name, checkpoint_name)
             finally:
                 logger.info(f"Restarting '{name}' after checkpoint clone")

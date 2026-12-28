@@ -7,6 +7,7 @@ table of VMs, so a delete by either one is visible to both.
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import httpx
@@ -27,15 +28,37 @@ class FakeHost:
     def __init__(self) -> None:
         self.vms: dict[str, dict] = {}
         self.events: list[tuple[str, str]] = []
+        self.run_payloads: list[dict] = []
+        self.requests: list[tuple[str, str, int, str]] = []
+        self.connected: set[str] = set()
         self.stop_response = httpx.Response(200, json={"message": "ok"})
         self.stop_works = True
         self.stop_drops_connection = False
         self.stop_loses_vm = False
+        self.suspend_works = True
         self.clone_fails = False
+        self.strip_state_on_lifecycle = False
+        self.fail_after_suspend_strip = False
+        self.fail_after_resume_strip = False
+        self.require_running_on_first_connect = True
+
+    def _rewrite_stripped_state(self, name: str, status: str) -> None:
+        if not self.strip_state_on_lifecycle:
+            return
+        path = sandbox_state._state_path(name)
+        if not path.exists():
+            return
+        path.write_text(
+            json.dumps({"name": name, "runtime_type": "lume", "services": {}, "status": status})
+        )
+        os.chmod(path, 0o644)
 
     # lume serve
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(
+            (request.method, request.url.host, request.url.port or 80, request.url.path)
+        )
         parts = request.url.path.removeprefix("/lume/vms/").split("/")
         name = parts[0]
         if request.method == "GET":
@@ -62,6 +85,7 @@ class FakeHost:
                 raise httpx.ReadError("connection dropped")
             return self.stop_response
         assert parts[1] == "run"
+        self.run_payloads.append(json.loads(request.content))
         self.vms[name]["status"] = "running"
         return httpx.Response(202, json={"message": "ok"})
 
@@ -69,25 +93,48 @@ class FakeHost:
 
     async def create(self, options):
         self.vms[options.name] = {"status": "running", "disk": f"disk of {options.name}"}
+        self.connected.add(options.name)
         state_dir = sandbox_state.state_dir()
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / f"{options.name}.json").write_text(
-            json.dumps({"name": options.name, "runtime_type": "lume", "services": {}})
+            json.dumps(
+                {"name": options.name, "runtime_type": "lume", "services": {}, "status": "running"}
+            )
         )
         return SimpleNamespace()
 
     async def delete(self, name: str) -> None:
         self.events.append(("delete", name))
         self.vms.pop(name, None)
+        self.connected.discard(name)
         sandbox_state.delete(name)
 
     async def connect(self, name: str):
+        vm = self.vms.get(name)
+        if (
+            self.require_running_on_first_connect
+            and name not in self.connected
+            and vm is not None
+            and vm.get("status") != "running"
+        ):
+            raise RuntimeError(f"sandbox {name} is {vm.get('status')}; resume it first")
+        self.connected.add(name)
+
         async def suspend() -> None:
             self.events.append(("suspend", name))
-            self.vms[name]["status"] = "stopped"
+            self._rewrite_stripped_state(name, "suspended")
+            if self.fail_after_suspend_strip:
+                self.fail_after_suspend_strip = False
+                raise RuntimeError("suspend failed after rewrite")
+            if self.suspend_works:
+                self.vms[name]["status"] = "stopped"
 
         async def resume() -> None:
             self.events.append(("resume", name))
+            self._rewrite_stripped_state(name, "running")
+            if self.fail_after_resume_strip:
+                self.fail_after_resume_strip = False
+                raise RuntimeError("resume failed after rewrite")
             self.vms[name]["status"] = "running"
 
         return SimpleNamespace(suspend=suspend, resume=resume)
@@ -122,13 +169,15 @@ async def test_checkpoint_of_a_running_vm_stops_clones_and_restarts_it(
     runtime = LumeRuntime()
     await runtime.start(IMAGE, "vm", ephemeral=ephemeral)
     if fresh_runtime:
+        # Simulate a fresh process whose SDK handle cache starts empty.
+        host.connected.clear()
         runtime = LumeRuntime()
 
     info = await runtime.checkpoint("vm", "one")
 
     assert info.name == "cua-ckpt-one"
-    # The SDK's resume gives the guest its setup share and ports back.
-    assert host.events == [("stop", "vm"), ("clone", "vm"), ("resume", "vm")]
+    # SDK suspend/resume keeps state, gateway, setup share and ports in sync.
+    assert host.events == [("suspend", "vm"), ("clone", "vm"), ("resume", "vm")]
     assert host.vms == {
         "vm": {"status": "running", "disk": "disk of vm"},
         "cua-ckpt-one": {"status": "stopped", "disk": "disk of vm"},
@@ -219,3 +268,208 @@ async def test_delete_removes_a_persistent_vm(host):
     await runtime.start(IMAGE, "vm", ephemeral=False)
     await runtime.delete("vm")
     assert host.vms == {}
+
+
+@pytest.mark.parametrize(
+    "other_runtime_type",
+    ["container", "docker", "qemu", "qemu-docker", "managed", None],
+)
+async def test_checkpoint_ignores_colliding_non_lume_state_record(host, other_runtime_type):
+    state_dir = sandbox_state.state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    record = {"name": "vm", "services": {}}
+    if other_runtime_type is not None:
+        record["runtime_type"] = other_runtime_type
+    (state_dir / "vm.json").write_text(json.dumps(record))
+    host.vms["vm"] = {"status": "running"}
+
+    await LumeRuntime().checkpoint("vm", "one")
+
+    assert host.events == [("stop", "vm"), ("clone", "vm"), ("run", "vm")]
+    assert host.vms["vm"]["status"] == "running"
+
+
+@pytest.mark.parametrize(
+    "lume_host, lume_port",
+    [
+        ("remote.example", 7777),
+        ("192.0.2.10", 7777),
+        ("localhost", 8888),
+        ("127.0.0.1", 7787),
+    ],
+)
+async def test_checkpoint_on_remote_or_custom_port_does_not_hijack_local_sdk(
+    host, monkeypatch, lume_host, lume_port
+):
+    delivered: list[tuple[str, str]] = []
+
+    async def deliver(self, name: str, lume_url: str) -> None:
+        delivered.append((name, lume_url))
+
+    monkeypatch.setattr(LumeRuntime, "_deliver_vnc_config", deliver)
+    await LumeRuntime().start(IMAGE, "vm")
+    delivered.clear()
+
+    await LumeRuntime(lume_host=lume_host, lume_port=lume_port).checkpoint("vm", "one")
+
+    assert host.events == [("stop", "vm"), ("clone", "vm"), ("run", "vm")]
+    assert delivered == []
+    post_targets = {(h, p) for m, h, p, _ in host.requests if m == "POST"}
+    assert post_targets == {(lume_host, lume_port)}
+
+
+async def test_checkpoint_uses_sdk_for_loopback_ipv4_default_port(host):
+    await LumeRuntime().start(IMAGE, "vm")
+    await LumeRuntime(lume_host="127.0.0.1", lume_port=7777).checkpoint("vm", "one")
+    assert host.events == [("suspend", "vm"), ("clone", "vm"), ("resume", "vm")]
+
+
+@pytest.mark.parametrize("ephemeral", [True, False], ids=["ephemeral", "persistent"])
+async def test_suspend_resume_and_checkpoint_preserve_ephemeral_token_and_mode(
+    host, monkeypatch, ephemeral
+):
+    monkeypatch.setenv("CUA_SANDBOX_ENV_TOKEN", "secret-token")
+    host.strip_state_on_lifecycle = True
+    runtime = LumeRuntime()
+    await runtime.start(IMAGE, "vm", ephemeral=ephemeral)
+    path = sandbox_state._state_path("vm")
+
+    await runtime.suspend("vm")
+    state = sandbox_state.load("vm")
+    assert state["status"] == "suspended"
+    assert state["ephemeral"] is ephemeral
+    assert state["env_token"] == "secret-token"
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+    resumed = await runtime.resume(None, "vm")
+    state = sandbox_state.load("vm")
+    assert state["status"] == "running"
+    assert state["ephemeral"] is ephemeral
+    assert state["env_token"] == "secret-token"
+    assert resumed.env_token == "secret-token"
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+    host.connected.clear()
+    await LumeRuntime().checkpoint("vm", "one")
+    state = sandbox_state.load("vm")
+    assert state["ephemeral"] is ephemeral
+    assert state["env_token"] == "secret-token"
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+    host.events.clear()
+    await LumeRuntime(ephemeral=not ephemeral).stop("vm")
+    assert host.events == [("delete" if ephemeral else "suspend", "vm")]
+
+
+async def test_failed_suspend_and_resume_still_restore_state_fields(host, monkeypatch):
+    monkeypatch.setenv("CUA_SANDBOX_ENV_TOKEN", "secret-token")
+    host.strip_state_on_lifecycle = True
+    runtime = LumeRuntime()
+    await runtime.start(IMAGE, "vm", ephemeral=True)
+    path = sandbox_state._state_path("vm")
+
+    host.fail_after_suspend_strip = True
+    with pytest.raises(RuntimeError, match="suspend failed"):
+        await runtime.suspend("vm")
+    state = sandbox_state.load("vm")
+    assert state["ephemeral"] is True
+    assert state["env_token"] == "secret-token"
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+    await runtime.suspend("vm")
+    host.fail_after_resume_strip = True
+    with pytest.raises(RuntimeError, match="resume failed"):
+        await runtime.resume(None, "vm")
+    state = sandbox_state.load("vm")
+    assert state["ephemeral"] is True
+    assert state["env_token"] == "secret-token"
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
+async def test_suspend_does_not_add_missing_fields_to_legacy_record(host):
+    host.vms["vm"] = {"status": "running"}
+    host.strip_state_on_lifecycle = True
+    sandbox_state.state_dir().mkdir(parents=True, exist_ok=True)
+    sandbox_state._state_path("vm").write_text(
+        json.dumps({"name": "vm", "runtime_type": "lume", "services": {}})
+    )
+
+    await LumeRuntime().suspend("vm")
+    state = sandbox_state.load("vm")
+    assert "ephemeral" not in state
+    assert "env_token" not in state
+
+
+async def test_sdk_suspend_that_never_stops_vm_is_not_cloned(host):
+    runtime = LumeRuntime()
+    await runtime.start(IMAGE, "vm")
+    host.suspend_works = False
+
+    with pytest.raises(RuntimeError, match="did not stop"):
+        await runtime.checkpoint("vm", "one")
+    assert host.events == [("suspend", "vm")]
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [{"no_display": True}, {"no_display": True, "shared_directories": []}],
+    ids=["no-display-true", "no-display-true-empty-shares"],
+)
+async def test_checkpoint_default_opts_keep_sdk_resume(host, opts):
+    runtime = LumeRuntime()
+    await runtime.start(IMAGE, "vm")
+
+    await runtime.checkpoint("vm", "one", **opts)
+
+    assert host.events == [("suspend", "vm"), ("clone", "vm"), ("resume", "vm")]
+
+
+@pytest.mark.parametrize(
+    "opts, expected_payload",
+    [
+        ({"no_display": False}, {"noDisplay": False, "sharedDirectories": []}),
+        (
+            {"shared_directories": [{"hostPath": "/shared", "readOnly": True}]},
+            {
+                "noDisplay": True,
+                "sharedDirectories": [{"hostPath": "/shared", "readOnly": True}],
+            },
+        ),
+    ],
+    ids=["no-display-false", "custom-shared-dirs"],
+)
+async def test_checkpoint_non_default_opts_use_lume_run(host, opts, expected_payload):
+    runtime = LumeRuntime()
+    await runtime.start(IMAGE, "vm")
+
+    await runtime.checkpoint("vm", "one", **opts)
+
+    assert host.events == [("stop", "vm"), ("clone", "vm"), ("run", "vm")]
+    assert host.run_payloads == [expected_payload]
+
+
+async def test_checkpoint_redelivers_vnc_config_only_when_local_vm_restarts(host, monkeypatch):
+    delivered: list[tuple[str, str]] = []
+
+    async def deliver(self, name: str, lume_url: str) -> None:
+        delivered.append((name, lume_url))
+
+    monkeypatch.setattr(LumeRuntime, "_deliver_vnc_config", deliver)
+
+    runtime = LumeRuntime()
+    await runtime.start(IMAGE, "vm")
+    delivered.clear()
+    await runtime.checkpoint("vm", "one")
+    assert delivered == [("vm", "http://localhost:7777")]
+
+    delivered.clear()
+    host.vms["stopped-vm"] = {"status": "stopped"}
+    await runtime.checkpoint("stopped-vm", "two")
+    assert delivered == []
+
+    delivered.clear()
+    host.vms["stuck-vm"] = {"status": "running"}
+    host.stop_works = False
+    with pytest.raises(RuntimeError, match="did not stop"):
+        await runtime.checkpoint("stuck-vm", "three")
+    assert delivered == []

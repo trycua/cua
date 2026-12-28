@@ -349,11 +349,19 @@ class NativeRuntime(Runtime):
 
     async def suspend(self, name: str) -> None:
         """Stop the sandbox and keep it, ephemeral or not."""
-        await (await self._handle(name)).suspend()
+        saved = _snapshot_fields(name)
+        try:
+            await (await self._handle(name)).suspend()
+        finally:
+            _restore_fields(name, saved)
 
     async def resume(self, image: Optional[Image], name: str, **opts: Any) -> RuntimeInfo:
-        handle = await self._handle(name)
-        await handle.resume()
+        saved = _snapshot_fields(name)
+        try:
+            handle = await self._handle(name)
+            await handle.resume()
+        finally:
+            _restore_fields(name, saved)
         return self._info(name, await self._handle(name), image)
 
     async def is_ready(self, info: RuntimeInfo, timeout: float = 120) -> bool:
@@ -381,6 +389,50 @@ class NativeRuntime(Runtime):
         return rows
 
 
+def _chmod_owner_only(path: Any) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _snapshot_fields(name: str) -> dict[str, Any]:
+    """Read Python-side state fields that the SDK may omit when rewriting state."""
+    from cua_sandbox import sandbox_state
+
+    state = sandbox_state.load(name)
+    if not state:
+        return {}
+    saved: dict[str, Any] = {}
+    if isinstance(state.get("ephemeral"), bool):
+        saved["ephemeral"] = state["ephemeral"]
+    token = state.get("env_token")
+    if isinstance(token, str) and token:
+        saved["env_token"] = token
+    return saved
+
+
+def _restore_fields(name: str, saved: dict[str, Any]) -> None:
+    """Restore Python-side fields if the SDK rewrote the state file without them."""
+    if not saved:
+        return
+    from cua_sandbox import sandbox_state
+
+    current = sandbox_state.load(name)
+    if current is None:
+        return
+    missing: dict[str, Any] = {}
+    if "ephemeral" in saved and current.get("ephemeral") is None:
+        missing["ephemeral"] = saved["ephemeral"]
+    if "env_token" in saved and not current.get("env_token"):
+        missing["env_token"] = saved["env_token"]
+    path = sandbox_state._state_path(name)
+    if missing:
+        _chmod_owner_only(path)
+        sandbox_state.update(name, **missing)
+    _chmod_owner_only(path)
+
+
 def _remember(name: str, *, ephemeral: bool, token: Optional[str]) -> None:
     """Keep what the SDK does not record with the sandbox record (owner-only file).
 
@@ -395,8 +447,7 @@ def _remember(name: str, *, ephemeral: bool, token: Optional[str]) -> None:
     fields: dict[str, Any] = {"ephemeral": ephemeral}
     if token:
         fields["env_token"] = token
+    path = sandbox_state._state_path(name)
+    _chmod_owner_only(path)
     sandbox_state.update(name, **fields)
-    try:
-        os.chmod(sandbox_state._state_path(name), 0o600)
-    except OSError:
-        pass
+    _chmod_owner_only(path)
